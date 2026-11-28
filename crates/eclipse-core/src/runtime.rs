@@ -174,7 +174,7 @@ impl Approver for SerialApprover<'_> {
 }
 
 /// The tool registry a configuration produces: built-ins with their policies, the tools of
-/// any enabled plugin, the `memory` tool, minus everything named in `[tools] disabled`.
+/// any enabled plugin, the `memory` tool, the two skill tools, minus everything named in `[tools] disabled`.
 ///
 /// [`Agent::from_config_with_env`] and `eclipse tools list` both call this. That is the whole
 /// point of it: a listing built by a second code path would eventually describe a registry the
@@ -210,6 +210,22 @@ pub fn registry_for(
         registry.register(
             Arc::new(crate::tools_memory::MemoryTool::new(memory)),
             crate::config::Policy::Allow,
+        );
+    }
+
+    // `skill_view` only reads a file inside a skill the agent was invited to read, so it is
+    // `allow`. `skill_manage` writes the user's skills directory, which is not the agent's own
+    // file the way MEMORY.md is, so it is `ask`. Skills do not contribute tools of their own:
+    // `ToolSource::Skill` stays unused until there is an honest way for one to.
+    let roots = crate::skills::roots_for(cfg, env, loaded, workspace);
+    registry.register(
+        Arc::new(crate::tools_skills::SkillViewTool::new(roots.clone())),
+        crate::config::Policy::Allow,
+    );
+    if crate::skills::user_root(&roots).is_some() {
+        registry.register(
+            Arc::new(crate::tools_skills::SkillManageTool::new(roots)),
+            crate::config::Policy::Ask,
         );
     }
 
@@ -2792,6 +2808,61 @@ mod tests {
             "{:?}",
             loaded.problems
         );
+    }
+
+    #[test]
+    fn the_registry_offers_skill_view_as_allow_and_skill_manage_as_ask_with_no_skill_sourced_tool()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().to_path_buf();
+        let env = {
+            let home = home.display().to_string();
+            move |k: &str| (k == "HOME").then(|| home.clone())
+        };
+        let cfg = Config::default();
+        let mut problems = Vec::new();
+        let registry = registry_for(&cfg, &Plugins::default(), &home, &env, &mut problems);
+        let listed = registry.descriptors();
+        let policy_of = |name: &str| listed.iter().find(|d| d.name == name).map(|d| d.policy);
+        assert_eq!(policy_of("skill_view"), Some(Policy::Allow));
+        assert_eq!(policy_of("skill_manage"), Some(Policy::Ask));
+        assert!(
+            listed
+                .iter()
+                .all(|d| !matches!(d.source, crate::tools::ToolSource::Skill(_))),
+            "skills provide no tools of their own"
+        );
+        assert!(problems.is_empty(), "{problems:?}");
+    }
+
+    #[test]
+    fn an_agent_built_from_config_carries_the_skills_index_in_its_system_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let skill = home.join(".config/eclipse/skills/backup/SKILL.md");
+        std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        std::fs::write(
+            &skill,
+            "---\nname: backup\ndescription: back things up\n---\nSTEPS\n",
+        )
+        .unwrap();
+        std::fs::write(
+            home.join(".config/eclipse/config.toml"),
+            "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\
+             [tools]\nworkspace_root = \".\"\n",
+        )
+        .unwrap();
+        let home_s = home.display().to_string();
+        let env_fn = move |k: &str| (k == "HOME").then(|| home_s.clone());
+        let cfg = Config::load_with_profile(None, None, &env_fn).expect("config should load");
+        let agent = Agent::from_config_with_env(&cfg, &env_fn).expect("agent should build");
+        let index = agent.context().skills.as_ref().expect("an index");
+        assert!(
+            index.body.contains("- backup: back things up"),
+            "{}",
+            index.body
+        );
+        assert!(agent.tool_names().iter().any(|n| n == "skill_view"));
     }
 
     // ---- M11: the per-run budget and the tool gate ----------------------------------------

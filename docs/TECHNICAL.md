@@ -67,6 +67,7 @@ checked in CI), licence `Apache-2.0`.
 | `context_files` | The layered context: discovery of `AGENT.md` (workspace up to the repository root, never above `$HOME`), reading `USER.md` / `MEMORY.md`, per-file truncation and the total budget's drop order, and assembly into the labelled system prompt. Pure apart from reading. |
 | `memory` | `MEMORY.md` itself: `§`-separated entries, the character budget, an advisory `flock` and an atomic replace, and the `Outcome` a mutation reports. |
 | `tools_memory` | The `memory` tool over that file: `add` / `patch` / `remove` / `list`, `allow` by default because it writes the agent's own file. |
+| `tools_skills` | `skill_view` (`allow`) and `skill_manage` (`ask`): reading a skill or a file it links, and creating, patching or adding a supporting file to one, every path confined to the skill's own directory. |
 | `skills` | Skills as files: the hand-written `SKILL.md` frontmatter parser, discovery across the four roots with shadowing by name, the prompt index under its budget, linked-file listing and `resolve_inside` (the one path-confinement rule for a skill's directory). Read-only; it knows nothing about tools or the prompt. |
 | `session` | `SessionStore`: JSONL transcripts, title/memory/lock sidecars, the `SessionLock` guard, listing, delete, export, retention/prune/auto-prune, crash repair. |
 | `token` | `random_hex` / `generate` (OS CSPRNG via `getrandom`) and `constant_time_eq`; used for the dashboard token, login ids and approval ids. |
@@ -405,6 +406,29 @@ empty path, an absolute path and any `..` by text, then canonicalises the deepes
 exists and refuses a result outside the skill's canonical directory — so
 `references/notes -> /etc` fails even though the text looks innocent. The target need not exist,
 so the same function guards a write.
+
+**The tools** (`tools_skills.rs`) rediscover skills on every call, so a skill written a moment
+ago is loadable at once while the prompt index (built when the agent is) waits for the next
+session. `skill_view` is `allow`: it reads a file inside a directory the prompt pointed it at.
+`skill_manage` is `ask`, which is where it differs from `memory`: `MEMORY.md` is the agent's own
+file, but a skill is the user's procedure and may be shared between profiles. `create` writes to
+`skills::user_root` (the profile's directory when there is one, else the shared one), builds the
+frontmatter itself with the description as a double-quoted scalar, parses the result before
+touching the disk and must find the same name and description in it. The name is `[A-Za-z0-9_-]`,
+at most 64, so it cannot name a path. `create_dir` is the atomic step: it fails if the directory
+exists, and the check for an existing skill of that name (broken ones included) comes with the
+path and a suggestion to `patch`. `patch` needs `old` to match exactly once, re-parses a patched
+`SKILL.md` and refuses a result that is broken or renamed, and writes by temp file plus rename.
+`write_file` is limited to `SKILL.md` (through `patch` only) and paths under `references/`,
+`scripts/` and `templates/`, refuses to write through a symlink, and caps content at 256 KiB.
+A plugin's skills are never written. Both tools are registered in `runtime::registry_for`
+beside `memory`, so `eclipse tools list` and the agent cannot disagree; `skill_manage` is only
+registered when there is a user skills directory to write to.
+
+`ToolSource::Skill(name)` is **unused**. It exists for the M3 listing so a skill-provided tool
+could say where it came from, and M4 has no honest user for it: a skill is Markdown the model
+reads, not code Eclipse runs, so there is nothing to register. It is left in place and
+untouched rather than faked.
 
 ## Provider: requests, retry/backoff, SSE streaming
 
@@ -1204,6 +1228,7 @@ script CI runs. Numbers move; the shape does not. What the tests actually exerci
 | Memory | `memory.rs` (9) | parse/render round trip, add/patch/remove/list outcomes, the budget refusing and handing back entries, atomic replace with no temp files left, `0600`, two writers in sequence losing nothing, a missing file, removing the last entry, multi-line entries |
 | Skills | `skills.rs` (23) | every frontmatter shape the parser accepts (plain, quoted, flow, block, comments, empty, CRLF, BOM), nested and unknown keys ignored, each reported error (missing `name`, unterminated fence, empty body, unclosed quote or bracket, a directory, invalid UTF-8) and its reason, a broken skill kept out of the index and not shadowing a working one, precedence across the four roots with the winner's path named, category folders, the index's contents and its budget (drop order, the note, no index when nothing fits), the Hermes fixture loading unmodified, linked files, and path confinement including a symlink that leaves the directory |
 | Memory tool | `tools_memory.rs` (4) | the four actions end to end, a full memory refusing with the current entries, a bad action naming the valid ones, the advertised schema |
+| Skill tools | `tools_skills.rs` (14), `runtime.rs` (2) | a skill's body and the files it links, a linked file read and `..` / absolute / symlink escapes refused naming the skill, an unknown skill listing what exists and a broken one saying why, `create` writing a loadable file and reporting the path, `create` refusing an existing (or broken) name and bad names, `patch` once-only and refusing a result that breaks or renames the skill, `write_file` confined to the three directories and to the skill, a plugin's skill refused, a profile receiving new skills, the approval line naming the destination; the registry giving `skill_view` `allow` and `skill_manage` `ask` with nothing sourced from a skill, and an agent built from config carrying the index |
 | Errors | `error.rs` (4) | the retry policy's status set, every variant answering `kind`/`is_retryable`/`status`/`body`/`request_id`, and the rendering worth quoting (status, body, request id, hint) |
 | Streaming | `stream.rs` (7) | SSE parser edge cases, accumulator (tool-call assembly, usage-only chunks, errors) |
 | Provider | `provider.rs` (41) | local mock HTTP and SSE servers: bearer header, error mapping, incremental delivery (gated by a `Notify`), tool-call assembly, cut stream, JSON fallback, retry/backoff/`Retry-After`; the failure taxonomy (status/body/request id kept, unauthorized and invalid-request classified, a dropped connection retried and then succeeding, a dead server giving up with the attempt count, an unreadable reply not retried, the option-naming hint, word-boundary field matching); the typed options (absent until set, on the wire when set, an out-of-range `top_p`, `tool_choice` overriding the profile, `extra_body` and a patch winning over it); and a cut stream retried once only when nothing was shown |

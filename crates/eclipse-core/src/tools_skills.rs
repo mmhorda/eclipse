@@ -1,0 +1,851 @@
+//! The two skill tools: `skill_view`, which loads a skill (or a file it links) into the
+//! conversation, and `skill_manage`, which lets the agent write one.
+//!
+//! They are separate because their risk is: reading a skill the agent was told about in its own
+//! prompt is `allow`, while writing into the user's skills directory is `ask` — unlike
+//! `MEMORY.md`, a skill is the user's procedure, and one that changes under them is worth a
+//! prompt. Both discover skills on every call, so a skill created a moment ago is visible
+//! without a restart (the prompt index, built once per agent, is the only thing that waits).
+//!
+//! Every path an argument names is resolved with [`skills::resolve_inside`]: a skill can only
+//! ever read or write inside its own directory, and a refusal says which skill and why.
+
+use crate::skills::{self, Found, Root, Source, SKILL_FILE, SUPPORT_DIRS};
+use crate::tools::{str_arg, Tool, ToolError};
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+/// The largest body or supporting file `skill_manage` will write. A skill is a procedure, not a
+/// data store; a model that wants to write more than this is usually looping.
+const MAX_WRITE_BYTES: usize = 256 * 1024;
+
+/// The longest skill name. Names become directory names.
+const MAX_NAME_CHARS: usize = 64;
+
+fn failed(message: String) -> ToolError {
+    ToolError::Failed(message)
+}
+
+fn invalid(message: String) -> ToolError {
+    ToolError::InvalidArgs(message)
+}
+
+/// The names that exist, for an error that helps the model correct itself.
+fn available(report: &skills::Report) -> String {
+    let mut names: Vec<&str> = report.active().map(|(f, _)| f.name.as_str()).collect();
+    names.sort_unstable();
+    if names.is_empty() {
+        "none".into()
+    } else {
+        names.join(", ")
+    }
+}
+
+/// `skill_view`: read a skill's body, or one file it links.
+pub struct SkillViewTool {
+    roots: Vec<Root>,
+}
+
+impl SkillViewTool {
+    pub fn new(roots: Vec<Root>) -> Self {
+        Self { roots }
+    }
+}
+
+#[async_trait]
+impl Tool for SkillViewTool {
+    fn name(&self) -> &str {
+        "skill_view"
+    }
+
+    fn description(&self) -> &str {
+        "Load a saved skill by name: its instructions, and the list of files it links. Pass \
+`path` (for example `references/api.md`) to read one of those files instead. A skill's scripts \
+are run with the `shell` tool, with `cwd` set to the skill's directory."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "The skill's name, as listed in the skills index"
+                },
+                "path": {
+                    "type": "string",
+                    "description": "A file the skill links, relative to its directory: references/…, scripts/… or templates/…. Omit to read the skill itself."
+                }
+            },
+            "required": ["name"]
+        })
+    }
+
+    fn describe_call(&self, args: &Value) -> String {
+        let name = args["name"].as_str().unwrap_or("?");
+        match args["path"].as_str() {
+            Some(path) => format!("skill_view {name} {path}"),
+            None => format!("skill_view {name}"),
+        }
+    }
+
+    async fn call(&self, args: Value) -> Result<String, ToolError> {
+        let name = str_arg(&args, "name")?;
+        let report = skills::discover(&self.roots);
+        let found = report.get(name).ok_or_else(|| {
+            failed(format!(
+                "no skill named {name:?}. Available: {}",
+                available(&report)
+            ))
+        })?;
+        if let Some(reason) = found.broken_reason() {
+            return Err(failed(format!(
+                "skill {name:?} is broken and cannot be loaded: {reason} ({})",
+                found.path.display()
+            )));
+        }
+        match args["path"].as_str() {
+            Some(path) => read_linked(found, path),
+            None => Ok(render_skill(found)),
+        }
+    }
+}
+
+fn render_skill(found: &Found) -> String {
+    let body = found.skill().map(|s| s.body.as_str()).unwrap_or_default();
+    let mut out = format!(
+        "# skill: {} ({}, {})\n\n{body}\n",
+        found.name,
+        found.source.label(),
+        found.dir.display()
+    );
+    let linked = skills::linked_files(&found.dir);
+    if !linked.is_empty() {
+        out.push_str("\nLinked files (read one with `skill_view` and `path`):\n");
+        for file in &linked {
+            out.push_str(&format!("- {file}\n"));
+        }
+    }
+    out
+}
+
+fn read_linked(found: &Found, path: &str) -> Result<String, ToolError> {
+    let refuse = |why: String| failed(format!("skill {:?}: refused {path:?}: {why}", found.name));
+    let resolved = skills::resolve_inside(&found.dir, path).map_err(refuse)?;
+    let meta = std::fs::metadata(&resolved).map_err(|e| {
+        let linked = skills::linked_files(&found.dir);
+        let hint = if linked.is_empty() {
+            "this skill links no files".to_string()
+        } else {
+            format!("it links: {}", linked.join(", "))
+        };
+        refuse(format!("cannot read it ({e}); {hint}"))
+    })?;
+    if !meta.is_file() {
+        return Err(refuse("it is not a regular file".into()));
+    }
+    let bytes = std::fs::read(&resolved).map_err(|e| refuse(format!("cannot read it: {e}")))?;
+    let text = String::from_utf8(bytes).map_err(|_| refuse("it is not UTF-8 text".into()))?;
+    Ok(format!("# skill: {} — {path}\n\n{text}", found.name))
+}
+
+/// `skill_manage`: create a skill, patch one, or write a file under its `references/`,
+/// `scripts/` or `templates/`.
+pub struct SkillManageTool {
+    roots: Vec<Root>,
+}
+
+impl SkillManageTool {
+    pub fn new(roots: Vec<Root>) -> Self {
+        Self { roots }
+    }
+
+    fn create(&self, args: &Value) -> Result<String, ToolError> {
+        let name = str_arg(args, "name")?;
+        let description = str_arg(args, "description")?;
+        let body = str_arg(args, "body")?;
+        validate_name(name)?;
+        if description.trim().is_empty() || description.contains(['\n', '\r']) {
+            return Err(invalid(
+                "`description` must be one non-empty line: it is what the skills index shows"
+                    .into(),
+            ));
+        }
+        if body.len() > MAX_WRITE_BYTES {
+            return Err(invalid(format!(
+                "`body` is {} bytes; the limit is {MAX_WRITE_BYTES}",
+                body.len()
+            )));
+        }
+        let root = skills::user_root(&self.roots).ok_or_else(|| {
+            failed("cannot create a skill: there is no user skills directory (is HOME set?)".into())
+        })?;
+
+        let report = skills::discover(&self.roots);
+        if let Some(existing) = report.found.iter().find(|f| f.name == name) {
+            return Err(failed(format!(
+                "a skill named {name:?} already exists at {} ({}); `create` never overwrites. \
+Use `patch` to change it, or choose another name",
+                existing.path.display(),
+                existing.source.label()
+            )));
+        }
+
+        let text = format!(
+            "---\nname: {name}\ndescription: \"{}\"\n---\n\n{}\n",
+            description.replace('\\', "\\\\").replace('"', "\\\""),
+            body.trim()
+        );
+        // The text we are about to write has to load as the skill the caller described.
+        match skills::parse(&text) {
+            Ok(skill)
+                if skill.meta.name == name && skill.meta.description == description.trim() => {}
+            Ok(_) => {
+                return Err(invalid(
+                    "the description did not survive being written as frontmatter; simplify it"
+                        .into(),
+                ))
+            }
+            Err(reason) => return Err(invalid(format!("this would be a broken skill: {reason}"))),
+        }
+
+        let dir = root.dir.join(name);
+        std::fs::create_dir_all(&root.dir)
+            .map_err(|e| failed(format!("cannot create {}: {e}", root.dir.display())))?;
+        // `create_dir` fails when the directory exists, which makes the check above atomic: two
+        // creates of one name cannot both succeed.
+        std::fs::create_dir(&dir).map_err(|e| {
+            failed(format!(
+                "cannot create {}: {e} (a directory of that name may already exist)",
+                dir.display()
+            ))
+        })?;
+        let path = dir.join(SKILL_FILE);
+        let written = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .and_then(|mut f| f.write_all(text.as_bytes()));
+        if let Err(e) = written {
+            let _ = std::fs::remove_dir(&dir);
+            return Err(failed(format!("cannot write {}: {e}", path.display())));
+        }
+        Ok(format!(
+            "created skill {name:?} ({}) at {}\nIt is loadable now with `skill_view`; the skills index in the prompt picks it up next session.",
+            root.source.label(),
+            path.display()
+        ))
+    }
+
+    fn patch(&self, args: &Value) -> Result<String, ToolError> {
+        let name = str_arg(args, "name")?;
+        let old = str_arg(args, "old")?;
+        let new = args["new"].as_str().unwrap_or("");
+        let rel = args["path"].as_str().unwrap_or(SKILL_FILE);
+        if old.is_empty() {
+            return Err(invalid("`old` must not be empty".into()));
+        }
+        let (found, target) = self.writable(name, rel)?;
+        let current = std::fs::read(&target)
+            .map_err(|e| failed(format!("cannot read {}: {e}", target.display())))?;
+        let current = String::from_utf8(current)
+            .map_err(|_| failed(format!("{} is not UTF-8 text", target.display())))?;
+        match current.matches(old).count() {
+            1 => {}
+            0 => {
+                return Err(failed(format!(
+                    "`old` does not occur in {} (skill {name:?}); view it with `skill_view` and copy the text exactly",
+                    target.display()
+                )))
+            }
+            n => {
+                return Err(failed(format!(
+                    "`old` occurs {n} times in {} (skill {name:?}); include more surrounding text so it matches once",
+                    target.display()
+                )))
+            }
+        }
+        let updated = current.replacen(old, new, 1);
+        if rel == SKILL_FILE {
+            match skills::parse(&updated) {
+                Err(reason) if found.skill().is_some() => {
+                    return Err(failed(format!(
+                    "refused: this patch would break skill {name:?}: {reason}. Nothing was written"
+                )))
+                }
+                Ok(skill) if skill.meta.name != found.name => {
+                    return Err(failed(format!(
+                    "refused: this patch would rename skill {name:?} to {:?}. Nothing was written",
+                    skill.meta.name
+                )))
+                }
+                _ => {}
+            }
+        }
+        replace_file(&target, &updated)?;
+        Ok(format!(
+            "patched {rel} of skill {name:?}: wrote {}",
+            target.display()
+        ))
+    }
+
+    fn write_file(&self, args: &Value) -> Result<String, ToolError> {
+        let name = str_arg(args, "name")?;
+        let rel = str_arg(args, "path")?;
+        let content = str_arg(args, "content")?;
+        if content.len() > MAX_WRITE_BYTES {
+            return Err(invalid(format!(
+                "`content` is {} bytes; the limit is {MAX_WRITE_BYTES}",
+                content.len()
+            )));
+        }
+        let (found, target) = self.writable(name, rel)?;
+        if rel == SKILL_FILE {
+            return Err(invalid(
+                "use `patch` to change SKILL.md; `write_file` is for references/, scripts/ and templates/".into(),
+            ));
+        }
+        let existed = match std::fs::symlink_metadata(&target) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(failed(format!(
+                    "skill {:?}: refused {rel:?}: it is a symlink, and a write through one could land outside the skill",
+                    found.name
+                )))
+            }
+            Ok(meta) if meta.is_dir() => {
+                return Err(failed(format!(
+                    "skill {:?}: refused {rel:?}: it is a directory",
+                    found.name
+                )))
+            }
+            Ok(_) => true,
+            Err(_) => false,
+        };
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| failed(format!("cannot create {}: {e}", parent.display())))?;
+        }
+        replace_file(&target, content)?;
+        Ok(format!(
+            "{} {rel} of skill {name:?} ({} bytes): wrote {}",
+            if existed { "replaced" } else { "created" },
+            content.len(),
+            target.display()
+        ))
+    }
+
+    /// The skill `name` and the file `rel` inside it, if both may be written: the skill must
+    /// exist and not belong to a plugin, and the file must be `SKILL.md` or sit under one of
+    /// the supporting directories.
+    fn writable(&self, name: &str, rel: &str) -> Result<(Found, PathBuf), ToolError> {
+        let report = skills::discover(&self.roots);
+        let found = report.get(name).ok_or_else(|| {
+            failed(format!(
+                "no skill named {name:?}. Available: {}. Use `create` to make one",
+                available(&report)
+            ))
+        })?;
+        if let Source::Plugin(plugin) = &found.source {
+            return Err(failed(format!(
+                "skill {name:?} belongs to plugin {plugin:?} ({}); a plugin's files are not edited from here",
+                found.dir.display()
+            )));
+        }
+        let refuse = |why: &str| failed(format!("skill {name:?}: refused {rel:?}: {why}"));
+        let normalised = rel.replace('\\', "/");
+        let mut parts = normalised.split('/').filter(|p| !p.is_empty() && *p != ".");
+        let first = parts.next().unwrap_or("");
+        let rest = parts.count();
+        let allowed =
+            (first == SKILL_FILE && rest == 0) || (SUPPORT_DIRS.contains(&first) && rest >= 1);
+        if !allowed {
+            return Err(refuse(
+                "only SKILL.md and files under references/, scripts/ and templates/ can be written",
+            ));
+        }
+        let target = skills::resolve_inside(&found.dir, rel).map_err(|why| refuse(&why))?;
+        Ok((found.clone(), target))
+    }
+}
+
+#[async_trait]
+impl Tool for SkillManageTool {
+    fn name(&self) -> &str {
+        "skill_manage"
+    }
+
+    fn description(&self) -> &str {
+        "Save or improve a skill — a reusable procedure for a kind of task. `create` makes a new \
+skill (name, description, body); it refuses a name that exists. `patch` replaces one exact \
+occurrence of `old` with `new` in SKILL.md or in a supporting file. `write_file` writes a file \
+under the skill's references/, scripts/ or templates/. Each reports the path it wrote."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["create", "patch", "write_file"],
+                    "description": "create a new skill; patch text in an existing one; or write a supporting file"
+                },
+                "name": {
+                    "type": "string",
+                    "description": "The skill's name: letters, digits, `-` and `_`"
+                },
+                "description": {
+                    "type": "string",
+                    "description": "For create: one line saying what the skill is for and when to use it"
+                },
+                "body": {
+                    "type": "string",
+                    "description": "For create: the instructions, in Markdown"
+                },
+                "old": {
+                    "type": "string",
+                    "description": "For patch: the exact text to replace; it must occur once"
+                },
+                "new": {
+                    "type": "string",
+                    "description": "For patch: the replacement (omit to delete `old`)"
+                },
+                "path": {
+                    "type": "string",
+                    "description": "For patch: the file to change (default SKILL.md). For write_file: where to write, under references/, scripts/ or templates/"
+                },
+                "content": {
+                    "type": "string",
+                    "description": "For write_file: the file's whole content"
+                }
+            },
+            "required": ["action", "name"]
+        })
+    }
+
+    fn describe_call(&self, args: &Value) -> String {
+        let action = args["action"].as_str().unwrap_or("?");
+        let name = args["name"].as_str().unwrap_or("?");
+        let short =
+            |key: &str| -> String { args[key].as_str().unwrap_or("").chars().take(60).collect() };
+        match action {
+            "create" => {
+                let at = skills::user_root(&self.roots)
+                    .map(|r| r.dir.join(name).join(SKILL_FILE).display().to_string())
+                    .unwrap_or_else(|| "?".into());
+                format!(
+                    "skill_manage create {name} at {at} ({:?}, {} chars of body)",
+                    short("description"),
+                    args["body"].as_str().unwrap_or("").chars().count()
+                )
+            }
+            "patch" => format!(
+                "skill_manage patch {name} {}: {:?} -> {:?}",
+                args["path"].as_str().unwrap_or(SKILL_FILE),
+                short("old"),
+                short("new")
+            ),
+            "write_file" => format!(
+                "skill_manage write_file {name} {} ({} bytes)",
+                args["path"].as_str().unwrap_or("?"),
+                args["content"].as_str().unwrap_or("").len()
+            ),
+            _ => format!("skill_manage {action} {name}"),
+        }
+    }
+
+    async fn call(&self, args: Value) -> Result<String, ToolError> {
+        match str_arg(&args, "action")? {
+            "create" => self.create(&args),
+            "patch" => self.patch(&args),
+            "write_file" => self.write_file(&args),
+            other => Err(invalid(format!(
+                "unknown action {other:?}: use create, patch or write_file"
+            ))),
+        }
+    }
+}
+
+fn validate_name(name: &str) -> Result<(), ToolError> {
+    let ok = !name.is_empty()
+        && name.chars().count() <= MAX_NAME_CHARS
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if ok {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "{name:?} is not a usable skill name: use 1 to {MAX_NAME_CHARS} letters, digits, `-` or `_`"
+        )))
+    }
+}
+
+/// Write `content` beside `path` and rename it over, so a reader sees the old file or the new
+/// one and a crash leaves no half-written `SKILL.md`.
+fn replace_file(path: &Path, content: &str) -> Result<(), ToolError> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".tmp{}", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, content)
+        .and_then(|_| std::fs::rename(&tmp, path))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            failed(format!("cannot write {}: {e}", path.display()))
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn root(dir: &Path) -> Vec<Root> {
+        vec![Root {
+            source: Source::Shared,
+            dir: dir.join("skills"),
+        }]
+    }
+
+    fn write(path: &Path, body: &str) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, body).unwrap();
+    }
+
+    fn backup(dir: &Path) {
+        let skill = dir.join("skills/backup");
+        write(
+            &skill.join("SKILL.md"),
+            "---\nname: backup\ndescription: back things up\n---\nRun the script.\n",
+        );
+        write(&skill.join("references/layout.md"), "the layout");
+        write(&skill.join("scripts/backup.sh"), "echo hi");
+    }
+
+    fn err(result: Result<String, ToolError>) -> String {
+        result.unwrap_err().to_string()
+    }
+
+    #[tokio::test]
+    async fn viewing_a_skill_returns_its_body_and_lists_the_files_it_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        backup(tmp.path());
+        let out = SkillViewTool::new(root(tmp.path()))
+            .call(json!({"name": "backup"}))
+            .await
+            .unwrap();
+        assert!(out.contains("Run the script."), "{out}");
+        assert!(
+            !out.contains("description:"),
+            "the frontmatter is not the body: {out}"
+        );
+        assert!(out.contains("- references/layout.md"), "{out}");
+        assert!(out.contains("- scripts/backup.sh"), "{out}");
+    }
+
+    #[tokio::test]
+    async fn a_linked_file_is_readable_and_parent_traversal_is_refused_naming_the_skill() {
+        let tmp = tempfile::tempdir().unwrap();
+        backup(tmp.path());
+        write(&tmp.path().join("secret.txt"), "not yours");
+        let tool = SkillViewTool::new(root(tmp.path()));
+
+        let out = tool
+            .call(json!({"name": "backup", "path": "references/layout.md"}))
+            .await
+            .unwrap();
+        assert!(out.contains("the layout"), "{out}");
+
+        for path in ["../../secret.txt", "references/../../../secret.txt"] {
+            let message = err(tool.call(json!({"name": "backup", "path": path})).await);
+            assert!(message.contains("backup"), "names the skill: {message}");
+            assert!(message.contains("`..`"), "gives the reason: {message}");
+        }
+        let message = err(tool
+            .call(json!({"name": "backup", "path": "/etc/passwd"}))
+            .await);
+        assert!(message.contains("absolute"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_symlink_that_leaves_the_skill_directory_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        backup(tmp.path());
+        let outside = tmp.path().join("outside");
+        write(&outside.join("loot.txt"), "loot");
+        let skill = tmp.path().join("skills/backup");
+        std::os::unix::fs::symlink(&outside, skill.join("references/out")).unwrap();
+        std::os::unix::fs::symlink(outside.join("loot.txt"), skill.join("references/loot"))
+            .unwrap();
+
+        let tool = SkillViewTool::new(root(tmp.path()));
+        for path in ["references/out/loot.txt", "references/loot"] {
+            let message = err(tool.call(json!({"name": "backup", "path": path})).await);
+            assert!(
+                message.contains("outside the skill's directory"),
+                "{message}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unknown_skill_lists_what_exists_and_a_broken_one_says_why() {
+        let tmp = tempfile::tempdir().unwrap();
+        backup(tmp.path());
+        write(
+            &tmp.path().join("skills/bad/SKILL.md"),
+            "---\ndescription: x\n---\nbody\n",
+        );
+        let tool = SkillViewTool::new(root(tmp.path()));
+
+        let message = err(tool.call(json!({"name": "nope"})).await);
+        assert!(message.contains("Available: backup"), "{message}");
+
+        let message = err(tool.call(json!({"name": "bad"})).await);
+        assert!(
+            message.contains("broken") && message.contains("name"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn creating_a_skill_writes_a_loadable_file_and_reports_the_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manage = SkillManageTool::new(root(tmp.path()));
+        let out = manage
+            .call(json!({
+                "action": "create", "name": "greet",
+                "description": "say \"hello\": nicely",
+                "body": "1. Say hello."
+            }))
+            .await
+            .unwrap();
+        let path = tmp.path().join("skills/greet/SKILL.md");
+        assert!(out.contains(&path.display().to_string()), "{out}");
+
+        let seen = SkillViewTool::new(root(tmp.path()))
+            .call(json!({"name": "greet"}))
+            .await
+            .unwrap();
+        assert!(seen.contains("1. Say hello."), "{seen}");
+        let skill = skills::parse(&std::fs::read_to_string(path).unwrap()).unwrap();
+        assert_eq!(skill.meta.description, "say \"hello\": nicely");
+    }
+
+    #[tokio::test]
+    async fn creating_a_skill_refuses_an_existing_name_and_leaves_it_untouched() {
+        let tmp = tempfile::tempdir().unwrap();
+        backup(tmp.path());
+        let manage = SkillManageTool::new(root(tmp.path()));
+        let message = err(manage
+            .call(json!({
+                "action": "create", "name": "backup",
+                "description": "x", "body": "replacement"
+            }))
+            .await);
+        assert!(message.contains("already exists"), "{message}");
+        assert!(
+            message.contains("skills/backup/SKILL.md"),
+            "names the path: {message}"
+        );
+        let kept = std::fs::read_to_string(tmp.path().join("skills/backup/SKILL.md")).unwrap();
+        assert!(kept.contains("Run the script."), "{kept}");
+    }
+
+    #[tokio::test]
+    async fn a_broken_skill_still_blocks_a_create_of_its_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(&tmp.path().join("skills/bad/SKILL.md"), "---\nname: bad\n");
+        let manage = SkillManageTool::new(root(tmp.path()));
+        let message = err(manage
+            .call(json!({"action": "create", "name": "bad", "description": "x", "body": "b"}))
+            .await);
+        assert!(message.contains("already exists"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn create_rejects_names_that_could_leave_the_skills_directory_and_multiline_descriptions()
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let manage = SkillManageTool::new(root(tmp.path()));
+        for name in ["../evil", "a/b", "", "has space"] {
+            let result = manage
+                .call(json!({"action": "create", "name": name, "description": "d", "body": "b"}))
+                .await;
+            assert!(matches!(result, Err(ToolError::InvalidArgs(_))), "{name:?}");
+        }
+        let result = manage
+            .call(json!({"action": "create", "name": "ok", "description": "a\nb", "body": "b"}))
+            .await;
+        assert!(matches!(result, Err(ToolError::InvalidArgs(_))));
+        let result = manage
+            .call(json!({"action": "create", "name": "ok", "description": "d", "body": "  "}))
+            .await;
+        assert!(result.is_err(), "an empty body would be a broken skill");
+        assert!(!tmp.path().join("skills").exists() || !tmp.path().join("skills/ok").exists());
+    }
+
+    #[tokio::test]
+    async fn patching_replaces_exactly_one_occurrence_and_refuses_zero_or_many() {
+        let tmp = tempfile::tempdir().unwrap();
+        backup(tmp.path());
+        write(
+            &tmp.path().join("skills/backup/references/layout.md"),
+            "a b a",
+        );
+        let manage = SkillManageTool::new(root(tmp.path()));
+
+        let out = manage
+            .call(json!({"action": "patch", "name": "backup", "old": "Run the script.", "new": "Run it twice."}))
+            .await
+            .unwrap();
+        assert!(out.contains("skills/backup/SKILL.md"), "{out}");
+        let text = std::fs::read_to_string(tmp.path().join("skills/backup/SKILL.md")).unwrap();
+        assert!(text.contains("Run it twice."), "{text}");
+
+        let message = err(manage
+            .call(json!({"action": "patch", "name": "backup", "path": "references/layout.md", "old": "a", "new": "z"}))
+            .await);
+        assert!(message.contains("occurs 2 times"), "{message}");
+        let message = err(manage
+            .call(json!({"action": "patch", "name": "backup", "old": "absent", "new": "z"}))
+            .await);
+        assert!(message.contains("does not occur"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn a_patch_that_would_break_or_rename_the_skill_is_refused_and_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        backup(tmp.path());
+        let manage = SkillManageTool::new(root(tmp.path()));
+        let before = std::fs::read_to_string(tmp.path().join("skills/backup/SKILL.md")).unwrap();
+
+        let message = err(manage
+            .call(json!({"action": "patch", "name": "backup", "old": "name: backup\n", "new": ""}))
+            .await);
+        assert!(message.contains("would break"), "{message}");
+        let message = err(manage
+            .call(json!({"action": "patch", "name": "backup", "old": "name: backup", "new": "name: other"}))
+            .await);
+        assert!(message.contains("rename"), "{message}");
+
+        let after = std::fs::read_to_string(tmp.path().join("skills/backup/SKILL.md")).unwrap();
+        assert_eq!(before, after);
+    }
+
+    #[tokio::test]
+    async fn writing_a_supporting_file_stays_inside_the_three_directories_and_the_skill() {
+        let tmp = tempfile::tempdir().unwrap();
+        backup(tmp.path());
+        let manage = SkillManageTool::new(root(tmp.path()));
+
+        let out = manage
+            .call(json!({"action": "write_file", "name": "backup", "path": "scripts/new.sh", "content": "echo new"}))
+            .await
+            .unwrap();
+        assert!(
+            out.contains("created") && out.contains("scripts/new.sh"),
+            "{out}"
+        );
+        let out = manage
+            .call(json!({"action": "write_file", "name": "backup", "path": "scripts/new.sh", "content": "echo newer"}))
+            .await
+            .unwrap();
+        assert!(out.contains("replaced"), "{out}");
+
+        for path in [
+            "../x.md",
+            "notes.md",
+            "SKILL.md",
+            "/tmp/x",
+            "scripts/../../x",
+        ] {
+            let result = manage
+                .call(
+                    json!({"action": "write_file", "name": "backup", "path": path, "content": "x"}),
+                )
+                .await;
+            assert!(result.is_err(), "{path} should be refused");
+        }
+
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, tmp.path().join("skills/backup/templates")).unwrap();
+        let message = err(manage
+            .call(json!({"action": "write_file", "name": "backup", "path": "templates/x", "content": "x"}))
+            .await);
+        assert!(
+            message.contains("outside the skill's directory"),
+            "{message}"
+        );
+        assert!(!outside.join("x").exists());
+    }
+
+    #[tokio::test]
+    async fn a_plugins_skill_cannot_be_edited_from_here() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            &tmp.path().join("plug/skills/p/SKILL.md"),
+            "---\nname: p\n---\nbody\n",
+        );
+        let roots = vec![
+            Root {
+                source: Source::Shared,
+                dir: tmp.path().join("skills"),
+            },
+            Root {
+                source: Source::Plugin("plug".into()),
+                dir: tmp.path().join("plug/skills"),
+            },
+        ];
+        let message = err(SkillManageTool::new(roots)
+            .call(json!({"action": "patch", "name": "p", "old": "body", "new": "x"}))
+            .await);
+        assert!(message.contains("plugin"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn with_a_profile_a_new_skill_goes_to_the_profile_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let roots = vec![
+            Root {
+                source: Source::Shared,
+                dir: tmp.path().join("skills"),
+            },
+            Root {
+                source: Source::Profile("work".into()),
+                dir: tmp.path().join("profiles/work/skills"),
+            },
+            Root {
+                source: Source::Workspace,
+                dir: tmp.path().join("ws/.eclipse/skills"),
+            },
+        ];
+        let out = SkillManageTool::new(roots)
+            .call(json!({"action": "create", "name": "n", "description": "d", "body": "b"}))
+            .await
+            .unwrap();
+        assert!(out.contains("profiles/work/skills/n/SKILL.md"), "{out}");
+    }
+
+    #[test]
+    fn the_approval_prompt_says_where_a_create_will_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manage = SkillManageTool::new(root(tmp.path()));
+        let line = manage.describe_call(&json!({
+            "action": "create", "name": "greet", "description": "d", "body": "abc"
+        }));
+        assert!(
+            line.contains(
+                &tmp.path()
+                    .join("skills/greet/SKILL.md")
+                    .display()
+                    .to_string()
+            ),
+            "{line}"
+        );
+    }
+}

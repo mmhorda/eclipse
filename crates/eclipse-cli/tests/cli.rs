@@ -126,7 +126,21 @@ fn run_prints_streamed_reply_incrementally() {
         let (mut s, _) = listener.accept().unwrap();
         let mut req = Vec::new();
         let mut chunk = [0u8; 4096];
-        while !String::from_utf8_lossy(&req).contains("\"stream\":true") {
+        // Read the whole request, not just up to the flag: a request larger than one read left
+        // unread bytes behind, and closing over them resets the connection.
+        loop {
+            let text = String::from_utf8_lossy(&req).into_owned();
+            if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                let want: usize = head
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|l| l.strip_prefix("content-length:").map(str::to_string))
+                    .and_then(|v| v.trim().parse().ok())
+                    .unwrap_or(0);
+                if body.len() >= want && text.contains("\"stream\":true") {
+                    break;
+                }
+            }
             let n = s.read(&mut chunk).unwrap();
             assert!(n > 0, "client closed before sending a streaming request");
             req.extend_from_slice(&chunk[..n]);
@@ -1759,21 +1773,23 @@ fn tools_list_shows_policy_provenance_and_whether_the_model_is_offered_a_tool() 
 
     // Every built-in is there, with the policy the defaults give it.
     for row in [
-        "read_file   allow   builtin",
-        "write_file  ask     builtin",
-        "fetch       ask     builtin",
-        "memory      allow   builtin",
+        "read_file     allow   builtin",
+        "write_file    ask     builtin",
+        "fetch         ask     builtin",
+        "memory        allow   builtin",
+        "skill_view    allow   builtin",
+        "skill_manage  ask     builtin",
     ] {
         assert!(listed.contains(row), "{row} missing from:\n{listed}");
     }
     // A plugin's tool says which plugin.
     assert!(
-        listed.contains("greet       allow   plugin:greeter"),
+        listed.contains("greet         allow   plugin:greeter"),
         "{listed}"
     );
     // Disabled is not the same as denied, and the listing says which.
     assert!(listed.contains("no (disabled)"), "{listed}");
-    assert!(listed.contains("5 offered to the model"), "{listed}");
+    assert!(listed.contains("7 offered to the model"), "{listed}");
 
     // --json is the same facts, machine-readable.
     let out = run(home.path(), &["tools", "list", "--json"]);

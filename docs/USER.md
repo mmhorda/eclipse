@@ -514,6 +514,26 @@ never closes, an empty body, a file that is not UTF-8, or a `SKILL.md` that is a
 it appears in `eclipse skills list` marked `BROKEN` with the reason and the path. The agent's
 startup prints the same reasons on stderr.
 
+**What the agent can do with skills.** Two tools:
+
+- `skill_view` (`allow`) loads a skill's instructions and lists the files it links, or reads
+  one of those files when given a `path`. It only reads inside that skill's own directory:
+  `..`, absolute paths and symlinks that lead out are refused, with the skill named and the
+  reason. It is `allow` because it reads a file the agent was pointed at by its own prompt.
+- `skill_manage` (`ask`) writes the skills directory, so each call is a prompt that says
+  where it will write. `create` takes a name, a one-line description and a body, and refuses a
+  name that already exists (even a broken one) rather than overwrite it. `patch` replaces one
+  exact occurrence of some text in `SKILL.md` or in a supporting file, and refuses when the
+  text is absent, appears more than once, or the result would be a broken skill. `write_file`
+  writes a file under `references/`, `scripts/` or `templates/`. Each reports the path it wrote.
+  New skills go in the profile's `skills/` directory when a profile is in effect, otherwise in
+  the shared one. Skills that live in the workspace or in a plugin can be patched only if they
+  are yours: a plugin's files are refused. A skill created mid-session can be loaded at once;
+  it joins the prompt index next session.
+
+Skills provide knowledge, not tools: a skill cannot register a tool of its own, and `requires`
+only describes what the skill expects the agent to have.
+
 ## `eclipse run`
 
 ```sh
@@ -615,6 +635,8 @@ The model can call:
 | `write_file` | `ask` | Create or overwrite a file inside the workspace (creates parent directories; no size limit on the content). |
 | `shell` | `ask` | Run a command in the workspace root with a timeout and output cap. |
 | `fetch` | `ask` | HTTP(S) GET with SSRF checks; HTML is converted to approximate plain text unless raw is requested. |
+| `skill_view` | `allow` | Load a skill by name, or one file it links (see [Skills](#skills)). |
+| `skill_manage` | `ask` | Create a skill, patch one, or write a file under its `references/`, `scripts/` or `templates/`. |
 
 Policies: `deny` hides the tool from the model and refuses to run it; `ask` runs it
 only if the front-end approver says yes; `allow` runs it without asking.
