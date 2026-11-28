@@ -8,7 +8,7 @@ milestone below carries the design decisions already made so they are not re-lit
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
 - **Status:** 0.1.0, alpha. Core loop, CLI, dashboard, sessions, streaming, cancellation,
   approvals, plugins, profiles, provider wire profiles all work and are tested.
-  577 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
+  637 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (public, Apache-2.0).
 - **Read next:** [docs/USER.md](USER.md) for how it behaves today,
   [docs/TECHNICAL.md](TECHNICAL.md) for how it is built, [docs/RIG-STUDY.md](RIG-STUDY.md)
@@ -46,7 +46,7 @@ product around it). Order matters: M9 is the extension point every later milesto
 | **M9** | Hook surface + per-turn request patch | **done** (`975318d`) — surface in, no hooks shipped on purpose; M9b leftovers are listed under the section | L |
 | **M11** | Per-run budget + tool concurrency | **done** — `run --max-iterations`, the web body field, and `[tools] concurrency`; see the section | S–M |
 | **M10** | Provider options + error taxonomy | **done** (`32009f9`) — `ProviderFailure` with status/body/request id/hint, a policy that retries what never got an answer and repeats a cut stream once, and typed `top_p`/`seed`/`stop`/`reasoning_effort`/`parallel_tool_calls`/`tool_choice` | M |
-| **M12** | Model routes, fallback, aux tasks, subagents | local-first/degrade-on-failure cannot be written down today; this is Max's real runtime shape, and the aux slot for housekeeping already exists | L |
+| **M12** | Model routes, fallback, aux tasks, subagents (slice 1 done) | local-first/degrade-on-failure cannot be written down today; this is Max's real runtime shape, and the aux slot for housekeeping already exists | L |
 | **M14** | Streaming + tracing + cassette | reasoning and tool-argument deltas, spans you can ship, record/replay for the loop | M |
 | **M13** | Durable runs, out-of-process approvals | approval that survives a restart; scoped to pending calls, not a second state machine | L |
 | **M15** | Structured output (`prompt_typed`) | typed extraction and machine-checkable replies; smallest of the seven | S–M |
@@ -56,17 +56,18 @@ Recommended order is the table order. M10 can swap with M11 if a provider is fla
 M1 → M2 → M4 is the spine: config decides where the files live, M2 defines what goes into
 the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved.
 
-## Now — M1, M2, M3, M4, M5, M9, M10, M11 and M16 landed; next is M12
+## Now — M1, M2, M3, M4, M5, M9, M10, M11 and M16 landed; M12 is in progress (slice 1 of 3 done)
 
 **State:** M1, M2, M3, M4, M5, M9, M10, M11 and M16 are done. `.env`, precedence and redaction, `[cli]`,
 `[web]`, the hook surface and the context files are all in, and every one of them drives
-something real; 577 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
+something real; 637 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
 with M2, which is what it was waiting for.
 
 Next, in this order:
 
-1. **M12 — model routes, fallback, aux tasks, subagents.** The aux slot for housekeeping
-   already exists, and local-first with degrade-on-failure cannot be written down today.
+1. **M12 — model routes, fallback, aux tasks, subagents.** Slice 1 (routes and fallback)
+   has landed; see `## M12 state — slice 1`. Slices 2 (aux tasks) and 3 (subagents) are next.
+   The aux slot for housekeeping already exists.
    Then **M18** (upgrade) — M17 (resume) is done — small, felt daily, and it needs nothing that
    is not already in place. M5 is done; its section says what it left for later.
 2. **M9b — make the hooks reachable.** A `[hooks]` table naming shipped hooks
@@ -1061,6 +1062,66 @@ summary request goes to the `aux` route (visible in the server's log) while the 
 the default; a subagent's answer arrives as a tool result with its own usage reported
 separately.
 
+## M12 state — slice 1
+
+Slice 1 is routes and fallback. Slices 2 and 3 have not been started and have no stubs in the
+tree.
+
+**What landed.** `[[provider.route]]` (a full `ProviderConfig` plus a `name`, no inheritance),
+`[provider]` as the route `default`, `[provider] fallback = [...]`, load-time validation naming
+the route or key at fault, `run --route NAME` and `ECLIPSE_ROUTE`, and `Router` (`router.rs`), a
+`ChatProvider` over the chain, so `RunCtx.provider` is still one `&dyn ChatProvider` and the
+loop is untouched. Readouts: `route: local → big (timeout)` after a run that hopped (stderr,
+nothing when it did not), the chain and per-route models in `/status` and the TUI panel, the
+last hop after a run, `config show` with the route table (keys redacted as `[provider]` is),
+and `eclipse models` asking the selected route. The done-when tests are
+`the_run_falls_back_to_the_next_route_when_the_first_server_is_down` and
+`a_pinned_route_fails_instead_of_falling_back` (`tests/routes.rs`). 637 tests now, up from 577.
+
+**Decisions (do not re-litigate).**
+
+- **No inheritance between routes.** A missing `base_url` or `model` is a load error.
+- **`[provider]` counts as present when it differs from the defaults** in anything but
+  `route` / `fallback`. Without it, `fallback` must name at least one route.
+- **Pinning means pinned.** `--route` or `ECLIPSE_ROUTE` (flag wins) builds a one-route chain
+  with no router; the failure names the route. Pinning `default` is allowed. An unknown name
+  lists the routes that exist, and since the pin is read at config load it errors every command
+  that loads the config, `config show` included.
+- **What hops.** Only a failure `is_retryable()` calls transient (transport, timeout, 408, 429,
+  5xx, a truncated reply). A 401, a refused option or any other 400 fails the run and names the
+  route. One attempt per route per run, in chain order; the route that answered is reused for
+  the rest of the run.
+- **Each route keeps its own retries first.** A route's `max_retries` backoff runs before the
+  router hops, so a dead server with the default of 3 retries costs about 14 s before the hop.
+  Set `max_retries = 0` on a route you expect to be down.
+- **Streaming: no hop once text has been shown.** A fallback after deltas have reached the
+  caller would print the answer twice, so the turn fails (`text already shown, turn not
+  replayed`) and names the route. A failure before any text hops normally. M10's rule is
+  unchanged inside a route: a cut stream is retried once, in the same route, only if nothing
+  was shown.
+- **Hops travel on `RunResult.hops`**, not a new `AgentEvent`, to leave the exhaustive matches in
+  the UIs alone. On failure the trail is part of the error text.
+- **`eclipse models` unpinned asks the first route of the chain** and does not hop, so it
+  cannot list a server the run will not try first. It fails if that route is down; pin another
+  with `--route`.
+- **`--model` and `/model` apply to the selected (first) route only.** The context budget,
+  the summarise setting and the aux slot also come from it.
+- **A hop to a route with a smaller context** can get a 400, which fails the run naming that
+  route. Budgeting per route is not attempted.
+
+**Not built, deliberately.**
+
+- **A per-turn model-selection hook.** The plan's item 1 wants a `LoopHook::on_model_select`
+  equivalent. `hooks.rs` has six events and none of them selects a model, and `RunCtx` holds one
+  provider for the whole run. Choosing a route per turn needs the loop to re-resolve a provider
+  between turns. That is a change to the loop's core, not a config key, so it is deferred
+  deliberately. The done-when for this slice does not depend on it.
+- **Aux tasks** (slice 2) and **subagents** (slice 3). One wart for slice 2: the aux slot stays
+  on the selected route with no fallback, so a dead local route spends its backoff before a
+  summary request fails over to the plain trim note.
+- **The dashboard.** It uses the chain transparently and shows the first route's model name,
+  but does not show hops or the chain. Not required in this slice.
+
 ## M13 — Durable runs and out-of-process approvals
 
 **Today:** the approval gate is an in-process `Approver` trait; if the CLI dies while a
@@ -1160,7 +1221,7 @@ exactly once and is visible in the readout.
 ```sh
 cd /mnt/sandbox/projects/rust-agent
 git pull                              # repo: github.com/mmhorda/eclipse
-CARGO_NET_OFFLINE=1 ./verify.sh      # 577 tests, fmt + clippy, must be green
+CARGO_NET_OFFLINE=1 ./verify.sh      # 637 tests, fmt + clippy, must be green
 ./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why
 ```
 
