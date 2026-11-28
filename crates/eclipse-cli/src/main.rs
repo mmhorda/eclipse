@@ -604,13 +604,14 @@ async fn repl(
     // One set for the whole session: "allow shell for this session" has to survive the turn
     // that answered it, or the menu is a longer way of typing `y`.
     let session_allows = SessionAllows::new();
-    let mut status = build_status(&agent, cfg);
+    let budget = resolved_budget_tokens(&agent, cfg).await;
+    let mut status = build_status(&agent, cfg, budget);
     status.session = session.clone();
     // The panel and the readout are for a person at a terminal; a pipe gets only the reply.
     print!(
         "{}",
         if out.tty {
-            build_panel(&agent, cfg).render(&out)
+            build_panel(&agent, cfg, budget).render(&out)
         } else {
             String::new()
         }
@@ -694,8 +695,30 @@ fn load_config(cli: &Cli) -> Result<Config> {
     Ok(cfg)
 }
 
+/// The budget to display: what the config set, else what the endpoint advertised (the
+/// endpoint's own max context — never invented), else `0` = "no budget".
+/// The probe is one best-effort request, capped at 2 s, and never fails the startup.
+async fn resolved_budget_tokens(agent: &Agent, cfg: &Config) -> usize {
+    let configured = agent.context_budget();
+    if configured > 0 {
+        return configured;
+    }
+    let routes = agent.route_infos();
+    let endpoint = routes
+        .first()
+        .map(|r| r.endpoint.clone())
+        .unwrap_or_else(|| cfg.provider.base_url.clone());
+    eclipse_core::provider::advertised_context_window(
+        &endpoint,
+        cfg.provider.api_key.as_deref(),
+        std::time::Duration::from_secs(2),
+    )
+    .await
+    .unwrap_or(0)
+}
+
 /// What the banner and the status line need, read from the config this run loaded.
-fn build_status(agent: &Agent, cfg: &Config) -> status::Status {
+fn build_status(agent: &Agent, cfg: &Config, budget: usize) -> status::Status {
     let routes = agent.route_infos();
     // The selected route, which is `[provider]` unless `--route` or a fallback chain says
     // otherwise; `[provider]` itself may be empty.
@@ -706,7 +729,7 @@ fn build_status(agent: &Agent, cfg: &Config) -> status::Status {
     let mut s = status::Status::new(
         &model,
         &endpoint_short(&endpoint),
-        agent.context_budget(),
+        budget,
         cfg.workspace_root(&process_env).display().to_string(),
     );
     s.profile = cfg.profile.clone();
@@ -729,7 +752,7 @@ fn endpoint_short(url: &str) -> String {
         .to_string()
 }
 
-fn build_panel(agent: &Agent, cfg: &Config) -> status::Panel {
+fn build_panel(agent: &Agent, cfg: &Config, budget: usize) -> status::Panel {
     let plugins = agent.plugins();
     let routes = agent.route_infos();
     let (model, endpoint) = match routes.first() {
@@ -746,7 +769,7 @@ fn build_panel(agent: &Agent, cfg: &Config) -> status::Panel {
         profile: cfg.profile.clone(),
         workspace: cfg.workspace_root(&process_env).display().to_string(),
         session: None,
-        budget: agent.context_budget(),
+        budget,
         max_iterations: agent.max_iterations(),
         concurrency: agent.tool_concurrency(),
         stream: agent
@@ -1915,7 +1938,8 @@ async fn real_main() -> Result<()> {
                     }
                     // One-shot stays pipeable: the readout is stderr, and only on a TTY.
                     if !samples.is_empty() && Style::for_stderr().color {
-                        let mut st = build_status(&agent, &cfg);
+                        let budget = resolved_budget_tokens(&agent, &cfg).await;
+                        let mut st = build_status(&agent, &cfg, budget);
                         // Time the whole invocation, not the moment after it.
                         st.started = started;
                         for s in samples {
@@ -1985,7 +2009,8 @@ async fn real_main() -> Result<()> {
             // `--plain` gets the REPL, which is also what every test drives.
             let update_check = start_update_notice(&cfg, !tui_ok);
             if tui_ok {
-                let mut status = build_status(&agent, &cfg);
+                let budget = resolved_budget_tokens(&agent, &cfg).await;
+                let mut status = build_status(&agent, &cfg, budget);
                 status.session = cli.session.clone();
                 let handle = tokio::runtime::Handle::current();
                 // Built here, where the registry is in hand, so the opening pane lists exactly

@@ -903,6 +903,68 @@ pub async fn list_models(
     Ok(out)
 }
 
+/// Read the context window the endpoint advertises, in one of the dialects it may speak.
+/// Returns `None` on any failure and never fabricates a number: callers fall back to their
+/// own budget, then to "no budget".
+///
+/// Two dialects:
+/// - llama.cpp's `/props` — `default_generation_settings.n_ctx`, the server's own max context.
+///   The base URL may carry a trailing `/v1`; the props endpoint lives at the root.
+/// - OpenAI-ish `/models` entries carrying a context figure (`context_length`,
+///   `max_model_len`, `n_ctx`).
+pub async fn advertised_context_window(
+    base_url: &str,
+    api_key: Option<&str>,
+    timeout: std::time::Duration,
+) -> Option<usize> {
+    let base = base_url.trim_end_matches('/');
+    let root = base.strip_suffix("/v1").unwrap_or(base);
+    let client = reqwest::Client::builder().timeout(timeout).build().ok()?;
+
+    let mut props_req = client.get(format!("{root}/props"));
+    if let Some(key) = api_key {
+        props_req = props_req.bearer_auth(key);
+    }
+    if let Ok(resp) = props_req.send().await {
+        if resp.status().is_success() {
+            if let Ok(body) = resp.json::<serde_json::Value>().await {
+                if let Some(n) = body
+                    .pointer("/default_generation_settings/n_ctx")
+                    .and_then(|v| v.as_u64())
+                    .filter(|n| *n > 0)
+                {
+                    return Some(n as usize);
+                }
+            }
+        }
+    }
+
+    let mut models_req = client.get(format!("{base}/models"));
+    if let Some(key) = api_key {
+        models_req = models_req.bearer_auth(key);
+    }
+    if let Ok(resp) = models_req.send().await {
+        if resp.status().is_success() {
+            if let Ok(body) = resp.json::<serde_json::Value>().await {
+                if let Some(rows) = body.get("data").and_then(serde_json::Value::as_array) {
+                    for row in rows {
+                        for field in ["context_length", "max_model_len", "n_ctx"] {
+                            if let Some(n) = row
+                                .get(field)
+                                .and_then(serde_json::Value::as_u64)
+                                .filter(|n| *n > 0)
+                            {
+                                return Some(n as usize);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1669,6 +1731,54 @@ mod tests {
         let err = OpenAiProvider::new(&c).unwrap_err().to_string();
         assert!(err.contains("unknown provider profile"), "{err}");
         assert!(err.contains("llamacpp"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn context_window_prefers_llama_cpp_props() {
+        let (base, h) = serve_script(vec![
+            (
+                "200 OK",
+                "",
+                r#"{"default_generation_settings":{"n_ctx":327680}}"#,
+            ),
+            (
+                "200 OK",
+                "",
+                r#"{"data":[{"id":"m","context_length":131072}]}"#,
+            ),
+        ])
+        .await;
+        let got = advertised_context_window(&base, None, Duration::from_millis(400)).await;
+        assert_eq!(got, Some(327680));
+        h.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn context_window_falls_back_to_a_models_entry_with_a_context_figure() {
+        let (base, h) = serve_script(vec![
+            ("404 Not Found", "", r#"{"error":"no props"}"#),
+            (
+                "200 OK",
+                "",
+                r#"{"data":[{"id":"m","context_length":131072}]}"#,
+            ),
+        ])
+        .await;
+        let got = advertised_context_window(&base, None, Duration::from_millis(400)).await;
+        assert_eq!(got, Some(131072));
+        h.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn context_window_is_none_when_nothing_answers() {
+        let (base, h) = serve_script(vec![
+            ("404 Not Found", "", r#"{"error":"nope"}"#),
+            ("200 OK", "", r#"{"data":[{"id":"m"}]}"#),
+        ])
+        .await;
+        let got = advertised_context_window(&base, None, Duration::from_millis(400)).await;
+        assert_eq!(got, None);
+        h.await.unwrap();
     }
 
     #[tokio::test]
