@@ -28,7 +28,24 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   before. `eclipse config show` prints `# aux:` and the role table (`summary → cheap`, or
   `summary → default (no aux route set)`); `/status` and the startup panel name the aux route
   when one is set. Only roles with a consumer have a row: no `title` (nothing generates session
-  titles), and `delegate` arrives with subagents.
+  titles), and `delegate` is the second role (below).
+- **Subagents: the `delegate` tool (M12, slice 3 — closes M12).** `delegate { prompt, route?,
+  system?, max_iterations? }` hands a bounded job to a child agent and returns its final answer as
+  the tool result, followed by the child's own usage (`child usage: N prompt / M completion
+  tokens, K iterations`). A child is a real `Agent` with its own provider, session, preamble and
+  budget (6 iterations by default, 20 at most), and the parent's tools minus `delegate`: one level
+  only, and at most four children per run, the fifth being refused with a reason the model reads.
+  `[tools] delegate = "ask"` by default; the approval line names the route, the prompt's first
+  line and the budget. `[provider] delegate = "big"` is where a child goes when the call does not
+  say; unset means the route the run is on. An unknown route is a tool error listing the routes;
+  a child that fails is a tool result, not a failed run. Nothing of the child lands in the
+  parent's transcript.
+- **Saying so.** `config show` prints `# delegate:` and a `delegate → big` row; `/status` and the
+  panel show a `roles` row (previously `aux`); a run that delegated prints `delegated: N
+  subagent(s) (routes) — child usage: …` beside its own usage, never merged into it.
+- **Child sessions are visible.** A session a child ran in carries an origin
+  (`subagent:<parent>:<route>`); `sessions list`, the interface picker and the dashboard list mark
+  it `[subagent of <parent> · <route>]`, and `--continue` never picks one.
 - **Skills (`SKILL.md`).** A directory with a `SKILL.md` is a skill; the format is Hermes's,
   and a real Hermes skill loads unmodified (nested `metadata` blocks are tolerated and
   ignored). Discovered under `<config dir>/skills/`, the profile's `skills/`,

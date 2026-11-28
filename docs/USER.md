@@ -538,7 +538,7 @@ paid one, and may run tools.
 line of the prompt and the budget:
 
 ```text
-delegate on route big (up to 6 iterations): find where Foo is defined (+2 more lines)
+Allow delegate: delegate to a subagent on route `big`: "Find where Foo is defined." (+1 more line) (up to 6 iterations) [y/s/N]
 ```
 
 Approving it does not approve what the child then does: a child's own `ask` tools prompt too,
@@ -576,7 +576,7 @@ The child's own session is a row in the store, marked as a child, and
 `eclipse sessions list` shows it so you can find it:
 
 ```text
-1795900000000-1234-0  [subagent of 1795899999999-1233-0 · big]  find where Foo is defined
+1795885664176-1298069-1  2026-11-28 17:07    2 msgs  [subagent of 1795885664082-1298069-0 · big] Find where Foo is defined. Look in src/ only.
 ```
 
 `--continue` never picks a child session, and the child counts toward `eclipse sessions prune` like

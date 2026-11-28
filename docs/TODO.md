@@ -8,7 +8,7 @@ milestone below carries the design decisions already made so they are not re-lit
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
 - **Status:** 0.1.0, alpha. Core loop, CLI, dashboard, sessions, streaming, cancellation,
   approvals, plugins, profiles, provider wire profiles all work and are tested.
-  651 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
+  681 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (public, Apache-2.0).
 - **Read next:** [docs/USER.md](USER.md) for how it behaves today,
   [docs/TECHNICAL.md](TECHNICAL.md) for how it is built, [docs/RIG-STUDY.md](RIG-STUDY.md)
@@ -46,7 +46,7 @@ product around it). Order matters: M9 is the extension point every later milesto
 | **M9** | Hook surface + per-turn request patch | **done** (`975318d`) — surface in, no hooks shipped on purpose; M9b leftovers are listed under the section | L |
 | **M11** | Per-run budget + tool concurrency | **done** — `run --max-iterations`, the web body field, and `[tools] concurrency`; see the section | S–M |
 | **M10** | Provider options + error taxonomy | **done** (`32009f9`) — `ProviderFailure` with status/body/request id/hint, a policy that retries what never got an answer and repeats a cut stream once, and typed `top_p`/`seed`/`stop`/`reasoning_effort`/`parallel_tool_calls`/`tool_choice` | M |
-| **M12** | Model routes, fallback, aux tasks, subagents (slice 1 done) | local-first/degrade-on-failure cannot be written down today; this is Max's real runtime shape, and the aux slot for housekeeping already exists | L |
+| **M12** | Model routes, fallback, aux tasks, subagents | **done** (slices 1–3; see `## M12 state — slice 3` for what it did *not* deliver) — routes and fallback, the `aux` route, the role table, and the `delegate` tool | L |
 | **M14** | Streaming + tracing + cassette | reasoning and tool-argument deltas, spans you can ship, record/replay for the loop | M |
 | **M13** | Durable runs, out-of-process approvals | approval that survives a restart; scoped to pending calls, not a second state machine | L |
 | **M15** | Structured output (`prompt_typed`) | typed extraction and machine-checkable replies; smallest of the seven | S–M |
@@ -56,20 +56,19 @@ Recommended order is the table order. M10 can swap with M11 if a provider is fla
 M1 → M2 → M4 is the spine: config decides where the files live, M2 defines what goes into
 the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved.
 
-## Now — M1, M2, M3, M4, M5, M9, M10, M11 and M16 landed; M12 is in progress (slices 1 and 2 of 3 done)
+## Now — M1, M2, M3, M4, M5, M9, M10, M11, M12 and M16 landed
 
-**State:** M1, M2, M3, M4, M5, M9, M10, M11 and M16 are done. `.env`, precedence and redaction, `[cli]`,
+**State:** M1, M2, M3, M4, M5, M9, M10, M11, M12 and M16 are done. `.env`, precedence and redaction, `[cli]`,
 `[web]`, the hook surface and the context files are all in, and every one of them drives
-something real; 651 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
+something real; 681 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
 with M2, which is what it was waiting for.
 
 Next, in this order:
 
-1. **M12 — model routes, fallback, aux tasks, subagents.** Slice 1 (routes and fallback)
-   and slice 2 (aux tasks) have landed; see `## M12 state — slice 1` and `## M12 state — slice 2`.
-   Slice 3 (subagents, the `delegate` tool) is next and has no stubs in the tree.
-   Then **M18** (upgrade) — M17 (resume) is done — small, felt daily, and it needs nothing that
-   is not already in place. M5 is done; its section says what it left for later.
+1. **M18** (upgrade) — M17 (resume) is done — small, felt daily, and it needs nothing that
+   is not already in place. M5 is done; its section says what it left for later. **M12 is
+   closed** (slices 1–3; `## M12 state — slice 3` lists what it did not deliver, so nothing in
+   it is re-opened by mistake).
 2. **M9b — make the hooks reachable.** A `[hooks]` table naming shipped hooks
    (`redact-secrets` first). It needs a settings story before it needs code. The other two
    M9b items are blocked, not skipped: `documents` / `history` in `RequestPatch` wait for
@@ -1042,7 +1041,7 @@ and the rest is wiring.
    it a tool, not a scheduler — no queues, no fan-out beyond a small cap, and no child
    writing to the parent's session. Reuse the `Agent` construction that exists; a child is an
    `Agent` with its own provider, prompt and `max_iterations`, and its own session id that the
-   parent never sees.
+   parent never sees. **Landed in slice 3.**
 
 Decisions worth not re-litigating:
 
@@ -1127,8 +1126,7 @@ and `eclipse models` asking the selected route. The done-when tests are
 
 ## M12 state — slice 2
 
-Slice 2 is the auxiliary route. Slice 3 (subagents, `delegate`) has not been started and has no
-stubs in the tree.
+Slice 2 is the auxiliary route. (Slice 3, subagents, landed afterwards; see its section.)
 
 **What landed.** `[provider] aux = "cheap"` names a route that does the agent's housekeeping,
 never the user's work. Validated at load beside `fallback` and `route` (unknown name: an error
@@ -1186,10 +1184,90 @@ turns; the session store holds one session and the transcript none of it). 651 t
   table is the shape if a second role ever wants a different route; it waits for the second role.
 - **The dashboard** does not show `aux`, as it does not show the chain.
 
-**Left for slice 3.** The `delegate` tool (a child `Agent` from a named route with its own
-preamble, budget and session id, answer returned as a tool result, usage reported separately)
-and the `delegate` row of the role table, which should arrive with it through `ROLES`. The
-per-turn model-selection hook from slice 1's "not built" list is still open.
+**Left for slice 3.** The `delegate` tool and its role-table row. Both landed; the per-turn
+model-selection hook from slice 1's "not built" list did not, and is listed as not delivered.
+
+## M12 state — slice 3
+
+**M12 is closed.** Slice 3 is the `delegate` tool: a child `Agent` on a named route whose answer
+comes back as a tool result with its own usage. Three code commits: `feat(session)` (the origin
+tag), `feat(delegate)` (the tool, the cap, the role), `feat(cli)` (the readout and USER.md). 681
+tests, up from 651. The design is in `docs/TECHNICAL.md` → "Subagents (the `delegate` tool)"; the
+behaviour in `docs/USER.md` → "Subagents: `delegate`".
+
+**What landed.**
+
+- `delegate { prompt, route?, system?, max_iterations? }` in `tools_delegate.rs`. A child is an
+  `Agent::new` with its own provider (a fresh `OpenAiProvider`, so no shared usage slot), its own
+  session id (never shown to the parent), a built-in subagent preamble plus `system`, and a tool
+  registry built the same way as the parent's, minus `delegate`.
+- `[provider] delegate = "big"` (validated beside `aux`), `Chain.delegate`, `ROLES` gained
+  `delegate`, `role_table(aux, delegate, selected)`. `config show` prints `# delegate:` and the
+  table; `/status` and the panel show a `roles` row (it was `aux` in slice 2; it now carries
+  every role that has a route of its own).
+- `[tools] delegate = "ask"` (default; in the starter config). `describe_call` names the route,
+  the prompt's first line (`(+N more lines)`) and the budget.
+- `Tool::call_scoped` + `RunScope`/`CallScope`/`ChildLedger`: the only change to the tool
+  seam. It is additive (default → `call`), so no existing tool changed.
+- Sessions: `SessionInfo.origin` (`subagent:<parent>:<route>`), `begin_subagent`; `sessions list`
+  (and the TUI picker and the web list/JSON) mark a child; `--continue` skips one.
+- The readout: `delegated: N subagent(s) (routes; K failed) — child usage: …` next to the usage
+  line, from `RunResult.children`. The done-when test is
+  `a_subagents_answer_arrives_as_a_tool_result_with_its_own_usage` (`tools_delegate.rs`), plus
+  real-socket tests in `tests/routes.rs` and the CLI.
+
+**Decisions (do not re-litigate).**
+
+- **`[provider] delegate`, the obvious spelling.** Route precedence: the call's `route` >
+  `[provider] delegate` > the selected route (first of the chain, or the pin). An explicit
+  `delegate` or `route` may differ from a pin, as `aux` does: a pin moves the user's turns.
+  An unset role uses the selected route, exactly as `summary` does, and says so in the role table.
+- **Cap: 4 children per run; default budget 6 iterations; ceiling 20.** A spend bound, not a
+  scheduler. Each iteration is a request to a possibly big model, so a delegated job is small by
+  default, and a bigger one should be split by the parent. The slot is reserved atomically
+  *before* the child starts, so concurrent calls in one turn cannot all pass the cap. Refused,
+  declined, unknown-route and invalid calls do not consume a slot; a child that ran and failed
+  does. The N+1st call is a tool error the model reads.
+- **One level by construction, not by a counter.** The child registry is built *before* the
+  `delegate` tool exists and is the one the tool owns. `[tools] disabled = ["delegate"]` drops
+  the tool from the parent.
+- **Failures are tool results.** A failed child (provider error, budget exhausted) is
+  `ToolError::Failed` with the reason and its usage; the parent run carries on.
+- **Approvals.** `delegate` is `ask`; the child's own `ask` tools reach the same approver with the
+  summary prefixed `[subagent on <route>]`, so approving `delegate` is not approving the child's
+  `shell`. `[cli] approval = "auto"` prompts nothing. A session-allow keyed by tool name applies
+  to the child too. Under deny-all, the child reads the refusal.
+- **Inherits / does not.** Inherits the tool registry (policies, `disabled`, plugin tools and tool
+  hooks, workspace confinement), the route's context budget, malformed-call limit, concurrency and
+  lock wait. Does not: the conversation, `AGENT.md`/`USER.md`/`MEMORY.md`, the skills index,
+  `[agent] system_prompt`, loop hooks, the router (no hops) and the parent's cancel token (the
+  parent's cancel drops the child's future).
+- **The child's session is an ordinary row, tagged by `origin`.** Not hidden and not passed off as
+  a normal one. It counts toward retention/prune. The id is not in the tool result.
+- **Usage is never merged.** The child's `TurnStats` are summed in the tool and not forwarded to
+  the parent's event stream; the result text ends with `child usage: N prompt / M completion
+  tokens, K iterations` (`tokens not reported by the server` rather than `0`).
+- **`--model` / `/model` follow a child on the selected route** through one shared
+  `Arc<Mutex<Option<String>>>`; a child on another route uses that route's own model.
+
+**What M12 did NOT deliver (so nobody re-opens these by mistake).**
+
+- **The per-turn model-selection hook** (`LoopHook::on_model_select`, the plan's "a route can be
+  picked per turn"). Not built in any slice; the `Router` picks by failure, never by turn. It
+  needs M9's event and a use that is not already `delegate`.
+- **`title` as a role.** Nothing generates session titles, so it would be a key with no consumer.
+- **The dashboard** shows neither the chain, `aux`, `delegate`, the roles nor hops, and does not
+  show a child's usage. (The web *session list* does mark a child.)
+- **Aux usage** is not in the readout or the totals.
+- **A per-role route table** beyond `aux` and `delegate`: two keys, no `[provider.roles]`.
+- **Scheduling or concurrency across children, a child inheriting the conversation, memory or
+  skills, a child session id in the tool result, or a grandchild.** Deliberate: a cap, not a
+  scheduler.
+- **A failed parent run keeps no structured `children`** (the usage is still in the tool-result
+  text in the transcript), so the readout is silent for a run that errors out.
+- **The default child route ignores a fallback hop.** Unset `route` and `[provider] delegate`
+  means the first route of the chain, not the one the run hopped to.
+- **A child has no fallback.** It uses one provider, with that route's own retries.
 
 ## M13 — Durable runs and out-of-process approvals
 
@@ -1290,7 +1368,7 @@ exactly once and is visible in the readout.
 ```sh
 cd /mnt/sandbox/projects/rust-agent
 git pull                              # repo: github.com/mmhorda/eclipse
-CARGO_NET_OFFLINE=1 ./verify.sh      # 651 tests, fmt + clippy, must be green
+CARGO_NET_OFFLINE=1 ./verify.sh      # 681 tests, fmt + clippy, must be green
 ./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why
 ```
 
