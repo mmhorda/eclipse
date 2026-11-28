@@ -2728,6 +2728,47 @@ fn config_show_prints_the_route_table_with_keys_redacted() {
 }
 
 #[test]
+fn config_show_prints_the_aux_key_and_the_role_table() {
+    let home = tempfile::tempdir().unwrap();
+    let cfg = routes_config(home.path(), "http://127.0.0.1:9/v1");
+    let out = eclipse_with(home.path(), &cfg, &[], &["config", "show"]);
+    let shown = stdout(&out);
+    assert!(shown.contains("# aux: (not set)"), "{shown}");
+    assert!(
+        shown.contains("#   summary \u{2192} local (no aux route set)"),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("title") && !shown.contains("delegate"),
+        "{shown}"
+    );
+
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        text.replacen("fallback", "aux = \"big\"\nfallback", 1),
+    )
+    .unwrap();
+    let shown = stdout(&eclipse_with(home.path(), &cfg, &[], &["config", "show"]));
+    assert!(shown.contains("# aux: big"), "{shown}");
+    assert!(shown.contains("#   summary \u{2192} big\n"), "{shown}");
+    assert!(shown.contains("aux = \"big\""), "{shown}");
+
+    std::fs::write(
+        &cfg,
+        text.replacen("fallback", "aux = \"ghost\"\nfallback", 1),
+    )
+    .unwrap();
+    let out = eclipse_with(home.path(), &cfg, &[], &["config", "show"]);
+    assert!(!out.status.success());
+    let err = err_text(&out);
+    assert!(
+        err.contains("ghost") && err.contains("local") && err.contains("big"),
+        "{err}"
+    );
+}
+
+#[test]
 fn slash_status_in_the_repl_lists_the_chain_and_the_model_each_route_serves() {
     let home = tempfile::tempdir().unwrap();
     let cfg = routes_config(home.path(), "http://127.0.0.1:9/v1");
@@ -2753,4 +2794,46 @@ fn slash_status_in_the_repl_lists_the_chain_and_the_model_each_route_serves() {
     assert!(text.contains("local \u{2192} big"), "{text}");
     assert!(text.contains("local: small @"), "{text}");
     assert!(text.contains("big: large @"), "{text}");
+}
+
+#[test]
+fn slash_status_names_the_aux_route_only_when_one_is_set() {
+    let status = |aux: bool| {
+        let home = tempfile::tempdir().unwrap();
+        let cfg = routes_config(home.path(), "http://127.0.0.1:9/v1");
+        if aux {
+            let text = std::fs::read_to_string(&cfg).unwrap();
+            std::fs::write(
+                &cfg,
+                text.replacen("fallback", "aux = \"big\"\nfallback", 1),
+            )
+            .unwrap();
+        }
+        let mut child = Command::new(env!("CARGO_BIN_EXE_eclipse"))
+            .args(["--config", cfg.to_str().unwrap()])
+            .env_clear()
+            .env("HOME", home.path())
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"/status\n/exit\n")
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        stdout(&out)
+    };
+    let with = status(true);
+    assert!(
+        with.contains("aux") && with.contains("summary \u{2192} big"),
+        "{with}"
+    );
+    let without = status(false);
+    assert!(!without.contains("summary"), "{without}");
 }

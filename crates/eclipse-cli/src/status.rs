@@ -7,7 +7,7 @@
 //! What is shown is what is actually known. A server that reports no usage gets `--`, never a
 //! made-up number: the whole point of this line is to be trusted at a glance.
 
-use eclipse_core::router::{describe_hops, Hop, RouteInfo};
+use eclipse_core::router::{describe_hops, Hop, RoleRoute, RouteInfo};
 use eclipse_core::usage::{TurnUsage, UsageTotals};
 use std::time::Instant;
 
@@ -38,8 +38,22 @@ pub struct Status {
     pub routes: Vec<RouteInfo>,
     /// Whether `routes` is a pin (`--route`) rather than a fallback chain.
     pub pinned: bool,
+    /// Which route each role uses. Only roles with a route of their own are shown: with `aux`
+    /// unset every role uses the selected route, and saying so would be noise.
+    pub roles: Vec<RoleRoute>,
     /// What hopped during the last run; empty when nothing did.
     pub last_hops: Vec<Hop>,
+}
+
+/// `summary → cheap`: the roles that have a route of their own, on one line; `None` when
+/// `aux` is unset.
+pub fn aux_line(roles: &[RoleRoute]) -> Option<String> {
+    let set: Vec<String> = roles
+        .iter()
+        .filter(|r| r.set)
+        .map(|r| format!("{} \u{2192} {}", r.role, r.route))
+        .collect();
+    (!set.is_empty()).then(|| set.join(", "))
 }
 
 /// `local → big → cloud`, or `local (pinned)`: the chain on one line.
@@ -70,6 +84,7 @@ impl Status {
             concurrency: 1,
             routes: Vec::new(),
             pinned: false,
+            roles: Vec::new(),
             last_hops: Vec::new(),
         }
     }
@@ -291,6 +306,9 @@ impl Status {
                 );
             }
         }
+        if let Some(aux) = aux_line(&self.roles) {
+            row("aux", aux);
+        }
         if let Some(hops) = describe_hops(&self.last_hops) {
             row("last hop", hops.trim_start_matches("route: ").to_string());
         }
@@ -419,6 +437,8 @@ pub struct Panel {
     /// The route chain, as [`Status::routes`].
     pub routes: Vec<RouteInfo>,
     pub pinned: bool,
+    /// The role table, as [`Status::roles`].
+    pub roles: Vec<RoleRoute>,
     pub tools: Vec<String>,
     pub plugins: Vec<String>,
     pub plugin_problems: Vec<String>,
@@ -458,6 +478,9 @@ impl Panel {
             for r in &self.routes {
                 out.push_str(&format!("  {}{}: {}\n", " ".repeat(11), r.name, r.model));
             }
+        }
+        if let Some(aux) = aux_line(&self.roles) {
+            emit(&mut out, style, "aux", &aux);
         }
         if !self.tools.is_empty() {
             let body = format!("({}) {}", self.tools.len(), self.tools.join(", "));
@@ -589,6 +612,50 @@ mod tests {
         );
     }
 
+    fn roles(aux: Option<&str>) -> Vec<RoleRoute> {
+        eclipse_core::router::role_table(aux, "local")
+    }
+
+    #[test]
+    fn status_and_the_panel_name_the_aux_route_and_say_nothing_when_it_is_unset() {
+        let mut s = Status::new("m", "h:1", 1000, "/w".into());
+        s.routes = chain();
+        s.roles = roles(Some("cheap"));
+        assert!(
+            flat(&s.detail(&plain())).contains("aux summary \u{2192} cheap"),
+            "{}",
+            s.detail(&plain())
+        );
+        s.roles = roles(None);
+        assert!(!s.detail(&plain()).contains("aux"));
+
+        let mut panel = Panel {
+            version: "0".into(),
+            model: "m".into(),
+            endpoint: "h:1".into(),
+            profile: None,
+            workspace: "/w".into(),
+            session: None,
+            budget: 0,
+            max_iterations: 10,
+            concurrency: 1,
+            stream: true,
+            routes: chain(),
+            pinned: false,
+            roles: roles(Some("cheap")),
+            tools: Vec::new(),
+            plugins: Vec::new(),
+            plugin_problems: Vec::new(),
+        };
+        assert!(
+            flat(&panel.render(&plain())).contains("aux summary \u{2192} cheap"),
+            "{}",
+            panel.render(&plain())
+        );
+        panel.roles = roles(None);
+        assert!(!panel.render(&plain()).contains("aux"));
+    }
+
     #[test]
     fn the_startup_panel_shows_the_chain_when_there_is_one() {
         let panel = Panel {
@@ -604,6 +671,7 @@ mod tests {
             stream: true,
             routes: chain(),
             pinned: false,
+            roles: Vec::new(),
             tools: Vec::new(),
             plugins: Vec::new(),
             plugin_problems: Vec::new(),
@@ -752,6 +820,7 @@ mod tests {
             concurrency: 3,
             stream: true,
             routes: vec![],
+            roles: vec![],
             pinned: false,
             tools: vec!["read_file".into(), "shell".into()],
             plugins: vec!["git-tools 0.1.0".into()],
@@ -784,6 +853,7 @@ mod tests {
             concurrency: 1,
             stream: false,
             routes: vec![],
+            roles: vec![],
             pinned: false,
             tools: vec![],
             plugins: vec![],

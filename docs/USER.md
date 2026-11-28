@@ -446,6 +446,63 @@ route with a smaller context window will be refused by that server with a 400, w
 the run and names the route. The web dashboard uses the configured chain but does not show
 hops yet; that is deliberately left for later.
 
+### Auxiliary route: `aux`
+
+Some of the agent's work is housekeeping, not yours. Today that is one thing: when the context
+budget forces old turns out of the request, eclipse asks a model for a short summary of them
+(`context_summarize`, one request per run at most). `aux` names the route that does it:
+
+```toml
+[provider]
+base_url = "http://127.0.0.1:8080/v1"
+model = "qwen3-coder-30b"
+aux = "cheap"
+
+[[provider.route]]
+name = "cheap"
+base_url = "http://127.0.0.1:8081/v1"
+model = "qwen3-4b"
+```
+
+**What it is for.** The summary is throwaway: it only has to be good enough to remind the
+model what happened. Spending the big model on it is how a local setup becomes slow. Point
+`aux` at a smaller or cheaper route and your turns stay on the route you chose. Set it when you
+use a context budget and your main model is large, slow or metered.
+
+**What it costs.** One extra request per run in which trimming happens and no stored summary
+covers the dropped turns, sent to the `aux` route. It carries no tools and no session, takes no
+approval, and never appears in the transcript. The turn itself is unchanged. Note that the text
+of the older turns is sent to the aux route: if you pinned a run to a local route for privacy,
+do not point `aux` at a cloud one.
+
+**With none.** Without `aux` the summary goes to the route the run is on (the first route of
+the chain, or the pinned one), exactly as before, and nothing new is printed. A config without
+routes needs no change.
+
+**If the aux route is down.** The summary is skipped and the older turns are replaced by the
+plain `[trimmed ...]` note, with the reason on stderr; the run itself carries on. The aux
+route is not part of the `fallback` chain, so it is not walked for a summary. It retries by its
+own `max_retries` first (about fourteen seconds by default), so set `max_retries = 0` on a
+route you expect to be down.
+
+A `--route` pin moves the turns, not `aux`: with `aux` set it still goes where the config says;
+without it, it follows the pinned route. Mistakes are refused when the config loads: an `aux`
+naming a route that does not exist (the message lists the ones that do), an empty `aux`, or an
+`aux` written inside a `[[provider.route]]` (it belongs directly under `[provider]`).
+
+`eclipse config show` prints the key and the role table:
+
+```text
+# aux: cheap
+# roles:
+#   summary → cheap
+```
+
+or, with none, `summary → default (no aux route set)`. `/status` and the startup panel add an
+`aux  summary → cheap` row when `aux` is set. **Only roles that exist have a row.** `summary`
+does. There is no `title` role because nothing generates a session title (a title is a
+`rename`, typed by you), and no `delegate` role until subagents land. Neither was forgotten.
+
 ### Provider failures
 
 What you are told, and what gets retried:

@@ -581,6 +581,7 @@ fn build_status(agent: &Agent, cfg: &Config) -> status::Status {
     s.concurrency = agent.tool_concurrency();
     s.pinned = agent.chain_source() == eclipse_core::config::ChainSource::Pinned;
     s.routes = routes;
+    s.roles = agent.roles();
     s
 }
 
@@ -608,6 +609,7 @@ fn build_panel(agent: &Agent, cfg: &Config) -> status::Panel {
         endpoint,
         pinned: agent.chain_source() == eclipse_core::config::ChainSource::Pinned,
         routes,
+        roles: agent.roles(),
         profile: cfg.profile.clone(),
         workspace: cfg.workspace_root(&process_env).display().to_string(),
         session: None,
@@ -1136,6 +1138,14 @@ async fn real_main() -> Result<()> {
                     println!("# routes: {} ({how})", names.join(" \u{2192} "));
                     for r in &chain.routes {
                         println!("#   {}: {} @ {}", r.name, r.config.model, r.config.base_url);
+                    }
+                    println!(
+                        "# aux: {}",
+                        cfg.provider.aux.as_deref().unwrap_or("(not set)")
+                    );
+                    println!("# roles:");
+                    for role in chain.roles() {
+                        println!("#   {role}");
                     }
                 }
                 print!("{}", cfg.to_toml_redacted()?);
