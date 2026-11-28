@@ -6,7 +6,8 @@ use crate::message::Message;
 use crate::provider::{ChatProvider, OpenAiProvider};
 use crate::session::SessionStore;
 use crate::tools::{Approver, ToolRegistry};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 /// Progress notifications emitted while a prompt is being processed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -36,6 +37,7 @@ pub struct Agent {
     store: SessionStore,
     system_prompt: String,
     max_iterations: usize,
+    locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
 impl Agent {
@@ -52,6 +54,7 @@ impl Agent {
             store,
             system_prompt,
             max_iterations: max_iterations.max(1),
+            locks: Mutex::default(),
         }
     }
 
@@ -77,8 +80,39 @@ impl Agent {
         &self.store
     }
 
-    pub fn tools(&self) -> &ToolRegistry {
-        &self.tools
+    /// Serialises runs on the same session so concurrent prompts cannot interleave
+    /// their messages (which would break tool-call/result pairing in the history).
+    async fn lock_session(&self, id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.locks.lock().unwrap_or_else(|e| e.into_inner());
+            locks.retain(|_, l| Arc::strong_count(l) > 1);
+            locks.entry(id.to_string()).or_default().clone()
+        };
+        lock.lock_owned().await
+    }
+
+    /// If a previous run was interrupted between a tool-call message and its results,
+    /// answer the unanswered calls so the provider accepts the history again.
+    fn repair_dangling_tool_calls(&self, id: &str, history: &mut Vec<Message>) -> Result<()> {
+        let Some(last_call) = history.iter().rposition(|m| !m.tool_calls.is_empty()) else {
+            return Ok(());
+        };
+        let missing: Vec<String> = history[last_call]
+            .tool_calls
+            .iter()
+            .filter(|c| {
+                !history[last_call + 1..]
+                    .iter()
+                    .any(|m| m.tool_call_id.as_deref() == Some(c.id.as_str()))
+            })
+            .map(|c| c.id.clone())
+            .collect();
+        for call_id in missing {
+            let msg = Message::tool_result(call_id, "interrupted before the tool finished");
+            self.store.append(id, &msg)?;
+            history.push(msg);
+        }
+        Ok(())
     }
 
     /// Run one user prompt to completion, continuing `session_id` if it exists
@@ -97,11 +131,13 @@ impl Agent {
             }
             None => self.store.new_id(),
         };
+        let _guard = self.lock_session(&session_id).await;
         let mut history = if self.store.exists(&session_id) {
             self.store.load(&session_id)?
         } else {
             Vec::new()
         };
+        self.repair_dangling_tool_calls(&session_id, &mut history)?;
         let user = Message::user(prompt);
         self.store.append(&session_id, &user)?;
         history.push(user);
@@ -317,5 +353,77 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let a = agent(Scripted::new(vec![]), dir.path(), 3);
         assert!(a.run(Some("../x"), "x", &DenyAll, &|_| {}).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn interrupted_tool_call_is_answered_on_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![Message::assistant("ok")]);
+        let a = agent(p.clone(), dir.path(), 3);
+        a.store().append("s", &Message::user("go")).unwrap();
+        a.store()
+            .append("s", &tool_call("c9", "shell", "{}"))
+            .unwrap();
+        a.run(Some("s"), "again", &DenyAll, &|_| {}).await.unwrap();
+        let sent = &p.seen.lock().unwrap()[0];
+        let roles: Vec<_> = sent.iter().map(|m| m.role).collect();
+        assert_eq!(
+            roles,
+            [
+                Role::System,
+                Role::User,
+                Role::Assistant,
+                Role::Tool,
+                Role::User
+            ]
+        );
+        assert_eq!(sent[3].tool_call_id.as_deref(), Some("c9"));
+    }
+
+    /// Fails the test if two `chat` calls ever overlap.
+    struct NoOverlap(std::sync::atomic::AtomicUsize);
+
+    #[async_trait]
+    impl ChatProvider for NoOverlap {
+        async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> Result<Message> {
+            use std::sync::atomic::Ordering::SeqCst;
+            assert_eq!(
+                self.0.fetch_add(1, SeqCst),
+                0,
+                "concurrent runs on one session"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            self.0.fetch_sub(1, SeqCst);
+            Ok(Message::assistant("r"))
+        }
+    }
+
+    #[tokio::test]
+    async fn runs_on_the_same_session_are_serialised() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Agent::new(
+            Arc::new(NoOverlap(Default::default())),
+            Arc::new(ToolRegistry::default()),
+            SessionStore::new(dir.path().join("sessions")),
+            "sys".into(),
+            3,
+        );
+        let (r1, r2) = tokio::join!(
+            a.run(Some("s"), "a", &DenyAll, &|_| {}),
+            a.run(Some("s"), "b", &DenyAll, &|_| {})
+        );
+        r1.unwrap();
+        r2.unwrap();
+        let roles: Vec<_> = a
+            .store()
+            .load("s")
+            .unwrap()
+            .iter()
+            .map(|m| m.role)
+            .collect();
+        assert_eq!(
+            roles,
+            [Role::User, Role::Assistant, Role::User, Role::Assistant]
+        );
     }
 }
