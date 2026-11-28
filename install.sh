@@ -38,6 +38,7 @@ FORCE=0
 PROFILE="release"
 SKIP_BUILD=0
 UPGRADE=0
+WITH_TIMER=0
 
 usage() {
     cat <<'EOF'
@@ -52,6 +53,8 @@ Usage: ./install.sh [options]
   --upgrade        refresh an existing install: build, replace the binaries, rewrite
                    install.json. Never creates a config; prints no first-run hints.
                    This is what `eclipse upgrade` runs.
+  --with-timer     also install and enable the systemd user timer that runs
+                   `eclipse cron run` every minute (jobs you add run without you)
   --dry-run        print what would happen, change nothing
   --force          do not ask before deleting (for --purge)
   -h, --help       this text
@@ -82,6 +85,7 @@ while [ $# -gt 0 ]; do
         --debug)     PROFILE="debug"; shift ;;
         --no-build)  SKIP_BUILD=1; shift ;;
         --upgrade)   UPGRADE=1; shift ;;
+        --with-timer) WITH_TIMER=1; shift ;;
         --dry-run)   DRY_RUN=1; shift ;;
         --force|-y)  FORCE=1; shift ;;
         -h|--help)   usage; exit 0 ;;
@@ -343,6 +347,11 @@ do_install() {
            say "  $LINK_DIR is not on your PATH. Add it:"
            say "    echo 'export PATH=\"$LINK_DIR:\$PATH\"' >> ~/.profile" ;;
     esac
+    if [ "$WITH_TIMER" = 1 ]; then
+        say ""
+        step "scheduled prompts (--with-timer)"
+        run "$PREFIX/bin/$NAME" cron install-timer
+    fi
     say ""
     say "Next:"
     say "  1. $NAME setup     # server, model, key, tools, dashboard (asks; or just run $NAME)"

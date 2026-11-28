@@ -6,6 +6,19 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Added
+
+- **Scheduled prompts: `eclipse cron`.** `add`, `list`, `run`, `logs`, `remove`, and a systemd
+  user timer (`install-timer`, or `install.sh --with-timer`) that ticks once a minute. Schedules
+  are local time — `every 30m`, `hourly`, `daily 07:30`, `weekly mon 09:00` — kept in
+  `cron/jobs.toml`, a file you can edit by hand; the commands append and cut single blocks, so
+  comments and formatting survive. Each run is a fresh session, logged to
+  `cron/runs/<job>/<timestamp>.md`, optionally delivered to a file. A lock keeps two ticks from
+  overlapping and is taken over after thirty minutes, so a killed run cannot wedge the schedule.
+- **The `cronjob_manage` tool** (policy `ask`): the agent can list, add, remove, pause and resume
+  jobs through the same file. It cannot run one — running a job starts another agent on a
+  timer's authority, which belongs to the tick, where there is a lock and a log.
+
 ### Changed
 
 - **`fallback` is the whole chain, and a `[provider]` endpoint left out of it is now refused.**

@@ -1,0 +1,1157 @@
+//! `eclipse cron`: prompts that run on a timer.
+//!
+//! Three files, all under one root: `<root>/cron/jobs.toml` says what should run and when,
+//! `<root>/state/cron.json` remembers what did, and `<root>/cron/runs/<job>/<ms>.md` is what came
+//! back. The jobs file is yours to edit — the tool and the CLI write the same format — and a
+//! hand-edit is never lost: nothing here rewrites blocks it was not asked to touch.
+//!
+//! Time is the hard part. A schedule of "daily 07:30" means 07:30 where the person is, not
+//! 07:30 UTC, and the project takes no date-time dependency, so local time comes from `libc`
+//! (offset at an instant, and the civil calendar) with a pure-Rust civil-date conversion that is
+//! also what the tests use. An interval schedule never consults a calendar at all.
+//!
+//! Nothing here runs an agent: [`due`] decides, and the caller runs. That keeps the decision
+//! testable with a clock the test controls, and keeps the core free of a dependency cycle
+//! (runtime depends on this, not the other way round).
+
+use crate::error::{Error, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// Where jobs live: `<root>/cron/jobs.toml`.
+pub fn jobs_path(root: &Path) -> PathBuf {
+    root.join("cron").join("jobs.toml")
+}
+
+/// Where a job's run history goes: `<root>/cron/runs/<name>/`.
+pub fn runs_dir(root: &Path, name: &str) -> PathBuf {
+    root.join("cron").join("runs").join(name)
+}
+
+/// Where `<root>/state/cron.json` — the record of what ran — lives.
+pub fn state_path(root: &Path) -> PathBuf {
+    root.join("state").join("cron.json")
+}
+
+/// A named job: what to say, when to say it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Job {
+    pub name: String,
+    pub schedule: Schedule,
+    pub prompt: String,
+    pub enabled: bool,
+    /// Run this route and no other. `None` follows the config's chain.
+    pub route: Option<String>,
+    /// Start in this directory. `None` starts where the timer starts, which for a systemd unit
+    /// is `$HOME` — so a job that touches files should say.
+    pub workdir: Option<String>,
+    /// Skills to load before the prompt runs.
+    pub skills: Vec<String>,
+    /// Write the reply here too (`/abs/path` or `~/path`). `None` writes only the run log.
+    pub deliver: Option<String>,
+}
+
+/// When a job fires.
+///
+/// Deliberately small: four shapes a person can hold in their head, and no cron syntax to
+/// mis-remember. `every 30m` is an interval; the rest name a moment in local time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Schedule {
+    /// Every N seconds, counted from the last start.
+    Every(u64),
+    Daily {
+        hour: u32,
+        minute: u32,
+    },
+    /// `weekday` is 0 = Sunday, matching `localtime`'s `tm_wday`.
+    Weekly {
+        weekday: u32,
+        hour: u32,
+        minute: u32,
+    },
+}
+
+/// A minute is the floor: anything finer is a busy loop wearing a schedule's clothes, and the
+/// timer that drives these ticks wakes once a minute anyway.
+pub const MIN_EVERY_SECS: u64 = 60;
+
+const WEEKDAYS: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+
+impl Schedule {
+    /// What the file said, as someone would write it back.
+    pub fn describe(&self) -> String {
+        match self {
+            Schedule::Every(secs) if *secs % 3600 == 0 => format!("every {}h", secs / 3600),
+            Schedule::Every(secs) if *secs % 60 == 0 => format!("every {}m", secs / 60),
+            Schedule::Every(secs) => format!("every {secs}s"),
+            Schedule::Daily { hour, minute } => format!("daily {hour:02}:{minute:02}"),
+            Schedule::Weekly {
+                weekday,
+                hour,
+                minute,
+            } => format!(
+                "weekly {} {hour:02}:{minute:02}",
+                WEEKDAYS[(*weekday as usize).min(6)]
+            ),
+        }
+    }
+
+    pub fn parse(text: &str) -> Result<Schedule> {
+        let t = text.trim();
+        let lower = t.to_ascii_lowercase();
+        if lower == "hourly" {
+            return Ok(Schedule::Every(3600));
+        }
+        if let Some(rest) = lower.strip_prefix("every ") {
+            return parse_every(rest.trim(), text);
+        }
+        if let Some(rest) = lower.strip_prefix("daily ") {
+            let (hour, minute) = parse_clock(rest.trim(), text)?;
+            return Ok(Schedule::Daily { hour, minute });
+        }
+        if let Some(rest) = lower.strip_prefix("weekly ") {
+            let mut parts = rest.split_whitespace();
+            let day = parts.next().unwrap_or("");
+            let clock = parts.next().unwrap_or("");
+            if parts.next().is_some() {
+                return Err(bad_schedule(text));
+            }
+            let weekday = WEEKDAYS
+                .iter()
+                .position(|d| *d == day)
+                .ok_or_else(|| bad_schedule(text))? as u32;
+            let (hour, minute) = parse_clock(clock, text)?;
+            return Ok(Schedule::Weekly {
+                weekday,
+                hour,
+                minute,
+            });
+        }
+        Err(bad_schedule(text))
+    }
+
+    /// The first moment this schedule fires strictly after `after_ms`, in epoch milliseconds.
+    ///
+    /// For an interval this is arithmetic. For a named moment it is a search in local time,
+    /// which is why it can take up to eight days: a weekly job whose moment passed a minute ago
+    /// is due next week, not now.
+    pub fn next_due(&self, after_ms: i64) -> i64 {
+        match *self {
+            Schedule::Every(secs) => after_ms + (secs as i64) * 1000,
+            Schedule::Daily { hour, minute } => next_matching(after_ms, None, hour, minute),
+            Schedule::Weekly {
+                weekday,
+                hour,
+                minute,
+            } => next_matching(after_ms, Some(weekday), hour, minute),
+        }
+    }
+}
+
+fn bad_schedule(text: &str) -> Error {
+    Error::Config(format!(
+        "unrecognised schedule {text:?}. Write `every 30m`, `hourly`, `daily 07:30` or \
+         `weekly mon 09:00`"
+    ))
+}
+
+fn parse_every(rest: &str, original: &str) -> Result<Schedule> {
+    let (number, unit) = match rest.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
+        Some((i, _)) => rest.split_at(i),
+        None => (rest, ""),
+    };
+    let n: u64 = number.parse().map_err(|_| bad_schedule(original))?;
+    let secs = match unit {
+        "s" => n,
+        "m" => n * 60,
+        "h" => n * 3600,
+        "d" => n * 86_400,
+        _ => return Err(bad_schedule(original)),
+    };
+    if secs < MIN_EVERY_SECS {
+        return Err(Error::Config(format!(
+            "`every {rest}` is finer than a minute, which is a busy loop rather than a schedule; \
+             the shortest interval is `every 1m`"
+        )));
+    }
+    Ok(Schedule::Every(secs))
+}
+
+fn parse_clock(text: &str, original: &str) -> Result<(u32, u32)> {
+    let (h, m) = text.split_once(':').ok_or_else(|| bad_schedule(original))?;
+    let hour: u32 = h.trim().parse().map_err(|_| bad_schedule(original))?;
+    let minute: u32 = m.trim().parse().map_err(|_| bad_schedule(original))?;
+    if hour > 23 || minute > 59 || h.trim().len() > 2 || m.trim().len() > 2 {
+        return Err(Error::Config(format!(
+            "{text:?} is not a time of day; write it as HH:MM in 24 hours, e.g. `07:30`"
+        )));
+    }
+    Ok((hour, minute))
+}
+
+/// The next local wall-clock moment of `hour:minute`, on `weekday` when one is named.
+///
+/// Walks forward a day at a time in the civil calendar rather than adding 86_400_000ms, so that
+/// a day with 23 or 25 hours in it (a DST boundary) lands on the same wall-clock time instead of
+/// drifting an hour. Eight days covers "this weekday, an instant ago" plus a DST shift.
+fn next_matching(after_ms: i64, weekday: Option<u32>, hour: u32, minute: u32) -> i64 {
+    let (y, mo, d, ..) = local_parts(after_ms);
+    for skip in 0..=8 {
+        let (yy, mm, dd) = civil_add_days(y, mo, d, skip);
+        let candidate = local_moment_ms(yy, mm, dd, hour, minute);
+        if candidate <= after_ms {
+            continue;
+        }
+        if let Some(want) = weekday {
+            if weekday_of(candidate) != want {
+                continue;
+            }
+        }
+        return candidate;
+    }
+    // Unreachable in practice: eight consecutive days contain every weekday, and the candidate
+    // for a day at least two ahead is always in the future.
+    after_ms + 7 * 86_400_000
+}
+
+// ---------------------------------------------------------------------------------------------
+// Local time
+// ---------------------------------------------------------------------------------------------
+
+/// Offset of local time from UTC at an instant, in seconds east. Zero without a C library.
+#[cfg(unix)]
+fn local_offset_secs(ms: i64) -> i64 {
+    let secs = ms.div_euclid(1000) as libc::time_t;
+    // SAFETY: `localtime_r` writes into the `tm` we hand it and reads nothing else; the pointer
+    // is valid for the call.
+    unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&secs, &mut tm).is_null() {
+            return 0;
+        }
+        tm.tm_gmtoff as i64
+    }
+}
+
+#[cfg(not(unix))]
+fn local_offset_secs(_ms: i64) -> i64 {
+    0
+}
+
+/// `(year, month, day, hour, minute)` in local time.
+pub fn local_parts(ms: i64) -> (i32, u32, u32, u32, u32) {
+    let offset = local_offset_secs(ms);
+    let local_secs = ms.div_euclid(1000) + offset;
+    let days = local_secs.div_euclid(86_400);
+    let rem = local_secs.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    (y, m, d, (rem / 3600) as u32, ((rem % 3600) / 60) as u32)
+}
+
+/// Epoch milliseconds for a local wall-clock moment.
+///
+/// Two passes: guess the offset at the naive instant, then re-read the offset at the guessed
+/// instant. They differ only across a DST change, and the second pass is what makes "07:30"
+/// mean 07:30 on both sides of one.
+fn local_moment_ms(y: i32, mo: u32, d: u32, hour: u32, minute: u32) -> i64 {
+    let naive = days_from_civil(y, mo, d) * 86_400 + hour as i64 * 3600 + minute as i64 * 60;
+    let first = naive - local_offset_secs(naive * 1000);
+    let second = naive - local_offset_secs(first * 1000);
+    second * 1000
+}
+
+/// Which day of the week a local instant falls on: 0 = Sunday.
+pub fn weekday_of(ms: i64) -> u32 {
+    let offset = local_offset_secs(ms);
+    let days = (ms.div_euclid(1000) + offset).div_euclid(86_400);
+    // 1970-01-01 was a Thursday.
+    (days + 4).rem_euclid(7) as u32
+}
+
+/// Days since the Unix epoch for a proleptic Gregorian date (Howard Hinnant's algorithm, which
+/// every date library ends up reimplementing).
+fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y } as i64;
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m as i64 + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn civil_from_days(z: i64) -> (i32, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    ((if m <= 2 { y + 1 } else { y }) as i32, m, d)
+}
+
+fn civil_add_days(y: i32, m: u32, d: u32, days: i64) -> (i32, u32, u32) {
+    civil_from_days(days_from_civil(y, m, d) + days)
+}
+
+// ---------------------------------------------------------------------------------------------
+// The jobs file
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawFile {
+    #[serde(default, rename = "job")]
+    jobs: Vec<RawJob>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawJob {
+    name: String,
+    schedule: String,
+    prompt: String,
+    enabled: Option<bool>,
+    route: Option<String>,
+    workdir: Option<String>,
+    #[serde(default)]
+    skills: Vec<String>,
+    deliver: Option<String>,
+}
+
+/// Read `<root>/cron/jobs.toml`. A missing file is not an error: it is a machine with no jobs.
+pub fn load(root: &Path) -> Result<Vec<Job>> {
+    let path = jobs_path(root);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(Error::io(&path, e)),
+    };
+    let raw: RawFile = toml::from_str(&text).map_err(|e| Error::Parse {
+        path: path.clone(),
+        message: e.to_string(),
+    })?;
+    let mut jobs = Vec::new();
+    for r in raw.jobs {
+        let schedule = Schedule::parse(&r.schedule)?;
+        if r.name.trim().is_empty() {
+            return Err(Error::Config("a job has an empty name".into()));
+        }
+        validate_job_name(&r.name)?;
+        if r.prompt.trim().is_empty() {
+            return Err(Error::Config(format!(
+                "job `{}` has an empty prompt; a timer with nothing to say is not a job",
+                r.name
+            )));
+        }
+        if jobs.iter().any(|j: &Job| j.name == r.name) {
+            return Err(Error::Config(format!(
+                "two jobs are named `{}`; the name is how a run is recorded and how you refer \
+                 to it",
+                r.name
+            )));
+        }
+        jobs.push(Job {
+            name: r.name,
+            schedule,
+            prompt: r.prompt,
+            enabled: r.enabled.unwrap_or(true),
+            route: r.route,
+            workdir: r.workdir,
+            skills: r.skills,
+            deliver: r.deliver,
+        });
+    }
+    Ok(jobs)
+}
+
+/// Names become directory names, so they are held to the same alphabet as profile names.
+pub fn validate_job_name(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::Config(format!(
+            "invalid job name {name:?}: letters, digits, `-` and `_`, because it names a \
+             directory the runs are kept in"
+        )))
+    }
+}
+
+fn block_for(job: &Job) -> String {
+    let mut s = String::from("[[job]]\n");
+    s.push_str(&format!("name = {}\n", quote(&job.name)));
+    s.push_str(&format!("schedule = {}\n", quote(&job.schedule.describe())));
+    if !job.enabled {
+        s.push_str("enabled = false\n");
+    }
+    if let Some(route) = &job.route {
+        s.push_str(&format!("route = {}\n", quote(route)));
+    }
+    if let Some(workdir) = &job.workdir {
+        s.push_str(&format!("workdir = {}\n", quote(workdir)));
+    }
+    if !job.skills.is_empty() {
+        let list: Vec<String> = job.skills.iter().map(|s| quote(s)).collect();
+        s.push_str(&format!("skills = [{}]\n", list.join(", ")));
+    }
+    if let Some(deliver) = &job.deliver {
+        s.push_str(&format!("deliver = {}\n", quote(deliver)));
+    }
+    s.push_str(&format!("prompt = {}\n", quote(&job.prompt)));
+    s
+}
+
+/// A TOML basic string, escaped. Enough for names, paths and prompts; the file is meant to be
+/// read by a person, so multi-line prompts still come out as one long line and are edited by
+/// hand when they need to be.
+fn quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            '\r' => out.push_str("\\r"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Append a job to the file, creating it with a one-line explanation if it does not exist.
+///
+/// Appending never touches what is already there, so comments and hand-formatting survive a
+/// job being added by the tool.
+pub fn append_job(root: &Path, job: &Job) -> Result<()> {
+    validate_job_name(&job.name)?;
+    let existing = load(root)?;
+    if existing.iter().any(|j| j.name == job.name) {
+        return Err(Error::Config(format!(
+            "a job named `{}` already exists; remove it first, or pick another name",
+            job.name
+        )));
+    }
+    let path = jobs_path(root);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+    }
+    let mut text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(Error::io(&path, e)),
+    };
+    if text.trim().is_empty() {
+        text.push_str("# Prompts that run on a timer. `eclipse cron list` reads this file,\n");
+        text.push_str("# `eclipse cron run` is what the systemd timer invokes.\n");
+    } else if !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push('\n');
+    text.push_str(&block_for(job));
+    std::fs::write(&path, text).map_err(|e| Error::io(&path, e))
+}
+
+/// Remove a job by name, leaving every other block exactly as it was.
+pub fn remove_job(root: &Path, name: &str) -> Result<bool> {
+    let path = jobs_path(root);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(Error::io(&path, e)),
+    };
+    let kept = drop_block(&text, name);
+    match kept {
+        None => Ok(false),
+        Some(new_text) => {
+            std::fs::write(&path, new_text).map_err(|e| Error::io(&path, e))?;
+            Ok(true)
+        }
+    }
+}
+
+/// Replace a job's `[[job]]` block in place, leaving every other byte of the file alone.
+///
+/// This is what `pause` and `resume` need: rewriting the whole file from the parsed jobs would
+/// be correct and would also delete the comments and formatting a person put next to their
+/// other jobs.
+pub fn replace_job(root: &Path, job: &Job) -> Result<()> {
+    let path = jobs_path(root);
+    let text = std::fs::read_to_string(&path).map_err(|e| Error::io(&path, e))?;
+    let updated = with_block_replaced(&text, job)
+        .ok_or_else(|| Error::Config(format!("no job named `{}`", job.name)))?;
+    std::fs::write(&path, updated).map_err(|e| Error::io(&path, e))
+}
+
+fn with_block_replaced(text: &str, job: &Job) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<String> = Vec::new();
+    let mut found = false;
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].trim() == "[[job]]" {
+            let mut end = i + 1;
+            while end < lines.len() && lines[end].trim() != "[[job]]" {
+                end += 1;
+            }
+            let block = &lines[i..end];
+            let is_ours = block.iter().any(|l| {
+                l.trim_start()
+                    .strip_prefix("name")
+                    .map(|rest| rest.trim_start().starts_with('='))
+                    .unwrap_or(false)
+                    && l.contains(&quote(&job.name))
+            });
+            if is_ours && !found {
+                found = true;
+                for line in block_for(job).lines() {
+                    out.push(line.to_string());
+                }
+            } else {
+                out.extend(block.iter().map(|l| l.to_string()));
+            }
+            i = end;
+            continue;
+        }
+        out.push(lines[i].to_string());
+        i += 1;
+    }
+    if !found {
+        return None;
+    }
+    let mut s = out.join("\n");
+    if text.ends_with('\n') {
+        s.push('\n');
+    }
+    Some(s)
+}
+
+/// The file with `name`'s `[[job]]` block cut out, or `None` when it holds no such block.
+///
+/// Blocks are found by the `[[job]]` line that opens them and the `name = "…"` line inside, so a
+/// comment above a block stays with the block that follows it rather than orphaning onto the
+/// next one.
+fn drop_block(text: &str, name: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out: Vec<&str> = Vec::new();
+    let mut found = false;
+    let mut i = 0;
+    while i < lines.len() {
+        if lines[i].trim() == "[[job]]" {
+            let mut end = i + 1;
+            while end < lines.len() && lines[end].trim() != "[[job]]" {
+                end += 1;
+            }
+            let block = &lines[i..end];
+            let is_ours = block.iter().any(|l| {
+                l.trim_start()
+                    .strip_prefix("name")
+                    .map(|rest| rest.trim_start().starts_with('='))
+                    .unwrap_or(false)
+                    && l.contains(&quote(name))
+            });
+            if is_ours {
+                found = true;
+                // Swallow the blank line that separated it from the block below, if any.
+                let mut stop = end;
+                while stop < lines.len() && lines[stop].trim().is_empty() {
+                    stop += 1;
+                }
+                i = stop;
+                continue;
+            }
+            out.extend_from_slice(block);
+            i = end;
+            continue;
+        }
+        out.push(lines[i]);
+        i += 1;
+    }
+    if !found {
+        return None;
+    }
+    let mut s = out.join("\n");
+    if text.ends_with('\n') {
+        s.push('\n');
+    }
+    Some(s)
+}
+
+// ---------------------------------------------------------------------------------------------
+// What ran
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JobState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_started_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_finished_ms: Option<i64>,
+    /// `ok`, or the first line of what went wrong.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_outcome: Option<String>,
+    #[serde(default)]
+    pub runs: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct State {
+    #[serde(default)]
+    pub jobs: BTreeMap<String, JobState>,
+}
+
+impl State {
+    pub fn get(&self, name: &str) -> JobState {
+        self.jobs.get(name).cloned().unwrap_or_default()
+    }
+}
+
+pub fn load_state(root: &Path) -> Result<State> {
+    let path = state_path(root);
+    let text = match std::fs::read_to_string(&path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(State::default()),
+        Err(e) => return Err(Error::io(&path, e)),
+    };
+    if text.trim().is_empty() {
+        return Ok(State::default());
+    }
+    serde_json::from_str(&text).map_err(|e| Error::Parse {
+        path,
+        message: e.to_string(),
+    })
+}
+
+pub fn save_state(root: &Path, state: &State) -> Result<()> {
+    let path = state_path(root);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+    }
+    let text = serde_json::to_string_pretty(state)
+        .map_err(|e| Error::Config(format!("cannot encode cron state: {e}")))?;
+    // Write beside and rename: a tick that dies mid-write must not leave the record half a
+    // record, because the next tick reads it to decide what is due.
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text).map_err(|e| Error::io(&tmp, e))?;
+    std::fs::rename(&tmp, &path).map_err(|e| Error::io(&path, e))
+}
+
+/// The jobs that should run now.
+///
+/// A job that has never run is due immediately when its schedule is an interval — the timer was
+/// just installed, and waiting half an hour to prove it works is not useful — and at its next
+/// named moment otherwise, so that installing a timer at noon does not execute a 07:30 briefing
+/// on the spot.
+pub fn due<'a>(jobs: &'a [Job], state: &State, now_ms: i64) -> Vec<&'a Job> {
+    jobs.iter()
+        .filter(|j| j.enabled)
+        .filter(|j| {
+            let entry = state.jobs.get(&j.name);
+            let last = entry.and_then(|e| e.last_started_ms);
+            match (last, j.schedule) {
+                (None, Schedule::Every(_)) => true,
+                (None, _) => false,
+                (Some(last), schedule) => now_ms >= schedule.next_due(last),
+            }
+        })
+        .collect()
+}
+
+/// When a job fires next, given what has run. `None` for a disabled job.
+pub fn next_due_for(job: &Job, state: &State, now_ms: i64) -> Option<i64> {
+    if !job.enabled {
+        return None;
+    }
+    match state.jobs.get(&job.name).and_then(|e| e.last_started_ms) {
+        None => match job.schedule {
+            Schedule::Every(_) => Some(now_ms),
+            schedule => Some(schedule.next_due(now_ms)),
+        },
+        Some(last) => {
+            let mut next = job.schedule.next_due(last);
+            // A tick that was missed while the machine was off is due at the next tick, not a
+            // burst of catch-up runs: one prompt per job per tick.
+            if next < now_ms && matches!(job.schedule, Schedule::Every(_)) {
+                next = now_ms;
+            }
+            Some(next)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The tick lock
+// ---------------------------------------------------------------------------------------------
+
+/// How long a lock may be ignored before it is taken as abandoned.
+///
+/// A run that hangs cannot be waited on forever by a timer that fires every minute; after this
+/// the next tick takes the lock and says so in its output. Long enough that a slow model call
+/// is not cut off, short enough that a wedged tick does not stop the schedule for a day.
+pub const STALE_LOCK_MS: u64 = 30 * 60 * 1000;
+
+/// Held for the duration of one tick, so two timers (a systemd one and a hand-run one) cannot
+/// run the same job twice.
+pub struct Lock {
+    path: PathBuf,
+    /// True when this tick took over an abandoned lock, so it can say so.
+    pub took_over_stale: bool,
+}
+
+impl Lock {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+pub fn lock(root: &Path, now_ms: i64) -> Result<Option<Lock>> {
+    let path = root.join("state").join("cron.lock");
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+    }
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(mut f) => {
+            use std::io::Write;
+            let _ = writeln!(f, "{now_ms}");
+            Ok(Some(Lock {
+                path,
+                took_over_stale: false,
+            }))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // `saturating_sub` clamps at the type's bounds, not at zero: a lock written a few
+            // milliseconds ahead of our clock came out as a negative age, cast to u64 it read as
+            // 584 years old, and every tick took it over. Clamp here, and where the clock cannot
+            // be read at all, refuse — a lock of unknown age is a lock.
+            let age = std::fs::metadata(&path)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| now_ms.saturating_sub(d.as_millis() as i64).max(0) as u64)
+                .unwrap_or(0);
+            if age < STALE_LOCK_MS {
+                return Ok(None);
+            }
+            std::fs::write(&path, format!("{now_ms}\n")).map_err(|e| Error::io(&path, e))?;
+            Ok(Some(Lock {
+                path,
+                took_over_stale: true,
+            }))
+        }
+        Err(e) => Err(Error::io(&path, e)),
+    }
+}
+
+/// The run log for one execution: `<root>/cron/runs/<job>/<ms>.md`.
+pub fn write_run(root: &Path, job: &str, started_ms: i64, body: &str) -> Result<PathBuf> {
+    let dir = runs_dir(root, job);
+    std::fs::create_dir_all(&dir).map_err(|e| Error::io(&dir, e))?;
+    let path = dir.join(format!("{started_ms}.md"));
+    std::fs::write(&path, body).map_err(|e| Error::io(&path, e))?;
+    Ok(path)
+}
+
+/// The most recent runs of a job, newest first.
+pub fn recent_runs(root: &Path, job: &str, limit: usize) -> Vec<PathBuf> {
+    let dir = runs_dir(root, job);
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().map(|e| e == "md").unwrap_or(false))
+        .collect();
+    paths.sort();
+    paths.reverse();
+    paths.truncate(limit);
+    paths
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(name: &str, schedule: &str) -> Job {
+        Job {
+            name: name.into(),
+            schedule: Schedule::parse(schedule).unwrap(),
+            prompt: "say something".into(),
+            enabled: true,
+            route: None,
+            workdir: None,
+            skills: Vec::new(),
+            deliver: None,
+        }
+    }
+
+    /// A directory no other test in this run can be using. The counter matters: tests run in
+    /// parallel threads of one process, so a pid and a millisecond are not enough to tell two
+    /// of them apart, and the two then delete each other's files.
+    fn temp_root() -> PathBuf {
+        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "eclipse-cron-test-{}-{}-{n}",
+            std::process::id(),
+            crate::session::now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn the_four_shapes_of_a_schedule_round_trip() {
+        for (text, want) in [
+            ("every 30m", Schedule::Every(1800)),
+            ("every 2h", Schedule::Every(7200)),
+            ("hourly", Schedule::Every(3600)),
+            (
+                "daily 07:30",
+                Schedule::Daily {
+                    hour: 7,
+                    minute: 30,
+                },
+            ),
+            (
+                "weekly mon 09:00",
+                Schedule::Weekly {
+                    weekday: 1,
+                    hour: 9,
+                    minute: 0,
+                },
+            ),
+        ] {
+            let parsed = Schedule::parse(text).unwrap();
+            assert_eq!(parsed, want, "{text}");
+            assert_eq!(Schedule::parse(&parsed.describe()).unwrap(), want);
+        }
+    }
+
+    #[test]
+    fn a_schedule_that_is_not_one_says_what_ones_exist() {
+        for bad in [
+            "",
+            "30m",
+            "every",
+            "every 30",
+            "every 30x",
+            "daily",
+            "daily 7",
+            "daily 25:00",
+            "weekly 9am",
+        ] {
+            let err = Schedule::parse(bad).unwrap_err().to_string();
+            assert!(
+                err.contains("unrecognised schedule") || err.contains("not a time of day"),
+                "{bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_sub_minute_interval_is_refused_as_a_busy_loop() {
+        let err = Schedule::parse("every 30s").unwrap_err().to_string();
+        assert!(err.contains("shortest interval is `every 1m`"), "{err}");
+    }
+
+    #[test]
+    fn a_daily_schedule_lands_on_that_wall_clock_time_tomorrow_at_the_latest() {
+        let now = 1_700_000_000_000i64; // 2023-11-14T22:13:20Z
+        let s = Schedule::parse("daily 07:30").unwrap();
+        let next = s.next_due(now);
+        assert!(next > now);
+        assert!(next - now <= 86_400_000, "within a day: {}", next - now);
+        let (_, _, _, hour, minute) = local_parts(next);
+        assert_eq!((hour, minute), (7, 30), "it fires at 07:30 local, not UTC");
+    }
+
+    #[test]
+    fn a_weekly_schedule_lands_on_the_named_day() {
+        let now = 1_700_000_000_000i64;
+        let s = Schedule::parse("weekly wed 09:00").unwrap();
+        let next = s.next_due(now);
+        assert!(next > now);
+        assert!(next - now <= 8 * 86_400_000);
+        assert_eq!(weekday_of(next), 3, "a Wednesday");
+        let (_, _, _, hour, minute) = local_parts(next);
+        assert_eq!((hour, minute), (9, 0));
+    }
+
+    #[test]
+    fn civil_dates_survive_leap_days_and_month_ends() {
+        assert_eq!(days_from_civil(1970, 1, 1), 0);
+        assert_eq!(civil_from_days(0), (1970, 1, 1));
+        assert_eq!(
+            days_from_civil(2024, 2, 29) + 1,
+            days_from_civil(2024, 3, 1)
+        );
+        assert_eq!(civil_add_days(2024, 2, 28, 1), (2024, 2, 29));
+        assert_eq!(civil_add_days(2024, 12, 31, 1), (2025, 1, 1));
+        for d in [-1000i64, -1, 0, 1, 20_000, 30_000] {
+            let (y, m, day) = civil_from_days(d);
+            assert_eq!(days_from_civil(y, m, day), d, "round trip at {d}");
+        }
+    }
+
+    #[test]
+    fn a_new_interval_job_runs_at_once_and_a_new_named_job_waits_for_its_hour() {
+        let state = State::default();
+        let now = 1_700_000_000_000i64;
+        let every = job("tick", "every 30m");
+        let daily = job("brief", "daily 07:30");
+        let jobs = vec![every, daily];
+        let due_now = due(&jobs, &state, now);
+        assert_eq!(due_now.len(), 1, "only the interval job");
+        assert_eq!(due_now[0].name, "tick");
+    }
+
+    #[test]
+    fn an_interval_job_is_due_again_only_after_its_interval() {
+        let mut state = State::default();
+        let now = 1_700_000_000_000i64;
+        let jobs = vec![job("tick", "every 30m")];
+        state.jobs.insert(
+            "tick".into(),
+            JobState {
+                last_started_ms: Some(now - 29 * 60 * 1000),
+                ..Default::default()
+            },
+        );
+        assert!(due(&jobs, &state, now).is_empty(), "29 minutes is not 30");
+        state.jobs.insert(
+            "tick".into(),
+            JobState {
+                last_started_ms: Some(now - 31 * 60 * 1000),
+                ..Default::default()
+            },
+        );
+        assert_eq!(due(&jobs, &state, now).len(), 1);
+    }
+
+    #[test]
+    fn a_disabled_job_is_never_due_and_has_no_next_time() {
+        let mut state = State::default();
+        let mut j = job("tick", "every 1m");
+        j.enabled = false;
+        state.jobs.insert(
+            "tick".into(),
+            JobState {
+                last_started_ms: Some(0),
+                ..Default::default()
+            },
+        );
+        let jobs = vec![j.clone()];
+        assert!(due(&jobs, &state, 1_700_000_000_000).is_empty());
+        assert_eq!(next_due_for(&j, &state, 1_700_000_000_000), None);
+    }
+
+    #[test]
+    fn the_jobs_file_is_appended_to_and_a_block_cut_out_without_touching_the_rest() {
+        let root = temp_root();
+        let first = job("first", "every 1m");
+        let mut second = job("second", "daily 08:00");
+        second.deliver = Some("~/notes/brief.md".into());
+        second.skills = vec!["release-check".into()];
+        append_job(&root, &first).unwrap();
+        append_job(&root, &second).unwrap();
+
+        let text = std::fs::read_to_string(jobs_path(&root)).unwrap();
+        assert!(text.contains("[[job]]"));
+        assert!(text.contains("deliver = \"~/notes/brief.md\""));
+
+        let jobs = load(&root).unwrap();
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[1].skills, ["release-check"]);
+        assert_eq!(jobs[1].schedule, Schedule::Daily { hour: 8, minute: 0 });
+
+        assert!(remove_job(&root, "first").unwrap());
+        let jobs = load(&root).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].name, "second");
+        assert!(!remove_job(&root, "nope").unwrap());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn replacing_a_block_keeps_the_file_around_it() {
+        let root = temp_root();
+        append_job(&root, &job("one", "every 1m")).unwrap();
+        append_job(&root, &job("two", "every 2m")).unwrap();
+        let path = jobs_path(&root);
+        let before = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, format!("{before}\n# keep me\n")).unwrap();
+
+        let mut paused = job("one", "every 1m");
+        paused.enabled = false;
+        replace_job(&root, &paused).unwrap();
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("# keep me"), "the comment survives");
+        assert!(text.contains("enabled = false"), "the change landed");
+        let jobs = load(&root).unwrap();
+        assert!(!jobs[0].enabled);
+        assert!(jobs[1].enabled);
+        assert!(replace_job(&root, &job("ghost", "every 1m")).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn two_jobs_cannot_share_a_name() {
+        let root = temp_root();
+        append_job(&root, &job("same", "every 1m")).unwrap();
+        let err = append_job(&root, &job("same", "every 2m"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("already exists"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_job_with_an_empty_prompt_is_refused() {
+        let root = temp_root();
+        std::fs::create_dir_all(root.join("cron")).unwrap();
+        std::fs::write(
+            jobs_path(&root),
+            "[[job]]\nname = \"x\"\nschedule = \"every 1m\"\nprompt = \"  \"\n",
+        )
+        .unwrap();
+        let err = load(&root).unwrap_err().to_string();
+        assert!(err.contains("empty prompt"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_unknown_key_is_refused_rather_than_silently_ignored() {
+        let root = temp_root();
+        std::fs::create_dir_all(root.join("cron")).unwrap();
+        std::fs::write(
+            jobs_path(&root),
+            "[[job]]\nname = \"x\"\nschedule = \"every 1m\"\nprompt = \"p\"\nsechdule = \"every 2m\"\n",
+        )
+        .unwrap();
+        assert!(load(&root).is_err(), "a typo in a key must not pass");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn state_round_trips_and_a_missing_file_is_empty_state() {
+        let root = temp_root();
+        assert!(load_state(&root).unwrap().jobs.is_empty());
+        let mut state = State::default();
+        state.jobs.insert(
+            "tick".into(),
+            JobState {
+                last_started_ms: Some(5),
+                last_finished_ms: Some(6),
+                last_outcome: Some("ok".into()),
+                runs: 1,
+            },
+        );
+        save_state(&root, &state).unwrap();
+        let back = load_state(&root).unwrap();
+        assert_eq!(back.get("tick").runs, 1);
+        assert_eq!(back.get("tick").last_outcome.as_deref(), Some("ok"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_second_tick_does_not_take_the_lock_and_an_abandoned_one_does() {
+        let root = temp_root();
+        let now = crate::session::now_ms() as i64;
+        let held = lock(&root, now).unwrap().expect("first tick takes it");
+        assert!(lock(&root, now).unwrap().is_none(), "second tick waits");
+        drop(held);
+        assert!(
+            lock(&root, now).unwrap().is_some(),
+            "the lock is released when the tick ends"
+        );
+
+        // Pretend the process died holding it: age the file past the stale mark.
+        let path = root.join("state").join("cron.lock");
+        drop(std::fs::File::create(&path).unwrap());
+        let old =
+            std::time::SystemTime::now() - std::time::Duration::from_millis(STALE_LOCK_MS + 5_000);
+        filetime_set(&path, old);
+        let taken = lock(&root, now)
+            .unwrap()
+            .expect("a stale lock is taken over");
+        assert!(taken.took_over_stale);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn filetime_set(path: &Path, when: std::time::SystemTime) {
+        // No dependency for this: `utimensat` through libc, unix only. Elsewhere the test is a
+        // no-op and the stale-lock path is covered by the branch above.
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let c = std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap();
+            let times = [
+                libc::timespec {
+                    tv_sec: when
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0),
+                    tv_nsec: 0,
+                },
+                libc::timespec {
+                    tv_sec: when
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs() as i64)
+                        .unwrap_or(0),
+                    tv_nsec: 0,
+                },
+            ];
+            // SAFETY: a valid C string and an array of exactly two timespecs, as the call
+            // requires.
+            unsafe {
+                libc::utimensat(libc::AT_FDCWD, c.as_ptr(), times.as_ptr(), 0);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = (path, when);
+    }
+
+    #[test]
+    fn runs_are_written_newest_first() {
+        let root = temp_root();
+        for ms in [1, 2, 3] {
+            write_run(&root, "tick", ms, "hello").unwrap();
+        }
+        let runs = recent_runs(&root, "tick", 10);
+        assert_eq!(runs.len(), 3);
+        assert!(runs[0].to_string_lossy().contains("3.md"), "newest first");
+        assert_eq!(recent_runs(&root, "nothing", 10).len(), 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_job_name_becomes_a_directory_so_it_is_held_to_an_alphabet() {
+        for bad in ["..", "a/b", "with space", ""] {
+            assert!(validate_job_name(bad).is_err(), "{bad:?} must be refused");
+        }
+        assert!(validate_job_name("nightly-backup_2").is_ok());
+    }
+}

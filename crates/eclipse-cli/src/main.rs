@@ -1,4 +1,5 @@
 mod commands;
+mod cron_cli;
 mod markdown;
 mod repl;
 mod scripts_cli;
@@ -88,6 +89,11 @@ enum Cmd {
         /// Print the moves without making them
         #[arg(long)]
         dry_run: bool,
+    },
+    /// Prompts that run on a timer: what is scheduled, and the tick the timer invokes
+    Cron {
+        #[command(subcommand)]
+        action: CronCmd,
     },
     /// Manage configuration
     Config {
@@ -232,6 +238,54 @@ enum PluginsCmd {
 enum ProfilesCmd {
     /// List profiles, their config overlays and their sessions
     List,
+}
+
+#[derive(Subcommand)]
+enum CronCmd {
+    /// What is scheduled, what ran, and when it fires next
+    List,
+    /// One tick: run the jobs that are due (this is what the timer invokes)
+    Run {
+        /// Run this job whether or not it is due
+        name: Option<String>,
+        /// Run every enabled job now, due or not
+        #[arg(long)]
+        force: bool,
+    },
+    /// Schedule a prompt
+    Add {
+        #[arg(long)]
+        name: String,
+        /// `every 30m`, `hourly`, `daily 07:30` or `weekly mon 09:00` (local time)
+        #[arg(long)]
+        schedule: String,
+        #[arg(long)]
+        prompt: String,
+        /// Also write the reply to this file (`~/notes/brief.md`)
+        #[arg(long)]
+        deliver: Option<String>,
+        /// Pin the job to one route, instead of following the config's chain
+        #[arg(long)]
+        route: Option<String>,
+        /// Start here, instead of wherever the timer starts
+        #[arg(long)]
+        workdir: Option<String>,
+        /// Load this skill before the prompt runs; may be repeated
+        #[arg(long = "skill")]
+        skills: Vec<String>,
+    },
+    /// Remove a job, leaving every other one as it was
+    Remove { name: String },
+    /// The most recent runs of a job, newest first
+    Logs {
+        name: String,
+        #[arg(long, default_value_t = 5)]
+        limit: usize,
+    },
+    /// Install and enable the systemd user timer that runs `cron run` every minute
+    InstallTimer,
+    /// Disable and remove that timer
+    RemoveTimer,
 }
 
 #[derive(Subcommand)]
@@ -1322,6 +1376,44 @@ async fn real_main() -> Result<()> {
                     }
                 }
                 ScriptsCmd::Cat { name } => scripts_cli::cat(&cfg, name)?,
+            }
+        }
+        Some(Cmd::Cron { action }) => {
+            let cfg = load_config(&cli)?;
+            let root = config::home_root(&process_env).ok_or_else(|| {
+                anyhow::anyhow!("cannot find the Eclipse home directory: HOME is not set")
+            })?;
+            match action {
+                CronCmd::List => cron_cli::list(&cfg, &root, &style)?,
+                CronCmd::Run { name, force } => {
+                    let code = cron_cli::run(&cfg, &root, name.as_deref(), *force, &style).await?;
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
+                }
+                CronCmd::Add {
+                    name,
+                    schedule,
+                    prompt,
+                    deliver,
+                    route,
+                    workdir,
+                    skills,
+                } => cron_cli::add(
+                    &root,
+                    name,
+                    schedule,
+                    prompt,
+                    deliver.as_deref(),
+                    route.as_deref(),
+                    workdir.as_deref(),
+                    skills.clone(),
+                    &style,
+                )?,
+                CronCmd::Remove { name } => cron_cli::remove(&root, name, &style)?,
+                CronCmd::Logs { name, limit } => cron_cli::logs(&root, name, *limit, &style)?,
+                CronCmd::InstallTimer => cron_cli::install_timer(&style)?,
+                CronCmd::RemoveTimer => cron_cli::remove_timer(&style)?,
             }
         }
         Some(Cmd::Profiles { action }) => match action {

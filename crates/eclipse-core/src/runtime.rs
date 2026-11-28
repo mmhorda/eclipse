@@ -356,6 +356,16 @@ fn base_registry(
         );
     }
 
+    // `cronjob_manage` writes `cron/jobs.toml`, the same file `eclipse cron` reads and the timer
+    // executes. Scheduling work is not the agent's own file the way MEMORY.md is: it is the
+    // user's time and the user's model budget, spent later without them there to say no. `ask`.
+    if let Some(root) = crate::config::home_root(env) {
+        registry.register(
+            Arc::new(crate::tools_cron::CronTool::new(root)),
+            crate::config::Policy::Ask,
+        );
+    }
+
     // `skill_view` only reads a file inside a skill the agent was invited to read, so it is
     // `allow`. `skill_manage` writes the user's skills directory, which is not the agent's own
     // file the way MEMORY.md is, so it is `ask`. Skills do not contribute tools of their own:

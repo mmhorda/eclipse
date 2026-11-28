@@ -796,8 +796,23 @@ fails if it rises above that floor. The download needs GLIBC 2.34 as published.
 `[update]` check therefore has something real to read — untested on a released install,
 because no machine has one yet.
 
-**Still to do:** the systemd user timer for the cron tool — `install.sh` is what would install
-it, and it lands with the scheduling milestone rather than before it. macOS and Windows
+**Landed — scheduled prompts.** `eclipse cron add|list|run|logs|remove|install-timer|
+remove-timer`, jobs in `cron/jobs.toml` (append and single-block cut, so hand edits survive),
+`cronjob_manage` for the agent (policy `ask`, and it cannot run a job — that is the tick's
+authority, where there is a lock and a log), schedules in local time via `libc` with a pure-Rust
+civil-date conversion, a tick lock that is taken over after thirty minutes, and runs written to
+`cron/runs/<job>/<ms>.md`. `install.sh --with-timer` installs the systemd user timer.
+Exercised end to end against a live server: add → tick → real reply → delivered file → state →
+`logs`, and a failing run (wrong model id) that wrote the error, recorded `failed` and exited 1.
+
+Two bugs the live runs found and the tests did not: `saturating_sub` clamps at the type's bounds
+rather than at zero, so a lock file written a few milliseconds ahead of our clock read as 584
+years old and every tick took it over; and the run-log header printed "in 0s" where a timestamp
+belonged.
+
+**Still to do:** `session` continuity for a job (resume a named session between runs, so a
+recurring prompt accumulates context instead of starting cold each time), and per-job `[agent]
+max_iterations`. Neither is in the file format yet. macOS and Windows
 binaries, and `[update]`'s release-channel check, follow the repository going public. Deferred:
 crates.io (needs a registry decision), distro packaging.
 

@@ -1031,6 +1031,66 @@ eclipse run -s notes "what do I prefer?"      # same session: it sees the histor
 invalid session id`. `run` does **not** print the id of an auto-created session; find
 it afterwards with `eclipse sessions list`, or pick your own id with `-s` up front.
 
+## Scheduled prompts: `eclipse cron`
+
+A cron job is a prompt with a time. It runs unattended, in a fresh conversation, and writes
+what came back to `cron/runs/<job>/<timestamp>.md`.
+
+```sh
+eclipse cron add --name brief --schedule "daily 07:30" \
+    --prompt "Summarise what changed in ~/src overnight and write it to ~/notes/brief.md"
+
+eclipse cron list          # what is scheduled, when each fires next, what it did last
+eclipse cron run brief     # run it now, whatever the schedule says
+eclipse cron logs brief    # the last five runs, newest first
+eclipse cron remove brief
+
+eclipse cron install-timer # a systemd user timer that ticks once a minute
+```
+
+Schedules, in **local** time:
+
+| Form | Meaning |
+|---|---|
+| `every 30m`, `every 2h`, `every 1d` | an interval, counted from the last start; a minute is the floor |
+| `hourly` | the same as `every 1h` |
+| `daily 07:30` | every day at that wall-clock time, across DST |
+| `weekly mon 09:00` | every week on that weekday (three-letter name) at that time |
+
+**A job that has never run starts immediately if it is an interval, and at its next named
+moment if it is not.** Installing the timer at noon does not fire a 07:30 briefing on the spot;
+it waits until tomorrow morning, and `cron list` says when.
+
+The file is the source of truth: `cron/jobs.toml` holds one `[[job]]` block per job, and you can
+edit it by hand — comments, ordering and formatting included. `add` appends, `remove` cuts that
+block out and touches nothing else, `pause`/`resume` (through the `cronjob_manage` tool) rewrite
+one block. Nothing here will reformat your file.
+
+```toml
+[[job]]
+name = "brief"
+schedule = "daily 07:30"
+deliver = "~/notes/brief.md"   # optional: also write the reply here
+route = "local"                # optional: pin to one route, no fallback
+workdir = "~/src"              # optional: where the job starts
+skills = ["weekly-digest"]     # optional: loaded with skill_view before the prompt
+prompt = "..."
+```
+
+What an unattended run does **not** do: it does not ask permission. Tools are approved up front
+for a job's run, the same as `-y`, because a prompt that stops to ask a question at 07:30 has
+done nothing. A job is therefore a standing grant to use the tools its prompt reaches for —
+write the prompt accordingly, and pin `route` when the work must not leave a particular server.
+
+One tick runs each due job at most once: a machine that was off for a day does not come back to
+twenty-four catch-up runs. Two ticks cannot overlap — the second finds a lock and exits — and a
+lock left behind by a killed run is taken over after thirty minutes rather than wedging the
+schedule forever.
+
+`install-timer` writes `~/.config/systemd/user/eclipse-cron.{service,timer}` and enables it, as
+your user, with no root. To have jobs run while you are logged out, `loginctl enable-linger
+$USER` (that one needs root). `install.sh --with-timer` does the same thing during install.
+
 ## The REPL
 
 Run `eclipse` with no subcommand (optionally `eclipse -s <id>` to resume or name
