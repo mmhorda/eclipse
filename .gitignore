@@ -1,3 +1,12 @@
 /target
 __pycache__/
 *.py[cod]
+
+# Secrets. `config init` writes .env beside the config, outside any checkout, but a .env in
+# here while testing is one careless `git add -A` away from being published — and once it is
+# in a public history it stays there.
+.env
+.env.*
+!.env.example
+*.pem
+*.key
