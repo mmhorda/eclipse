@@ -60,6 +60,8 @@ them). Nothing needs root unless the prefix does.
 - **[docs/TECHNICAL.md](docs/TECHNICAL.md)**: architecture: crate/module layout, data
   flow, config resolution, storage layout, the security model in detail, limitations,
   test coverage map and dependencies.
+- **[docs/RIG-STUDY.md](docs/RIG-STUDY.md)**: what the rig.rs documentation has that this
+  agent does not, what we deliberately skip, and the milestones (M9–M15) that came out of it.
 
 Quick start from a checkout (details in the user guide):
 

@@ -9,9 +9,10 @@ milestone below carries the design decisions already made so they are not re-lit
 - **Status:** 0.1.0, alpha. Core loop, CLI, dashboard, sessions, streaming, cancellation,
   approvals, plugins, profiles, provider wire profiles all work and are tested.
   338 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
-- **Repo:** https://github.com/mmhorda/eclipse (private).
+- **Repo:** https://github.com/mmhorda/eclipse (public, Apache-2.0).
 - **Read next:** [docs/USER.md](USER.md) for how it behaves today,
-  [docs/TECHNICAL.md](TECHNICAL.md) for how it is built.
+  [docs/TECHNICAL.md](TECHNICAL.md) for how it is built, [docs/RIG-STUDY.md](RIG-STUDY.md)
+  for the gap analysis against rig.rs that M9–M15 come from.
 
 ## Order of work
 
@@ -31,6 +32,21 @@ and M1's first slice — `.env`, `${VAR}`, precedence, redaction (`601c048`). De
 | M7 | MCP plugin kind | the cheapest way to jump capability | M |
 | M8 | Hardening leftovers | known gaps, none blocking daily use | M–XL |
 | — | M5.4 leftovers (picker, dashboard search) | small, and the store already answers the queries | S |
+
+**Loop maturity** (from [RIG-STUDY.md](RIG-STUDY.md) — the agent loop itself, not the
+product around it). Order matters: M9 is the extension point every later milestone uses.
+
+| # | Milestone | Why it is here | Size |
+|---|---|---|---|
+| **M9** | Hook surface + per-turn request patch | one in-process event enum replaces hardcoded policy in `runtime.rs`; everything below becomes a hook | L |
+| **M11** | Per-run budget + tool concurrency | the loop's two hardcoded constants: `max_iterations` from config, tools one at a time | S–M |
+| **M10** | Provider options + error taxonomy | a dropped connection or a cut stream loses the turn; options are three fields and a JSON escape hatch | M |
+| **M12** | Model routes, fallback, subagents | local-first/degrade-on-failure cannot be written down today; this is Max's real runtime shape | M |
+| **M14** | Streaming + tracing + cassette | reasoning and tool-argument deltas, spans you can ship, record/replay for the loop | M |
+| **M13** | Durable runs, out-of-process approvals | approval that survives a restart; scoped to pending calls, not a second state machine | L |
+| **M15** | Structured output (`prompt_typed`) | typed extraction and machine-checkable replies; smallest of the seven | S–M |
+
+Recommended order is the table order. M10 can swap with M11 if a provider is flaking.
 
 M1 → M2 → M4 is the spine: config decides where the files live, M2 defines what goes into
 the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved.
@@ -339,6 +355,215 @@ produces a tool error, not a hang.
   know yet. Better as a warning-first pass (`config check` listing unknown keys) than a hard
   failure.
 
+## M9 — Hook surface and per-turn request patch
+
+**Today:** the loop in `runtime.rs` has exactly two extension points, and both are around
+*tools*: plugin `before_tool`/`after_tool`, running as separate processes. Anything else —
+redact a result, retry a truncated turn, steer a model choice, audit a run — is a code edit
+in `runtime.rs`. Rig's lesson is that this is one trait, not one feature per policy.
+
+**Wanted:** an in-process event surface inside the loop, plus the ability to change one
+turn's request without changing the agent.
+
+```rust
+// eclipse-core/src/hooks.rs
+pub enum AgentEvent2 { /* internal, distinct from the CLI-facing AgentEvent */ }
+
+pub trait LoopHook: Send + Sync {
+    async fn on_run_start(&self, ctx: &HookCtx, ev: RunStart<'_>) -> RunStartAction { .. }
+    async fn on_completion_call(&self, ctx: &HookCtx, ev: CallEvent<'_>) -> CallAction { .. }
+    async fn on_model_turn_finished(&self, ctx: &HookCtx, ev: Turn<'_>) -> TurnAction { .. }
+    async fn on_dispatch(&self, ctx: &HookCtx, ev: Dispatch<'_>) -> DispatchAction { .. }
+    async fn on_outcome(&self, ctx: &HookCtx, ev: Outcome<'_>) -> OutcomeAction { .. }
+    async fn on_run_settled(&self, ctx: &HookCtx, ev: Settled<'_>) { .. }
+}
+```
+
+Note the naming hazard: `AgentEvent` already means "what the CLI/TUI/dashboard renders".
+The hook type must be a different name and a different module, or every reader of the
+runtime will conflate progress notifications with control flow.
+
+Design decisions to hold:
+
+- **Actions, not booleans.** Every method returns an action enum with a `proceed` default, so
+  adding an event does not break existing hooks and a hook that returns nothing never
+  changes behaviour.
+- **`RequestPatch` per turn:** `preamble`, `temperature`, `max_tokens`, `tool_choice`,
+  `active_tools` (an allow-list of advertised tools), `extra_params` (shallow merge),
+  `documents` (extra context messages), `history` (replacement). Patches are not sticky —
+  the event fires on every turn, and the docs must say so loudly, because a patch that sets
+  `tool_choice: required` every turn is an infinite-loop generator.
+- **`on_model_turn_finished` can `repeat()` or `retry_with_feedback(text)`** — this is how
+  "the model answered with an unfinished tool call" or "it ran out of output tokens" gets
+  fixed without a second request from the CLI.
+- **Order and composition:** hooks run in registration order; patches merge, rewrites chain,
+  `stop` ends the chain. `stop` maps to `Error::Cancelled` with the history so far.
+- **Hooks are awaited inline**, so they must stay cheap; a hook that shells out needs to be
+  a plugin, not a hook. Document it next to the trait.
+- **Plugins keep their process boundary.** M9 does not let a hook do I/O; that stays the
+  plugin protocol's job. If a policy is worth sharing, it is worth a plugin.
+- **Invalid tool calls:** we are already more tolerant than rig (unknown tool and malformed
+  arguments become tool errors the model reads, never a failed run). Keep that, and add the
+  two things we lack: `repair(name)` in a hook, and `max_consecutive_malformed_tool_calls`
+  so a model stuck in a JSON loop fails loudly instead of spinning to `max_iterations`.
+
+Done when: a hook can rewrite a tool result before the model sees it, patch the first turn's
+`tool_choice` only, force a retry with feedback on a truncated turn, and stop a run — each
+covered by a test named as a sentence, and `runtime.rs`'s own policy code reduced to the
+hooks it ships with.
+
+## M10 — Provider options and an error taxonomy
+
+**Today:** `Error::Provider(String)` — the status, the body and the request id are formatted
+into a string and lost. `send()` retries 429 and 5xx only; a connection reset, a timeout or
+a stream cut mid-reply fails the run on the spot. Rig classifies all of transport, timeout,
+408/429/5xx and truncation as retryable, and keeps the provider's reply.
+
+**Wanted:**
+
+- `Error::Provider(ProviderFailure)` with `kind()`, `is_retryable()`, `status()`, `body()`,
+  `request_id()`. Variants worth having: `Transport`, `Http { status, body }`,
+  `Unauthorized`, `InvalidRequest`, `Truncated`, `Response`. `#[non_exhaustive]`.
+- Retry policy keyed on `is_retryable()`, not on an inline status check. A stream that ends
+  before `[DONE]`/`finish_reason` is `Truncated` and gets one retry — but only if nothing was
+  streamed to the UI yet, otherwise the user sees duplicated text. Encode that rule.
+- **Typed request options** on `[provider]`: `top_p`, `seed`, `stop`, `reasoning_effort`,
+  `parallel_tool_calls`, and `tool_choice` (`auto`/`none`/`required`/named) replacing the
+  profile's boolean. Each is optional; unset means "do not send" so a backend that rejects
+  unknown fields is never given one. `[provider] extra_body` (JSON, merged last) stays as the
+  escape hatch for `chat_template_kwargs` and friends.
+- Keep `ProviderProfile` as the wire-profile layer: options are *what we want*, the profile
+  is *how this backend spells it*. `max_tokens_field` already works that way.
+
+Done when: a connection reset mid-run retries and succeeds against a flaky test server; a
+500 with a body surfaces status, body and request id; an unsupported option fails with a
+message naming the option and the model rather than a 400 nobody can read; `top_p` and
+`seed` reach the wire in a recorded request test.
+
+## M11 — Per-run budget and tool concurrency
+
+**Two hardcoded constants** in the loop:
+
+1. `max_iterations` comes only from `[agent]` config. Rig exposes `max_turns` per run and a
+   default on the builder. We want `run --max-iterations N`, `Agent::run_with(...)` and the
+   dashboard's POST body to override it, with the config value as the default and the
+   resolved number reported in the startup panel and `/status` (so "it stopped at 12" is
+   never a mystery).
+2. Tools are dispatched one at a time in a `for` loop. A model that emits `read_file`,
+   `list_dir` and `fetch` in one turn pays three round trips. Add `[tools] concurrency`
+   (default 1, `0` means 1) and run one turn's calls through a `tokio::Semaphore`, committing
+   results to the session **in the order the model emitted them**, never in completion order
+   — the transcript is read by a model next, and out-of-order tool results break pairing for
+   strict backends.
+
+Design decisions:
+
+- `Approver` calls stay **serial** even when tools run concurrently. Two approval modals
+  interleaved is a UI bug; queue them.
+- A cancelled run drops the remaining futures; `shell` already kills its child on drop, so
+  concurrency must not weaken cancellation. Test it.
+- `before_tool`/`after_tool` plugin hooks run inside the tool's future, so with concurrency
+  > 1 their output can interleave. State that in the docs and make the hook payload carry
+  the tool call id.
+
+Done when: three tool calls in one turn finish in roughly the time of the slowest, the
+transcript order matches the model's order, approvals are still one at a time, and a
+cancelled concurrent run writes no partial results.
+
+## M12 — Model routes, fallback, and subagents
+
+**Today:** one `[provider]` per process. The chain Max actually runs — local model first,
+the big box second, cloud last — cannot be expressed.
+
+**Wanted, in two slices:**
+
+1. **Routes.** `[[provider.route]] name = "local" | base_url | model | api_key_env`, with the
+   existing `[provider]` becoming the `default` route. Then:
+   - `run --route local`, `ECLIPSE_ROUTE`, and a `[provider] fallback = ["local", "big", "cloud"]`
+     order;
+   - a **fallback hook** that reacts to `ProviderFailure::is_retryable()` or a timeout by
+     moving to the next route, one attempt per route, and saying so in the readout
+     (`route: local → big (timeout)`), never silently;
+   - a `LoopHook::on_model_select` equivalent so a route can be picked per turn. That is M9's
+     event, so M12 depends on it and cannot ship first.
+2. **Subagents (`M12b`).** `delegate` as a built-in tool: spawn a child agent from a named
+   route with its own preamble and budget, return its final answer as the tool result. Keep
+   it a tool, not a scheduler — no queues, no fan-out beyond a small cap, and no child
+   writing to the parent's session.
+
+Done when: with the first route's server stopped, a run completes on the second route and
+the readout shows the hop; a run pinned to one route fails rather than silently falling back;
+a subagent's answer arrives as a tool result with its own usage reported separately.
+
+## M13 — Durable runs and out-of-process approvals
+
+**Today:** the approval gate is an in-process `Approver` trait; if the CLI dies while a
+`write_file` waits for `y`, the call is simply unrecorded (the transcript repairs the dangling
+call on the next run, which is correct but loses the intent).
+
+**Wanted, deliberately narrow:** not a second state machine. Persist the *pending tool calls*
+of a run — session id, turn, the model's calls, and the decision when it arrives — and let a
+later process pick them up. Two entry points:
+
+- `eclipse run --approvals-out file` / the dashboard's existing modal, with the pending set
+  written to the session row so a closed dashboard can be reopened and still see "3 calls
+  waiting";
+- `eclipse approve <session> [--all|--index N] [--deny reason]`, which resolves them and
+  resumes the loop from the persisted history.
+
+Design decisions: fail-closed (anything but an explicit approval is a denial the model reads);
+resolved-but-unrun calls are answered as `not executed`; the resumed run reuses the session
+lock so two processes cannot resume the same run; and `Error::Cancelled` keeps meaning
+"stopped on purpose", not "waiting".
+
+Done when: a run paused on an approval survives a process restart, `eclipse approve`
+completes it, the transcript shows the denial/approval as the tool result, and a second
+resume attempt is refused by the lock.
+
+## M14 — Streaming, tracing, cassette
+
+1. **Streaming parity.** Today `Delta(String)` is text only. Add reasoning deltas (models
+   behind `chat_template_kwargs` emit thinking) and tool-call **argument** deltas (a UI can
+   show a `write_file` being composed). Keep `AgentEvent` flat: `ReasoningDelta(String)`,
+   `ToolCallDelta { index, json }`. Also **stop dropping `reasoning` from a parsed reply** —
+   `Message` has no field for it, so a model that needs its reasoning round-tripped in the
+   next request gets a 400. Add `reasoning: Option<String>` (skip when empty) and include it
+   in the request body only when the profile says the backend wants it.
+2. **Tracing.** `tracing` + spans only, no exporter in core: `invoke_agent` (one run),
+   `chat` (one request: model, route, tokens, cache hits, finish reason), `execute_tool`
+   (name, call id, outcome, duration). Content (prompts, args, results) **off by default**,
+   opted in by `[agent] trace_content = true`. Attribute names follow OpenTelemetry's GenAI
+   conventions so Langfuse/Phoenix read them without a mapping — that is free interop and
+   the only part of rig's observability worth copying literally. `RUST_LOG` drives the
+   subscriber from the CLI; the dashboard gets nothing new.
+3. **Cassette.** Record one run's effects (requests, tool calls, results) to
+   `<state>/cassettes/<name>.json`; replay answers from it and **fails at the first
+   divergence** with the effect named. This is the tool that lets CI prove "the prompt did
+   not change by accident", and it is what our `Scripted` test provider should grow into
+   instead of being re-implemented per test.
+
+Done when: a recorded llama.cpp run replays with no server running; a changed preamble makes
+the replay fail naming the effect; a span tree from a two-turn tool run shows one `chat` per
+request and one `execute_tool` per call; reasoning deltas render in the TUI without breaking
+the transcript.
+
+## M15 — Structured output
+
+**Wanted:** `agent.prompt_typed::<T>(p)` equivalent: send `response_format: {"type":
+"json_schema", ...}` built from `schemars` (or from a JSON file, so plugin tools can reuse the
+same schema), parse the reply, and on a parse failure retry once with the serde error as
+feedback. Config: `[agent] output_schema = "schemas/plan.json"` for a default, and a per-run
+override.
+
+This is what makes a `memory` tool (M2) and a planning step trustworthy: a tool that
+receives `{"entries": [...]}` does not need to parse prose. Backends that ignore
+`response_format` must degrade to "parse anyway, report the failure" — never to a silent
+empty value.
+
+Done when: a typed prompt round-trips a struct against llama.cpp; a backend that ignores the
+schema still yields a parsed value or a clear error; one retry with the serde error happens
+exactly once and is visible in the readout.
+
 ## Decisions already made (do not re-litigate)
 
 1. **Plugins are data plus a process.** No ABI, no interpreter, no in-process plugin code.
@@ -354,13 +579,22 @@ produces a tool error, not a hang.
    to load, the loader is wrong, not the skill.
 7. **Memory is per profile and budgeted**, written atomically under a lock, and every write is
    visible to the user.
+8. **No `rig-core` dependency.** Its concepts, not its code: we keep our own loop, our own
+   tool registry and our OpenAI-compatible wire with pluggable profiles. The study and the
+   reasons live in [RIG-STUDY.md](RIG-STUDY.md).
+9. **No vector store, no embeddings, no RAG in core.** Retrieval is FTS5 and grep. If semantic
+   recall is ever wanted it arrives as a plugin, not a crate.
+10. **Hooks are policy, not authorization.** A guard makes a bad call hard; the tool, the plugin
+    process or an OS sandbox is what makes it impossible. Never describe a hook as a sandbox.
+11. **Loop behaviour is data, not an edit.** After M9, a new policy is a hook or a config key.
+    A change to `runtime.rs` that hardcodes a rule is the thing this list exists to prevent.
 
 ## If this session is dead
 
 ```sh
 cd /mnt/sandbox/projects/rust-agent
 git pull                              # repo: github.com/mmhorda/eclipse
-cargo test --workspace --offline      # 310 tests, must be green before anything else
+cargo test --workspace --offline      # 338 tests, must be green before anything else
 ./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why
 ```
 
