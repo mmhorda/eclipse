@@ -284,7 +284,12 @@ do_install() {
     if [ "$DRY_RUN" = 1 ]; then
         say "  would run: cargo build ${build_flags[*]-} --locked -p eclipse-cli -p eclipse-web"
     elif [ "$SKIP_BUILD" = 0 ]; then
-        command -v cargo >/dev/null 2>&1 || die "cargo not found: install Rust from https://rustup.rs"
+        command -v cargo >/dev/null 2>&1 || die "cargo not found: install Rust from https://rustup.rs (or re-run with --no-build to install a build you already have)"
+        # A rustup with no default toolchain answers every command with an error that does not
+        # say what to do. Ask it once, here, so the answer is one line instead of a stack of them.
+        if ! cargo --version >/dev/null 2>&1; then
+            die "cargo is installed but has no toolchain to run — run: rustup default stable"
+        fi
         step "building (cargo build $PROFILE)"
         cargo build ${build_flags[@]+"${build_flags[@]}"} --locked -p eclipse-cli -p eclipse-web
     else

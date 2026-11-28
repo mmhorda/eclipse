@@ -1,0 +1,109 @@
+name: Release
+
+# A tag is the release. `v0.1.0` builds the binaries, attaches them to a GitHub release with
+# SHA256SUMS and the matching CHANGELOG section, and refuses to run if the tag and the version in
+# Cargo.toml disagree — a release whose name does not match `eclipse --version` is a worse bug
+# than a missing release.
+#
+# Nothing here interpolates workflow input: the tag name is the only value read from the event,
+# and it is checked against Cargo.toml before it is used.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      # The tag and the crate version are one fact stated twice. This is the check that they are
+      # the same fact, and it runs before anything is built so a mistake costs a minute.
+      - name: Tag matches Cargo.toml
+        run: |
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME#v}"
+          # A tag becomes part of a filename and of an awk pattern below. Only a tag pushed by
+          # someone with write access gets this far, but the shape is checked anyway: `v`, three
+          # numbers, and only characters a release name can carry.
+          case "$tag" in
+            [0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::tag $GITHUB_REF_NAME is not vMAJOR.MINOR.PATCH"; exit 1 ;;
+          esac
+          case "$GITHUB_REF_NAME" in
+            *[!A-Za-z0-9._-]*) echo "::error::tag $GITHUB_REF_NAME carries characters a release name cannot"; exit 1 ;;
+          esac
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          echo "tag $tag, version $version"
+          test "$tag" = "${version%%-*}" || {
+            echo "::error::tag $GITHUB_REF_NAME does not match version $version in Cargo.toml"
+            exit 1
+          }
+
+      # The suite runs on the tag too, not only on the branch: a release built from a commit that
+      # was never verified is a release nobody should download.
+      - run: ./verify.sh
+
+      - name: Build
+        run: cargo build --release --locked -p eclipse-cli -p eclipse-web
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          name="eclipse-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu"
+          mkdir -p "dist/$name"
+          install -m 0755 target/release/eclipse "dist/$name/eclipse"
+          install -m 0755 target/release/eclipse-web "dist/$name/eclipse-web"
+          cp LICENSE README.md CHANGELOG.md install.sh "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          cd dist
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+
+      # release notes = the CHANGELOG section for this version, verbatim. Writing them by hand in
+      # two places is how a release ends up describing a different change than the file does.
+      # A first release's section is long, so the page carries its first 150 lines and points at
+      # the file for the rest — cut in the open, never silently.
+      - name: Notes from CHANGELOG
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          awk -v v="$version" '
+            $0 ~ "^## \\[" v "\\]" { inside = 1; next }
+            inside && /^## / { exit }
+            inside { print }
+          ' CHANGELOG.md > notes.md
+          if [ ! -s notes.md ]; then
+            echo "::error::CHANGELOG.md has no section for $version"
+            exit 1
+          fi
+          total=$(wc -l < notes.md)
+          if [ "$total" -gt 150 ]; then
+            head -150 notes.md > notes_head.md
+            {
+              cat notes_head.md
+              echo
+              echo "---"
+              echo "*The rest of this release's list — $((total - 150)) more lines — is in"
+              echo "[CHANGELOG.md](https://github.com/${GITHUB_REPOSITORY}/blob/${GITHUB_REF_NAME}/CHANGELOG.md).*"
+            } > notes.md
+          fi
+          head -20 notes.md
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          body_path: notes.md
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          fail_on_unmatched_files: true

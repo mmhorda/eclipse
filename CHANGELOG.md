@@ -6,21 +6,43 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
-### Changed
+Nothing yet.
 
-- **One directory: `~/.eclipse`.** Config lived in `~/.config/eclipse`, sessions and
-  `install.json` in `~/.local/state/eclipse`, the binaries wherever `--prefix` pointed, and the
-  workspace was not recorded anywhere at all — four places to look for one program. Everything is
-  now under `$ECLIPSE_HOME` (default `~/.eclipse`): `bin/`, `config.toml`, `.env`, `memory/`
-  (`AGENT.md`, `USER.md`, `MEMORY.md`), `skills/`, `plugins/`, `profiles/<name>/`, `workspace/`
-  and `state/` (sessions, history, the install marker). XDG variables are no longer consulted,
-  deliberately: two roots for one agent is the thing this fixes. `install.sh` installs into
-  `<root>/bin` and symlinks `~/.local/bin/eclipse` there, so PATH keeps working. An existing
-  install is moved on the first command after upgrading, printing exactly what moved;
-  `eclipse migrate --dry-run` previews it, nothing is overwritten, and anything the layout does
-  not know about is left where it is and named.
+## [0.1.0] - 2026-11-28
+
+The first release. One directory, one binary, and an agent loop that runs against a local
+or hosted OpenAI-compatible server. Alpha: minor versions may break things.
 
 ### Added
+
+- Agent loop against any OpenAI-compatible chat-completions endpoint, with tool calling and
+  a configurable iteration cap.
+- Tools: `read_file`, `write_file`, `list_dir`, `shell`, `fetch`, each with a
+  `deny`/`ask`/`allow` policy; workspace-confined paths; SSRF-checked `fetch` with
+  HTML-to-text; shell timeout, output cap and process-group kill.
+- Sessions as plain JSONL under the state directory: list, show, delete, rename, export,
+  retention (`sessions prune`, opt-in `auto_prune`), one-run-per-session advisory lock.
+- Token-level streaming to the CLI and to the dashboard (`delta` events).
+- Cancellation: Ctrl-C in the CLI, a Stop button and `POST /api/runs/<id>/cancel` in the
+  dashboard; the run stops at its next boundary and the prompt is kept.
+- Context-window trimming with an optional summarising pass, and per-session memory of
+  dropped turns.
+- Retries with exponential backoff for provider 429/5xx, honouring `Retry-After`.
+- CLI: `run`, REPL with history, `config init|show|path`, `sessions`, `plugins`, `profiles`.
+- `eclipse-web`: loopback dashboard with token login, session list, streaming chat,
+  interactive approvals, profiles.
+- **Plugins**: a directory with `plugin.toml` adds tools (JSON Schema + command), prompt
+  fragments, provider wire profiles and `before_tool`/`after_tool` hooks. Allowlisted, run
+  as separate processes with a reduced environment, `override = true` required to replace a
+  built-in. Examples in `examples/plugins/`.
+- **Profiles**: `--profile` / `ECLIPSE_PROFILE` selects a config overlay plus its own
+  sessions, history and plugins; the `default` profile keeps the plain state directory.
+- **Provider wire profiles**: `openai` and `llamacpp` built in, pluggable and overridable by
+  name, plus `provider.max_tokens`.
+- `install.sh`: build, install, uninstall (with `--purge`), `--dry-run`.
+- Documentation: `docs/USER.md` (operator guide), `docs/TECHNICAL.md` (architecture, security
+  model, limitations, test map), `docs/TODO.md` (plan and handoff).
+- CI on GitHub Actions: `fmt`, `clippy -D warnings`, build and test with `--locked`.
 
 - **`/model` asks which provider first, when there is more than one.** With a route chain
   configured, `/model` opens a picker of the routes — each with the endpoint it points at — and
@@ -341,17 +363,6 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 - `ChatProvider::chat_stream_patched` applies a patch to the request body; a provider that
   cannot express one refuses it rather than silently dropping it.
 
-### Changed
-
-- **A `--route` pin now moves the aux and delegate routes too.** `--route` / `ECLIPSE_ROUTE` is
-  what you say when a run's text must not leave one server, so the summary route and the
-  subagent route follow the pin even when `[provider] aux` or `delegate` name another: a role
-  route that ignored the pin would be the leak the pin exists to prevent. `config show`,
-  `/status` and the panel print `summary → local (pinned)` instead of the overruled key, and a
-  `delegate` call that names another route is refused with that reason rather than obeyed.
-
-### Added
-
 - **`eclipse tools list` / `eclipse tools list --json` / `eclipse tools schema`.** Every
   registered tool with its policy, where it came from (`builtin`, `plugin:<name>`) and whether
   the model is offered it; and one JSON Schema (draft 2020-12, `$id: urn:eclipse:tools`)
@@ -360,29 +371,6 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 - **`[tools] disabled = ["shell"]`** removes tools outright — not offered, and a call that
   names one is refused with a message saying why. Stronger than `deny`, and it applies to
   plugin tools. A name that matches nothing is reported with the list of real names.
-
-### Changed
-
-- `eclipse context show` prints chars and bytes for every layer, the skills index, and the
-  notes about what was dropped.
-- `Context::for_config` takes the loaded plugins, because plugins can ship skills.
-- `ToolRegistry::from_config_with` takes the skill directories `shell` may use as a `cwd`;
-  `from_config` is unchanged and passes none.
-- The summary of trimmed turns now goes through an **auxiliary provider slot** rather than
-  straight to the main provider. It defaults to the main one, so behaviour is unchanged; the
-  slot is what M12 will point at a cheaper route.
-
-- The guards for a turn — in-process `dispatch` hooks and plugin `before_tool` — now all run
-  *before* any of that turn's tool calls, so a guard that refuses or stops means nothing in
-  that turn ran. A later call's guard used to be able to stop a run after an earlier call had
-  already executed and been stored.
-- Cancelling a run aborts the whole tool batch and stores nothing for that turn; results of
-  calls that had already finished used to be written. The next run answers every dangling
-  call instead, which is the same repair path a cancelled single call always used.
-- `--max-iterations 0` is refused (a CLI error, HTTP 400 on the dashboard) rather than
-  silently read as `1`.
-
-### Added
 
 - **`.env` for secrets, `${VAR}` in the config.** `config init` now writes a `.env` beside
   the config (`0600`) holding a generated dashboard token, and the config refers to it as
@@ -402,8 +390,6 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   quotes literal, double quotes honouring `\"` and `\\`, BOM and CRLF tolerated, invalid
   UTF-8 refused with the path, and no interpolation or command substitution inside the file.
 
-### Added
-
 - `[cli]`: `color`, `markdown`, `approval` (`"ask"`/`"auto"`) and `history_size`. `approval =
   "auto"` is the `--yes` flag written down; both reach the runtime through one function, so a
   setting and a flag cannot disagree. `color`/`markdown` default to *deciding from the
@@ -415,37 +401,6 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   dashboard see identical config).
 - With an `ask` policy and no terminal to prompt on, a tool call is refused rather than
   allowed: a script gets a refusal, not a silent yes.
-
-### Changed
-
-- `config init --force` replaces the config and **never** an existing `.env`: rewriting a
-  config is not consent to lose someone's secrets.
-- **Sessions live in SQLite.** `sessions.db` in the session directory replaces one JSONL file
-  per session: a `sessions` row (title, preview, counts, updated time), a `messages` row per
-  message holding the message JSON verbatim, a `memory` row, and an FTS5 index. WAL, so a
-  reader never blocks a write. `SessionStore` keeps its public API, so the CLI, the TUI, the
-  dashboard and every test were untouched by the swap.
-  Existing `<id>.jsonl` transcripts are imported once, in one transaction, with their title
-  and memory sidecars, and the files are **left on disk** — a wrong database must never be
-  the reason a transcript is gone. Import is idempotent; deleting the database re-imports.
-  A legacy file corrupt in the middle is refused whole and reported rather than half
-  imported. Deleting a session also removes its legacy files, because otherwise the importer
-  would resurrect it on the next open.
-- `eclipse sessions search` finds a session by what was said in it — message text and tool
-  call arguments — with FTS5 when available and `LIKE` when not. Query terms are quoted
-  before they reach `MATCH`, so quotes, `AND` and parentheses are a search, not a syntax
-  error.
-- Reading an unknown session is an error again ("no such session"), rather than an empty
-  transcript.
-
-### Fixed
-
-- **A `delegate` subagent now inherits the parent's loop hooks.** It was built with none, so a
-  child's tool output would have bypassed `redact-secrets`. Tested.
-- `eclipse ... | head` died with a panic about a broken pipe; SIGPIPE is now left at its
-  default, so a piped command exits quietly like any other.
-
-### Added
 
 - **A full-screen interface.** `eclipse` on a terminal now opens a TUI (ratatui) instead of
   printing a banner above a readline prompt: a scrolling transcript that follows the tail
@@ -473,6 +428,64 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Changed
 
+- **One directory: `~/.eclipse`.** Config lived in `~/.config/eclipse`, sessions and
+  `install.json` in `~/.local/state/eclipse`, the binaries wherever `--prefix` pointed, and the
+  workspace was not recorded anywhere at all — four places to look for one program. Everything is
+  now under `$ECLIPSE_HOME` (default `~/.eclipse`): `bin/`, `config.toml`, `.env`, `memory/`
+  (`AGENT.md`, `USER.md`, `MEMORY.md`), `skills/`, `plugins/`, `profiles/<name>/`, `workspace/`
+  and `state/` (sessions, history, the install marker). XDG variables are no longer consulted,
+  deliberately: two roots for one agent is the thing this fixes. `install.sh` installs into
+  `<root>/bin` and symlinks `~/.local/bin/eclipse` there, so PATH keeps working. An existing
+  install is moved on the first command after upgrading, printing exactly what moved;
+  `eclipse migrate --dry-run` previews it, nothing is overwritten, and anything the layout does
+  not know about is left where it is and named.
+
+- **A `--route` pin now moves the aux and delegate routes too.** `--route` / `ECLIPSE_ROUTE` is
+  what you say when a run's text must not leave one server, so the summary route and the
+  subagent route follow the pin even when `[provider] aux` or `delegate` name another: a role
+  route that ignored the pin would be the leak the pin exists to prevent. `config show`,
+  `/status` and the panel print `summary → local (pinned)` instead of the overruled key, and a
+  `delegate` call that names another route is refused with that reason rather than obeyed.
+
+- `eclipse context show` prints chars and bytes for every layer, the skills index, and the
+  notes about what was dropped.
+- `Context::for_config` takes the loaded plugins, because plugins can ship skills.
+- `ToolRegistry::from_config_with` takes the skill directories `shell` may use as a `cwd`;
+  `from_config` is unchanged and passes none.
+- The summary of trimmed turns now goes through an **auxiliary provider slot** rather than
+  straight to the main provider. It defaults to the main one, so behaviour is unchanged; the
+  slot is what M12 will point at a cheaper route.
+
+- The guards for a turn — in-process `dispatch` hooks and plugin `before_tool` — now all run
+  *before* any of that turn's tool calls, so a guard that refuses or stops means nothing in
+  that turn ran. A later call's guard used to be able to stop a run after an earlier call had
+  already executed and been stored.
+- Cancelling a run aborts the whole tool batch and stores nothing for that turn; results of
+  calls that had already finished used to be written. The next run answers every dangling
+  call instead, which is the same repair path a cancelled single call always used.
+- `--max-iterations 0` is refused (a CLI error, HTTP 400 on the dashboard) rather than
+  silently read as `1`.
+
+- `config init --force` replaces the config and **never** an existing `.env`: rewriting a
+  config is not consent to lose someone's secrets.
+- **Sessions live in SQLite.** `sessions.db` in the session directory replaces one JSONL file
+  per session: a `sessions` row (title, preview, counts, updated time), a `messages` row per
+  message holding the message JSON verbatim, a `memory` row, and an FTS5 index. WAL, so a
+  reader never blocks a write. `SessionStore` keeps its public API, so the CLI, the TUI, the
+  dashboard and every test were untouched by the swap.
+  Existing `<id>.jsonl` transcripts are imported once, in one transaction, with their title
+  and memory sidecars, and the files are **left on disk** — a wrong database must never be
+  the reason a transcript is gone. Import is idempotent; deleting the database re-imports.
+  A legacy file corrupt in the middle is refused whole and reported rather than half
+  imported. Deleting a session also removes its legacy files, because otherwise the importer
+  would resurrect it on the next open.
+- `eclipse sessions search` finds a session by what was said in it — message text and tool
+  call arguments — with FTS5 when available and `LIKE` when not. Query terms are quoted
+  before they reach `MATCH`, so quotes, `AND` and parentheses are a search, not a syntax
+  error.
+- Reading an unknown session is an error again ("no such session"), rather than an empty
+  transcript.
+
 - Licensed under Apache-2.0 only; the dual MIT option and `LICENSE-MIT` are gone. The text in
   `LICENSE` is the unmodified Apache License 2.0 with the appendix filled in.
 
@@ -480,46 +493,22 @@ Planned work lives in [docs/TODO.md](docs/TODO.md): `.env` and per-surface/per-p
 config, context files (`AGENT.md`, `USER.md`, `MEMORY.md`), a tools schema, skills
 (`SKILL.md`), a `scripts/` directory the agent writes, MCP as a plugin kind.
 
-## [0.1.0] - 2026-11-28
+### Fixed
 
-First working version. Renamed from the working title `rust-agent` to **Eclipse**:
-binaries `eclipse` and `eclipse-web`, config under `$XDG_CONFIG_HOME/eclipse`, state under
-`$XDG_STATE_HOME/eclipse`, environment variables `ECLIPSE_*`, dashboard cookie
-`eclipse_session`.
-
-### Added
-
-- Agent loop against any OpenAI-compatible chat-completions endpoint, with tool calling and
-  a configurable iteration cap.
-- Tools: `read_file`, `write_file`, `list_dir`, `shell`, `fetch`, each with a
-  `deny`/`ask`/`allow` policy; workspace-confined paths; SSRF-checked `fetch` with
-  HTML-to-text; shell timeout, output cap and process-group kill.
-- Sessions as plain JSONL under the state directory: list, show, delete, rename, export,
-  retention (`sessions prune`, opt-in `auto_prune`), one-run-per-session advisory lock.
-- Token-level streaming to the CLI and to the dashboard (`delta` events).
-- Cancellation: Ctrl-C in the CLI, a Stop button and `POST /api/runs/<id>/cancel` in the
-  dashboard; the run stops at its next boundary and the prompt is kept.
-- Context-window trimming with an optional summarising pass, and per-session memory of
-  dropped turns.
-- Retries with exponential backoff for provider 429/5xx, honouring `Retry-After`.
-- CLI: `run`, REPL with history, `config init|show|path`, `sessions`, `plugins`, `profiles`.
-- `eclipse-web`: loopback dashboard with token login, session list, streaming chat,
-  interactive approvals, profiles.
-- **Plugins**: a directory with `plugin.toml` adds tools (JSON Schema + command), prompt
-  fragments, provider wire profiles and `before_tool`/`after_tool` hooks. Allowlisted, run
-  as separate processes with a reduced environment, `override = true` required to replace a
-  built-in. Examples in `examples/plugins/`.
-- **Profiles**: `--profile` / `ECLIPSE_PROFILE` selects a config overlay plus its own
-  sessions, history and plugins; the `default` profile keeps the plain state directory.
-- **Provider wire profiles**: `openai` and `llamacpp` built in, pluggable and overridable by
-  name, plus `provider.max_tokens`.
-- `install.sh`: build, install, uninstall (with `--purge`), `--dry-run`.
-- Documentation: `docs/USER.md` (operator guide), `docs/TECHNICAL.md` (architecture, security
-  model, limitations, test map), `docs/TODO.md` (plan and handoff).
-- CI on GitHub Actions: `fmt`, `clippy -D warnings`, build and test with `--locked`.
+- **A `delegate` subagent now inherits the parent's loop hooks.** It was built with none, so a
+  child's tool output would have bypassed `redact-secrets`. Tested.
+- `eclipse ... | head` died with a panic about a broken pipe; SIGPIPE is now left at its
+  default, so a piped command exits quietly like any other.
 
 ### Known gaps
 
-No MCP, no skills, no `AGENT.md`/`USER.md`/`MEMORY.md` context files, no `.env`, no
-sandboxing for `shell`, loopback-only dashboard without TLS or multi-user, OpenAI-compatible
-providers only. See the honest lists in `README.md` and `docs/TODO.md`.
+- **No MCP**, so a server that speaks it cannot be plugged in yet (M7).
+- **No scheduling**: nothing runs a prompt on a timer.
+- **No sandboxing for `shell`**: the policy can refuse a command, but an allowed one runs with
+  the agent's own permissions.
+- **OpenAI-compatible providers only**, and one wire shape.
+- **The dashboard is loopback-only**, with a shared token and no TLS: one user on one machine.
+- **Durable runs and out-of-process approvals** are not there yet (M13): a run that dies takes
+  its pending approvals with it.
+- **Linux x86_64 binaries** are what the release publishes; macOS and Windows are not built.
+- Alpha software: minor versions may break things.
