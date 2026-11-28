@@ -1,4 +1,8 @@
-# eclipse
+<p align="center">
+  <img src="assets/logo/eclipse-mark-256.png" width="128" height="128" alt="Eclipse">
+</p>
+
+# Eclipse
 
 A self-hosted, sovereign personal AI assistant, written in Rust. It talks to **any
 OpenAI-compatible chat-completions endpoint you configure** (a local server or a hosted
@@ -91,8 +95,8 @@ cargo package --list -p eclipse-core            # also eclipse-cli, eclipse-web
 cargo package --workspace --allow-dirty        # drop --allow-dirty on a clean tree
 ```
 
-Known gaps before a real release: the licence texts (`LICENSE-APACHE`, `LICENSE-MIT`)
-live at the repository root and are not inside the crate tarballs, the crates have no
+Known gaps before a real release: the licence text (`LICENSE`) lives at the repository root
+and is not inside the crate tarballs, the crates have no
 per-crate README, and the MSRV (`rust-version = 1.75`) is declared but not checked in CI.
 `cargo publish` would need a registry, credentials and a decision on crate names, and it
 has **not** been run; publishing stays open (see [TODO](#todo)).
@@ -170,4 +174,5 @@ Honest list of what is **not** implemented:
 
 ## License
 
-Dual-licensed under either [Apache-2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option.
+Licensed under the [Apache License, Version 2.0](LICENSE). Contributions are accepted under
+the same license (inbound = outbound); no CLA.

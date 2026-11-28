@@ -24,7 +24,7 @@ not be verified are marked **(unverified)** and collected under
 ## Workspace and crate layout
 
 Cargo workspace, version `0.1.0`, edition 2021, `rust-version = 1.75` (declared, not
-checked in CI), licence `Apache-2.0 OR MIT`.
+checked in CI), licence `Apache-2.0`.
 
 ```
             ┌────────────┐   ┌─────────────────┐

@@ -6,6 +6,18 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Added
+
+- Logo in `assets/logo/`: hand-authored SVG masters for dark and light surfaces, an
+  optically tuned raster set (32–1024 px), a multi-size `.ico`, and `build_logo.py` which
+  regenerates the rasters from the same geometry (`--check` fails if they drift). Marked up
+  at the top of the README.
+
+### Changed
+
+- Licensed under Apache-2.0 only; the dual MIT option and `LICENSE-MIT` are gone. The text in
+  `LICENSE` is the unmodified Apache License 2.0 with the appendix filled in.
+
 Planned work lives in [docs/TODO.md](docs/TODO.md): `.env` and per-surface/per-profile
 config, context files (`AGENT.md`, `USER.md`, `MEMORY.md`), a tools schema, skills
 (`SKILL.md`), a `scripts/` directory the agent writes, MCP as a plugin kind.
