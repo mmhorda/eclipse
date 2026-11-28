@@ -132,25 +132,27 @@ async fn list_sessions(State(st): State<Shared>) -> Response {
                 .collect::<Vec<_>>(),
         )
         .into_response(),
-        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 
 async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Response {
     if agent_core::session::validate_id(&id).is_err() {
-        return error(StatusCode::BAD_REQUEST, "invalid session id");
+        return error(StatusCode::BAD_REQUEST, "invalid session id").into_response();
     }
     if !st.store.exists(&id) {
-        return error(StatusCode::NOT_FOUND, "no such session");
+        return error(StatusCode::NOT_FOUND, "no such session").into_response();
     }
     match st.store.load(&id) {
         Ok(msgs) => Json::<Vec<Message>>(msgs).into_response(),
-        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 
-fn error(status: StatusCode, msg: impl Into<String>) -> Response {
-    (status, Json(json!({"error": msg.into()}))).into_response()
+type ApiError = (StatusCode, Json<serde_json::Value>);
+
+fn error(status: StatusCode, msg: impl Into<String>) -> ApiError {
+    (status, Json(json!({"error": msg.into()})))
 }
 
 #[derive(Deserialize)]
@@ -175,7 +177,7 @@ fn sse(name: &str, data: serde_json::Value) -> Event {
 async fn chat(
     State(st): State<Shared>,
     Json(req): Json<ChatRequest>,
-) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, Response> {
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
     let Some(agent) = st.agent.clone() else {
         let why = st
             .config_error
