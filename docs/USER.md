@@ -732,7 +732,7 @@ The model can call:
 | Tool | Default | What it does |
 |------|---------|--------------|
 | `read_file` | `allow` | Read a UTF-8 regular file inside the workspace (output capped at `max_output_bytes`). |
-| `write_file` | `ask` | Create or overwrite a file inside the workspace (creates parent directories; no size limit on the content). |
+| `write_file` | `ask` | Create or overwrite a file inside the workspace, or inside the scripts directory (creates parent directories; no size limit on the content). |
 | `shell` | `ask` | Run a command in the workspace root with a timeout and output cap. An optional `cwd` runs it in another directory inside the workspace, in the scripts directory or inside a skill's own directory; any other directory is refused. The scripts directory is first on `PATH`. |
 | `script` | `ask` | List the scripts in your scripts directory, or run one by name (see [Scripts](#scripts)). |
 | `fetch` | `ask` | HTTP(S) GET with SSRF checks; HTML is converted to approximate plain text unless raw is requested. |

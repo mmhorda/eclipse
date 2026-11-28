@@ -248,7 +248,10 @@ impl ToolRegistry {
             }),
             cfg.read_file,
         );
-        r.register(Arc::new(WriteFile { root: root.clone() }), cfg.write_file);
+        r.register(
+            Arc::new(WriteFile::new(root.clone(), scripts_dir.clone())),
+            cfg.write_file,
+        );
         r.register(
             Arc::new(Shell {
                 root,
@@ -573,8 +576,74 @@ impl Tool for ReadFile {
     }
 }
 
+/// `write_file`: the workspace, and one more allowed root, the scripts directory.
+///
+/// The second root is the point of the `script` tool: a directory the agent is *meant* to
+/// write into. It is the user's own config directory, so it is one extra place rather than a
+/// way out of the workspace, and it is confined the same way — symlinks followed, `..` and
+/// absolute paths resolved — against its own canonical form.
 pub struct WriteFile {
     root: PathBuf,
+    scripts: Option<PathBuf>,
+    description: String,
+}
+
+impl WriteFile {
+    fn new(root: PathBuf, scripts: Option<PathBuf>) -> Self {
+        let description = match &scripts {
+            None => "Create or overwrite a text file inside the workspace.".to_string(),
+            Some(dir) => format!(
+                "Create or overwrite a text file inside the workspace, or inside the scripts \
+directory ({}), which takes an absolute path. A script written there is not executable until \
+you run `chmod +x` on it with `shell`; see the `script` tool.",
+                dir.display()
+            ),
+        };
+        Self {
+            root,
+            scripts,
+            description,
+        }
+    }
+
+    /// `joined` (already normalised) relative to the scripts directory, when it lies lexically
+    /// inside it. The directory may not exist yet, so this cannot ask the file system; the
+    /// symlink check happens afterwards, against the directory as it then is.
+    fn relative_to_scripts(&self, joined: &Path) -> Option<PathBuf> {
+        let dir = normalize(self.scripts.as_deref()?);
+        let canon = std::fs::canonicalize(&dir).ok();
+        std::iter::once(dir)
+            .chain(canon)
+            .find_map(|d| joined.strip_prefix(d).ok().map(Path::to_path_buf))
+    }
+
+    /// Where `requested` is to be written: inside the workspace, else inside the scripts
+    /// directory, else refused with both roots named.
+    fn resolve(&self, requested: &str) -> Result<PathBuf, ToolError> {
+        let in_workspace = confine(&self.root, requested);
+        let Some(scripts) = &self.scripts else {
+            return in_workspace;
+        };
+        if let Ok(path) = in_workspace {
+            return Ok(path);
+        }
+        let outside = || {
+            ToolError::Failed(format!(
+                "path `{requested}` is outside the workspace ({}) and outside the scripts \
+directory ({})",
+                self.root.display(),
+                scripts.display()
+            ))
+        };
+        let joined = normalize(&self.root.join(requested));
+        let rest = self.relative_to_scripts(&joined).ok_or_else(outside)?;
+        let rest = rest.to_str().ok_or_else(outside)?;
+        std::fs::create_dir_all(scripts)
+            .map_err(|e| ToolError::Failed(format!("{}: {e}", scripts.display())))?;
+        let canon = std::fs::canonicalize(scripts)
+            .map_err(|e| ToolError::Failed(format!("{}: {e}", scripts.display())))?;
+        confine(&canon, rest).map_err(|_| outside())
+    }
 }
 
 #[async_trait]
@@ -583,23 +652,36 @@ impl Tool for WriteFile {
         "write_file"
     }
     fn description(&self) -> &str {
-        "Create or overwrite a text file inside the workspace."
+        &self.description
     }
     fn parameters(&self) -> Value {
+        let path = if self.scripts.is_some() {
+            "Path relative to the workspace, or an absolute path inside the scripts directory"
+        } else {
+            "Path relative to the workspace"
+        };
         json!({"type":"object","properties":{
-            "path":{"type":"string","description":"Path relative to the workspace"},
+            "path":{"type":"string","description":path},
             "content":{"type":"string"}},"required":["path","content"]})
     }
     fn describe_call(&self, args: &Value) -> String {
+        let path = args["path"].as_str().unwrap_or("?");
+        let joined = normalize(&self.root.join(path));
+        let in_scripts =
+            !joined.starts_with(&self.root) && self.relative_to_scripts(&joined).is_some();
         format!(
-            "write {} bytes to {}",
+            "write {} bytes to {path}{}",
             args["content"].as_str().map(str::len).unwrap_or(0),
-            args["path"].as_str().unwrap_or("?")
+            if in_scripts {
+                " (scripts directory)"
+            } else {
+                ""
+            }
         )
     }
     async fn call(&self, args: Value) -> Result<String, ToolError> {
         let content = str_arg(&args, "content")?;
-        let path = confine(&self.root, str_arg(&args, "path")?)?;
+        let path = self.resolve(str_arg(&args, "path")?)?;
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
@@ -1920,6 +2002,103 @@ mod tests {
             "{}",
             out.output
         );
+    }
+
+    fn writer(workspace: &Path, scripts: &Path) -> ToolRegistry {
+        let cfg = ToolsConfig {
+            write_file: Policy::Allow,
+            ..ToolsConfig::default()
+        };
+        ToolRegistry::from_config_full(
+            &cfg,
+            workspace.to_path_buf(),
+            Vec::new(),
+            Some(scripts.to_path_buf()),
+        )
+    }
+
+    async fn write_to(r: &ToolRegistry, path: &str) -> ToolOutcome {
+        r.dispatch(
+            "write_file",
+            &json!({"path": path, "content": "#!/bin/sh\n"}).to_string(),
+            &DenyAll,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn write_file_writes_in_the_scripts_directory_even_before_it_exists() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (workspace, scripts) = (tmp.path().join("ws"), tmp.path().join("cfg/scripts"));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let r = writer(&workspace, &scripts);
+
+        let target = scripts.join("backup.sh");
+        let out = write_to(&r, &target.display().to_string()).await;
+        assert!(!out.is_error, "{}", out.output);
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "#!/bin/sh\n");
+
+        let out = write_to(&r, &format!("{}/sub/../again.sh", scripts.display())).await;
+        assert!(!out.is_error, "{}", out.output);
+        assert!(scripts.join("again.sh").is_file());
+    }
+
+    #[tokio::test]
+    async fn write_file_still_writes_in_the_workspace_when_scripts_are_configured() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (workspace, scripts) = (tmp.path().join("ws"), tmp.path().join("scripts"));
+        std::fs::create_dir_all(&workspace).unwrap();
+        let r = writer(&workspace, &scripts);
+        let out = write_to(&r, "notes/a.txt").await;
+        assert!(!out.is_error, "{}", out.output);
+        assert!(workspace.join("notes/a.txt").is_file());
+        assert!(!scripts.exists(), "a workspace write must not create it");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn write_file_refuses_everywhere_else_and_names_both_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (workspace, scripts) = (tmp.path().join("ws"), tmp.path().join("scripts"));
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, scripts.join("link")).unwrap();
+        let r = writer(&workspace, &scripts);
+
+        let sibling = format!("{}-other/x.sh", scripts.display());
+        for requested in [
+            "/etc/eclipse-test".to_string(),
+            elsewhere.join("x.sh").display().to_string(),
+            format!("{}/../escape.sh", scripts.display()),
+            format!("{}/link/x.sh", scripts.display()),
+            sibling,
+        ] {
+            let out = write_to(&r, &requested).await;
+            assert!(out.is_error, "{requested} should be refused");
+            assert!(
+                out.output.contains(&workspace.display().to_string())
+                    && out.output.contains(&scripts.display().to_string()),
+                "{requested}: {}",
+                out.output
+            );
+        }
+        assert!(!elsewhere.join("x.sh").exists());
+        assert!(!tmp.path().join("escape.sh").exists());
+    }
+
+    #[test]
+    fn the_approval_line_for_write_file_says_when_the_destination_is_the_scripts_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (workspace, scripts) = (tmp.path().join("ws"), tmp.path().join("scripts"));
+        let tool = WriteFile::new(workspace, Some(scripts.clone()));
+        let line = tool.describe_call(
+            &json!({"path": scripts.join("a.sh").display().to_string(), "content": "x"}),
+        );
+        assert!(line.ends_with("(scripts directory)"), "{line}");
+        let line = tool.describe_call(&json!({"path": "a.txt", "content": "x"}));
+        assert!(!line.contains("scripts"), "{line}");
     }
 
     #[cfg(unix)]

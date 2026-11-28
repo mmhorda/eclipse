@@ -991,6 +991,16 @@ file, valid UTF-8, and reads at most `max_output_bytes` (+1 byte to detect trunc
 `write_file` creates missing parent directories and writes the content; there is **no cap
 on content size**.
 
+`write_file` has **one extra root**, the scripts directory, so the agent can write the
+programs the `script` tool runs. A path is tried against the workspace first; failing that, if
+it lies lexically inside the scripts directory (as configured or as canonicalised), the
+directory is created if it does not exist and the path is confined against the directory's own
+canonical form, with the same `..`, symlink and dangling-symlink rules. Anything else is
+refused with a message naming **both** roots. This is not a hole in the workspace: the
+directory is the user's own config directory, and the approval prompt for such a write says
+"(scripts directory)". `read_file` has no such root, because the agent can read a script with
+`shell`. `write_file` does not set the executable bit; the agent runs `chmod +x`.
+
 Confinement is a check-then-use: a time-of-check/time-of-use window exists if something
 else swaps a path component for a symlink between the check and the open. This is not
 mitigated and not tested.
