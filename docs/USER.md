@@ -13,6 +13,7 @@ repository; where something is approximate or missing, it says so.
 - [`eclipse run`](#eclipse-run)
 - [The REPL](#the-repl)
 - [Tools and approvals](#tools-and-approvals)
+- [The interface](#the-interface)
 - [What the CLI shows you](#what-the-cli-shows-you)
 - [Sessions](#sessions)
 - [Context trimming and per-session memory](#context-trimming-and-per-session-memory)
@@ -605,6 +606,60 @@ Rules worth knowing:
 - Profile names are `[A-Za-z0-9_-]`, 1–64 characters (they become directory names).
 - The dashboard takes `--profile` too, and a profile with its own `web.auth_token` is a
   separate login.
+
+## The interface
+
+`eclipse` with no arguments opens the full-screen interface: a scrolling transcript, a
+composer, and a readout that stays put while the answer streams in.
+
+```
+ ◐ eclipse 0.1.0 · inkling-2-mini · 1795859523909-402458-0 · ~/projects/x
+❯ Use git_status and tell me in one short line what changed.
+
+  ✓ git_status({})
+  │  M tracked.txt
+  │ ?? new.txt
+  One tracked file modified (`tracked.txt`) and one new untracked file (`new.txt`).
+
+❯ /status
+
+  · model         inkling-2-mini
+    endpoint      127.0.0.1:18045
+    profile       default
+    context       budget 328K
+    session       1795859523909-402458-0
+    workspace     /home/mmhorda/projects/x
+    this process  2 request(s) · ↑1.5K prompt · ↓132 generated · cache 97%
+    last request  prompt 768 (727 cached) · 103 generated · 0.1s prefill · 0.9s decode · 1.1s wall
+────────────────────────────────────────────────────────────────────────────────
+❯   ask anything, or / for commands
+ · inkling-2-mini          768/328K ▏░░░░░░░░░ 0% · 137 t/s · ⚡95% · Σ 1.5K/132 · /help · ⌃D quit
+```
+
+Tool calls appear as they happen, with their arguments and the first lines of their output
+(the full text is in the session). A tool that needs permission opens a box in the middle of
+the screen instead of a `[y/N]` prompt on stderr — `y` allows, `n` refuses, `esc` refuses and
+stops the run.
+
+| Key | Does |
+|---|---|
+| `Enter` | send; `/` at the start of a line makes it a command |
+| `esc`, `⌃C` | stop the run in flight; on an empty line, clear what you typed |
+| `⌃D` | quit (deletes forward if the line is not empty) |
+| `↑` `↓` | previous/next prompt from history |
+| `⇧↑` `⇧↓`, `PageUp` `PageDown` | scroll the transcript; scroll to the bottom to follow again |
+| `⌃A` `⌃E` `⌃U` `⌃K` | start/end of line, clear line, cut to end |
+| `⌃L` | clear the transcript |
+
+The composer refuses a second prompt while a run is in flight (the session is being written
+to); `esc` stops the run and your text stays. A prompt interrupted with `esc` stays in the
+session, so a follow-up continues the same conversation.
+
+Commands: `/new`, `/id`, `/status`, `/clear`, `/help`, `/exit`.
+
+**When it is not a terminal**, or with `--plain`, you get the line-based REPL instead: the
+same panel and readout, but printed above the prompt rather than painted. Piping the agent
+into a file still produces only the answer.
 
 ## What the CLI shows you
 

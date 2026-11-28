@@ -24,6 +24,9 @@ or keys.
   hooks. No ABI, no interpreter, no rebuild (`examples/plugins/`).
 - **Profiles:** one install, several setups — each with its own config overlay, sessions,
   history and plugins (`--profile work`).
+- **A real full-screen interface:** transcript, composer and a live readout (context fill,
+  time to first token, tokens/s, cache hits, session totals) with tool calls shown as they
+  run and approvals in a modal. `--plain`, or a pipe, gives the line-based REPL instead.
 - **Tells you what it is doing:** the CLI opens with a panel (model, endpoint, profile,
   every tool and plugin with what it contributes, context budget, workspace, session) and
   reports each request under the prompt — context used against the budget with a bar,

@@ -29,8 +29,8 @@ impl Style {
         }
     }
 
-    /// No colour, no terminal: what a test or a pipe sees.
-    #[cfg(test)]
+    /// No colour, no terminal: what a test, a pipe, or a caller that does its own styling
+    /// (the TUI) sees.
     pub fn plain() -> Self {
         Self {
             color: false,

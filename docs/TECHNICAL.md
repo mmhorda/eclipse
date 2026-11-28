@@ -13,6 +13,7 @@ not be verified are marked **(unverified)** and collected under
 - [Runtime loop](#runtime-loop)
 - [Context management](#context-management)
 - [Storage layout](#storage-layout)
+- [The interface (`tui/`)](#the-interface-tui)
 - [Usage, timing and what the CLI shows](#usage-timing-and-what-the-cli-shows)
 - [Plugins](#plugins)
 - [Profiles](#profiles)
@@ -424,6 +425,54 @@ wins over both, and `sessions.dir` is not profile-aware (an explicit path is exp
 `Config::profile` is `#[serde(skip)]`, so it never appears in `config show` output — the CLI
 prints `# profile: <name>` as a comment instead.
 
+## The interface (`tui/`)
+
+Two interfaces over one agent. `tui/` is the full-screen one, used when stdin and stdout are
+both terminals; `repl.rs` is the line-based one, used for pipes, scripts and `--plain`. They
+share `status.rs` for the numbers and nothing else, and every test drives the REPL — so the
+TUI can be rebuilt without touching what CI verifies.
+
+**Threads, not awaits.** The TUI thread owns the terminal and blocks on a channel; a second
+thread reads crossterm events into that channel; each run is a task on the tokio runtime
+reporting through the same channel. The reason is the composer: if the interface awaited the
+model, a 30-second reply would freeze keystrokes. Instead the loop wakes on any of
+
+| event | source |
+|---|---|
+| `Key` / `Paste` | the reader thread (`event::poll` with a 90 ms timeout) |
+| `Agent(AgentEvent)` | the run's `on_event` callback, forwarded verbatim |
+| `Done(Ok(id) \| Err(msg))` | the run returning |
+| `Approval { tool, summary, reply }` | [`UiApprover`], parked inside `Approver::approve` |
+| `Tick` | the reader thread, when nothing happened |
+
+`Tick` exists so the spinner turns and the elapsed time moves while idle-drawing is
+otherwise suppressed: a repaint happens on any event, but on a tick only while something is
+in flight. That keeps a static screen from burning CPU.
+
+**Approvals are a channel, not a prompt.** `UiApprover` sends the request to the loop with a
+`oneshot::Sender<bool>` and awaits the receiver; the loop shows a modal, and `y`/`n`/`esc`
+sends the answer. The runtime thinks it is talking to any other `Approver`. A keypress that
+is not an answer is swallowed while the modal is up — a stray keystroke must never approve a
+shell command.
+
+**Layout is computed, not delegated.** `view.rs` wraps each block to the current width and
+then windows the result, because the scroll offset depends on how many lines the transcript
+occupies — which depends on the width. `Paragraph::scroll` cannot know that, so the wrapping
+lives in `view::wrap` (tested: long words are cut, existing newlines survive) and the window
+is a `skip`/`take` over the finished lines. `follow` pins the view to the tail until the
+reader scrolls up with `⇧↑`/`PageUp`.
+
+**The split that keeps it honest.** `app.rs` holds state and reacts to events and keys; it
+does no I/O, which is why the transcript logic has unit tests: deltas growing one reply, a
+tool result closing the *oldest* running call of that name (so a failure stays attached to
+the call that caused it), a refused second submit while a run is in flight, an approval
+owning the keyboard, `⌃D` quitting only on an empty line. `view.rs` is pure drawing.
+
+Double-width glyphs are the trap here: `⚡` and `█` occupy two cells, so anything measuring
+width by `chars().count()` will misalign. The readout is composed from spans and padded with
+a computed gap instead of being right-aligned by a widget, and the verification harness
+renders the screen through a small VT parser that respects wide characters.
+
 ## Usage, timing and what the CLI shows
 
 The provider reports what a request cost; the CLI renders it. Two layers, deliberately
@@ -782,5 +831,6 @@ From the workspace and crate manifests (`Cargo.lock` is committed; CI builds wit
 | dev: `tower` 0.5 (`util`) | web | `oneshot` to exercise the router in tests |
 
 Not used: no OpenSSL, no HTML-parsing crate (`html` is hand-written, std-only), no
-markdown crate (the renderer is hand-written), no TUI framework, no database, no JS
+markdown crate (the renderer is hand-written), no database (sessions are JSONL; see the
+SQLite plan in TODO M5.4), no JS
 build step.

@@ -8,6 +8,13 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Added
 
+- **A full-screen interface.** `eclipse` on a terminal now opens a TUI (ratatui) instead of
+  printing a banner above a readline prompt: a scrolling transcript that follows the tail
+  until you scroll up, a composer that stays responsive while a reply streams (the run is a
+  task, the terminal is a blocking loop on its own thread), tool calls with their arguments
+  and output as they happen, approvals in a modal instead of a `[y/N]` on stderr, and the
+  readout pinned to the bottom. Keys: `esc` stops the run, `⇧↑`/`PageUp` scroll, `⌃L` clears,
+  `⌃D` quits. `--plain`, a pipe, or CI still gets the line-based REPL.
 - **The CLI now shows its work.** A startup panel (model, endpoint, stream, profile, every
   tool, each plugin with what it contributes, context budget, workspace, session, and any
   plugin that failed to load) and a readout line under the prompt: context used against the

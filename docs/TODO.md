@@ -198,6 +198,35 @@ unless it writes it into a file itself and remembers.
 Done when: live run writes a script and reuses it in a second run; traversal and
 non-executable files are refused; docs explain the intended workflow.
 
+## M5.4 — Sessions in SQLite
+
+Today a session is one `.jsonl` file plus sidecars (`<id>.memory.json`, plus renames kept
+in a header record), and `list`/`prune` walk the directory. That is simple and greppable,
+and it is the wrong shape for what is coming: a session list with titles and timestamps, a
+picker in the TUI, `eclipse sessions search`, and a dashboard reading the same store.
+
+Swap the storage behind `SessionStore` (its public methods stay; callers — CLI, TUI, web,
+tests — do not move):
+
+- `sessions(id PK, created_ms, updated_ms, title, cwd, model, profile, archived, messages)`
+  — one row per session, so listing is an index scan instead of N file reads.
+- `messages(session_id, seq, at_ms, role, content, tool_calls, tool_call_id, name, PK(session_id, seq))`
+  — the transcript, appended per record like the JSONL was.
+- `memory(session_id PK, body)` — the sidecar becomes a row, so it cannot be orphaned by a
+  rename or a prune.
+- `search` — FTS5 over `messages.content` when the bundled SQLite has it, `LIKE` as a
+  documented fallback; one `search()` API either way, tested against both.
+- Migration: on first open, import every existing `<id>.jsonl` and sidecar into the DB in one
+  transaction, then leave the files in place (never delete a user's transcripts) and record
+  a `meta` row so the import runs once.
+
+`rusqlite` with `bundled` (no system SQLite), `journal_mode=WAL`, `foreign_keys=ON`.
+Export keeps writing JSONL — it becomes the interchange format, not the store.
+
+Done when: the existing session tests pass against the new store, the import is verified on
+a copy of a real `~/.local/state/eclipse/sessions`, and search returns hits with the session
+and the message ordinal.
+
 ## M5.5 — Dashboard parity for the CLI readout
 
 The CLI shows context fill, cache hits, prefill/decode and tokens/s; the dashboard receives

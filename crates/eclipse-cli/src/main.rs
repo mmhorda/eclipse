@@ -1,6 +1,7 @@
 mod markdown;
 mod repl;
 mod status;
+mod tui;
 mod ui;
 
 use anyhow::{bail, Context, Result};
@@ -15,7 +16,7 @@ use eclipse_core::session::{now_ms, AutoPrune, ExportFormat, SessionStore, PRUNE
 use eclipse_core::tools::{AllowAll, Approver, ToolRegistry};
 use eclipse_core::usage::TurnUsage;
 use eclipse_core::Error;
-use std::io::{BufRead, Read, Write};
+use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::PathBuf;
 use ui::{format_utc, sanitize, EventPrinter, Style};
 
@@ -31,6 +32,9 @@ struct Cli {
     /// Auto-approve tools whose policy is "ask" (dangerous)
     #[arg(long, short = 'y', global = true)]
     yes: bool,
+    /// Use the line-based REPL instead of the full-screen interface
+    #[arg(long)]
+    plain: bool,
     /// Use a profile: its config overlay, its own sessions, its own plugins
     /// (default: `default`, or $ECLIPSE_PROFILE)
     #[arg(long, global = true, env = "ECLIPSE_PROFILE")]
@@ -847,7 +851,26 @@ async fn real_main() -> Result<()> {
             startup_auto_prune(&cfg, cli.session.as_deref());
             let history = cfg.state_dir(&process_env).ok();
             let cfg = load_config(&cli)?;
-            repl(agent, &cfg, cli.session.clone(), cli.yes, history).await?;
+            // The full-screen interface needs both ends of a terminal; a pipe, a script or
+            // `--plain` gets the REPL, which is also what every test drives.
+            let tui_ok =
+                !cli.plain && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+            if tui_ok {
+                let mut status = build_status(&agent, &cfg);
+                status.session = cli.session.clone();
+                let handle = tokio::runtime::Handle::current();
+                let setup = tui::Setup {
+                    status,
+                    model: cfg.provider.model.clone(),
+                    workspace: cfg.workspace_root(&process_env).display().to_string(),
+                    profile: cfg.profile.clone(),
+                    session: cli.session.clone(),
+                    yes: cli.yes,
+                };
+                tokio::task::block_in_place(|| tui::run(handle, agent, setup))?;
+            } else {
+                repl(agent, &cfg, cli.session.clone(), cli.yes, history).await?;
+            }
         }
     }
     Ok(())

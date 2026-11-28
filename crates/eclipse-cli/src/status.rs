@@ -54,6 +54,17 @@ impl Status {
 
     /// Fold in one request, adopting the runtime's own view of the prompt size and budget —
     /// those are measured after trimming, so they are better than anything the CLI can guess.
+    /// The prompt size to show: the server's own count when it reported one, else the
+    /// runtime's estimate. Never zero-filled — a missing figure stays missing.
+    pub fn context_used(&self) -> Option<usize> {
+        self.last
+            .as_ref()
+            .and_then(|u| u.prompt_tokens)
+            .map(|t| t as usize)
+            .or(self.context_tokens)
+            .filter(|t| *t > 0)
+    }
+
     pub fn record_with_context(
         &mut self,
         usage: TurnUsage,
