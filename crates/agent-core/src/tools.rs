@@ -135,6 +135,7 @@ impl ToolRegistry {
                 timeout: Duration::from_secs(cfg.shell_timeout_secs),
                 allowlist: cfg.shell_allowlist.clone(),
                 max_bytes: cfg.max_output_bytes,
+                kill_grace: SHELL_KILL_GRACE,
             }),
             cfg.shell,
         );
@@ -359,6 +360,91 @@ pub struct Shell {
     timeout: Duration,
     allowlist: Vec<String>,
     max_bytes: usize,
+    /// Time between SIGTERM and SIGKILL when a timed-out command's process group is stopped.
+    kill_grace: Duration,
+}
+
+const SHELL_KILL_GRACE: Duration = Duration::from_secs(2);
+
+/// The shell runs in its own process group so a timeout can stop background
+/// grandchildren too, not just the direct child.
+#[cfg(unix)]
+mod pgroup {
+    use std::time::{Duration, Instant};
+
+    fn signal(pgid: u32, sig: libc::c_int) {
+        if let Ok(pgid) = libc::pid_t::try_from(pgid) {
+            // SAFETY: plain syscall; a negative pid addresses the whole process group.
+            unsafe { libc::kill(-pgid, sig) };
+        }
+    }
+
+    fn alive(pgid: u32) -> bool {
+        let Ok(pgid) = libc::pid_t::try_from(pgid) else {
+            return false;
+        };
+        // SAFETY: signal 0 only checks that the group exists.
+        let rc = unsafe { libc::kill(-pgid, 0) };
+        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+
+    /// SIGTERM the group, wait up to `grace` for it to disappear, then SIGKILL it.
+    /// The direct child is reaped on the way so it does not linger as a zombie that
+    /// would keep the group "alive".
+    pub async fn terminate(child: &mut tokio::process::Child, pgid: u32, grace: Duration) {
+        signal(pgid, libc::SIGTERM);
+        let deadline = Instant::now() + grace;
+        loop {
+            let _ = child.try_wait();
+            if !alive(pgid) {
+                return;
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        signal(pgid, libc::SIGKILL);
+        let _ = child.wait().await;
+    }
+
+    /// Kills the group if the run is cancelled (future dropped) before it finishes.
+    pub struct Guard(Option<u32>);
+
+    impl Guard {
+        pub fn new(pgid: Option<u32>) -> Self {
+            Self(pgid)
+        }
+        pub fn disarm(&mut self) {
+            self.0 = None;
+        }
+    }
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if let Some(pgid) = self.0 {
+                signal(pgid, libc::SIGKILL);
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod pgroup {
+    use std::time::Duration;
+
+    pub async fn terminate(child: &mut tokio::process::Child, _: u32, _: Duration) {
+        let _ = child.kill().await;
+    }
+
+    pub struct Guard;
+
+    impl Guard {
+        pub fn new(_: Option<u32>) -> Self {
+            Self
+        }
+        pub fn disarm(&mut self) {}
+    }
 }
 
 /// Read at most `cap` bytes, then drop the pipe so a flooding child gets SIGPIPE
@@ -426,20 +512,33 @@ impl Tool for Shell {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
         let mut child = cmd
             .spawn()
             .map_err(|e| ToolError::Failed(format!("failed to start: {e}")))?;
+        let pgid = child.id();
+        let mut guard = pgroup::Guard::new(pgid);
         let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
         let cap = self.max_bytes;
         let run = async {
             let (out, err) = tokio::join!(read_capped(stdout, cap), read_capped(stderr, cap));
             (out, err, child.wait().await)
         };
-        // On timeout `child` is dropped, which kills it (`kill_on_drop`).
-        let ((out, out_cut), (err, err_cut), status) =
-            tokio::time::timeout(self.timeout, run).await.map_err(|_| {
-                ToolError::Failed(format!("timed out after {}s", self.timeout.as_secs()))
-            })?;
+        let finished = tokio::time::timeout(self.timeout, run).await;
+        guard.disarm();
+        let ((out, out_cut), (err, err_cut), status) = match finished {
+            Ok(done) => done,
+            Err(_) => {
+                if let Some(pgid) = pgid {
+                    pgroup::terminate(&mut child, pgid, self.kill_grace).await;
+                }
+                return Err(ToolError::Failed(format!(
+                    "timed out after {}s",
+                    self.timeout.as_secs()
+                )));
+            }
+        };
         let status = status.map_err(|e| ToolError::Failed(format!("failed to wait: {e}")))?;
         let note = |cut| if cut { "\n[truncated]" } else { "" };
         Ok(format!(
@@ -774,6 +873,81 @@ mod tests {
         assert!(!out.is_error, "{}", out.output);
         assert!(out.output.contains("[truncated]") || out.output.contains("[output truncated]"));
         assert!(out.output.len() < 300);
+    }
+
+    #[cfg(unix)]
+    fn process_alive(pid: i32) -> bool {
+        // SAFETY: signal 0 only probes for existence.
+        let exists = unsafe { libc::kill(pid, 0) } == 0;
+        // A zombie nobody has reaped yet is already dead.
+        let zombie = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .map(|s| {
+                s.rsplit(')')
+                    .next()
+                    .unwrap_or("")
+                    .trim_start()
+                    .starts_with('Z')
+            })
+            .unwrap_or(false);
+        exists && !zombie
+    }
+
+    #[cfg(unix)]
+    async fn timeout_kills_grandchild(command: &str, grace: Duration) {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = ToolRegistry::new(4096);
+        r.register(
+            Arc::new(Shell {
+                root: std::fs::canonicalize(dir.path()).unwrap(),
+                timeout: Duration::from_secs(1),
+                allowlist: Vec::new(),
+                max_bytes: 4096,
+                kill_grace: grace,
+            }),
+            Policy::Allow,
+        );
+        let started = std::time::Instant::now();
+        let out = r
+            .dispatch("shell", &json!({"command": command}).to_string(), &DenyAll)
+            .await;
+        assert!(
+            out.is_error && out.output.contains("timed out"),
+            "{}",
+            out.output
+        );
+        let pid: i32 = std::fs::read_to_string(dir.path().join("child.pid"))
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        for _ in 0..100 {
+            if !process_alive(pid) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!process_alive(pid), "grandchild {pid} survived the timeout");
+        assert!(started.elapsed() < Duration::from_secs(8));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_terminates_background_grandchild() {
+        timeout_kills_grandchild(
+            "sleep 300 & echo $! > child.pid; wait",
+            Duration::from_secs(2),
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_escalates_to_sigkill_when_sigterm_is_ignored() {
+        timeout_kills_grandchild(
+            "trap '' TERM; sleep 300 & echo $! > child.pid; wait",
+            Duration::from_millis(300),
+        )
+        .await;
     }
 
     #[cfg(unix)]
