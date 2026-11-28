@@ -14,6 +14,7 @@ pub mod message;
 pub mod netguard;
 pub mod plugins;
 pub mod provider;
+pub mod router;
 pub mod runtime;
 pub mod session;
 pub mod skills;

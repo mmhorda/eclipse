@@ -1,3 +1,4 @@
+use crate::router::{Hop, RouteStop};
 use std::path::PathBuf;
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -104,6 +105,20 @@ pub enum ProviderFailure {
         message: String,
         body: Option<String>,
     },
+
+    /// A failure that came out of a [`Router`](crate::router::Router), carrying the route it
+    /// happened on and the hops taken before it. Every question a caller asks about a failure
+    /// is answered by `cause`; this wrapper only adds *where*.
+    #[error("{}", describe_routed(route, trail, *stop, cause))]
+    Routed {
+        /// The route that was being tried when the run stopped.
+        route: String,
+        /// The hops made before this failure, oldest first.
+        trail: Vec<Hop>,
+        stop: RouteStop,
+        /// Named `cause`, not `source`, so thiserror does not treat it as the error source.
+        cause: Box<ProviderFailure>,
+    },
 }
 
 /// The parts of a non-2xx answer worth keeping.
@@ -188,6 +203,29 @@ impl ProviderFailure {
             ProviderFailure::Http(_) => ProviderFailureKind::Http,
             ProviderFailure::Truncated { .. } => ProviderFailureKind::Truncated,
             ProviderFailure::Response { .. } => ProviderFailureKind::Response,
+            ProviderFailure::Routed { cause, .. } => cause.kind(),
+        }
+    }
+
+    /// A few words for a readout: `timeout`, `HTTP 503`, `stream cut`. The full text is the
+    /// failure's `Display`; this is what fits after an arrow.
+    pub fn short_reason(&self) -> String {
+        match self {
+            ProviderFailure::Transport { message, .. } if message.contains("timed out") => {
+                "timeout".into()
+            }
+            ProviderFailure::Transport { message, .. }
+                if message.contains("could not be established") =>
+            {
+                "unreachable".into()
+            }
+            ProviderFailure::Transport { .. } => "connection error".into(),
+            ProviderFailure::Unauthorized(h)
+            | ProviderFailure::InvalidRequest(h)
+            | ProviderFailure::Http(h) => format!("HTTP {}", h.status),
+            ProviderFailure::Truncated { .. } => "stream cut".into(),
+            ProviderFailure::Response { .. } => "unreadable reply".into(),
+            ProviderFailure::Routed { cause, .. } => cause.short_reason(),
         }
     }
 
@@ -201,6 +239,7 @@ impl ProviderFailure {
             ProviderFailure::Http(h) => is_retryable_status(h.status),
             ProviderFailure::Unauthorized(_) | ProviderFailure::InvalidRequest(_) => false,
             ProviderFailure::Response { .. } => false,
+            ProviderFailure::Routed { cause, .. } => cause.is_retryable(),
         }
     }
 
@@ -209,6 +248,7 @@ impl ProviderFailure {
             ProviderFailure::Unauthorized(h)
             | ProviderFailure::InvalidRequest(h)
             | ProviderFailure::Http(h) => Some(h.status),
+            ProviderFailure::Routed { cause, .. } => cause.status(),
             _ => None,
         }
     }
@@ -220,6 +260,7 @@ impl ProviderFailure {
             | ProviderFailure::InvalidRequest(h)
             | ProviderFailure::Http(h) => Some(&h.body),
             ProviderFailure::Response { body, .. } => body.as_deref(),
+            ProviderFailure::Routed { cause, .. } => cause.body(),
             _ => None,
         }
     }
@@ -229,6 +270,7 @@ impl ProviderFailure {
             ProviderFailure::Unauthorized(h)
             | ProviderFailure::InvalidRequest(h)
             | ProviderFailure::Http(h) => h.request_id.as_deref(),
+            ProviderFailure::Routed { cause, .. } => cause.request_id(),
             _ => None,
         }
     }
@@ -239,6 +281,7 @@ impl ProviderFailure {
             ProviderFailure::Unauthorized(h)
             | ProviderFailure::InvalidRequest(h)
             | ProviderFailure::Http(h) => h.retry_after_secs,
+            ProviderFailure::Routed { cause, .. } => cause.retry_after_secs(),
             _ => None,
         }
     }
@@ -249,8 +292,35 @@ impl ProviderFailure {
             ProviderFailure::Unauthorized(h)
             | ProviderFailure::InvalidRequest(h)
             | ProviderFailure::Http(h) => h.hint.as_deref(),
+            ProviderFailure::Routed { cause, .. } => cause.hint(),
             _ => None,
         }
+    }
+}
+
+fn describe_routed(route: &str, trail: &[Hop], stop: RouteStop, cause: &ProviderFailure) -> String {
+    let hopped = |trail: &[Hop]| {
+        trail
+            .iter()
+            .map(|h| format!("{}: {}", h.from, h.reason))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    match stop {
+        RouteStop::Failed if trail.is_empty() => format!("route `{route}` failed: {cause}"),
+        RouteStop::Failed => format!(
+            "route `{route}` failed: {cause} (earlier: {})",
+            hopped(trail)
+        ),
+        RouteStop::Exhausted => format!(
+            "every route failed ({}; {route}: {}); the last said: {cause}",
+            hopped(trail),
+            cause.short_reason()
+        ),
+        RouteStop::AfterText => format!(
+            "route `{route}` failed after it had started answering: {cause}. The text was \
+             already shown, so the turn was not replayed on the next route"
+        ),
     }
 }
 

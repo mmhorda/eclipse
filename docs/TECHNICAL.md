@@ -533,6 +533,42 @@ status check:
   or a `finish_reason` is an error (a cut stream is never treated as a complete reply).
 - Each text fragment is forwarded as an `AgentEvent::Delta` as it arrives.
 
+## Routes: the `Router` provider
+
+`router.rs` holds `Router`, a `ChatProvider` over an ordered `Vec<RouterEntry>` (a name and an
+`Arc<dyn ChatProvider>`). It is a provider so the loop is untouched: `RunCtx.provider` is still
+one `&dyn ChatProvider`. It is its own module because it knows nothing about HTTP, and
+`provider.rs` is about one server.
+
+Request flow, per `chat`, `chat_stream` or `chat_stream_patched` (all three go through one
+`dispatch`, so a patch reaches whichever route answers):
+
+1. Start at `state.next` (route 0 on the first turn; later turns start where the last one
+   answered, so a route that failed is not retried in the same run).
+2. Call the route's provider. It runs its own retry loop first (`max_retries`, backoff,
+   `Retry-After`, the M10 once-only cut-stream retry), so a route is "tried" once from the
+   router's point of view however many requests that took.
+3. On success record the route and capture its `take_usage()`; `Router::take_usage` hands that
+   out, so the readout is the answering route's, not a failed one's.
+4. On `Error::Provider(f)` hop only when `f.is_retryable()` (no answer, timeout, 408/429/5xx,
+   a cut stream) **and** a route is left **and** no text of this turn has reached the caller.
+   Otherwise stop with `ProviderFailure::Routed`, which wraps the cause with the route name, the
+   hops so far and a `RouteStop`: `Failed` (not transient, or the only route), `Exhausted`
+   (every route failed transiently) or `AfterText`.
+5. A hop pushes `Hop { from, to, reason }`; `reason` is `ProviderFailure::short_reason()`
+   (`timeout`, `unreachable`, `connection error`, `HTTP 503`, `stream cut`).
+
+**Streaming decision.** Deltas are counted as they pass through the router. A transient
+failure after any text of the turn was shown does not hop: replaying the turn on another route
+would print the start of the answer twice, and the second route's wording would differ from the
+first's. The run fails with `AfterText`, which says so. M10's per-route rule is unchanged: a
+cut stream is retried once, inside the route, only when nothing was shown.
+
+`ProviderFailure::Routed` delegates `kind`, `status`, `body`, `request_id`,
+`retry_after_secs`, `hint` and `is_retryable` to its cause, so a caller that asks "was it a 401?"
+gets the same answer with or without a router. `Router::hops()` is read after the run; the
+runtime copies it into `RunResult.hops` (see below).
+
 ## One description per tool
 
 `ToolRegistry::descriptors()` returns a `ToolDescriptor` per registered tool — name,
