@@ -523,8 +523,12 @@ Other honest limits found while documenting:
   are compiled out or weaker there.
 - The MSRV (`rust-version = 1.75`) is declared but not checked in CI.
 - Release packaging: see the README. `cargo package --workspace --allow-dirty --offline`
-  was re-run while writing these docs and failed at the verification build of
-  `agent-cli`; the cause was not established.
+  was re-run while writing these docs: `agent-core` verifies green; `agent-cli` and
+  `agent-web` package but their verification builds fail offline, because a packaged
+  binary crate verifies against a registry `agent-core`, which is neither published nor
+  available offline (cargo falls back to a stale cached extract of an old `agent-core
+  0.1.0`). Tarball creation works via `--no-verify`. This is inherent to packaging
+  unpublished workspace members, not a defect in the manifests.
 
 ## Test coverage map
 

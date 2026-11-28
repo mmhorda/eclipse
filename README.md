@@ -51,15 +51,19 @@ that has been checked to work locally:
   (sources, `Cargo.toml`, `Cargo.lock`; `agent-cli` also ships `tests/cli.rs`).
 - `cargo package --workspace --allow-dirty` was run offline earlier and succeeded for
   all three crates, including cargo's verification build of each unpacked tarball
-  (`--no-verify` skips that build). **Re-check:** when it was re-run on the current tree
-  while writing the documentation, the packaging step worked for all three crates but the
-  verification build of `agent-cli` failed (it compiled against an `agent-core` without
-  the per-session memory API, so probably a stale cached `agent-core 0.1.0` in cargo's
-  registry cache; the cause was not confirmed). Treat packaging as unverified until that
-  is resolved. Packaging a binary crate on its own (`cargo package -p agent-cli`) fails
-  while `agent-core` is not in a registry; the `--workspace` form resolves it from the
-  other workspace members and needs cargo with workspace packaging (the version used
-  here is 1.100; older cargo may not support it).
+  (`--no-verify` skips that build). **Re-check (confirmed):** re-running it on the current
+  tree packages all three crates fine and `agent-core`'s verification build passes, but
+  the verification build of `agent-cli` (and, in the same way, `agent-web`) fails. The
+  cause: a packaged binary crate verifies against the `agent-core` from a **registry**,
+  not the sibling in the workspace — and no `agent-core` is published, so cargo falls
+  back to a stale extract of an old `agent-core 0.1.0` in the cargo registry cache
+  (which predates the per-session memory API). This is inherent to packaging
+  unpublished workspace members on a machine with no `agent-core` in a registry;
+  deleting the stale cache would only turn it into a hard "not found" failure.
+  `cargo package --workspace --allow-dirty --no-verify` (tarball creation only) works;
+  `cargo package -p agent-core` verifies green. Packaging the binary crates can only be
+  verified once `agent-core` is published to a registry (or with an `--offline` local
+  registry of the workspace tarballs).
 
 ```sh
 cargo package --list -p agent-core            # also agent-cli, agent-web
@@ -106,8 +110,9 @@ Done (see the documentation above):
       across sessions, and not a substitute for the transcript.
 - [x] Approximate markdown rendering in the CLI on a terminal (plain text otherwise).
 - [x] Release packaging prep: fabricated repository URL removed, `agent-core` version
-      requirement added, `cargo package --workspace` verified locally earlier (nothing
-      published; see the re-check note under [Release packaging](#release-packaging)).
+      requirement added, packaging verified locally where it can be: `agent-core`
+      verifies green; binary crates package via `--no-verify` but cannot be verified
+      offline (see [Release packaging](#release-packaging)). Nothing published.
 
 Honest list of what is **not** implemented:
 
