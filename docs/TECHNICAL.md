@@ -285,6 +285,20 @@ the overlay, session directories and plugin set are what a `--profile` run would
 `0` for the TTL means "unset" (the default, 12h), not "expire at once", and the value is
 clamped to a year because logins live in memory and cannot outlive the process anyway.
 
+**Routes (`config.rs`).** `ProviderConfig` gains `fallback: Option<Vec<String>>` and
+`route: Vec<RouteConfig>`; a `RouteConfig` is a name plus a flattened `ProviderConfig`, with a
+hand-written `Deserialize` so a wrong-typed value names the route and the key (serde's
+`flatten` would otherwise report only `provider.route`). `[provider]` is the route `default`
+and is "present" when `declares_connection()` is true (anything but `route`/`fallback`
+differs from `ProviderConfig::default()`). `Config::validate_routes` runs at the end of
+`load_with_profile`. `Config::pin_route(flag, env)` records `--route`, else `ECLIPSE_ROUTE`
+(process env, then the `.env` chain); `Config::chain()` returns a `Chain` of `NamedRoute`s
+with a `ChainSource` of `Pinned`, `Fallback` or `Default`, and `require_provider` is now
+`chain().map(|_| ())`. `ECLIPSE_BASE_URL`/`ECLIPSE_MODEL` apply to `[provider]`;
+`ECLIPSE_API_KEY` only when `[provider]` is present; each route resolves its own
+`api_key_env`. `to_toml_redacted` already recurses, so route keys are masked as
+`[provider]`'s are.
+
 Defaults: `provider.timeout_secs = 120`, `stream = true`, `max_retries = 3`,
 `retry_base_delay_ms = 2000`, `context_budget_tokens = 0`, `context_summarize = true`;
 `agent.max_iterations = 10`; tools `read_file = allow`, `write_file/shell/fetch/script = ask`,

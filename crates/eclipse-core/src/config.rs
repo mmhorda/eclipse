@@ -157,7 +157,7 @@ impl Dotenv {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProviderConfig {
     /// Base URL of an OpenAI-compatible API, e.g. a local server. No default.
@@ -210,6 +210,143 @@ pub struct ProviderConfig {
     /// per-turn patch. The escape hatch for `chat_template_kwargs` and backend quirks this
     /// build does not model.
     pub extra_body: Option<serde_json::Value>,
+    /// The order routes are tried in when a request fails for a transient reason. Only
+    /// meaningful directly under `[provider]`; a route that carries one is a config error.
+    /// Unset means "just the `default` route", which is what a config without routes does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<Vec<String>>,
+    /// `[[provider.route]]`: named, complete provider configurations. Only meaningful
+    /// directly under `[provider]`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub route: Vec<RouteConfig>,
+}
+
+/// One `[[provider.route]]`: a name and a *complete* [`ProviderConfig`].
+///
+/// Not a delta over `[provider]`. A chain whose entries inherit half their settings from the
+/// one before is a debugging hazard — "which `timeout_secs` did the third hop use?" should
+/// have the answer "the one written under it".
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RouteConfig {
+    /// What `--route`, `fallback` and the readout call this route.
+    pub name: String,
+    #[serde(flatten)]
+    pub config: ProviderConfig,
+}
+
+/// Written by hand because `#[serde(flatten)]` buffers the table and then reports a wrong-typed
+/// value as "invalid type ... in `provider.route`", dropping the key. A route is exactly where a
+/// misread setting is hardest to spot, so the error says which route and which key.
+impl<'de> Deserialize<'de> for RouteConfig {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        use serde::de::Error as _;
+        let mut table = toml::Table::deserialize(d)?;
+        let name = match table.remove("name") {
+            None => String::new(),
+            Some(toml::Value::String(name)) => name,
+            Some(other) => {
+                return Err(D::Error::custom(format!(
+                    "provider.route `name` must be a string, got {}",
+                    other.type_str()
+                )))
+            }
+        };
+        let label = if name.is_empty() {
+            "an unnamed route".to_string()
+        } else {
+            format!("route `{name}`")
+        };
+        let config = ProviderConfig::deserialize(toml::Value::Table(table))
+            .map_err(|e| D::Error::custom(format!("{label}: {e}")))?;
+        Ok(Self { name, config })
+    }
+}
+
+/// The name `[provider]` itself goes by once routes exist.
+pub const DEFAULT_ROUTE: &str = "default";
+
+impl ProviderConfig {
+    /// Whether anything but the route table says something about the connection. An empty
+    /// `[provider]` (or none at all) is how a config that only uses routes looks, and it must
+    /// not be mistaken for a `default` route that forgot its `base_url`.
+    fn declares_connection(&self) -> bool {
+        let mut bare = self.clone();
+        bare.route.clear();
+        bare.fallback = None;
+        bare != ProviderConfig::default()
+    }
+}
+
+/// A route with its name attached and the route table itself stripped off, so what is left
+/// is exactly one provider's settings.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NamedRoute {
+    pub name: String,
+    pub config: ProviderConfig,
+}
+
+impl NamedRoute {
+    fn new(name: &str, config: &ProviderConfig) -> Self {
+        let mut config = config.clone();
+        config.route.clear();
+        config.fallback = None;
+        Self {
+            name: name.to_string(),
+            config,
+        }
+    }
+
+    /// `[provider]` keeps the messages it has always had; a named route says which one.
+    fn require_endpoint(&self, source: ChainSource) -> Result<()> {
+        let plain = self.name == DEFAULT_ROUTE && source == ChainSource::Default;
+        let missing = |key: &str, hint: &str| {
+            Error::Config(if plain {
+                format!("provider.{key} is not set {hint}")
+            } else {
+                format!("route `{}` has no {key}", self.name)
+            })
+        };
+        if self.config.base_url.trim().is_empty() {
+            return Err(missing(
+                "base_url",
+                "(config file or ECLIPSE_BASE_URL); run `eclipse config init`",
+            ));
+        }
+        if self.config.model.trim().is_empty() {
+            return Err(missing("model", "(config file or ECLIPSE_MODEL)"));
+        }
+        Ok(())
+    }
+}
+
+/// Where a run's chain of routes came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChainSource {
+    /// No `fallback`, no pin: `[provider]` alone, exactly as before routes existed.
+    Default,
+    /// `[provider] fallback`: tried in order on a transient failure.
+    Fallback,
+    /// `--route` or `ECLIPSE_ROUTE`: one route, and no falling back from it.
+    Pinned,
+}
+
+/// The routes one run will use, in order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Chain {
+    pub routes: Vec<NamedRoute>,
+    pub source: ChainSource,
+}
+
+/// `api_key_env` (and an explicit override) resolved against `env`. Kept as one function so
+/// `[provider]` and every route follow the same rule: the named variable beats a literal key.
+fn apply_key_env(cfg: &mut ProviderConfig, env: EnvFn, explicit: Option<String>) {
+    if let Some(v) = explicit {
+        cfg.api_key = Some(v);
+    } else if let Some(name) = cfg.api_key_env.clone() {
+        if let Some(v) = env(&name) {
+            cfg.api_key = Some(v);
+        }
+    }
 }
 
 impl Default for ProviderConfig {
@@ -235,6 +372,8 @@ impl Default for ProviderConfig {
             parallel_tool_calls: None,
             tool_choice: None,
             extra_body: None,
+            fallback: None,
+            route: Vec::new(),
         }
     }
 }
@@ -253,6 +392,8 @@ impl fmt::Debug for ProviderConfig {
             .field("retry_base_delay_ms", &self.retry_base_delay_ms)
             .field("context_budget_tokens", &self.context_budget_tokens)
             .field("context_summarize", &self.context_summarize)
+            .field("fallback", &self.fallback)
+            .field("route", &self.route)
             .finish()
     }
 }
@@ -474,6 +615,10 @@ pub struct Config {
     /// `ECLIPSE_PROFILE`, and only decides which overlay and which directories apply.
     #[serde(skip)]
     pub profile: Option<String>,
+    /// The route a run is pinned to (`--route`, else `ECLIPSE_ROUTE`). Not part of the file:
+    /// pinning is a decision about one invocation. Set through [`Config::pin_route`].
+    #[serde(skip)]
+    pub route_pin: Option<String>,
     /// Which `.env` files were read and what they held. Not part of the file, and never
     /// serialised: values are exactly what must not be printed.
     #[serde(skip)]
@@ -607,6 +752,9 @@ impl Config {
         cfg.profile = profile;
         cfg.apply_env(lookup);
         cfg.dotenv = dotenv;
+        // At load, so a typo in the route table is the first thing said and not the thing a
+        // run trips over once it has already started talking to a server.
+        cfg.validate_routes()?;
         Ok(cfg)
     }
 
@@ -657,6 +805,10 @@ impl Config {
     }
 
     /// `ECLIPSE_BASE_URL`, `ECLIPSE_API_KEY`, `ECLIPSE_MODEL`.
+    ///
+    /// These describe `[provider]`, the `default` route, and nothing else: one variable cannot
+    /// sensibly be the key for every route in a chain. A named route takes its key from its
+    /// own `api_key_env`.
     pub fn apply_env(&mut self, env: EnvFn) {
         if let Some(v) = env("ECLIPSE_BASE_URL") {
             self.provider.base_url = v;
@@ -664,12 +816,13 @@ impl Config {
         if let Some(v) = env("ECLIPSE_MODEL") {
             self.provider.model = v;
         }
-        if let Some(v) = env("ECLIPSE_API_KEY") {
-            self.provider.api_key = Some(v);
-        } else if let Some(name) = self.provider.api_key_env.clone() {
-            if let Some(v) = env(&name) {
-                self.provider.api_key = Some(v);
-            }
+        // Only when `[provider]` is in use: a config that is all routes must not grow a
+        // phantom `default` route because the shell happened to export a key.
+        if self.provider.declares_connection() {
+            apply_key_env(&mut self.provider, env, env("ECLIPSE_API_KEY"));
+        }
+        for route in &mut self.provider.route {
+            apply_key_env(&mut route.config, env, None);
         }
     }
 
@@ -686,19 +839,180 @@ impl Config {
 
     /// Fail early, with an actionable message, if the provider is not configured.
     pub fn require_provider(&self) -> Result<()> {
-        if self.provider.base_url.trim().is_empty() {
-            return Err(Error::Config(
-                "provider.base_url is not set (config file or ECLIPSE_BASE_URL); \
-                 run `eclipse config init`"
-                    .into(),
-            ));
+        self.chain().map(|_| ())
+    }
+
+    /// The routes the file declares, `default` first when `[provider]` is in use.
+    ///
+    /// With no routes at all `default` is always listed, so a bare config still has one
+    /// route and says what is wrong with it rather than that it has none.
+    pub fn declared_routes(&self) -> Vec<NamedRoute> {
+        let mut out = Vec::new();
+        if self.provider.route.is_empty() || self.provider.declares_connection() {
+            out.push(NamedRoute::new(DEFAULT_ROUTE, &self.provider));
         }
-        if self.provider.model.trim().is_empty() {
-            return Err(Error::Config(
-                "provider.model is not set (config file or ECLIPSE_MODEL)".into(),
-            ));
+        out.extend(
+            self.provider
+                .route
+                .iter()
+                .map(|r| NamedRoute::new(&r.name, &r.config)),
+        );
+        out
+    }
+
+    fn route_names(&self) -> String {
+        let names: Vec<String> = self.declared_routes().into_iter().map(|r| r.name).collect();
+        if names.is_empty() {
+            "none".to_string()
+        } else {
+            names.join(", ")
+        }
+    }
+
+    /// Check the route table: every rule is something a run would otherwise find out halfway
+    /// through, and each message names the route or the key at fault.
+    ///
+    /// `[provider]` itself is not checked here — whether `base_url` and `model` are set is
+    /// asked when a run needs it ([`Config::chain`]), which is why `config show` and
+    /// `config init` work on a half-written file.
+    pub fn validate_routes(&self) -> Result<()> {
+        let p = &self.provider;
+        let mut seen: Vec<&str> = Vec::new();
+        for (i, r) in p.route.iter().enumerate() {
+            let name = r.name.trim();
+            if name.is_empty() {
+                return Err(Error::Config(format!(
+                    "provider.route #{} has no name; every [[provider.route]] needs `name = \"...\"`",
+                    i + 1
+                )));
+            }
+            if seen.contains(&name) {
+                return Err(Error::Config(format!(
+                    "two routes are named `{name}`; route names must be unique"
+                )));
+            }
+            seen.push(name);
+            if name == DEFAULT_ROUTE && p.declares_connection() {
+                return Err(Error::Config(format!(
+                    "a route is named `{DEFAULT_ROUTE}`, but `[provider]` is also set and is the \
+                     route of that name; rename the route, or move its settings out of [provider]"
+                )));
+            }
+            if r.config.fallback.is_some() || !r.config.route.is_empty() {
+                return Err(Error::Config(format!(
+                    "route `{name}` has its own `fallback` or `route`; those belong directly \
+                     under [provider], not inside a route"
+                )));
+            }
+            if r.config.base_url.trim().is_empty() {
+                return Err(Error::Config(format!(
+                    "route `{name}` has no base_url; a route is a complete provider \
+                     configuration and does not inherit from [provider]"
+                )));
+            }
+            if r.config.model.trim().is_empty() {
+                return Err(Error::Config(format!(
+                    "route `{name}` has no model; a route is a complete provider \
+                     configuration and does not inherit from [provider]"
+                )));
+            }
+        }
+        if let Some(fallback) = &p.fallback {
+            if fallback.is_empty() {
+                return Err(Error::Config(
+                    "provider.fallback is empty; name the routes to try in order, or remove the \
+                     key to use `default` alone"
+                        .into(),
+                ));
+            }
+            let known: Vec<String> = self.declared_routes().into_iter().map(|r| r.name).collect();
+            let mut listed: Vec<&str> = Vec::new();
+            for name in fallback {
+                if !known.contains(name) {
+                    return Err(Error::Config(format!(
+                        "provider.fallback names `{name}`, which is not a route. Routes that \
+                         exist: {}",
+                        self.route_names()
+                    )));
+                }
+                if listed.contains(&name.as_str()) {
+                    return Err(Error::Config(format!(
+                        "provider.fallback lists `{name}` twice; each route is tried at most \
+                         once per run"
+                    )));
+                }
+                listed.push(name);
+            }
         }
         Ok(())
+    }
+
+    /// Pin this configuration to a route, or leave it unpinned.
+    ///
+    /// `flag` is `--route`; without it `ECLIPSE_ROUTE` is read from the environment and then
+    /// from the `.env` chain, the same layering every other `ECLIPSE_*` setting has. An unknown
+    /// name is an error that lists the routes that exist, here rather than after a run starts.
+    pub fn pin_route(&mut self, flag: Option<&str>, env: EnvFn) -> Result<()> {
+        let wanted = match flag {
+            Some(name) if name.trim().is_empty() => {
+                return Err(Error::Config(
+                    "--route needs a route name; `eclipse config show` lists them".into(),
+                ))
+            }
+            Some(name) => Some(name.trim().to_string()),
+            None => env("ECLIPSE_ROUTE")
+                .or_else(|| self.dotenv.values.get("ECLIPSE_ROUTE").cloned())
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty()),
+        };
+        if let Some(name) = &wanted {
+            if !self.declared_routes().iter().any(|r| &r.name == name) {
+                return Err(self.unknown_route(name));
+            }
+        }
+        self.route_pin = wanted;
+        Ok(())
+    }
+
+    fn unknown_route(&self, name: &str) -> Error {
+        Error::Config(format!(
+            "unknown route `{name}`. Routes that exist: {}",
+            self.route_names()
+        ))
+    }
+
+    /// The routes a run will use, in order, checked.
+    ///
+    /// A pinned run gets exactly one route and [`ChainSource::Pinned`]: pinning means pinned,
+    /// and nothing downstream may fall back from it. Otherwise it is `[provider] fallback`, or
+    /// `default` alone, which is every config that existed before routes did.
+    pub fn chain(&self) -> Result<Chain> {
+        self.validate_routes()?;
+        let all = self.declared_routes();
+        let find = |name: &str| all.iter().find(|r| r.name == name).cloned();
+        let (routes, source) = if let Some(pin) = &self.route_pin {
+            let route = find(pin).ok_or_else(|| self.unknown_route(pin))?;
+            (vec![route], ChainSource::Pinned)
+        } else if let Some(fallback) = &self.provider.fallback {
+            // validate_routes proved every name is declared.
+            let routes = fallback.iter().filter_map(|n| find(n)).collect();
+            (routes, ChainSource::Fallback)
+        } else if self.provider.declares_connection() || self.provider.route.is_empty() {
+            (
+                vec![NamedRoute::new(DEFAULT_ROUTE, &self.provider)],
+                ChainSource::Default,
+            )
+        } else {
+            return Err(Error::Config(format!(
+                "routes are declared but nothing says which to use: set `[provider] fallback = \
+                 [...]`, or pass --route NAME. Routes that exist: {}",
+                self.route_names()
+            )));
+        };
+        for route in &routes {
+            route.require_endpoint(source)?;
+        }
+        Ok(Chain { routes, source })
     }
 
     pub fn sessions_dir(&self, env: EnvFn) -> Result<PathBuf> {
@@ -1819,5 +2133,297 @@ mod tests {
         assert!(STARTER_CONFIG.contains("context_files_budget_chars"));
         assert!(STARTER_CONFIG.contains("[user]"));
         assert!(STARTER_CONFIG.contains("USER.md"));
+    }
+
+    // ---- routes (M12, slice 1) ----
+
+    const TWO_ROUTES: &str = "\
+[provider]
+fallback = [\"local\", \"big\"]
+[[provider.route]]
+name = \"local\"
+base_url = \"http://127.0.0.1:8081/v1\"
+model = \"small\"
+[[provider.route]]
+name = \"big\"
+base_url = \"http://10.0.0.2:8000/v1\"
+model = \"large\"
+api_key = \"hunter2\"
+timeout_secs = 30
+";
+
+    fn parse(text: &str) -> Config {
+        Config::from_toml_str(text).unwrap()
+    }
+
+    fn refusal(text: &str) -> String {
+        let c = parse(text);
+        c.validate_routes()
+            .and_then(|_| c.chain().map(|_| ()))
+            .unwrap_err()
+            .to_string()
+    }
+
+    #[test]
+    fn a_route_is_a_full_provider_config_and_inherits_nothing_from_provider() {
+        let c = parse(
+            "[provider]\nbase_url=\"http://d/v1\"\nmodel=\"dm\"\ntimeout_secs=7\n\
+             [[provider.route]]\nname=\"r\"\nbase_url=\"http://r/v1\"\nmodel=\"rm\"\n",
+        );
+        let r = c.declared_routes();
+        assert_eq!(
+            r.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            ["default", "r"],
+            "[provider] is the route called default"
+        );
+        assert_eq!(r[0].config.timeout_secs, 7);
+        assert_eq!(
+            r[1].config.timeout_secs, 120,
+            "the route got the built-in default, not [provider]'s 7"
+        );
+    }
+
+    #[test]
+    fn provider_may_be_omitted_when_fallback_names_a_route() {
+        let c = parse(TWO_ROUTES);
+        c.validate_routes().unwrap();
+        let chain = c.chain().unwrap();
+        assert_eq!(chain.source, ChainSource::Fallback);
+        let names: Vec<_> = chain.routes.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["local", "big"]);
+        assert_eq!(chain.routes[1].config.timeout_secs, 30);
+        assert!(
+            c.declared_routes().iter().all(|r| r.name != "default"),
+            "no phantom default route appears"
+        );
+    }
+
+    #[test]
+    fn two_routes_with_the_same_name_are_refused_naming_it() {
+        let e = refusal(
+            "[[provider.route]]\nname=\"a\"\nbase_url=\"u\"\nmodel=\"m\"\n\
+             [[provider.route]]\nname=\"a\"\nbase_url=\"u\"\nmodel=\"m\"\n",
+        );
+        assert!(e.contains("`a`") && e.contains("unique"), "{e}");
+    }
+
+    #[test]
+    fn a_route_with_an_empty_or_missing_name_is_refused_by_position() {
+        let e = refusal("[[provider.route]]\nname=\"  \"\nbase_url=\"u\"\nmodel=\"m\"\n");
+        assert!(
+            e.contains("provider.route #1") && e.contains("no name"),
+            "{e}"
+        );
+        let e = refusal("[[provider.route]]\nbase_url=\"u\"\nmodel=\"m\"\n");
+        assert!(e.contains("provider.route #1"), "{e}");
+    }
+
+    #[test]
+    fn a_route_named_default_is_refused_only_when_provider_is_also_set() {
+        let route = "[[provider.route]]\nname=\"default\"\nbase_url=\"u\"\nmodel=\"m\"\n";
+        let e = refusal(&format!("[provider]\nbase_url=\"x\"\nmodel=\"y\"\n{route}"));
+        assert!(e.contains("`default`") && e.contains("[provider]"), "{e}");
+        let c = parse(&format!("[provider]\nfallback=[\"default\"]\n{route}"));
+        assert_eq!(c.chain().unwrap().routes[0].name, "default");
+    }
+
+    #[test]
+    fn a_route_without_base_url_or_model_is_refused_naming_the_route() {
+        let e = refusal("[[provider.route]]\nname=\"nourl\"\nmodel=\"m\"\n");
+        assert!(e.contains("`nourl`") && e.contains("base_url"), "{e}");
+        let e = refusal("[[provider.route]]\nname=\"nomodel\"\nbase_url=\"u\"\n");
+        assert!(e.contains("`nomodel`") && e.contains("model"), "{e}");
+    }
+
+    #[test]
+    fn a_route_does_not_inherit_a_missing_base_url_from_provider() {
+        let e = refusal(
+            "[provider]\nbase_url=\"http://d/v1\"\nmodel=\"dm\"\n\
+             [[provider.route]]\nname=\"r\"\nmodel=\"m\"\n",
+        );
+        assert!(e.contains("`r`") && e.contains("does not inherit"), "{e}");
+    }
+
+    #[test]
+    fn fallback_naming_a_route_that_does_not_exist_lists_the_ones_that_do() {
+        let e = refusal(&TWO_ROUTES.replace("\"big\"]", "\"cloud\"]"));
+        assert!(e.contains("`cloud`"), "{e}");
+        assert!(e.contains("local, big"), "{e}");
+    }
+
+    #[test]
+    fn an_empty_fallback_is_a_typo_not_a_policy() {
+        let e = refusal("[provider]\nfallback = []\n");
+        assert!(e.contains("provider.fallback is empty"), "{e}");
+    }
+
+    #[test]
+    fn a_fallback_that_lists_a_route_twice_is_refused() {
+        let e = refusal(&TWO_ROUTES.replace("[\"local\", \"big\"]", "[\"local\", \"local\"]"));
+        assert!(e.contains("`local` twice"), "{e}");
+    }
+
+    #[test]
+    fn a_fallback_or_route_table_inside_a_route_is_refused() {
+        let e = refusal(
+            "[[provider.route]]\nname=\"r\"\nbase_url=\"u\"\nmodel=\"m\"\nfallback=[\"r\"]\n",
+        );
+        assert!(e.contains("`r`") && e.contains("directly"), "{e}");
+    }
+
+    #[test]
+    fn a_wrong_typed_route_value_is_an_error_and_not_a_default() {
+        let bad =
+            "[[provider.route]]\nname=\"r\"\nbase_url=\"u\"\nmodel=\"m\"\ntimeout_secs=\"soon\"\n";
+        let e = Config::from_toml_str(bad).unwrap_err();
+        assert!(e.contains("timeout_secs") || e.contains("soon"), "{e}");
+        let e = Config::from_toml_str("[provider]\nfallback = \"local\"\n").unwrap_err();
+        assert!(e.contains("fallback") || e.contains("sequence"), "{e}");
+    }
+
+    #[test]
+    fn routes_with_no_fallback_and_no_pin_say_what_to_set() {
+        let e = refusal("[[provider.route]]\nname=\"r\"\nbase_url=\"u\"\nmodel=\"m\"\n");
+        assert!(
+            e.contains("fallback") && e.contains("--route") && e.contains("r"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn with_no_fallback_and_no_pin_the_chain_is_the_default_route_alone() {
+        let c = parse(
+            "[provider]\nbase_url=\"http://d/v1\"\nmodel=\"dm\"\n\
+             [[provider.route]]\nname=\"r\"\nbase_url=\"u\"\nmodel=\"m\"\n",
+        );
+        let chain = c.chain().unwrap();
+        assert_eq!(chain.source, ChainSource::Default);
+        assert_eq!(chain.routes.len(), 1);
+        assert_eq!(chain.routes[0].name, "default");
+        let bare = parse("[provider]\nbase_url=\"http://d/v1\"\nmodel=\"dm\"\n");
+        assert_eq!(bare.chain().unwrap().source, ChainSource::Default);
+    }
+
+    #[test]
+    fn a_bare_config_still_says_what_is_wrong_with_provider() {
+        let e = Config::default()
+            .require_provider()
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("provider.base_url is not set"), "{e}");
+        assert!(e.contains("eclipse config init"), "{e}");
+        let c = parse("[provider]\nbase_url=\"u\"\n");
+        assert!(c
+            .require_provider()
+            .unwrap_err()
+            .to_string()
+            .contains("provider.model is not set"));
+    }
+
+    #[test]
+    fn a_pin_selects_one_route_and_marks_the_chain_pinned() {
+        let mut c = parse(TWO_ROUTES);
+        c.pin_route(Some("big"), &env_of(&[])).unwrap();
+        let chain = c.chain().unwrap();
+        assert_eq!(chain.source, ChainSource::Pinned);
+        assert_eq!(chain.routes.len(), 1);
+        assert_eq!(chain.routes[0].name, "big");
+    }
+
+    #[test]
+    fn an_unknown_pin_lists_the_routes_that_exist() {
+        let mut c = parse(TWO_ROUTES);
+        let e = c
+            .pin_route(Some("nope"), &env_of(&[]))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("`nope`") && e.contains("local, big"), "{e}");
+        let e = c
+            .pin_route(Some(" "), &env_of(&[]))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("--route needs a route name"), "{e}");
+    }
+
+    #[test]
+    fn eclipse_route_is_honoured_when_the_flag_is_absent_and_the_flag_wins() {
+        let mut c = parse(TWO_ROUTES);
+        c.pin_route(None, &env_of(&[("ECLIPSE_ROUTE", "big")]))
+            .unwrap();
+        assert_eq!(c.route_pin.as_deref(), Some("big"));
+        c.pin_route(Some("local"), &env_of(&[("ECLIPSE_ROUTE", "big")]))
+            .unwrap();
+        assert_eq!(c.route_pin.as_deref(), Some("local"));
+        let mut c = parse(TWO_ROUTES);
+        c.dotenv
+            .values
+            .insert("ECLIPSE_ROUTE".into(), "local".into());
+        c.pin_route(None, &env_of(&[])).unwrap();
+        assert_eq!(
+            c.route_pin.as_deref(),
+            Some("local"),
+            "the .env chain counts too"
+        );
+        let mut c = parse(TWO_ROUTES);
+        c.pin_route(None, &env_of(&[])).unwrap();
+        assert_eq!(c.route_pin, None);
+    }
+
+    #[test]
+    fn a_route_takes_its_key_from_its_own_api_key_env_and_eclipse_api_key_is_default_only() {
+        let mut c = parse(
+            "[provider]\nbase_url=\"http://d/v1\"\nmodel=\"dm\"\n\
+             [[provider.route]]\nname=\"r\"\nbase_url=\"u\"\nmodel=\"m\"\napi_key_env=\"R_KEY\"\n",
+        );
+        c.apply_env(&env_of(&[
+            ("R_KEY", "from-r"),
+            ("ECLIPSE_API_KEY", "for-default"),
+        ]));
+        assert_eq!(c.provider.api_key.as_deref(), Some("for-default"));
+        assert_eq!(
+            c.provider.route[0].config.api_key.as_deref(),
+            Some("from-r")
+        );
+
+        let mut only_routes = parse(TWO_ROUTES);
+        only_routes.apply_env(&env_of(&[("ECLIPSE_API_KEY", "stray")]));
+        assert_eq!(
+            only_routes.provider.api_key, None,
+            "no phantom default route"
+        );
+        assert_eq!(only_routes.provider.route[0].config.api_key, None);
+    }
+
+    #[test]
+    fn the_redacted_config_hides_every_routes_key_and_round_trips() {
+        let c = parse(TWO_ROUTES);
+        let t = c.to_toml_redacted().unwrap();
+        assert!(!t.contains("hunter2"), "{t}");
+        assert!(
+            t.contains("[[provider.route]]") && t.contains("<redacted>"),
+            "{t}"
+        );
+        let back = parse(&t);
+        assert_eq!(back.provider.fallback, c.provider.fallback);
+        assert_eq!(back.provider.route.len(), 2);
+        assert_eq!(back.provider.route[1].config.timeout_secs, 30);
+    }
+
+    #[test]
+    fn a_config_without_routes_prints_no_route_keys() {
+        let c = parse("[provider]\nbase_url=\"u\"\nmodel=\"m\"\n");
+        let t = c.to_toml_redacted().unwrap();
+        assert!(!t.contains("route") && !t.contains("fallback"), "{t}");
+    }
+
+    #[test]
+    fn a_bad_route_table_is_refused_when_the_config_is_loaded() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("c.toml");
+        std::fs::write(&path, "[provider]\nfallback = [\"ghost\"]\n").unwrap();
+        let e = Config::load_with(Some(&path), &env_of(&[]))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("`ghost`"), "{e}");
     }
 }

@@ -360,6 +360,53 @@ cover goes in `extra_body`, a JSON blob merged into every request body (`chat_te
 and the like). A `top_p` outside 0 to 1 is refused when the config is read, with a message
 naming the key, rather than reaching the server.
 
+### Routes and fallback
+
+A route is a name for a complete provider setting. `[provider]` is the route called
+`default`; `[[provider.route]]` adds more, and `fallback` says which are tried, in what order:
+
+```toml
+[provider]
+fallback = ["local", "big", "cloud"]
+
+[[provider.route]]
+name = "local"
+base_url = "http://127.0.0.1:8080/v1"
+model = "qwen3-coder"
+max_retries = 0                 # hop at once instead of backing off first
+
+[[provider.route]]
+name = "big"
+base_url = "http://gpu-box:8000/v1"
+model = "llama-70b"
+
+[[provider.route]]
+name = "cloud"
+base_url = "https://api.example.com/v1"
+model = "some-model"
+api_key_env = "CLOUD_KEY"       # read from the environment or `.env`; never written down
+```
+
+A route is **not a delta over `[provider]`**: it states its own `base_url`, `model`, key,
+timeouts and options, and inherits nothing, so reading one route tells you everything about
+it. `[provider]` may be left out when `fallback` names at least one route. `[provider]`
+counts as present when it sets any connection key; a bare `[provider]` holding only
+`fallback` and routes does not. A route may not be named `default` while `[provider]` is
+present.
+
+Mistakes are refused when the config loads, naming the route or key: a duplicate or empty
+route name, a route without `base_url` or `model`, a `fallback` naming a route that does not
+exist (the message lists the ones that do), a repeated name in `fallback`, and an empty
+`fallback` (an empty chain is a typo, not a policy).
+
+Without `fallback` and without `--route`, nothing changes: the run uses `[provider]` alone.
+
+**Choosing a route.** `eclipse run --route NAME` (or `ECLIPSE_ROUTE=NAME` when the flag is
+absent; the flag wins) uses that route only. **A pinned run never falls back**: if the route
+fails, the run fails and says which route did. An unknown name lists the routes that exist.
+`eclipse models` and the `--route` flag go to the same route, so the list is always the one
+the run would talk to.
+
 ### Provider failures
 
 What you are told, and what gets retried:

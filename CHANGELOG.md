@@ -8,6 +8,11 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Added
 
+- **Model routes (M12, slice 1).** `[[provider.route]]` entries are full provider settings with
+  a name, `[provider]` is the route `default`, and `[provider] fallback = [...]` orders them.
+  `--route` / `ECLIPSE_ROUTE` pin one; unknown names, duplicates, empty names, routes without
+  `base_url`/`model`, and empty or unknown `fallback` entries are refused at load, naming the
+  route or key.
 - **Skills (`SKILL.md`).** A directory with a `SKILL.md` is a skill; the format is Hermes's,
   and a real Hermes skill loads unmodified (nested `metadata` blocks are tolerated and
   ignored). Discovered under `<config dir>/skills/`, the profile's `skills/`,
