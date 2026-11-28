@@ -32,6 +32,9 @@ or keys.
   reports each request under the prompt — context used against the budget with a bar,
   time to first token, wall time, decode tokens/s, and how much of the prompt came from the
   server's cache. `/status` has the full breakdown. A server that reports nothing shows `--`.
+- **Sessions you can find again:** transcripts live in SQLite with full-text search over
+  what was said *and* what tools were asked to do, so `eclipse sessions search nginx` finds
+  the session that ran it. Titles, previews and retention are queries, not directory walks.
 - **Small and auditable:** three crates (`eclipse-core` library, `eclipse` CLI,
   `eclipse-web` loopback-only dashboard), few dependencies, no external binaries, no
   JS build step.

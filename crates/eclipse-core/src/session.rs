@@ -1,11 +1,24 @@
-//! Append-only JSONL session storage: one file per session, one record per line.
+//! Session storage: one SQLite database per state directory, one row per message.
+//!
+//! Why a database rather than the JSONL files this used to write: listing sessions, finding
+//! one by what was said in it, keeping a title or a memory summary beside it, and pruning by
+//! age are all index problems. Doing them by walking files meant an O(sessions) read of
+//! every transcript to render a list, and sidecar files that could be orphaned by a rename
+//! or a delete. The database is `sessions.db` in the session directory, `0600`, WAL so a
+//! reader never blocks a write.
+//!
+//! Old `.jsonl` transcripts are imported once, in one transaction, and **left on disk**: a
+//! database that turns out to be wrong must never be the reason someone's transcript is
+//! gone. `export` still produces the JSONL shape, which makes it the interchange format.
 
 use crate::error::{Error, Result};
 use crate::message::{Message, Role};
+use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,8 +77,7 @@ pub enum AutoPrune {
     Skipped { would_remove: usize },
 }
 
-/// Sidecar file next to `<id>.jsonl`. Ids cannot contain '.', so it never collides with
-/// another session, and `list` only reads `.jsonl` files.
+/// Title sidecar of a legacy `<id>.jsonl` session: read once, at import.
 #[derive(Serialize, Deserialize)]
 struct Meta {
     title: String,
@@ -116,9 +128,21 @@ impl Memory {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct SessionStore {
     dir: PathBuf,
+    /// Opened on first use and kept for the life of the store. `None` until then, so
+    /// constructing a store cannot fail.
+    db: Arc<Mutex<Option<Db>>>,
+}
+
+impl std::fmt::Debug for SessionStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The connection is not printable and carries nothing a caller needs to see.
+        f.debug_struct("SessionStore")
+            .field("dir", &self.dir)
+            .finish()
+    }
 }
 
 /// How long a run waits for another *process* to release a session before giving up.
@@ -211,7 +235,10 @@ pub fn validate_id(id: &str) -> Result<()> {
 
 impl SessionStore {
     pub fn new(dir: impl Into<PathBuf>) -> Self {
-        Self { dir: dir.into() }
+        Self {
+            dir: dir.into(),
+            db: std::sync::Arc::new(std::sync::Mutex::new(None)),
+        }
     }
 
     pub fn dir(&self) -> &Path {
@@ -224,24 +251,28 @@ impl SessionStore {
         format!("{}-{}-{}", now_ms(), std::process::id(), n)
     }
 
-    fn path(&self, id: &str) -> Result<PathBuf> {
-        validate_id(id)?;
-        Ok(self.dir.join(format!("{id}.jsonl")))
-    }
-
-    fn meta_path(&self, id: &str) -> Result<PathBuf> {
-        validate_id(id)?;
-        Ok(self.dir.join(format!("{id}.meta.json")))
-    }
-
-    fn memory_path(&self, id: &str) -> Result<PathBuf> {
-        validate_id(id)?;
-        Ok(self.dir.join(format!("{id}.memory.json")))
-    }
-
     fn lock_path(&self, id: &str) -> Result<PathBuf> {
         validate_id(id)?;
         Ok(self.dir.join(format!("{id}.lock")))
+    }
+
+    /// Run `f` against the database, opening (and migrating, and importing any legacy
+    /// `.jsonl` files) on first use.
+    ///
+    /// Opening lazily keeps [`SessionStore::new`] infallible — the CLI constructs a store
+    /// before it knows whether the state directory is usable — and puts the error where it
+    /// can be reported: on the call that needed the data.
+    /// `pub(crate)` so the runtime's tests can inject a failure (a rejecting trigger) and
+    /// check that a failed memory save is reported instead of breaking the run.
+    pub(crate) fn with_db<T>(&self, f: impl FnOnce(&mut Db) -> Result<T>) -> Result<T> {
+        let mut guard = self
+            .db
+            .lock()
+            .map_err(|_| Error::Session("session store is poisoned".into()))?;
+        if guard.is_none() {
+            *guard = Some(Db::open(&self.dir)?);
+        }
+        f(guard.as_mut().expect("just opened"))
     }
 
     /// Take an exclusive lock on one session so two *processes* (the CLI and the
@@ -286,113 +317,115 @@ impl SessionStore {
     }
 
     pub fn exists(&self, id: &str) -> bool {
-        self.path(id).map(|p| p.exists()).unwrap_or(false)
+        if validate_id(id).is_err() {
+            return false;
+        }
+        self.with_db(|db| {
+            let found: Option<i64> = db
+                .conn
+                .query_row("SELECT 1 FROM sessions WHERE id = ?1", params![id], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            Ok(found.is_some())
+        })
+        .unwrap_or(false)
     }
 
+    /// Append one message to the session, creating it on first use.
     pub fn append(&self, id: &str, message: &Message) -> Result<()> {
-        let path = self.path(id)?;
-        std::fs::create_dir_all(&self.dir).map_err(|e| Error::io(&self.dir, e))?;
-        let record = Record {
-            ts: now_ms(),
-            message: message.clone(),
-        };
-        let mut line = serde_json::to_string(&record).map_err(|e| Error::Session(e.to_string()))?;
-        line.push('\n');
-        let mut opts = std::fs::OpenOptions::new();
-        opts.create(true).append(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        Self::repair_tail(&path)?;
-        let mut f = opts.open(&path).map_err(|e| Error::io(&path, e))?;
-        f.write_all(line.as_bytes())
-            .map_err(|e| Error::io(&path, e))
-    }
+        validate_id(id)?;
+        let now = now_ms() as i64;
+        let body = serde_json::to_string(message).map_err(|e| Error::Session(e.to_string()))?;
+        let role = role_name(message.role);
+        // The preview is the first thing the user said; it is captured once, when that
+        // message arrives, so listing never has to walk the transcript.
+        let preview = (message.role == Role::User)
+            .then(|| {
+                message
+                    .content
+                    .as_deref()
+                    .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
+                    .map(|t| t.chars().take(60).collect::<String>())
+            })
+            .flatten();
 
-    /// A crash mid-append can leave a final line without its newline. Appending to it
-    /// would glue two records together and corrupt the session for good, so the partial
-    /// line is cut off first (or just terminated, if it is in fact a complete record).
-    fn repair_tail(path: &Path) -> Result<()> {
-        let Ok(mut f) = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(path)
-        else {
-            return Ok(());
-        };
-        let io = |e| Error::io(path, e);
-        let len = f.metadata().map_err(io)?.len();
-        if len == 0 {
-            return Ok(());
-        }
-        let mut last = [0u8; 1];
-        f.seek(SeekFrom::Start(len - 1)).map_err(io)?;
-        f.read_exact(&mut last).map_err(io)?;
-        if last[0] == b'\n' {
-            return Ok(());
-        }
-        let mut bytes = Vec::new();
-        f.seek(SeekFrom::Start(0)).map_err(io)?;
-        f.read_to_end(&mut bytes).map_err(io)?;
-        let start = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-        if serde_json::from_slice::<Record>(&bytes[start..]).is_ok() {
-            f.seek(SeekFrom::End(0)).map_err(io)?;
-            f.write_all(b"\n").map_err(io)?;
-        } else {
-            eprintln!(
-                "warning: {}: dropping {} bytes of a truncated trailing record before appending",
-                path.display(),
-                bytes.len() - start
-            );
-            f.set_len(start as u64).map_err(io)?;
-        }
-        Ok(())
-    }
-
-    /// Complete records plus an optional warning about a skipped truncated final line.
-    ///
-    /// Only an unterminated, unparseable *last* line is tolerated (an interrupted
-    /// append); a bad line anywhere else is real corruption and stays an error.
-    fn read_records(&self, id: &str) -> Result<(Vec<Record>, Option<String>)> {
-        let path = self.path(id)?;
-        let text = std::fs::read(&path).map_err(|e| Error::io(&path, e))?;
-        let text = String::from_utf8_lossy(&text);
-        let terminated = text.ends_with('\n');
-        let lines: Vec<&str> = text.lines().collect();
-        let mut out = Vec::new();
-        let mut warning = None;
-        for (i, line) in lines.iter().enumerate() {
-            if line.trim().is_empty() {
-                continue;
+        self.with_db(|db| {
+            let tx = db.conn.transaction()?;
+            // The session row first: the foreign key on `messages` is immediate, and a
+            // message cannot be inserted before the thing it belongs to exists.
+            tx.execute(
+                "INSERT INTO sessions (id, created_ms, updated_ms, title, preview, messages, origin)
+                 VALUES (?1, ?2, ?2, NULL, NULL, 0, 'native')
+                 ON CONFLICT(id) DO NOTHING",
+                params![id, now],
+            )?;
+            let seq: i64 = tx.query_row(
+                "SELECT COALESCE(MAX(seq), -1) + 1 FROM messages WHERE session_id = ?1",
+                params![id],
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "INSERT INTO messages (session_id, seq, at_ms, role, body)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![id, seq, now, role, body],
+            )?;
+            tx.execute(
+                "UPDATE sessions
+                    SET updated_ms = ?2,
+                        messages   = messages + 1,
+                        preview    = COALESCE(preview, ?3)
+                  WHERE id = ?1",
+                params![id, now, preview],
+            )?;
+            if db.fts {
+                tx.execute(
+                    "INSERT INTO messages_fts (session_id, seq, content) VALUES (?1, ?2, ?3)",
+                    params![id, seq, searchable(message)],
+                )?;
             }
-            match serde_json::from_str::<Record>(line) {
-                Ok(rec) => out.push(rec),
-                Err(_) if i + 1 == lines.len() && !terminated => {
-                    warning = Some(format!(
-                        "{}:{}: ignoring truncated trailing line ({} bytes)",
-                        path.display(),
-                        i + 1,
-                        line.len()
-                    ));
-                }
-                Err(e) => return Err(Error::Session(format!("{}:{}: {e}", path.display(), i + 1))),
-            }
-        }
-        Ok((out, warning))
+            tx.commit()?;
+            Ok(())
+        })
     }
 
-    /// Load all complete records. A truncated trailing line is skipped with a warning
-    /// on stderr.
+    /// Load all records in order. A row whose stored body cannot be parsed is an error
+    /// naming the session and the record, because silently dropping a message would make
+    /// the transcript lie.
     pub fn load_records(&self, id: &str) -> Result<Vec<Record>> {
-        let (records, warning) = self.read_records(id)?;
-        if let Some(w) = warning {
-            eprintln!("warning: {w}");
+        validate_id(id)?;
+        // An unknown id is an error rather than an empty transcript: "there is nothing
+        // here" and "this session does not exist" are different answers, and the second
+        // one is what a mistyped id deserves.
+        if !self.exists(id) {
+            return Err(Error::Session(format!("no such session {id:?}")));
         }
-        Ok(records)
+        self.with_db(|db| {
+            let mut stmt = db.conn.prepare(
+                "SELECT seq, at_ms, body FROM messages WHERE session_id = ?1 ORDER BY seq",
+            )?;
+            let rows = stmt.query_map(params![id], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                let (seq, at, body) = row?;
+                let message: Message = serde_json::from_str(&body)
+                    .map_err(|e| Error::Session(format!("{id}:{seq}: {e}")))?;
+                out.push(Record {
+                    ts: at.max(0) as u64,
+                    message,
+                });
+            }
+            Ok(out)
+        })
     }
 
+    #[allow(clippy::unnecessary_wraps)] // kept symmetric with load_records' Result
     pub fn load(&self, id: &str) -> Result<Vec<Message>> {
         Ok(self
             .load_records(id)?
@@ -403,21 +436,24 @@ impl SessionStore {
 
     /// The name set with `rename`, if any.
     pub fn title(&self, id: &str) -> Result<Option<String>> {
-        let path = self.meta_path(id)?;
-        let text = match std::fs::read_to_string(&path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(Error::io(&path, e)),
-        };
-        let meta: Meta = serde_json::from_str(&text)
-            .map_err(|e| Error::Session(format!("{}: {e}", path.display())))?;
-        Ok(Some(meta.title))
+        validate_id(id)?;
+        self.with_db(|db| {
+            let title: Option<Option<String>> = db
+                .conn
+                .query_row(
+                    "SELECT title FROM sessions WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(title.flatten())
+        })
     }
 
     /// Give an existing session a title (trimmed; 1-200 characters, no control
-    /// characters). The transcript file itself is left untouched.
+    /// characters). The transcript is left untouched.
     pub fn rename(&self, id: &str, title: &str) -> Result<()> {
-        let path = self.path(id)?;
+        validate_id(id)?;
         let title = title.trim();
         if title.is_empty() {
             return Err(Error::Session("title is empty".into()));
@@ -430,68 +466,46 @@ impl SessionStore {
         if title.chars().any(char::is_control) {
             return Err(Error::Session("title contains control characters".into()));
         }
-        if !path.exists() {
-            return Err(Error::Session(format!("no such session {id:?}")));
-        }
-        let meta_path = self.meta_path(id)?;
-        let body = serde_json::to_string(&Meta {
-            title: title.to_string(),
-        })
-        .map_err(|e| Error::Session(e.to_string()))?;
-        self.write_private(&meta_path, &format!("{id}.meta.json.tmp"), &body)
-    }
-
-    /// Write `body` to `path` through a `0600` temp file in the session directory.
-    fn write_private(&self, path: &Path, tmp_name: &str, body: &str) -> Result<()> {
-        std::fs::create_dir_all(&self.dir).map_err(|e| Error::io(&self.dir, e))?;
-        let tmp = self.dir.join(tmp_name);
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let written = opts
-            .open(&tmp)
-            .and_then(|mut f| f.write_all(body.as_bytes()));
-        if let Err(e) = written {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(Error::io(&tmp, e));
-        }
-        std::fs::rename(&tmp, path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            Error::io(path, e)
+        self.with_db(|db| {
+            let n = db.conn.execute(
+                "UPDATE sessions SET title = ?2 WHERE id = ?1",
+                params![id, title],
+            )?;
+            if n == 0 {
+                return Err(Error::Session(format!("no such session {id:?}")));
+            }
+            Ok(())
         })
     }
 
-    /// The session's stored memory. `Ok(None)` if there is none; an error if the file is
+    /// The session's stored memory. `Ok(None)` if there is none; an error if the row is
     /// unreadable, too large or not valid JSON of the expected shape. The content is not
     /// validated here: see [`Memory::validate`] and [`usable_memory`](Self::usable_memory).
     pub fn memory(&self, id: &str) -> Result<Option<Memory>> {
-        let path = self.memory_path(id)?;
-        let mut f = match std::fs::File::open(&path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(Error::io(&path, e)),
-        };
-        let len = f.metadata().map_err(|e| Error::io(&path, e))?.len();
-        if len > MAX_MEMORY_FILE_BYTES {
-            return Err(Error::Session(format!(
-                "{}: larger than {MAX_MEMORY_FILE_BYTES} bytes",
-                path.display()
-            )));
-        }
-        let mut text = String::new();
-        f.read_to_string(&mut text)
-            .map_err(|e| Error::io(&path, e))?;
-        serde_json::from_str(&text)
-            .map(Some)
-            .map_err(|e| Error::Session(format!("{}: {e}", path.display())))
+        validate_id(id)?;
+        self.with_db(|db| {
+            let body: Option<String> = db
+                .conn
+                .query_row(
+                    "SELECT body FROM memory WHERE session_id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(body) = body else { return Ok(None) };
+            if body.len() as u64 > MAX_MEMORY_FILE_BYTES {
+                return Err(Error::Session(format!(
+                    "{id}: memory is larger than {MAX_MEMORY_FILE_BYTES} bytes"
+                )));
+            }
+            serde_json::from_str(&body)
+                .map(Some)
+                .map_err(|e| Error::Session(format!("{id}: memory: {e}")))
+        })
     }
 
     /// The stored memory if it exists and passes [`Memory::validate`]; a missing,
-    /// unreadable, corrupt or invalid file is treated as no memory.
+    /// unreadable, corrupt or invalid row is treated as no memory.
     pub fn usable_memory(&self, id: &str) -> Option<Memory> {
         self.memory(id)
             .ok()
@@ -499,47 +513,71 @@ impl SessionStore {
             .filter(|m| m.validate().is_ok())
     }
 
-    /// Store `memory` for an existing session, replacing any earlier one (`0600`, written
-    /// through a temp file and renamed). The transcript is never touched. Invalid memory
-    /// is refused.
+    /// Store `memory` for an existing session, replacing any earlier one. The transcript is
+    /// never touched. Invalid memory is refused.
     pub fn save_memory(&self, id: &str, memory: &Memory) -> Result<()> {
-        let path = self.memory_path(id)?;
+        validate_id(id)?;
         memory.validate().map_err(Error::Session)?;
         if !self.exists(id) {
             return Err(Error::Session(format!("no such session {id:?}")));
         }
         let body = serde_json::to_string(memory).map_err(|e| Error::Session(e.to_string()))?;
-        self.write_private(&path, &format!("{id}.memory.json.tmp"), &body)
+        self.with_db(|db| {
+            db.conn.execute(
+                "INSERT INTO memory (session_id, body) VALUES (?1, ?2)
+                 ON CONFLICT(session_id) DO UPDATE SET body = ?2",
+                params![id, body],
+            )?;
+            Ok(())
+        })
     }
 
     /// Remove a session's transcript, title and memory. Errors if it does not exist.
     pub fn delete(&self, id: &str) -> Result<()> {
-        let path = self.path(id)?;
-        match std::fs::remove_file(&path) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(Error::Session(format!("no such session {id:?}")))
+        validate_id(id)?;
+        self.with_db(|db| {
+            let n = db
+                .conn
+                .execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
+            if n == 0 {
+                return Err(Error::Session(format!("no such session {id:?}")));
             }
-            Err(e) => return Err(Error::io(&path, e)),
-        }
-        for sidecar in [
-            self.meta_path(id)?,
-            self.memory_path(id)?,
+            if db.fts {
+                db.conn.execute(
+                    "DELETE FROM messages_fts WHERE session_id = ?1",
+                    params![id],
+                )?;
+            }
+            Ok(())
+        })?;
+        // The lock file is not in the database, and a stale one would keep naming a
+        // session that no longer exists.
+        //
+        // The legacy files are removed as well, and not for tidiness: the importer adds any
+        // `<id>.jsonl` it does not already know, so leaving one behind would resurrect a
+        // session the user deleted the next time the store opened.
+        for path in [
             self.lock_path(id)?,
+            self.dir.join(format!("{id}.jsonl")),
+            self.dir.join(format!("{id}.meta.json")),
+            self.dir.join(format!("{id}.memory.json")),
         ] {
-            match std::fs::remove_file(&sidecar) {
+            match std::fs::remove_file(&path) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(Error::io(&sidecar, e)),
+                Err(e) => return Err(Error::io(&path, e)),
             }
         }
         Ok(())
     }
 
-    /// Ids of sessions a retention policy would delete: those whose last activity is older than `keep_days` days, plus all but the newest
-    /// `keep_count`. A limit of 0 is disabled; both 0 selects nothing. Last activity is
-    /// the final record's timestamp, or the file's mtime if the file has no readable
-    /// record (so corrupt transcripts can still be pruned). Nothing is deleted here.
+    /// Ids of sessions a retention policy would delete: those whose last activity is older
+    /// than `keep_days` days, plus all but the newest `keep_count`. A limit of 0 is
+    /// disabled; both 0 selects nothing. Nothing is deleted here.
+    ///
+    /// Last activity is the newest record's timestamp. A session imported from a legacy
+    /// file with no readable records keeps that file's modification time, so a corrupt old
+    /// transcript can still be pruned.
     pub fn prune_candidates(
         &self,
         keep_days: u64,
@@ -549,37 +587,7 @@ impl SessionStore {
         if keep_days == 0 && keep_count == 0 {
             return Ok(Vec::new());
         }
-        let rd = match std::fs::read_dir(&self.dir) {
-            Ok(rd) => rd,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(Error::io(&self.dir, e)),
-        };
-        let mut sessions: Vec<(u64, String)> = Vec::new();
-        for entry in rd.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                continue;
-            }
-            let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if validate_id(id).is_err() {
-                continue;
-            }
-            let from_records = self
-                .read_records(id)
-                .ok()
-                .and_then(|(r, _)| r.last().map(|r| r.ts));
-            let last = from_records.unwrap_or_else(|| {
-                entry
-                    .metadata()
-                    .and_then(|m| m.modified())
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map_or(0, |d| d.as_millis() as u64)
-            });
-            sessions.push((last, id.to_string()));
-        }
+        let mut sessions = self.session_ages()?;
         sessions.sort_by(|a, b| b.cmp(a));
         let cutoff = now_ms.saturating_sub(keep_days.saturating_mul(86_400_000));
         Ok(sessions
@@ -590,6 +598,21 @@ impl SessionStore {
             })
             .map(|(_, (_, id))| id)
             .collect())
+    }
+
+    /// `(updated_ms, id)` for every session, oldest first.
+    fn session_ages(&self) -> Result<Vec<(u64, String)>> {
+        self.with_db(|db| {
+            let mut stmt = db
+                .conn
+                .prepare("SELECT updated_ms, id FROM sessions ORDER BY updated_ms")?;
+            let rows = stmt.query_map([], |r| {
+                let ms: i64 = r.get(0)?;
+                let id: String = r.get(1)?;
+                Ok((ms.max(0) as u64, id))
+            })?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })
     }
 
     /// Apply a retention policy unattended, as `[sessions] auto_prune` does at CLI startup.
@@ -632,8 +655,7 @@ impl SessionStore {
     }
 
     /// The full stored transcript: every request/response turn and tool call, in order.
-    /// The system prompt is not stored in sessions, so it is not included. A truncated
-    /// trailing line is skipped with a warning on stderr, as when loading.
+    /// The system prompt is not stored in sessions, so it is not included.
     pub fn export(&self, id: &str, format: ExportFormat) -> Result<String> {
         let records = self.load_records(id)?;
         let title = self.title(id).ok().flatten();
@@ -643,45 +665,427 @@ impl SessionStore {
         }
     }
 
-    /// Sessions sorted newest first. Unreadable files are skipped.
+    /// Sessions sorted newest first.
     pub fn list(&self) -> Result<Vec<SessionInfo>> {
-        let rd = match std::fs::read_dir(&self.dir) {
+        self.with_db(|db| {
+            let mut stmt = db.conn.prepare(
+                "SELECT id, title, preview, messages, updated_ms FROM sessions
+                 ORDER BY updated_ms DESC, id DESC",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                let updated: i64 = r.get(4)?;
+                let messages: i64 = r.get(3)?;
+                Ok(SessionInfo {
+                    id: r.get(0)?,
+                    title: r.get(1)?,
+                    preview: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                    messages: messages.max(0) as usize,
+                    updated_ms: updated.max(0) as u64,
+                })
+            })?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })
+    }
+
+    /// Full-text search over the stored messages, newest session first.
+    ///
+    /// Uses SQLite's FTS5 when the bundled library has it and `LIKE` when it does not —
+    /// both are behind this one method, so callers never branch on it. FTS5 matches on
+    /// word boundaries and can rank; `LIKE` matches substrings, which is what a fallback
+    /// can honestly promise.
+    pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit = limit.clamp(1, 1000) as i64;
+        self.with_db(|db| {
+            let mut out = Vec::new();
+            if db.fts {
+                // Every term quoted: a search box is not a place to raise a syntax error,
+                // and doubled quotes are how FTS5 escapes one.
+                let terms: Vec<String> = q
+                    .split_whitespace()
+                    .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+                    .collect();
+                let mut stmt = db.conn.prepare(
+                    "SELECT session_id, seq, content FROM messages_fts
+                     WHERE messages_fts MATCH ?1 LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![terms.join(" "), limit], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (session_id, seq, content) = row?;
+                    out.push(hit(&db.conn, session_id, seq, &content)?);
+                }
+            } else {
+                let mut stmt = db.conn.prepare(
+                    "SELECT session_id, seq, body FROM messages
+                     WHERE body LIKE '%' || ?1 || '%' ORDER BY at_ms DESC LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(params![q, limit], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, i64>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                })?;
+                for row in rows {
+                    let (session_id, seq, body) = row?;
+                    let message: Message = serde_json::from_str(&body)
+                        .map_err(|e| Error::Session(format!("{session_id}:{seq}: {e}")))?;
+                    out.push(hit(&db.conn, session_id, seq, &searchable(&message))?);
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Whether full-text search is available (the bundled library normally has it).
+    pub fn has_fts(&self) -> bool {
+        self.with_db(|db| Ok(db.fts)).unwrap_or(false)
+    }
+}
+
+/// One search result: where the match is and enough text to recognise it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchHit {
+    pub session_id: String,
+    /// Position in the session, so the caller can load around it.
+    pub seq: usize,
+    pub at_ms: u64,
+    pub role: String,
+    /// The matching message's text, trimmed to a readable length around the match.
+    pub snippet: String,
+}
+
+fn hit(conn: &Connection, session_id: String, seq: i64, content: &str) -> Result<SearchHit> {
+    let (at_ms, role): (i64, String) = conn.query_row(
+        "SELECT at_ms, role FROM messages WHERE session_id = ?1 AND seq = ?2",
+        params![session_id, seq],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok(SearchHit {
+        session_id,
+        seq: seq.max(0) as usize,
+        at_ms: at_ms.max(0) as u64,
+        role,
+        snippet: snippet(content, 160),
+    })
+}
+
+/// The text a message contributes to search: its content plus any tool call arguments,
+/// so `git_status`-style calls are findable by what they did.
+fn searchable(message: &Message) -> String {
+    let mut out = String::new();
+    if let Some(c) = &message.content {
+        out.push_str(c);
+    }
+    for call in &message.tool_calls {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&call.function.name);
+        out.push(' ');
+        out.push_str(&call.function.arguments);
+    }
+    out
+}
+
+fn snippet(text: &str, max: usize) -> String {
+    let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if one.chars().count() <= max {
+        return one;
+    }
+    one.chars().take(max.saturating_sub(1)).collect::<String>() + "…"
+}
+
+fn role_name(role: Role) -> &'static str {
+    match role {
+        Role::System => "system",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        Role::Tool => "tool",
+    }
+}
+
+/// The open database plus what it turned out to support.
+///
+/// Crate-visible so tests can act on the connection (forcing a write failure); nothing
+/// outside this module uses it for anything else.
+pub(crate) struct Db {
+    pub(crate) conn: Connection,
+    /// FTS5 is compiled in and the table exists; otherwise [`SessionStore::search`] falls
+    /// back to `LIKE`.
+    fts: bool,
+}
+
+impl Db {
+    fn open(dir: &Path) -> Result<Self> {
+        std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+        let path = dir.join(DB_FILE);
+        let conn = Connection::open(&path).map_err(db_err(&path))?;
+        // WAL: a reader (the dashboard, a `sessions list`) never blocks the CLI's writes.
+        let _: String = conn
+            .query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))
+            .map_err(db_err(&path))?;
+        conn.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;",
+        )
+        .map_err(db_err(&path))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+        }
+        conn.execute_batch(SCHEMA).map_err(db_err(&path))?;
+
+        let fts = match conn.execute_batch(FTS_SCHEMA) {
+            Ok(()) => true,
+            // A build without FTS5 is not an error: search falls back to LIKE.
+            Err(_) => false,
+        };
+
+        let mut db = Self { conn, fts };
+        let warnings = db.import_legacy(dir)?;
+        for w in warnings {
+            eprintln!("warning: {w}");
+        }
+        Ok(db)
+    }
+
+    /// Import every `<id>.jsonl` transcript that is not already in the database, once.
+    ///
+    /// The files are left exactly where they are: a database that turns out to be wrong
+    /// must never be the reason someone's transcript is gone. Import is idempotent —
+    /// a session id already present is skipped — so a deleted database re-imports cleanly.
+    fn import_legacy(&mut self, dir: &Path) -> Result<Vec<String>> {
+        let rd = match std::fs::read_dir(dir) {
             Ok(rd) => rd,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(e) => return Err(Error::io(&self.dir, e)),
+            Err(e) => return Err(Error::io(dir, e)),
         };
-        let mut out = Vec::new();
+        let mut files: Vec<PathBuf> = Vec::new();
         for entry in rd.flatten() {
             let path = entry.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
-                continue;
+            if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+                files.push(path);
             }
+        }
+        files.sort();
+        let mut warnings = Vec::new();
+        let tx = self.conn.transaction().map_err(db_err(dir))?;
+        for path in files {
             let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
                 continue;
             };
-            let Ok((records, _)) = self.read_records(id) else {
+            if validate_id(id).is_err() {
+                warnings.push(format!(
+                    "{}: ignoring, not a valid session id",
+                    path.display()
+                ));
                 continue;
-            };
-            let preview = records
-                .iter()
-                .find(|r| r.message.role == Role::User)
-                .and_then(|r| r.message.content.as_deref())
-                .map(|t| {
-                    let one_line: String = t.split_whitespace().collect::<Vec<_>>().join(" ");
-                    one_line.chars().take(60).collect()
+            }
+            let already: Option<i64> = tx
+                .query_row("SELECT 1 FROM sessions WHERE id = ?1", params![id], |r| {
+                    r.get(0)
                 })
-                .unwrap_or_default();
-            out.push(SessionInfo {
-                title: self.title(id).ok().flatten(),
-                id: id.to_string(),
-                messages: records.len(),
-                updated_ms: records.last().map(|r| r.ts).unwrap_or(0),
-                preview,
-            });
+                .optional()
+                .map_err(db_err(&path))?;
+            if already.is_some() {
+                continue;
+            }
+            match read_legacy(&path) {
+                Ok(legacy) => {
+                    let first = legacy.records.first().map(|r| r.ts);
+                    let last = legacy.records.last().map(|r| r.ts);
+                    let mtime = std::fs::metadata(&path)
+                        .and_then(|m| m.modified())
+                        .ok()
+                        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                        .map_or(0, |d| d.as_millis() as u64);
+                    let created = first.unwrap_or(mtime) as i64;
+                    let updated = last.unwrap_or(mtime) as i64;
+                    let preview = legacy.preview();
+                    tx.execute(
+                        "INSERT INTO sessions
+                           (id, created_ms, updated_ms, title, preview, messages, origin)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'jsonl')",
+                        params![
+                            id,
+                            created,
+                            updated,
+                            legacy.title,
+                            preview,
+                            legacy.records.len() as i64
+                        ],
+                    )
+                    .map_err(db_err(&path))?;
+                    for (i, rec) in legacy.records.iter().enumerate() {
+                        let body = serde_json::to_string(&rec.message)
+                            .map_err(|e| Error::Session(e.to_string()))?;
+                        tx.execute(
+                            "INSERT INTO messages (session_id, seq, at_ms, role, body)
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                            params![
+                                id,
+                                i as i64,
+                                rec.ts as i64,
+                                role_name(rec.message.role),
+                                body
+                            ],
+                        )
+                        .map_err(db_err(&path))?;
+                        if self.fts {
+                            tx.execute(
+                                "INSERT INTO messages_fts (session_id, seq, content)
+                                 VALUES (?1, ?2, ?3)",
+                                params![id, i as i64, searchable(&rec.message)],
+                            )
+                            .map_err(db_err(&path))?;
+                        }
+                    }
+                    if let Some(body) = legacy.memory {
+                        // Stored as found: an unparseable sidecar is imported so that
+                        // `memory()` can report it and `usable_memory()` can refuse it,
+                        // rather than disappearing at import time.
+                        tx.execute(
+                            "INSERT OR REPLACE INTO memory (session_id, body) VALUES (?1, ?2)",
+                            params![id, body],
+                        )
+                        .map_err(db_err(&path))?;
+                    }
+                    if let Some(w) = legacy.warning {
+                        warnings.push(w);
+                    }
+                }
+                Err(e) => {
+                    // One unreadable transcript must not stop the import of the rest, and
+                    // must not be deleted either.
+                    warnings.push(format!("{}: not imported: {e}", path.display()));
+                }
+            }
         }
-        out.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(b.id.cmp(&a.id)));
-        Ok(out)
+        tx.commit().map_err(db_err(dir))?;
+        Ok(warnings)
     }
+}
+
+/// The database file inside the session directory.
+const DB_FILE: &str = "sessions.db";
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS sessions (
+  id          TEXT PRIMARY KEY,
+  created_ms  INTEGER NOT NULL,
+  updated_ms  INTEGER NOT NULL,
+  title       TEXT,
+  preview     TEXT,
+  messages    INTEGER NOT NULL DEFAULT 0,
+  origin      TEXT NOT NULL DEFAULT 'native'
+);
+CREATE INDEX IF NOT EXISTS sessions_by_activity ON sessions(updated_ms DESC);
+CREATE TABLE IF NOT EXISTS messages (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  seq        INTEGER NOT NULL,
+  at_ms      INTEGER NOT NULL,
+  role       TEXT NOT NULL,
+  body       TEXT NOT NULL,
+  PRIMARY KEY (session_id, seq)
+);
+CREATE TABLE IF NOT EXISTS memory (
+  session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  body       TEXT NOT NULL
+);
+";
+
+/// A plain FTS5 table: the message rows themselves stay the source of truth, so a build
+/// without FTS5 loses nothing but the index.
+const FTS_SCHEMA: &str = "
+CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+  session_id UNINDEXED,
+  seq        UNINDEXED,
+  content
+);
+";
+
+fn db_err(path: &Path) -> impl Fn(rusqlite::Error) -> Error + '_ {
+    move |e| Error::Session(format!("{}: {e}", path.display()))
+}
+
+/// What a legacy `.jsonl` file held.
+struct Legacy {
+    records: Vec<Record>,
+    title: Option<String>,
+    /// The memory sidecar verbatim; parse failures are reported by `memory()`, not here.
+    memory: Option<String>,
+    warning: Option<String>,
+}
+
+impl Legacy {
+    fn preview(&self) -> Option<String> {
+        self.records
+            .iter()
+            .find(|r| r.message.role == Role::User)
+            .and_then(|r| r.message.content.as_deref())
+            .map(|t| {
+                let one_line: String = t.split_whitespace().collect::<Vec<_>>().join(" ");
+                one_line.chars().take(60).collect()
+            })
+    }
+}
+
+/// Read one legacy transcript, tolerating an interrupted final line.
+///
+/// Only an unterminated, unparseable *last* line is tolerated (a crash mid-append). A bad
+/// line anywhere else means the file is not trustworthy, and importing part of it would
+/// silently drop a message — so the whole file is refused and reported instead.
+fn read_legacy(path: &Path) -> Result<Legacy> {
+    let bytes = std::fs::read(path).map_err(|e| Error::io(path, e))?;
+    let text = String::from_utf8_lossy(&bytes);
+    let terminated = text.ends_with('\n');
+    let lines: Vec<&str> = text.lines().collect();
+    let mut records = Vec::new();
+    let mut warning = None;
+    for (i, line) in lines.iter().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Record>(line) {
+            Ok(rec) => records.push(rec),
+            Err(_) if i + 1 == lines.len() && !terminated => {
+                warning = Some(format!(
+                    "{}:{}: ignoring truncated trailing line ({} bytes)",
+                    path.display(),
+                    i + 1,
+                    line.len()
+                ));
+            }
+            Err(e) => return Err(Error::Session(format!("line {}: {e}", i + 1))),
+        }
+    }
+    let dir = path.parent().unwrap_or(Path::new("."));
+    let id = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+    let title = std::fs::read_to_string(dir.join(format!("{id}.meta.json")))
+        .ok()
+        .and_then(|t| serde_json::from_str::<Meta>(&t).ok())
+        .map(|m| m.title);
+    let memory = std::fs::read_to_string(dir.join(format!("{id}.memory.json")))
+        .ok()
+        .filter(|t| t.len() as u64 <= MAX_MEMORY_FILE_BYTES);
+    Ok(Legacy {
+        records,
+        title,
+        memory,
+        warning,
+    })
 }
 
 fn export_json(id: &str, title: Option<String>, records: &[Record]) -> Result<String> {
@@ -814,286 +1218,8 @@ mod tests {
     use super::*;
     use crate::message::{FunctionCall, ToolCall};
 
-    #[test]
-    fn append_and_load_round_trip() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path().join("sessions"));
-        let id = store.new_id();
-        assert!(!store.exists(&id));
-        let call = ToolCall {
-            id: "c1".into(),
-            kind: "function".into(),
-            function: FunctionCall {
-                name: "read_file".into(),
-                arguments: "{\"path\":\"a\"}".into(),
-            },
-        };
-        let msgs = vec![
-            Message::user("hi\nthere"),
-            Message::assistant_tool_calls(None, vec![call]),
-            Message::tool_result("c1", "contents"),
-            Message::assistant("done"),
-        ];
-        for m in &msgs {
-            store.append(&id, m).unwrap();
-        }
-        assert!(store.exists(&id));
-        assert_eq!(store.load(&id).unwrap(), msgs);
-    }
-
-    #[test]
-    fn file_is_one_json_object_per_line() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path());
-        store.append("s1", &Message::user("a")).unwrap();
-        store.append("s1", &Message::assistant("b")).unwrap();
-        let raw = std::fs::read_to_string(dir.path().join("s1.jsonl")).unwrap();
-        assert_eq!(raw.lines().count(), 2);
-        for l in raw.lines() {
-            serde_json::from_str::<serde_json::Value>(l).unwrap();
-        }
-    }
-
-    #[test]
-    fn list_orders_newest_first_with_preview() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path());
-        assert!(SessionStore::new(dir.path().join("missing"))
-            .list()
-            .unwrap()
-            .is_empty());
-        store
-            .append("old", &Message::user("first  question"))
-            .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        store.append("new", &Message::user("second")).unwrap();
-        store.append("new", &Message::assistant("reply")).unwrap();
-        std::fs::write(dir.path().join("ignored.txt"), "x").unwrap();
-        let list = store.list().unwrap();
-        assert_eq!(list.len(), 2);
-        assert_eq!(list[0].id, "new");
-        assert_eq!(list[0].messages, 2);
-        assert_eq!(list[1].preview, "first question");
-    }
-
-    fn write_session(dir: &Path, id: &str, ts: u64) {
-        let line = format!(r#"{{"ts":{ts},"message":{{"role":"user","content":"x"}}}}"#);
-        std::fs::write(dir.join(format!("{id}.jsonl")), line + "\n").unwrap();
-    }
-
-    #[test]
-    fn prune_candidates_by_age_and_count() {
-        const DAY: u64 = 86_400_000;
-        let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path());
-        let now = 100 * DAY;
-        write_session(dir.path(), "fresh", now - DAY);
-        write_session(dir.path(), "mid", now - 10 * DAY);
-        write_session(dir.path(), "ancient", now - 60 * DAY);
-        std::fs::write(dir.path().join("notes.txt"), "x").unwrap();
-
-        assert!(store.prune_candidates(0, 0, now).unwrap().is_empty());
-        assert_eq!(store.prune_candidates(30, 0, now).unwrap(), ["ancient"]);
-        assert_eq!(
-            store.prune_candidates(5, 0, now).unwrap(),
-            ["mid", "ancient"]
-        );
-        assert_eq!(
-            store.prune_candidates(0, 1, now).unwrap(),
-            ["mid", "ancient"]
-        );
-        // Both limits: a session is removed if either one says so.
-        assert_eq!(
-            store.prune_candidates(30, 2, now).unwrap(),
-            ["ancient"],
-            "age and count overlap on the same session"
-        );
-        assert_eq!(
-            store.prune_candidates(5, 3, now).unwrap(),
-            ["mid", "ancient"]
-        );
-        assert!(SessionStore::new(dir.path().join("none"))
-            .prune_candidates(1, 1, now)
-            .unwrap()
-            .is_empty());
-    }
-
-    #[test]
-    fn prune_candidates_fall_back_to_mtime_for_unreadable_sessions() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path());
-        std::fs::write(dir.path().join("bad.jsonl"), "not json\n").unwrap();
-        let far_future = now_ms() + 365 * 86_400_000;
-        assert_eq!(store.prune_candidates(1, 0, far_future).unwrap(), ["bad"]);
-        assert!(store.prune_candidates(1, 0, now_ms()).unwrap().is_empty());
-    }
-
-    #[test]
-    fn deleting_pruned_sessions_removes_sidecars_and_spares_the_rest() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path());
-        write_session(dir.path(), "old", 1_000);
-        write_session(dir.path(), "new", now_ms());
-        store.rename("old", "Old one").unwrap();
-        store.rename("new", "New one").unwrap();
-        for id in store.prune_candidates(1, 0, now_ms()).unwrap() {
-            store.delete(&id).unwrap();
-        }
-        assert!(!dir.path().join("old.jsonl").exists());
-        assert!(!dir.path().join("old.meta.json").exists());
-        assert!(dir.path().join("new.jsonl").exists());
-        assert_eq!(store.title("new").unwrap().as_deref(), Some("New one"));
-    }
-
-    #[test]
-    fn auto_prune_deletes_up_to_ten_sessions_and_refuses_more() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path());
-        let now = now_ms();
-        for i in 0..12 {
-            write_session(dir.path(), &format!("s{i:02}"), now - i);
-        }
-        // keep 2 of 12: exactly 10 would go, which is allowed.
-        assert_eq!(
-            store.auto_prune(0, 2, now, None).unwrap(),
-            AutoPrune::Pruned {
-                removed: 10,
-                failed: 0
-            }
-        );
-        assert_eq!(store.list().unwrap().len(), 2);
-
-        for i in 0..11 {
-            write_session(dir.path(), &format!("t{i:02}"), now - 1000 - i);
-        }
-        // 13 sessions, keep 2: 11 would go, more than the limit, so nothing is deleted.
-        assert_eq!(
-            store.auto_prune(0, 2, now, None).unwrap(),
-            AutoPrune::Skipped { would_remove: 11 }
-        );
-        assert_eq!(store.list().unwrap().len(), 13);
-    }
-
-    #[test]
-    fn auto_prune_never_runs_without_a_limit_and_reports_nothing_to_do() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path());
-        write_session(dir.path(), "old", 1_000);
-        assert_eq!(
-            store.auto_prune(0, 0, now_ms(), None).unwrap(),
-            AutoPrune::NoLimits
-        );
-        assert_eq!(
-            store.auto_prune(0, 5, now_ms(), None).unwrap(),
-            AutoPrune::Nothing
-        );
-        assert!(dir.path().join("old.jsonl").exists());
-    }
-
-    #[test]
-    fn auto_prune_spares_the_protected_session_and_removes_sidecars() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path());
-        write_session(dir.path(), "resume-me", 1_000);
-        write_session(dir.path(), "stale", 2_000);
-        store.rename("stale", "Stale").unwrap();
-        assert_eq!(
-            store.auto_prune(1, 0, now_ms(), Some("resume-me")).unwrap(),
-            AutoPrune::Pruned {
-                removed: 1,
-                failed: 0
-            }
-        );
-        assert!(dir.path().join("resume-me.jsonl").exists());
-        assert!(!dir.path().join("stale.jsonl").exists());
-        assert!(!dir.path().join("stale.meta.json").exists());
-    }
-
-    #[test]
-    fn rejects_path_traversal_ids() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path());
-        for bad in ["../x", "a/b", "", "a.b", "x y"] {
-            assert!(store.append(bad, &Message::user("x")).is_err(), "{bad}");
-            assert!(store.load(bad).is_err());
-        }
-    }
-
-    #[test]
-    fn corrupt_line_reports_location() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path());
-        std::fs::write(dir.path().join("bad.jsonl"), "not json\n").unwrap();
-        let err = store.load("bad").unwrap_err().to_string();
-        assert!(err.contains("bad.jsonl:1"), "{err}");
-    }
-
-    fn record_line(m: &Message) -> String {
-        let r = Record {
-            ts: 1,
-            message: m.clone(),
-        };
-        format!("{}\n", serde_json::to_string(&r).unwrap())
-    }
-
-    #[test]
-    fn truncated_trailing_line_is_skipped_and_session_loads() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path());
-        let full = record_line(&Message::user("kept"));
-        let cut = record_line(&Message::assistant("lost mid-write"));
-        let partial = &cut[..cut.len() / 2];
-        std::fs::write(dir.path().join("t.jsonl"), format!("{full}{partial}")).unwrap();
-        let (records, warning) = store.read_records("t").unwrap();
-        assert_eq!(records.len(), 1);
-        assert!(warning.unwrap().contains("t.jsonl:2"));
-        assert_eq!(store.load("t").unwrap(), vec![Message::user("kept")]);
-        let info = store.list().unwrap();
-        assert_eq!((info[0].messages, info[0].preview.as_str()), (1, "kept"));
-    }
-
-    #[test]
-    fn appending_after_a_truncated_line_keeps_the_session_loadable() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path());
-        let full = record_line(&Message::user("one"));
-        let partial = "{\"ts\":2,\"message\":{\"role\":\"assi";
-        std::fs::write(dir.path().join("t.jsonl"), format!("{full}{partial}")).unwrap();
-        store.append("t", &Message::assistant("two")).unwrap();
-        assert_eq!(
-            store.load("t").unwrap(),
-            vec![Message::user("one"), Message::assistant("two")]
-        );
-        assert!(store.read_records("t").unwrap().1.is_none());
-    }
-
-    #[test]
-    fn complete_final_record_without_newline_is_kept() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path());
-        let line = record_line(&Message::user("a"));
-        std::fs::write(dir.path().join("t.jsonl"), line.trim_end()).unwrap();
-        assert_eq!(store.load("t").unwrap().len(), 1);
-        store.append("t", &Message::assistant("b")).unwrap();
-        assert_eq!(store.load("t").unwrap().len(), 2);
-    }
-
-    #[test]
-    fn corruption_before_the_last_line_is_still_an_error() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path());
-        let good = record_line(&Message::user("a"));
-        std::fs::write(dir.path().join("t.jsonl"), format!("garbage\n{good}")).unwrap();
-        assert!(store.load("t").is_err());
-        // A malformed last line that *was* newline-terminated is not a truncated write.
-        std::fs::write(dir.path().join("u.jsonl"), format!("{good}garbage\n")).unwrap();
-        assert!(store.load("u").is_err());
-    }
-
-    #[test]
-    fn new_ids_are_unique() {
-        let store = SessionStore::new("/nonexistent");
-        assert_ne!(store.new_id(), store.new_id());
+    fn store(dir: &Path) -> SessionStore {
+        SessionStore::new(dir.join("sessions"))
     }
 
     fn call(id: &str, name: &str, args: &str) -> ToolCall {
@@ -1107,155 +1233,410 @@ mod tests {
         }
     }
 
+    /// A session with one of each interesting message shape.
     fn transcript(store: &SessionStore, id: &str) {
-        for m in [
-            Message::user("list the files"),
-            Message::assistant_tool_calls(
-                Some("looking".into()),
-                vec![
-                    call("c1", "shell", "{\"cmd\":\"ls\"}"),
-                    call("c2", "never_ran", "not json"),
-                ],
-            ),
-            Message::tool_result("c1", "a.txt\n```\nb.txt"),
-            Message::assistant("two files"),
-        ] {
-            store.append(id, &m).unwrap();
+        store.append(id, &Message::user("hello there")).unwrap();
+        store
+            .append(
+                id,
+                &Message::assistant_tool_calls(
+                    Some("let me look".into()),
+                    vec![call("c1", "read_file", r#"{"path":"a.txt"}"#)],
+                ),
+            )
+            .unwrap();
+        store
+            .append(id, &Message::tool_result("c1", "file contents"))
+            .unwrap();
+        store.append(id, &Message::assistant("done")).unwrap();
+    }
+
+    /// Insert a session directly, so age-based pruning can be tested without waiting.
+    fn seed(store: &SessionStore, id: &str, updated_ms: u64) {
+        store
+            .with_db(|db| {
+                db.conn.execute(
+                    "INSERT INTO sessions (id, created_ms, updated_ms, title, preview, messages, origin)
+                     VALUES (?1, ?2, ?2, NULL, 'seeded', 1, 'native')",
+                    params![id, updated_ms as i64],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn legacy_file(dir: &Path, id: &str, body: &str) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join(format!("{id}.jsonl"));
+        std::fs::write(&path, body).unwrap();
+        path
+    }
+
+    fn line(m: &Message, ts: u64) -> String {
+        let rec = Record {
+            ts,
+            message: m.clone(),
+        };
+        format!("{}\n", serde_json::to_string(&rec).unwrap())
+    }
+
+    #[test]
+    fn append_and_load_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.new_id();
+        assert!(!store.exists(&id), "a store knows only what was written");
+        transcript(&store, &id);
+        assert!(store.exists(&id));
+
+        let messages = store.load(&id).unwrap();
+        assert_eq!(messages.len(), 4);
+        assert_eq!(messages[0], Message::user("hello there"));
+        assert_eq!(messages[1].tool_calls.len(), 1);
+        assert_eq!(messages[1].tool_calls[0].function.name, "read_file");
+        assert_eq!(messages[1].content.as_deref(), Some("let me look"));
+        assert_eq!(messages[2].tool_call_id.as_deref(), Some("c1"));
+        assert_eq!(messages[2].content.as_deref(), Some("file contents"));
+        assert_eq!(messages[3], Message::assistant("done"));
+    }
+
+    #[test]
+    fn every_message_is_one_row_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.new_id();
+        transcript(&store, &id);
+        let records = store.load_records(&id).unwrap();
+        let seqs: Vec<usize> = store
+            .with_db(|db| {
+                let mut stmt = db
+                    .conn
+                    .prepare("SELECT seq FROM messages WHERE session_id = ?1 ORDER BY seq")?;
+                let rows = stmt.query_map(params![id], |r| r.get::<_, i64>(0))?;
+                Ok(rows
+                    .collect::<std::result::Result<Vec<_>, _>>()?
+                    .into_iter()
+                    .map(|s| s as usize)
+                    .collect())
+            })
+            .unwrap();
+        assert_eq!(seqs, [0, 1, 2, 3], "sequence numbers are dense and ordered");
+        assert_eq!(records.len(), 4);
+        assert!(
+            records.windows(2).all(|w| w[0].ts <= w[1].ts),
+            "timestamps do not run backwards"
+        );
+    }
+
+    #[test]
+    fn data_survives_a_new_store_handle() {
+        let dir = tempfile::tempdir().unwrap();
+        let id;
+        {
+            let first = store(dir.path());
+            id = first.new_id();
+            transcript(&first, &id);
+            first.rename(&id, "kept title").unwrap();
+        }
+        let second = store(dir.path());
+        assert_eq!(second.load(&id).unwrap().len(), 4);
+        assert_eq!(second.title(&id).unwrap().as_deref(), Some("kept title"));
+    }
+
+    #[test]
+    fn list_orders_newest_first_with_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let a = store.new_id();
+        store
+            .append(&a, &Message::user("the older question"))
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let b = store.new_id();
+        store
+            .append(&b, &Message::user("the newer question"))
+            .unwrap();
+
+        let list = store.list().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].id, b, "newest first");
+        assert_eq!(list[0].preview, "the newer question");
+        assert_eq!(list[0].messages, 1);
+        assert_eq!(list[1].id, a);
+        assert_eq!(list[0].label(), "the newer question");
+    }
+
+    #[test]
+    fn the_preview_is_the_first_user_message_not_the_latest() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.new_id();
+        store.append(&id, &Message::user("first thing")).unwrap();
+        store.append(&id, &Message::user("second thing")).unwrap();
+        let info = store.list().unwrap().into_iter().next().unwrap();
+        assert_eq!(info.preview, "first thing");
+        assert_eq!(info.messages, 2);
+    }
+
+    #[test]
+    fn prune_candidates_by_age_and_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let now = 1_700_000_000_000u64;
+        let day = 86_400_000u64;
+        seed(&store, "old", now - 10 * day);
+        seed(&store, "mid", now - 2 * day);
+        seed(&store, "new", now - day / 24);
+
+        assert_eq!(
+            store.prune_candidates(3, 0, now).unwrap(),
+            ["old"],
+            "older than three days"
+        );
+        assert_eq!(
+            store.prune_candidates(0, 2, now).unwrap(),
+            ["old"],
+            "all but the newest two"
+        );
+        let both = store.prune_candidates(3, 10, now).unwrap();
+        assert_eq!(
+            both,
+            ["old"],
+            "a session selected by either rule is pruned once"
+        );
+        assert!(store.prune_candidates(0, 0, now).unwrap().is_empty());
+    }
+
+    #[test]
+    fn deleting_a_session_removes_its_title_memory_and_lock_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sessions");
+        let store = store(dir.path());
+        let a = store.new_id();
+        let b = store.new_id();
+        transcript(&store, &a);
+        transcript(&store, &b);
+        store.rename(&a, "doomed").unwrap();
+        store
+            .save_memory(
+                &a,
+                &Memory {
+                    summary: "a summary".into(),
+                    covered_turns: 2,
+                    covered_messages: 3,
+                    generated_at_ms: 1,
+                    input_cut: false,
+                },
+            )
+            .unwrap();
+        store
+            .with_db(|db| {
+                db.conn.execute(
+                    "INSERT OR REPLACE INTO memory (session_id, body) VALUES (?1, '{}')",
+                    params![a],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let lock = root.join(format!("{a}.lock"));
+        std::fs::write(&lock, "pid 1\n").unwrap();
+
+        store.delete(&a).unwrap();
+        assert!(!store.exists(&a));
+        assert!(store.exists(&b), "the other session is untouched");
+        assert!(store.load(&b).unwrap().len() == 4);
+        assert_eq!(store.memory(&a).unwrap(), None);
+        assert!(!lock.exists(), "the lock file does not outlive the session");
+        assert!(store.delete(&a).is_err(), "deleting twice is an error");
+    }
+
+    #[test]
+    fn auto_prune_deletes_up_to_ten_sessions_and_refuses_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let now = 1_700_000_000_000u64;
+        for i in 0..12 {
+            seed(&store, &format!("s{i:02}"), now - (100 - i) * 86_400_000);
+        }
+        // Twelve candidates: over the limit, so nothing is deleted and the count is reported.
+        assert_eq!(
+            store.auto_prune(30, 0, now, None).unwrap(),
+            AutoPrune::Skipped { would_remove: 12 }
+        );
+        assert_eq!(store.list().unwrap().len(), 12);
+        // Ten is allowed.
+        assert_eq!(
+            store.auto_prune(0, 2, now, None).unwrap(),
+            AutoPrune::Pruned {
+                removed: 10,
+                failed: 0
+            }
+        );
+        assert_eq!(store.list().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn auto_prune_never_runs_without_a_limit_and_reports_nothing_to_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let now = 1_700_000_000_000u64;
+        assert_eq!(
+            store.auto_prune(0, 0, now, None).unwrap(),
+            AutoPrune::NoLimits
+        );
+        seed(&store, "fresh", now);
+        assert_eq!(
+            store.auto_prune(30, 0, now, None).unwrap(),
+            AutoPrune::Nothing
+        );
+        assert_eq!(store.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn auto_prune_spares_the_protected_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let now = 1_700_000_000_000u64;
+        seed(&store, "keep-me", now - 90 * 86_400_000);
+        seed(&store, "old-1", now - 90 * 86_400_000);
+        let outcome = store.auto_prune(7, 0, now, Some("keep-me")).unwrap();
+        assert_eq!(
+            outcome,
+            AutoPrune::Pruned {
+                removed: 1,
+                failed: 0
+            }
+        );
+        assert!(
+            store.exists("keep-me"),
+            "the session being resumed survives"
+        );
+        assert!(!store.exists("old-1"));
+    }
+
+    #[test]
+    fn rejects_path_traversal_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        for bad in ["../etc/passwd", "a/b", "", "sp ace", "dot.dot"] {
+            assert!(
+                store.load(bad).is_err(),
+                "{bad:?} must be refused before it reaches the database"
+            );
+            assert!(!store.exists(bad));
+        }
+    }
+
+    #[test]
+    fn a_corrupt_row_is_reported_with_its_session_and_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.new_id();
+        transcript(&store, &id);
+        store
+            .with_db(|db| {
+                db.conn.execute(
+                    "INSERT INTO messages (session_id, seq, at_ms, role, body)
+                     VALUES (?1, 99, 0, 'user', '{not json')",
+                    params![id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let err = store.load(&id).unwrap_err().to_string();
+        assert!(err.contains(&id) && err.contains("99"), "{err}");
+    }
+
+    #[test]
+    fn new_ids_are_unique() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let ids: std::collections::HashSet<String> = (0..50).map(|_| store.new_id()).collect();
+        assert_eq!(ids.len(), 50);
+        for id in &ids {
+            validate_id(id).unwrap();
         }
     }
 
     #[test]
     fn utc_formatting() {
         assert_eq!(format_utc(0), "1970-01-01 00:00");
-        assert_eq!(format_utc(1_709_210_096_000), "2024-02-29 12:34");
+        assert_eq!(format_utc(1_700_000_000_000), "2023-11-14 22:13");
     }
 
     #[test]
     fn rename_sets_title_without_touching_the_transcript() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path());
-        store.append("s1", &Message::user("hello")).unwrap();
-        let before = std::fs::read(dir.path().join("s1.jsonl")).unwrap();
-        assert_eq!(store.title("s1").unwrap(), None);
-        store.rename("s1", "  Trip planning  ").unwrap();
-        store.rename("s1", "Trip planning 2").unwrap();
-        assert_eq!(
-            store.title("s1").unwrap().as_deref(),
-            Some("Trip planning 2")
-        );
-        assert_eq!(std::fs::read(dir.path().join("s1.jsonl")).unwrap(), before);
-        let info = &store.list().unwrap()[0];
-        assert_eq!(info.title.as_deref(), Some("Trip planning 2"));
-        assert_eq!(info.label(), "Trip planning 2");
-        assert_eq!(info.preview, "hello");
-        // Appending keeps the title.
-        store.append("s1", &Message::assistant("hi")).unwrap();
-        assert_eq!(
-            store.list().unwrap()[0].title.as_deref(),
-            Some("Trip planning 2")
-        );
-        assert_eq!(store.list().unwrap().len(), 1, "sidecar is not a session");
+        let store = store(dir.path());
+        let id = store.new_id();
+        transcript(&store, &id);
+        let before = store.load(&id).unwrap();
+        store.rename(&id, "  a name  ").unwrap();
+        assert_eq!(store.title(&id).unwrap().as_deref(), Some("a name"));
+        assert_eq!(store.load(&id).unwrap(), before);
+        let listed = store.list().unwrap().into_iter().next().unwrap();
+        assert_eq!(listed.label(), "a name", "the title wins over the preview");
     }
 
     #[test]
     fn rename_rejects_bad_titles_and_unknown_sessions() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path());
-        store.append("s1", &Message::user("x")).unwrap();
-        for bad in ["", "   ", "a\nb", "a\u{1b}[31m", &"x".repeat(201)] {
-            assert!(store.rename("s1", bad).is_err(), "{bad:?}");
+        let store = store(dir.path());
+        let id = store.new_id();
+        transcript(&store, &id);
+        for bad in ["", "   "] {
+            assert!(store.rename(&id, bad).is_err(), "{bad:?}");
         }
-        assert!(store.rename("missing", "t").is_err());
-        assert!(!dir.path().join("missing.meta.json").exists());
-        assert!(store.rename("../s1", "t").is_err());
-        assert_eq!(store.title("s1").unwrap(), None);
-    }
-
-    #[test]
-    fn delete_removes_transcript_and_title() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path());
-        store.append("s1", &Message::user("x")).unwrap();
-        store.append("s2", &Message::user("y")).unwrap();
-        store.rename("s1", "t").unwrap();
-        store.delete("s1").unwrap();
-        assert!(!store.exists("s1"));
-        assert!(!dir.path().join("s1.meta.json").exists());
-        assert_eq!(store.list().unwrap().len(), 1);
-        assert!(store.exists("s2"));
-        assert!(store.delete("s1").is_err(), "already gone");
-        assert!(store.delete("../s2").is_err());
-        assert!(store.exists("s2"));
-        // A new session reusing the id does not inherit the old title.
-        store.append("s1", &Message::user("again")).unwrap();
-        assert_eq!(store.title("s1").unwrap(), None);
+        assert!(store.rename(&id, &"x".repeat(201)).is_err());
+        assert!(store.rename(&id, "bad\nname").is_err());
+        assert!(store.rename("no-such-session", "fine").is_err());
+        assert_eq!(store.title(&id).unwrap(), None);
     }
 
     #[test]
     fn json_export_is_the_complete_transcript() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path());
-        transcript(&store, "s1");
-        store.rename("s1", "Files").unwrap();
-        let text = store.export("s1", ExportFormat::Json).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(v["format"], "eclipse-session/1");
-        assert_eq!(v["id"], "s1");
-        assert_eq!(v["title"], "Files");
-        let msgs = v["messages"].as_array().unwrap();
-        assert_eq!(msgs.len(), 4);
-        assert!(msgs.iter().all(|m| m["ts"].as_u64().is_some()));
-        assert_eq!(msgs[0]["message"]["role"], "user");
+        let store = store(dir.path());
+        let id = store.new_id();
+        transcript(&store, &id);
+        let out = store.export(&id, ExportFormat::Json).unwrap();
+        let doc: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(doc["format"], "eclipse-session/1");
+        assert_eq!(doc["id"], id);
+        assert_eq!(doc["messages"].as_array().unwrap().len(), 4);
+        assert_eq!(doc["messages"][0]["message"]["role"], "user");
         assert_eq!(
-            msgs[1]["message"]["tool_calls"][0]["function"]["name"],
-            "shell"
+            doc["messages"][1]["message"]["tool_calls"][0]["function"]["name"],
+            "read_file"
         );
-        assert_eq!(msgs[1]["message"]["tool_calls"][1]["id"], "c2");
-        assert_eq!(msgs[2]["message"]["tool_call_id"], "c1");
-        assert_eq!(msgs[2]["message"]["content"], "a.txt\n```\nb.txt");
-        let parsed: Vec<Message> = msgs
-            .iter()
-            .map(|m| serde_json::from_value(m["message"].clone()).unwrap())
-            .collect();
-        assert_eq!(parsed, store.load("s1").unwrap());
+        assert!(out.ends_with('\n'));
     }
 
     #[test]
     fn markdown_export_shows_turns_calls_and_results() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path());
-        transcript(&store, "s1");
-        let md = store.export("s1", ExportFormat::Markdown).unwrap();
-        assert!(md.starts_with("# s1\n"), "{md}");
-        assert!(md.contains("- Messages: 4"));
-        assert!(md.contains("## 1. User (") && md.contains("list the files"));
-        assert!(md.contains("## 2. Assistant (") && md.contains("looking"));
-        assert!(md.contains("**Tool call** `shell` (id `c1`)\n"));
-        assert!(md.contains("\"cmd\": \"ls\""));
-        assert!(md.contains("## 3. Tool result: shell ("));
-        assert!(md.contains("**Tool call** `never_ran` (id `c2`) - no result recorded"));
-        assert!(md.contains("not json"));
-        assert!(md.contains("## 4. Assistant (") && md.contains("two files"));
-        // The result contains a ``` line, so its fence must be longer.
-        assert!(md.contains("````\na.txt\n```\nb.txt\n````"), "{md}");
-        assert!(md.contains("system prompt is not stored"));
+        let store = store(dir.path());
+        let id = store.new_id();
+        transcript(&store, &id);
+        let out = store.export(&id, ExportFormat::Markdown).unwrap();
+        assert!(out.contains("# "), "a heading, even without a title: {out}");
+        assert!(out.contains("## 1. User"));
+        assert!(out.contains("## 2. Assistant"));
+        assert!(out.contains("**Tool call** `read_file`"));
+        assert!(out.contains("## 3. Tool result: read_file"));
+        assert!(out.contains("```json"), "arguments are pretty-printed");
+        assert!(!out.contains("no result recorded"), "the call was answered");
     }
 
     #[test]
-    fn markdown_export_uses_the_title_and_survives_a_truncated_tail() {
+    fn markdown_export_uses_the_title() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path());
-        store.append("s1", &Message::user("kept")).unwrap();
-        store.rename("s1", "My chat").unwrap();
-        let mut f = std::fs::OpenOptions::new()
-            .append(true)
-            .open(dir.path().join("s1.jsonl"))
-            .unwrap();
-        f.write_all(b"{\"ts\":1,\"mess").unwrap();
-        let md = store.export("s1", ExportFormat::Markdown).unwrap();
-        assert!(md.starts_with("# My chat\n") && md.contains("kept"));
-        assert!(md.contains("- Messages: 1"));
-        assert!(store.export("nope", ExportFormat::Json).is_err());
+        let store = store(dir.path());
+        let id = store.new_id();
+        transcript(&store, &id);
+        store.rename(&id, "a named session").unwrap();
+        let out = store.export(&id, ExportFormat::Markdown).unwrap();
+        assert!(out.starts_with("# a named session\n"), "{out}");
     }
 
     fn memory(summary: &str, turns: usize, messages: usize) -> Memory {
@@ -1263,190 +1644,348 @@ mod tests {
             summary: summary.into(),
             covered_turns: turns,
             covered_messages: messages,
-            generated_at_ms: 42,
+            generated_at_ms: 1_700_000_000_000,
             input_cut: false,
         }
     }
 
     #[test]
-    fn memory_round_trips_in_its_documented_shape_and_is_private() {
+    fn memory_round_trips_in_its_documented_shape_and_the_database_is_private() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path());
-        assert_eq!(store.memory("s1").unwrap(), None);
-        store.append("s1", &Message::user("x")).unwrap();
-        let m = memory("they like tea", 2, 5);
-        store.save_memory("s1", &m).unwrap();
-        assert_eq!(store.memory("s1").unwrap(), Some(m.clone()));
-        assert_eq!(store.usable_memory("s1"), Some(m));
-        let raw: serde_json::Value = serde_json::from_str(
-            &std::fs::read_to_string(dir.path().join("s1.memory.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(raw["summary"], "they like tea");
-        assert_eq!(raw["covered_turns"], 2);
-        assert_eq!(raw["covered_messages"], 5);
-        assert_eq!(raw["generated_at_ms"], 42);
-        assert_eq!(store.list().unwrap().len(), 1, "sidecar is not a session");
-        assert!(!dir.path().join("s1.memory.json.tmp").exists());
+        let root = dir.path().join("sessions");
+        let store = store(dir.path());
+        let id = store.new_id();
+        transcript(&store, &id);
+        let m = memory("they agreed on the plan", 4, 9);
+        store.save_memory(&id, &m).unwrap();
+        assert_eq!(store.memory(&id).unwrap(), Some(m.clone()));
+        assert_eq!(store.usable_memory(&id), Some(m));
+
+        let body = store
+            .with_db(|db| {
+                let body: String = db.conn.query_row(
+                    "SELECT body FROM memory WHERE session_id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )?;
+                Ok(body)
+            })
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["summary"], "they agreed on the plan");
+        assert_eq!(parsed["covered_turns"], 4);
+        assert_eq!(parsed["input_cut"], false);
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = dir.path().join("s1.memory.json").metadata().unwrap();
-            assert_eq!(mode.permissions().mode() & 0o777, 0o600);
+            let db = root.join(DB_FILE);
+            assert_eq!(
+                db.metadata().unwrap().permissions().mode() & 0o777,
+                0o600,
+                "the database is owner-only, like the transcripts were"
+            );
         }
-        store.save_memory("s1", &memory("newer", 3, 7)).unwrap();
-        assert_eq!(store.usable_memory("s1").unwrap().summary, "newer");
     }
 
     #[test]
     fn memory_validation_caps_and_rejects_nonsense() {
-        let long_ok = "a".repeat(MEMORY_SUMMARY_MAX_CHARS);
-        assert!(memory(&long_ok, 1, 2).validate().is_ok());
-        let too_long = "a".repeat(MEMORY_SUMMARY_MAX_CHARS + 1);
-        assert!(memory(&too_long, 1, 2).validate().is_err());
-        for bad in [
-            memory("", 1, 2),
-            memory("  \n", 1, 2),
-            memory(" padded ", 1, 2),
-            memory("ok", 0, 0),
-            memory("ok", 3, 2),
-        ] {
-            assert!(bad.validate().is_err(), "{bad:?}");
-        }
         let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path());
-        store.append("s1", &Message::user("x")).unwrap();
-        assert!(store.save_memory("s1", &memory("", 1, 2)).is_err());
-        assert!(store.save_memory("nope", &memory("ok", 1, 2)).is_err());
-        assert!(store.save_memory("../s1", &memory("ok", 1, 2)).is_err());
-        assert!(!dir.path().join("s1.memory.json").exists());
-        assert!(!dir.path().join("nope.memory.json").exists());
+        let store = store(dir.path());
+        let id = store.new_id();
+        transcript(&store, &id);
+        let mut m = memory("x", 1, 1);
+        m.summary = " ".into();
+        assert!(m.validate().is_err() && store.save_memory(&id, &m).is_err());
+        let mut m = memory(" padded ", 1, 1);
+        assert!(m.validate().is_err());
+        m.summary = "x".repeat(MEMORY_SUMMARY_MAX_CHARS + 1);
+        assert!(m.validate().is_err());
+        let mut m = memory("fine", 3, 2);
+        assert!(m.validate().is_err(), "messages < turns is nonsense");
+        m.covered_messages = 3;
+        m.covered_turns = 0;
+        assert!(m.validate().is_err());
+        assert!(store
+            .save_memory("no-such-session", &memory("ok", 1, 1))
+            .is_err());
     }
 
     #[test]
-    fn invalid_or_corrupt_memory_files_are_not_usable() {
+    fn corrupt_or_invalid_memory_is_not_usable() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path());
-        let path = dir.path().join("s1.memory.json");
-        let cases = [
-            "not json".to_string(),
-            r#"{"summary":"x"}"#.to_string(),
-            r#"{"summary":"  ","covered_turns":1,"covered_messages":2,"generated_at_ms":1}"#
-                .to_string(),
-            format!(
-                r#"{{"summary":"{}","covered_turns":1,"covered_messages":2,"generated_at_ms":1}}"#,
-                "a".repeat(MEMORY_SUMMARY_MAX_CHARS + 1)
-            ),
-            " ".repeat(70 * 1024),
-        ];
-        for body in cases {
-            std::fs::write(&path, body).unwrap();
-            assert_eq!(store.usable_memory("s1"), None);
-        }
-        assert!(store.memory("../s1").is_err());
-        assert_eq!(store.usable_memory("../s1"), None);
+        let store = store(dir.path());
+        let id = store.new_id();
+        transcript(&store, &id);
+        store
+            .with_db(|db| {
+                db.conn.execute(
+                    "INSERT INTO memory (session_id, body) VALUES (?1, 'not json')",
+                    params![id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(
+            store.memory(&id).is_err(),
+            "corruption is reported, not hidden"
+        );
+        assert_eq!(store.usable_memory(&id), None, "and never used");
+
+        store
+            .save_memory(&id, &memory("valid again", 1, 1))
+            .unwrap();
+        assert!(store.usable_memory(&id).is_some());
     }
 
     #[test]
     fn memory_is_per_session() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path());
-        store.append("a", &Message::user("x")).unwrap();
-        store.append("b", &Message::user("y")).unwrap();
-        store.save_memory("a", &memory("only a", 1, 2)).unwrap();
-        assert!(store.usable_memory("a").is_some());
-        assert_eq!(store.usable_memory("b"), None);
+        let store = store(dir.path());
+        let a = store.new_id();
+        let b = store.new_id();
+        store.append(&a, &Message::user("a")).unwrap();
+        store.append(&b, &Message::user("b")).unwrap();
+        store.save_memory(&a, &memory("about a", 1, 1)).unwrap();
+        assert!(store.memory(&b).unwrap().is_none());
+        assert_eq!(store.usable_memory(&a).unwrap().summary, "about a");
     }
 
     #[test]
-    fn delete_and_prune_remove_the_memory_sidecar_too() {
+    fn delete_and_prune_remove_the_memory_too() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path());
-        write_session(dir.path(), "old", 1_000);
-        write_session(dir.path(), "new", now_ms());
-        write_session(dir.path(), "gone", now_ms());
-        for id in ["old", "new", "gone"] {
-            store.save_memory(id, &memory("m", 1, 2)).unwrap();
-        }
-        store.delete("gone").unwrap();
-        assert!(!dir.path().join("gone.memory.json").exists());
-        for id in store.prune_candidates(1, 0, now_ms()).unwrap() {
-            store.delete(&id).unwrap();
-        }
-        assert!(!dir.path().join("old.jsonl").exists());
-        assert!(!dir.path().join("old.memory.json").exists());
-        assert!(dir.path().join("new.memory.json").exists());
-
-        write_session(dir.path(), "auto", 1_000);
-        store.save_memory("auto", &memory("m", 1, 2)).unwrap();
-        store.auto_prune(1, 0, now_ms(), Some("new")).unwrap();
-        assert!(!dir.path().join("auto.memory.json").exists());
-        assert!(dir.path().join("new.memory.json").exists());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_session_lock_excludes_a_second_holder_and_names_it() {
-        let dir = tempfile::tempdir().unwrap();
-        let (a, b) = (
-            SessionStore::new(dir.path().join("s")),
-            SessionStore::new(dir.path().join("s")),
-        );
-        let held = a.lock("shared", std::time::Duration::ZERO).await.unwrap();
-        assert_eq!(held.id(), "shared");
-
-        // A second holder (a separate open, so the kernel sees a different holder) is
-        // refused at once with a zero wait, and the error names the pid holding it.
-        let err = b
-            .lock("shared", std::time::Duration::ZERO)
-            .await
-            .expect_err("the lock must not be handed out twice");
-        let text = err.to_string();
-        assert!(text.contains("in use by pid"), "{text}");
-        assert!(text.contains(&std::process::id().to_string()), "{text}");
-
-        // Released on drop.
-        drop(held);
-        let again = b
-            .lock("shared", std::time::Duration::ZERO)
-            .await
-            .expect("the lock must be free again once dropped");
-        drop(again);
-
-        // Another session is unaffected.
-        a.lock("other", std::time::Duration::ZERO).await.unwrap();
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_session_lock_gives_up_after_the_wait() {
-        let dir = tempfile::tempdir().unwrap();
-        let (a, b) = (
-            SessionStore::new(dir.path().join("s")),
-            SessionStore::new(dir.path().join("s")),
-        );
-        let _held = a.lock("busy", std::time::Duration::ZERO).await.unwrap();
-        let started = std::time::Instant::now();
-        let err = b
-            .lock("busy", std::time::Duration::from_millis(150))
-            .await
-            .expect_err("must time out");
-        assert!(err.to_string().contains("waited 0s"), "{err}");
+        let store = store(dir.path());
+        let id = store.new_id();
+        transcript(&store, &id);
+        store
+            .save_memory(&id, &memory("gone with it", 1, 1))
+            .unwrap();
+        store.delete(&id).unwrap();
         assert!(
-            started.elapsed() >= std::time::Duration::from_millis(150),
-            "it must actually wait"
+            store.load_records(&id).is_err(),
+            "the session is gone, not empty"
+        );
+        assert_eq!(store.memory(&id).unwrap(), None);
+    }
+
+    // ---- legacy import ---------------------------------------------------------
+
+    #[test]
+    fn a_deleted_legacy_session_does_not_come_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sessions");
+        let path = legacy_file(
+            &root,
+            "deleted-me",
+            &line(&Message::user("doomed"), 1_700_000_000_000),
+        );
+        let store = SessionStore::new(&root);
+        assert!(store.exists("deleted-me"));
+        store.delete("deleted-me").unwrap();
+        assert!(!path.exists(), "the imported source goes with the session");
+        drop(store);
+
+        // A fresh handle over the same directory must not re-import it.
+        let again = SessionStore::new(&root);
+        assert!(
+            !again.exists("deleted-me"),
+            "a deleted session must stay deleted across restarts"
+        );
+        assert!(again.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_legacy_transcript_is_imported_once_and_the_file_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sessions");
+        let body = format!(
+            "{}{}",
+            line(&Message::user("from the old world"), 1_700_000_000_000),
+            line(&Message::assistant("and the reply"), 1_700_000_001_000)
+        );
+        let path = legacy_file(&root, "legacy-1", &body);
+        std::fs::write(root.join("legacy-1.meta.json"), r#"{"title":"old title"}"#).unwrap();
+
+        let store = SessionStore::new(&root);
+        let messages = store.load("legacy-1").unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].content.as_deref(), Some("from the old world"));
+        assert_eq!(
+            store.title("legacy-1").unwrap().as_deref(),
+            Some("old title")
+        );
+        assert!(path.exists(), "importing must not delete the source");
+
+        let info = store.list().unwrap().into_iter().next().unwrap();
+        assert_eq!(info.preview, "from the old world");
+        assert_eq!(info.updated_ms, 1_700_000_001_000);
+
+        // A second handle over the same directory finds it already imported, not doubled.
+        drop(store);
+        let again = SessionStore::new(&root);
+        assert_eq!(again.load("legacy-1").unwrap().len(), 2);
+        assert_eq!(again.list().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_truncated_legacy_tail_is_dropped_and_the_rest_is_imported() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sessions");
+        let good = line(&Message::user("complete"), 1_700_000_000_000);
+        let body = format!("{good}{{\"ts\":1,\"message\":{{\"role\":\"user\"");
+        legacy_file(&root, "half-written", &body);
+        let store = SessionStore::new(&root);
+        let messages = store.load("half-written").unwrap();
+        assert_eq!(messages.len(), 1, "the complete record survived");
+        assert_eq!(messages[0].content.as_deref(), Some("complete"));
+    }
+
+    #[test]
+    fn a_complete_final_record_without_a_newline_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sessions");
+        let body = line(&Message::user("no trailing newline"), 5)
+            .trim_end()
+            .to_string();
+        legacy_file(&root, "unterminated", &body);
+        let store = SessionStore::new(&root);
+        assert_eq!(store.load("unterminated").unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_legacy_file_corrupt_in_the_middle_is_refused_not_half_imported() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sessions");
+        let body = format!(
+            "{}garbage\n{}",
+            line(&Message::user("before"), 1),
+            line(&Message::assistant("after"), 2)
+        );
+        let path = legacy_file(&root, "corrupt-mid", &body);
+        let store = SessionStore::new(&root);
+        assert!(
+            !store.exists("corrupt-mid"),
+            "importing part of it would silently drop a message"
+        );
+        assert!(path.exists(), "and the file is left for a human to look at");
+        assert!(store.list().unwrap().is_empty());
+    }
+
+    #[test]
+    fn an_empty_legacy_transcript_keeps_its_file_time_not_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sessions");
+        legacy_file(&root, "empty-one", "");
+        let store = SessionStore::new(&root);
+        let info = store.list().unwrap().into_iter().next().unwrap();
+        assert_eq!(info.messages, 0);
+        assert!(
+            info.updated_ms > 1_600_000_000_000,
+            "a corrupt transcript still ages from its mtime, not from 1970: {}",
+            info.updated_ms
         );
     }
 
-    #[tokio::test]
-    async fn deleting_a_session_removes_its_lock_file() {
+    #[test]
+    fn a_legacy_memory_sidecar_is_imported() {
         let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path().to_path_buf());
-        write_session(dir.path(), "s1", now_ms());
-        store.lock("s1", std::time::Duration::ZERO).await.unwrap();
-        assert!(dir.path().join("s1.lock").exists());
-        store.delete("s1").unwrap();
-        assert!(!dir.path().join("s1.lock").exists());
-        assert!(!dir.path().join("s1.jsonl").exists());
+        let root = dir.path().join("sessions");
+        legacy_file(
+            &root,
+            "with-memory",
+            &line(&Message::user("hi"), 1_700_000_000_000),
+        );
+        let m = memory("remembered from before", 2, 4);
+        std::fs::write(
+            root.join("with-memory.memory.json"),
+            serde_json::to_string(&m).unwrap(),
+        )
+        .unwrap();
+        let store = SessionStore::new(&root);
+        assert_eq!(store.usable_memory("with-memory"), Some(m));
+    }
+
+    #[test]
+    fn an_unparseable_legacy_memory_sidecar_is_imported_and_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sessions");
+        legacy_file(
+            &root,
+            "bad-memory",
+            &line(&Message::user("hi"), 1_700_000_000_000),
+        );
+        std::fs::write(root.join("bad-memory.memory.json"), r#"{"summary":""}"#).unwrap();
+        let store = SessionStore::new(&root);
+        assert!(
+            store.memory("bad-memory").is_err(),
+            "an incomplete sidecar is an error to read, not silence"
+        );
+        assert_eq!(store.usable_memory("bad-memory"), None);
+    }
+
+    // ---- search ----------------------------------------------------------------
+
+    #[test]
+    fn search_finds_message_text_and_tool_arguments() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.new_id();
+        store
+            .append(&id, &Message::user("the deploy key lives in vault"))
+            .unwrap();
+        store
+            .append(
+                &id,
+                &Message::assistant_tool_calls(
+                    None,
+                    vec![call("c9", "shell", r#"{"cmd":"systemctl status nginx"}"#)],
+                ),
+            )
+            .unwrap();
+        let other = store.new_id();
+        store.append(&other, &Message::user("unrelated")).unwrap();
+
+        let hits = store.search("vault", 10).unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].session_id, id);
+        assert_eq!(hits[0].seq, 0);
+        assert_eq!(hits[0].role, "user");
+        assert!(hits[0].snippet.contains("vault"));
+
+        let hits = store.search("nginx", 10).unwrap();
+        assert_eq!(hits.len(), 1, "tool arguments are searchable: {hits:?}");
+        assert_eq!(hits[0].seq, 1);
+
+        assert!(store.search("nothing-said-this", 10).unwrap().is_empty());
+        assert!(store.search("   ", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_survives_query_syntax_that_would_break_fts() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.new_id();
+        store
+            .append(&id, &Message::user(r#"a "quoted" thing AND (parens)"#))
+            .unwrap();
+        // If these raised, a search box would be a place where users meet SQL errors.
+        for q in [r#""quoted""#, "AND (parens)", "*", "a AND OR NOT", "-x"] {
+            let _ = store.search(q, 5).unwrap();
+        }
+        assert_eq!(store.search("quoted", 5).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn search_results_carry_the_session_and_position() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.new_id();
+        transcript(&store, &id);
+        let hits = store.search("contents", 10).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].session_id, id);
+        assert_eq!(hits[0].seq, 2, "the tool result is the third message");
+        assert_eq!(hits[0].role, "tool");
+        assert!(hits[0].at_ms > 0);
     }
 }

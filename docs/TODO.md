@@ -198,7 +198,24 @@ unless it writes it into a file itself and remembers.
 Done when: live run writes a script and reuses it in a second run; traversal and
 non-executable files are refused; docs explain the intended workflow.
 
-## M5.4 — Sessions in SQLite
+## M5.4 — Sessions in SQLite — DONE
+
+Shipped: `sessions.db` (WAL, `0600`) with `sessions`, `messages`, `memory` and an FTS5
+index; `SessionStore`'s public API unchanged, so the CLI, TUI, web surface and tests did not
+move. One-time import of existing `.jsonl` transcripts (files kept, delete removes them so
+they cannot resurrect), `eclipse sessions search`, and a `LIKE` fallback when a build has no
+FTS5. Verified by importing a copy of a real 22-session state directory: list, show, export,
+search, delete and a second open all behaved.
+
+Still open, and small:
+
+- **Session picker in the TUI** — `/sessions` listing `store.list()` with fuzzy filtering,
+  entering to resume. The store answers the query already; only the pane is missing.
+- **Search in the dashboard** — the web surface can call `store.search` as-is.
+
+The plan below is kept for the record.
+
+
 
 Today a session is one `.jsonl` file plus sidecars (`<id>.memory.json`, plus renames kept
 in a header record), and `list`/`prune` walk the directory. That is simple and greppable,

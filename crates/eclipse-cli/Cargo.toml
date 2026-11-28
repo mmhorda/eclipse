@@ -17,6 +17,9 @@ async-trait.workspace = true
 clap.workspace = true
 ratatui.workspace = true
 rustyline.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]

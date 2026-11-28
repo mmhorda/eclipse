@@ -17,6 +17,7 @@ futures-util = "0.3"
 getrandom = "0.2"
 libc = "0.2"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm"] }
+rusqlite = { version = "0.43", features = ["bundled"] }
 rustyline = { version = "19", default-features = false, features = ["with-file-history"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 serde = { version = "1", features = ["derive"] }

@@ -6,6 +6,31 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Changed
+
+- **Sessions live in SQLite.** `sessions.db` in the session directory replaces one JSONL file
+  per session: a `sessions` row (title, preview, counts, updated time), a `messages` row per
+  message holding the message JSON verbatim, a `memory` row, and an FTS5 index. WAL, so a
+  reader never blocks a write. `SessionStore` keeps its public API, so the CLI, the TUI, the
+  dashboard and every test were untouched by the swap.
+  Existing `<id>.jsonl` transcripts are imported once, in one transaction, with their title
+  and memory sidecars, and the files are **left on disk** — a wrong database must never be
+  the reason a transcript is gone. Import is idempotent; deleting the database re-imports.
+  A legacy file corrupt in the middle is refused whole and reported rather than half
+  imported. Deleting a session also removes its legacy files, because otherwise the importer
+  would resurrect it on the next open.
+- `eclipse sessions search` finds a session by what was said in it — message text and tool
+  call arguments — with FTS5 when available and `LIKE` when not. Query terms are quoted
+  before they reach `MATCH`, so quotes, `AND` and parentheses are a search, not a syntax
+  error.
+- Reading an unknown session is an error again ("no such session"), rather than an empty
+  transcript.
+
+### Fixed
+
+- `eclipse ... | head` died with a panic about a broken pipe; SIGPIPE is now left at its
+  default, so a piped command exits quietly like any other.
+
 ### Added
 
 - **A full-screen interface.** `eclipse` on a terminal now opens a TUI (ratatui) instead of

@@ -351,17 +351,32 @@ programs are unrestricted. Details in [TECHNICAL.md](TECHNICAL.md#security-model
 
 ## Sessions
 
-A session is a transcript on disk. The `sessions` subcommands work on the sessions
-directory directly and do not need a provider configured.
+A session is a row in a SQLite database, `<state>/sessions/sessions.db`, with one row per
+message. The `sessions` subcommands work on that database directly and do not need a
+provider configured.
 
 ```sh
-eclipse sessions list                       # newest first
+eclipse sessions list                       # newest first, with titles and previews
+eclipse sessions search nginx               # find a message by what it said or ran
+eclipse sessions search "deploy key" --limit 5
 eclipse sessions show <id>                  # print the transcript
 eclipse sessions rename <id> "My title"     # shown by list and the dashboard
 eclipse sessions delete <id>                # transcript + title + memory + lock file
 eclipse sessions export <id> out.json       # --format json (default) | markdown
 eclipse sessions export <id> --format markdown --force out.md
-eclipse sessions prune --keep-days 30
+eclipse sessions prune --keep-days 30       # delete sessions older than 30 days
+```
+
+**Upgrading from the JSONL version.** The first time the new build runs it imports every
+`<id>.jsonl` transcript into the database, once, in one transaction — titles and memory
+summaries included. The files are left where they are: nothing is deleted on import, and if
+the database is ever lost, deleting it re-imports them. Deleting a session removes its
+files too, so it stays deleted.
+
+Search covers what was said and what tools were asked to do, so a session that ran
+`systemctl status nginx` is findable by `nginx`. All words must appear in the same message.
+
+`eclipse sessions prune --keep-days 30
 eclipse sessions prune --keep-count 20 --force
 ```
 

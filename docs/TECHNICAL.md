@@ -285,51 +285,82 @@ State directory `<state>` = `$XDG_STATE_HOME/eclipse` (default
 <state>/
   history                  REPL history (rustyline), 0600, ≤ 1000 entries
   sessions/                (or sessions.dir)
-    <id>.jsonl             transcript: one {"ts": <unix ms>, "message": {...}} per line, 0600
-    <id>.meta.json         {"title": "..."}                                        0600
-    <id>.memory.json       {summary, covered_turns, covered_messages,
-                            generated_at_ms, input_cut}                            0600
-    <id>.lock              cross-process run lock: the holder's `pid <n>`, flocked    0600
+    sessions.db            SQLite: sessions, messages, memory, FTS index      0600
+    sessions.db-wal        write-ahead log (transient)
+    <id>.lock              cross-process run lock: the holder's `pid <n>`, flocked  0600
+    <id>.jsonl             legacy transcripts, kept after import (never re-read
+    <id>.meta.json         unless the session is not in the database)
+    <id>.memory.json
 ```
 
-- **IDs**: 1–64 characters of `[A-Za-z0-9_-]`; everything else (path separators, dots)
-  is rejected, so an id cannot traverse out of the directory.
-- **Ownership/permissions**: the three file kinds are created `0600` on Unix. The
-  sessions directory is created with `create_dir_all` and default mode (not tightened).
-  Exports and the config file are also `0600`. On non-Unix targets file modes are not
-  set.
-- **Atomic sidecars**: title and memory are written to `<id>.meta.json.tmp` /
-  `<id>.memory.json.tmp` (`0600`) and renamed into place. The transcript is append-only.
+**Sessions live in SQLite.** `sessions.db`, in WAL mode so a reader (a dashboard, a
+`sessions list` in another shell) never blocks the CLI's writes, `foreign_keys=ON`,
+`synchronous=NORMAL`, `busy_timeout=5000`.
+
+| table | holds |
+|---|---|
+| `sessions(id PK, created_ms, updated_ms, title, preview, messages, origin)` | one row per session: everything a listing needs, without touching a transcript |
+| `messages(session_id, seq, at_ms, role, body, PK(session_id, seq))` | the transcript, one row per message, `body` the message JSON verbatim |
+| `memory(session_id PK, body)` | the model-written summary, one per session, cascaded with it |
+| `messages_fts(session_id, seq, content)` | a plain FTS5 table for search; message rows stay the source of truth |
+
+- **Why a database rather than one file per session**: listing, searching, titles and
+  pruning are index problems. Walking files meant reading every transcript to render a
+  list, and sidecar files that could be orphaned by a rename or a delete.
+- **`body` is the message JSON, not columns**: a message's shape can grow (`tool_calls`,
+  `tool_call_id`, whatever comes next) without a migration, and a round trip cannot lose a
+  field the schema forgot. `role` is projected into its own column because it is indexed
+  and read alone.
+- **Ordering**: `append` computes `seq = MAX(seq)+1` inside the transaction and inserts the
+  session row first — the foreign key is immediate, and a message cannot exist before the
+  session it belongs to.
+- **Preview**: captured once, when the first user message is appended, so listing is one
+  query rather than N.
+- **Search**: `SessionStore::search` uses FTS5 when the bundled library has it, `LIKE`
+  when it does not, behind one method — callers never branch. Terms are quoted before they
+  reach `MATCH`, so a query containing quotes, `AND`, or parentheses is a search rather
+  than a syntax error. Tool call names and arguments are indexed too, so "which session ran
+  `systemctl status nginx`" is answerable.
+- **Legacy import**: on first open, every `<id>.jsonl` not already in the database is
+  imported in one transaction, with its `.meta.json` title and `.memory.json` body, and the
+  files are **left on disk** — a database that turns out to be wrong must never be the
+  reason a transcript is gone. Import is idempotent (known ids are skipped), so deleting
+  the database re-imports cleanly. A file whose middle is corrupt is refused whole and
+  reported: importing part of it would silently drop a message. A truncated *final* line is
+  dropped with a warning, as before.
+- **Delete** removes the session rows, the memory row, the FTS rows, the lock file **and the
+  legacy files** — not for tidiness, but because the importer would otherwise resurrect a
+  deleted session on the next open.
+- **Corruption** is reported, never hidden: an unparseable message body names the session
+  and its `seq`; an unparseable memory row is an error to read and no memory to
+  `usable_memory`. A legacy memory sidecar is imported verbatim so that stays true.
+- **IDs**: 1–64 characters of `[A-Za-z0-9_-]`; everything else (path separators, dots) is
+  rejected before it reaches the database.
+- **Permissions**: the database is `0600` on Unix, as the transcripts were. Exports and the
+  config file are also `0600`.
 - **Titles**: 1–200 characters after trimming, no control characters; the session must
   exist.
-- **Memory file validity**: ≤ 64 KiB, non-empty trimmed summary of at most 2 001
-  characters, `covered_turns ≥ 1`, `covered_messages ≥ covered_turns`. `usable_memory`
-  treats any invalid or corrupt file as absent; `save_memory` requires the session to
-  exist.
-- **Crash tolerance**: before appending, `repair_tail` cuts off a truncated final line
-  (with a stderr warning), or just terminates it if it is a complete record. On load an
-  unterminated truncated last line is skipped with a warning. Corruption anywhere else
-  is a hard error. `list` skips unreadable sessions.
-- **Listing**: label = title, else the first user message (one line, 60 characters),
-  else the id.
-- **Lock file**: `<id>.lock` is created (with its pid) when a run takes it and is never
-  read as a session (`list` only looks at `.jsonl`). The lock is advisory `flock` state,
-  released by the kernel on drop or process death; the *file* stays behind until the
-  session is deleted, which removes it along with the transcript and sidecars.
-- **Delete** removes the transcript, meta, memory and lock file; it errors if the
-  session does not exist.
-- **Export**: JSON `{"format":"eclipse-session/1","id","title","messages":[{ts,message}]}`
-  or Markdown (one section per turn; tool calls with no recorded result are flagged;
-  results are fenced). The system prompt is not stored in transcripts and memory is not
-  exported.
-- **Retention**: `prune_candidates` selects sessions whose last record timestamp (file
-  mtime if there is none) is older than `keep_days` **or** that fall outside the newest
-  `keep_count`; `0` disables a limit, and both `0` selects nothing. `PRUNE_CONFIRM_ABOVE =
-  10`: the CLI's `sessions prune` needs `--force` to delete more than 10. `auto_prune`
-  (CLI `run`/REPL startup, opt-in) returns `NoLimits`, `Nothing`,
-  `Pruned{removed, failed}` or `Skipped{would_remove}`; it never deletes more than 10 at
-  once (it skips entirely instead) and never deletes the session being resumed with `-s`.
-  The web server never prunes.
+- **Memory validity**: ≤ 64 KiB, non-empty trimmed summary of at most 2 001 characters,
+  `covered_turns ≥ 1`, `covered_messages ≥ covered_turns`. `usable_memory` treats any
+  invalid or corrupt row as absent; `save_memory` requires the session to exist.
+- **Listing**: label = title, else the first user message (one line, 60 characters), else
+  the id.
+- **Lock file**: `<id>.lock` is created (with its pid) when a run takes it. The lock is
+  advisory `flock` state, released by the kernel on drop or process death; the file goes
+  when the session is deleted.
+- **Export**: unchanged, and still the interchange format — JSON
+  `{"format":"eclipse-session/1","id","title","messages":[{ts,message}]}` or Markdown (one
+  section per turn; tool calls with no recorded result are flagged; results are fenced).
+  The system prompt is not stored in transcripts and memory is not exported.
+- **Retention**: `prune_candidates` selects sessions whose `updated_ms` is older than
+  `keep_days` **or** that fall outside the newest `keep_count`; `0` disables a limit, and
+  both `0` selects nothing. A legacy session imported with no readable records keeps its
+  file's mtime, so a corrupt old transcript still ages. `PRUNE_CONFIRM_ABOVE = 10`: the
+  CLI's `sessions prune` needs `--force` to delete more than 10. `auto_prune` (CLI
+  `run`/REPL startup, opt-in) returns `NoLimits`, `Nothing`, `Pruned{removed, failed}` or
+  `Skipped{would_remove}`; it never deletes more than 10 at once (it skips entirely
+  instead) and never deletes the session being resumed with `-s`. The web server never
+  prunes.
 
 ## Plugins
 
@@ -785,7 +816,7 @@ actually exercise:
 | Area | Where | Covered |
 |------|-------|---------|
 | Config | `eclipse-core/src/config.rs` (20) | defaults (including `lock_wait_secs = 30`), TOML parse, unknown-policy rejection, env overrides and `api_key_env` precedence, XDG/`HOME` path derivation, explicit-vs-default missing file, starter config parses and matches defaults, refuses to overwrite, `auto_prune` default, `~` expansion, redaction of `api_key` and `web.auth_token` (the starter token itself is checked by the CLI integration tests); profile overlay merge, profile name validation, the environment/argument precedence, the default profile keeping the plain state dir, and plugin directory order |
-| Session store | `session.rs` (31) | JSONL round-trip, truncated tail (load and repair), rename/delete/export (JSON, Markdown), id and title validation, prune candidates (age/count), `auto_prune` outcomes incl. the 10 boundary and protected session, memory sidecar validation, size limit, per-session scoping, `0600` modes, lock exclusion (second holder refused, holder pid named, released on drop, per-session), the wait deadline, and the lock file going with the session |
+| Session store | `session.rs` (35) | message round trip (content, tool calls, tool call ids), dense `seq` ordering, persistence across handles, listing order/preview/title, corrupt row naming its `seq`, export (JSON shape, Markdown turns/calls/results/title), id and title validation, prune candidates (age/count/fallback), `auto_prune` outcomes incl. the 10 boundary and the protected session, memory round trip and validation and corruption, per-session scoping, `0600` database, lock exclusion (second holder refused, holder pid named, released on drop, per-session), the wait deadline, legacy import (once, idempotent, files kept, truncated tail dropped, mid-file corruption refused, sidecars imported verbatim, deleted sessions staying deleted), and search (text, tool arguments, hostile query syntax, hit position) |
 | Tools | `tools.rs` (22), `netguard.rs` (5), `html.rs` (5) | dispatch/policy (deny, ask, unknown, bad JSON), confinement (`..`, absolute, symlink, dangling symlink), `read_file` bounds, shell output cap, timeout, grandchild kill, SIGKILL escalation, allowlist; fetch scheme checks, SSRF rejection, no-redirect, HTML conversion, raw, non-HTML; pure IP classification; HTML-to-text |
 | Streaming | `stream.rs` (7) | SSE parser edge cases, accumulator (tool-call assembly, usage-only chunks, errors) |
 | Provider | `provider.rs` (24) | local mock HTTP and SSE servers: bearer header, error mapping, incremental delivery (gated by a `Notify`), tool-call assembly, cut stream, JSON fallback, retry/backoff/`Retry-After`, no retry on 4xx or network error; wire profiles (openai vs llamacpp, plugin override, tools disabled, reply-cap field name, unknown profile) |
@@ -831,6 +862,5 @@ From the workspace and crate manifests (`Cargo.lock` is committed; CI builds wit
 | dev: `tower` 0.5 (`util`) | web | `oneshot` to exercise the router in tests |
 
 Not used: no OpenSSL, no HTML-parsing crate (`html` is hand-written, std-only), no
-markdown crate (the renderer is hand-written), no database (sessions are JSONL; see the
-SQLite plan in TODO M5.4), no JS
+markdown crate (the renderer is hand-written), no JS
 build step.

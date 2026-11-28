@@ -105,6 +105,14 @@ enum SessionsCmd {
     List,
     /// Print a session transcript
     Show { id: String },
+    /// Find sessions by what was said in them (message text and tool arguments)
+    Search {
+        /// Words to look for; all of them must appear in the same message
+        query: Vec<String>,
+        /// Maximum number of hits
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
     /// Delete a session (its transcript, title and memory)
     Delete { id: String },
     /// Give a session a title, shown by `sessions list` and the dashboard
@@ -767,6 +775,22 @@ async fn real_main() -> Result<()> {
                     write_export(path, &text, *force)?;
                     println!("{} {}", style.green("exported to"), path.display());
                 }
+                SessionsCmd::Search { query, limit } => {
+                    let q = query.join(" ");
+                    let hits = store.search(&q, *limit)?;
+                    if hits.is_empty() {
+                        println!("no session mentions {q:?}");
+                    }
+                    for hit in hits {
+                        println!(
+                            "{}  {}  {:>9}  {}",
+                            style.cyan(&hit.session_id),
+                            style.dim(&format_utc(hit.at_ms)),
+                            hit.role,
+                            sanitize(&hit.snippet, false)
+                        );
+                    }
+                }
                 SessionsCmd::Show { id } => {
                     for m in store.load(id)? {
                         let who = match m.role {
@@ -878,6 +902,13 @@ async fn real_main() -> Result<()> {
 
 #[tokio::main]
 async fn main() {
+    // Rust ignores SIGPIPE, so `eclipse sessions list | head` used to die with a panic about
+    // a broken pipe. A CLI that is piped should exit quietly, the way every other one does.
+    #[cfg(unix)]
+    // SAFETY: setting a signal disposition to the default handler is always sound.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
     if let Err(e) = real_main().await {
         eprintln!("{} {e:#}", Style::for_stderr().red("error:"));
         std::process::exit(1);

@@ -338,9 +338,10 @@ fn sessions_show_labels_memory_and_delete_and_prune_remove_it() {
     let dir = seed_session(home.path(), "abc");
     seed_session(home.path(), "keep");
     let memory = r#"{"summary":"user reads a.txt\u001b[2J","covered_turns":2,"covered_messages":4,"generated_at_ms":1709210099000}"#;
-    for id in ["abc", "keep"] {
-        std::fs::write(dir.join(format!("{id}.memory.json")), memory).unwrap();
-    }
+    std::fs::write(dir.join("abc.memory.json"), memory).unwrap();
+    // Written before the store first opens, so it is part of the import: an empty summary is
+    // stored but must never be used.
+    std::fs::write(dir.join("keep.memory.json"), r#"{"summary":""}"#).unwrap();
     let shown = stdout(&run(home.path(), &["sessions", "show", "abc"]));
     assert!(
         shown.contains("user: what is in a.txt?")
@@ -352,7 +353,6 @@ fn sessions_show_labels_memory_and_delete_and_prune_remove_it() {
     assert!(!shown.contains('\x1b'), "memory text is escaped");
     assert!(stdout(&run(home.path(), &["sessions", "list"])).contains("abc"));
 
-    std::fs::write(dir.join("keep.memory.json"), r#"{"summary":""}"#).unwrap();
     let out = run(home.path(), &["sessions", "show", "keep"]);
     assert!(out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("invalid and is ignored"));
@@ -376,7 +376,10 @@ fn sessions_prune_by_age_count_and_config_defaults() {
     seed_aged_session(&dir, "recent2", now - 1000);
     seed_aged_session(&dir, "old", 1_000);
     run(home.path(), &["sessions", "rename", "old", "Old title"]);
-    assert!(dir.join("old.meta.json").exists());
+    assert!(
+        stdout(&run(home.path(), &["sessions", "list"])).contains("Old title"),
+        "the title is stored with the session, not in a sidecar"
+    );
     std::fs::write(
         dir.join("old.memory.json"),
         r#"{"summary":"m","covered_turns":1,"covered_messages":2,"generated_at_ms":1}"#,
@@ -409,7 +412,15 @@ fn sessions_prune_by_age_count_and_config_defaults() {
     );
     assert!(out.status.success(), "{out:?}");
     assert!(stdout(&out).contains("pruned 1 session"));
-    assert!(dir.join("recent.jsonl").exists() && !dir.join("recent2.jsonl").exists());
+    let left = stdout(&run(home.path(), &["sessions", "list"]));
+    assert!(
+        left.contains("recent") && !left.contains("recent2"),
+        "{left}"
+    );
+    assert!(
+        !dir.join("old.jsonl").exists(),
+        "the imported source is removed with the session, so it cannot be re-imported"
+    );
 }
 
 #[test]
@@ -423,7 +434,7 @@ fn sessions_prune_needs_force_above_ten_sessions() {
     let refused = run(home.path(), &["sessions", "prune", "--keep-count", "1"]);
     assert!(!refused.status.success());
     assert!(String::from_utf8_lossy(&refused.stderr).contains("--force"));
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 12);
+    assert_eq!(count_sessions(home.path()), 12);
 
     // Exactly ten is allowed without --force.
     let ten = run(home.path(), &["sessions", "prune", "--keep-count", "2"]);
@@ -443,7 +454,7 @@ fn sessions_prune_needs_force_above_ten_sessions() {
         "{}",
         stdout(&forced)
     );
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    assert_eq!(count_sessions(home.path()), 1);
 }
 
 /// Without a TTY the REPL reads plain lines from stdin and neither needs nor writes a
@@ -587,12 +598,14 @@ fn sessions_dir(home: &std::path::Path) -> std::path::PathBuf {
     dir
 }
 
-fn count_sessions(dir: &std::path::Path) -> usize {
-    std::fs::read_dir(dir)
-        .unwrap()
-        .flatten()
-        .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
-        .count()
+/// How many sessions the CLI knows about. Counting files would count the database and the
+/// legacy transcripts it was imported from, which is not what these tests are about.
+fn count_sessions(home: &std::path::Path) -> usize {
+    let out = stdout(&run(home, &["sessions", "list"]));
+    if out.starts_with("no sessions") {
+        return 0;
+    }
+    out.lines().filter(|l| !l.trim().is_empty()).count()
 }
 
 #[test]
@@ -604,7 +617,7 @@ fn auto_prune_is_off_by_default() {
     }
     let out = run_with_config(home.path(), "[sessions]\nretention_keep_count = 1\n", &[]);
     assert!(out.status.success(), "{out:?}");
-    assert_eq!(count_sessions(&dir), 6, "5 seeded + the new run");
+    assert_eq!(count_sessions(home.path()), 6, "5 seeded + the new run");
     assert!(!String::from_utf8_lossy(&out.stderr).contains("auto-prune"));
 }
 
@@ -627,7 +640,7 @@ fn auto_prune_deletes_at_most_ten_and_says_so() {
         err.contains("auto-prune: removed 10 old session(s)"),
         "{err}"
     );
-    assert_eq!(count_sessions(&dir), 3, "2 kept + the new run");
+    assert_eq!(count_sessions(home.path()), 3, "2 kept + the new run");
     assert!(dir.join("s11.jsonl").exists() && dir.join("s10.jsonl").exists());
     assert_eq!(stdout(&out), "ok\n", "reports go to stderr, not the reply");
 }
@@ -652,7 +665,7 @@ fn auto_prune_refuses_to_delete_more_than_ten() {
         "{err}"
     );
     assert_eq!(
-        count_sessions(&dir),
+        count_sessions(home.path()),
         14,
         "13 seeded + the new run, none deleted"
     );
@@ -818,12 +831,11 @@ fn ctrl_c_cancels_the_run_and_keeps_the_prompt() {
     assert!(err.contains("[cancelled]"), "{err}");
 
     // The prompt is kept, so the conversation can be continued.
-    let path = home
-        .path()
-        .join(".local/state/eclipse/sessions/interrupted.jsonl");
-    let text = std::fs::read_to_string(&path).expect("the prompt should stay in the session");
-    assert_eq!(text.lines().count(), 1, "{text}");
-    assert!(text.contains("hi"), "{text}");
+    let shown = stdout(&run(home.path(), &["sessions", "show", "interrupted"]));
+    assert!(
+        shown.contains("hi") && shown.contains("user:"),
+        "the prompt should stay in the session: {shown}"
+    );
     let _ = server.join();
 }
 

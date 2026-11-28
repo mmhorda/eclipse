@@ -1377,13 +1377,10 @@ mod tests {
         assert_eq!(m.covered_turns, last_trim.0);
         assert!(m.covered_messages >= m.covered_turns * 2 && m.generated_at_ms > 0);
         assert_eq!(last_trim.1, MemoryStatus::Saved);
-        let raw = std::fs::read_to_string(
-            dir.path()
-                .join("sessions")
-                .join(format!("{sid}.memory.json")),
-        )
-        .unwrap();
-        assert!(raw.contains("\"covered_turns\"") && raw.contains("\"generated_at_ms\""));
+        let stored = a.store().memory(&sid).unwrap().unwrap();
+        assert_eq!(stored.summary, m.summary);
+        assert_eq!(stored.covered_turns, m.covered_turns);
+        assert!(stored.generated_at_ms > 0);
         assert_eq!(
             a.store().load(&sid).unwrap().len(),
             8,
@@ -1507,9 +1504,19 @@ mod tests {
             ],
             vec![Ok(Message::assistant("FRESH"))],
         );
-        // A directory where the sidecar belongs makes both reading and replacing it fail.
+        // A trigger that rejects every memory write: the run's transcripts still save, so
+        // this tests the memory path failing on its own, which is the point.
         let (a, events) = run_growing(p.clone(), dir.path(), true, &|st| {
-            std::fs::create_dir(st.dir().join("s.memory.json")).unwrap();
+            st.with_db(|db| {
+                db.conn
+                    .execute_batch(
+                        "CREATE TRIGGER reject_memory BEFORE INSERT ON memory
+                         BEGIN SELECT RAISE(ABORT, 'storage says no'); END;",
+                    )
+                    .unwrap();
+                Ok(())
+            })
+            .unwrap();
         })
         .await;
         assert_eq!(p.summary_calls(), 1);

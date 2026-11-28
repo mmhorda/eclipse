@@ -24,6 +24,15 @@ pub enum Error {
     Cancelled,
 }
 
+/// A database failure is a failure to store a session — the one thing the caller was
+/// trying to do — so it reports as a session error rather than a new variant callers would
+/// have to match on.
+impl From<rusqlite::Error> for Error {
+    fn from(e: rusqlite::Error) -> Self {
+        Error::Session(e.to_string())
+    }
+}
+
 impl Error {
     pub fn io(path: impl Into<PathBuf>, source: std::io::Error) -> Self {
         Error::Io {
