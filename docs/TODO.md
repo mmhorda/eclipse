@@ -39,7 +39,7 @@ product around it). Order matters: M9 is the extension point every later milesto
 | # | Milestone | Why it is here | Size |
 |---|---|---|---|
 | **M9** | Hook surface + per-turn request patch | one in-process event enum replaces hardcoded policy in `runtime.rs`; everything below becomes a hook | L |
-| **M11** | Per-run budget + tool concurrency | the loop's two hardcoded constants: `max_iterations` from config, tools one at a time | S–M |
+| **M11** | Per-run budget + tool concurrency | `max_iterations` is set once for every run in `[agent]`; tools dispatch one at a time | S–M |
 | **M10** | Provider options + error taxonomy | a dropped connection or a cut stream loses the turn; options are three fields and a JSON escape hatch | M |
 | **M12** | Model routes, fallback, subagents | local-first/degrade-on-failure cannot be written down today; this is Max's real runtime shape | M |
 | **M14** | Streaming + tracing + cassette | reasoning and tool-argument deltas, spans you can ship, record/replay for the loop | M |
