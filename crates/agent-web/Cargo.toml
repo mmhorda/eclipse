@@ -11,7 +11,7 @@ name = "rust-agent-web"
 path = "src/main.rs"
 
 [dependencies]
-agent-core = { path = "../agent-core" }
+agent-core = { version = "0.1.0", path = "../agent-core" }
 anyhow.workspace = true
 async-trait.workspace = true
 axum.workspace = true

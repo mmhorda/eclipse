@@ -354,6 +354,37 @@ protection), sends a restrictive CSP (`form-action 'self'` for the login form) a
 related headers, and allows at most 4 agent runs at once (HTTP 429 beyond that). Do not
 put it behind a proxy or tunnel: it is plain HTTP with a single shared token.
 
+## Release packaging
+
+**Nothing is published.** No crate from this workspace is on crates.io or any other
+registry, and no release binaries are built or distributed. What exists is packaging
+that has been checked to work locally:
+
+- The manifests carry no `repository`/`homepage`/`documentation` URL (an invented one
+  was removed; cargo warns about the missing metadata until a real URL is added).
+- `agent-cli` and `agent-web` depend on `agent-core` with both a path and
+  `version = "0.1.0"`, which is what a packaged manifest needs. Bump the three versions
+  together (`[workspace.package] version`) and that `version` requirement with them.
+- Each crate lists a sensible file set with `cargo package --list -p <crate>`
+  (sources, `Cargo.toml`, `Cargo.lock`; `agent-cli` also ships `tests/cli.rs`).
+- `cargo package --workspace --allow-dirty` was run offline and succeeded for all three
+  crates, including cargo's verification build of each unpacked tarball (`--no-verify`
+  skips that build). Packaging a binary crate on its own (`cargo package -p agent-cli`)
+  fails while `agent-core` is not in a registry; the `--workspace` form resolves it from
+  the other workspace members and needs cargo with workspace packaging (the version used
+  here is 1.100; older cargo may not support it).
+
+```sh
+cargo package --list -p agent-core            # also agent-cli, agent-web
+cargo package --workspace --allow-dirty        # drop --allow-dirty on a clean tree
+```
+
+Known gaps before a real release: the licence texts (`LICENSE-APACHE`, `LICENSE-MIT`)
+live at the repository root and are not inside the crate tarballs, the crates have no
+per-crate README, and the MSRV (`rust-version = 1.75`) is declared but not checked in CI.
+`cargo publish` would need a registry, credentials and a decision on crate names, and it
+has **not** been run; publishing stays open (see [TODO](#todo)).
+
 ## Testing
 
 `cargo test --workspace` covers config loading and overrides, the session store
@@ -391,6 +422,8 @@ Done (see the sections above):
 - [x] Summarising trimmed turns: one extra provider request per run when trimming applies
       (`provider.context_summarize`), falling back visibly to the plain trim note.
 - [x] Approximate markdown rendering in the CLI on a terminal (plain text otherwise).
+- [x] Release packaging prep: fabricated repository URL removed, `agent-core` version
+      requirement added, `cargo package --workspace` verified locally (nothing published).
 
 Honest list of what is **not** implemented:
 
@@ -399,7 +432,9 @@ Honest list of what is **not** implemented:
       turns are per run, approximate and never stored.
 - [ ] Native (non-OpenAI-compatible) provider APIs.
 - [ ] Plugin/tool extension mechanism beyond the Rust `Tool` trait; MCP support.
-- [ ] Release packaging and published crates.
+- [ ] Published crates / releases: nothing is published to crates.io or any registry
+      (`cargo publish` needs a registry and credentials and has not been run); no
+      release binaries or release automation.
 - [ ] Real sandboxing for `shell` (timeout + output cap + process-group kill + optional
       allowlist only; no filesystem or network isolation, and a child that leaves its
       process group escapes the kill).
