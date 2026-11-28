@@ -61,6 +61,8 @@ checked in CI), licence `Apache-2.0`.
 | `provider` | `ChatProvider` trait (`chat`, `chat_stream`; the default `chat_stream` just calls `chat`) and `OpenAiProvider` (`reqwest`): request building and typed `RequestOptions`, wire profiles, the retry policy, SSE streaming and the one-retry rule for a cut stream. |
 | `stream` | Pure, I/O-free streaming helpers: `SseParser` (bytes → SSE events) and `StreamAccumulator` (chunks → a complete `Message`). |
 | `tools` | `Tool` and `Approver` traits, `ToolRegistry` (policy gating, dispatch, output cap), `ReadFile`, `WriteFile`, `Shell`, `Fetch`, workspace confinement. |
+| `http` | The one place a plain `GET` is made: `get(url, timeout, Reach, headers)` checks the scheme, vets the host through `netguard` and pins the addresses when the reach is `Public`, never follows a redirect, and returns the response. `fetch` and the update check both go through it. |
+| `update` | The install marker (`InstallMarker`, `<state>/install.json`), the update cache (`UpdateCache`, `<state>/update.json`) and `Check`, the once-per-period notice. |
 | `netguard` | SSRF classification: which hosts and IP addresses `fetch` may contact; DNS resolution with a timeout. |
 | `html` | Dependency-free approximate HTML → plain-text converter used by `fetch`. |
 | `context` | Token estimation, trimming plan, trim/summary notes, the summarisation request and its input caps. (Per-session, for trimmed turns — a different mechanism from the files below.) |
@@ -85,6 +87,7 @@ checked in CI), licence `Apache-2.0`.
 | `scripts_cli` | `eclipse scripts list` / `run` / `cat` over `tools_script`'s own listing, `resolve` and `command`, so the CLI and the tool cannot disagree. `run` inherits stdio, has no timeout and exits with the script's code (`128+n` for a signal, `126` for a refusal); `cat` reads at most 1 MiB. |
 | `repl` | Interactive loop, slash commands, `rustyline` history (`MAX_HISTORY = 1000`, `0600`, duplicate suppression), plain-stdin fallback. |
 | `markdown` | Line-based approximate markdown → ANSI renderer (only used when stdout is a colour TTY). |
+| `upgrade` | `eclipse upgrade [--check\|--dry-run]`: `locate` (marker → checkout), the refusals, the git steps through a `Runner` (so tests record the commands) and the exit verdicts. |
 | `ui` | `Style` (ANSI, disabled when not a TTY or `NO_COLOR` is set), `EventPrinter` (turns `AgentEvent`s into stdout/stderr output), `sanitize` (escapes control characters). |
 
 ### `eclipse-web` modules
@@ -1342,6 +1345,75 @@ declines" (a pipe whose next line happens to be `y` would approve). Tool names, 
 and results are passed through `sanitize` before being printed so model output cannot
 inject terminal escape sequences.
 
+## Install marker, upgrade and the update notice
+
+**The marker.** `install.sh` writes `<state>/install.json` (atomically, after the binaries are in
+place; `--dry-run` only says it would):
+
+```json
+{"channel":"source","prefix":"/home/u/.local","workspace":"/home/u/eclipse",
+ "commit":"<git rev-parse HEAD>","installed_at":"2026-01-01T00:00:00Z","build":"release"}
+```
+
+`channel` is `source` (the only value the script writes; `release` is what a future tarball
+installer will write). `prefix` is where the binaries went. **`workspace` is recorded rather
+than derived from the prefix**, because the two are unrelated: `--prefix` says where binaries
+live, not where the sources are, and guessing a checkout from a binary path is how an updater
+pulls into the wrong repository. `commit` is HEAD of the checkout, or `null`: only when the
+script's directory *is* the top of a git work tree (a tarball unpacked inside someone else's
+repository must not record that repository's HEAD). `build` (`release`/`debug`) lets an upgrade
+reinstall the profile that was installed. The state directory is the plain one, never a
+profile's: an install belongs to the machine user. `--uninstall` removes the marker and the
+cache with the binaries; `--purge` removes the state directory anyway.
+`InstallMarker::load` returns `None` for a missing file (a state the caller explains) and an
+`Error::Parse` naming the path for a file that is there but not understood.
+
+**Why `upgrade` does not call `install.sh --no-build`.** `--no-build` skips cargo and installs
+whatever is in `target/`; after `git pull` that is the *old* build, so it would reinstall the
+old version and call it an upgrade. `upgrade` runs `install.sh --upgrade --prefix P [--debug]`
+instead: it builds (`--locked`), then installs, under `set -e`, so a failed build leaves the
+old binaries untouched. `--upgrade` additionally skips creating a config (otherwise an absent
+`config.toml`, for instance with `ECLIPSE_CONFIG` pointing elsewhere, would make the script run
+`config init`) and the PATH/next-step hints, and rewrites the marker.
+
+**The path** (`upgrade::run`). `locate` turns the marker into a checkout or a refusal: missing
+marker (names the path), `release` channel (tagged releases do not exist), no
+`<prefix>/bin/eclipse`, no `workspace` key, no `install.sh` in it. Then, in order: not a git
+checkout; **dirty tree** (`git status --porcelain -z --untracked-files=no`; files named; for
+`--check` a stderr warning instead); **held lock**; the upstream (`@{u}`, with a hint when there
+is none); `--dry-run` prints `fetch`, `log --oneline -n 20 HEAD..@{u}`, `pull --ff-only` and the
+`install.sh` line and stops (it cannot say what is new without fetching, so it does not); `git
+fetch`; the list; `pull --ff-only` (only if the checkout is behind); `install.sh --upgrade`. The
+list is capped at 20 and always prefixed with the true count. "Current" means nothing to pull
+*and* the marker's commit equals HEAD, so a pulled-but-not-rebuilt checkout (a failed build, a
+manual `git pull`) still counts as behind, and the list then runs from the installed commit.
+Git is the only process it starts besides `install.sh`; there is no `git2`.
+
+**The lock.** A run holds a per-session advisory `flock` on `<sessions>/<id>.lock` for its
+duration (`Agent::run`). `session::held_locks(dir)` probes each `*.lock` with a non-blocking
+*shared* `flock` (never creating a file, never waiting) and reports the ones that refuse, with
+the holder pid from the file. `upgrade` scans the configured sessions directory, `<state>/sessions`
+and every `<state>/profiles/*/sessions`: "this workspace" is read as "this install's state, any
+profile", since a binary is shared by all of them. A config that fails to parse only narrows
+that list; it never stops an upgrade. Non-unix builds report none. The probe is a snapshot: a
+run that starts a moment later is not stopped.
+
+**The notice** (`update::Check`). `Check::start` makes no request when `[update] check = "off"`,
+there is no marker or the marker has no commit. Otherwise it reads `<state>/update.json`
+(`checked_at` — the last *attempt*, so a down server is not retried until the period is up —
+`latest`, and `notified`), returns the notice line if the cached `latest` is news and has not
+been shown (recording `notified` first: once per commit), and, if the cache is due, spawns the
+refresh in the background. `Check::finish` lets it land, bounded by 2 s. So the line comes from
+an earlier run's answer and a run never waits on the network for it. "News" is `latest !=
+installed` unless the recorded checkout has `latest` as an ancestor of the installed commit
+(`git merge-base --is-ancestor`), so an install ahead of the public branch is not told to
+update backwards. The request is `http::get` with a 2 s limit: `Reach::Public` (full SSRF
+vetting) for the built-in GitHub URL; `Reach::Anywhere` for a user-set `[update] remote`, which
+the user named and may be a LAN host. That is also the one place the tool does network I/O that
+is not a provider call or a tool: `Fetch` calls the same function. The answer is parsed as a
+bare 40/64-hex body or JSON with `sha` (`Accept: application/vnd.github.sha` returns the
+former); anything else is a failed check and is not cached. Failures are never printed.
+
 ## Web dashboard internals
 
 Binary `eclipse-web`, router in `eclipse-web/src/app.rs`.
@@ -1494,6 +1566,7 @@ script CI runs. Numbers move; the shape does not. What the tests actually exerci
 | Area | Where | Covered |
 |------|-------|---------|
 | Config | `eclipse-core/src/config.rs` (34) | defaults (including `lock_wait_secs = 30`), TOML parse, unknown-policy rejection, env overrides and `api_key_env` precedence, XDG/`HOME` path derivation, explicit-vs-default missing file, starter config parses and matches defaults, refuses to overwrite, `auto_prune` default, `~` expansion, redaction of `api_key` and `web.auth_token` (the starter token itself is checked by the CLI integration tests); profile overlay merge, profile name validation, the environment/argument precedence, the default profile keeping the plain state dir, and plugin directory order; plus the in-place editor `setup` uses: filling a blank line, un-commenting a template key, not reaching into another section with the same key name, appending a missing section, and `0600` on the files it writes; `[tools] script` defaulting to `ask` and settable, and `scripts_dir` following the profile (the shared directory otherwise, always absolute) |
+| Update | `eclipse-core/src/update.rs` (9), `eclipse-cli/src/upgrade.rs` (17), `eclipse-cli/tests/upgrade.rs` (16) | marker missing/broken/tarball, cache once across two runs and silent when the server is down (loopback server), `off` and no-marker making no request, answer parsing, the ancestor rule; missing marker, release marker and a prefix with no binary refused, a dirty tree refused naming the files with nothing fetched or changed, `--check` exit 0/1/2 against a local bare repo, `--dry-run` running no mutating command, a full upgrade then "already up to date", debug passthrough, a failed build then a rebuild, a non-fast-forward refused, a held session refused (`held_locks` in `session.rs`); the real `install.sh --no-build` writing and removing the marker; config and sessions byte-identical after an upgrade. All against local repos and loopback servers |
 | Session store | `session.rs` (35) | message round trip (content, tool calls, tool call ids), dense `seq` ordering, persistence across handles, listing order/preview/title, corrupt row naming its `seq`, export (JSON shape, Markdown turns/calls/results/title), id and title validation, prune candidates (age/count/fallback), `auto_prune` outcomes incl. the 10 boundary and the protected session, memory round trip and validation and corruption, per-session scoping, `0600` database, lock exclusion (second holder refused, holder pid named, released on drop, per-session), the wait deadline, legacy import (once, idempotent, files kept, truncated tail dropped, mid-file corruption refused, sidecars imported verbatim, deleted sessions staying deleted), and search (text, tool arguments, hostile query syntax, hit position) |
 | Tools | `tools.rs` (39), `netguard.rs` (5), `html.rs` (5) | dispatch/policy (deny, ask, unknown, bad JSON), confinement (`..`, absolute, symlink, dangling symlink), `read_file` bounds, shell output cap, timeout, grandchild kill, SIGKILL escalation, allowlist; shell `cwd` accepted in the workspace and in a skill's directory (and a skill's own script running there) and refused for `/etc`, `..`, an escaping symlink, a missing path, a file, an empty value and a broken skill's directory; fetch scheme checks, SSRF rejection, no-redirect, HTML conversion, raw, non-HTML; pure IP classification; HTML-to-text; `shell` finding a script as a bare command with `ECLIPSE_SCRIPTS_DIR` set, an allowlisted `shell` not letting a script stand in for a program, `cwd` accepting the scripts directory with the refusal naming it, `write_file` writing the scripts directory (before it exists too), staying in the workspace otherwise, refusing every other path (absolute, `..`, symlink, sibling prefix) with both roots named, and the approval line saying "(scripts directory)" |
 | Context files | `context_files.rs` (13) | discovery from a nested directory to the repo root, the `$HOME` boundary, `.eclipse/AGENT.md`, plain-file precedence, per-layer placement and injection order, head+tail truncation with its marker, multi-byte safety, the total budget's drop order, a missing config directory, the skills index as the last labelled layer after `MEMORY.md` and outside the file budget, and the config reaching shared, profile and workspace skills and the index budget |

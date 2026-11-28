@@ -118,6 +118,9 @@ pub struct Setup {
     /// bool says whether that conversation was cut off mid-tool-call.
     pub history: Option<(Vec<Block>, bool)>,
     pub yes: bool,
+    /// The update notice, if there is one to say: shown once as a note, because a line printed
+    /// to the terminal before the screen is taken over would be gone before anyone read it.
+    pub notice: Option<String>,
 }
 
 /// Run the interface until the user quits. Blocking: call it from `block_in_place` (or a
@@ -133,6 +136,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
         session,
         history,
         yes,
+        notice,
     } = setup;
     let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
     spawn_input(tx.clone());
@@ -163,6 +167,9 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
             groups,
             skills,
         })),
+    }
+    if let Some(text) = notice {
+        app.note(NoteKind::Info, text);
     }
     app.session = session;
     app.status.session = app.session.clone();

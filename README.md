@@ -9,7 +9,9 @@ OpenAI-compatible chat-completions endpoint you configure** (a local server or a
 one), keeps your conversations as plain JSONL files on your machine, and gates every
 dangerous tool behind an explicit policy. Inspired by multi-channel assistants such as
 Hermes, but with no proprietary SaaS runtime, no telemetry, and no baked-in endpoints
-or keys.
+or keys. The one request it makes that is not a model call or yours is a daily update check
+(a `GET` for the latest commit, off with `[update] check = "off"`; see
+[docs/USER.md](docs/USER.md#the-update-notice)).
 
 > **Status: early / alpha.** The core loop, CLI and local web dashboard work end to
 > end. Many planned features (see [TODO](#todo)) do not exist yet.
@@ -60,6 +62,10 @@ eclipse --version
 `./install.sh --prefix /usr/local`, `--debug`, `--no-build`, `--dry-run`,
 `./install.sh --uninstall` (keeps config and sessions) and `--uninstall --purge` (removes
 them). Nothing needs root unless the prefix does.
+
+`install.sh` records the install in `~/.local/state/eclipse/install.json`, which is what makes
+`eclipse upgrade` (pull, rebuild, reinstall; `--check` for cron) work without cloning again.
+Config and sessions are never touched by it. See [Upgrading](docs/USER.md#upgrading).
 
 ## Documentation
 

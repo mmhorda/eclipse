@@ -8,7 +8,7 @@ milestone below carries the design decisions already made so they are not re-lit
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
 - **Status:** 0.1.0, alpha. Core loop, CLI, dashboard, sessions, streaming, cancellation,
   approvals, plugins, profiles, provider wire profiles all work and are tested.
-  685 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
+  728 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (public, Apache-2.0).
 - **Read next:** [docs/USER.md](USER.md) for how it behaves today,
   [docs/TECHNICAL.md](TECHNICAL.md) for how it is built, [docs/RIG-STUDY.md](RIG-STUDY.md)
@@ -32,7 +32,7 @@ surface (`975318d`). Details in `CHANGELOG.md`.
 | **M16** | First run: `eclipse setup` | **done** — the door: no install should need a hand-edited TOML to start | M |
 | **M3b** | Approvals and model selection | **done** — the two things felt within an hour of installing: a y/N prompt for everything, and one model with no way to see what the server serves | S |
 | ~~M17~~ | ~~Resume and switch sessions~~ | **done** — `-c`, `/resume`, `/new`, `--last`; workspace scoping deliberately left out | S |
-| M18 | Update check and `eclipse upgrade` | a self-hosted tool still has to be updatable without a manual clone | S–M |
+| **M18** | Update check and `eclipse upgrade` | **done** — source installs upgrade with one command and `--check` for cron; the release channel waits for M6's tags | S–M |
 | M10 | Provider options and error taxonomy | **done** — the wire: what we send, and what we say when it fails | M |
 | M7 | MCP plugin kind | the cheapest way to jump capability | M |
 | M8 | Hardening leftovers | known gaps, none blocking daily use | M–XL |
@@ -56,19 +56,18 @@ Recommended order is the table order. M10 can swap with M11 if a provider is fla
 M1 → M2 → M4 is the spine: config decides where the files live, M2 defines what goes into
 the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved.
 
-## Now — M1, M2, M3, M4, M5, M9, M10, M11, M12 and M16 landed
+## Now — M1, M2, M3, M4, M5, M9, M10, M11, M12, M16 and M18 landed
 
-**State:** M1, M2, M3, M4, M5, M9, M10, M11, M12 and M16 are done. `.env`, precedence and redaction, `[cli]`,
+**State:** M1, M2, M3, M4, M5, M9, M10, M11, M12, M16 and M18 are done. `.env`, precedence and redaction, `[cli]`,
 `[web]`, the hook surface and the context files are all in, and every one of them drives
-something real; 685 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
+something real; 728 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
 with M2, which is what it was waiting for.
 
 Next, in this order:
 
-1. **M18** (upgrade) — M17 (resume) is done — small, felt daily, and it needs nothing that
-   is not already in place. M5 is done; its section says what it left for later. **M12 is
-   closed** (slices 1–3; `## M12 state — slice 3` lists what it did not deliver, so nothing in
-   it is re-opened by mistake).
+1. ~~**M18** (upgrade)~~ — **done**; `## M18 state` lists what it did not deliver. M5 is done;
+   its section says what it left for later. **M12 is closed** (slices 1–3; `## M12 state —
+   slice 3` lists what it did not deliver, so nothing in it is re-opened by mistake).
 2. **M9b — make the hooks reachable.** A `[hooks]` table naming shipped hooks
    (`redact-secrets` first). It needs a settings story before it needs code. The other two
    M9b items are blocked, not skipped: `documents` / `history` in `RequestPatch` wait for
@@ -316,6 +315,37 @@ Decisions:
 Done when: a source checkout upgrades with one command and reports the commits it took; a
 dirty tree is refused with the reason; `--check` exits 1 when behind; a release-channel upgrade
 verifies its checksum and can be rolled back by renaming `.old` back.
+
+### M18 state
+
+**Done for the source channel.** Four code areas, in commits: `feat(core)` (`http`, `update`,
+`[update]`, `session::held_locks`), `feat(install)` (the marker and `--upgrade`), `feat(cli)`
+(`eclipse upgrade`, then the notice). 728 tests, up from 685. Behaviour in `docs/USER.md` →
+"Upgrading"; design in `docs/TECHNICAL.md` → "Install marker, upgrade and the update notice".
+
+**Delivered.** The marker (`channel`, `prefix`, `workspace`, `commit`, `installed_at`, plus
+`build`); `eclipse upgrade` with the dirty-tree, held-run, no-binary and release refusals, the
+capped list with its count, `--dry-run`; `--check` with exits 0/1/2; the notice with its cache,
+and `[update]` in `config show` and the starter config; one HTTP GET path shared with `fetch`.
+
+**Not delivered — and why.**
+
+- **The `release` channel.** Needs GitHub Releases with binaries and checksums, which is M6. A
+  `release` marker is refused with that reason; nothing of the checksum/`.old` rollback or the
+  major-version prompt exists. `install.sh` never writes `release` today.
+- **M6's tagging and versions.** No tags, so "latest" is the head of `main`, and the notice
+  compares commits, not versions. When M6 lands, `[update] remote` and `Check` are where tags
+  plug in.
+- **Windows.** Held-run detection is a unix `flock` probe; elsewhere it reports nothing.
+- **A dry run that shows what is new.** It cannot without fetching, which it does not do.
+- **A fresh-run guarantee.** The held-run check is a snapshot; a run that starts after it is
+  not stopped.
+
+**Decisions to keep.** `upgrade` does *not* use `install.sh --no-build`: that installs the old
+`target/` after a pull, so a new `--upgrade` flag builds first (and skips config creation).
+`workspace` is recorded rather than derived from the prefix. A stale install (marker commit ≠
+HEAD) counts as behind. The notice prints from the previous run's answer and a user-set
+`[update] remote` may be a LAN host.
 
 ## M3 — Tools schema
 
@@ -1375,7 +1405,7 @@ exactly once and is visible in the readout.
 ```sh
 cd /mnt/sandbox/projects/rust-agent
 git pull                              # repo: github.com/mmhorda/eclipse
-CARGO_NET_OFFLINE=1 ./verify.sh      # 685 tests, fmt + clippy, must be green
+CARGO_NET_OFFLINE=1 ./verify.sh      # 728 tests, fmt + clippy, must be green
 ./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why
 ```
 

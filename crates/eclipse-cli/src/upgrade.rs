@@ -1,0 +1,987 @@
+//! `eclipse upgrade` and `eclipse upgrade --check`: bring a self-hosted install up to date
+//! without a manual clone, and say what changed.
+//!
+//! What an upgrade replaces is the binaries, through the same `install.sh` that put them there.
+//! Config and sessions are never opened for writing. The checkout it works in comes from
+//! `install.json`, never from a guess, and a working tree with local edits is refused before
+//! anything is fetched: there is no `stash`, no `reset --hard`, no `checkout` over a file here.
+//!
+//! Every process this module starts goes through [`Runner`], so the tests can watch exactly what
+//! a `--dry-run` runs (nothing that changes anything) without a real build.
+
+use crate::ui::Style;
+use anyhow::{bail, Result};
+use eclipse_core::session::{held_locks, HeldLock};
+use eclipse_core::update::{Channel, InstallMarker};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// Commits listed before "and N more". Twenty fits a terminal beside its header, keeps a cron
+/// mail short, and the count line above the list is always the true total.
+pub const LOG_CAP: usize = 20;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Opts {
+    /// Report only; exit status says whether an upgrade would take anything.
+    pub check: bool,
+    /// Print every command that would run and run none that changes anything.
+    pub dry_run: bool,
+}
+
+/// Where the facts live, resolved by the caller so tests can point them anywhere.
+pub struct Setup {
+    pub marker: PathBuf,
+    /// Every directory a run could hold a session lock in.
+    pub session_dirs: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Verdict {
+    /// Nothing to take.
+    Current,
+    /// `--check` found commits (or a stale build) an upgrade would take.
+    Behind,
+    /// The binaries were replaced.
+    Upgraded,
+    /// `--dry-run` printed its plan.
+    Planned,
+}
+
+/// One process to start.
+#[derive(Debug, Clone)]
+pub struct Cmd {
+    pub program: String,
+    pub args: Vec<String>,
+    pub dir: Option<PathBuf>,
+    /// Let the child write to this terminal (the build), instead of capturing its output.
+    pub stream: bool,
+    /// Do not let git stop and ask for a password: for the unattended `--check`.
+    pub no_prompt: bool,
+}
+
+impl Cmd {
+    fn git(ws: &Path, args: &[&str]) -> Cmd {
+        let mut full = vec!["-C".to_string(), ws.display().to_string()];
+        full.extend(args.iter().map(|a| a.to_string()));
+        Cmd {
+            program: "git".into(),
+            args: full,
+            dir: None,
+            stream: false,
+            no_prompt: false,
+        }
+    }
+
+    pub fn display(&self) -> String {
+        std::iter::once(self.program.as_str())
+            .chain(self.args.iter().map(String::as_str))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Out {
+    pub success: bool,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+pub trait Runner {
+    fn run(&self, cmd: &Cmd) -> std::io::Result<Out>;
+}
+
+pub struct SystemRunner;
+
+impl Runner for SystemRunner {
+    fn run(&self, cmd: &Cmd) -> std::io::Result<Out> {
+        let mut c = Command::new(&cmd.program);
+        c.args(&cmd.args).stdin(Stdio::null());
+        if let Some(dir) = &cmd.dir {
+            c.current_dir(dir);
+        }
+        if cmd.no_prompt {
+            c.env("GIT_TERMINAL_PROMPT", "0");
+        }
+        if cmd.stream {
+            let status = c.status()?;
+            return Ok(Out {
+                success: status.success(),
+                ..Out::default()
+            });
+        }
+        let out = c.output()?;
+        Ok(Out {
+            success: out.status.success(),
+            stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        })
+    }
+}
+
+/// The directories to look for live runs in: the configured sessions directory (when the config
+/// could be read), the plain state directory's, and every profile's, because the binary being
+/// replaced is shared by all of them.
+pub fn session_dirs(state: &Path, configured: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = configured.into_iter().collect();
+    dirs.push(state.join("sessions"));
+    if let Ok(profiles) = std::fs::read_dir(state.join("profiles")) {
+        let mut found: Vec<PathBuf> = profiles
+            .flatten()
+            .map(|p| p.path().join("sessions"))
+            .collect();
+        found.sort();
+        dirs.extend(found);
+    }
+    let mut seen = Vec::new();
+    dirs.retain(|d| {
+        let new = !seen.contains(d);
+        seen.push(d.clone());
+        new
+    });
+    dirs
+}
+
+pub struct Term<'a> {
+    pub out: &'a mut dyn Write,
+    pub err: &'a mut dyn Write,
+    pub style: Style,
+    pub err_style: Style,
+}
+
+fn short(id: &str) -> &str {
+    id.get(..7).unwrap_or(id)
+}
+
+/// A checkout, as the git commands see it.
+struct Repo<'a> {
+    runner: &'a dyn Runner,
+    ws: &'a Path,
+    no_prompt: bool,
+}
+
+impl Repo<'_> {
+    fn cmd(&self, args: &[&str]) -> Cmd {
+        let mut c = Cmd::git(self.ws, args);
+        c.no_prompt = self.no_prompt;
+        c
+    }
+
+    fn output(&self, args: &[&str]) -> Result<Out> {
+        let cmd = self.cmd(args);
+        self.runner
+            .run(&cmd)
+            .map_err(|e| anyhow::anyhow!("could not run `{}`: {e}", cmd.display()))
+    }
+
+    /// Untrimmed stdout of a git command that must succeed; its own words if it does not.
+    fn capture_raw(&self, args: &[&str]) -> Result<String> {
+        let out = self.output(args)?;
+        if !out.success {
+            bail!("`git {}` failed: {}", args.join(" "), out.stderr.trim());
+        }
+        Ok(out.stdout)
+    }
+
+    fn capture(&self, args: &[&str]) -> Result<String> {
+        Ok(self.capture_raw(args)?.trim().to_string())
+    }
+
+    fn count(&self, range: &str) -> Result<usize> {
+        let text = self.capture(&["rev-list", "--count", range])?;
+        text.parse()
+            .map_err(|_| anyhow::anyhow!("`git rev-list --count {range}` printed {text:?}"))
+    }
+}
+
+/// Tracked files with local changes, as `XY path`. Untracked files are not edits to lose, and
+/// git itself refuses a pull that would overwrite one.
+fn dirty_files(repo: &Repo) -> Result<Vec<String>> {
+    let out = repo.capture_raw(&["status", "--porcelain", "-z", "--untracked-files=no"])?;
+    let mut files = Vec::new();
+    let mut entries = out.split('\0').filter(|e| !e.is_empty());
+    while let Some(entry) = entries.next() {
+        let (code, path) = entry.split_at(entry.len().min(2));
+        files.push(format!("{code} {}", path.trim_start()));
+        // A rename or copy carries its source as a second entry.
+        if code.contains('R') || code.contains('C') {
+            entries.next();
+        }
+    }
+    Ok(files)
+}
+
+/// What the install needs to be, read from the marker and checked against the disk. Every
+/// refusal here happens before anything is fetched, and each one says what is wrong.
+struct Target {
+    marker: InstallMarker,
+    workspace: PathBuf,
+}
+
+fn locate(setup: &Setup) -> Result<Target> {
+    let marker = match InstallMarker::load(&setup.marker)? {
+        Some(m) => m,
+        None => bail!(
+            "no install record at {}: `eclipse upgrade` only upgrades an install made by \
+             install.sh, which writes that file. Run install.sh once from your checkout (with \
+             --prefix DIR if you used one) and try again",
+            setup.marker.display()
+        ),
+    };
+    if marker.channel == Channel::Release {
+        bail!(
+            "{} says this is a release install, and upgrading one needs tagged releases to \
+             download, which do not exist yet. Nothing was changed. To upgrade now, run \
+             install.sh from a checkout of github.com/mmhorda/eclipse, which records a source \
+             install",
+            setup.marker.display()
+        );
+    }
+    let binary = marker.prefix.join("bin").join("eclipse");
+    if !binary.is_file() {
+        bail!(
+            "{} says eclipse was installed under {}, but {} does not exist. Nothing was \
+             changed, and nothing will be installed anywhere new: if the install was moved or \
+             removed, run install.sh again (with --prefix DIR for the new place) to record it",
+            setup.marker.display(),
+            marker.prefix.display(),
+            binary.display()
+        );
+    }
+    let Some(workspace) = marker.workspace.clone() else {
+        bail!(
+            "{} does not say which checkout the install was built from (it was written by an \
+             older install.sh). Run install.sh once from your checkout to record it",
+            setup.marker.display()
+        );
+    };
+    if !workspace.join("install.sh").is_file() {
+        bail!(
+            "{} says the install was built from {}, but there is no install.sh there any more. \
+             Run install.sh from the checkout you use now to record it",
+            setup.marker.display(),
+            workspace.display()
+        );
+    }
+    Ok(Target { marker, workspace })
+}
+
+/// Run `eclipse upgrade` (or `--check`). The returned verdict decides the exit status; an `Err`
+/// is a refusal or a failure whose message is the whole explanation.
+pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> Result<Verdict> {
+    let Target { marker, workspace } = locate(setup)?;
+    let repo = Repo {
+        runner,
+        ws: &workspace,
+        no_prompt: opts.check,
+    };
+
+    let inside = repo.output(&["rev-parse", "--is-inside-work-tree"])?;
+    if !inside.success {
+        bail!(
+            "{} is not a git checkout ({}), so there is nothing to fetch. Run install.sh from \
+             a clone of github.com/mmhorda/eclipse to record one",
+            workspace.display(),
+            inside.stderr.trim()
+        );
+    }
+
+    let dirty = dirty_files(&repo)?;
+    if !dirty.is_empty() {
+        let list = dirty
+            .iter()
+            .map(|f| format!("  {f}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !opts.check {
+            bail!(
+                "{} has local changes, and an upgrade will not stash, reset or check out over \
+                 them. Commit or discard these, then run it again:\n{list}",
+                workspace.display()
+            );
+        }
+        writeln!(
+            term.err,
+            "{} {} has local changes ({} file(s)); `eclipse upgrade` would refuse until they are \
+             committed or discarded:\n{list}",
+            term.err_style.yellow("warning:"),
+            workspace.display(),
+            dirty.len()
+        )?;
+    }
+
+    if !opts.check {
+        let runs: Vec<HeldLock> = setup
+            .session_dirs
+            .iter()
+            .flat_map(|d| held_locks(d))
+            .collect();
+        if let Some(first) = runs.first() {
+            bail!(
+                "a run is in progress (session {} is held by {}): replacing the binary under it \
+                 could lose the session. Wait for it to finish, or stop it, then run \
+                 `eclipse upgrade` again",
+                first.id,
+                first.holder
+            );
+        }
+    }
+
+    let upstream = {
+        let out = repo.output(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])?;
+        if !out.success {
+            bail!(
+                "the checkout at {} has no upstream branch to compare with ({}). Set one, for \
+                 example `git -C {} branch --set-upstream-to=origin/main`",
+                workspace.display(),
+                out.stderr.trim(),
+                workspace.display()
+            );
+        }
+        out.stdout.trim().to_string()
+    };
+
+    let mut install = vec![
+        workspace.join("install.sh").display().to_string(),
+        "--upgrade".to_string(),
+        "--prefix".to_string(),
+        marker.prefix.display().to_string(),
+    ];
+    if marker.build.as_deref() == Some("debug") {
+        install.push("--debug".to_string());
+    }
+    let install_cmd = Cmd {
+        program: install.remove(0),
+        args: install,
+        dir: Some(workspace.clone()),
+        stream: true,
+        no_prompt: false,
+    };
+
+    let log_cmd = repo.cmd(&["log", "--oneline", "-n", &LOG_CAP.to_string(), "HEAD..@{u}"]);
+
+    if opts.dry_run {
+        let plan = [
+            repo.cmd(&["fetch"]),
+            log_cmd,
+            repo.cmd(&["pull", "--ff-only"]),
+            install_cmd,
+        ];
+        writeln!(
+            term.out,
+            "dry run: nothing below is run. An upgrade would run:"
+        )?;
+        for c in &plan {
+            writeln!(term.out, "  {}", c.display())?;
+        }
+        writeln!(
+            term.out,
+            "Config and sessions are not touched: an upgrade replaces the binaries and nothing else."
+        )?;
+        return Ok(Verdict::Planned);
+    }
+
+    let fetch = repo.output(&["fetch"])?;
+    if !fetch.success {
+        bail!(
+            "could not fetch {} for the checkout at {}: {}. The remote may be unreachable; \
+             nothing was changed",
+            upstream,
+            workspace.display(),
+            fetch.stderr.trim()
+        );
+    }
+
+    let head = repo.capture(&["rev-parse", "HEAD"])?;
+    let installed = marker.commit.clone().filter(|c| !c.is_empty());
+    // What the install is missing is measured from the build that is installed, not from the
+    // checkout: after a manual `git pull`, or a build that failed halfway through an upgrade,
+    // the checkout is current and the binaries are not.
+    let stale = installed.as_deref().is_some_and(|c| c != head);
+    let base = installed
+        .as_deref()
+        .filter(|c| {
+            repo.output(&["cat-file", "-e", &format!("{c}^{{commit}}")])
+                .is_ok_and(|o| o.success)
+        })
+        .unwrap_or("HEAD")
+        .to_string();
+    let range = format!("{base}..@{{u}}");
+    let incoming = repo.count(&range)?;
+    let to_pull = repo.count("HEAD..@{u}")?;
+
+    if to_pull == 0 && !stale {
+        writeln!(
+            term.out,
+            "{} {} on {upstream}",
+            term.style.green("already up to date:"),
+            short(&head)
+        )?;
+        return Ok(Verdict::Current);
+    }
+
+    if incoming > 0 {
+        writeln!(
+            term.out,
+            "{incoming} new commit{} on {upstream}:",
+            if incoming == 1 { "" } else { "s" }
+        )?;
+        let log = repo.capture(&["log", "--oneline", "-n", &LOG_CAP.to_string(), &range])?;
+        for line in log.lines() {
+            writeln!(term.out, "  {line}")?;
+        }
+        if incoming > LOG_CAP {
+            writeln!(
+                term.out,
+                "  \u{2026} and {} more (`git -C {} log --oneline {range}`)",
+                incoming - LOG_CAP,
+                workspace.display()
+            )?;
+        }
+    }
+    if stale {
+        writeln!(
+            term.out,
+            "the installed build ({}) is not the checkout ({}); `eclipse upgrade` rebuilds it",
+            short(installed.as_deref().unwrap_or("?")),
+            short(&head)
+        )?;
+    }
+    if opts.check {
+        return Ok(Verdict::Behind);
+    }
+
+    writeln!(
+        term.out,
+        "{}",
+        term.style.dim(
+            "Config and sessions are not touched: an upgrade replaces the binaries and nothing else."
+        )
+    )?;
+    if to_pull > 0 {
+        let pull = repo.output(&["pull", "--ff-only"])?;
+        if !pull.success {
+            bail!(
+                "`git pull --ff-only` failed in {}: {}. An upgrade only ever fast-forwards: it \
+                 will not merge or rebase your commits. Nothing was installed; resolve the \
+                 checkout by hand and run `eclipse upgrade` again",
+                workspace.display(),
+                pull.stderr.trim()
+            );
+        }
+    }
+    let now = repo.capture(&["rev-parse", "HEAD"])?;
+    writeln!(
+        term.out,
+        "checkout at {}; rebuilding and reinstalling",
+        short(&now)
+    )?;
+    term.out.flush()?;
+    let built = runner
+        .run(&install_cmd)
+        .map_err(|e| anyhow::anyhow!("could not run `{}`: {e}", install_cmd.display()))?;
+    if !built.success {
+        bail!(
+            "`{}` failed (its output is above). The checkout is at {} but the installed \
+             binaries are still the old ones; fix the build and run `eclipse upgrade` again, \
+             which rebuilds from the checkout",
+            install_cmd.display(),
+            short(&now)
+        );
+    }
+    writeln!(
+        term.out,
+        "{} {} \u{2192} {}. A running eclipse or eclipse-web keeps the old version until it is \
+         restarted.",
+        term.style.green("upgraded:"),
+        short(installed.as_deref().unwrap_or(&head)),
+        short(&now)
+    )?;
+    Ok(Verdict::Upgraded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    /// Runs everything for real and remembers what it ran, in order.
+    struct Recording {
+        calls: RefCell<Vec<String>>,
+    }
+
+    impl Recording {
+        fn new() -> Self {
+            Recording {
+                calls: RefCell::new(Vec::new()),
+            }
+        }
+        fn ran(&self, needle: &str) -> bool {
+            self.calls.borrow().iter().any(|c| c.contains(needle))
+        }
+    }
+
+    impl Runner for Recording {
+        fn run(&self, cmd: &Cmd) -> std::io::Result<Out> {
+            self.calls.borrow_mut().push(cmd.display());
+            SystemRunner.run(cmd)
+        }
+    }
+
+    fn sh(dir: &Path, program: &str, args: &[&str]) -> String {
+        let out = Command::new(program)
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@t")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@t")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{program} {args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A bare `origin`, a checkout cloned from it (holding a stub `install.sh` that records how
+    /// it was called), an install prefix with an `eclipse` in it, and a marker tying them
+    /// together. Nothing here touches the network or a real build.
+    struct Fixture {
+        _root: tempfile::TempDir,
+        _serial: std::sync::MutexGuard<'static, ()>,
+        origin: PathBuf,
+        ws: PathBuf,
+        prefix: PathBuf,
+        marker: PathBuf,
+        state: PathBuf,
+    }
+
+    impl Fixture {
+        fn new() -> Fixture {
+            let serial = crate::repl::serial();
+            let root = tempfile::tempdir().unwrap();
+            let base = root.path().to_path_buf();
+            let origin = base.join("origin.git");
+            let seed = base.join("seed");
+            let ws = base.join("checkout");
+            let prefix = base.join("prefix");
+            let state = base.join("state");
+            std::fs::create_dir_all(&origin).unwrap();
+            std::fs::create_dir_all(&seed).unwrap();
+            std::fs::create_dir_all(prefix.join("bin")).unwrap();
+            std::fs::create_dir_all(&state).unwrap();
+            std::fs::write(prefix.join("bin/eclipse"), "old binary").unwrap();
+
+            sh(&origin, "git", &["init", "-q", "--bare", "-b", "main"]);
+            sh(&seed, "git", &["init", "-q", "-b", "main"]);
+            // The stub fails while `fail-build` exists, and otherwise records its arguments.
+            std::fs::write(
+                seed.join("install.sh"),
+                "#!/bin/sh\ncd \"$(dirname \"$0\")\"\n\
+                 [ ! -e fail-build ] || { echo 'cargo exploded' >&2; exit 1; }\n\
+                 echo \"$@\" >> install-calls\n",
+            )
+            .unwrap();
+            std::fs::write(seed.join("README"), "one\n").unwrap();
+            sh(&seed, "chmod", &["+x", "install.sh"]);
+            sh(&seed, "git", &["add", "."]);
+            sh(&seed, "git", &["commit", "-q", "-m", "first"]);
+            sh(
+                &seed,
+                "git",
+                &["remote", "add", "origin", origin.to_str().unwrap()],
+            );
+            sh(&seed, "git", &["push", "-q", "origin", "main"]);
+            sh(
+                &base,
+                "git",
+                &["clone", "-q", origin.to_str().unwrap(), "checkout"],
+            );
+
+            let f = Fixture {
+                _root: root,
+                _serial: serial,
+                origin,
+                ws,
+                prefix,
+                marker: state.join("install.json"),
+                state,
+            };
+            f.write_marker("source", Some(&f.head()), None);
+            f
+        }
+
+        fn head(&self) -> String {
+            sh(&self.ws, "git", &["rev-parse", "HEAD"])
+        }
+
+        fn write_marker(&self, channel: &str, commit: Option<&str>, build: Option<&str>) {
+            let json = serde_json::json!({
+                "channel": channel,
+                "prefix": self.prefix,
+                "workspace": self.ws,
+                "commit": commit,
+                "installed_at": "2026-01-01T00:00:00Z",
+                "build": build,
+            });
+            std::fs::write(&self.marker, json.to_string()).unwrap();
+        }
+
+        /// A commit on the remote that the checkout has not fetched.
+        fn publish(&self, subject: &str) {
+            let seed = self.ws.parent().unwrap().join("seed");
+            sh(
+                &seed,
+                "git",
+                &["commit", "-q", "--allow-empty", "-m", subject],
+            );
+            sh(&seed, "git", &["push", "-q", "origin", "main"]);
+        }
+
+        fn setup(&self) -> Setup {
+            Setup {
+                marker: self.marker.clone(),
+                session_dirs: session_dirs(&self.state, None),
+            }
+        }
+
+        fn go(&self, opts: Opts, runner: &dyn Runner) -> (Result<Verdict>, String, String) {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let verdict = run(
+                &opts,
+                &self.setup(),
+                runner,
+                &mut Term {
+                    out: &mut out,
+                    err: &mut err,
+                    style: Style::plain(),
+                    err_style: Style::plain(),
+                },
+            );
+            (
+                verdict,
+                String::from_utf8_lossy(&out).into_owned(),
+                String::from_utf8_lossy(&err).into_owned(),
+            )
+        }
+    }
+
+    const UPGRADE: Opts = Opts {
+        check: false,
+        dry_run: false,
+    };
+    const CHECK: Opts = Opts {
+        check: true,
+        dry_run: false,
+    };
+
+    fn refusal(r: Result<Verdict>) -> String {
+        format!("{:#}", r.expect_err("expected a refusal"))
+    }
+
+    #[test]
+    fn a_missing_marker_is_refused_naming_the_path_it_looked_for() {
+        let f = Fixture::new();
+        std::fs::remove_file(&f.marker).unwrap();
+        let run = Recording::new();
+        let msg = refusal(f.go(UPGRADE, &run).0);
+        assert!(msg.contains(f.marker.to_str().unwrap()), "{msg}");
+        assert!(
+            msg.contains("install.sh") && msg.contains("--prefix"),
+            "{msg}"
+        );
+        assert!(run.calls.borrow().is_empty(), "nothing ran");
+    }
+
+    #[test]
+    fn a_release_marker_is_refused_because_there_are_no_releases() {
+        let f = Fixture::new();
+        f.write_marker("release", None, None);
+        let run = Recording::new();
+        let msg = refusal(f.go(UPGRADE, &run).0);
+        assert!(
+            msg.contains("release") && msg.contains("do not exist yet"),
+            "{msg}"
+        );
+        assert!(msg.contains("Nothing was changed"), "{msg}");
+        assert!(run.calls.borrow().is_empty(), "nothing ran");
+    }
+
+    #[test]
+    fn a_prefix_with_no_binary_is_refused_rather_than_installed_somewhere_new() {
+        let f = Fixture::new();
+        std::fs::remove_file(f.prefix.join("bin/eclipse")).unwrap();
+        let run = Recording::new();
+        let msg = refusal(f.go(UPGRADE, &run).0);
+        let bin = f.prefix.join("bin/eclipse");
+        assert!(msg.contains(bin.to_str().unwrap()), "{msg}");
+        assert!(
+            msg.contains("nothing will be installed anywhere new"),
+            "{msg}"
+        );
+        assert!(run.calls.borrow().is_empty(), "nothing ran");
+    }
+
+    #[test]
+    fn a_dirty_tree_is_refused_naming_the_files_and_nothing_is_fetched_or_changed() {
+        let f = Fixture::new();
+        f.publish("second");
+        std::fs::write(f.ws.join("README"), "my local edit\n").unwrap();
+        let before = f.head();
+        let run = Recording::new();
+        let msg = refusal(f.go(UPGRADE, &run).0);
+        assert!(
+            msg.contains("README") && msg.contains("local changes"),
+            "{msg}"
+        );
+        assert!(!run.ran(" fetch") && !run.ran(" pull") && !run.ran("install.sh"));
+        assert_eq!(f.head(), before);
+        assert_eq!(
+            std::fs::read_to_string(f.ws.join("README")).unwrap(),
+            "my local edit\n",
+            "the edit survives"
+        );
+        assert!(!f.ws.join("install-calls").exists());
+    }
+
+    #[test]
+    fn check_is_current_when_nothing_is_new_and_prints_one_line() {
+        let f = Fixture::new();
+        let (verdict, out, err) = f.go(CHECK, &SystemRunner);
+        assert_eq!(verdict.unwrap(), Verdict::Current);
+        assert_eq!(out.lines().count(), 1, "{out}");
+        assert!(
+            out.contains("already up to date") && err.is_empty(),
+            "{out} / {err}"
+        );
+    }
+
+    #[test]
+    fn check_is_behind_and_lists_the_commits_when_the_remote_has_a_new_one() {
+        let f = Fixture::new();
+        f.publish("teach the agent to sing");
+        let (verdict, out, _) = f.go(CHECK, &SystemRunner);
+        assert_eq!(verdict.unwrap(), Verdict::Behind);
+        assert!(
+            out.contains("1 new commit") && out.contains("teach the agent to sing"),
+            "{out}"
+        );
+        assert_eq!(
+            sh(&f.ws, "git", &["log", "--oneline"]).lines().count(),
+            1,
+            "check fetches but never pulls"
+        );
+    }
+
+    #[test]
+    fn check_reports_an_unreachable_remote_as_an_error() {
+        let f = Fixture::new();
+        std::fs::remove_dir_all(&f.origin).unwrap();
+        let msg = refusal(f.go(CHECK, &SystemRunner).0);
+        assert!(
+            msg.contains("could not fetch") && msg.contains("nothing was changed"),
+            "{msg}"
+        );
+    }
+
+    #[test]
+    fn check_on_a_dirty_tree_warns_on_stderr_and_still_reports_what_is_behind() {
+        let f = Fixture::new();
+        f.publish("second");
+        std::fs::write(f.ws.join("README"), "edited\n").unwrap();
+        let (verdict, out, err) = f.go(CHECK, &SystemRunner);
+        assert_eq!(
+            verdict.unwrap(),
+            Verdict::Behind,
+            "a dirty tree is not an error here"
+        );
+        assert!(
+            err.contains("README") && err.contains("local changes"),
+            "{err}"
+        );
+        assert!(out.contains("second"), "{out}");
+    }
+
+    #[test]
+    fn check_caps_a_long_list_and_still_prints_the_true_count() {
+        let f = Fixture::new();
+        for i in 0..(LOG_CAP + 5) {
+            f.publish(&format!("change {i}"));
+        }
+        let (verdict, out, _) = f.go(CHECK, &SystemRunner);
+        assert_eq!(verdict.unwrap(), Verdict::Behind);
+        assert!(
+            out.contains(&format!("{} new commits", LOG_CAP + 5)),
+            "{out}"
+        );
+        assert!(out.contains("and 5 more"), "{out}");
+        assert_eq!(out.matches("change ").count(), LOG_CAP);
+    }
+
+    #[test]
+    fn dry_run_prints_every_command_and_runs_nothing_that_changes_anything() {
+        let f = Fixture::new();
+        f.publish("second");
+        let before = f.head();
+        let run = Recording::new();
+        let opts = Opts {
+            check: false,
+            dry_run: true,
+        };
+        let (verdict, out, _) = f.go(opts, &run);
+        assert_eq!(verdict.unwrap(), Verdict::Planned);
+        for needle in [
+            " fetch",
+            "log --oneline",
+            "pull --ff-only",
+            "install.sh --upgrade --prefix",
+        ] {
+            assert!(
+                out.contains(needle),
+                "{needle} missing from the plan:\n{out}"
+            );
+        }
+        for mutating in [" fetch", " pull", "install.sh", "cargo"] {
+            assert!(
+                !run.ran(mutating),
+                "dry run ran {mutating}: {:?}",
+                run.calls.borrow()
+            );
+        }
+        assert_eq!(f.head(), before);
+        assert!(!f.ws.join("install-calls").exists());
+        let tracking = sh(&f.ws, "git", &["rev-parse", "origin/main"]);
+        assert_eq!(tracking, before, "nothing was fetched");
+    }
+
+    #[test]
+    fn an_upgrade_takes_the_commits_rebuilds_through_install_sh_and_says_config_is_untouched() {
+        let f = Fixture::new();
+        f.publish("add the thing");
+        let old = f.head();
+        let (verdict, out, _) = f.go(UPGRADE, &SystemRunner);
+        assert_eq!(verdict.unwrap(), Verdict::Upgraded, "{out}");
+        assert!(
+            out.contains("1 new commit") && out.contains("add the thing"),
+            "{out}"
+        );
+        assert_eq!(
+            out.matches("Config and sessions are not touched").count(),
+            1,
+            "{out}"
+        );
+        assert_ne!(f.head(), old, "the checkout moved");
+        let calls = std::fs::read_to_string(f.ws.join("install-calls")).unwrap();
+        assert_eq!(calls.lines().count(), 1, "{calls}");
+        assert!(
+            calls.contains(&format!("--upgrade --prefix {}", f.prefix.display())),
+            "{calls}"
+        );
+        assert!(
+            !calls.contains("--no-build"),
+            "--no-build would install the OLD build: {calls}"
+        );
+    }
+
+    #[test]
+    fn a_second_upgrade_has_nothing_to_do() {
+        let f = Fixture::new();
+        f.publish("add the thing");
+        assert_eq!(f.go(UPGRADE, &SystemRunner).0.unwrap(), Verdict::Upgraded);
+        // install.sh would have recorded the new commit; the stub does not, so do it here.
+        f.write_marker("source", Some(&f.head()), None);
+        let (verdict, out, _) = f.go(UPGRADE, &SystemRunner);
+        assert_eq!(verdict.unwrap(), Verdict::Current);
+        assert!(out.contains("already up to date"), "{out}");
+        let calls = std::fs::read_to_string(f.ws.join("install-calls")).unwrap();
+        assert_eq!(calls.lines().count(), 1, "no second rebuild: {calls}");
+    }
+
+    #[test]
+    fn a_debug_install_is_rebuilt_as_a_debug_install() {
+        let f = Fixture::new();
+        f.write_marker("source", Some(&f.head()), Some("debug"));
+        f.publish("x");
+        assert_eq!(f.go(UPGRADE, &SystemRunner).0.unwrap(), Verdict::Upgraded);
+        let calls = std::fs::read_to_string(f.ws.join("install-calls")).unwrap();
+        assert!(calls.contains("--debug"), "{calls}");
+    }
+
+    #[test]
+    fn a_failed_build_is_reported_and_the_next_upgrade_rebuilds_even_though_the_checkout_is_current(
+    ) {
+        let f = Fixture::new();
+        f.publish("breaks the build");
+        std::fs::write(f.ws.join("fail-build"), "").unwrap();
+        let msg = refusal(f.go(UPGRADE, &SystemRunner).0);
+        assert!(
+            msg.contains("still the old ones") && msg.contains("run `eclipse upgrade` again"),
+            "{msg}"
+        );
+
+        // The marker still names the old commit, so the checkout being current is not "done".
+        std::fs::remove_file(f.ws.join("fail-build")).unwrap();
+        let (verdict, out, _) = f.go(UPGRADE, &SystemRunner);
+        assert_eq!(verdict.unwrap(), Verdict::Upgraded, "{out}");
+        assert!(out.contains("installed build"), "{out}");
+        assert!(f.ws.join("install-calls").exists());
+    }
+
+    #[test]
+    fn a_checkout_that_cannot_fast_forward_is_refused_without_merging() {
+        let f = Fixture::new();
+        sh(
+            &f.ws,
+            "git",
+            &["commit", "-q", "--allow-empty", "-m", "mine"],
+        );
+        f.write_marker("source", Some(&f.head()), None);
+        f.publish("theirs");
+        let mine = f.head();
+        let msg = refusal(f.go(UPGRADE, &SystemRunner).0);
+        assert!(msg.contains("will not merge or rebase"), "{msg}");
+        assert_eq!(f.head(), mine, "the checkout is where it was");
+        assert!(!f.ws.join("install-calls").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_upgrade_inside_a_run_is_refused_and_names_the_session() {
+        use std::os::unix::io::AsRawFd;
+        let f = Fixture::new();
+        f.publish("second");
+        let sessions = f.state.join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let lock = std::fs::File::create(sessions.join("busy-1.lock")).unwrap();
+        // SAFETY: `lock` owns a valid descriptor; this is the lock a real run takes.
+        assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX) }, 0);
+
+        let run = Recording::new();
+        let msg = refusal(f.go(UPGRADE, &run).0);
+        assert!(
+            msg.contains("a run is in progress") && msg.contains("busy-1"),
+            "{msg}"
+        );
+        assert!(!run.ran(" fetch") && !run.ran("install.sh"));
+
+        // `--check` only reads, so a run in progress does not stop it.
+        assert_eq!(f.go(CHECK, &SystemRunner).0.unwrap(), Verdict::Behind);
+        drop(lock);
+    }
+
+    #[test]
+    fn profiles_sessions_are_searched_for_runs_too() {
+        let state = Path::new("/s");
+        let dirs = session_dirs(state, Some(PathBuf::from("/s/sessions")));
+        assert_eq!(dirs, [PathBuf::from("/s/sessions")], "no duplicates");
+        let _serial = crate::repl::serial();
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("profiles/work")).unwrap();
+        let dirs = session_dirs(tmp.path(), None);
+        assert!(
+            dirs.contains(&tmp.path().join("profiles/work/sessions")),
+            "{dirs:?}"
+        );
+        assert!(dirs.contains(&tmp.path().join("sessions")), "{dirs:?}");
+    }
+}

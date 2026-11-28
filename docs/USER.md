@@ -83,6 +83,84 @@ it can be scripted. Paths it manages:
 `<prefix>/bin/eclipse`, `<prefix>/bin/eclipse-web`, `$XDG_CONFIG_HOME/eclipse`,
 `$XDG_STATE_HOME/eclipse`.
 
+### Upgrading
+
+`install.sh` also records the install in `<state>/install.json` (`$XDG_STATE_HOME/eclipse`,
+default `~/.local/state/eclipse`): the channel (`source`), the prefix, the checkout it was
+built from (`workspace`) and its commit, when it was installed, and whether it was a release or
+debug build. `--uninstall` removes it with the binaries. That file is how `eclipse upgrade`
+knows what it is upgrading; an install made before this existed has none, so run `install.sh`
+once more (with `--prefix` if you used one) and the file is written.
+
+```sh
+eclipse upgrade              # fetch, show what is new, pull, rebuild, reinstall
+eclipse upgrade --dry-run    # print every command it would run; change nothing
+eclipse upgrade --check      # report only; for scripts and cron
+```
+
+`eclipse upgrade` works in the checkout the marker names, in this order:
+
+1. It refuses a **dirty tree**, naming the modified files, *before* it fetches anything. It
+   never stashes, never resets, never checks out over your edits. (Untracked files do not count:
+   git itself refuses to overwrite one.)
+2. It refuses to run **while a run is in progress**: if any session in this install's state
+   (the default profile or a named one) is held by a live `eclipse` process it says which
+   session and which pid. Replacing the binary mid-turn is a way to lose a session.
+3. It runs `git fetch`, prints how many commits are new and the first 20 of them
+   (`git log --oneline HEAD..@{u}`; twenty fits a screen, and the true count is always printed
+   so a cap never hides how far behind you are), then `git pull --ff-only`. A checkout that has
+   diverged from its upstream is refused with git's reason; it is never merged or rebased.
+4. It runs `install.sh --upgrade --prefix <the recorded prefix>`, which rebuilds with the
+   locked dependencies and only then replaces the binaries. If the build fails the old
+   binaries stay in place, and running `eclipse upgrade` again rebuilds (an install that does
+   not match its checkout counts as behind).
+
+Your config and sessions are never touched — the command says so once, and `--upgrade` tells
+`install.sh` not to create or change anything under the config directory. A running `eclipse`
+or `eclipse-web` keeps the old version until restarted.
+
+It stops, and says why, when: the marker is missing (the message names the path it looked
+for); the marker's prefix has no `eclipse` in it (it will not install somewhere new); the
+checkout is gone; the checkout has no upstream; or the marker says `release`. **Release
+installs cannot be upgraded yet:** they need tagged releases, which do not exist, so only the
+source channel works.
+
+`eclipse upgrade --check` changes nothing and, on the happy path, prints one line:
+
+| exit | meaning |
+|---|---|
+| `0` | current: one line on stdout |
+| `1` | behind: the commits an upgrade would take, on stdout |
+| `2` | could not find out: no marker, a remote that cannot be reached, a broken checkout — a sentence on stderr |
+
+A dirty tree is **not** an error here: a warning naming the files goes to stderr and the
+report of what is behind still follows.
+
+### The update notice
+
+`eclipse run` and the interactive front door print one line, at most once per new commit,
+when a newer commit exists upstream:
+
+```
+a newer eclipse is available (a1b2c3d, installed 9f8e7d6): run `eclipse upgrade` — this notice is `[update] check`, set it to "off" to stop it
+```
+
+**This is the only outbound request Eclipse makes that is not a model call or something you
+asked for** (`fetch`, a plugin you installed, `eclipse upgrade`). It is one unauthenticated `GET`
+for the latest commit of the public repository (`api.github.com`), with a 2 second timeout, at
+most once per `[update] check` period — `"daily"` (the default) or `"weekly"`. It carries no
+identifier and no configuration — only the `User-Agent: eclipse/<version>` GitHub requires —
+and, as with any request, the server sees your address.
+The answer and the time of the check are kept in `<state>/update.json`. A failure is silent
+and never delays or blocks a run, and it is not retried until the period is up. The line you
+see comes from the previous run's answer, so the first run after a check prints nothing.
+
+To turn it off, set `check = "off"` under `[update]` in `config.toml`; nothing is requested
+then. It also stays quiet without an `install.json` or when the install has no commit (a
+tarball), because there is nothing to compare. `[update] remote = "https://…"` points the
+check at another URL that answers with a commit id (a bare 40-hex body, or JSON with a `sha`)
+— a mirror or a fork. Because you named it, it may be a host on your network.
+
 ## Prerequisites and building
 
 - A Rust toolchain with `cargo`. The workspace declares `rust-version = 1.75` and
@@ -344,6 +422,10 @@ enabled = []                  # allowlist; nothing loads unless named here
 host = "127.0.0.1"
 port = 8787
 auth_token = "<64 hex>"       # written by `config init`
+
+[update]
+check = "daily"              # "daily" | "weekly" | "off": the only non-model request; see Upgrading
+# remote = "https://…"       # optional: where to ask for the latest commit
 ```
 
 Under `[provider]` there are also `profile` (wire dialect: `openai` or `llamacpp`, default
@@ -1629,6 +1711,9 @@ redirects to `/`; a wrong token returns the form with HTTP 401. `POST /logout` c
 - **Token counts are estimates** (chars ÷ 4). A tight `context_budget_tokens` may
   still overflow the provider's real limit, or trim more than necessary.
 - **Memory is per session and model-written.** No long-term, cross-session memory.
+- **One request that is not yours.** The update notice (see
+  [Upgrading](#the-update-notice)) asks GitHub for the latest commit once a day unless
+  `[update] check = "off"`. Nothing else is sent that is not a model call or a request you made.
 - **Provider support.** OpenAI-compatible chat completions only. Retries cover HTTP
   429 and 5xx only; network errors and other 4xx fail immediately, and a stream that
   breaks mid-reply is reported as an error, not resumed.

@@ -161,19 +161,20 @@ pub fn save_history(editor: &mut DefaultEditor, path: &Path) -> rustyline::Resul
     Ok(())
 }
 
+/// rustyline editors manage terminal file descriptors; creating them from several
+/// test threads at once was observed to produce spurious EACCES errors in the
+/// sandboxed test environment, so tests that build one run one at a time. The same
+/// window breaks any test that creates directories (the process umask is briefly
+/// restrictive), so those take this lock too.
+#[cfg(test)]
+pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
+    static EDITOR_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    EDITOR_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, MutexGuard};
-
-    /// rustyline editors manage terminal file descriptors; creating them from several
-    /// test threads at once was observed to produce spurious EACCES errors in the
-    /// sandboxed test environment, so tests that build one run one at a time.
-    static EDITOR_LOCK: Mutex<()> = Mutex::new(());
-
-    fn serial() -> MutexGuard<'static, ()> {
-        EDITOR_LOCK.lock().unwrap_or_else(|e| e.into_inner())
-    }
 
     #[test]
     fn history_path_is_under_the_given_state_dir() {

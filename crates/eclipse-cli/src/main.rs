@@ -6,6 +6,7 @@ mod skills_cli;
 mod status;
 mod tui;
 mod ui;
+mod upgrade;
 
 mod approve;
 
@@ -124,6 +125,17 @@ enum Cmd {
     Tools {
         #[command(subcommand)]
         action: ToolsCmd,
+    },
+    /// Update a source install from its checkout and reinstall it. Config and sessions are
+    /// not touched
+    Upgrade {
+        /// Only report: exit 0 when current, 1 when behind (printing the commits an upgrade
+        /// would take), 2 on error
+        #[arg(long, conflicts_with = "dry_run")]
+        check: bool,
+        /// Print every command an upgrade would run; run none that changes anything
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -966,6 +978,52 @@ fn newest_session(cfg: &Config) -> Result<String> {
     Ok(sessions.remove(0).id)
 }
 
+/// `eclipse upgrade [--check|--dry-run]`: find the install record and hand over to
+/// [`upgrade::run`]. A config that does not parse must not stop the tool that fixes installs,
+/// so it only widens where runs are looked for, and is ignored when it fails.
+fn run_upgrade(cli: &Cli, opts: upgrade::Opts) -> Result<upgrade::Verdict> {
+    use eclipse_core::update::InstallMarker;
+    let marker = InstallMarker::path(&process_env)
+        .context("cannot find the install record: HOME is not set")?;
+    let state = config::state_dir(&process_env)
+        .context("cannot find the state directory: HOME is not set")?;
+    let configured = load_config(cli)
+        .ok()
+        .and_then(|c| c.sessions_dir(&process_env).ok());
+    let setup = upgrade::Setup {
+        marker,
+        session_dirs: upgrade::session_dirs(&state, configured),
+    };
+    let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
+    let verdict = upgrade::run(
+        &opts,
+        &setup,
+        &upgrade::SystemRunner,
+        &mut upgrade::Term {
+            out: &mut out,
+            err: &mut err,
+            style: Style::for_stdout(),
+            err_style: Style::for_stderr(),
+        },
+    );
+    let _ = out.flush();
+    verdict
+}
+
+/// The update notice for a front door. With `print`, the one line it has (if any) goes to
+/// stderr — stdout stays the reply; the full-screen interface passes `false` and shows the line
+/// itself. The check comes back so the caller can let its refresh land before the process exits.
+fn start_update_notice(cfg: &Config, print: bool) -> eclipse_core::update::Check {
+    let check = eclipse_core::update::Check::start(&process_env, &cfg.update);
+    if let (true, Some(line)) = (print, &check.notice) {
+        eprintln!(
+            "{}",
+            Style::for_stderr().with_color_pref(cfg.cli.color).dim(line)
+        );
+    }
+    check
+}
+
 async fn real_main() -> Result<()> {
     let mut cli = Cli::parse();
     let style = Style::for_stdout();
@@ -976,6 +1034,22 @@ async fn real_main() -> Result<()> {
     }
     let cli = cli;
     match &cli.command {
+        Some(Cmd::Upgrade { check, dry_run }) => {
+            let opts = upgrade::Opts {
+                check: *check,
+                dry_run: *dry_run,
+            };
+            match run_upgrade(&cli, opts) {
+                Ok(upgrade::Verdict::Behind) => std::process::exit(1),
+                Ok(_) => {}
+                // A cron job has to tell "behind" from "could not find out".
+                Err(e) if *check => {
+                    eprintln!("{} {e:#}", Style::for_stderr().red("error:"));
+                    std::process::exit(2);
+                }
+                Err(e) => return Err(e),
+            }
+        }
         Some(Cmd::Plugins { action }) => match action {
             PluginsCmd::List => {
                 let cfg = load_config(&cli)?;
@@ -1493,6 +1567,7 @@ async fn real_main() -> Result<()> {
                 bail!("--max-iterations must be at least 1: a run allowed no request is not a run");
             }
             let cfg = load_config(&cli)?;
+            let update_check = start_update_notice(&cfg, true);
             let agent = Agent::from_config(&cfg)?;
             // The flag is applied to the agent, not passed around beside it, so the panel and
             // `/status` report the budget the run actually used.
@@ -1554,6 +1629,7 @@ async fn real_main() -> Result<()> {
                     }
                 }
             }
+            update_check.finish().await;
         }
         None => {
             let mut cfg = load_config(&cli)?;
@@ -1586,6 +1662,7 @@ async fn real_main() -> Result<()> {
             // `--plain` gets the REPL, which is also what every test drives.
             let tui_ok =
                 !cli.plain && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+            let update_check = start_update_notice(&cfg, !tui_ok);
             if tui_ok {
                 let mut status = build_status(&agent, &cfg);
                 status.session = cli.session.clone();
@@ -1619,6 +1696,7 @@ async fn real_main() -> Result<()> {
                     profile: cfg.profile.clone(),
                     session: cli.session.clone(),
                     yes: allow_all(cli.yes, &cfg),
+                    notice: update_check.notice.clone(),
                 };
                 tokio::task::block_in_place(|| tui::run(handle, agent, setup))?;
             } else {
@@ -1631,6 +1709,7 @@ async fn real_main() -> Result<()> {
                 )
                 .await?;
             }
+            update_check.finish().await;
         }
     }
     Ok(())

@@ -8,6 +8,24 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Added
 
+- **Upgrading a source install (M18).** `install.sh` now records `<state>/install.json` (channel,
+  prefix, the checkout it was built from, its commit or `null`, the time, the build profile) and
+  `--uninstall` removes it. `eclipse upgrade` fetches the recorded checkout, lists what is new
+  (count plus the first 20), refuses a dirty tree naming the files, refuses to run while a
+  session is held by a live run, then `git pull --ff-only` and rebuilds and reinstalls through
+  `install.sh --upgrade` (a new flag: build, replace the binaries, rewrite the marker, touch no
+  config). `--dry-run` prints every command and runs none that changes anything; `--check` exits
+  0 current / 1 behind (listing the commits) / 2 error, and prints one line when current. Config
+  and sessions are never touched. Release-channel installs are refused with the reason: tagged
+  releases do not exist yet.
+- **The update notice.** `[update] check = "daily" | "weekly" | "off"` (default `daily`) and an
+  optional `[update] remote`. At most once per period, one unauthenticated 2 s `GET` for the
+  latest commit of the public repository; the answer is cached in `<state>/update.json`, a
+  failure is silent, and the notice is one line, printed once per commit, saying how to upgrade.
+  It is the only request the tool makes that is not a model call or yours, and `check = "off"`
+  stops it. The request goes through the new `eclipse_core::http::get`, which `fetch` now uses
+  too, so there is one place that talks to the network.
+
 - **Model routes (M12, slice 1).** `[[provider.route]]` entries are full provider settings with
   a name, `[provider]` is the route `default`, and `[provider] fallback = [...]` orders them.
   `--route` / `ECLIPSE_ROUTE` pin one; unknown names, duplicates, empty names, routes without
