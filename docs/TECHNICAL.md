@@ -191,13 +191,29 @@ Derived paths: state dir `$XDG_STATE_HOME/eclipse` or `~/.local/state/eclipse`; 
 non-empty `base_url` and `model` and is called when building an `Agent`; the endpoint is
 `<base_url minus trailing "/">/chat/completions`.
 
+`[cli]` and `[web]` are the two sections that change how the program behaves rather than
+what it talks to. Each field has exactly one consumer, and the consumer owns the decision:
+`cli.color` is applied in `Style::with_color_pref` (`Some(false)` never colours, `Some(true)`
+colours only where the stream is a terminal, `None` keeps detection), `cli.markdown` defaults
+to *the resolved colour* rather than to a constant — in a pipe you want the `**` you typed;
+`cli.approval = "auto"` and `--yes` both funnel through `main::allow_all`, so a written-down
+decision and a typed one cannot disagree; `cli.history_size` is the rustyline cap, with
+anything under 1 read as 1 (rustyline rejects 0, and nobody means "no history");
+`web.session_ttl_hours` feeds one `Duration` used by both the cookie's `Max-Age` and the
+server-side expiry — split them and the browser keeps a session the server has forgotten;
+`web.default_profile` is resolved by loading the config *again* with that profile named, so
+the overlay, session directories and plugin set are what a `--profile` run would produce.
+`0` for the TTL means "unset" (the default, 12h), not "expire at once", and the value is
+clamped to a year because logins live in memory and cannot outlive the process anyway.
+
 Defaults: `provider.timeout_secs = 120`, `stream = true`, `max_retries = 3`,
 `retry_base_delay_ms = 2000`, `context_budget_tokens = 0`, `context_summarize = true`;
 `agent.max_iterations = 10`; tools `read_file = allow`, `write_file/shell/fetch = ask`,
 `shell_timeout_secs = 30`, `fetch_timeout_secs = 20`, `fetch_html = text`,
 `max_output_bytes = 32768`, `shell_allowlist = []`; `sessions.retention_keep_days = 0`,
 `retention_keep_count = 0`, `auto_prune = false`, `lock_wait_secs = 30`; `web.host =
-127.0.0.1`, `web.port = 8787`.
+127.0.0.1`, `web.port = 8787`, `web.session_ttl_hours = 12`; `cli.color = None`,
+`cli.markdown = None`, `cli.approval = ask`, `cli.history_size = 1000`.
 
 ## Provider: requests, retry/backoff, SSE streaming
 

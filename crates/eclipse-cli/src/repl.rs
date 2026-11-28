@@ -13,6 +13,9 @@ use rustyline::{Config, DefaultEditor};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
+/// How many entries the history keeps when `[cli] history_size` says nothing. Also what the
+/// tests use, so the cap has a single documented value.
+#[cfg_attr(not(test), allow(dead_code))]
 pub const MAX_HISTORY: usize = 1000;
 
 /// `<state>/history`. The state directory comes from the config, so a profile keeps its
@@ -43,9 +46,9 @@ pub struct Editing {
 
 impl LineReader {
     /// Interactive editing when both stdin and stdout are terminals, else plain reads.
-    pub fn detect(history: Option<PathBuf>) -> LineReader {
+    pub fn detect(history: Option<PathBuf>, history_size: usize) -> LineReader {
         if std::io::stdin().is_terminal() && std::io::stdout().is_terminal() {
-            match Editing::new(history) {
+            match Editing::new(history, history_size) {
                 Ok(e) => return LineReader::Editing(Box::new(e)),
                 Err(e) => eprintln!("warning: line editing unavailable ({e}); using plain input"),
             }
@@ -88,9 +91,11 @@ impl LineReader {
 }
 
 impl Editing {
-    pub fn new(path: Option<PathBuf>) -> Result<Self, ReadlineError> {
+    pub fn new(path: Option<PathBuf>, max_history: usize) -> Result<Self, ReadlineError> {
         let config = Config::builder()
-            .max_history_size(MAX_HISTORY)?
+            // rustyline rejects 0, and a history of nothing is never what someone means by
+            // a small number, so anything under 1 falls back to the default.
+            .max_history_size(max_history.max(1))?
             .history_ignore_dups(true)?
             .auto_add_history(false)
             .build();
@@ -184,7 +189,7 @@ mod tests {
         let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state/eclipse/history");
-        let mut first = Editing::new(Some(path.clone())).unwrap();
+        let mut first = Editing::new(Some(path.clone()), MAX_HISTORY).unwrap();
         assert!(
             first.entries().is_empty(),
             "a missing file is an empty history"
@@ -196,7 +201,7 @@ mod tests {
         assert_eq!(first.entries(), ["hello", "/help", "two  words", "hello"]);
         assert!(path.exists());
 
-        let second = Editing::new(Some(path.clone())).unwrap();
+        let second = Editing::new(Some(path.clone()), MAX_HISTORY).unwrap();
         assert_eq!(second.entries(), first.entries());
 
         #[cfg(unix)]
@@ -207,16 +212,31 @@ mod tests {
     }
 
     #[test]
+    fn a_configured_history_size_is_what_gets_kept() {
+        let _serial = serial();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history");
+        let mut e = Editing::new(Some(path.clone()), 3).unwrap();
+        for i in 0..10 {
+            e.remember(&format!("line {i}"));
+        }
+        assert_eq!(e.entries().len(), 3);
+        // Zero is never what someone means: rustyline rejects it and a history of nothing is
+        // useless, so it falls back to one entry rather than failing to start.
+        assert!(Editing::new(None, 0).is_ok());
+    }
+
+    #[test]
     fn history_is_capped_and_multiline_entries_survive() {
         let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history");
-        let mut e = Editing::new(Some(path.clone())).unwrap();
+        let mut e = Editing::new(Some(path.clone()), MAX_HISTORY).unwrap();
         for i in 0..MAX_HISTORY + 5 {
             e.editor.add_history_entry(format!("line {i}")).unwrap();
         }
         e.remember("a\nb");
-        let reloaded = Editing::new(Some(path)).unwrap().entries();
+        let reloaded = Editing::new(Some(path), MAX_HISTORY).unwrap().entries();
         assert_eq!(reloaded.len(), MAX_HISTORY);
         assert_eq!(reloaded.last().unwrap(), "a\nb");
         assert_eq!(reloaded[0], "line 6");
@@ -228,7 +248,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history");
         std::fs::write(&path, [0xff, 0xfe, 0x00, b'\n']).unwrap();
-        let e = Editing::new(Some(path)).unwrap();
+        let e = Editing::new(Some(path), MAX_HISTORY).unwrap();
         assert!(e.entries().len() <= 1);
     }
 }

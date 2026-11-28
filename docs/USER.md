@@ -145,6 +145,28 @@ If `base_url` or `model` is missing, commands that talk to the model fail with
 
 ## Configuration
 
+### Terminal and dashboard settings
+
+```toml
+[cli]
+# color = true        # unset: colour on a terminal, none when piped
+# markdown = true     # unset: follows colour, so piped output keeps its `**`
+approval = "ask"      # "auto" never prompts, exactly like always passing --yes
+history_size = 1000   # arrow-up entries the REPL keeps
+
+[web]
+# session_ttl_hours = 12   # how long a browser stays signed in; 0 means the default
+# default_profile = "work" # which profile the dashboard serves when none is named
+```
+
+`approval = "auto"` is the `--yes` flag written down, so it is worth being deliberate about:
+it means a tool whose policy is `ask` runs without showing you what it is about to do. With
+`ask` and no terminal to prompt on (a script, a pipe), the call is **refused** rather than
+allowed — nobody was there to say yes.
+
+`default_profile` applies to the dashboard only. `--profile` and `ECLIPSE_PROFILE` still win,
+and the CLI keeps using the `default` profile unless you name one.
+
 ### Secrets live in `.env`
 
 `config init` writes two files next to each other, both `0600`:

@@ -28,8 +28,8 @@ const LOGIN_HTML: &str = include_str!("login.html");
 
 const SESSION_COOKIE: &str = "eclipse_session";
 
-/// How long a login lasts, and how many logins are remembered at once.
-const LOGIN_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+/// How many logins are remembered at once; the oldest is dropped to make room. The default
+/// login lifetime lives in `eclipse_core::config` so the server and the docs cannot drift.
 const MAX_LOGINS: usize = 32;
 
 /// Agent runs allowed in flight at once; further chat requests get HTTP 429.
@@ -174,12 +174,21 @@ impl Approver for WebApprover {
 
 /// Logged-in browsers. The cookie carries a random id minted at login, never the
 /// token itself; ids live in memory only, so a restart logs everyone out.
-#[derive(Default)]
 struct Logins {
     sessions: Mutex<HashMap<String, Instant>>,
+    /// How long a login lasts. Carried here rather than read from the constant at each use,
+    /// so `[web] session_ttl_hours` is one decision made once.
+    ttl: Duration,
 }
 
 impl Logins {
+    fn new(ttl: Duration) -> Self {
+        Self {
+            sessions: Mutex::default(),
+            ttl,
+        }
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Instant>> {
         self.sessions.lock().unwrap_or_else(|e| e.into_inner())
     }
@@ -196,7 +205,7 @@ impl Logins {
                 .map(|(k, _)| k.clone())?;
             map.remove(&oldest);
         }
-        map.insert(id.clone(), now + LOGIN_TTL);
+        map.insert(id.clone(), now + self.ttl);
         Some(id)
     }
 
@@ -230,6 +239,9 @@ pub struct AppState {
     cancels: Mutex<HashMap<String, Cancel>>,
     approval_timeout: Duration,
     auth_token: String,
+    /// How long a login lasts. The cookie's max-age and the server-side expiry must agree,
+    /// or the browser holds a cookie the server has already forgotten.
+    login_ttl: Duration,
     logins: Logins,
 }
 
@@ -240,6 +252,7 @@ impl AppState {
         model: String,
         config_error: Option<String>,
         auth_token: String,
+        login_ttl: Duration,
     ) -> Self {
         Self {
             agent,
@@ -251,7 +264,8 @@ impl AppState {
             cancels: Mutex::default(),
             approval_timeout: APPROVAL_TIMEOUT,
             auth_token,
-            logins: Logins::default(),
+            login_ttl,
+            logins: Logins::new(login_ttl),
         }
     }
 
@@ -260,7 +274,7 @@ impl AppState {
     fn with_login(self, id: &str) -> Self {
         self.logins
             .lock()
-            .insert(id.to_string(), Instant::now() + LOGIN_TTL);
+            .insert(id.to_string(), Instant::now() + self.login_ttl);
         self
     }
 
@@ -358,7 +372,7 @@ async fn login(State(st): State<Shared>, Form(form): Form<LoginForm>) -> Respons
         return (StatusCode::UNAUTHORIZED, login_html("Wrong token.")).into_response();
     }
     match st.logins.create() {
-        Some(id) => redirect_home(Some(session_cookie(&id, LOGIN_TTL.as_secs()))),
+        Some(id) => redirect_home(Some(session_cookie(&id, st.login_ttl.as_secs()))),
         None => error(StatusCode::INTERNAL_SERVER_ERROR, "cannot create a session").into_response(),
     }
 }
@@ -899,7 +913,17 @@ mod tests {
         model: &str,
         config_error: Option<String>,
     ) -> AppState {
-        AppState::new(agent, store, model.into(), config_error, TOKEN.into()).with_login(LOGIN_ID)
+        AppState::new(
+            agent,
+            store,
+            model.into(),
+            config_error,
+            TOKEN.into(),
+            std::time::Duration::from_secs(
+                eclipse_core::config::DEFAULT_SESSION_TTL_HOURS * 60 * 60,
+            ),
+        )
+        .with_login(LOGIN_ID)
     }
 
     fn state(dir: &std::path::Path, configured: bool) -> Shared {
@@ -1135,9 +1159,39 @@ mod tests {
         assert!(r.headers().get(header::SET_COOKIE).is_none());
     }
 
+    /// The cookie's lifetime and the server's expiry are one number: if the cookie outlives
+    /// the login, the browser keeps handing over a session the server has forgotten.
+    #[tokio::test]
+    async fn the_login_cookie_lives_as_long_as_the_configured_ttl() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let st = AppState::new(
+            None,
+            store,
+            "m".into(),
+            None,
+            TOKEN.into(),
+            Duration::from_secs(3600),
+        );
+        let req = login_req(TOKEN);
+        let r = router(Arc::new(st)).oneshot(req).await.unwrap();
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        let cookie = r
+            .headers()
+            .get(header::SET_COOKIE)
+            .expect("a login sets a cookie")
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(cookie.contains("Max-Age=3600"), "{cookie}");
+        assert!(cookie.contains("HttpOnly"), "{cookie}");
+    }
+
     #[test]
     fn login_ids_expire_and_are_capped() {
-        let logins = Logins::default();
+        let logins = Logins::new(Duration::from_secs(
+            eclipse_core::config::DEFAULT_SESSION_TTL_HOURS * 60 * 60,
+        ));
         let first = logins.create().unwrap();
         assert!(logins.is_valid(&first));
         for _ in 0..MAX_LOGINS + 5 {

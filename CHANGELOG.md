@@ -26,6 +26,20 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   quotes literal, double quotes honouring `\"` and `\\`, BOM and CRLF tolerated, invalid
   UTF-8 refused with the path, and no interpolation or command substitution inside the file.
 
+### Added
+
+- `[cli]`: `color`, `markdown`, `approval` (`"ask"`/`"auto"`) and `history_size`. `approval =
+  "auto"` is the `--yes` flag written down; both reach the runtime through one function, so a
+  setting and a flag cannot disagree. `color`/`markdown` default to *deciding from the
+  stream*: colour on a terminal, markdown only where colour is, so piped output keeps the
+  `**` and `` ` `` you wrote instead of silently dropping them.
+- `[web]`: `session_ttl_hours` (one number behind both the cookie's lifetime and the
+  server-side expiry; `0` means the default) and `default_profile` (which profile the
+  dashboard serves when none is named, resolved by reloading so a `--profile` run and the
+  dashboard see identical config).
+- With an `ask` policy and no terminal to prompt on, a tool call is refused rather than
+  allowed: a script gets a refusal, not a silent yes.
+
 ### Changed
 
 - `config init --force` replaces the config and **never** an existing `.env`: rewriting a

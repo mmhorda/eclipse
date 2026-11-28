@@ -63,13 +63,13 @@ Being built in slices, so a dead session loses minutes rather than a milestone:
 | `config init` writes `.env` (`0600`, generated token), never overwrites it; config refers to `${ECLIPSE_WEB_AUTH_TOKEN}` | me | done |
 | `config show`: the `.env` chain, redaction by key name (not a field list) | me | done |
 | docs (`USER.md`, `TECHNICAL.md`, this file) + CHANGELOG | me | done |
-| `[cli]` section (`color`, `history_size`, `approval`, `markdown`) and its consumers | — | **not started** |
-| `[web]` additions (`session_ttl_hours`, `default_profile`) and their consumers | — | **not started** |
+| `[cli]` section (`color`, `history_size`, `approval`, `markdown`) and its consumers | me | **done** — each field drives something real: `Style`, the rustyline cap, `allow_all`, the markdown printer |
+| `[web]` additions (`session_ttl_hours`, `default_profile`) and their consumers | me | **done** — the cookie and the server-side expiry share one number; `default_profile` is resolved by reloading, so overlay and paths match a `--profile` run |
 | `[user]` section | — | belongs with M2 (the user-model file) |
 
-Deliberately not shipped as commented-out keys in the starter config: a setting the code
-does not read is worse than a missing one, so `[cli]`/`[web]` fields arrive with their
-consumers, not before them.
+**M1 is done** except the `[user]` section, which lands with M2 because the file it points
+at is M2's deliverable. Everything in `[cli]` and `[web]` is read by the code — that was the
+rule that kept them out of the starter config until now.
 
 Rules for whoever picks this up: the parser is a pure function over text (no env mutation, no
 interpolation inside `.env` — that is deliberate, see the design below); precedence is

@@ -992,3 +992,154 @@ fn profiles_list_marks_the_current_one_and_counts_sessions() {
     assert!(out.contains("1 session(s)"), "{out}");
     assert!(out.contains("config overlay"), "{out}");
 }
+
+/// Serve a tool call and then a reply, handing back the request bodies the CLI sent. The
+/// second body is what the runtime sent after running (or refusing) the tool, which is how a
+/// test can see the tool's result without knowing the session format.
+fn serve_tool_then_reply(
+    tool: &str,
+    args: &str,
+    content: &str,
+) -> (String, mpsc::Receiver<String>, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (tx, rx) = mpsc::channel::<String>();
+    let tool = tool.to_string();
+    let args = args.to_string();
+    let content = content.to_string();
+    let handle = std::thread::spawn(move || {
+        for turn in 0..2 {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut chunk).unwrap();
+                if n == 0 {
+                    return;
+                }
+                req.extend_from_slice(&chunk[..n]);
+            }
+            let split = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            let head = String::from_utf8_lossy(&req[..split]).to_ascii_lowercase();
+            let want: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0);
+            let mut body = req[split..].to_vec();
+            while body.len() < want {
+                let n = s.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&chunk[..n]);
+            }
+            let _ = tx.send(String::from_utf8_lossy(&body).into_owned());
+
+            let reply = if turn == 0 {
+                serde_json::json!({"choices": [{
+                    "message": {"role": "assistant", "content": null, "tool_calls": [{
+                        "id": "c1", "type": "function",
+                        "function": {"name": tool, "arguments": args}
+                    }]},
+                    "finish_reason": "tool_calls"
+                }]})
+                .to_string()
+            } else {
+                serde_json::json!({"choices": [
+                    {"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}
+                ]})
+                .to_string()
+            };
+            write!(
+                s,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+        }
+    });
+    (base, rx, handle)
+}
+
+/// Run `run hi` against `base` with `config_toml`, stdin closed so nothing can be typed at an
+/// approval prompt.
+fn run_against(home: &std::path::Path, config_toml: &str, base: &str) -> Output {
+    let cfg = home.join("c.toml");
+    std::fs::write(&cfg, config_toml).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .args(["--config", cfg.to_str().unwrap(), "run", "hi"])
+        // The tool workspace is the working directory, so run inside the temp home and keep
+        // the test's files inside it: `read_file` refuses anything outside on purpose.
+        .current_dir(home)
+        .env_clear()
+        .env("HOME", home)
+        .env("TERM", "xterm-256color")
+        .env("ECLIPSE_BASE_URL", base)
+        .env("ECLIPSE_MODEL", "m")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+/// `[cli] approval = "auto"` is the `--yes` flag written down: a tool whose policy is `ask`
+/// runs instead of waiting for a prompt that a script can never answer.
+#[test]
+fn approval_auto_runs_a_tool_whose_policy_is_ask() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("a.txt"), "FILE-CONTENT-BY-NOX").unwrap();
+    let (base, bodies, server) = serve_tool_then_reply("read_file", "{\"path\":\"a.txt\"}", "done");
+    let out = run_against(
+        home.path(),
+        "[tools]\nread_file = \"ask\"\n[cli]\napproval = \"auto\"\n",
+        &base,
+    );
+    server.join().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let sent: Vec<String> = bodies.iter().collect();
+    assert_eq!(sent.len(), 2, "one tool call, one follow-up");
+    assert!(
+        sent[1].contains("FILE-CONTENT-BY-NOX"),
+        "the tool should have run; the model was sent: {}",
+        sent[1]
+    );
+}
+
+/// The same tool under the default `ask` policy, with no terminal to prompt on: it must be
+/// refused, not run because nobody was there to say no.
+#[test]
+fn approval_ask_refuses_when_there_is_no_one_to_ask() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("a.txt"), "FILE-CONTENT-BY-NOX").unwrap();
+    let (base, bodies, server) = serve_tool_then_reply("read_file", "{\"path\":\"a.txt\"}", "done");
+    let out = run_against(home.path(), "[tools]\nread_file = \"ask\"\n", &base);
+    server.join().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let sent: Vec<String> = bodies.iter().collect();
+    assert!(!sent[1].contains("FILE-CONTENT-BY-NOX"), "{}", sent[1]);
+    assert!(
+        sent[1].contains("declined to run"),
+        "expected a refusal, got: {}",
+        sent[1]
+    );
+}
+
+/// `[cli] markdown = true` overrides the pipe-based default: piped output is markdown unless
+/// the config says otherwise, and ANSI is what rendering markdown actually means here.
+#[test]
+fn markdown_can_be_forced_on_even_when_stdout_is_a_pipe() {
+    let (base, server) = serve_one_reply("**bold** word");
+    let home = tempfile::tempdir().unwrap();
+    let out = run_against(home.path(), "[cli]\nmarkdown = true\n", &base);
+    server.join().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = stdout(&out);
+    assert!(
+        text.contains("\u{1b}[1m"),
+        "expected bold ANSI, got {text:?}"
+    );
+    assert!(
+        !text.contains("**bold**"),
+        "markers should be rendered: {text:?}"
+    );
+}

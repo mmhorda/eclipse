@@ -49,6 +49,26 @@ fn bind_addr(host: &str, port: u16) -> Result<SocketAddr> {
 /// Shorter tokens are guessable; `config init` issues 64 hex characters.
 const MIN_TOKEN_LEN: usize = 16;
 
+/// A year. A login that outlives the process is pointless — sessions live in memory — and a
+/// typo like `session_ttl_hours = 999999` should not mint a cookie that never expires.
+const MAX_TTL_HOURS: u64 = 24 * 365;
+
+/// The config the dashboard serves: `[web] default_profile` decides which profile when the
+/// command line names none, resolved by loading again with it named so the overlay, session
+/// directories and plugins are exactly what a `--profile` run would get. An explicit
+/// `--profile`/`ECLIPSE_PROFILE` always wins.
+fn dashboard_config(
+    path: Option<&std::path::Path>,
+    profile: Option<&str>,
+    env: eclipse_core::config::EnvFn<'_>,
+) -> Result<Config> {
+    let cfg = Config::load_with_profile(path, profile, env)?;
+    match (cfg.profile.as_deref(), cfg.web.default_profile.clone()) {
+        (None, Some(wanted)) => Ok(Config::load_with_profile(path, Some(&wanted), env)?),
+        _ => Ok(cfg),
+    }
+}
+
 fn auth_token(cfg: &Config) -> Result<String> {
     match cfg.web.auth_token.as_deref().map(str::trim) {
         Some(t) if t.len() >= MIN_TOKEN_LEN => Ok(t.to_string()),
@@ -67,12 +87,19 @@ fn auth_token(cfg: &Config) -> Result<String> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let cfg = Config::load_with_profile(
+    let cfg = dashboard_config(
         args.config.as_deref(),
         args.profile.as_deref(),
         &process_env,
     )?;
     let token = auth_token(&cfg)?;
+    // `0` means "unset" rather than "expire at once", which would be a dashboard nobody can
+    // stay signed in to.
+    let ttl_hours = match cfg.web.session_ttl_hours {
+        0 => eclipse_core::config::DEFAULT_SESSION_TTL_HOURS,
+        h => h.min(MAX_TTL_HOURS),
+    };
+    let login_ttl = std::time::Duration::from_secs(ttl_hours * 60 * 60);
     let addr = bind_addr(
         args.host.as_deref().unwrap_or(&cfg.web.host),
         args.port.unwrap_or(cfg.web.port),
@@ -97,6 +124,7 @@ async fn main() -> Result<()> {
         cfg.provider.model.clone(),
         config_error,
         token,
+        login_ttl,
     ));
 
     let listener = tokio::net::TcpListener::bind(addr)
@@ -117,6 +145,54 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A temp home whose base config names `default_profile = "work"`, with the overlay that
+    /// profile carries. Returns the config path and the env closure's input.
+    fn home_with_default_profile() -> (tempfile::TempDir, std::path::PathBuf) {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join(".config/eclipse");
+        std::fs::create_dir_all(dir.join("profiles/work")).unwrap();
+        let cfg = dir.join("config.toml");
+        std::fs::write(
+            &cfg,
+            "[provider]\nbase_url = \"http://x/v1\"\nmodel = \"base-model\"\n\
+             [web]\ndefault_profile = \"work\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("profiles/work/config.toml"),
+            "[provider]\nmodel = \"work-model\"\n",
+        )
+        .unwrap();
+        (home, cfg)
+    }
+
+    #[test]
+    fn default_profile_decides_when_the_command_line_names_none() {
+        let (home, cfg) = home_with_default_profile();
+        let env = |k: &str| match k {
+            "HOME" => Some(home.path().to_string_lossy().into_owned()),
+            _ => None,
+        };
+        let loaded = dashboard_config(Some(&cfg), None, &env).unwrap();
+        assert_eq!(loaded.profile.as_deref(), Some("work"));
+        assert_eq!(loaded.provider.model, "work-model", "the overlay applied");
+    }
+
+    #[test]
+    fn an_explicit_profile_beats_the_configured_default() {
+        let (home, cfg) = home_with_default_profile();
+        let env = |k: &str| match k {
+            "HOME" => Some(home.path().to_string_lossy().into_owned()),
+            _ => None,
+        };
+        let loaded = dashboard_config(Some(&cfg), Some("default"), &env).unwrap();
+        assert_eq!(loaded.profile.as_deref(), Some("default"));
+        assert_eq!(
+            loaded.provider.model, "base-model",
+            "no overlay was applied"
+        );
+    }
 
     #[test]
     fn only_loopback_binds_are_allowed() {

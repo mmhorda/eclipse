@@ -292,14 +292,25 @@ fn watch_for_interrupt(cancel: Cancel) -> tokio::task::JoinHandle<()> {
     })
 }
 
+/// Whether tools may run without asking. `--yes` is a flag you typed once; `[cli] approval =
+/// "auto"` is the same decision written down, so both end up here and neither silently wins.
+fn allow_all(cli_yes: bool, cfg: &Config) -> bool {
+    cli_yes || cfg.cli.approval == eclipse_core::config::Approval::Auto
+}
+
 async fn run_prompt(
     agent: &Agent,
+    cfg: &Config,
     session: Option<&str>,
     prompt: &str,
     yes: bool,
 ) -> Result<PromptOutcome> {
-    let err_style = Style::for_stderr();
-    let printer = EventPrinter::new(err_style).with_markdown(Style::for_stdout().color);
+    let err_style = Style::for_stderr().with_color_pref(cfg.cli.color);
+    let out_style = Style::for_stdout().with_color_pref(cfg.cli.color);
+    // Markdown is on by default only where colour is: in a pipe, `#` and `*` are the
+    // characters the reader wants, not italics that were silently dropped.
+    let printer =
+        EventPrinter::new(err_style).with_markdown(cfg.cli.markdown.unwrap_or(out_style.color));
     // Usage is data for the status line, not output: collect it, print nothing here.
     let samples = std::sync::Mutex::new(Vec::new());
     let sink = |e: AgentEvent| match e {
@@ -350,7 +361,7 @@ async fn repl(
     yes: bool,
     history: Option<PathBuf>,
 ) -> Result<()> {
-    let out = Style::for_stdout();
+    let out = Style::for_stdout().with_color_pref(cfg.cli.color);
     let mut status = build_status(&agent, cfg);
     status.session = session.clone();
     // The panel and the readout are for a person at a terminal; a pipe gets only the reply.
@@ -363,7 +374,7 @@ async fn repl(
         }
     );
     let _ = std::io::stdout().flush();
-    let mut reader = repl::LineReader::detect(repl::history_path(history));
+    let mut reader = repl::LineReader::detect(repl::history_path(history), cfg.cli.history_size);
     let plain_prompt = format!("{} ", out.cyan("you>"));
     loop {
         // Above the prompt, like a readout: rewritten each turn, never scrolled away mid-reply.
@@ -417,7 +428,7 @@ async fn repl(
         let id = session
             .get_or_insert_with(|| agent.store().new_id())
             .clone();
-        match run_prompt(&agent, Some(&id), line, yes).await {
+        match run_prompt(&agent, cfg, Some(&id), line, yes).await {
             Ok(PromptOutcome::Replied {
                 session: id,
                 samples,
@@ -872,7 +883,15 @@ async fn real_main() -> Result<()> {
             warn_about_plugins(&agent);
             startup_auto_prune(&cfg, session.as_deref());
             let started = std::time::Instant::now();
-            match run_prompt(&agent, session.as_deref(), &text, cli.yes).await? {
+            match run_prompt(
+                &agent,
+                &cfg,
+                session.as_deref(),
+                &text,
+                allow_all(cli.yes, &cfg),
+            )
+            .await?
+            {
                 PromptOutcome::Cancelled => {
                     eprintln!("{}", style.dim("[cancelled]"));
                     std::process::exit(130);
@@ -912,11 +931,18 @@ async fn real_main() -> Result<()> {
                     workspace: cfg.workspace_root(&process_env).display().to_string(),
                     profile: cfg.profile.clone(),
                     session: cli.session.clone(),
-                    yes: cli.yes,
+                    yes: allow_all(cli.yes, &cfg),
                 };
                 tokio::task::block_in_place(|| tui::run(handle, agent, setup))?;
             } else {
-                repl(agent, &cfg, cli.session.clone(), cli.yes, history).await?;
+                repl(
+                    agent,
+                    &cfg,
+                    cli.session.clone(),
+                    allow_all(cli.yes, &cfg),
+                    history,
+                )
+                .await?;
             }
         }
     }
@@ -946,6 +972,22 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn approval_auto_is_the_same_decision_as_the_yes_flag() {
+        let mut cfg = Config::default();
+        assert!(
+            !allow_all(false, &cfg),
+            "ask is the default and must prompt"
+        );
+        assert!(allow_all(true, &cfg), "--yes wins on its own");
+        cfg.cli.approval = eclipse_core::config::Approval::Auto;
+        assert!(
+            allow_all(false, &cfg),
+            "the setting does the same job as the flag"
+        );
+        assert!(allow_all(true, &cfg));
     }
 
     #[test]

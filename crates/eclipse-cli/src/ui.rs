@@ -29,6 +29,18 @@ impl Style {
         }
     }
 
+    /// Apply `[cli] color`. `Some(false)` never colours. `Some(true)` colours whenever the
+    /// stream is a terminal, overriding `NO_COLOR` — that variable is a default, and a
+    /// setting in your config is an instruction. `None` keeps the detected decision.
+    pub fn with_color_pref(mut self, pref: Option<bool>) -> Self {
+        match pref {
+            Some(false) => self.color = false,
+            Some(true) => self.color = self.tty,
+            None => {}
+        }
+        self
+    }
+
     /// No colour, no terminal: what a test, a pipe, or a caller that does its own styling
     /// (the TUI) sees.
     pub fn plain() -> Self {
@@ -267,6 +279,19 @@ pub use eclipse_core::session::format_utc;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_colour_setting_beats_what_the_stream_suggests() {
+        // On a terminal, detection says yes; the config can still say no.
+        assert!(!Style::detect(true).with_color_pref(Some(false)).color);
+        // `Some(true)` colours only because the stream can carry it: forcing ANSI into a
+        // pipe would corrupt exactly the output a script is parsing.
+        assert!(Style::detect(true).with_color_pref(Some(true)).color);
+        assert!(!Style::detect(false).with_color_pref(Some(true)).color);
+        // None leaves the decision where detection put it.
+        assert!(Style::detect(true).with_color_pref(None).color);
+        assert!(!Style::detect(false).with_color_pref(None).color);
+    }
 
     #[test]
     fn plain_style_has_no_escapes() {
