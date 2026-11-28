@@ -1,0 +1,481 @@
+//! TOML configuration with XDG-style paths and environment overrides.
+//!
+//! Resolution order (later wins): built-in defaults < config file < environment.
+//! There are deliberately no built-in endpoints or API keys.
+
+use crate::error::{Error, Result};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+pub const APP_DIR: &str = "rust-agent";
+
+/// Environment lookup, injectable so tests never touch the process environment.
+pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
+
+pub fn process_env(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|v| !v.is_empty())
+}
+
+fn home_dir(env: EnvFn) -> Option<PathBuf> {
+    env("HOME").map(PathBuf::from)
+}
+
+/// `$XDG_CONFIG_HOME/rust-agent` or `~/.config/rust-agent`.
+pub fn config_dir(env: EnvFn) -> Option<PathBuf> {
+    if let Some(x) = env("XDG_CONFIG_HOME") {
+        return Some(PathBuf::from(x).join(APP_DIR));
+    }
+    home_dir(env).map(|h| h.join(".config").join(APP_DIR))
+}
+
+/// `$XDG_STATE_HOME/rust-agent` or `~/.local/state/rust-agent`.
+pub fn state_dir(env: EnvFn) -> Option<PathBuf> {
+    if let Some(x) = env("XDG_STATE_HOME") {
+        return Some(PathBuf::from(x).join(APP_DIR));
+    }
+    home_dir(env).map(|h| h.join(".local").join("state").join(APP_DIR))
+}
+
+/// Config file location: `$RUST_AGENT_CONFIG` or `<config_dir>/config.toml`.
+pub fn config_path(env: EnvFn) -> Option<PathBuf> {
+    if let Some(p) = env("RUST_AGENT_CONFIG") {
+        return Some(PathBuf::from(p));
+    }
+    config_dir(env).map(|d| d.join("config.toml"))
+}
+
+fn expand_tilde(p: &Path, env: EnvFn) -> PathBuf {
+    if let Ok(rest) = p.strip_prefix("~") {
+        if let Some(h) = home_dir(env) {
+            return h.join(rest);
+        }
+    }
+    p.to_path_buf()
+}
+
+/// What happens when the model asks for a tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Policy {
+    /// Never run.
+    Deny,
+    /// Run only if the front-end approver says yes.
+    Ask,
+    /// Run without asking.
+    Allow,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProviderConfig {
+    /// Base URL of an OpenAI-compatible API, e.g. a local server. No default.
+    pub base_url: String,
+    /// Prefer `api_key_env` or `RUST_AGENT_API_KEY` over storing a key here.
+    pub api_key: Option<String>,
+    /// Name of an environment variable holding the key.
+    pub api_key_env: Option<String>,
+    pub model: String,
+    pub temperature: Option<f32>,
+    pub timeout_secs: u64,
+}
+
+impl Default for ProviderConfig {
+    fn default() -> Self {
+        Self {
+            base_url: String::new(),
+            api_key: None,
+            api_key_env: None,
+            model: String::new(),
+            temperature: None,
+            timeout_secs: 120,
+        }
+    }
+}
+
+impl fmt::Debug for ProviderConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProviderConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("api_key_env", &self.api_key_env)
+            .field("model", &self.model)
+            .field("temperature", &self.temperature)
+            .field("timeout_secs", &self.timeout_secs)
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AgentConfig {
+    pub system_prompt: String,
+    pub max_iterations: usize,
+}
+
+impl Default for AgentConfig {
+    fn default() -> Self {
+        Self {
+            system_prompt:
+                "You are a helpful personal assistant running locally on the user's machine. \
+Use tools only when they are needed, and explain briefly what you did."
+                    .into(),
+            max_iterations: 10,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ToolsConfig {
+    /// File tools are confined to this directory. Defaults to the current directory.
+    pub workspace_root: Option<PathBuf>,
+    pub read_file: Policy,
+    pub write_file: Policy,
+    pub shell: Policy,
+    pub fetch: Policy,
+    pub shell_timeout_secs: u64,
+    /// If non-empty, `shell` only runs these program names, without a shell.
+    pub shell_allowlist: Vec<String>,
+    pub fetch_timeout_secs: u64,
+    /// Tool output is truncated to this many bytes before reaching the model.
+    pub max_output_bytes: usize,
+}
+
+impl Default for ToolsConfig {
+    fn default() -> Self {
+        Self {
+            workspace_root: None,
+            read_file: Policy::Allow,
+            write_file: Policy::Ask,
+            shell: Policy::Ask,
+            fetch: Policy::Ask,
+            shell_timeout_secs: 30,
+            shell_allowlist: Vec::new(),
+            fetch_timeout_secs: 20,
+            max_output_bytes: 32 * 1024,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionsConfig {
+    /// Defaults to `<state_dir>/sessions`.
+    pub dir: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebConfig {
+    pub host: String,
+    pub port: u16,
+}
+
+impl Default for WebConfig {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".into(),
+            port: 8787,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub provider: ProviderConfig,
+    pub agent: AgentConfig,
+    pub tools: ToolsConfig,
+    pub sessions: SessionsConfig,
+    pub web: WebConfig,
+}
+
+impl Config {
+    /// Load from `explicit` (must exist) or the default path (optional), then apply
+    /// environment overrides, using the real process environment.
+    pub fn load(explicit: Option<&Path>) -> Result<Config> {
+        Self::load_with(explicit, &process_env)
+    }
+
+    pub fn load_with(explicit: Option<&Path>, env: EnvFn) -> Result<Config> {
+        let mut cfg = match explicit {
+            Some(p) => Self::from_file(p)?,
+            None => match config_path(env) {
+                Some(p) if p.exists() => Self::from_file(&p)?,
+                _ => Config::default(),
+            },
+        };
+        cfg.apply_env(env);
+        Ok(cfg)
+    }
+
+    pub fn from_file(path: &Path) -> Result<Config> {
+        let text = std::fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
+        Self::from_toml_str(&text).map_err(|message| Error::Parse {
+            path: path.to_path_buf(),
+            message,
+        })
+    }
+
+    pub fn from_toml_str(text: &str) -> std::result::Result<Config, String> {
+        toml::from_str(text).map_err(|e| e.to_string())
+    }
+
+    /// `RUST_AGENT_BASE_URL`, `RUST_AGENT_API_KEY`, `RUST_AGENT_MODEL`.
+    pub fn apply_env(&mut self, env: EnvFn) {
+        if let Some(v) = env("RUST_AGENT_BASE_URL") {
+            self.provider.base_url = v;
+        }
+        if let Some(v) = env("RUST_AGENT_MODEL") {
+            self.provider.model = v;
+        }
+        if let Some(v) = env("RUST_AGENT_API_KEY") {
+            self.provider.api_key = Some(v);
+        } else if let Some(name) = self.provider.api_key_env.clone() {
+            if let Some(v) = env(&name) {
+                self.provider.api_key = Some(v);
+            }
+        }
+    }
+
+    /// Fail early, with an actionable message, if the provider is not configured.
+    pub fn require_provider(&self) -> Result<()> {
+        if self.provider.base_url.trim().is_empty() {
+            return Err(Error::Config(
+                "provider.base_url is not set (config file or RUST_AGENT_BASE_URL); \
+                 run `rust-agent config init`"
+                    .into(),
+            ));
+        }
+        if self.provider.model.trim().is_empty() {
+            return Err(Error::Config(
+                "provider.model is not set (config file or RUST_AGENT_MODEL)".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn sessions_dir(&self, env: EnvFn) -> Result<PathBuf> {
+        if let Some(d) = &self.sessions.dir {
+            return Ok(expand_tilde(d, env));
+        }
+        state_dir(env)
+            .map(|d| d.join("sessions"))
+            .ok_or_else(|| Error::Config("cannot determine state dir: HOME is not set".into()))
+    }
+
+    pub fn workspace_root(&self, env: EnvFn) -> PathBuf {
+        match &self.tools.workspace_root {
+            Some(p) => expand_tilde(p, env),
+            None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        }
+    }
+}
+
+/// Starter config written by `rust-agent config init`.
+pub const STARTER_CONFIG: &str = r#"# rust-agent configuration
+#
+# Any OpenAI-compatible chat-completions server works (a local server such as
+# Ollama/llama.cpp/vLLM, or a hosted one). Nothing is configured by default.
+# Environment overrides: RUST_AGENT_BASE_URL, RUST_AGENT_MODEL, RUST_AGENT_API_KEY.
+
+[provider]
+# Base URL up to and including the version prefix, e.g. "http://localhost:11434/v1"
+base_url = ""
+model = ""
+# Prefer an environment variable over putting a key in this file.
+# api_key_env = "MY_LLM_API_KEY"
+# api_key = "..."
+# temperature = 0.7
+timeout_secs = 120
+
+[agent]
+max_iterations = 10
+# system_prompt = "You are a helpful personal assistant."
+
+# Tool policies: "deny" (never), "ask" (needs approval), "allow" (no prompt).
+# Front-ends without an approver (e.g. the web dashboard) treat "ask" as "deny".
+[tools]
+# File tools are confined to this directory (default: current directory).
+# workspace_root = "~/notes"
+read_file = "allow"
+write_file = "ask"
+shell = "ask"
+fetch = "ask"
+shell_timeout_secs = 30
+# When non-empty, `shell` runs only these programs, directly (no shell syntax).
+# shell_allowlist = ["ls", "git", "cat"]
+fetch_timeout_secs = 20
+max_output_bytes = 32768
+
+[sessions]
+# dir = "~/.local/state/rust-agent/sessions"
+
+[web]
+host = "127.0.0.1"
+port = 8787
+"#;
+
+/// Write the starter config; refuses to overwrite unless `force`. On Unix the file is 0600.
+pub fn write_starter_config(path: &Path, force: bool) -> Result<()> {
+    if path.exists() && !force {
+        return Err(Error::Config(format!(
+            "{} already exists (use --force to overwrite)",
+            path.display()
+        )));
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+    }
+    std::fs::write(path, STARTER_CONFIG).map_err(|e| Error::io(path, e))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .map_err(|e| Error::io(path, e))?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
+        let m: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        move |k| m.get(k).cloned()
+    }
+
+    #[test]
+    fn defaults_have_no_endpoint_or_key() {
+        let c = Config::default();
+        assert!(c.provider.base_url.is_empty());
+        assert!(c.provider.api_key.is_none());
+        assert!(c.require_provider().is_err());
+        assert_eq!(c.tools.write_file, Policy::Ask);
+        assert_eq!(c.tools.shell, Policy::Ask);
+    }
+
+    #[test]
+    fn starter_config_parses_and_matches_defaults() {
+        let c = Config::from_toml_str(STARTER_CONFIG).unwrap();
+        let d = Config::default();
+        assert_eq!(c.tools.read_file, d.tools.read_file);
+        assert_eq!(c.tools.fetch, d.tools.fetch);
+        assert_eq!(c.web.port, d.web.port);
+        assert!(c.provider.base_url.is_empty());
+    }
+
+    #[test]
+    fn partial_file_fills_defaults() {
+        let c = Config::from_toml_str(
+            "[provider]\nbase_url=\"http://x/v1\"\nmodel=\"m\"\n[tools]\nshell=\"deny\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.provider.base_url, "http://x/v1");
+        assert_eq!(c.tools.shell, Policy::Deny);
+        assert_eq!(c.tools.write_file, Policy::Ask);
+        assert_eq!(c.agent.max_iterations, 10);
+        assert!(c.require_provider().is_ok());
+    }
+
+    #[test]
+    fn unknown_policy_is_rejected() {
+        assert!(Config::from_toml_str("[tools]\nshell=\"yolo\"\n").is_err());
+    }
+
+    #[test]
+    fn env_overrides_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c.toml");
+        std::fs::write(
+            &p,
+            "[provider]\nbase_url=\"http://file/v1\"\nmodel=\"file-model\"\napi_key=\"file-key\"\n",
+        )
+        .unwrap();
+        let env = env_of(&[
+            ("RUST_AGENT_BASE_URL", "http://env/v1"),
+            ("RUST_AGENT_API_KEY", "env-key"),
+        ]);
+        let c = Config::load_with(Some(&p), &env).unwrap();
+        assert_eq!(c.provider.base_url, "http://env/v1");
+        assert_eq!(c.provider.model, "file-model");
+        assert_eq!(c.provider.api_key.as_deref(), Some("env-key"));
+    }
+
+    #[test]
+    fn api_key_env_indirection() {
+        let env = env_of(&[("MY_KEY", "secret")]);
+        let mut c = Config::from_toml_str("[provider]\napi_key_env=\"MY_KEY\"\n").unwrap();
+        c.apply_env(&env);
+        assert_eq!(c.provider.api_key.as_deref(), Some("secret"));
+    }
+
+    #[test]
+    fn debug_redacts_api_key() {
+        let mut c = Config::default();
+        c.provider.api_key = Some("hunter2".into());
+        assert!(!format!("{c:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn xdg_layout() {
+        let env = env_of(&[("HOME", "/home/u")]);
+        assert_eq!(
+            config_path(&env).unwrap(),
+            PathBuf::from("/home/u/.config/rust-agent/config.toml")
+        );
+        assert_eq!(
+            Config::default().sessions_dir(&env).unwrap(),
+            PathBuf::from("/home/u/.local/state/rust-agent/sessions")
+        );
+        let env = env_of(&[
+            ("HOME", "/home/u"),
+            ("XDG_CONFIG_HOME", "/x/cfg"),
+            ("XDG_STATE_HOME", "/x/state"),
+        ]);
+        assert_eq!(
+            config_path(&env).unwrap(),
+            PathBuf::from("/x/cfg/rust-agent/config.toml")
+        );
+        assert_eq!(
+            Config::default().sessions_dir(&env).unwrap(),
+            PathBuf::from("/x/state/rust-agent/sessions")
+        );
+    }
+
+    #[test]
+    fn missing_default_file_is_ok_but_explicit_missing_is_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env_of(&[("HOME", dir.path().to_str().unwrap())]);
+        assert!(Config::load_with(None, &env).is_ok());
+        assert!(Config::load_with(Some(&dir.path().join("nope.toml")), &env).is_err());
+    }
+
+    #[test]
+    fn sessions_dir_expands_tilde() {
+        let env = env_of(&[("HOME", "/home/u")]);
+        let mut c = Config::default();
+        c.sessions.dir = Some("~/s".into());
+        assert_eq!(c.sessions_dir(&env).unwrap(), PathBuf::from("/home/u/s"));
+    }
+
+    #[test]
+    fn write_starter_config_refuses_overwrite() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a/b/config.toml");
+        write_starter_config(&p, false).unwrap();
+        assert!(write_starter_config(&p, false).is_err());
+        write_starter_config(&p, true).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(p.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+}
