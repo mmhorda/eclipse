@@ -8,6 +8,16 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Added
 
+- **Pick up where you left off.** `eclipse -c` reopens the most recently used session for the
+  profile, and `-c run "…"` continues it for a single prompt. In the interface, `/resume` lists
+  the recent sessions (age, size, id) with arrow keys and switches without a restart; `/new`
+  starts a fresh one. `sessions show <id> --last N` is the look before the switch.
+- **A resumed session shows its history** — earlier turns, with each tool call paired with the
+  result it returned, rebuilt from the database rather than replayed.
+- **A session cut off mid-tool-call says so.** The unanswered call is marked
+  `no result: the run was interrupted before this call returned` instead of spinning, and opening
+  the session warns that continuing will answer it with the placeholder the model then sees.
+
 - **`./verify.sh` is the definition of green.** Format, `clippy -D warnings`, build, then the
   whole suite, `--locked`, in the order CI runs them — because CI now runs this script rather
   than repeating the four commands. `CARGO_NET_OFFLINE=1 ./verify.sh` does the same without

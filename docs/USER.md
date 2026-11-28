@@ -668,12 +668,29 @@ eclipse sessions list                       # newest first, with titles and prev
 eclipse sessions search nginx               # find a message by what it said or ran
 eclipse sessions search "deploy key" --limit 5
 eclipse sessions show <id>                  # print the transcript
+eclipse sessions show <id> --last 20        # just the end, before switching into it
 eclipse sessions rename <id> "My title"     # shown by list and the dashboard
 eclipse sessions delete <id>                # transcript + title + memory + lock file
 eclipse sessions export <id> out.json       # --format json (default) | markdown
 eclipse sessions export <id> --format markdown --force out.md
 eclipse sessions prune --keep-days 30       # delete sessions older than 30 days
 ```
+
+**Picking up where you left off.** `eclipse -c` (or `--continue`) reopens the most recently
+used session for this profile — no id to remember. `-s <id>` is still the precise form, and
+`-c run "…"` continues the newest session for a single prompt.
+
+Inside the interface, `/resume` lists the recent sessions with their age, size and id;
+arrow keys move, Enter opens one, Esc cancels, and `/new` starts a fresh session without
+leaving. The transcript is rebuilt from the database, so a resumed session shows the earlier
+turns — its tool calls paired with the results they returned, not as two unrelated lines.
+
+**A session that was interrupted says so.** Stopping a run mid-tool-call (Ctrl-C, `esc`, a closed
+connection) leaves a call the model never saw answered. That call is marked
+`✗ … no result: the run was interrupted before this call returned`, and opening the session
+warns once: continuing will answer that call with the placeholder
+`interrupted before the tool finished`, which the model will then see in its own history. The
+alternative — silence — leaves the model reading a stranger's answer as its own.
 
 **Upgrading from the JSONL version.** The first time the new build runs it imports every
 `<id>.jsonl` transcript into the database, once, in one transaction — titles and memory

@@ -1971,3 +1971,125 @@ fn the_plain_prompt_still_answers_on_a_pipe() {
         "`s` is one of the two ways to say yes: {second}"
     );
 }
+
+#[test]
+fn continue_reopens_the_newest_session_so_it_carries_the_earlier_turns() {
+    let home = tempfile::tempdir().unwrap();
+    let (base, bodies, server) = serve_tool_then_reply("shell", r#"{"command":"true"}"#, "first");
+    write_config(
+        home.path(),
+        &format!("[provider]\nbase_url = \"{base}\"\nmodel = \"m\"\n"),
+    );
+    let first = run(home.path(), &["run", "remember this"]);
+    assert!(first.status.success(), "{first:?}");
+    server.join().unwrap();
+    // Drain the first conversation: a call and its reply are two requests.
+    let _ = bodies.recv();
+    let _ = bodies.recv();
+
+    // A second server, because the first has finished.
+    let (base2, bodies2, server2) =
+        serve_tool_then_reply("shell", r#"{"command":"true"}"#, "second");
+    write_config(
+        home.path(),
+        &format!("[provider]\nbase_url = \"{base2}\"\nmodel = \"m\"\n"),
+    );
+    let second = run(home.path(), &["--continue", "run", "and then"]);
+    assert!(second.status.success(), "{second:?}");
+    server2.join().unwrap();
+
+    let carried = bodies2.recv().unwrap();
+    assert!(
+        carried.contains("remember this"),
+        "--continue must carry the earlier turn, not start over:\n{carried}"
+    );
+    assert!(carried.contains("and then"), "{carried}");
+}
+
+#[test]
+fn continue_with_nothing_to_continue_says_so_and_does_not_invent_a_session() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n",
+    );
+    let out = run(home.path(), &["--continue", "run", "hello"]);
+    assert!(
+        !out.status.success(),
+        "it must not pretend to resume: {out:?}"
+    );
+    let shown = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        shown.contains("no sessions to continue"),
+        "the message names the problem: {shown}"
+    );
+    // And it did not create one on the way out.
+    let listed = run(home.path(), &["sessions", "list"]);
+    let text = stdout(&listed);
+    assert!(text.contains("no sessions"), "still empty:\n{text}");
+}
+
+#[test]
+fn sessions_show_last_keeps_the_end_and_says_what_it_left_out() {
+    let home = tempfile::tempdir().unwrap();
+    let (base, bodies, server) =
+        serve_tool_then_reply("shell", r#"{"command":"true"}"#, "the reply");
+    write_config(
+        home.path(),
+        &format!("[provider]\nbase_url = \"{base}\"\nmodel = \"m\"\n"),
+    );
+    let run_out = run(home.path(), &["run", "the question"]);
+    assert!(run_out.status.success(), "{run_out:?}");
+    server.join().unwrap();
+    let _ = bodies.recv();
+    let _ = bodies.recv();
+
+    let listed = run(home.path(), &["sessions", "list"]);
+    let id = String::from_utf8_lossy(&listed.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string();
+
+    let shown = run(home.path(), &["sessions", "show", &id, "--last", "1"]);
+    assert!(shown.status.success(), "{shown:?}");
+    let text = stdout(&shown);
+    assert!(
+        text.contains("the reply"),
+        "the tail is what is shown:\n{text}"
+    );
+    assert!(
+        !text.contains("the question"),
+        "--last 1 means one message:\n{text}"
+    );
+    let note = String::from_utf8_lossy(&shown.stderr).into_owned();
+    assert!(note.contains("earlier messages not shown"), "{note}");
+}
+
+#[test]
+fn show_without_last_still_prints_everything() {
+    let home = tempfile::tempdir().unwrap();
+    let (base, bodies, server) =
+        serve_tool_then_reply("shell", r#"{"command":"true"}"#, "the reply");
+    write_config(
+        home.path(),
+        &format!("[provider]\nbase_url = \"{base}\"\nmodel = \"m\"\n"),
+    );
+    let run_out = run(home.path(), &["run", "the question"]);
+    assert!(run_out.status.success(), "{run_out:?}");
+    server.join().unwrap();
+    let _ = bodies.recv();
+    let _ = bodies.recv();
+
+    let listed = run(home.path(), &["sessions", "list"]);
+    let id = String::from_utf8_lossy(&listed.stdout)
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string();
+    let text = stdout(&run(home.path(), &["sessions", "show", &id]));
+    assert!(
+        text.contains("the question") && text.contains("the reply"),
+        "{text}"
+    );
+}

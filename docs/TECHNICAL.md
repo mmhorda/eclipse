@@ -451,6 +451,38 @@ The keyword vocabulary is closed and asserted by `check_schema` in `tools.rs`. I
 general validator and does not try to be one; it exists to fail on a typo'd keyword
 (`requried`), which every model server silently ignores, leaving the arguments unconstrained.
 
+## Resuming: blocks are rebuilt, not re-run
+
+`tui::app::blocks_from` turns stored records into blocks, and it is the only place that knows the
+two shapes differ. The store keeps messages; a tool call and its result are **two** messages but
+**one** block, so the pairing happens during the rebuild, by call id, rather than at render time
+where it would have to be re-derived on every frame.
+
+Two cases only show up on a session that ended badly, and both are the reason this function
+returns a flag as well as blocks:
+
+- A call with no result means the run was stopped between the call and its answer. The block is
+  marked failed with `no result: the run was interrupted before this call returned`. Leaving it
+  in `ToolState::Running` — the obvious thing — spins forever on a session that will never finish.
+- A result with no call means the transcript disagrees with itself (a hand-edited database, an
+  older writer). It becomes a visible warning note rather than being dropped: silently discarding
+  a message is how a history becomes a lie.
+
+The flag comes back to the interface, which says out loud that continuing will answer the
+dangling call with a placeholder. The runtime has always done that (`interrupted before the tool
+finished`); what was missing was telling the person, so that a resumed conversation did not begin
+with the model treating an invented answer as its own.
+
+**Why `-c` resolves once, in `real_main`.** `run` has its own `-s`, the interface reads the global
+one; resolving `--continue` in one place before dispatch means every path sees the same id and
+none of them needs to know what "most recent" means. The first version skipped this and `-c run`
+quietly started a *new* session — the test that continues a session and checks the earlier turn
+is still in the request exists because of that bug.
+
+Nothing here is structural: `SessionStore::list` already answered every query. The one thing it
+cannot answer is "most recent for *this workspace*", because the `sessions` table has no
+`workspace` column; `--continue` is per profile and says so instead of guessing.
+
 ## The transcript is a view, not the history
 
 `App.blocks` is what is *drawn*; the conversation the model sees is the session in the store. The

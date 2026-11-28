@@ -31,7 +31,7 @@ surface (`975318d`). Details in `CHANGELOG.md`.
 | M6 | `install.sh`, versions, releases | so it can be installed and versioned by anyone, incl. Max | S |
 | **M16** | First run: `eclipse setup` | **done** — the door: no install should need a hand-edited TOML to start | M |
 | **M3b** | Approvals and model selection | **done** — the two things felt within an hour of installing: a y/N prompt for everything, and one model with no way to see what the server serves | S |
-| M17 | Resume and switch sessions | picking up where you left off is a daily action, and the store already answers every query | S–M |
+| ~~M17~~ | ~~Resume and switch sessions~~ | **done** — `-c`, `/resume`, `/new`, `--last`; workspace scoping deliberately left out | S |
 | M18 | Update check and `eclipse upgrade` | a self-hosted tool still has to be updatable without a manual clone | S–M |
 | M10 | Provider options and error taxonomy | **done** — the wire: what we send, and what we say when it fails | M |
 | M7 | MCP plugin kind | the cheapest way to jump capability | M |
@@ -60,7 +60,7 @@ the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved
 
 **State:** M1, M2, M9, M10, M11 and M16 are done. `.env`, precedence and redaction, `[cli]`,
 `[web]`, the hook surface and the context files are all in, and every one of them drives
-something real; 470 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
+something real; 480 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
 with M2, which is what it was waiting for.
 
 Next, in this order:
@@ -69,7 +69,7 @@ Next, in this order:
    it and `eclipse tools schema` emits a document an external client can validate against. M4
    turns a workflow into a file, and it needs that description to declare `requires = ["shell"]`
    honestly.
-   Then **M12** (routes, aux tasks, subagents), then **M17** (resume) and **M18** (upgrade) —
+   Then **M12** (routes, aux tasks, subagents), then **M18** (upgrade) — M17 (resume) is done —
    both small, both felt daily, and neither needs anything that is not already in place.
 2. **M9b — make the hooks reachable.** A `[hooks]` table naming shipped hooks
    (`redact-secrets` first). It needs a settings story before it needs code. The other two
@@ -251,35 +251,34 @@ provenance).
 
 ## M17 — Resume and switch sessions
 
-**Today:** sessions persist in SQLite with titles, previews and full-text search, `eclipse -s
-<id>` resumes one in the REPL and `eclipse run -s <id>` continues one for a single prompt. What
-is missing is the part you actually do twenty times a day: picking up where you left off
-without knowing an id.
+**Done.** `eclipse -c` reopens the most recently used session for the profile; `/resume` lists
+the recent ones in the interface (age, size, id) and switches without a restart; `/new` starts a
+fresh session; `sessions show <id> --last N` is the look-before-you-switch.
 
-Wanted:
+Decisions:
+- **`--continue` is resolved once, in `real_main`,** before dispatch. `run` has its own `-s` and
+  the interface reads the global one, so resolving in one place is what stops them disagreeing.
+  The first version did not, and `-c run` quietly started a new session instead of continuing —
+  which is why the test continues a session and then checks the earlier turn is still in the
+  request body.
+- **Blocks are rebuilt from records by call id.** The store keeps messages; a call and its
+  result are two messages but one block. `blocks_from` does that pairing, marks a call with no
+  result as failed-and-interrupted rather than leaving it spinning, and reports a result with no
+  call as a visible warning instead of dropping it.
+- **An interrupted session is announced.** The runtime has always answered a dangling call with
+  `interrupted before the tool finished`; the gap was that nobody was told, so a resumed
+  conversation began with the model reading an invented answer as its own. Now the block says
+  `✗ … the run was interrupted` and opening the session warns once.
 
-- **`eclipse --continue`** (and `eclipse resume`) reopen the most recent session for this
-  profile — optionally for this workspace only, since "most recent" across two projects is a
-  coin flip. `-s <id>` keeps working as the precise form.
-- **A picker in the interface.** `/resume` lists the recent sessions (title, age, last message,
-  message count) with the same fuzzy feel as `/status`, and switches into one. `/new` starts a
-  fresh session without leaving. The dashboard gets the same list, since it already has the
-  store.
-- **Continuing an interrupted session says so.** A run cancelled mid-tool-call leaves a call
-  the model never saw answered; today the next run answers it with a placeholder (documented in
-  TECHNICAL's limits). Resume must show that line once — "last turn was interrupted; its tool
-  call is being answered with a placeholder" — rather than leaving the model to find a
-  stranger's answer in its own history.
-- **`eclipse sessions show <id> --last N`** for a quick look before switching, and `resume`
-  honouring `--profile` (a session belongs to a profile; resuming across profiles is refused,
-  not merged).
-
-Done when: `eclipse --continue` reopens the newest session with its history and the interface
-starts in it; `/resume` switches without a restart; an interrupted session continues with its
-dangling call resolved visibly; a session id from another profile is refused with a message
-naming the profile.
-
-Nothing here is structural — the store already answers every query this needs.
+**Not done, deliberately:**
+- **Workspace scoping.** "Most recent across two projects is a coin flip" stands: the `sessions`
+  table has no `workspace` column, and `--continue` says it is per profile rather than guessing
+  from a preview. Adding the column is a small migration, but old rows would have no value, so
+  the rule needs deciding (probably: an unknown workspace matches, and the newest matching row
+  wins) rather than being bolted on.
+- **The dashboard has no session list.** It already has the store; it needs a pane, not a query.
+- **`eclipse resume` as a subcommand.** `-c` covers it; a second spelling of the same thing is
+  one more thing to keep in step.
 
 ## M18 — Update check and `eclipse upgrade`
 
@@ -1004,7 +1003,7 @@ exactly once and is visible in the readout.
 ```sh
 cd /mnt/sandbox/projects/rust-agent
 git pull                              # repo: github.com/mmhorda/eclipse
-CARGO_NET_OFFLINE=1 ./verify.sh      # 470 tests, fmt + clippy, must be green
+CARGO_NET_OFFLINE=1 ./verify.sh      # 480 tests, fmt + clippy, must be green
 ./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why
 ```
 

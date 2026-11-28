@@ -98,6 +98,8 @@ impl Approval {
 #[derive(Debug, PartialEq, Eq)]
 pub enum Action {
     None,
+    /// Open this stored session: the loop loads it, because loading is I/O.
+    Resume(String),
     /// Send this text to the model.
     Submit(String),
     /// Stop the run in flight; the prompt stays in the session.
@@ -176,6 +178,8 @@ pub struct App {
     pub session: Option<String>,
     pub profile: Option<String>,
     pub model: String,
+    /// The `/resume` list, when it is up.
+    pub picker: Option<Picker>,
     /// What the endpoint last said it serves; empty until `/model` asks.
     pub models: Vec<String>,
     pub workspace: String,
@@ -199,6 +203,175 @@ pub struct Welcome {
     /// `skill:<name>`. The labels come from `ToolSource::label`, so a new source appears here
     /// without this type changing.
     pub groups: Vec<(String, Vec<String>)>,
+}
+
+/// How long ago, in the words a person uses rather than milliseconds.
+///
+/// Deliberately coarse: "3 days" is what somebody needs to tell two sessions apart, and a
+/// timestamp to the second is noise in a list they are scanning.
+pub fn ago(updated_ms: u64) -> String {
+    if updated_ms == 0 {
+        return "never".to_string();
+    }
+    let now = eclipse_core::session::now_ms();
+    let secs = now.saturating_sub(updated_ms) / 1000;
+    match secs {
+        0..=59 => "just now".to_string(),
+        60..=3599 => format!("{}m ago", secs / 60),
+        3600..=86_399 => format!("{}h ago", secs / 3600),
+        86_400..=2_591_999 => format!("{}d ago", secs / 86_400),
+        _ => format!("{}mo ago", secs / 2_592_000),
+    }
+}
+
+/// Rebuild the visible transcript from a stored session.
+///
+/// The store keeps *messages*; the screen keeps *blocks*, and they are not the same shape. A
+/// tool call and its result are two messages but one block, so the pairing happens here instead
+/// of being hoped for at render time.
+///
+/// Returns the blocks and whether the session ends with a call that was never answered — the
+/// signature of a run stopped mid-tool. The caller says so out loud, because the next run will
+/// answer that call with a placeholder and the model would otherwise find a stranger's answer
+/// in its own history.
+pub fn blocks_from(records: &[eclipse_core::session::Record]) -> (Vec<Block>, bool) {
+    use eclipse_core::message::Role;
+
+    let mut blocks: Vec<Block> = Vec::new();
+    // Call id -> index of the block still waiting for its result.
+    let mut waiting: Vec<(String, usize)> = Vec::new();
+
+    for record in records {
+        let message = &record.message;
+        match message.role {
+            Role::System => {} // not part of the conversation the reader sees
+            Role::User => {
+                if let Some(text) = &message.content {
+                    if !text.trim().is_empty() {
+                        blocks.push(Block::User(text.clone()));
+                    }
+                }
+            }
+            Role::Assistant => {
+                // An assistant turn can be prose, calls, or both; an empty content with calls
+                // is the normal shape, so only non-blank text becomes a reply.
+                if let Some(text) = &message.content {
+                    if !text.trim().is_empty() {
+                        blocks.push(Block::Reply {
+                            text: text.clone(),
+                            done: true,
+                        });
+                    }
+                }
+                for call in &message.tool_calls {
+                    waiting.push((call.id.clone(), blocks.len()));
+                    blocks.push(Block::Tool {
+                        name: call.function.name.clone(),
+                        args: call.function.arguments.clone(),
+                        state: ToolState::Running,
+                        output: String::new(),
+                    });
+                }
+            }
+            Role::Tool => {
+                let id = message.tool_call_id.clone().unwrap_or_default();
+                let output = message.content.clone().unwrap_or_default();
+                let slot = waiting
+                    .iter()
+                    .position(|(call_id, _)| *call_id == id)
+                    .map(|i| waiting.remove(i).1);
+                match slot {
+                    Some(index) => {
+                        if let Block::Tool {
+                            state, output: out, ..
+                        } = &mut blocks[index]
+                        {
+                            *out = output;
+                            *state = ToolState::Ok;
+                        }
+                    }
+                    // A result with no call: the transcript was written by something that
+                    // disagreed with itself. Showing it is better than dropping it silently.
+                    None => blocks.push(Block::Note {
+                        kind: NoteKind::Warn,
+                        text: format!("a tool result arrived with no matching call ({id})"),
+                    }),
+                }
+            }
+        }
+    }
+
+    // Whatever is still waiting was never answered: the run was stopped between the call and
+    // its result. Showing it as "running" would spin forever, so it says what happened.
+    for (_, index) in waiting.drain(..) {
+        if let Block::Tool { state, output, .. } = &mut blocks[index] {
+            *state = ToolState::Failed;
+            *output = "no result: the run was interrupted before this call returned".to_string();
+        }
+    }
+
+    let interrupted = blocks.iter().any(|b| {
+        matches!(
+            b,
+            Block::Tool {
+                state: ToolState::Failed,
+                output,
+                ..
+            } if output.starts_with("no result:")
+        )
+    });
+    (blocks, interrupted)
+}
+
+/// One row of the session picker: what a person needs to recognise the session they mean.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Picked {
+    pub id: String,
+    pub title: Option<String>,
+    /// When it was last touched, already formatted for display.
+    pub ago: String,
+    pub messages: usize,
+    pub preview: String,
+}
+
+impl Picked {
+    /// The line the cursor is on.
+    pub fn label(&self) -> String {
+        match &self.title {
+            Some(title) if !title.trim().is_empty() => title.clone(),
+            _ => {
+                let preview = self.preview.trim();
+                if preview.is_empty() {
+                    "untitled".to_string()
+                } else {
+                    preview.to_string()
+                }
+            }
+        }
+    }
+}
+
+/// The `/resume` list. Owns the keyboard while it is up, exactly like an approval: a stray key
+/// must not switch the session out from under a person.
+#[derive(Debug, Clone, Default)]
+pub struct Picker {
+    pub items: Vec<Picked>,
+    pub cursor: usize,
+}
+
+impl Picker {
+    pub fn move_by(&mut self, delta: isize) {
+        if self.items.is_empty() {
+            return;
+        }
+        let last = self.items.len() - 1;
+        let next = self.cursor as isize + delta;
+        self.cursor = next.clamp(0, last as isize) as usize;
+    }
+
+    pub fn current(&self) -> Option<&Picked> {
+        self.items.get(self.cursor)
+    }
 }
 
 impl Welcome {
@@ -225,11 +398,56 @@ impl App {
             profile,
             model: model.to_string(),
             models: Vec::new(),
+            picker: None,
             workspace: workspace.to_string(),
             quit: false,
             ticks: 0,
             last_error: None,
         }
+    }
+
+    /// Show the session list. Replaces whatever the screen held: this is a switch, not a layer.
+    pub fn set_sessions(&mut self, items: Vec<Picked>) {
+        if items.is_empty() {
+            self.note(
+                NoteKind::Info,
+                "no sessions yet — this one becomes the first when you send something",
+            );
+            self.picker = None;
+            return;
+        }
+        self.picker = Some(Picker { items, cursor: 0 });
+    }
+
+    /// Replace the transcript with a loaded session. The welcome pane goes: it describes a
+    /// fresh start, and this is not one.
+    pub fn apply_session(&mut self, id: String, blocks: Vec<Block>, interrupted: bool) {
+        self.picker = None;
+        self.blocks = blocks;
+        self.session = Some(id.clone());
+        self.status.session = Some(id);
+        self.follow = true;
+        self.scroll = 0;
+        if interrupted {
+            self.note(
+                NoteKind::Warn,
+                "the last turn was interrupted mid-tool-call; continuing answers that call with \
+                 a placeholder, which the model will see",
+            );
+        }
+    }
+
+    /// Back to a session that does not exist yet, without restarting.
+    pub fn start_new_session(&mut self, welcome: Option<Welcome>) {
+        self.picker = None;
+        self.session = None;
+        self.status.session = None;
+        self.blocks.clear();
+        if let Some(welcome) = welcome {
+            self.blocks.push(Block::Welcome(welcome));
+        }
+        self.follow = true;
+        self.scroll = 0;
     }
 
     /// What the endpoint said it serves, kept so `/model 2` means something.
@@ -787,5 +1005,138 @@ mod tests {
         let u = TurnUsage::default();
         assert_eq!(tokens_per_sec_text(&u), "--");
         assert_eq!(cache_share(&u), None);
+    }
+
+    fn record(ts: u64, message: eclipse_core::message::Message) -> eclipse_core::session::Record {
+        eclipse_core::session::Record { ts, message }
+    }
+
+    #[test]
+    fn a_call_and_its_result_are_one_block_not_two() {
+        use eclipse_core::message::{FunctionCall, Message, ToolCall};
+        let records = vec![
+            record(1, Message::user("go")),
+            record(
+                2,
+                Message::assistant_tool_calls(
+                    None,
+                    vec![ToolCall {
+                        id: "c1".into(),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: "shell".into(),
+                            arguments: "{\"command\":\"echo hi\"}".into(),
+                        },
+                    }],
+                ),
+            ),
+            record(3, Message::tool_result("c1", "hi")),
+            record(4, Message::assistant("done")),
+        ];
+        let (blocks, interrupted) = blocks_from(&records);
+        assert_eq!(blocks.len(), 3, "user, one tool, reply: {blocks:#?}");
+        assert!(!interrupted);
+        match &blocks[1] {
+            Block::Tool {
+                name,
+                state,
+                output,
+                ..
+            } => {
+                assert_eq!(name, "shell");
+                assert_eq!(*state, ToolState::Ok);
+                assert_eq!(output, "hi");
+            }
+            other => panic!("expected a tool block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_session_cut_off_mid_tool_call_says_so_instead_of_spinning() {
+        use eclipse_core::message::{FunctionCall, Message, ToolCall};
+        let records = vec![
+            record(1, Message::user("go")),
+            record(
+                2,
+                Message::assistant_tool_calls(
+                    None,
+                    vec![ToolCall {
+                        id: "c1".into(),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: "shell".into(),
+                            arguments: "{}".into(),
+                        },
+                    }],
+                ),
+            ),
+        ];
+        let (blocks, interrupted) = blocks_from(&records);
+        assert!(interrupted, "the caller has to be able to say so");
+        match &blocks[1] {
+            Block::Tool { state, output, .. } => {
+                assert_eq!(*state, ToolState::Failed, "not left running forever");
+                assert!(output.starts_with("no result:"), "{output}");
+            }
+            other => panic!("expected a tool block, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_result_with_no_call_is_reported_rather_than_dropped() {
+        use eclipse_core::message::Message;
+        let records = vec![record(1, Message::tool_result("ghost", "surprise"))];
+        let (blocks, _) = blocks_from(&records);
+        assert!(
+            blocks.iter().any(|b| matches!(
+                b,
+                Block::Note { kind: NoteKind::Warn, text } if text.contains("no matching call")
+            )),
+            "{blocks:#?}"
+        );
+    }
+
+    #[test]
+    fn the_picker_moves_within_its_list_and_stops_at_the_ends() {
+        let mut app = app();
+        app.set_sessions(vec![
+            Picked {
+                id: "a".into(),
+                title: None,
+                ago: "just now".into(),
+                messages: 1,
+                preview: "first".into(),
+            },
+            Picked {
+                id: "b".into(),
+                title: Some("named".into()),
+                ago: "1m ago".into(),
+                messages: 2,
+                preview: "second".into(),
+            },
+        ]);
+        let picker = app.picker.as_mut().unwrap();
+        picker.move_by(-1);
+        assert_eq!(picker.cursor, 0, "cannot move above the first");
+        picker.move_by(1);
+        assert_eq!(picker.current().unwrap().id, "b");
+        picker.move_by(1);
+        assert_eq!(picker.cursor, 1, "cannot move past the last");
+        assert_eq!(
+            picker.current().unwrap().label(),
+            "named",
+            "a title wins over a preview"
+        );
+    }
+
+    #[test]
+    fn an_empty_session_list_says_so_rather_than_opening_an_empty_modal() {
+        let mut app = app();
+        app.set_sessions(Vec::new());
+        assert!(app.picker.is_none());
+        assert!(app
+            .blocks
+            .iter()
+            .any(|b| matches!(b, Block::Note { text, .. } if text.contains("no sessions yet"))));
     }
 }

@@ -4,7 +4,7 @@
 //! window it shows depends on how many lines the blocks wrap to — which is only known
 //! once the width is known, which is only known inside `draw`.
 
-use super::app::{self, Activity, App, Block, NoteKind, ToolState, Welcome};
+use super::app::{self, Activity, App, Block, NoteKind, Picker, ToolState, Welcome};
 use crate::approve::Choice;
 use crate::status;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -40,7 +40,9 @@ pub fn draw(f: &mut Frame, app: &App) {
     composer(f, app, rows[3]);
     readout(f, app, rows[4]);
 
-    if let Some(a) = &app.approval {
+    if let Some(p) = &app.picker {
+        picker(f, area, p);
+    } else if let Some(a) = &app.approval {
         approval(f, area, &a.tool, &a.summary, a.choice);
     }
 }
@@ -424,6 +426,97 @@ fn transcript(f: &mut Frame, app: &App, area: Rect) {
     };
     let visible: Vec<Line> = lines.into_iter().skip(offset).take(height).collect();
     f.render_widget(Paragraph::new(Text::from(visible)), area);
+}
+
+/// The `/resume` list: a modal over the transcript, built the same way as the approval modal —
+/// one way of asking the reader to choose something, not two.
+fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
+    let w = (area.width as f32 * 0.7) as u16;
+    // Title, blank, the rows, blank, keys. Ask for a detail line per row and fall back to one
+    // line per row when the frame cannot give it — better a short list than a list whose rows
+    // are indistinguishable.
+    let count = picker.items.len() as u16;
+    let generous = count * 2 + 5;
+    let h = if generous <= area.height {
+        generous
+    } else {
+        (count + 5).min(area.height)
+    };
+    let x = area.x + (area.width.saturating_sub(w)) / 2;
+    let y = area.y + (area.height.saturating_sub(h)) / 2;
+    let rect = Rect {
+        x,
+        y,
+        width: w,
+        height: h,
+    };
+    f.render_widget(Clear, rect);
+
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled("Resume ", Style::default().fg(DIM)),
+            Span::styled("session", Style::default().fg(ACCENT)),
+            Span::styled(
+                format!("  {} stored", picker.items.len()),
+                Style::default().fg(FAINT),
+            ),
+        ]),
+        Line::from(""),
+    ];
+    // The room left after the title, the blank and the key line.
+    let room = rect.height.saturating_sub(5) as usize;
+    let detail = room >= picker.items.len() * 2;
+    let rows = if detail { room / 2 } else { room };
+    // A window that follows the cursor rather than moving the list.
+    let first = picker.cursor.saturating_sub(rows.saturating_sub(1));
+    for (i, item) in picker.items.iter().enumerate().skip(first).take(rows) {
+        let current = i == picker.cursor;
+        lines.push(if current {
+            Line::from(vec![
+                Span::styled("  › ", Style::default().fg(ACCENT)),
+                Span::styled(item.label(), Style::default().add_modifier(Modifier::BOLD)),
+            ])
+        } else {
+            Line::from(Span::styled(
+                format!("    {}", item.label()),
+                Style::default().fg(DIM),
+            ))
+        });
+        if detail {
+            // When and how much: how two similar previews are told apart.
+            lines.push(Line::from(Span::styled(
+                format!(
+                    "     {} · {} {} · {}",
+                    item.ago,
+                    item.messages,
+                    if item.messages == 1 {
+                        "message"
+                    } else {
+                        "messages"
+                    },
+                    item.id
+                ),
+                Style::default().fg(FAINT),
+            )));
+        }
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "↑↓ choose · enter open · esc cancel",
+        Style::default().fg(FAINT),
+    )));
+
+    let block = Box_::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT))
+        .title(Span::styled(" resume ", Style::default().fg(ACCENT)));
+    f.render_widget(
+        Paragraph::new(Text::from(lines))
+            .block(block)
+            .wrap(Wrap { trim: false })
+            .alignment(Alignment::Left),
+        rect,
+    );
 }
 
 fn composer(f: &mut Frame, app: &App, area: Rect) {

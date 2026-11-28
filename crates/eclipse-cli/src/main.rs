@@ -33,6 +33,10 @@ struct Cli {
     /// Resume this session in the interactive REPL
     #[arg(long, short = 's')]
     session: Option<String>,
+    /// Reopen the most recently used session for this profile, without knowing its id.
+    /// `-s <id>` stays the precise form; this is the one you use twenty times a day.
+    #[arg(long = "continue", short = 'c', conflicts_with = "session")]
+    continue_session: bool,
     /// Auto-approve tools whose policy is "ask" (dangerous)
     #[arg(long, short = 'y', global = true)]
     yes: bool,
@@ -163,7 +167,12 @@ enum SessionsCmd {
     /// List sessions, newest first
     List,
     /// Print a session transcript
-    Show { id: String },
+    Show {
+        id: String,
+        /// Only the last N messages, for a look before switching into it
+        #[arg(long)]
+        last: Option<usize>,
+    },
     /// Find sessions by what was said in them (message text and tool arguments)
     Search {
         /// Words to look for; all of them must appear in the same message
@@ -836,9 +845,30 @@ fn config_target(cli: &Cli) -> Result<PathBuf> {
     }
 }
 
+/// The session `--continue` should reopen: the most recently touched one for this profile.
+///
+/// Deliberately *not* workspace-scoped: the store does not record which workspace a session was
+/// used in, and guessing from the preview would be worse than saying so. One workspace, one
+/// history — until a `workspace` column exists.
+fn newest_session(cfg: &Config) -> Result<String> {
+    let store = SessionStore::new(cfg.sessions_dir(&process_env)?);
+    let mut sessions = store.list()?;
+    if sessions.is_empty() {
+        anyhow::bail!("no sessions to continue yet — send a message first, or drop --continue");
+    }
+    sessions.sort_by_key(|s| std::cmp::Reverse(s.updated_ms));
+    Ok(sessions.remove(0).id)
+}
+
 async fn real_main() -> Result<()> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
     let style = Style::for_stdout();
+    // Resolved once, here, so `run`, the REPL and the interface all see the same id and none of
+    // them has to know what "most recent" means.
+    if cli.continue_session && cli.session.is_none() {
+        cli.session = Some(newest_session(&load_config(&cli)?)?);
+    }
+    let cli = cli;
     match &cli.command {
         Some(Cmd::Plugins { action }) => match action {
             PluginsCmd::List => {
@@ -1194,8 +1224,24 @@ async fn real_main() -> Result<()> {
                         );
                     }
                 }
-                SessionsCmd::Show { id } => {
-                    for m in store.load(id)? {
+                SessionsCmd::Show { id, last } => {
+                    let mut messages = store.load(id)?;
+                    // `--last` is for the moment before switching into a session: enough to
+                    // recognise it, not a transcript to read in a terminal.
+                    if let Some(n) = last {
+                        let keep = (*n).max(1);
+                        if messages.len() > keep {
+                            let skipped = messages.len() - keep;
+                            messages = messages.split_off(skipped);
+                            eprintln!(
+                                "{}",
+                                style.dim(&format!(
+                                    "…{skipped} earlier messages not shown (--last {keep})"
+                                ))
+                            );
+                        }
+                    }
+                    for m in messages {
                         let who = match m.role {
                             Role::User => style.cyan("user"),
                             Role::Assistant => style.green("assistant"),
@@ -1265,6 +1311,10 @@ async fn real_main() -> Result<()> {
             if let Some(model) = cli.model.clone() {
                 agent.set_model(Some(model))?;
             }
+            // `run` has its own `-s`; the global one (`--continue` resolves into it) applies when
+            // the subcommand did not name a session. Without this, `-c run "…"` quietly started a
+            // new session instead of continuing the last one.
+            let session = session.clone().or_else(|| cli.session.clone());
             warn_about_plugins(&agent);
             startup_auto_prune(&cfg, session.as_deref());
             let started = std::time::Instant::now();
@@ -1338,9 +1388,19 @@ async fn real_main() -> Result<()> {
                 for d in registry.descriptors().into_iter().filter(|d| d.advertised) {
                     by_source.entry(d.source.label()).or_default().push(d.name);
                 }
+                // Resuming means the screen starts where the conversation stopped, so the
+                // transcript is read here, once, rather than by the interface on a blank frame.
+                let history = match cli.session.as_deref() {
+                    Some(id) if agent.store().exists(id) => {
+                        let records = agent.store().load_records(id)?;
+                        Some(tui::app::blocks_from(&records))
+                    }
+                    _ => None,
+                };
                 let setup = tui::Setup {
                     status,
                     groups: by_source.into_iter().collect(),
+                    history,
                     model: cfg.provider.model.clone(),
                     workspace: cfg.workspace_root(&process_env).display().to_string(),
                     profile: cfg.profile.clone(),

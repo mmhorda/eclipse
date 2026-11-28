@@ -37,6 +37,11 @@ pub enum UiEvent {
     },
     /// What the endpoint says it serves, and what went wrong if it said nothing.
     Models(Result<Vec<String>, String>),
+    /// The stored sessions, for `/resume`.
+    Sessions(Result<Vec<app::Picked>, String>),
+    /// A session that has been read back: its id, its transcript, and whether it was cut off
+    /// mid-tool-call.
+    Resumed(Result<(String, Vec<Block>, bool), String>),
     /// Nothing happened; exists so the spinner turns and the elapsed time moves.
     Tick,
 }
@@ -101,6 +106,10 @@ pub struct Setup {
     pub workspace: String,
     pub profile: Option<String>,
     pub session: Option<String>,
+    /// The stored transcript of `session`, when one was named. `None` means the interface starts
+    /// on the welcome pane; `Some` means it starts where the last conversation stopped, and the
+    /// bool says whether that conversation was cut off mid-tool-call.
+    pub history: Option<(Vec<Block>, bool)>,
     pub yes: bool,
 }
 
@@ -114,20 +123,38 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
         workspace,
         profile,
         session,
+        history,
         yes,
     } = setup;
     let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
     spawn_input(tx.clone());
 
     let mut app = App::new(status, &model, &workspace, profile);
-    app.blocks.push(app::Block::Welcome(app::Welcome {
-        version: env!("CARGO_PKG_VERSION").to_string(),
-        model: model.clone(),
-        endpoint: app.status.endpoint.clone(),
-        profile: app.profile.clone(),
-        workspace: app.workspace.clone(),
-        groups,
-    }));
+    match history {
+        // Resuming: the transcript is the session, not an empty screen with an old id in the
+        // header — which is what the first version of this did.
+        Some((blocks, interrupted)) => {
+            app.blocks = blocks;
+            if interrupted {
+                app.note(
+                    NoteKind::Warn,
+                    "the last turn was interrupted mid-tool-call; continuing answers that call \
+                     with a placeholder, which the model will see",
+                );
+            }
+            if app.blocks.is_empty() {
+                app.note(NoteKind::Info, "this session has no messages yet");
+            }
+        }
+        None => app.blocks.push(app::Block::Welcome(app::Welcome {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            model: model.clone(),
+            endpoint: app.status.endpoint.clone(),
+            profile: app.profile.clone(),
+            workspace: app.workspace.clone(),
+            groups,
+        })),
+    }
     app.session = session;
     app.status.session = app.session.clone();
     let agent = Arc::new(agent);
@@ -179,6 +206,25 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 app.set_models(models);
                 redraw = true;
             }
+            Ok(UiEvent::Sessions(Ok(items))) => {
+                app.set_sessions(items);
+                redraw = true;
+            }
+            Ok(UiEvent::Sessions(Err(why))) => {
+                app.note(NoteKind::Warn, format!("could not list sessions: {why}"));
+                redraw = true;
+            }
+            Ok(UiEvent::Resumed(Ok((id, blocks, interrupted)))) => {
+                app.apply_session(id, blocks, interrupted);
+                redraw = true;
+            }
+            Ok(UiEvent::Resumed(Err(why))) => {
+                app.note(
+                    NoteKind::Warn,
+                    format!("could not open that session: {why}"),
+                );
+                redraw = true;
+            }
             Ok(UiEvent::Models(Err(why))) => {
                 app.note(NoteKind::Warn, format!("could not list models: {why}"));
                 redraw = true;
@@ -204,12 +250,42 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                         }
                         redraw = true;
                     }
+                    Action::Resume(id) => {
+                        let agent = Arc::clone(&l.agent);
+                        let tx = l.tx.clone();
+                        l.handle.spawn(async move {
+                            let loaded = agent
+                                .store()
+                                .load_records(&id)
+                                .map(|records| {
+                                    let (blocks, interrupted) = app::blocks_from(&records);
+                                    (id, blocks, interrupted)
+                                })
+                                .map_err(|e| format!("{e:#}"));
+                            let _ = tx.send(UiEvent::Resumed(loaded));
+                        });
+                    }
                     Action::Command(cmd) => {
                         match command(&mut app, &cmd, &mut running_cancel) {
                             Command::Quit => app.quit = true,
                             Command::Keep => {}
                             Command::Ask(arg) => {
                                 ask_models(&l, &mut app, &arg, &mut model);
+                            }
+                            Command::Sessions => ask_sessions(&l, &mut app),
+                            Command::New => {
+                                let welcome = app.blocks.iter().find_map(|b| match b {
+                                    Block::Welcome(w) => Some(w.clone()),
+                                    _ => None,
+                                });
+                                match welcome {
+                                    // The pane is still the first block in a fresh session, so
+                                    // it can be reused rather than rebuilt.
+                                    Some(welcome) => app.start_new_session(Some(welcome)),
+                                    None => app.start_new_session(None),
+                                }
+                                model = app.model.clone();
+                                app.note(NoteKind::Info, "new session");
                             }
                         }
                         redraw = true;
@@ -235,6 +311,32 @@ struct Loop {
     tx: Sender<UiEvent>,
     agent: Arc<Agent>,
     allows: SessionAllows,
+}
+
+/// `/resume`: ask the store for the recent sessions and hand them to the picker.
+fn ask_sessions(l: &Loop, app: &mut App) {
+    app.note(NoteKind::Info, "reading recent sessions…");
+    let agent = Arc::clone(&l.agent);
+    let tx = l.tx.clone();
+    l.handle.spawn(async move {
+        let listed = agent
+            .store()
+            .list()
+            .map(|infos| {
+                infos
+                    .into_iter()
+                    .map(|s| app::Picked {
+                        id: s.id,
+                        title: s.title,
+                        ago: app::ago(s.updated_ms),
+                        messages: s.messages,
+                        preview: s.preview,
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(UiEvent::Sessions(listed));
+    });
 }
 
 /// `/model` and `/model <n|name>`: ask the endpoint, or switch to what it already told us.
@@ -306,6 +408,37 @@ fn spawn_input(tx: Sender<UiEvent>) {
 pub fn act(app: &mut App, key: KeyEvent) -> Action {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+
+    // The session list owns the keyboard while it is up, for the same reason an approval does:
+    // a stray key must not switch the session out from under a person.
+    if app.picker.is_some() {
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
+                if let Some(p) = app.picker.as_mut() {
+                    p.move_by(-1);
+                }
+                return Action::None;
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                if let Some(p) = app.picker.as_mut() {
+                    p.move_by(1);
+                }
+                return Action::None;
+            }
+            KeyCode::Enter => {
+                let chosen = app.picker.as_ref().and_then(|p| p.current()).cloned();
+                return match chosen {
+                    Some(item) => Action::Resume(item.id),
+                    None => Action::None,
+                };
+            }
+            KeyCode::Esc => {
+                app.picker = None;
+                return Action::None;
+            }
+            _ => return Action::None,
+        }
+    }
 
     // An approval owns the keyboard while it is up: a stray key must not answer it.
     if app.approval.is_some() {
@@ -531,6 +664,10 @@ enum Command {
     Quit,
     /// `/model` with an optional argument: empty means "ask the endpoint".
     Ask(String),
+    /// `/resume`: list the stored sessions.
+    Sessions,
+    /// `/new`: start a session that does not exist yet.
+    New,
 }
 
 fn command(app: &mut App, cmd: &str, running_cancel: &mut Option<Cancel>) -> Command {
@@ -539,17 +676,15 @@ fn command(app: &mut App, cmd: &str, running_cancel: &mut Option<Cancel>) -> Com
         "/help" => app.note(
             NoteKind::Info,
             "/new     start a new session\n\
+             /resume  open a stored session (↑↓, enter)\n\
+             /model   list the models this endpoint serves\n\
              /id      show the current session id\n\
              /status  tokens, cache, timings, budget\n\
              /clear   clear the transcript\n\
              /exit    quit\n\
              keys: esc stop · ⇧↑/⇧↓ scroll · ⌃U clear line · ⌃D quit",
         ),
-        "/new" => {
-            app.session = None;
-            app.status.session = None;
-            app.note(NoteKind::Info, "new session");
-        }
+        "/new" => return Command::New,
         "/id" => {
             let id = app.session.clone().unwrap_or_else(|| "(none yet)".into());
             app.note(NoteKind::Info, id);
@@ -559,6 +694,7 @@ fn command(app: &mut App, cmd: &str, running_cancel: &mut Option<Cancel>) -> Com
             app.note(NoteKind::Info, detail.trim_start().to_string());
         }
         "/clear" => app.blocks.clear(),
+        "/resume" | "/sessions" => return Command::Sessions,
         cmd if cmd == "/model" || cmd.starts_with("/model ") => {
             let arg = cmd.strip_prefix("/model").unwrap_or("").trim().to_string();
             return Command::Ask(arg);
@@ -731,18 +867,41 @@ mod tests {
     }
 
     #[test]
-    fn new_session_clears_the_id_without_losing_the_transcript() {
+    fn new_session_starts_empty_and_forgets_the_id() {
         let mut a = app();
         a.session = Some("s1".into());
         a.blocks.push(Block::User("hi".into()));
         let mut cancel = None;
-        command(&mut a, "/new", &mut cancel);
-        assert!(a.session.is_none());
-        assert_eq!(a.blocks.len(), 2, "history stays, plus the note");
+        // The command only asks; the loop owns the switch, because clearing the screen is a
+        // decision the loop makes once rather than something a key handler does behind its back.
+        assert_eq!(command(&mut a, "/new", &mut cancel), Command::New);
+        a.start_new_session(Some(welcome()));
+        assert!(a.session.is_none(), "the id goes");
+        assert!(a.status.session.is_none(), "and the readout agrees");
         assert_eq!(
-            command(&mut a, "/exit", &mut cancel),
-            Command::Quit,
-            "/exit asks to close"
+            a.blocks.len(),
+            1,
+            "the pane, and nothing from the old session"
         );
+        assert!(matches!(a.blocks[0], Block::Welcome(_)));
+    }
+
+    #[test]
+    fn resume_asks_the_loop_for_the_list() {
+        let mut a = app();
+        let mut cancel = None;
+        assert_eq!(command(&mut a, "/resume", &mut cancel), Command::Sessions);
+        assert_eq!(command(&mut a, "/sessions", &mut cancel), Command::Sessions);
+    }
+
+    fn welcome() -> app::Welcome {
+        app::Welcome {
+            version: "0.1.0".into(),
+            model: "m".into(),
+            endpoint: "127.0.0.1:1".into(),
+            profile: None,
+            workspace: "/w".into(),
+            groups: Vec::new(),
+        }
     }
 }
