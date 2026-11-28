@@ -15,6 +15,11 @@ or keys.
   fetches require approval unless you set their policy to `allow`.
 - **Stoppable:** Ctrl-C (CLI) or Stop (dashboard) ends a run at its next boundary and
   keeps your prompt; one session is never run by two processes at once.
+- **Extensible without a fork:** a plugin is a directory with a `plugin.toml` — it can add
+  tools, append prompt fragments, declare a provider wire profile, or guard tool calls with
+  hooks. No ABI, no interpreter, no rebuild (`examples/plugins/`).
+- **Profiles:** one install, several setups — each with its own config overlay, sessions,
+  history and plugins (`--profile work`).
 - **Small and auditable:** three crates (`agent-core` library, `rust-agent` CLI,
   `rust-agent-web` loopback-only dashboard), few dependencies, no external binaries, no
   JS build step.
@@ -117,6 +122,12 @@ Done (see the documentation above):
 - [x] One run per session across processes: an advisory `flock` on `<id>.lock`, waiting up
       to `sessions.lock_wait_secs` (default 30) before failing with the holder's pid. The
       kernel releases it when a process dies.
+- [x] Plugins: a directory with a `plugin.toml` adds tools (a JSON Schema plus a command),
+      prompt fragments, provider wire profiles and `before_tool`/`after_tool` hooks.
+      Allowlist-gated, reduced environment, explicit `override = true` to replace a
+      built-in, problems reported instead of fatal. Examples in `examples/plugins/`.
+- [x] Profiles: `--profile` / `RUST_AGENT_PROFILE` selecting a config overlay, its own
+      sessions, history and plugins; `rust-agent profiles list`, `plugins list`.
 - [x] Release packaging prep: fabricated repository URL removed, `agent-core` version
       requirement added, packaging verified locally where it can be: `agent-core`
       verifies green; binary crates package via `--no-verify` but cannot be verified
@@ -126,7 +137,8 @@ Honest list of what is **not** implemented:
 
 - [ ] Multi-channel gateways (chat bots, email, messaging apps) — currently only CLI and web.
 - [ ] Native (non-OpenAI-compatible) provider APIs.
-- [ ] Plugin/tool extension mechanism beyond the Rust `Tool` trait; MCP support.
+- [ ] MCP support: a `kind = "mcp"` plugin (stdio JSON-RPC) is parsed and reported as
+      unsupported. Any other plugin runtime (WASM, embedded scripting) is also absent.
 - [ ] Published crates / releases: nothing is published to crates.io or any registry
       (`cargo publish` needs a registry and credentials and has not been run); no
       release binaries or release automation.

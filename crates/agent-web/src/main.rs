@@ -26,6 +26,9 @@ struct Args {
     /// Override web.port
     #[arg(long)]
     port: Option<u16>,
+    /// Use a profile: its config overlay, its own sessions, its own plugins
+    #[arg(long, env = "RUST_AGENT_PROFILE")]
+    profile: Option<String>,
 }
 
 /// The dashboard is plain HTTP behind a single shared token, so it only binds to
@@ -64,7 +67,11 @@ fn auth_token(cfg: &Config) -> Result<String> {
 #[tokio::main]
 async fn main() -> Result<()> {
     let args = Args::parse();
-    let cfg = Config::load(args.config.as_deref())?;
+    let cfg = Config::load_with_profile(
+        args.config.as_deref(),
+        args.profile.as_deref(),
+        &process_env,
+    )?;
     let token = auth_token(&cfg)?;
     let addr = bind_addr(
         args.host.as_deref().unwrap_or(&cfg.web.host),
@@ -73,7 +80,12 @@ async fn main() -> Result<()> {
 
     let store = SessionStore::new(cfg.sessions_dir(&process_env)?);
     let (agent, config_error) = match Agent::from_config(&cfg) {
-        Ok(a) => (Some(Arc::new(a)), None),
+        Ok(a) => {
+            for problem in &a.plugins().problems {
+                eprintln!("plugin: {problem}");
+            }
+            (Some(Arc::new(a)), None)
+        }
         Err(e) => {
             eprintln!("warning: {e}; chat is disabled until the config is fixed");
             (None, Some(e.to_string()))

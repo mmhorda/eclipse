@@ -13,6 +13,8 @@ not be verified are marked **(unverified)** and collected under
 - [Runtime loop](#runtime-loop)
 - [Context management](#context-management)
 - [Storage layout](#storage-layout)
+- [Plugins](#plugins)
+- [Profiles](#profiles)
 - [Security model](#security-model)
 - [Web dashboard internals](#web-dashboard-internals)
 - [Limitations](#limitations)
@@ -52,6 +54,7 @@ checked in CI), licence `Apache-2.0 OR MIT`.
 | `message` | OpenAI-compatible chat types: `Role`, `Message` (`content` optional, `tool_calls`, `tool_call_id`), `ToolCall`, `FunctionCall` (arguments kept as the model's raw JSON string). |
 | `runtime` | `Agent`: the model ⇄ tool loop, persistence as it goes, the in-process session mutex plus the cross-process `flock`, cancellation check points, events (`AgentEvent`), memory status (`MemoryStatus`). |
 | `cancel` | `Cancel`: a cloneable cancellation token (`AtomicBool` + `Notify`) with `cancel`, `is_cancelled` and an awaitable `cancelled`. |
+| `plugins` | `load` / `Plugins`: discover and parse `plugin.toml` manifests, build `CommandTool`s and `Hook`s, collect `ProviderProfile`s and prompt fragments. `Hooks::before` / `Hooks::after` run the hook processes. Nothing here links to plugin code. |
 | `provider` | `ChatProvider` trait (`chat`, `chat_stream`; the default `chat_stream` just calls `chat`) and `OpenAiProvider` (`reqwest`): request building, retry/backoff, SSE streaming. |
 | `stream` | Pure, I/O-free streaming helpers: `SseParser` (bytes → SSE events) and `StreamAccumulator` (chunks → a complete `Message`). |
 | `tools` | `Tool` and `Approver` traits, `ToolRegistry` (policy gating, dispatch, output cap), `ReadFile`, `WriteFile`, `Shell`, `Fetch`, workspace confinement. |
@@ -326,6 +329,100 @@ State directory `<state>` = `$XDG_STATE_HOME/rust-agent` (default
   once (it skips entirely instead) and never deletes the session being resumed with `-s`.
   The web server never prunes.
 
+## Plugins
+
+A plugin is a directory with a `plugin.toml`; `agent-core/src/plugins.rs` is the whole
+implementation. There is no dynamic linking, no embedded interpreter and no in-process
+plugin code — the plugin's manifest is data, and the only thing that executes is a process
+the manifest names. A plugin therefore cannot corrupt the agent's memory, and the formats
+can change without an ABI.
+
+### Discovery and precedence
+
+`Config::plugins_dirs` returns, in order:
+
+1. `<config dir>/profiles/<profile>/plugins` (only when a profile is active),
+2. `[plugins] dir` (tilde-expanded) or `<config dir>/plugins`.
+
+`plugins::load(&dirs, &cfg.plugins.enabled)` walks each directory in order; a directory
+with a `plugin.toml` whose name is in the allowlist is loaded. The **first** plugin with a
+given name wins, so a profile's copy shadows the shared copy. Rejections — TOML error, name
+not matching the directory, `api` newer than [`API`], a tool name outside `[A-Za-z0-9_-]`,
+a missing prompt/schema file, an enabled name that was not found — become entries in
+`Plugins::problems`. They are warnings on stderr and rows in `rust-agent plugins list`;
+they never stop the agent, because a broken plugin must not lock you out of your own tool.
+
+### What gets registered
+
+- `Plugins::tools(workspace, max_bytes, builtin_names)` builds a `CommandTool` per
+  `[[tool]]`. A tool whose name already exists (a built-in, or an earlier plugin's tool) is
+  rejected unless the manifest says `override = true`; then `ToolRegistry::register`
+  replaces it (the registry is keyed by name, so last write wins).
+- `Plugins::hooks()` builds `Hook`s; the runtime passes them to
+  `ToolRegistry::with_hooks`, and `ToolRegistry::dispatch` runs them around every call:
+  `policy deny` → **`before` hooks** → approval → the tool → **`after` hooks**. Guards
+  pre-empt the approval prompt by design: a call a guard refuses is never shown to the
+  user, which is also asserted by a test.
+- `Plugins::prompts()` is appended to `agent.system_prompt` by `join_prompt` — additive
+  only, fragments cannot rewrite or remove the configured prompt.
+- `Plugins::provider_profiles()` is handed to `OpenAiProvider::with_profiles`.
+
+### Process contract
+
+`run_command` (plugins.rs) is the only place a plugin process is started:
+
+| | |
+|---|---|
+| argv | from the manifest, never through a shell |
+| cwd | the workspace, or the plugin directory (`cwd = "plugin"`) |
+| stdin | one JSON object (tool: `{tool, arguments, plugin, workspace}`; hooks add `event`, `output`, `is_error`) |
+| stdout | the tool result / the hook's new output, capped at `max_output_bytes` (`read_capped`, same as `shell`) |
+| stderr | carried back to the model on failure; the refusal reason for `before_tool` |
+| exit | `0` = success; anything else = failure (or refusal, for `before_tool`) |
+| env | `env_clear()` then `PATH`, `HOME`, `LANG`, `TZ`, the manifest's `env` names, `RUST_AGENT_TOOL`, `RUST_AGENT_ARGS`, `RUST_AGENT_WORKSPACE`, `RUST_AGENT_PLUGIN_DIR` — never the agent's whole environment, which can hold the API key |
+| lifetime | `kill_on_drop(true)`, own process group on Unix, timeout default 30 s clamped to 1–600 s |
+
+Hooks: a `before_tool` hook that cannot run (spawn failure, timeout, no such file) yields
+`Verdict::Deny`, i.e. fail closed. An `after_tool` hook that fails leaves the outcome
+untouched (fail open for edits, since the tool already ran).
+
+### Deliberately not there
+
+`kind = "mcp"` parses and is rejected with "not supported by this build" rather than
+silently ignored: an MCP stdio client is the obvious next plugin kind, and the manifest
+already carries the shape. No WASM, no embedded scripting language, no plugin registry, no
+signature checks — plugins are trusted local files, and the mitigation is the allowlist,
+not a sandbox.
+
+## Profiles
+
+A profile is a named overlay plus its own state. `Config::load_with_profile(explicit,
+profile, env)`:
+
+1. resolves the name: argument, else `RUST_AGENT_PROFILE`, and validates it
+   (`[A-Za-z0-9_-]{1,64}`, since it becomes a directory name);
+2. reads the base config file (explicit path, default path, or built-in defaults) as a
+   `toml::Value`;
+3. deep-merges `<config dir>/profiles/<name>/config.toml` over it with `merge_toml`
+   (tables merge key by key, **arrays and scalars replace**);
+4. deserialises once, records `cfg.profile`, and applies the environment overrides last.
+
+Paths:
+
+| | default profile | named profile |
+|---|---|---|
+| state dir | `<state>` | `<state>/profiles/<name>` |
+| sessions | `<state>/sessions` | `<state>/profiles/<name>/sessions` |
+| REPL history | `<state>/history` | `<state>/profiles/<name>/history` |
+| plugin dirs | shared | profile's own, then shared |
+| config | base file | base file + overlay |
+
+`default` is special only in that its state stays in the plain state directory: an existing
+install keeps its sessions when profiles are introduced. `[sessions] dir`, when set, still
+wins over both, and `sessions.dir` is not profile-aware (an explicit path is explicit).
+`Config::profile` is `#[serde(skip)]`, so it never appears in `config show` output — the CLI
+prints `# profile: <name>` as a comment instead.
+
 ## Security model
 
 The threat model is a single trusted user on a machine they control, talking to a model
@@ -536,7 +633,10 @@ Deliberately not implemented (the authoritative list is the README TODO):
 
 - Multi-channel gateways (chat bots, email, messaging apps): only CLI and web.
 - Native non-OpenAI-compatible provider APIs.
-- Plugin/extension mechanism beyond the Rust `Tool` trait; no MCP.
+- MCP as a plugin kind (`kind = "mcp"` is parsed and rejected, not implemented), and any
+  plugin execution model other than "run a command" — no WASM, no in-process scripting.
+- Plugin signing, a plugin registry, or any sandbox around plugin processes: a plugin is
+  trusted local code.
 - Published crates, release binaries or release automation.
 - A real `shell` sandbox (no filesystem/network isolation, no resource limits; a child
   that leaves its process group escapes the kill; on non-Unix only the direct child is
@@ -551,6 +651,12 @@ Other honest limits found while documenting:
 - Provider retry is HTTP-status-only (429/5xx); network errors and interrupted streams
   are not retried or resumed.
 - `write_file` has no content-size cap; `confine` has a TOCTOU window.
+- A plugin tool or hook runs with the user's privileges and no sandbox; its own `policy`
+  field may say `allow`, which is a decision the manifest makes, not the config.
+- `before_tool` hooks cost one process per tool call, and a plugin that hangs costs its
+  timeout (up to 600 s) before the call is refused.
+- Profiles share one plugin allowlist shape but not one allowlist: an overlay that sets
+  `[plugins] enabled` replaces the base array rather than extending it.
 - The session lock is advisory and Unix-only (`flock`); on non-Unix targets, and for
   anything that does not take the lock (e.g. `sessions show`/`export`), two processes can
   still read the same transcript. The lock also does not protect against `sessions
@@ -582,17 +688,18 @@ actually exercise:
 
 | Area | Where | Covered |
 |------|-------|---------|
-| Config | `agent-core/src/config.rs` (14) | defaults (including `lock_wait_secs = 30`), TOML parse, unknown-policy rejection, env overrides and `api_key_env` precedence, XDG/`HOME` path derivation, explicit-vs-default missing file, starter config parses and matches defaults, refuses to overwrite, `auto_prune` default, `~` expansion, redaction of `api_key` and `web.auth_token` (the starter token itself is checked by the CLI integration tests) |
+| Config | `agent-core/src/config.rs` (20) | defaults (including `lock_wait_secs = 30`), TOML parse, unknown-policy rejection, env overrides and `api_key_env` precedence, XDG/`HOME` path derivation, explicit-vs-default missing file, starter config parses and matches defaults, refuses to overwrite, `auto_prune` default, `~` expansion, redaction of `api_key` and `web.auth_token` (the starter token itself is checked by the CLI integration tests); profile overlay merge, profile name validation, the environment/argument precedence, the default profile keeping the plain state dir, and plugin directory order |
 | Session store | `session.rs` (31) | JSONL round-trip, truncated tail (load and repair), rename/delete/export (JSON, Markdown), id and title validation, prune candidates (age/count), `auto_prune` outcomes incl. the 10 boundary and protected session, memory sidecar validation, size limit, per-session scoping, `0600` modes, lock exclusion (second holder refused, holder pid named, released on drop, per-session), the wait deadline, and the lock file going with the session |
 | Tools | `tools.rs` (22), `netguard.rs` (5), `html.rs` (5) | dispatch/policy (deny, ask, unknown, bad JSON), confinement (`..`, absolute, symlink, dangling symlink), `read_file` bounds, shell output cap, timeout, grandchild kill, SIGKILL escalation, allowlist; fetch scheme checks, SSRF rejection, no-redirect, HTML conversion, raw, non-HTML; pure IP classification; HTML-to-text |
 | Streaming | `stream.rs` (7) | SSE parser edge cases, accumulator (tool-call assembly, usage-only chunks, errors) |
-| Provider | `provider.rs` (18) | local mock HTTP and SSE servers: bearer header, error mapping, incremental delivery (gated by a `Notify`), tool-call assembly, cut stream, JSON fallback, retry/backoff/`Retry-After`, no retry on 4xx or network error |
+| Provider | `provider.rs` (24) | local mock HTTP and SSE servers: bearer header, error mapping, incremental delivery (gated by a `Notify`), tool-call assembly, cut stream, JSON fallback, retry/backoff/`Retry-After`, no retry on 4xx or network error; wire profiles (openai vs llamacpp, plugin override, tools disabled, reply-cap field name, unknown profile) |
 | Context | `context.rs` (12) | token estimate, trimming plan (oldest whole turns, latest turn and tool-call pairing kept, tool specs counted), summary request building and caps, summary cleaning (the exact note wording is asserted in the runtime tests) |
-| Runtime | `runtime.rs` (25) | scripted provider: tool loop, policy gating, trimming, summarisation (one request per run, failure fallback), memory reuse/save/invalid/corrupt/save-failed/per-session, per-session serialisation, dangling-call repair, max iterations, invalid id; cancellation: mid-request stop with the prompt kept and no reply written, an already-cancelled token writing nothing, and a cancelled tool call repaired on the next run |
+| Runtime | `runtime.rs` (29) | scripted provider: tool loop, policy gating, trimming, summarisation (one request per run, failure fallback), memory reuse/save/invalid/corrupt/save-failed/per-session, per-session serialisation, dangling-call repair, max iterations, invalid id; cancellation: mid-request stop with the prompt kept and no reply written, an already-cancelled token writing nothing, and a cancelled tool call repaired on the next run; plugins: a plugin tool running through the loop, a guard refusing `shell` from a manifest, a guard pre-empting the approval prompt, prompt fragments appended, and `from_config_with_env` loading only enabled plugins while reporting a broken one |
+| Plugins | `plugins.rs` (21) | manifest parsing (every section, `deny_unknown_fields`), name/directory match, newer `api`, allowlist gating, profile shadowing, the explicit `override` rule and its refusal, missing command, `kind = "mcp"`, inline vs file schemas and a missing schema file, prompt fragments (order, missing file, both/neither), provider-profile ordering, a command tool's stdin JSON and exit-code error, workspace cwd plus the reduced environment, timeout, `before_tool` refusal and fail-closed spawning, `after_tool` rewrite and no-op, and the shipped `examples/plugins/` loading cleanly |
 | Cancel | `cancel.rs` (4) | starts unset and latches, clones share one flag, `cancelled()` wakes a waiter and returns at once when already set |
 | Token | `token.rs` (2) | random hex and constant-time compare |
 | CLI units | `markdown.rs` (10), `ui.rs` (13), `repl.rs` (4), `main.rs` (3) | markdown rendering rules, event printing and `sanitize`, history round-trip/cap/unreadable file; in `main.rs`: the `clap` definition is valid, global/`run` flag parsing, auto-prune report wording |
-| CLI binary | `agent-cli/tests/cli.rs` (20) | `config init` (token, `0600`, never printed, `--force`), `run` without provider, incremental streaming output, piped output has no ANSI, `sessions` list/show/rename/delete/export/prune (`--force` boundary), `show` memory section, REPL without a TTY and on EOF (no history file), auto-prune cases, a second process refused while one holds the session (naming the holder pid) and the lock freed by killing it, SIGINT cancelling a run in-flight (exit 130, `[cancelled]`, prompt kept) |
+| CLI binary | `agent-cli/tests/cli.rs` (24) | `config init` (token, `0600`, never printed, `--force`), `run` without provider, incremental streaming output, piped output has no ANSI, `sessions` list/show/rename/delete/export/prune (`--force` boundary), `show` memory section, REPL without a TTY and on EOF (no history file), auto-prune cases, a second process refused while one holds the session (naming the holder pid) and the lock freed by killing it, SIGINT cancelling a run in-flight (exit 130, `[cancelled]`, prompt kept), `plugins list` (enabled/off/broken visibility), a broken plugin warning without stopping a run, and profile overlay + per-profile sessions + `profiles list` |
 | Web | `agent-web/src/{app,main}.rs` (28) | login/401/cookie flags, logout, login store cap, Host and Origin checks, hardening headers, `/healthz`, index rendering/escaping, session endpoints and bad ids, chat validation (400/503), 429 concurrency cap, SSE event sequence and per-chunk `delta`, `context_trimmed`, approvals (approve, deny, timeout, disconnect cleanup), `POST /api/runs/:id/cancel` (stops an in-flight run, `cancelled` + `done`, provider future dropped, run then 404s; 400/404 for bad and unknown ids), a closed connection cancelling the run, loopback bind rule, token-length rule |
 
 Not covered by any test: markdown on a real terminal, `confine` TOCTOU, proxy/SSRF

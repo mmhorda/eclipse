@@ -14,6 +14,8 @@ repository; where something is approximate or missing, it says so.
 - [Tools and approvals](#tools-and-approvals)
 - [Sessions](#sessions)
 - [Context trimming and per-session memory](#context-trimming-and-per-session-memory)
+- [Plugins](#plugins)
+- [Profiles](#profiles)
 - [The web dashboard (`rust-agent-web`)](#the-web-dashboard-rust-agent-web)
 - [Honest caveats](#honest-caveats)
 - [Honest state of the project](#honest-state-of-the-project)
@@ -186,11 +188,18 @@ retention_keep_count = 0      # 0 = no count limit
 auto_prune = false            # opt in to pruning at CLI startup
 lock_wait_secs = 30           # how long to wait for another process using the same session
 
+[plugins]
+dir = ...                     # default: <config dir>/plugins
+enabled = []                  # allowlist; nothing loads unless named here
+
 [web]
 host = "127.0.0.1"
 port = 8787
 auth_token = "<64 hex>"       # written by `config init`
 ```
+
+Under `[provider]` there are also `profile` (wire dialect: `openai` or `llamacpp`, default
+`openai`) and `max_tokens` (reply cap; unset = no cap).
 
 Unknown values for a policy (anything other than `deny`/`ask`/`allow`) are rejected
 when the config loads.
@@ -419,6 +428,151 @@ turns that need dropping. It is:
 - **approximate and model-written**: it can be wrong or incomplete, and is not a
   substitute for the transcript;
 - the only "memory" there is. There is **no long-term, cross-session memory**.
+
+## Plugins
+
+A plugin is a directory containing `plugin.toml`. That file is the whole interface: it
+declares tools, prompt fragments, provider profiles and hooks. Nothing is compiled or
+loaded into the agent — the only thing that ever runs is a **command the manifest names**,
+as a separate process. So the agent stays one static binary, a plugin crash is not an agent
+crash, and reviewing a plugin means reading two files.
+
+Plugins live in:
+
+1. `<config dir>/profiles/<profile>/plugins/` — visible to that profile only, wins on a
+   name clash;
+2. `<config dir>/plugins/` — shared by every profile (or `plugins dir` if you set one).
+
+Nothing loads unless the plugin's directory name is listed:
+
+```toml
+[plugins]
+enabled = ["git-tools", "shell-guard"]
+```
+
+`rust-agent plugins list` shows what is installed, what is enabled, which tools each one
+offers, and — crucially — **why one failed to load**. A broken plugin never stops the
+agent; it prints a `plugin:` warning and is skipped. Copy-ready examples ship in
+`examples/plugins/`.
+
+### Manifest
+
+```toml
+name = "git-tools"          # must match the directory name
+version = "0.1.0"
+api = 1                     # manifest version this plugin was written for
+description = "Read-only git tools"
+
+[[tool]]
+name = "git_status"
+description = "Show the short working-tree status."   # the model reads this
+parameters = "tools/git_status.json"                 # JSON Schema file, or an inline table
+command = ["git", "status", "--short"]               # argv, no shell
+cwd = "workspace"           # "workspace" (default) or "plugin"
+timeout_secs = 10           # default 30, capped at 600
+policy = "allow"            # deny | ask (default) | allow
+env = ["GIT_DIR"]           # extra variables copied from the agent's environment
+override = true             # only to replace a built-in tool of the same name
+
+[[prompt]]
+text = "The workspace is a git repository."
+# or: file = "prompts/notes.md"
+
+[[provider_profile]]
+name = "llamacpp-thinking"
+tool_choice = false
+stream_usage = false
+max_tokens_field = "max_tokens"
+supports_tools = true
+[provider_profile.body]                       # merged into every request body, last
+chat_template_kwargs = { enable_thinking = false }
+
+[[hook]]
+event = "before_tool"       # or "after_tool"
+tool = "shell"              # or "*" / absent for every tool
+command = ["./guard.sh"]
+cwd = "plugin"
+timeout_secs = 5
+```
+
+Unknown keys are an error, not silence: a typo in a manifest is reported instead of being
+ignored.
+
+### What a tool command receives
+
+- **stdin**: one JSON object —
+  `{"tool": "...", "arguments": {...}, "plugin": "...", "workspace": "/abs/path"}`.
+  The model's arguments are passed through as it wrote them.
+- **environment**: a fixed minimum (`PATH`, `HOME`, `LANG`, `TZ`), plus the names in the
+  tool's `env`, plus `RUST_AGENT_TOOL`, `RUST_AGENT_ARGS` (the same JSON as stdin),
+  `RUST_AGENT_WORKSPACE` and `RUST_AGENT_PLUGIN_DIR`. **The rest of the agent's environment
+  is not passed**, so an API key in your shell is not exposed to plugin code by accident.
+- **stdout** becomes the tool result (capped by `tools.max_output_bytes`); a non-zero exit
+  is a tool error that carries stdout *and* stderr back to the model.
+
+### Hooks
+
+Hooks are how a plugin adjusts behaviour that already exists.
+
+- `before_tool` gets the call on stdin and decides: exit `0` allows it, anything else
+  refuses it and its stderr becomes the reason the model sees. It runs **before** the
+  approval prompt, so a guard refusing a call never asks you first. A guard that cannot
+  run (missing file, timeout, crash) refuses — fail closed.
+- `after_tool` gets the outcome on stdin (`{"tool","arguments","output","is_error",...}`)
+  and, if it exits `0` and prints something, that stdout becomes the new output. This is
+  the redaction/edit point; printing nothing leaves the output untouched.
+
+Hooks add a process per tool call, so keep them small and fast.
+
+### Trust
+
+A plugin is code execution with your privileges, exactly like a skill or a shell script.
+The controls are: nothing loads unless you name it, replacing a built-in tool needs an
+explicit `override = true`, plugin tools still go through the normal `deny`/`ask`/`allow`
+policy (default `ask`), and the environment is reduced. Nothing else is sandboxed: a plugin
+tool can do what your user can do. Read a plugin before you enable it.
+
+## Profiles
+
+A profile is a second (third, …) self-contained setup: its own config overlay, its own
+sessions, its own REPL history, its own plugins.
+
+```sh
+rust-agent --profile work run "summarise the standup"
+rust-agent --profile work            # REPL with that profile's sessions
+RUST_AGENT_PROFILE=work rust-agent   # same thing from the environment
+rust-agent profiles list             # what exists, which is current, session counts
+```
+
+```
+<config dir>/profiles/work/config.toml   # overlay, merged over the base config
+<config dir>/profiles/work/plugins/      # plugins only this profile sees
+<state dir>/profiles/work/sessions/      # this profile's transcripts
+<state dir>/profiles/work/history        # this profile's REPL history
+```
+
+The overlay is a normal config file and is merged **key by key** over the base config, so a
+profile can change one provider setting or the system prompt without restating the rest:
+
+```toml
+# profiles/work/config.toml
+[agent]
+system_prompt = "You are terse. No preamble."
+
+[provider]
+model = "qwen3-coder"
+```
+
+Rules worth knowing:
+
+- `--profile` beats `RUST_AGENT_PROFILE`; both beat nothing.
+- The profile named `default` is the default profile: it may have an overlay and plugins of
+  its own, but its state lives in the plain state directory, so an existing install keeps
+  working untouched.
+- Arrays (like `[plugins] enabled`) are replaced by the overlay, not appended to.
+- Profile names are `[A-Za-z0-9_-]`, 1–64 characters (they become directory names).
+- The dashboard takes `--profile` too, and a profile with its own `web.auth_token` is a
+  separate login.
 
 ## The web dashboard (`rust-agent-web`)
 

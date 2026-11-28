@@ -8,7 +8,6 @@
 //! owner-only (`0600`) because prompts can contain sensitive text. It keeps the most
 //! recent [`MAX_HISTORY`] entries and skips consecutive duplicates.
 
-use agent_core::config::{state_dir, EnvFn};
 use rustyline::error::ReadlineError;
 use rustyline::{Config, DefaultEditor};
 use std::io::{BufRead, IsTerminal, Write};
@@ -16,8 +15,10 @@ use std::path::{Path, PathBuf};
 
 pub const MAX_HISTORY: usize = 1000;
 
-pub fn history_path(env: EnvFn) -> Option<PathBuf> {
-    state_dir(env).map(|d| d.join("history"))
+/// `<state>/history`. The state directory comes from the config, so a profile keeps its
+/// own REPL history beside its own sessions.
+pub fn history_path(state_dir: Option<PathBuf>) -> Option<PathBuf> {
+    state_dir.map(|d| d.join("history"))
 }
 
 /// What one attempt to read a line produced.
@@ -170,18 +171,12 @@ mod tests {
     }
 
     #[test]
-    fn history_path_is_under_the_state_dir() {
-        let env = |k: &str| (k == "HOME").then(|| "/home/u".to_string());
+    fn history_path_is_under_the_given_state_dir() {
         assert_eq!(
-            history_path(&env).unwrap(),
+            history_path(Some(PathBuf::from("/home/u/.local/state/rust-agent"))).unwrap(),
             PathBuf::from("/home/u/.local/state/rust-agent/history")
         );
-        let env = |k: &str| (k == "XDG_STATE_HOME").then(|| "/x".to_string());
-        assert_eq!(
-            history_path(&env).unwrap(),
-            PathBuf::from("/x/rust-agent/history")
-        );
-        assert!(history_path(&|_: &str| None).is_none());
+        assert!(history_path(None).is_none());
     }
 
     #[test]

@@ -5,9 +5,10 @@ mod ui;
 use agent_core::cancel::Cancel;
 use agent_core::config::{self, process_env, Config};
 use agent_core::message::Role;
+use agent_core::plugins;
 use agent_core::runtime::{Agent, AgentEvent};
 use agent_core::session::{now_ms, AutoPrune, ExportFormat, SessionStore, PRUNE_CONFIRM_ABOVE};
-use agent_core::tools::{AllowAll, Approver};
+use agent_core::tools::{AllowAll, Approver, ToolRegistry};
 use agent_core::Error;
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
@@ -32,6 +33,10 @@ struct Cli {
     /// Auto-approve tools whose policy is "ask" (dangerous)
     #[arg(long, short = 'y', global = true)]
     yes: bool,
+    /// Use a profile: its config overlay, its own sessions, its own plugins
+    /// (default: `default`, or $RUST_AGENT_PROFILE)
+    #[arg(long, global = true, env = "RUST_AGENT_PROFILE")]
+    profile: Option<String>,
     #[command(subcommand)]
     command: Option<Cmd>,
 }
@@ -55,6 +60,28 @@ enum Cmd {
         #[command(subcommand)]
         action: SessionsCmd,
     },
+    /// Inspect plugins: what is installed, what is enabled, what failed to load
+    Plugins {
+        #[command(subcommand)]
+        action: PluginsCmd,
+    },
+    /// Inspect profiles
+    Profiles {
+        #[command(subcommand)]
+        action: ProfilesCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum PluginsCmd {
+    /// List every plugin directory and whether it loads
+    List,
+}
+
+#[derive(Subcommand)]
+enum ProfilesCmd {
+    /// List profiles, their config overlays and their sessions
+    List,
 }
 
 #[derive(Subcommand)]
@@ -275,14 +302,19 @@ async fn run_prompt(
     }
 }
 
-async fn repl(agent: Agent, mut session: Option<String>, yes: bool) -> Result<()> {
+async fn repl(
+    agent: Agent,
+    mut session: Option<String>,
+    yes: bool,
+    history: Option<PathBuf>,
+) -> Result<()> {
     let out = Style::for_stdout();
     eprintln!(
         "{} {}",
         out.bold("rust-agent"),
         out.dim("— /help for commands, /exit to quit")
     );
-    let mut reader = repl::LineReader::detect(repl::history_path(&process_env));
+    let mut reader = repl::LineReader::detect(repl::history_path(history));
     let plain_prompt = format!("{} ", out.cyan("you>"));
     loop {
         let line = match reader.read("you> ", &plain_prompt)? {
@@ -336,6 +368,163 @@ async fn repl(agent: Agent, mut session: Option<String>, yes: bool) -> Result<()
     Ok(())
 }
 
+/// Load the config for the profile this invocation selected.
+fn load_config(cli: &Cli) -> Result<Config> {
+    Ok(Config::load_with_profile(
+        cli.config.as_deref(),
+        cli.profile.as_deref(),
+        &process_env,
+    )?)
+}
+
+/// A plugin that failed to load is a warning on stderr, never a reason to stop: the agent
+/// keeps working without it, and `rust-agent plugins list` shows what happened.
+fn warn_about_plugins(agent: &Agent) {
+    let style = Style::for_stderr();
+    for problem in &agent.plugins().problems {
+        eprintln!("{} {problem}", style.yellow("plugin:"));
+    }
+}
+
+fn print_plugins(cfg: &Config, style: &Style) {
+    let dirs = cfg.plugins_dirs(&process_env);
+    let loaded = plugins::load(&dirs, &cfg.plugins.enabled);
+    println!(
+        "{} {}",
+        style.dim("profile:"),
+        style.cyan(cfg.profile_name())
+    );
+    for dir in &dirs {
+        let mark = if dir.is_dir() { "" } else { " (missing)" };
+        println!("{} {}{}", style.dim("search:"), dir.display(), mark);
+    }
+    let found = plugins::discover_all(&dirs);
+    if found.is_empty() {
+        println!("no plugins installed (a plugin is a directory with a plugin.toml)");
+    }
+    for (name, dir) in found {
+        let on = cfg.plugins.enabled.iter().any(|e| e == &name);
+        let state = if on {
+            style.green("enabled")
+        } else {
+            style.dim("       off")
+        };
+        match loaded.get(&name) {
+            Some(p) => {
+                println!(
+                    "{} {} v{} — {}",
+                    state,
+                    style.cyan(&p.name),
+                    if p.version.is_empty() {
+                        "?"
+                    } else {
+                        &p.version
+                    },
+                    sanitize(&p.description, false)
+                );
+                let m = &p.manifest;
+                println!(
+                    "          {} tool(s), {} prompt fragment(s), {} hook(s), {} provider \
+                     profile(s)",
+                    m.tools.len(),
+                    m.prompts.len(),
+                    m.hooks.len(),
+                    m.provider_profiles.len()
+                );
+                let tools: Vec<&str> = m.tools.iter().map(|t| t.name.as_str()).collect();
+                if !tools.is_empty() {
+                    println!("          tools: {}", tools.join(", "));
+                }
+            }
+            None if on => println!("{} {} (failed to load)", style.red("broken "), name),
+            None => println!(
+                "{} {} {}",
+                state,
+                name,
+                style.dim(&dir.display().to_string())
+            ),
+        }
+    }
+    // Rejections that only appear once the tools are built (collisions, bad schemas).
+    for problem in &loaded.problems {
+        println!("{} {problem}", style.yellow("problem:"));
+    }
+    // Built with the real built-in names, so a plugin that shadows `shell` without
+    // `override = true` is reported here exactly as it would be at startup.
+    let workspace = cfg.workspace_root(&process_env);
+    let builtin = ToolRegistry::from_config(&cfg.tools, workspace.clone()).names();
+    let (_, problems) = loaded.tools(&workspace, cfg.tools.max_output_bytes, &builtin);
+    for problem in &problems {
+        println!("{} {problem}", style.yellow("problem:"));
+    }
+}
+
+fn print_profiles(cfg: &Config, style: &Style) {
+    let current = cfg.profile_name();
+    let mut names = vec!["default".to_string()];
+    if let Some(config_dir) = config::config_dir(&process_env) {
+        let root = config_dir.join("profiles");
+        if let Ok(entries) = std::fs::read_dir(&root) {
+            let mut found: Vec<String> = entries
+                .flatten()
+                .filter(|e| e.path().is_dir())
+                .map(|e| e.file_name().to_string_lossy().to_string())
+                .collect();
+            found.sort();
+            for name in found {
+                if !names.contains(&name) {
+                    names.push(name);
+                }
+            }
+        }
+    }
+    for name in names {
+        let here = name == current;
+        let marker = if here {
+            style.green("*")
+        } else {
+            " ".to_string()
+        };
+        let mut bits = Vec::new();
+        if let Some(config_dir) = config::config_dir(&process_env) {
+            let overlay = config_dir.join("profiles").join(&name).join("config.toml");
+            let plugins = config_dir.join("profiles").join(&name).join("plugins");
+            if overlay.exists() {
+                bits.push("config overlay".to_string());
+            }
+            if plugins.is_dir() {
+                bits.push("own plugins".to_string());
+            }
+        }
+        let sessions = config::state_dir_for(&process_env, Some(&name))
+            .map(|d| d.join("sessions"))
+            .and_then(|d| std::fs::read_dir(d).ok())
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|e| e.file_name().to_string_lossy().ends_with(".jsonl"))
+                    .count()
+            })
+            .unwrap_or(0);
+        println!(
+            "{} {}  {} session(s){}",
+            marker,
+            style.cyan(&name),
+            sessions,
+            if bits.is_empty() {
+                String::new()
+            } else {
+                format!(" — {}", bits.join(", "))
+            }
+        );
+    }
+    println!(
+        "{} the profile is chosen with --profile or RUST_AGENT_PROFILE; `default` uses the \
+         plain state directory",
+        style.dim("note:")
+    );
+}
+
 fn config_target(cli: &Cli) -> Result<PathBuf> {
     match &cli.config {
         Some(p) => Ok(p.clone()),
@@ -348,6 +537,18 @@ async fn real_main() -> Result<()> {
     let cli = Cli::parse();
     let style = Style::for_stdout();
     match &cli.command {
+        Some(Cmd::Plugins { action }) => match action {
+            PluginsCmd::List => {
+                let cfg = load_config(&cli)?;
+                print_plugins(&cfg, &style);
+            }
+        },
+        Some(Cmd::Profiles { action }) => match action {
+            ProfilesCmd::List => {
+                let cfg = load_config(&cli)?;
+                print_profiles(&cfg, &style);
+            }
+        },
         Some(Cmd::Config { action }) => match action {
             ConfigCmd::Init { force } => {
                 let path = config_target(&cli)?;
@@ -361,12 +562,13 @@ async fn real_main() -> Result<()> {
             }
             ConfigCmd::Path => println!("{}", config_target(&cli)?.display()),
             ConfigCmd::Show => {
-                let cfg = Config::load(cli.config.as_deref())?;
+                let cfg = load_config(&cli)?;
+                println!("# profile: {}", cfg.profile_name());
                 print!("{}", cfg.to_toml_redacted()?);
             }
         },
         Some(Cmd::Sessions { action }) => {
-            let cfg = Config::load(cli.config.as_deref())?;
+            let cfg = load_config(&cli)?;
             let store = SessionStore::new(cfg.sessions_dir(&process_env)?);
             match action {
                 SessionsCmd::List => {
@@ -489,8 +691,9 @@ async fn real_main() -> Result<()> {
             if text.trim().is_empty() {
                 bail!("empty prompt");
             }
-            let cfg = Config::load(cli.config.as_deref())?;
+            let cfg = load_config(&cli)?;
             let agent = Agent::from_config(&cfg)?;
+            warn_about_plugins(&agent);
             startup_auto_prune(&cfg, session.as_deref());
             if let PromptOutcome::Cancelled =
                 run_prompt(&agent, session.as_deref(), &text, cli.yes).await?
@@ -500,10 +703,12 @@ async fn real_main() -> Result<()> {
             }
         }
         None => {
-            let cfg = Config::load(cli.config.as_deref())?;
+            let cfg = load_config(&cli)?;
             let agent = Agent::from_config(&cfg)?;
+            warn_about_plugins(&agent);
             startup_auto_prune(&cfg, cli.session.as_deref());
-            repl(agent, cli.session.clone(), cli.yes).await?;
+            let history = cfg.state_dir(&process_env).ok();
+            repl(agent, cli.session.clone(), cli.yes, history).await?;
         }
     }
     Ok(())

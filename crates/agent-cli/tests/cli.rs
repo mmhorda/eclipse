@@ -823,3 +823,143 @@ fn ctrl_c_cancels_the_run_and_keeps_the_prompt() {
     assert!(text.contains("hi"), "{text}");
     let _ = server.join();
 }
+
+fn write_plugin(home: &std::path::Path, name: &str, manifest: &str) {
+    let dir = home.join(".config/rust-agent/plugins").join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("plugin.toml"), manifest).unwrap();
+}
+
+fn write_config(home: &std::path::Path, text: &str) {
+    let dir = home.join(".config/rust-agent");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.toml"), text).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn plugins_list_shows_what_is_installed_enabled_and_broken() {
+    let home = tempfile::tempdir().unwrap();
+    write_plugin(
+        home.path(),
+        "good",
+        "name = \"good\"\nversion = \"0.2.0\"\ndescription = \"Does good things\"\n\
+         [[tool]]\nname = \"do_good\"\ndescription = \"x\"\ncommand = [\"true\"]\n\
+         policy = \"allow\"\n",
+    );
+    write_plugin(home.path(), "broken", "name = \"broken\"\napi = 99\n");
+    write_plugin(home.path(), "unlisted", "name = \"unlisted\"\n");
+    write_config(home.path(), "[plugins]\nenabled = [\"good\", \"broken\"]\n");
+
+    let out = run(home.path(), &["plugins", "list"]);
+    assert!(out.status.success(), "{out:?}");
+    let text = stdout(&out);
+    assert!(text.contains("good") && text.contains("v0.2.0"), "{text}");
+    assert!(text.contains("do_good"), "the tool is listed: {text}");
+    assert!(text.contains("enabled"), "{text}");
+    assert!(
+        text.contains("unlisted"),
+        "installed but not enabled must still be visible: {text}"
+    );
+    assert!(
+        text.contains("api 99"),
+        "the load failure is explained: {text}"
+    );
+    assert!(text.contains("profile:"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_broken_plugin_warns_but_does_not_stop_a_run() {
+    let home = tempfile::tempdir().unwrap();
+    write_plugin(home.path(), "bad", "name = \"bad\"\napi = 7\n");
+    write_config(home.path(), "[plugins]\nenabled = [\"bad\"]\n");
+    let out = Command::new(env!("CARGO_BIN_EXE_rust-agent"))
+        .args(["run", "hi"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .env("RUST_AGENT_BASE_URL", "http://127.0.0.1:9/v1")
+        .env("RUST_AGENT_MODEL", "m")
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("plugin:"), "the failure is reported: {err}");
+    assert!(err.contains("api 7"), "{err}");
+}
+
+#[test]
+fn a_profile_overlays_config_and_keeps_its_own_sessions() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "[agent]\nmax_iterations = 4\n[sessions]\nretention_keep_days = 0\n",
+    );
+    let profile = home.path().join(".config/rust-agent/profiles/work");
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join("config.toml"), "[agent]\nmax_iterations = 9\n").unwrap();
+
+    // The profile's session directory is separate from the default one.
+    let state = home.path().join(".local/state/rust-agent");
+    std::fs::create_dir_all(state.join("profiles/work/sessions")).unwrap();
+    std::fs::write(
+        state.join("profiles/work/sessions/pw.jsonl"),
+        "{\"ts\":0,\"message\":{\"role\":\"user\",\"content\":\"profile-only\"}}\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(state.join("sessions")).unwrap();
+    std::fs::write(
+        state.join("sessions/pd.jsonl"),
+        "{\"ts\":0,\"message\":{\"role\":\"user\",\"content\":\"default-only\"}}\n",
+    )
+    .unwrap();
+
+    let profile_list = stdout(&run(
+        home.path(),
+        &["sessions", "list", "--profile", "work"],
+    ));
+    assert!(profile_list.contains("profile-only"), "{profile_list}");
+    assert!(!profile_list.contains("default-only"), "{profile_list}");
+
+    let default_list = stdout(&run(home.path(), &["sessions", "list"]));
+    assert!(default_list.contains("default-only"), "{default_list}");
+    assert!(!default_list.contains("profile-only"), "{default_list}");
+
+    // The overlay changed one key and left the base config alone.
+    let shown = stdout(&run(home.path(), &["config", "show", "--profile", "work"]));
+    assert!(shown.contains("# profile: work"), "{shown}");
+    assert!(shown.contains("max_iterations = 9"), "{shown}");
+    let base = stdout(&run(home.path(), &["config", "show"]));
+    assert!(base.contains("max_iterations = 4"), "{base}");
+
+    // The profile comes from the environment too.
+    let via_env = Command::new(env!("CARGO_BIN_EXE_rust-agent"))
+        .args(["config", "show"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .env("RUST_AGENT_PROFILE", "work")
+        .output()
+        .unwrap();
+    assert!(stdout(&via_env).contains("# profile: work"));
+}
+
+#[test]
+fn profiles_list_marks_the_current_one_and_counts_sessions() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(home.path(), "");
+    let dir = home.path().join(".config/rust-agent/profiles/lab");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.toml"), "").unwrap();
+    let state = home
+        .path()
+        .join(".local/state/rust-agent/profiles/lab/sessions");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(state.join("s1.jsonl"), "").unwrap();
+
+    let out = stdout(&run(home.path(), &["profiles", "list", "--profile", "lab"]));
+    assert!(out.contains("default"), "{out}");
+    assert!(out.contains("lab"), "{out}");
+    assert!(out.contains("1 session(s)"), "{out}");
+    assert!(out.contains("config overlay"), "{out}");
+}
