@@ -174,7 +174,8 @@ impl Approver for SerialApprover<'_> {
 }
 
 /// The tool registry a configuration produces: built-ins with their policies, the tools of
-/// any enabled plugin, the `memory` tool, the two skill tools, minus everything named in `[tools] disabled`.
+/// any enabled plugin, the `memory` tool, the two skill tools and, when a scripts directory can
+/// be worked out, `script` (policy `[tools] script`), minus everything named in `[tools] disabled`.
 ///
 /// [`Agent::from_config_with_env`] and `eclipse tools list` both call this. That is the whole
 /// point of it: a listing built by a second code path would eventually describe a registry the
@@ -187,8 +188,12 @@ pub fn registry_for(
     problems: &mut Vec<String>,
 ) -> ToolRegistry {
     let roots = crate::skills::roots_for(cfg, env, loaded, workspace);
-    let mut registry =
-        ToolRegistry::from_config_with(&cfg.tools, workspace.to_path_buf(), roots.clone());
+    let mut registry = ToolRegistry::from_config_full(
+        &cfg.tools,
+        workspace.to_path_buf(),
+        roots.clone(),
+        cfg.scripts_dir(env),
+    );
     let builtin = registry.names();
     let (plugin_tools, plugin_problems) =
         loaded.tools(workspace, cfg.tools.max_output_bytes, &builtin);

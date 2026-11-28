@@ -247,6 +247,7 @@ OPENAI_API_KEY=sk-...
 | Sessions | `<state>/sessions/` | `sessions.dir` in the config (`~` is expanded) |
 | REPL history | `<state>/history` | – |
 | Tool workspace | the current directory | `tools.workspace_root` |
+| Scripts | `<config dir>/scripts/`, or `<config dir>/profiles/<p>/scripts/` when a profile is in effect | – |
 
 `eclipse config path` prints the config path that will be read (explicit
 `--config`/`ECLIPSE_CONFIG` first, else the XDG default). If you pass an explicit
@@ -555,6 +556,84 @@ unless you have set `shell = "allow"`, and `cwd` does not make `shell` a sandbox
 Skills provide knowledge, not tools: a skill cannot register a tool of its own, and `requires`
 only describes what the skill expects the agent to have.
 
+## Scripts
+
+A skill is something the agent *reads*. A script is something it *keeps*: when the agent works
+out how to do a job, it can write the job down as a program, run it, and next time it is a
+command instead of a puzzle.
+
+The intended workflow, in plain words. You ask the agent to back up your media. It works out the
+`rsync` line that does it, writes `scripts/backup-media.sh` with `write_file`, marks it
+executable with `shell` (`chmod +x`), and runs it with the `script` tool. A week later you ask
+again; the agent lists its scripts, sees `backup-media.sh` and its one-line description, and runs
+it by name. You can also run it yourself: `eclipse scripts run backup-media.sh`.
+
+**Where they live.** `<config dir>/scripts/`, or `<config dir>/profiles/<p>/scripts/` when a
+profile is in effect; a profile's scripts do not mix with the shared ones, in the same way a
+profile's skills and memory do not. `eclipse scripts list` prints the directory and what is in
+it. A directory that does not exist yet is not an error: it is created the first time the agent
+writes there. Scripts are plain files in that one directory, with no subdirectories.
+
+**What a script is.** An executable file that starts with a `#!` line (`#!/bin/sh`,
+`#!/usr/bin/env python3`). Its description is its first comment line after the shebang, so
+begin the file with `# Copy new photos to the NAS.` and that is what `list` shows. `write_file`
+cannot set the executable bit, so the agent runs `chmod +x` through `shell`; the `script` tool
+says exactly that when it refuses a file that is not executable.
+
+**The `script` tool.**
+
+- `{"list": true}` lists the scripts, sorted, with their descriptions. It reads a directory you
+  own and runs nothing, so it is answered without a prompt even under `ask`. `deny` and
+  `disabled` still apply to it.
+- `{"name": "backup-media.sh", "args": ["--dry-run"]}` runs `<scripts dir>/backup-media.sh`
+  with those arguments, in the scripts directory, with no stdin, and reports the exit code,
+  stdout and stderr. A run does ask, and the prompt names the script and its arguments:
+
+```
+? Allow script?
+  run script "backup-media.sh" with arguments ["--dry-run"] from /home/you/.config/eclipse/scripts
+```
+
+- It has the limits `shell` has: `[tools] shell_timeout_secs`, after which the script and every
+  process it started are killed and the result says it timed out; output is cut at
+  `[tools] max_output_bytes`.
+- It is refused, with a reason that says what was refused and why: an empty name; a name with
+  `/`, `\` or `..` in it; an absolute path; a file that does not exist; something that is not a
+  regular file; a file that is not executable; and a file that, symlinks followed, lives outside
+  the scripts directory. `list` together with a name or arguments is refused too, rather than
+  guessing which was meant.
+- The model is told the script names that existed when the session started. If you or the agent
+  added one since, `{"list": true}` is the answer that is always current.
+
+Set the policy with `[tools] script = "ask"` (the default), `"allow"` or `"deny"`.
+
+**From a shell.** `shell` runs with the scripts directory first on `PATH` and
+`ECLIPSE_SCRIPTS_DIR` set to it, so a script the agent wrote last run is a command: `backup-media.sh
+--dry-run`, not `/home/you/.config/eclipse/scripts/backup-media.sh --dry-run`. Its `cwd` may also
+be the scripts directory. The one exception is `shell_allowlist`: when you have set one, the
+scripts directory is *not* put on `PATH`, because a script named `git` would otherwise run in
+place of the allowlisted `git`. `ECLIPSE_SCRIPTS_DIR` is still set, and the allowlist still
+constrains only `shell`: the `script` tool has its own policy. A plugin's tool processes get
+`ECLIPSE_SCRIPTS_DIR` as well, and nothing else changes in their environment.
+
+**Writing them.** `write_file` may write inside the workspace and inside the scripts directory,
+and nowhere else; a path outside both is refused with a message naming the two. The scripts
+directory is your own configuration directory, so this is one extra place the agent is meant to
+write, not a way out of the workspace. Because what is written there is later run, `write_file`
+keeps its `ask` policy: read the prompt.
+
+**From the command line.**
+
+```
+eclipse scripts list [--json]        name, description and path of each script
+eclipse scripts run NAME [ARGS...]   run one as the tool would, and exit with its exit code
+eclipse scripts cat NAME             print the file, shebang included, before you run it
+```
+
+`run` runs the script with your terminal's stdin, stdout and stderr, so it works in a
+pipeline, and applies the same refusals as the tool. It has no timeout: the timeout exists to
+limit an agent, and you can press Ctrl-C.
+
 ## `eclipse run`
 
 ```sh
@@ -655,6 +734,7 @@ The model can call:
 | `read_file` | `allow` | Read a UTF-8 regular file inside the workspace (output capped at `max_output_bytes`). |
 | `write_file` | `ask` | Create or overwrite a file inside the workspace (creates parent directories; no size limit on the content). |
 | `shell` | `ask` | Run a command in the workspace root with a timeout and output cap. An optional `cwd` runs it in another directory inside the workspace or inside a skill's own directory; any other directory is refused. |
+| `script` | `ask` | List the scripts in your scripts directory, or run one by name (see [Scripts](#scripts)). |
 | `fetch` | `ask` | HTTP(S) GET with SSRF checks; HTML is converted to approximate plain text unless raw is requested. |
 | `skill_view` | `allow` | Load a skill by name, or one file it links (see [Skills](#skills)). |
 | `skill_manage` | `ask` | Create a skill, patch one, or write a file under its `references/`, `scripts/` or `templates/`. |

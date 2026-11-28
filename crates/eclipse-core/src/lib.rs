@@ -21,6 +21,7 @@ pub mod stream;
 pub mod token;
 pub mod tools;
 pub mod tools_memory;
+pub mod tools_script;
 pub mod tools_skills;
 pub mod usage;
 

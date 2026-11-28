@@ -38,6 +38,13 @@ pub trait Tool: Send + Sync {
     fn describe_call(&self, args: &Value) -> String {
         format!("{} {}", self.name(), args)
     }
+    /// Whether this particular call is put to the [`Approver`] under `Policy::Ask`. Every call
+    /// is, unless a tool says otherwise: the answer is per call because one tool can have a
+    /// side-effect-free form (the `script` tool's listing) beside a form that runs code. `deny`
+    /// and `disabled` are not affected — they never run anything.
+    fn needs_approval(&self, _args: &Value) -> bool {
+        true
+    }
     async fn call(&self, args: Value) -> Result<String, ToolError>;
 }
 
@@ -220,6 +227,18 @@ impl ToolRegistry {
         workspace_root: PathBuf,
         skill_roots: Vec<crate::skills::Root>,
     ) -> Self {
+        Self::from_config_full(cfg, workspace_root, skill_roots, None)
+    }
+
+    /// As [`Self::from_config_with`], and with a scripts directory: the `script` tool is
+    /// registered over it. `None` — no config directory could be worked out — means no
+    /// `script` tool, the same way there is no `skill_manage` without a directory to write.
+    pub fn from_config_full(
+        cfg: &ToolsConfig,
+        workspace_root: PathBuf,
+        skill_roots: Vec<crate::skills::Root>,
+        scripts_dir: Option<PathBuf>,
+    ) -> Self {
         let root = std::fs::canonicalize(&workspace_root).unwrap_or(workspace_root);
         let mut r = Self::new(cfg.max_output_bytes);
         r.register(
@@ -241,6 +260,16 @@ impl ToolRegistry {
             }),
             cfg.shell,
         );
+        if let Some(dir) = scripts_dir {
+            r.register(
+                Arc::new(crate::tools_script::ScriptTool::new(
+                    dir,
+                    Duration::from_secs(cfg.shell_timeout_secs),
+                    cfg.max_output_bytes,
+                )),
+                cfg.script,
+            );
+        }
         r.register(
             Arc::new(
                 Fetch::new(
@@ -429,7 +458,7 @@ impl ToolRegistry {
                 .after(name, &args, ToolOutcome::err(reason), call_id)
                 .await;
         }
-        if entry.policy == Policy::Ask {
+        if entry.policy == Policy::Ask && entry.tool.needs_approval(&args) {
             let summary = entry.tool.describe_call(&args);
             if !approver.approve(name, &summary).await {
                 return ToolOutcome::err(format!("the user declined to run `{name}`"));
@@ -828,7 +857,7 @@ pub(crate) async fn run_to_completion(
     cmd.process_group(0);
     let mut child = cmd
         .spawn()
-        .map_err(|e| ToolError::Failed(format!("failed to start: {e}")))?;
+        .map_err(|e| ToolError::Failed(crate::tools_script::start_error(&e)))?;
     let pgid = child.id();
     let mut guard = pgroup::Guard::new(pgid);
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());

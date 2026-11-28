@@ -793,7 +793,13 @@ fn print_plugins(cfg: &Config, style: &Style) {
     // Built with the real built-in names, so a plugin that shadows `shell` without
     // `override = true` is reported here exactly as it would be at startup.
     let workspace = cfg.workspace_root(&process_env);
-    let builtin = ToolRegistry::from_config(&cfg.tools, workspace.clone()).names();
+    let builtin = ToolRegistry::from_config_full(
+        &cfg.tools,
+        workspace.clone(),
+        Vec::new(),
+        cfg.scripts_dir(&process_env),
+    )
+    .names();
     let (_, problems) = loaded.tools(&workspace, cfg.tools.max_output_bytes, &builtin);
     for problem in &problems {
         println!("{} {problem}", style.yellow("problem:"));
