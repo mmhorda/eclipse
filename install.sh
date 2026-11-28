@@ -6,6 +6,10 @@
 #   ./install.sh --uninstall            # remove the binaries, keep config and sessions
 #   ./install.sh --uninstall --purge    # remove those too
 #
+# Every install records itself in $XDG_STATE_HOME/eclipse/install.json (which checkout it was
+# built from, where the binaries went, at which commit); `eclipse upgrade` reads that file to
+# know what to rebuild and where. --uninstall removes it with the binaries.
+#
 # Nothing runs as root unless you point --prefix somewhere only root can write.
 # Re-exec under bash if someone ran `sh install.sh`: the script uses arrays and process
 # substitution, and failing on a missing `pipefail` would be a confusing first impression.
@@ -24,6 +28,7 @@ DRY_RUN=0
 FORCE=0
 PROFILE="release"
 SKIP_BUILD=0
+UPGRADE=0
 
 usage() {
     cat <<'EOF'
@@ -33,7 +38,11 @@ Usage: ./install.sh [options]
   --uninstall      remove the installed binaries
   --purge          with --uninstall: also delete the config and state directories
   --debug          install the debug build instead of release
-  --no-build       do not run cargo; install whatever is already in target/
+  --no-build       do not run cargo; install whatever is already in target/ (so after a
+                   `git pull` it installs the OLD build; omit it to rebuild first)
+  --upgrade        refresh an existing install: build, replace the binaries, rewrite
+                   install.json. Never creates a config; prints no first-run hints.
+                   This is what `eclipse upgrade` runs.
   --dry-run        print what would happen, change nothing
   --force          do not ask before deleting (for --purge)
   -h, --help       this text
@@ -62,6 +71,7 @@ while [ $# -gt 0 ]; do
         --purge)     PURGE=1; shift ;;
         --debug)     PROFILE="debug"; shift ;;
         --no-build)  SKIP_BUILD=1; shift ;;
+        --upgrade)   UPGRADE=1; shift ;;
         --dry-run)   DRY_RUN=1; shift ;;
         --force|-y)  FORCE=1; shift ;;
         -h|--help)   usage; exit 0 ;;
@@ -92,6 +102,55 @@ version() {
         "$here/Cargo.toml"
 }
 
+# A JSON string literal for $1. Paths are the only thing that can need escaping here.
+json_str() {
+    local s="$1"
+    s="${s//\\/\\\\}"
+    s="${s//\"/\\\"}"
+    s="${s//$'\n'/\\n}"
+    s="${s//$'\t'/\\t}"
+    s="${s//$'\r'/\\r}"
+    printf '"%s"' "$s"
+}
+
+# HEAD of the checkout being installed, or nothing. Only when $here is the top of a git work
+# tree: a source tarball unpacked inside somebody else's repository must not record that
+# repository's HEAD as its own.
+checkout_commit() {
+    command -v git >/dev/null 2>&1 || return 0
+    local top
+    top="$(git -C "$here" rev-parse --show-toplevel 2>/dev/null)" || return 0
+    [ "$(cd "$top" && pwd -P)" = "$(pwd -P)" ] || return 0
+    git -C "$here" rev-parse HEAD 2>/dev/null || true
+}
+
+# <state>/install.json: what `eclipse upgrade` and the update notice read. `workspace` is
+# recorded rather than derived from the prefix because the two are unrelated: --prefix says
+# where the binaries went, not where the sources live. `commit` is null without a checkout.
+write_marker() {
+    local file="$STATE_DIR/install.json" commit commit_json
+    commit="$(checkout_commit)"
+    if [ -n "$commit" ]; then commit_json="$(json_str "$commit")"; else commit_json="null"; fi
+    if [ "$DRY_RUN" = 1 ]; then
+        printf '  would write %s (channel source, commit %s)\n' "$file" "${commit:-null}"
+        return 0
+    fi
+    mkdir -p "$STATE_DIR"
+    local tmp="$file.$$.tmp"
+    {
+        printf '{\n'
+        printf '  "channel": "source",\n'
+        printf '  "prefix": %s,\n' "$(json_str "$PREFIX")"
+        printf '  "workspace": %s,\n' "$(json_str "$here")"
+        printf '  "commit": %s,\n' "$commit_json"
+        printf '  "installed_at": "%s",\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+        printf '  "build": "%s"\n' "$PROFILE"
+        printf '}\n'
+    } > "$tmp"
+    mv -f "$tmp" "$file"
+    say "  wrote $file"
+}
+
 installed_paths() {
     printf '%s\n%s\n' "$BIN_DIR/$NAME" "$BIN_DIR/$WEB"
 }
@@ -112,6 +171,17 @@ do_uninstall() {
         fi
     done < <(installed_paths)
     [ "$removed" -gt 0 ] || say "  nothing to remove"
+
+    # The marker describes the binaries just removed; leaving it would send `eclipse upgrade`
+    # looking for an install that is gone. The cache beside it is derived and disposable.
+    for p in "$STATE_DIR/install.json" "$STATE_DIR/update.json"; do
+        [ -e "$p" ] || continue
+        if [ "$DRY_RUN" = 1 ]; then
+            printf '  would remove %s\n' "$p"
+        else
+            rm -f "$p" && printf '  removed %s\n' "$p"
+        fi
+    done
 
     if [ "$PURGE" = 1 ]; then
         step "purging config and state"
@@ -184,7 +254,9 @@ do_install() {
     run install -m 0755 "$src/$WEB" "$BIN_DIR/$WEB"
 
     step "config"
-    if [ -e "$CONFIG_DIR/config.toml" ]; then
+    if [ "$UPGRADE" = 1 ]; then
+        say "  --upgrade: config and sessions are not touched"
+    elif [ -e "$CONFIG_DIR/config.toml" ]; then
         say "  existing config kept: $CONFIG_DIR/config.toml"
     else
         run mkdir -p "$CONFIG_DIR"
@@ -198,12 +270,17 @@ do_install() {
         fi
     fi
 
+    step "recording the install"
+    write_marker
+
     step "done"
     if [ "$DRY_RUN" = 1 ]; then
         say "  would install $NAME $v"
     else
         say "  $("$BIN_DIR/$NAME" --version 2>/dev/null || echo "$NAME $v")"
     fi
+    # An upgrade is not a first run: no PATH lecture, no "next steps".
+    [ "$UPGRADE" = 0 ] || return 0
     case ":$PATH:" in
         *":$BIN_DIR:"*) ;;
         *) say ""
