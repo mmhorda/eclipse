@@ -1,5 +1,12 @@
 name: CI
 
+# One job, one command: ./verify.sh. The steps used to be written out here and again in the
+# contributor notes, which is two places to drift apart — and the third was whatever a person
+# typed in their own shell. What runs on a laptop is what runs here.
+#
+# Nothing in this file interpolates workflow input: no event fields are read, so there is no
+# injection surface to escape.
+
 on:
   push:
     branches: [main, master]
@@ -7,33 +14,16 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  RUSTFLAGS: -D warnings
 
 jobs:
-  fmt:
+  verify:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
-      - run: cargo fmt --all -- --check
-
-  clippy:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
+          # Both, because verify.sh runs both; a missing component would fail as a confusing
+          # "no such command: fmt" rather than as a real problem.
+          components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
-      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-  test:
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-      - run: cargo build --workspace --locked
-      - run: cargo test --workspace --locked
+      - run: ./verify.sh

@@ -1004,7 +1004,7 @@ exactly once and is visible in the readout.
 ```sh
 cd /mnt/sandbox/projects/rust-agent
 git pull                              # repo: github.com/mmhorda/eclipse
-cargo test --workspace --offline      # 470 tests, must be green before anything else
+CARGO_NET_OFFLINE=1 ./verify.sh      # 470 tests, fmt + clippy, must be green
 ./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why
 ```
 

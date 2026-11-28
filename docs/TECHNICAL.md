@@ -1090,9 +1090,8 @@ Other honest limits found while documenting:
 
 ## Test coverage map
 
-`cargo test --workspace` (CI additionally runs `cargo fmt --check`, `cargo clippy -D
-warnings`, and `build`/`test --locked`; see `.github/workflows/ci.yml`). What the tests
-actually exercise:
+`./verify.sh` — format, `clippy -D warnings`, build, then `test`, all `--locked`, and the same
+script CI runs. Numbers move; the shape does not. What the tests actually exercise:
 
 | Area | Where | Covered |
 |------|-------|---------|

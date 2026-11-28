@@ -127,10 +127,11 @@ has **not** been run; publishing stays open (see [TODO](#todo)).
 
 ## Testing
 
-`cargo test --workspace` runs the unit and integration tests of all three crates; what
-they cover (and what they do not) is mapped in
-[docs/TECHNICAL.md](docs/TECHNICAL.md#test-coverage-map). CI
-(`.github/workflows/ci.yml`) runs `fmt`, `clippy -D warnings` and `build`/`test --locked`.
+`./verify.sh` is the check: format, clippy (warnings are errors), build, then the whole test
+suite — in the order CI runs them, because CI runs this script. `cargo test --workspace` on its
+own runs the unit and integration tests of all three crates; what they cover (and what they do
+not) is mapped in [docs/TECHNICAL.md](docs/TECHNICAL.md#test-coverage-map). CI clones the tree
+and runs the same script, so a green tick means what a green local run means.
 
 ## TODO
 

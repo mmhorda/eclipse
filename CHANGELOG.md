@@ -8,6 +8,11 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Added
 
+- **`./verify.sh` is the definition of green.** Format, `clippy -D warnings`, build, then the
+  whole suite, `--locked`, in the order CI runs them — because CI now runs this script rather
+  than repeating the four commands. `CARGO_NET_OFFLINE=1 ./verify.sh` does the same without
+  touching the network.
+
 - **An opening pane.** The interface opens on a drawn wordmark with what the agent actually
   is: version, model, endpoint, workspace, and every tool offered, grouped by source. It is a
   transcript block, so it scrolls away with the conversation, and it drops the picture rather
