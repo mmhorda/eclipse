@@ -654,6 +654,8 @@ impl App {
     /// The name in the header is the model that will answer next; keep it honest.
     pub fn set_model_name(&mut self, name: &str) {
         self.model = name.to_string();
+        // The readout at the bottom carries the same fact; it must not lag the header.
+        self.status.model = name.to_string();
     }
 
     pub fn note(&mut self, kind: NoteKind, text: impl Into<String>) {
@@ -1092,6 +1094,17 @@ mod tests {
 
     fn app() -> App {
         App::new(Status::new("m", "h:1", 1000, "/w".into()), "m", "/w", None)
+    }
+
+    #[test]
+    fn set_model_name_updates_the_readout_model_too() {
+        let mut a = app();
+        a.set_model_name("pc1/qwen-3.8-125b");
+        assert_eq!(a.model, "pc1/qwen-3.8-125b");
+        assert_eq!(
+            a.status.model, "pc1/qwen-3.8-125b",
+            "the bottom-left readout must not lag the header"
+        );
     }
 
     #[test]

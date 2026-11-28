@@ -61,11 +61,6 @@ fn header(f: &mut Frame, app: &App, area: Rect) {
             format!(" {} ", env!("CARGO_PKG_VERSION")),
             Style::default().fg(FAINT),
         ),
-        Span::styled("· ", Style::default().fg(FAINT)),
-        Span::styled(
-            app.model.clone(),
-            Style::default().add_modifier(Modifier::BOLD),
-        ),
     ];
     if let Some(p) = &app.profile {
         spans.push(Span::styled(format!(" · {p}"), Style::default().fg(DIM)));
@@ -328,7 +323,6 @@ fn welcome_fitted(
 fn facts(welcome: &Welcome, session: Option<&str>) -> Vec<(&'static str, String)> {
     let mut facts: Vec<(&'static str, String)> = vec![
         ("version", welcome.version.clone()),
-        ("model", welcome.model.clone()),
         ("endpoint", welcome.endpoint.clone()),
         ("workspace", welcome.workspace.clone()),
         (
@@ -643,18 +637,29 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
     let first = picker.cursor.saturating_sub(rows.saturating_sub(1));
     for (i, item) in picker.items.iter().enumerate().skip(first).take(rows) {
         let current = i == picker.cursor;
-        lines.push(if current {
-            Line::from(vec![
-                Span::styled("  › ", Style::default().fg(ACCENT)),
-                Span::styled(item.label(), Style::default().add_modifier(Modifier::BOLD)),
-            ])
+        let mut spans = Vec::new();
+        if current {
+            spans.push(Span::styled("  › ", Style::default().fg(ACCENT)));
+            spans.push(Span::styled(
+                item.label(),
+                Style::default().add_modifier(Modifier::BOLD),
+            ));
         } else {
-            Line::from(Span::styled(
+            spans.push(Span::styled(
                 format!("    {}", item.label()),
                 Style::default().fg(DIM),
-            ))
-        });
-        if !item.note.is_empty() {
+            ));
+        }
+        // The one fact a model list needs beyond names — `current` beside the model in use,
+        // on the same line, not a line below it.
+        if !item.note.is_empty() && picker.kind == crate::tui::app::PickerKind::Model {
+            spans.push(Span::styled(
+                format!("  {}", item.note),
+                Style::default().fg(FAINT),
+            ));
+        }
+        lines.push(Line::from(spans));
+        if !item.note.is_empty() && picker.kind != crate::tui::app::PickerKind::Model {
             // `current` beside the model in use: the one fact a model list needs beyond names.
             lines.push(Line::from(Span::styled(
                 format!("     {}", item.note),
@@ -1493,5 +1498,25 @@ mod tests {
         assert!(!screen.contains("stored"), "{screen}");
         assert!(!screen.contains("messages"), "{screen}");
         assert!(screen.contains("↑↓ choose"), "{screen}");
+
+        // The `current` mark sits on the row of the model it marks, not a line below it.
+        let buffer = term.backend().buffer();
+        let area = buffer.area;
+        let mut lines: Vec<String> = Vec::new();
+        for y in area.y..area.y + area.height {
+            let mut line = String::new();
+            for x in area.x..area.x + area.width {
+                line.push_str(buffer[(x, y)].symbol());
+            }
+            lines.push(line.trim_end().to_string());
+        }
+        let model_line = lines
+            .iter()
+            .find(|l| l.contains("inkling-2-mini"))
+            .expect("the model row is on screen");
+        assert!(
+            model_line.contains("current"),
+            "the current mark is on the model's own row: {model_line:?}"
+        );
     }
 }
