@@ -130,43 +130,74 @@ checked in CI), licence `Apache-2.0`.
 
 ## Configuration resolution
 
-Order, lowest to highest precedence: **built-in defaults < config file < environment
-overrides**.
+Order, lowest to highest precedence:
+
+```text
+built-in defaults  <  config file  <  shared .env  <  profile .env  <  environment
+```
 
 1. Defaults (`Config::default`).
-2. The TOML file: path from `--config`/`ECLIPSE_CONFIG` (must exist), else
-   `$XDG_CONFIG_HOME/eclipse/config.toml`, else `$HOME/.config/eclipse/config.toml`
-   (may be absent: then defaults). Unknown policy/`fetch_html` values are a parse error.
-3. `Config::apply_env`:
-   - `ECLIPSE_BASE_URL` → `provider.base_url`
-   - `ECLIPSE_MODEL` → `provider.model`
-   - `ECLIPSE_API_KEY` → `provider.api_key`
-   - otherwise, if `provider.api_key_env` names a variable, that variable's value →
-     `provider.api_key` (it overrides a literal key in the file).
+2. `Config::load_with_profile` reads the `.env` chain first — the TOML may refer to it.
+3. The TOML file: path from `--config`/`ECLIPSE_CONFIG` (must exist), else
+   `$XDG_CONFIG_HOME/eclipse/config.toml`, else `$HOME/.config/eclipse/config.toml` (may be
+   absent: then defaults). Unknown policy/`fetch_html` values are a parse error.
+4. The profile overlay (`profiles/<p>/config.toml`) deep-merged on top: tables merge key by
+   key, arrays and scalars replace.
+5. `Config::apply_env` — `ECLIPSE_BASE_URL`, `ECLIPSE_MODEL`, `ECLIPSE_API_KEY`, else the
+   variable named by `provider.api_key_env`.
+
+One lookup function serves steps 2–5, so interpolation and environment overrides can never
+disagree about what is set:
+
+```rust
+let dotenv = Dotenv::load(env, profile)?;                  // shared, then profile
+let lookup = |k: &str| env(k).or_else(|| dotenv.values.get(k).cloned());
+```
+
+**`.env`** (`dotenv.rs`) is plain `KEY=VALUE`, layered shared then profile, and is a
+fallback rather than an override: the real environment always wins, because exporting a
+variable to test something must not be silently ignored. Parsing rules that matter: `#`
+comments (only at line start or after whitespace), optional `export` prefix, single quotes
+literal, double quotes honouring `\"` and `\\` only, **no interpolation and no command
+substitution inside `.env`** (recursion there would make the file's behaviour depend on its
+own earlier lines), a BOM and CRLF tolerated, invalid UTF-8 refused with the path.
+
+**`${VAR}` in `config.toml`** (`interpolate.rs`) is substituted *after* parsing, on string
+values, so a comment that mentions `${HOME}` is documentation rather than a reference. Two
+forms: `${VAR}` and `${VAR:-fallback}` (the shell's `:-`: unset *or empty*). An unset
+variable is an error naming both the file and the key — `provider.api_key: NOPE is not set
+(referenced as ${NOPE})` — because a provider that silently receives `""` fails much later
+and much less clearly. `$$` escapes a literal `$`; a lone `$` is left alone, so prices and
+regex anchors survive. Defaults may contain their own reference (`${A:-${B}}`), so braces
+are matched by counting.
+
+**Secrets.** `config init` writes `config.toml` (`0600`) plus the `.env` beside it (`0600`)
+holding a generated 256-bit `ECLIPSE_WEB_AUTH_TOKEN`; the config refers to it as
+`auth_token = "${ECLIPSE_WEB_AUTH_TOKEN}"`. `--force` replaces the config and **never**
+touches an existing `.env`: that file holds the user's secrets, and consent to rewrite a
+config is not consent to lose them. `config show` prints which `.env` files were read, never
+their values, and redacts by key name — anything matching `token`, `secret`, `password`,
+`api_key` or `*_key` — rather than by a list of known fields, so a new setting called
+`api_token` is covered the day it is added. Keys ending in `_env` are variable *names*, not
+values, and are printed as they are.
 
 Other environment inputs: `ECLIPSE_CONFIG` (path), `HOME`, `XDG_CONFIG_HOME`,
-`XDG_STATE_HOME` (directories), `NO_COLOR` (CLI styling). `process_env` treats empty
-values as unset. CLI flags `--host`/`--port` (web) override `web.host`/`web.port`
-afterwards.
+`XDG_STATE_HOME` (directories), `NO_COLOR` (CLI styling). `process_env` treats empty values
+as unset. CLI flags `--host`/`--port` (web) override `web.host`/`web.port` afterwards.
 
-Derived paths: state dir `$XDG_STATE_HOME/eclipse` or `~/.local/state/eclipse`;
-sessions dir = `sessions.dir` (with `~` expanded) or `<state>/sessions`; workspace root
-= `tools.workspace_root` or the current directory. `Config::require_provider` demands a
-non-empty `base_url` and `model` and is called when building an `Agent`; the
-endpoint is `<base_url minus trailing "/">/chat/completions`.
+Derived paths: state dir `$XDG_STATE_HOME/eclipse` or `~/.local/state/eclipse`; sessions dir
+= `sessions.dir` (with `~` expanded) or `<state>/sessions`; workspace root =
+`tools.workspace_root` or the current directory. `Config::require_provider` demands a
+non-empty `base_url` and `model` and is called when building an `Agent`; the endpoint is
+`<base_url minus trailing "/">/chat/completions`.
 
 Defaults: `provider.timeout_secs = 120`, `stream = true`, `max_retries = 3`,
 `retry_base_delay_ms = 2000`, `context_budget_tokens = 0`, `context_summarize = true`;
 `agent.max_iterations = 10`; tools `read_file = allow`, `write_file/shell/fetch = ask`,
 `shell_timeout_secs = 30`, `fetch_timeout_secs = 20`, `fetch_html = text`,
 `max_output_bytes = 32768`, `shell_allowlist = []`; `sessions.retention_keep_days = 0`,
-`retention_keep_count = 0`, `auto_prune = false`, `lock_wait_secs = 30`; `web.host = 127.0.0.1`,
-`web.port = 8787`.
-
-Secrets: `Config`'s `Debug` and `to_toml_redacted` (used by `config show`) replace
-`api_key` and `auth_token` with `<redacted>`. `config init` writes the starter file with
-mode `0600` (create, then chmod) and appends a freshly generated 256-bit
-`web.auth_token`; `--force` replaces the whole file and the token.
+`retention_keep_count = 0`, `auto_prune = false`, `lock_wait_secs = 30`; `web.host =
+127.0.0.1`, `web.port = 8787`.
 
 ## Provider: requests, retry/backoff, SSE streaming
 

@@ -8,16 +8,20 @@ milestone below carries the design decisions already made so they are not re-lit
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
 - **Status:** 0.1.0, alpha. Core loop, CLI, dashboard, sessions, streaming, cancellation,
   approvals, plugins, profiles, provider wire profiles all work and are tested.
-  264 tests, `fmt` + `clippy -D warnings` clean.
+  310 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (private).
 - **Read next:** [docs/USER.md](USER.md) for how it behaves today,
   [docs/TECHNICAL.md](TECHNICAL.md) for how it is built.
 
 ## Order of work
 
+**Shipped recently** (so nobody re-opens it): the startup panel and per-request readout
+(`7011ca5`), the full-screen TUI (`a8eae92`), sessions in SQLite with search (`bf8691a`).
+Details in `CHANGELOG.md`.
+
 | # | Milestone | Why it is here | Size |
 |---|---|---|---|
-| M1 | `.env` + per-surface, per-profile config | everything else writes config; get the shape right first | M |
+| **M1** | `.env` + per-surface, per-profile config | **in progress — see "Now" below** | M |
 | M2 | Context files: `AGENT.md`, `USER.md`, `MEMORY.md` | the agent needs a persona, a user model and a memory before skills make sense | L |
 | M3 | Tools schema, one source of truth | plugins, skills and docs all describe tools; needs one schema | M |
 | M4 | Skills (`SKILL.md`) | the big capability multiplier, and the reason for M2's memory | L |
@@ -25,9 +29,37 @@ milestone below carries the design decisions already made so they are not re-lit
 | M6 | `install.sh`, versions, releases | so it can be installed and versioned by anyone, incl. Max | S |
 | M7 | MCP plugin kind | the cheapest way to jump capability | M |
 | M8 | Hardening leftovers | known gaps, none blocking daily use | M–XL |
+| — | M5.4 leftovers (picker, dashboard search) | small, and the store already answers the queries | S |
 
 M1 → M2 → M4 is the spine: config decides where the files live, M2 defines what goes into
 the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved.
+
+## Now — M1 in progress
+
+Being built in slices, so a dead session loses minutes rather than a milestone:
+
+| slice | who | state |
+|---|---|---|
+| `dotenv.rs` — parse `.env` (comments, quotes, `export`, BOM/CRLF, invalid UTF-8), `load`, `load_files`; 14 tests | **Copilot worker (claude-sonnet-5.5)** | **done** — reviewed: API as specified, no `unwrap()` outside tests, its four ambiguity calls are documented in the module |
+| `interpolate.rs` — `${VAR}` / `${VAR:-fallback}` after parsing, `$$` escape, errors naming file + key; 12 tests | me | done |
+| precedence: environment > profile `.env` > shared `.env` > `config.toml` > defaults, through one lookup | me | done |
+| `config init` writes `.env` (`0600`, generated token), never overwrites it; config refers to `${ECLIPSE_WEB_AUTH_TOKEN}` | me | done |
+| `config show`: the `.env` chain, redaction by key name (not a field list) | me | done |
+| docs (`USER.md`, `TECHNICAL.md`, this file) + CHANGELOG | me | done |
+| `[cli]` section (`color`, `history_size`, `approval`, `markdown`) and its consumers | — | **not started** |
+| `[web]` additions (`session_ttl_hours`, `default_profile`) and their consumers | — | **not started** |
+| `[user]` section | — | belongs with M2 (the user-model file) |
+
+Deliberately not shipped as commented-out keys in the starter config: a setting the code
+does not read is worse than a missing one, so `[cli]`/`[web]` fields arrive with their
+consumers, not before them.
+
+Rules for whoever picks this up: the parser is a pure function over text (no env mutation, no
+interpolation inside `.env` — that is deliberate, see the design below); precedence is
+resolved in one place (`config::resolve`) so the CLI, TUI and web cannot disagree; a key that
+looks secret never appears in `config show`, in an error message, or in a log.
+
+Verification for M1 as a whole is the "Done when" line at the end of the section.
 
 ## M1 — Configuration: `.env`, per surface, per profile
 
@@ -320,11 +352,12 @@ produces a tool error, not a hang.
 ```sh
 cd /mnt/sandbox/projects/rust-agent
 git pull                              # repo: github.com/mmhorda/eclipse
-cargo test --workspace --offline      # 264 tests, must be green before anything else
+cargo test --workspace --offline      # 310 tests, must be green before anything else
 ./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why
 ```
 
-Then pick the first unchecked milestone above. Conventions to keep: `fmt` + `clippy -D
+Then read "Now" first: it says which slice is in flight and what is left of it. Otherwise pick
+the first unchecked milestone above. Conventions to keep: `fmt` + `clippy -D
 warnings` clean, every new behaviour with a test named as a sentence, docs updated in the same
 commit (`docs/USER.md` for behaviour, `docs/TECHNICAL.md` for internals, this file for plan),
 conventional commit messages, one milestone per branch, push to GitHub so nothing lives only

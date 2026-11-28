@@ -6,8 +6,30 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Added
+
+- **`.env` for secrets, `${VAR}` in the config.** `config init` now writes a `.env` beside
+  the config (`0600`) holding a generated dashboard token, and the config refers to it as
+  `auth_token = "${ECLIPSE_WEB_AUTH_TOKEN}"`; `provider.api_key = "${OPENAI_API_KEY}"` works
+  the same way. Precedence is environment > profile `.env` > shared `.env` > `config.toml` >
+  defaults, resolved through one lookup so interpolation and overrides cannot disagree.
+- `${VAR:-fallback}` takes the fallback when a variable is unset *or empty*; `$$` is a
+  literal `$`; a lone `$` is left alone. An unset variable is an error naming the file and
+  the key rather than an empty value that fails much later.
+- Substitution happens on parsed TOML, so a comment mentioning `${HOME}` is documentation
+  rather than a reference.
+- `config show` prints which `.env` files were read, and redacts by key name (`token`,
+  `secret`, `password`, `api_key`, `*_key`) instead of a hard-coded field list — a new
+  `api_token` setting is covered the day it is added. `_env` keys hold variable names, not
+  values, and stay readable.
+- `.env` parsing: comments at line start or after whitespace, optional `export`, single
+  quotes literal, double quotes honouring `\"` and `\\`, BOM and CRLF tolerated, invalid
+  UTF-8 refused with the path, and no interpolation or command substitution inside the file.
+
 ### Changed
 
+- `config init --force` replaces the config and **never** an existing `.env`: rewriting a
+  config is not consent to lose someone's secrets.
 - **Sessions live in SQLite.** `sessions.db` in the session directory replaces one JSONL file
   per session: a `sessions` row (title, preview, counts, updated time), a `messages` row per
   message holding the message JSON verbatim, a `memory` row, and an FTS5 index. WAL, so a

@@ -145,11 +145,48 @@ If `base_url` or `model` is missing, commands that talk to the model fail with
 
 ## Configuration
 
+### Secrets live in `.env`
+
+`config init` writes two files next to each other, both `0600`:
+
+```
+~/.config/eclipse/config.toml    settings; safe to paste into a bug report
+~/.config/eclipse/.env           secrets
+```
+
+The config refers to a variable; the value stays in `.env`:
+
+```toml
+[provider]
+base_url = "https://api.example.com/v1"
+model = "some-model"
+api_key = "${OPENAI_API_KEY}"
+```
+
+```sh
+# .env
+OPENAI_API_KEY=sk-...
+```
+
+- `${NAME}` is replaced at load time. An **unset** variable is an error naming the key —
+  `provider.api_key: OPENAI_API_KEY is not set` — never a silent empty string.
+- `${NAME:-fallback}` uses `fallback` when the variable is unset or empty.
+- `$$` is a literal `$`; a lone `$` (a price, a regex) is left alone.
+- Nothing is interpolated *inside* `.env`, so the file cannot depend on itself.
+- A real environment variable always beats `.env`: `OPENAI_API_KEY=... eclipse run ...`
+  works for a one-off, and `export`ing something never quietly does nothing.
+- A profile's `.env` (`profiles/<p>/.env`) is read after the shared one and wins on a key
+  clash, so one profile can use a different key without restating the file.
+- `config show` prints which `.env` files were read and redacts every value whose key looks
+  like a secret (`token`, `secret`, `password`, `api_key`, `*_key`). `--force` on
+  `config init` replaces the config and **never** an existing `.env`.
+
 ### Where things live
 
 | What | Default path | Overridden by |
 |------|--------------|---------------|
 | Config file | `$XDG_CONFIG_HOME/eclipse/config.toml`, else `~/.config/eclipse/config.toml` | `--config <path>` or `ECLIPSE_CONFIG` |
+| Secrets | `<config dir>/.env`, and `<config dir>/profiles/<p>/.env` | – |
 | State directory | `$XDG_STATE_HOME/eclipse`, else `~/.local/state/eclipse` | `XDG_STATE_HOME` |
 | Sessions | `<state>/sessions/` | `sessions.dir` in the config (`~` is expanded) |
 | REPL history | `<state>/history` | – |

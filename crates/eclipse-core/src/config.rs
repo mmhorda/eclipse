@@ -1,10 +1,18 @@
-//! TOML configuration with XDG-style paths and environment overrides.
+//! TOML configuration with XDG-style paths, `.env` files and environment overrides.
 //!
-//! Resolution order (later wins): built-in defaults < config file < environment.
-//! There are deliberately no built-in endpoints or API keys.
+//! Resolution order, later wins:
+//!
+//! ```text
+//! built-in defaults < config file < shared .env < profile .env < environment
+//! ```
+//!
+//! Secrets belong in `.env` (mode `0600`) rather than in `config.toml`, which is the file
+//! people paste into issues; `config.toml` can then refer to them as `${NAME}` (see
+//! [`crate::interpolate`]). There are deliberately no built-in endpoints or API keys.
 
 use crate::error::{Error, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -104,6 +112,49 @@ pub enum Policy {
     Ask,
     /// Run without asking.
     Allow,
+}
+
+/// The `.env` files read for this profile, and what they set.
+///
+/// Read order is shared `.env` then the profile's, so a profile overrides the shared file
+/// key by key. The real process environment still beats both: a `.env` is a fallback for
+/// what the shell did not set, never an override of it — otherwise exporting a variable to
+/// test something would appear not to work.
+///
+/// Only the file *names* are ever printed (`config show`); values are secrets by
+/// assumption, since that is what this file is for.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Dotenv {
+    /// Files that existed and were read, in read order.
+    pub files: Vec<PathBuf>,
+    pub values: BTreeMap<String, String>,
+}
+
+impl Dotenv {
+    /// Load the `.env` chain for `profile` (if any) from the config directory.
+    pub fn load(env: EnvFn<'_>, profile: Option<&str>) -> Result<Dotenv> {
+        let Some(dir) = config_dir(env) else {
+            return Ok(Dotenv::default());
+        };
+        let mut candidates = vec![dir.join(".env")];
+        if let Some(p) = profile {
+            validate_profile_name(p)?;
+            candidates.push(dir.join("profiles").join(p).join(".env"));
+        }
+        let mut values = BTreeMap::new();
+        let mut files = Vec::new();
+        for path in candidates {
+            if !path.exists() {
+                continue;
+            }
+            // Later files win, so a profile can override one key without restating the rest.
+            for assignment in crate::dotenv::load(&path)? {
+                values.insert(assignment.key, assignment.value);
+            }
+            files.push(path);
+        }
+        Ok(Dotenv { files, values })
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -315,6 +366,10 @@ pub struct Config {
     /// `ECLIPSE_PROFILE`, and only decides which overlay and which directories apply.
     #[serde(skip)]
     pub profile: Option<String>,
+    /// Which `.env` files were read and what they held. Not part of the file, and never
+    /// serialised: values are exactly what must not be printed.
+    #[serde(skip)]
+    pub dotenv: Dotenv,
 }
 
 /// `[plugins]`: where plugins live and which ones may load.
@@ -359,17 +414,22 @@ impl Config {
         if let Some(name) = &profile {
             validate_profile_name(name)?;
         }
+        // `.env` is read before the TOML is parsed, because the TOML can reference it:
+        // `api_key = "${OPENAI_API_KEY}"` needs the value to exist by the time it is resolved.
+        let dotenv = Dotenv::load(env, profile.as_deref())?;
+        // One lookup for the whole load: the real environment wins, `.env` fills the gaps.
+        let lookup = |k: &str| env(k).or_else(|| dotenv.values.get(k).cloned());
+        let lookup: EnvFn<'_> = &lookup;
+
         let base_path = match explicit {
             Some(p) => Some(p.to_path_buf()),
             None => config_path(env).filter(|p| p.exists()),
         };
         let mut value = match &base_path {
             Some(p) => {
-                let text = std::fs::read_to_string(p).map_err(|e| Error::io(p, e))?;
-                toml::from_str::<toml::Value>(&text).map_err(|message| Error::Parse {
-                    path: p.clone(),
-                    message: message.to_string(),
-                })?
+                let mut parsed = read_toml(p)?;
+                crate::interpolate::in_value(&mut parsed, p, lookup)?;
+                parsed
             }
             None => toml::Value::try_from(Config::default())
                 .map_err(|e| Error::Config(e.to_string()))?,
@@ -378,13 +438,10 @@ impl Config {
             if let Some(dir) = profile_dir(env, name) {
                 let overlay = dir.join("config.toml");
                 if overlay.exists() {
-                    let text =
-                        std::fs::read_to_string(&overlay).map_err(|e| Error::io(&overlay, e))?;
-                    let over =
-                        toml::from_str::<toml::Value>(&text).map_err(|message| Error::Parse {
-                            path: overlay.clone(),
-                            message: message.to_string(),
-                        })?;
+                    let mut over = read_toml(&overlay)?;
+                    // The profile's own `.env` is already in `lookup`, so a `${VAR}` here can
+                    // refer to a secret only that profile has.
+                    crate::interpolate::in_value(&mut over, &overlay, lookup)?;
                     merge_toml(&mut value, over);
                 }
             }
@@ -396,7 +453,8 @@ impl Config {
                 message: e.to_string(),
             })?;
         cfg.profile = profile;
-        cfg.apply_env(env);
+        cfg.apply_env(lookup);
+        cfg.dotenv = dotenv;
         Ok(cfg)
     }
 
@@ -463,16 +521,15 @@ impl Config {
         }
     }
 
-    /// Serialise to TOML with the API key and dashboard token replaced, safe to print.
+    /// Serialise to TOML with every secret-looking value replaced, safe to print.
+    ///
+    /// Redaction follows the key name rather than a list of known fields, so a new setting
+    /// called `api_token` is covered the day it is added instead of the day someone
+    /// remembers to add it here.
     pub fn to_toml_redacted(&self) -> Result<String> {
-        let mut c = self.clone();
-        if c.provider.api_key.is_some() {
-            c.provider.api_key = Some("<redacted>".into());
-        }
-        if c.web.auth_token.is_some() {
-            c.web.auth_token = Some("<redacted>".into());
-        }
-        toml::to_string_pretty(&c).map_err(|e| Error::Config(e.to_string()))
+        let mut value = toml::Value::try_from(self).map_err(|e| Error::Config(e.to_string()))?;
+        redact(&mut value);
+        toml::to_string_pretty(&value).map_err(|e| Error::Config(e.to_string()))
     }
 
     /// Fail early, with an actionable message, if the provider is not configured.
@@ -507,7 +564,15 @@ impl Config {
     }
 }
 
-/// Starter config written by `eclipse config init`.
+/// Read and parse one TOML file, with an error that names it.
+fn read_toml(path: &Path) -> Result<toml::Value> {
+    let text = std::fs::read_to_string(path).map_err(|e| Error::io(path, e))?;
+    toml::from_str::<toml::Value>(&text).map_err(|message| Error::Parse {
+        path: path.to_path_buf(),
+        message: message.to_string(),
+    })
+}
+
 /// Deep-merge `over` into `base`: tables merge key by key, anything else replaces.
 fn merge_toml(base: &mut toml::Value, over: toml::Value) {
     match (base, over) {
@@ -525,6 +590,38 @@ fn merge_toml(base: &mut toml::Value, over: toml::Value) {
     }
 }
 
+/// Replace secret-looking values with `<redacted>`.
+fn redact(value: &mut toml::Value) {
+    match value {
+        toml::Value::Table(table) => {
+            for (key, slot) in table.iter_mut() {
+                if is_secret_key(key) && matches!(slot, toml::Value::String(s) if !s.is_empty()) {
+                    *slot = toml::Value::String("<redacted>".into());
+                    continue;
+                }
+                redact(slot);
+            }
+        }
+        toml::Value::Array(items) => items.iter_mut().for_each(redact),
+        _ => {}
+    }
+}
+
+/// A key that holds a secret. `_env` keys are the *name* of a variable, not its value, so
+/// they are printed as they are — hiding `api_key_env = "MY_KEY"` would make the output
+/// less useful without making it safer.
+fn is_secret_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    if k.ends_with("_env") {
+        return false;
+    }
+    k == "api_key"
+        || k.ends_with("_key")
+        || k.contains("token")
+        || k.contains("secret")
+        || k.contains("password")
+}
+
 pub const STARTER_CONFIG: &str = r#"# eclipse configuration
 #
 # Any OpenAI-compatible chat-completions server works (a local server such as
@@ -535,9 +632,14 @@ pub const STARTER_CONFIG: &str = r#"# eclipse configuration
 # Base URL up to and including the version prefix, e.g. "http://localhost:11434/v1"
 base_url = ""
 model = ""
-# Prefer an environment variable over putting a key in this file.
-# api_key_env = "MY_LLM_API_KEY"
-# api_key = "..."
+# Secrets belong in the .env file beside this one (written by `config init`, mode 0600),
+# not here: this file is the one people paste into bug reports.
+#   .env:   OPENAI_API_KEY=sk-...
+#   here:   api_key = "${OPENAI_API_KEY}"
+# `config init` writes ECLIPSE_WEB_AUTH_TOKEN there and the [web] section refers to it.
+# api_key = "${OPENAI_API_KEY}"
+# Or name the variable directly, with no interpolation:
+# api_key_env = "OPENAI_API_KEY"
 # temperature = 0.7
 timeout_secs = 120
 # Stream replies token by token (falls back to a normal reply if the server cannot).
@@ -605,27 +707,60 @@ max_output_bytes = 32768
 [web]
 host = "127.0.0.1"
 port = 8787
-# Dashboard login token: `config init` generates one below. Keep this file private;
-# the dashboard refuses to start without it.
+# The dashboard login token. The value lives in .env (ECLIPSE_WEB_AUTH_TOKEN), which
+# `config init` writes with mode 0600; the dashboard refuses to start without it.
+auth_token = "${ECLIPSE_WEB_AUTH_TOKEN}"
 "#;
 
-/// Write the starter config with a freshly generated dashboard token appended to the
-/// `[web]` section (the token is never returned or printed). Refuses to overwrite
-/// unless `force`; overwriting replaces the token. On Unix the file is created 0600.
-pub fn write_starter_config(path: &Path, force: bool) -> Result<()> {
+/// What `config init` did, so the caller can report it without re-deriving paths.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitReport {
+    pub config: PathBuf,
+    pub dotenv: PathBuf,
+    /// False when a `.env` was already there: an existing file holds secrets and is never
+    /// overwritten, not even by `--force`.
+    pub dotenv_written: bool,
+}
+
+/// Write the starter config and the `.env` beside it, with a freshly generated dashboard
+/// token (the token is never returned or printed).
+///
+/// Refuses to overwrite the config unless `force`. The `.env` is *never* overwritten: it
+/// holds the user's secrets, and consent to replace a config is not consent to lose those.
+/// Both files are created `0600` on Unix.
+pub fn write_starter_config(path: &Path, force: bool) -> Result<InitReport> {
     if path.exists() && !force {
         return Err(Error::Config(format!(
             "{} already exists (use --force to overwrite)",
             path.display()
         )));
     }
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+    write_private(path, STARTER_CONFIG)?;
+
+    let dotenv = dir.join(".env");
+    let mut dotenv_written = false;
+    if !dotenv.exists() {
+        let token = crate::token::generate()?;
+        let body = format!(
+            "# eclipse secrets and local overrides. Read at startup; a real environment\n\
+             # variable beats anything set here. Never commit this file.\n\
+             ECLIPSE_WEB_AUTH_TOKEN={token}\n"
+        );
+        write_private(&dotenv, &body)?;
+        dotenv_written = true;
     }
-    let text = format!(
-        "{STARTER_CONFIG}auth_token = \"{}\"\n",
-        crate::token::generate()?
-    );
+    Ok(InitReport {
+        config: path.to_path_buf(),
+        dotenv,
+        dotenv_written,
+    })
+}
+
+/// Write a file that only its owner may read: created `0600` on Unix, and replaced in place
+/// rather than appended to.
+fn write_private(path: &Path, text: &str) -> Result<()> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -799,22 +934,76 @@ mod tests {
     }
 
     #[test]
-    fn write_starter_config_refuses_overwrite() {
+    fn config_init_writes_a_private_dotenv_and_the_config_refers_to_it() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a/b/config.toml");
-        write_starter_config(&p, false).unwrap();
-        assert!(write_starter_config(&p, false).is_err());
-        let first = Config::from_file(&p).unwrap().web.auth_token.unwrap();
-        write_starter_config(&p, true).unwrap();
-        let second = Config::from_file(&p).unwrap().web.auth_token.unwrap();
-        assert_eq!(first.len(), 64);
-        assert!(first.bytes().all(|b| b.is_ascii_hexdigit()));
-        assert_ne!(first, second, "--force issues a new token");
+        let report = write_starter_config(&p, false).unwrap();
+        assert!(report.dotenv_written);
+        assert_eq!(report.dotenv, dir.path().join("a/b/.env"));
+
+        let dotenv = std::fs::read_to_string(&report.dotenv).unwrap();
+        let token = dotenv
+            .lines()
+            .find_map(|l| l.strip_prefix("ECLIPSE_WEB_AUTH_TOKEN="))
+            .expect("the token lives in .env");
+        assert_eq!(token.len(), 64, "a generated token, not a placeholder");
+        assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(
+            !std::fs::read_to_string(&p).unwrap().contains(token),
+            "the config carries the reference, never the secret"
+        );
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            assert_eq!(p.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+            for f in [&p, &report.dotenv] {
+                assert_eq!(f.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+            }
         }
+
+        // End to end: the value is resolvable through the chain the loader uses. The config
+        // has to sit where the loader looks, or its `.env` is a different file's.
+        let xdg = dir.path().join("xdg");
+        let cfg_dir = xdg.join(APP_DIR);
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let real = cfg_dir.join("config.toml");
+        let written = write_starter_config(&real, false).unwrap();
+        let env = env_of(&[
+            ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+            ("HOME", dir.path().to_str().unwrap()),
+        ]);
+        let cfg = Config::load_with_profile(Some(&real), None, &env).unwrap();
+        let token = std::fs::read_to_string(&written.dotenv)
+            .unwrap()
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix("ECLIPSE_WEB_AUTH_TOKEN=")
+                    .map(str::to_string)
+            })
+            .unwrap();
+        assert_eq!(cfg.web.auth_token.as_deref(), Some(token.as_str()));
+        assert_eq!(cfg.dotenv.files, vec![written.dotenv]);
+    }
+
+    #[test]
+    fn config_init_refuses_to_overwrite_a_config_without_force() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c/config.toml");
+        write_starter_config(&p, false).unwrap();
+        assert!(write_starter_config(&p, false).is_err());
+    }
+
+    #[test]
+    fn config_init_never_overwrites_an_existing_dotenv() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("d/config.toml");
+        let first = write_starter_config(&p, false).unwrap();
+        let before = std::fs::read_to_string(&first.dotenv).unwrap();
+
+        // `--force` replaces the config. It is not consent to lose the user's secrets.
+        let again = write_starter_config(&p, true).unwrap();
+        assert!(!again.dotenv_written);
+        assert_eq!(std::fs::read_to_string(&again.dotenv).unwrap(), before);
     }
 
     #[test]

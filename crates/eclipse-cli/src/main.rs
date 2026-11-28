@@ -689,18 +689,41 @@ async fn real_main() -> Result<()> {
         Some(Cmd::Config { action }) => match action {
             ConfigCmd::Init { force } => {
                 let path = config_target(&cli)?;
-                config::write_starter_config(&path, *force)?;
-                println!("{} {}", style.green("wrote"), path.display());
-                println!("Edit it to set provider.base_url and provider.model.");
+                let report = config::write_starter_config(&path, *force)?;
+                println!("{} {}", style.green("wrote"), report.config.display());
+                if report.dotenv_written {
+                    println!(
+                        "{} {} (mode 0600; the dashboard token lives there, never here)",
+                        style.green("wrote"),
+                        report.dotenv.display()
+                    );
+                } else {
+                    println!(
+                        "{} {} was left alone: it holds your secrets",
+                        style.dim("kept"),
+                        report.dotenv.display()
+                    );
+                }
                 println!(
-                    "A random dashboard login token was saved as web.auth_token \
-                     (it is never printed; read it from that file)."
+                    "Edit {} to set provider.base_url and provider.model; put keys in the \
+                     .env and refer to them as ${{NAME}}.",
+                    report.config.display()
                 );
             }
             ConfigCmd::Path => println!("{}", config_target(&cli)?.display()),
             ConfigCmd::Show => {
                 let cfg = load_config(&cli)?;
                 println!("# profile: {}", cfg.profile_name());
+                if cfg.dotenv.files.is_empty() {
+                    println!(
+                        "# .env: none (create one with `eclipse config init`; secrets belong \
+                         there, not here)"
+                    );
+                } else {
+                    for f in &cfg.dotenv.files {
+                        println!("# .env: {}", f.display());
+                    }
+                }
                 print!("{}", cfg.to_toml_redacted()?);
             }
         },
