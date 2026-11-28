@@ -569,6 +569,19 @@ cut stream is retried once, inside the route, only when nothing was shown.
 gets the same answer with or without a router. `Router::hops()` is read after the run; the
 runtime copies it into `RunResult.hops` (see below).
 
+**Wiring in `runtime.rs`.** `Agent::from_config_with_env` builds one `OpenAiProvider` per route of
+`Config::chain()` and stores them as `AgentRoute`s (`with_routes`). With `ChainSource::Default`
+nothing else happens: no router is built and the one provider is called directly, which is what
+"behaviour exactly as today" means in code. With `Fallback` or `Pinned`, `provider_for_run` builds
+a fresh `Router` for each run (its state is the run's record of what has failed) and returns it
+beside the provider, so `run_cancellable_with` can copy `Router::hops()` into `RunResult.hops`
+after the loop. Per-agent settings (`context_budget_tokens`, `context_summarize`) and the
+auxiliary slot come from the first route; a hop to a route with a smaller context window
+surfaces as that server's 400, which fails the run and names the route. `--model` and `/model`
+change the first route's model only (`route_infos()` reports it). A pinned route is a chain of
+one, so its failures are named too. The error path needs no event: a failed run carries the
+trail inside `ProviderFailure::Routed`.
+
 ## One description per tool
 
 `ToolRegistry::descriptors()` returns a `ToolDescriptor` per registered tool — name,

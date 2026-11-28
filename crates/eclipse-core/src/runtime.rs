@@ -85,6 +85,25 @@ enum Summary {
 pub struct RunResult {
     pub session_id: String,
     pub reply: String,
+    /// The route hops made to get this answer, oldest first. Empty when the first route
+    /// answered, and always empty without a `fallback` chain: nothing hopped, so nothing is said.
+    pub hops: Vec<crate::router::Hop>,
+}
+
+/// One route as the agent holds it: the name it answers to, the settings it was built from and
+/// the provider that talks to it. Routes are built once, when the agent is.
+#[derive(Clone)]
+pub struct AgentRoute {
+    pub name: String,
+    pub config: crate::config::ProviderConfig,
+    pub provider: Arc<dyn ChatProvider>,
+}
+
+/// What a run talks to: the provider, plus the router behind it when there is one, so the
+/// hops can be read after the run.
+struct RunProvider {
+    provider: Arc<dyn ChatProvider>,
+    router: Option<Arc<crate::router::Router>>,
 }
 
 /// What one run may differ in from the agent and the config. `Default` means "nothing
@@ -112,6 +131,12 @@ pub struct Agent {
     /// at runtime can be turned into a provider again. `None` for an agent built around a
     /// provider it cannot rebuild (tests, embedders), which is why `set_model` can refuse.
     provider_cfg: Option<crate::config::ProviderConfig>,
+    /// The chain behind `provider`, in try order. Empty unless a `fallback` chain or a pinned
+    /// route is in use, which is how "no routes configured" stays exactly the old behaviour:
+    /// no router is built and the one provider is called directly.
+    routes: Vec<AgentRoute>,
+    /// Where `routes` came from, for the readout ("pinned" is not "fell back").
+    chain_source: crate::config::ChainSource,
     /// A model chosen for this agent after construction: `--model`, or `/model` in an
     /// interface. `None` means "whatever the configuration says".
     model_override: Mutex<Option<String>>,
@@ -258,6 +283,8 @@ impl Agent {
     ) -> Self {
         Self {
             provider_cfg: None,
+            routes: Vec::new(),
+            chain_source: crate::config::ChainSource::Default,
             model_override: Mutex::default(),
             aux: Arc::clone(&provider),
             provider,
@@ -374,6 +401,59 @@ impl Agent {
         self
     }
 
+    /// Use a chain of routes. The first is the route this agent's model, `/model` and `models`
+    /// listing refer to; with `Fallback` or `Pinned` a [`Router`](crate::router::Router) is
+    /// built over the chain for each run. Called by [`Agent::from_config_with_env`].
+    pub fn with_routes(
+        mut self,
+        routes: Vec<AgentRoute>,
+        source: crate::config::ChainSource,
+    ) -> Self {
+        if let Some(first) = routes.first() {
+            self.provider = Arc::clone(&first.provider);
+            self.aux = Arc::clone(&first.provider);
+            self.provider_cfg = Some(first.config.clone());
+        }
+        if source != crate::config::ChainSource::Default {
+            self.routes = routes;
+        }
+        self.chain_source = source;
+        self
+    }
+
+    /// Where the route chain came from.
+    pub fn chain_source(&self) -> crate::config::ChainSource {
+        self.chain_source
+    }
+
+    /// The routes a run will try, in order, with the model each serves. A single entry named
+    /// `default` when no chain is configured; empty for an agent built around a bare provider.
+    pub fn route_infos(&self) -> Vec<crate::router::RouteInfo> {
+        let selected_model = self.model();
+        let info = |name: &str, cfg: &crate::config::ProviderConfig, first: bool| {
+            crate::router::RouteInfo {
+                name: name.to_string(),
+                model: match (&selected_model, first) {
+                    (Some(m), true) => m.clone(),
+                    _ => cfg.model.clone(),
+                },
+                endpoint: cfg.base_url.clone(),
+            }
+        };
+        if self.routes.is_empty() {
+            return self
+                .provider_cfg
+                .iter()
+                .map(|c| info(crate::config::DEFAULT_ROUTE, c, true))
+                .collect();
+        }
+        self.routes
+            .iter()
+            .enumerate()
+            .map(|(i, r)| info(&r.name, &r.config, i == 0))
+            .collect()
+    }
+
     /// Send the agent's own auxiliary requests (the trimmed-turn summary) to a different
     /// provider. The agent does the rest of the work with the main one.
     pub fn with_aux_provider(mut self, aux: Arc<dyn ChatProvider>) -> Self {
@@ -438,20 +518,59 @@ impl Agent {
     }
 
     /// The provider for the next run: the override applied to the stored configuration, or the
-    /// one this agent was built with.
-    fn provider_for_run(&self) -> Result<Arc<dyn ChatProvider>> {
-        let Some(model) = self.model_override.lock().ok().and_then(|m| m.clone()) else {
-            return Ok(Arc::clone(&self.provider));
+    /// one this agent was built with, behind a fresh [`Router`](crate::router::Router) when a
+    /// chain is in use. Fresh per run, because the router's state is the run's record of which
+    /// routes have already failed.
+    fn provider_for_run(&self) -> Result<RunProvider> {
+        let first = match (
+            self.model_override.lock().ok().and_then(|m| m.clone()),
+            &self.provider_cfg,
+        ) {
+            (Some(model), Some(cfg)) => {
+                let mut cfg = cfg.clone();
+                cfg.model = model;
+                let provider: Arc<dyn ChatProvider> = Arc::new(
+                    OpenAiProvider::with_profiles(&cfg, &self.plugins.provider_profiles())
+                        .map_err(|e| self.name_route(0, e))?,
+                );
+                provider
+            }
+            _ => Arc::clone(&self.provider),
         };
-        let Some(cfg) = &self.provider_cfg else {
-            return Ok(Arc::clone(&self.provider));
-        };
-        let mut cfg = cfg.clone();
-        cfg.model = model;
-        Ok(Arc::new(OpenAiProvider::with_profiles(
-            &cfg,
-            &self.plugins.provider_profiles(),
-        )?))
+        if self.routes.is_empty() {
+            return Ok(RunProvider {
+                provider: first,
+                router: None,
+            });
+        }
+        let entries = self
+            .routes
+            .iter()
+            .enumerate()
+            .map(|(i, r)| crate::router::RouterEntry {
+                name: r.name.clone(),
+                provider: if i == 0 {
+                    Arc::clone(&first)
+                } else {
+                    Arc::clone(&r.provider)
+                },
+            })
+            .collect();
+        let router = Arc::new(crate::router::Router::new(entries)?);
+        Ok(RunProvider {
+            provider: router.clone(),
+            router: Some(router),
+        })
+    }
+
+    /// Say which route a construction error belongs to, once there is more than one to confuse.
+    fn name_route(&self, index: usize, e: Error) -> Error {
+        match (self.routes.get(index), e) {
+            (Some(route), Error::Config(m)) => {
+                Error::Config(format!("route `{}`: {m}", route.name))
+            }
+            (_, e) => e,
+        }
     }
 
     /// The main provider, for callers that compare it with [`Self::aux_provider`].
@@ -478,10 +597,33 @@ impl Agent {
     /// registry (built-ins plus any enabled plugin tools), the plugin hooks, the system
     /// prompt (with any plugin prompt fragments) and the session store for this profile.
     pub fn from_config_with_env(cfg: &Config, env: EnvFn) -> Result<Self> {
-        cfg.require_provider()?;
+        let chain = cfg.chain()?;
         let mut loaded = plugins::load(&cfg.plugins_dirs(env), &cfg.plugins.enabled)
             .with_scripts_dir(cfg.scripts_dir(env));
-        let provider = OpenAiProvider::with_profiles(&cfg.provider, &loaded.provider_profiles())?;
+        let mut routes = Vec::with_capacity(chain.routes.len());
+        for route in &chain.routes {
+            let provider = OpenAiProvider::with_profiles(
+                &route.config,
+                &loaded.provider_profiles(),
+            )
+            .map_err(|e| match (chain.source, e) {
+                (crate::config::ChainSource::Default, e) => e,
+                (_, Error::Config(m)) => Error::Config(format!("route `{}`: {m}", route.name)),
+                (_, e) => e,
+            })?;
+            routes.push(AgentRoute {
+                name: route.name.clone(),
+                config: route.config.clone(),
+                provider: Arc::new(provider),
+            });
+        }
+        // The first route's settings govern what is per-agent rather than per-request: the
+        // context budget and whether trimmed turns are summarised.
+        let selected = chain
+            .routes
+            .first()
+            .map(|r| r.config.clone())
+            .unwrap_or_default();
 
         let workspace = cfg.workspace_root(env);
         let mut problems = std::mem::take(&mut loaded.problems);
@@ -496,8 +638,12 @@ impl Agent {
         let ctx = crate::context_files::for_config(cfg, env, &loaded);
         let prompt =
             crate::context_files::assemble(&cfg.agent.system_prompt, &ctx, &loaded.prompts());
+        let first_provider = routes
+            .first()
+            .map(|r| Arc::clone(&r.provider))
+            .ok_or_else(|| Error::Config("no provider route is configured".into()))?;
         Ok(Self::new(
-            Arc::new(provider),
+            first_provider,
             Arc::new(registry),
             store,
             prompt,
@@ -506,10 +652,10 @@ impl Agent {
         .with_context(ctx)
         .with_max_malformed_calls(cfg.agent.max_consecutive_malformed_tool_calls)
         .with_tool_concurrency(cfg.tools.concurrency)
-        .with_context_budget(cfg.provider.context_budget_tokens)
-        .with_context_summary(cfg.provider.context_summarize)
+        .with_context_budget(selected.context_budget_tokens)
+        .with_context_summary(selected.context_summarize)
         .with_lock_wait(std::time::Duration::from_secs(cfg.sessions.lock_wait_secs))
-        .with_provider_config(cfg.provider.clone())
+        .with_routes(routes, chain.source)
         .with_plugins(loaded))
     }
 
@@ -684,10 +830,10 @@ impl Agent {
             return Err(Error::Cancelled);
         }
         let mut turns = 0usize;
-        let provider = self.provider_for_run()?;
+        let run_provider = self.provider_for_run()?;
         let ctx = RunCtx {
             session: &session_id,
-            provider: &*provider,
+            provider: &*run_provider.provider,
             prompt,
             approver,
             on_event,
@@ -711,7 +857,12 @@ impl Agent {
                 ending,
             })
             .await;
-        result
+        result.map(|mut run| {
+            if let Some(router) = &run_provider.router {
+                run.hops = router.hops();
+            }
+            run
+        })
     }
 
     /// The run proper: history, turns, tools. Split out so `run_cancellable` has one place to
@@ -969,6 +1120,7 @@ impl Agent {
                 return Ok(RunResult {
                     session_id: session_id.to_string(),
                     reply: text,
+                    hops: Vec::new(),
                 });
             }
 
