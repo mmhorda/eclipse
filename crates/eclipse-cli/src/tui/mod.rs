@@ -303,6 +303,9 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                             let _ = tx.send(UiEvent::Resumed(loaded));
                         });
                     }
+                    Action::PickModel(name) => {
+                        apply_model(&l, &mut app, name, &mut model);
+                    }
                     Action::Command(cmd) => {
                         match command(&mut app, &cmd, &mut running_cancel) {
                             Command::Quit => app.quit = true,
@@ -371,6 +374,7 @@ fn ask_sessions(l: &Loop, app: &mut App) {
                             s.preview
                         };
                         app::Picked {
+                            note: String::new(),
                             id: s.id,
                             title: s.title,
                             ago: app::ago(s.updated_ms),
@@ -383,6 +387,26 @@ fn ask_sessions(l: &Loop, app: &mut App) {
             .map_err(|e| format!("{e:#}"));
         let _ = tx.send(UiEvent::Sessions(listed));
     });
+}
+
+/// Use `name` from the next turn on. One implementation for the menu and for typing it, so the
+/// two cannot disagree about what a switch does or what it says.
+fn apply_model(l: &Loop, app: &mut App, name: String, model: &mut String) {
+    if name == *model {
+        app.note(NoteKind::Info, format!("model: {name} — already in use"));
+        return;
+    }
+    match l.agent.set_model(Some(name.clone())) {
+        Ok(()) => {
+            *model = name.clone();
+            app.set_model_name(&name);
+            app.note(
+                NoteKind::Info,
+                format!("model: {name} — this session only; `[provider] model` is unchanged"),
+            );
+        }
+        Err(e) => app.note(NoteKind::Warn, format!("{e:#}")),
+    }
 }
 
 /// `/model` and `/model <n|name>`: ask the endpoint, or switch to what it already told us.
@@ -403,21 +427,14 @@ fn ask_models(l: &Loop, app: &mut App, arg: &str, model: &mut String) {
     let Some(name) = app.resolve_model(arg) else {
         app.note(
             NoteKind::Warn,
-            format!("`{arg}` is not in the list; /model prints it, /model <number or name> picks"),
+            format!(
+                "`{arg}` is not in the list; /model with no argument opens it, and \
+                 /model <number or name> picks from it"
+            ),
         );
         return;
     };
-    match l.agent.set_model(Some(name.clone())) {
-        Ok(()) => {
-            *model = name.clone();
-            app.set_model_name(&name);
-            app.note(
-                NoteKind::Info,
-                format!("model: {name} — this session only; `[provider] model` is unchanged"),
-            );
-        }
-        Err(e) => app.note(NoteKind::Warn, format!("{e:#}")),
-    }
+    apply_model(l, app, name, model);
 }
 
 /// The reader thread: terminal events in, [`UiEvent`] out. Ends when the loop is gone.
@@ -518,9 +535,19 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                 return Action::None;
             }
             KeyCode::Enter => {
-                let chosen = app.picker.as_ref().and_then(|p| p.current()).cloned();
+                let chosen = app
+                    .picker
+                    .as_ref()
+                    .map(|p| (p.kind, p.current().cloned()))
+                    .and_then(|(kind, item)| item.map(|i| (kind, i)));
                 return match chosen {
-                    Some(item) => Action::Resume(item.id),
+                    Some((app::PickerKind::Sessions, item)) => Action::Resume(item.id),
+                    // The list closes here; switching the model is the loop's job, because it
+                    // holds the agent.
+                    Some((app::PickerKind::Model, item)) => {
+                        app.picker = None;
+                        Action::PickModel(item.id)
+                    }
                     None => Action::None,
                 };
             }
@@ -1205,6 +1232,7 @@ mod tests {
 
         let mut a = app();
         a.set_sessions(vec![app::Picked {
+            note: String::new(),
             id: "a".into(),
             title: None,
             ago: "now".into(),
@@ -1309,5 +1337,44 @@ mod tests {
             groups: Vec::new(),
             skills: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_model_menu_switches_with_the_arrow_keys_and_closes_on_escape() {
+        let mut a = app();
+        a.set_models(vec!["alpha".into(), "beta".into(), "gamma".into()]);
+        assert!(
+            a.picker.is_some(),
+            "an arrowless listing would be the old behaviour"
+        );
+        // `act` is the key path the terminal actually takes, not a helper that mimics it.
+        act(&mut a, key(KeyCode::Down));
+        match act(&mut a, key(KeyCode::Enter)) {
+            Action::PickModel(name) => assert_eq!(name, "beta"),
+            other => panic!("enter on a model must pick it, got {other:?}"),
+        }
+        assert!(a.picker.is_none(), "the list closes on a choice");
+
+        let mut a = app();
+        a.set_models(vec!["alpha".into(), "beta".into()]);
+        act(&mut a, key(KeyCode::Down));
+        act(&mut a, key(KeyCode::Esc));
+        assert!(a.picker.is_none(), "escape closes without choosing");
+        assert_eq!(a.model, "m", "and changes nothing");
+
+        // An empty answer is not an empty menu: it says so and shows no list.
+        let mut a = app();
+        a.set_models(vec![]);
+        assert!(a.picker.is_none());
+    }
+
+    #[test]
+    fn typing_a_number_still_picks_from_the_last_list() {
+        // `/model 2` is kept for a name that is hard to type; the menu did not remove it.
+        let mut a = app();
+        a.set_models(vec!["alpha".into(), "beta".into()]);
+        assert_eq!(a.resolve_model("2").as_deref(), Some("beta"));
+        assert_eq!(a.resolve_model("beta").as_deref(), Some("beta"));
+        assert_eq!(a.resolve_model("9"), None);
     }
 }

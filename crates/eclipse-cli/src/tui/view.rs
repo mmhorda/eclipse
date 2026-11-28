@@ -522,14 +522,24 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
     };
     f.render_widget(Clear, rect);
 
+    // One title for both lists, with the word that changes: what is being chosen, and how many
+    // there are. A model list has no "stored"; it has what the endpoint just said it serves.
+    let count = match picker.kind {
+        crate::tui::app::PickerKind::Sessions => format!("  {} stored", picker.items.len()),
+        crate::tui::app::PickerKind::Model => format!("  {} served", picker.items.len()),
+    };
     let mut lines = vec![
         Line::from(vec![
-            Span::styled("Resume ", Style::default().fg(DIM)),
-            Span::styled("session", Style::default().fg(ACCENT)),
             Span::styled(
-                format!("  {} stored", picker.items.len()),
-                Style::default().fg(FAINT),
+                if picker.kind == crate::tui::app::PickerKind::Model {
+                    "Switch "
+                } else {
+                    "Resume "
+                },
+                Style::default().fg(DIM),
             ),
+            Span::styled(picker.title, Style::default().fg(ACCENT)),
+            Span::styled(count, Style::default().fg(FAINT)),
         ]),
         Line::from(""),
     ];
@@ -552,7 +562,13 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
                 Style::default().fg(DIM),
             ))
         });
-        if detail {
+        if !item.note.is_empty() {
+            // `current` beside the model in use: the one fact a model list needs beyond names.
+            lines.push(Line::from(Span::styled(
+                format!("     {}", item.note),
+                Style::default().fg(FAINT),
+            )));
+        } else if detail && picker.kind == crate::tui::app::PickerKind::Sessions {
             // When and how much: how two similar previews are told apart.
             lines.push(Line::from(Span::styled(
                 format!(
@@ -1190,5 +1206,52 @@ mod tests {
             screen.contains("commands") && screen.contains("/status"),
             "{screen}"
         );
+    }
+
+    /// The `/model` menu: the endpoint's list, arrow keys, the model in use marked, and the
+    /// cursor already on it so Enter does not switch anything by accident.
+    #[test]
+    fn the_model_picker_lists_what_the_endpoint_serves_and_marks_the_one_in_use() {
+        use ratatui::backend::TestBackend;
+        let mut app = App::new(
+            status::Status::new("inkling-2-mini", "h:1", 1000, "/w".into()),
+            "inkling-2-mini",
+            "/w",
+            None,
+        );
+        app.set_models(vec![
+            "gemma-4-12b".into(),
+            "inkling-2-mini".into(),
+            "qwen-3.8-27b".into(),
+        ]);
+        let picker = app.picker.as_ref().expect("the list is up");
+        assert_eq!(picker.kind, crate::tui::app::PickerKind::Model);
+        assert_eq!(picker.items.len(), 3);
+        assert_eq!(
+            picker.cursor, 1,
+            "the cursor starts on the model in use, not on the first row"
+        );
+        assert_eq!(picker.items[1].note, "current");
+        assert_eq!(picker.items[0].note, "");
+
+        let mut term = ratatui::Terminal::new(TestBackend::new(72, 20)).expect("test terminal");
+        term.draw(|f| draw(f, &app)).expect("draw");
+        let screen: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("Switch"), "{screen}");
+        assert!(screen.contains("model"), "{screen}");
+        assert!(screen.contains("3 served"), "{screen}");
+        assert!(screen.contains("gemma-4-12b"), "{screen}");
+        assert!(screen.contains("qwen-3.8-27b"), "{screen}");
+        assert!(screen.contains("current"), "{screen}");
+        // No session furniture in a model list.
+        assert!(!screen.contains("stored"), "{screen}");
+        assert!(!screen.contains("messages"), "{screen}");
+        assert!(screen.contains("↑↓ choose"), "{screen}");
     }
 }

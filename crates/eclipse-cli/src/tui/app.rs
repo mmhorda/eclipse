@@ -108,6 +108,8 @@ pub enum Action {
     Quit,
     /// A slash command the loop handles; carries the command word.
     Command(String),
+    /// Use this model from the next turn on, for this session only.
+    PickModel(String),
 }
 
 #[derive(Debug, Default)]
@@ -344,6 +346,9 @@ pub fn blocks_from(records: &[eclipse_core::session::Record]) -> (Vec<Block>, bo
 pub struct Picked {
     pub id: String,
     pub title: Option<String>,
+    /// A short remark shown beside the label when the list has one — `current` for the model in
+    /// use. Empty for a session, whose detail line says more useful things.
+    pub note: String,
     /// When it was last touched, already formatted for display.
     pub ago: String,
     pub messages: usize,
@@ -367,10 +372,23 @@ impl Picked {
     }
 }
 
-/// The `/resume` list. Owns the keyboard while it is up, exactly like an approval: a stray key
-/// must not switch the session out from under a person.
+/// What a [`Picker`] is choosing between. The list looks the same; what Enter does does not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PickerKind {
+    /// `/resume`: a stored session.
+    #[default]
+    Sessions,
+    /// `/model`: a model this endpoint serves.
+    Model,
+}
+
+/// The list `/resume` and `/model` put up. Owns the keyboard while it is up, exactly like an
+/// approval: a stray key must not switch the session — or the model — out from under a person.
 #[derive(Debug, Clone, Default)]
 pub struct Picker {
+    pub kind: PickerKind,
+    /// The words in the title: what is being chosen.
+    pub title: &'static str,
     pub items: Vec<Picked>,
     pub cursor: usize,
 }
@@ -456,7 +474,50 @@ impl App {
             self.picker = None;
             return;
         }
-        self.picker = Some(Picker { items, cursor: 0 });
+        self.picker = Some(Picker {
+            kind: PickerKind::Sessions,
+            title: "session",
+            items,
+            cursor: 0,
+        });
+    }
+
+    /// `/model`: put the endpoint's list up as a menu, with the one in use marked and the cursor
+    /// on it. A list you have to read and then type from is the thing this replaces — the number
+    /// it prints is worth keeping only where there are no arrow keys.
+    pub fn open_models(&mut self, models: Vec<String>) {
+        if models.is_empty() {
+            self.note(
+                NoteKind::Warn,
+                "the endpoint named no models; set `[provider] model` by hand",
+            );
+            self.picker = None;
+            return;
+        }
+        let current = self.model.clone();
+        let items: Vec<Picked> = models
+            .into_iter()
+            .map(|name| Picked {
+                note: if name == current {
+                    "current".to_string()
+                } else {
+                    String::new()
+                },
+                title: Some(name.clone()),
+                id: name,
+                ago: String::new(),
+                messages: 0,
+                preview: String::new(),
+            })
+            .collect();
+        // The cursor starts where the reader is looking: the model already in use.
+        let cursor = items.iter().position(|p| p.id == current).unwrap_or(0);
+        self.picker = Some(Picker {
+            kind: PickerKind::Model,
+            title: "model",
+            items,
+            cursor,
+        });
     }
 
     /// Replace the transcript with a loaded session. The welcome pane goes: it describes a
@@ -491,6 +552,10 @@ impl App {
     }
 
     /// What the endpoint said it serves, kept so `/model 2` means something.
+    /// The endpoint's answer to `/model`: keep it for `/model <n>` and put it up as a menu.
+    ///
+    /// The numbers are kept even though the menu is the way in now, because a name is not always
+    /// easy to type and `/model 3` is. What is gone is the need to read a list and retype it.
     pub fn set_models(&mut self, models: Vec<String>) {
         if models.is_empty() {
             self.note(
@@ -498,22 +563,11 @@ impl App {
                 "the endpoint named no models; set `[provider] model` by hand",
             );
             self.models.clear();
+            self.picker = None;
             return;
         }
-        let listing = models
-            .iter()
-            .enumerate()
-            .map(|(i, m)| {
-                let here = if *m == self.model { "*" } else { " " };
-                format!("{here} {}) {m}", i + 1)
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        self.note(
-            NoteKind::Info,
-            format!("{listing}\n\n/model <number or name> to switch (this session)"),
-        );
-        self.models = models;
+        self.models = models.clone();
+        self.open_models(models);
     }
 
     /// A number from the last listing, or an exact name.
@@ -1223,6 +1277,7 @@ mod tests {
         let mut app = app();
         app.set_sessions(vec![
             Picked {
+                note: String::new(),
                 id: "a".into(),
                 title: None,
                 ago: "just now".into(),
@@ -1230,6 +1285,7 @@ mod tests {
                 preview: "first".into(),
             },
             Picked {
+                note: String::new(),
                 id: "b".into(),
                 title: Some("named".into()),
                 ago: "1m ago".into(),
