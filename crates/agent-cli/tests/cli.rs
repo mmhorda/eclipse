@@ -408,3 +408,51 @@ fn sessions_prune_needs_force_above_ten_sessions() {
     );
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
 }
+
+/// Without a TTY the REPL reads plain lines from stdin and neither needs nor writes a
+/// history file.
+#[test]
+fn repl_without_a_tty_reads_plain_lines_and_writes_no_history() {
+    let home = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_rust-agent"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .env("RUST_AGENT_BASE_URL", "http://127.0.0.1:9/v1")
+        .env("RUST_AGENT_MODEL", "m")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"/id\n/bogus\n\n/help\n/exit\nignored after exit\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("you> "), "{text}");
+    assert!(
+        text.contains("(none yet)") && text.contains("unknown command"),
+        "{text}"
+    );
+    assert!(text.contains("/new   start a new session"), "{text}");
+    assert!(!home.path().join(".local/state/rust-agent/history").exists());
+}
+
+#[test]
+fn repl_ends_cleanly_on_eof() {
+    let home = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_rust-agent"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("RUST_AGENT_BASE_URL", "http://127.0.0.1:9/v1")
+        .env("RUST_AGENT_MODEL", "m")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+}

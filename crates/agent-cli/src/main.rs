@@ -1,3 +1,4 @@
+mod repl;
 mod ui;
 
 use agent_core::config::{self, process_env, Config};
@@ -193,16 +194,21 @@ async fn repl(agent: Agent, mut session: Option<String>, yes: bool) -> Result<()
         out.bold("rust-agent"),
         out.dim("— /help for commands, /exit to quit")
     );
-    let stdin = std::io::stdin();
+    let mut reader = repl::LineReader::detect(repl::history_path(&process_env));
+    let plain_prompt = format!("{} ", out.cyan("you>"));
     loop {
-        print!("{} ", out.cyan("you>"));
-        std::io::stdout().flush()?;
-        let mut line = String::new();
-        if stdin.lock().read_line(&mut line)? == 0 {
-            println!();
-            break;
-        }
+        let line = match reader.read("you> ", &plain_prompt)? {
+            repl::Input::Line(line) => line,
+            repl::Input::Interrupted => continue,
+            repl::Input::Eof => {
+                println!();
+                break;
+            }
+        };
         let line = line.trim();
+        if !line.is_empty() {
+            reader.remember(line);
+        }
         match line {
             "" => continue,
             "/exit" | "/quit" => break,
