@@ -38,8 +38,8 @@ or keys.
 | Crate | Kind | Purpose |
 |-------|------|---------|
 | `agent-core` | library | Config loader, JSONL session store, OpenAI-compatible provider (`reqwest` + `serde`), tool registry with policy gating and built-in tools, agent runtime. |
-| `agent-cli` | binary `rust-agent` | `clap` CLI: REPL, single-shot `run`, `config init/show/path`, `sessions list/show`. Plain ANSI colors, no TUI framework. |
-| `agent-web` | binary `rust-agent-web` | `axum` dashboard bound to loopback: server-rendered single page, vanilla JS, `/healthz`, session API, SSE chat API. |
+| `agent-cli` | binary `rust-agent` | `clap` CLI: REPL, single-shot `run`, `config init/show/path`, `sessions list/show/delete/rename/export`. Streams replies as they are generated. Plain ANSI colors, no TUI framework. |
+| `agent-web` | binary `rust-agent-web` | `axum` dashboard bound to loopback behind a token login: server-rendered single page, vanilla JS, `/healthz`, session API, SSE chat API with token streaming and in-page tool approval. |
 
 ### Tools and gating
 
@@ -53,16 +53,43 @@ approver says yes) or `allow`. Defaults: `read_file = allow`, everything else `a
 - `shell` runs with a timeout in the workspace and captures at most `max_output_bytes`
   per stream; set `shell_allowlist` to restrict it to named programs executed directly
   (no shell syntax). Without an allowlist it is **not** confined to the workspace
-  beyond its working directory.
+  beyond its working directory. On Unix each command runs in its **own process group**;
+  on timeout (or when the run is cancelled) the whole group gets `SIGTERM`, a 2 s grace
+  period, then `SIGKILL`, so background grandchildren do not survive. A child that
+  deliberately calls `setsid`/`setpgid` to leave the group is not caught (this is not
+  a sandbox). On non-Unix platforms only the direct child is killed.
 - `fetch` allows only `http(s)`, caps the body size and does **not** follow redirects
-  (the `Location` is reported, so the model must ask again for the new URL).
+  (the `Location` is reported, so the model must ask again for the new URL). It has
+  **SSRF protection**: the URL host is resolved first and the request is refused (as a
+  tool error the model sees, never a panic) if any address is loopback, private
+  (RFC 1918, ULA `fc00::/7`), link-local (`169.254/16`, `fe80::/10`), unspecified,
+  CGNAT (`100.64/10`), documentation/benchmarking/reserved/multicast, or an IPv6 form
+  that embeds such an address (IPv4-mapped/compatible, NAT64 `64:ff9b::/96` and
+  `64:ff9b:1::/48`, 6to4, Teredo). IP-literal hosts (`http://127.0.0.1/`,
+  `http://[::1]/`) and the names `localhost` / `*.localhost` are rejected outright. The
+  connection is pinned to the addresses that were vetted, so a second DNS answer cannot
+  swap in an internal one. Classification lives in `agent_core::netguard` and takes the
+  resolved IP, so it is tested without DNS. There is no allow-list override: fetching
+  internal services is intentionally impossible.
 - Tool output is truncated before it goes back to the model.
 - Runs on the same session are serialised within one process (not across the CLI and
   dashboard at once), and tool calls left unanswered by an
   interrupted run are closed with an "interrupted" result when the session resumes.
 - The CLI asks on the terminal (`-y/--yes` auto-approves); control characters in
-  model/tool text are escaped before display. The web dashboard has no
-  approval UI yet, so `ask` tools are **declined** there.
+  model/tool text are escaped before display. The web dashboard asks in the page: see
+  [Approvals in the dashboard](#approvals-in-the-dashboard).
+
+### Streaming
+
+With `provider.stream = true` (the default) the provider requests `"stream": true` and
+parses the server-sent-events reply (`data:` chunks, `[DONE]`, tool-call fragments
+assembled by index). The CLI prints text to stdout as it arrives (tool activity goes
+to stderr); the dashboard emits one `delta` SSE event per chunk. If a server ignores
+`stream` and answers with plain JSON, or you set `provider.stream = false`, the reply
+is handled as a normal single response. A stream that ends without a finish marker is
+reported as an error rather than treated as a complete answer. Text the model writes
+before a tool call is printed too. The provider `timeout_secs` bounds the whole
+request, streams included.
 
 ### Storage
 
@@ -70,6 +97,11 @@ approver says yes) or `allow`. Defaults: `read_file = allow`, everything else `a
   or `--config` / `RUST_AGENT_CONFIG`.
 - Sessions: `$XDG_STATE_HOME/rust-agent/sessions/<id>.jsonl` (default
   `~/.local/state/rust-agent/sessions`), one `{ts, message}` record per line, files `0600`.
+  A title set with `sessions rename` is kept in `<id>.meta.json` beside it; the
+  transcript is never rewritten. The system prompt is not stored.
+- A crash can leave a truncated final line. Loading skips it with a warning on
+  stderr and the session still loads; appending cuts it off first so records are never
+  glued together. Corruption anywhere else is still an error.
 
 ## Build and run
 
@@ -93,11 +125,48 @@ export RUST_AGENT_API_KEY=...                          # optional for local serv
 echo "explain this" | ./target/release/rust-agent run -
 ./target/release/rust-agent sessions list
 ./target/release/rust-agent sessions show <id>
+./target/release/rust-agent sessions rename <id> "Trip planning"
+./target/release/rust-agent sessions export <id> --format markdown transcript.md
+./target/release/rust-agent sessions delete <id>
 ./target/release/rust-agent run -s <id> "follow-up question"
 
-# 3. local dashboard (http://127.0.0.1:8787)
+# 3. local dashboard (http://127.0.0.1:8787); sign in with web.auth_token from the config
 ./target/release/rust-agent-web [--port 8787]
 ```
+
+### Sessions commands
+
+| Command | Effect |
+|---------|--------|
+| `sessions list` / `show <id>` | List sessions (title, else first message) / print one |
+| `sessions rename <id> <title>` | Set a title (1-200 chars, no control characters) |
+| `sessions delete <id>` | Remove the transcript and its title; errors if it does not exist |
+| `sessions export <id> [--format json\|markdown] [--force] <path>` | Full transcript, default `json` |
+
+`export` writes every turn in order, including assistant tool calls (name, id,
+arguments) and tool results. JSON (`rust-agent-session/1`) carries each record with its
+timestamp; Markdown has one section per turn, labels results by tool and flags calls
+with no recorded result. The file is created `0600` (it can contain file and command
+output) and an existing file is not overwritten without `--force`. The system prompt
+is not stored in sessions, so it is not in the export.
+
+### Dashboard login
+
+`rust-agent config init` generates a random 256-bit token and stores it as
+`web.auth_token` in the config file (mode `0600`). It is **never printed**: not by
+`config init`, `config show` (redacted) or the dashboard; read it from the file.
+`config init --force` replaces the whole file, including the token. `rust-agent-web`
+refuses to start without a token of at least 16 characters; for an existing config add
+`auth_token = "<long random string>"` under `[web]`.
+
+Open the dashboard, paste the token into the form at `/` (or `/login`) and submit. The
+server answers with a cookie holding a random session id (not the token):
+`HttpOnly; SameSite=Strict; Path=/`, valid 12 h, kept in memory (a restart signs
+everyone out; at most 32 logins are remembered). **Sign out** revokes it server-side.
+Everything except `/healthz`, `/login` and `/logout` needs the cookie: `/` answers 401
+with the login form, `/api/*` answers 401 JSON. The cookie has no `Secure` flag because
+the dashboard is plain HTTP on loopback; this is a guard against other local users and
+browser-based attacks, not transport security.
 
 Environment overrides: `RUST_AGENT_BASE_URL`, `RUST_AGENT_MODEL`, `RUST_AGENT_API_KEY`
 (or name another variable with `provider.api_key_env`), `RUST_AGENT_CONFIG`. The config
@@ -106,46 +175,75 @@ explanatory error and the dashboard starts with chat disabled.
 
 ### Web API
 
-| Endpoint | Description |
-|----------|-------------|
-| `GET /` | Chat UI (server-rendered session list) |
-| `GET /healthz` | `{"status":"ok","version":…,"configured":bool}` |
-| `GET /api/sessions`, `GET /api/sessions/:id` | List / read sessions |
-| `POST /api/chat` `{message, session_id?}` | Server-sent events: `session`, `tool_call`, `tool_result`, `message` or `error`, `done` |
+| Endpoint | Auth | Description |
+|----------|------|-------------|
+| `GET /`, `GET /login` | no (401 form at `/` without cookie) | Chat UI, or the login form |
+| `POST /login` (form `token=`) | no | 303 to `/` and sets the session cookie; 401 with the form on a wrong token |
+| `POST /logout` | no | Revokes the session, clears the cookie |
+| `GET /healthz` | no | `{"status":"ok","version":…,"configured":bool}` |
+| `GET /api/sessions`, `GET /api/sessions/:id` | yes | List (id, messages, updated_ms, preview, title) / read sessions |
+| `POST /api/chat` `{message, session_id?}` | yes | Server-sent events, see below |
+| `POST /api/approvals/:id` `{approved: bool}` | yes | Answer a pending `approval_request` |
+
+Chat SSE events, in order: `session`, then `delta` (text chunks), `tool_call` /
+`tool_result`, `approval_request` / `approval_resolved`, finally `message` (the full
+text, always sent) or `error`, then `done`. Browsers that cannot show deltas can ignore
+them and use `message`.
+
+#### Approvals in the dashboard
+
+A tool whose policy is `ask` emits `approval_request` `{id, tool, summary,
+timeout_secs}` and the run waits. The page shows **Approve** / **Deny** buttons that
+POST `{"approved": true|false}` to `/api/approvals/<id>`; the run then continues with the
+tool allowed or declined, and `approval_resolved` `{id, outcome}` (`approved`, `denied`,
+`timeout`, `cancelled`) follows. Approvals belong to one run: an unanswered request is
+declined after 120 s, closing the page cancels the run's pending requests, and an id
+can be answered only once (later answers get 404).
 
 The dashboard refuses to bind to non-loopback addresses, rejects requests whose `Host`
 is not loopback or whose `Origin` is not its own origin (DNS-rebinding / cross-site
-protection), sends a restrictive CSP and related headers, and allows at most 4 agent
-runs at once (HTTP 429 beyond that). There is **no authentication**; do not expose it
-through a proxy.
+protection), sends a restrictive CSP (`form-action 'self'` for the login form) and
+related headers, and allows at most 4 agent runs at once (HTTP 429 beyond that). Do not
+put it behind a proxy or tunnel: it is plain HTTP with a single shared token.
 
 ## Testing
 
-`cargo test --workspace` covers config loading and overrides, the session store, tool
-dispatch/policy/confinement, the provider (against a local mock HTTP server), the
-runtime loop (scripted provider), CLI binaries and the web routes. CI
+`cargo test --workspace` covers config loading and overrides, the session store
+(truncated tails, rename/delete/export), tool dispatch/policy/confinement, address
+classification for SSRF, shell process-group kill (a grandchild must die), the provider
+(against local mock HTTP and SSE servers), the runtime loop (scripted provider), CLI
+binaries (incl. incremental output and session commands) and the web routes (login/401,
+approval approve/deny/timeout, delta events). CI
 (`.github/workflows/ci.yml`) runs `fmt`, `clippy -D warnings` and tests.
 
 ## TODO
 
+Done (see the sections above):
+
+- [x] SSRF protection for `fetch`.
+- [x] Shell process-group kill on timeout (Unix).
+- [x] Tolerate a truncated trailing line in a session file.
+- [x] Token-level streaming (provider SSE, CLI, dashboard `delta` events).
+- [x] Interactive approval for `ask` tools in the dashboard.
+- [x] Dashboard authentication (generated token, login cookie).
+- [x] Session delete / rename / export.
+
 Honest list of what is **not** implemented:
 
-- [ ] Token-level streaming from the provider (web "streaming" currently emits one
-      event per tool call / final message).
-- [ ] Interactive approval for `ask` tools in the web dashboard.
-- [ ] Dashboard authentication, so it could safely bind beyond loopback.
+- [ ] Disk retention policy for sessions (nothing is ever pruned automatically; use
+      `sessions delete`).
 - [ ] Multi-channel gateways (chat bots, email, messaging apps) — currently only CLI and web.
 - [ ] Long-term memory, context-window management / summarisation of long sessions.
-- [ ] SSRF protection for `fetch` (private/loopback address blocking; with `fetch = "allow"`
-      the model can reach local services), HTML-to-text.
-- [ ] Real sandboxing for `shell` (currently timeout + output cap + optional allowlist
-      only; on timeout only the direct child is killed, not background grandchildren).
-- [ ] Tolerate a truncated trailing line in a session file (currently the session fails to load).
 - [ ] Line editing / history in the REPL; markdown rendering.
-- [ ] Session deletion/rename/export; retention policy.
 - [ ] Native (non-OpenAI-compatible) provider APIs; retries and rate-limit backoff.
 - [ ] Plugin/tool extension mechanism beyond the Rust `Tool` trait; MCP support.
 - [ ] Release packaging and published crates.
+- [ ] Real sandboxing for `shell` (timeout + output cap + process-group kill + optional
+      allowlist only; no filesystem or network isolation, and a child that leaves its
+      process group escapes the kill).
+- [ ] HTML-to-text for `fetch`.
+- [ ] TLS / multi-user auth, which binding the dashboard beyond loopback would need
+      (it stays loopback-only).
 
 ## License
 
