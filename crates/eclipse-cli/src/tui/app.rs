@@ -12,6 +12,13 @@ use eclipse_core::AgentEvent;
 /// One entry in the scrollback.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Block {
+    /// The pane the interface opens on. Drawn once and then scrolled past like anything else —
+    /// it is a `Block`, not a separate layout region, because a header that never scrolls eats
+    /// the screen on a short terminal.
+    ///
+    /// It carries facts, not a pre-rendered picture: the width is not known until drawing, and a
+    /// banner that cannot reflow is a banner that wraps into nonsense at 80 columns.
+    Welcome(Welcome),
     User(String),
     /// Assistant text. `done` is false while deltas are still arriving, which is what the
     /// spinner and the composer lock key off.
@@ -177,6 +184,28 @@ pub struct App {
     pub ticks: u64,
     /// Set when the last run failed, so the composer keeps the text that failed.
     pub last_error: Option<String>,
+}
+
+/// What the opening pane says. Every field is something the agent actually knows — a banner
+/// that invents a "skills" section before skills exist is a lie on the first screen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Welcome {
+    pub version: String,
+    pub model: String,
+    pub endpoint: String,
+    pub profile: Option<String>,
+    pub workspace: String,
+    /// Advertised tools, grouped by where they came from: `builtin`, `plugin:<name>`,
+    /// `skill:<name>`. The labels come from `ToolSource::label`, so a new source appears here
+    /// without this type changing.
+    pub groups: Vec<(String, Vec<String>)>,
+}
+
+impl Welcome {
+    /// The number of tools actually offered to the model, not the number registered.
+    pub fn tool_count(&self) -> usize {
+        self.groups.iter().map(|(_, names)| names.len()).sum()
+    }
 }
 
 impl App {

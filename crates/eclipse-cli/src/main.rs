@@ -1330,8 +1330,17 @@ async fn real_main() -> Result<()> {
                 let mut status = build_status(&agent, &cfg);
                 status.session = cli.session.clone();
                 let handle = tokio::runtime::Handle::current();
+                // Built here, where the registry is in hand, so the opening pane lists exactly
+                // the tools `eclipse tools list` lists.
+                let (registry, _problems) = build_registry(&cfg);
+                let mut by_source: std::collections::BTreeMap<String, Vec<String>> =
+                    std::collections::BTreeMap::new();
+                for d in registry.descriptors().into_iter().filter(|d| d.advertised) {
+                    by_source.entry(d.source.label()).or_default().push(d.name);
+                }
                 let setup = tui::Setup {
                     status,
+                    groups: by_source.into_iter().collect(),
                     model: cfg.provider.model.clone(),
                     workspace: cfg.workspace_root(&process_env).display().to_string(),
                     profile: cfg.profile.clone(),

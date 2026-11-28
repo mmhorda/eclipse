@@ -451,6 +451,21 @@ The keyword vocabulary is closed and asserted by `check_schema` in `tools.rs`. I
 general validator and does not try to be one; it exists to fail on a typo'd keyword
 (`requried`), which every model server silently ignores, leaving the arguments unconstrained.
 
+## The transcript is a view, not the history
+
+`App.blocks` is what is *drawn*; the conversation the model sees is the session in the store. The
+two are deliberately unconnected, which is why a `Block::Welcome` could be added to the opening
+screen without touching the wire format — and why `/clear` clears the screen without pretending
+to clear the session. Anything that belongs to the conversation goes through `Agent`; anything
+that belongs to the screen goes in `blocks`. A block that started feeding the request would be
+the first step towards two histories that disagree.
+
+The welcome pane follows from that: `Welcome` carries facts (version, model, endpoint,
+workspace, tools grouped by source), the renderer decides the layout from the width it is given,
+and `fitting()` trims every line to that width. Values the program does not control — an
+endpoint, a workspace path — are therefore never able to draw past the edge, which a test sweeps
+widths 20 to 140 to prove.
+
 ## Approvals and the run's provider
 
 Two seams in this area are worth knowing about, because features hang off them.

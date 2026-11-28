@@ -60,7 +60,7 @@ the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved
 
 **State:** M1, M2, M9, M10, M11 and M16 are done. `.env`, precedence and redaction, `[cli]`,
 `[web]`, the hook surface and the context files are all in, and every one of them drives
-something real; 466 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
+something real; 470 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
 with M2, which is what it was waiting for.
 
 Next, in this order:
@@ -393,6 +393,29 @@ for one run or one session without touching the file. The seam is `RunCtx.provid
 per run from the stored `ProviderConfig` plus an override, which is the slot M12's route table
 will fill. `Agent::set_model` builds the provider once to fail fast on a name the server will
 not take.
+
+**An opening pane.** `eclipse` now opens on a drawn wordmark, the version, the model, the
+endpoint, the workspace and the tools it is actually offered, grouped by source. Cheap because
+the transcript is a view: `Block` never becomes a message, so nothing on the wire changed.
+
+What it deliberately does *not* have is a skills section and an MCP section, because there are no
+skills and no MCP client yet — a banner that lists features as if they were there is a lie on the
+first screen. Both slot in without rework: tools already carry `ToolSource::Skill(name)`, so a
+skills section appears the moment M4 registers one, and `skills`/`mcp` groups arrive through the
+same `Vec<(String, Vec<String>)>` the pane is handed.
+
+The cost was in the layout, as expected: the wordmark cannot be a literal (it wraps at 70
+columns), and values the program does not control — an endpoint, a workspace path — have to be
+trimmed against the frame width or they draw past the edge. `fitting()` does both, and a test
+sweeps widths 20 to 140.
+
+**`/model` is flat because the config is flat.** Max asked for `/model` to list providers first
+and then that provider's models. It cannot yet, and the reason is not the picker: `Config` has one
+`provider: ProviderConfig`, so there is exactly one endpoint to ask. Two levels need a
+`[providers.<name>]` table with a per-provider `model`, a default, and fallbacks — that is M12,
+which the run-time seam (`RunCtx.provider`) was built for. When M12 lands, `/model` becomes one
+list of *(provider, model)* pairs navigated in two steps, not two separate features. Recorded
+here so the config lands in a shape the picker can read rather than being retrofitted later.
 
 **Left for M17, deliberately:** a session does not record which model answered it, so a
 resumed session runs the configured model. Recording it is a schema column and a migration —
@@ -981,7 +1004,7 @@ exactly once and is visible in the readout.
 ```sh
 cd /mnt/sandbox/projects/rust-agent
 git pull                              # repo: github.com/mmhorda/eclipse
-cargo test --workspace --offline      # 466 tests, must be green before anything else
+cargo test --workspace --offline      # 470 tests, must be green before anything else
 ./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why
 ```
 

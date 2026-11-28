@@ -610,6 +610,18 @@ shell_allowlist = ["date", "ls", "git", "cat"]
 `shell_allowlist` means `shell` runs *only* those programs, executed directly with no
 shell syntax, so anything else is refused rather than asked.
 
+**The opening pane.** `eclipse` opens on a pane that says what the agent is before it says
+anything else: the wordmark, the version, the model, the endpoint it will talk to, the
+workspace it may touch, and every tool the model is actually offered, grouped by where each one
+came from (`builtin`, `plugin:<name>`, and `skill:<name>` once skills exist). It is a
+`Block` like any other, so it scrolls away as soon as there is a conversation — on a short
+terminal a pane that stays put would eat the screen.
+
+It shows only what exists. There is no skills section until there are skills and no MCP
+section until there is an MCP client; a banner that lists features as if they were there is a
+lie on the first screen. Narrower than about 70 columns it drops the wordmark and keeps the
+facts, because a wrapped picture reads as a broken picture.
+
 **Choosing a model.** `eclipse models` asks the server what it serves and marks the one
 the configuration uses:
 

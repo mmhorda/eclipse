@@ -94,6 +94,9 @@ impl Drop for Terminal {
 /// What the interface needs to open, gathered by the caller that read the config.
 pub struct Setup {
     pub status: crate::status::Status,
+    /// Advertised tools grouped by source, for the opening pane. Built where the registry is in
+    /// hand rather than reconstructed here, so the pane and `eclipse tools list` cannot disagree.
+    pub groups: Vec<(String, Vec<String>)>,
     pub model: String,
     pub workspace: String,
     pub profile: Option<String>,
@@ -106,6 +109,7 @@ pub struct Setup {
 pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow::Result<()> {
     let Setup {
         status,
+        groups,
         mut model,
         workspace,
         profile,
@@ -116,6 +120,14 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     spawn_input(tx.clone());
 
     let mut app = App::new(status, &model, &workspace, profile);
+    app.blocks.push(app::Block::Welcome(app::Welcome {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        model: model.clone(),
+        endpoint: app.status.endpoint.clone(),
+        profile: app.profile.clone(),
+        workspace: app.workspace.clone(),
+        groups,
+    }));
     app.session = session;
     app.status.session = app.session.clone();
     let agent = Arc::new(agent);

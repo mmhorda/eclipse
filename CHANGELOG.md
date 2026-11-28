@@ -8,6 +8,11 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Added
 
+- **An opening pane.** The interface opens on a drawn wordmark with what the agent actually
+  is: version, model, endpoint, workspace, and every tool offered, grouped by source. It is a
+  transcript block, so it scrolls away with the conversation, and it drops the picture rather
+  than wrapping it on a narrow terminal.
+
 - **Approvals are a menu, not a `y/N` prompt.** At a terminal an `ask` tool raises an
   arrow-key menu — allow once, allow this tool for the session, deny — with the cursor resting
   on deny. Through a pipe the prompt is `[y/s/N]`, so scripts keep working. "For this session"

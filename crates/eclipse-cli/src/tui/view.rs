@@ -4,7 +4,7 @@
 //! window it shows depends on how many lines the blocks wrap to — which is only known
 //! once the width is known, which is only known inside `draw`.
 
-use super::app::{self, Activity, App, Block, NoteKind, ToolState};
+use super::app::{self, Activity, App, Block, NoteKind, ToolState, Welcome};
 use crate::approve::Choice;
 use crate::status;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -97,6 +97,9 @@ fn build_lines(app: &App, width: usize) -> Vec<Line<'static>> {
     let indent = "  ";
     for block in &app.blocks {
         match block {
+            Block::Welcome(welcome) => {
+                out.extend(welcome_lines(welcome, app.session.as_deref(), width))
+            }
             Block::User(text) => {
                 let wrapped = wrap(text, width.saturating_sub(2));
                 for (i, l) in wrapped.iter().enumerate() {
@@ -188,6 +191,225 @@ fn build_lines(app: &App, width: usize) -> Vec<Line<'static>> {
         }
     }
     out
+}
+
+/// The wordmark: seven letters, five rows, four columns each, one column between. Every glyph
+/// is exactly four wide — a narrower letter shifts everything after it and the word stops
+/// reading as a word, which is how the first attempt at this looked.
+const WORDMARK: [[&str; 5]; 7] = [
+    ["████", "█   ", "███ ", "█   ", "████"], // E
+    [" ███", "█   ", "█   ", "█   ", " ███"], // C
+    ["█   ", "█   ", "█   ", "█   ", "████"], // L
+    ["███ ", " █  ", " █  ", " █  ", "███ "], // I
+    ["███ ", "█  █", "███ ", "█   ", "█   "], // P
+    [" ███", "█   ", " ██ ", "   █", "███ "], // S
+    ["████", "█   ", "███ ", "█   ", "████"], // E
+];
+
+/// Width as drawn: four cells per letter plus a gap between them.
+const WORDMARK_COLS: usize = 7 * 4 + 6;
+
+/// Render the wordmark into five rows of equal width.
+fn wordmark() -> Vec<String> {
+    (0..5)
+        .map(|row| {
+            WORDMARK
+                .iter()
+                .map(|letter| letter[row])
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect()
+}
+
+/// `session` comes from the app rather than the pane: the pane is drawn once at startup, before
+/// a session id exists, and a banner that keeps saying "new" after the first message is a lie.
+/// Build a line that is never wider than `width`, whatever the caller passes in. The pane is the
+/// only place that draws values the program does not control (an endpoint, a workspace path), so
+/// trimming happens here rather than at each call site.
+fn fitting(pairs: Vec<(String, Style)>, width: usize) -> Line<'static> {
+    let mut spans: Vec<Span<'static>> = Vec::new();
+    let mut used = 0usize;
+    for (text, style) in pairs {
+        let room = width.saturating_sub(used);
+        if room == 0 {
+            break;
+        }
+        let text = truncate(&text, room);
+        let n = text.chars().count();
+        if n == 0 {
+            break;
+        }
+        used += n;
+        spans.push(Span::styled(text, style));
+        if used >= width {
+            break;
+        }
+    }
+    Line::from(spans)
+}
+
+fn welcome_lines(welcome: &Welcome, session: Option<&str>, width: usize) -> Vec<Line<'static>> {
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let art = wordmark();
+
+    let mut facts: Vec<(&str, String)> = vec![
+        ("version", welcome.version.clone()),
+        ("model", welcome.model.clone()),
+        ("endpoint", welcome.endpoint.clone()),
+        ("workspace", welcome.workspace.clone()),
+        (
+            "session",
+            session
+                .map(short_session)
+                .unwrap_or_else(|| "new".to_string()),
+        ),
+    ];
+    if let Some(profile) = &welcome.profile {
+        facts.insert(1, ("profile", profile.clone()));
+    }
+
+    // Side by side when there is room for both: the wordmark with the facts beside it reads as a
+    // designed pane, stacked it reads as a dump. `facts.get` rather than `zip` so a shorter facts
+    // list still draws the whole wordmark.
+    // Widest label plus a two-space gutter, so `workspace` lines up with `model` rather than
+    // sitting one space off.
+    let label_width = facts
+        .iter()
+        .map(|(l, _)| l.chars().count())
+        .max()
+        .unwrap_or(0)
+        + 2;
+    let value_width = facts
+        .iter()
+        .map(|(_, v)| v.chars().count())
+        .max()
+        .unwrap_or(0);
+    let side_by_side = width >= WORDMARK_COLS + 3 + label_width + value_width;
+
+    if side_by_side {
+        for (i, row) in art.iter().enumerate() {
+            let mut spans = vec![Span::styled(
+                format!("{row}   "),
+                Style::default().fg(ACCENT),
+            )];
+            if let Some((label, value)) = facts.get(i) {
+                spans.push(Span::styled(
+                    format!("{label:<label_width$}"),
+                    Style::default().fg(FAINT),
+                ));
+                // The art is fixed width, so the value gets whatever is left of the line.
+                let room = width.saturating_sub(WORDMARK_COLS + 3 + label_width);
+                spans.push(Span::styled(
+                    truncate(value, room),
+                    Style::default().fg(colour_for(label)),
+                ));
+            }
+            out.push(Line::from(spans));
+        }
+        // Anything the wordmark had no row for goes underneath rather than vanishing.
+        for (label, value) in facts.iter().skip(art.len()) {
+            out.push(Line::from(vec![
+                Span::styled(
+                    format!("{:<WORDMARK_COLS$}   {label:<label_width$}", ""),
+                    Style::default().fg(FAINT),
+                ),
+                Span::styled(value.clone(), Style::default().fg(colour_for(label))),
+            ]));
+        }
+    } else {
+        // Narrow: the name and the facts, no picture. A wordmark that wraps is worse than none.
+        out.push(Line::from(vec![
+            Span::styled("ECLIPSE", Style::default().fg(ACCENT)),
+            Span::styled(format!(" {}", welcome.version), Style::default().fg(DIM)),
+        ]));
+        out.push(Line::from(""));
+        for (label, value) in &facts {
+            out.push(fitting(
+                vec![
+                    (
+                        format!("{:<label_width$}", label),
+                        Style::default().fg(FAINT),
+                    ),
+                    (value.clone(), Style::default().fg(colour_for(label))),
+                ],
+                width,
+            ));
+        }
+    }
+
+    out.push(Line::from(""));
+    let count = welcome.tool_count();
+    out.push(fitting(
+        vec![
+            ("tools".to_string(), Style::default().fg(FAINT)),
+            (format!("  {count}"), Style::default().fg(OK)),
+            (" offered".to_string(), Style::default().fg(FAINT)),
+        ],
+        width,
+    ));
+    for (source, names) in &welcome.groups {
+        // Wrapped by hand: a tool list can be long, and one line running off the right edge is
+        // the only way this pane can look broken.
+        let mut line = truncate(&format!("  {source}: "), width.saturating_sub(1));
+        for (i, name) in names.iter().enumerate() {
+            let piece = if i == 0 {
+                name.clone()
+            } else {
+                format!(", {name}")
+            };
+            if line.chars().count() + piece.chars().count() > width.saturating_sub(1) {
+                out.push(Line::from(Span::styled(line, Style::default().fg(DIM))));
+                line = "    ".to_string();
+            }
+            line.push_str(&piece);
+        }
+        out.push(Line::from(Span::styled(line, Style::default().fg(DIM))));
+    }
+
+    out.push(Line::from(""));
+    out.push(fitting(
+        vec![
+            ("/".to_string(), Style::default().fg(ACCENT)),
+            (" commands".to_string(), Style::default().fg(FAINT)),
+            ("   ·   ".to_string(), Style::default().fg(FAINT)),
+            ("/model".to_string(), Style::default().fg(ACCENT)),
+            (" switches model".to_string(), Style::default().fg(FAINT)),
+            ("   ·   ".to_string(), Style::default().fg(FAINT)),
+            ("^D".to_string(), Style::default().fg(ACCENT)),
+            (" quits".to_string(), Style::default().fg(FAINT)),
+        ],
+        width,
+    ));
+    out.push(Line::from(""));
+    out
+}
+
+/// Session ids are long; the tail is the part that differs between two sessions started in the
+/// same second, so that is the part worth the columns.
+fn short_session(id: &str) -> String {
+    let tail: String = id
+        .chars()
+        .rev()
+        .take(8)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if id.chars().count() > 8 {
+        format!("…{tail}")
+    } else {
+        id.to_string()
+    }
+}
+
+/// Which fact is worth the reader's eye: the model answers, everything else is provenance.
+fn colour_for(label: &str) -> Color {
+    match label {
+        "model" => USER,
+        "profile" => OK,
+        _ => DIM,
+    }
 }
 
 fn transcript(f: &mut Frame, app: &App, area: Rect) {
@@ -485,5 +707,86 @@ mod tests {
     #[test]
     fn tool_output_is_summarised_to_one_line_for_the_head() {
         assert_eq!(one_line("a\n  b\tc"), "a b c");
+    }
+
+    fn sample_welcome() -> Welcome {
+        Welcome {
+            version: "0.1.0".into(),
+            model: "basalt-inkling2".into(),
+            endpoint: "127.0.0.1:18045".into(),
+            profile: None,
+            workspace: "/home/max/projects".into(),
+            groups: vec![
+                (
+                    "builtin".to_string(),
+                    vec!["fetch".to_string(), "shell".to_string()],
+                ),
+                ("plugin:notes".to_string(), vec!["note_write".to_string()]),
+            ],
+        }
+    }
+
+    fn text_of(lines: &[Line]) -> String {
+        lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn the_pane_draws_the_wordmark_when_there_is_room_and_the_name_when_there_is_not() {
+        let wide = text_of(&welcome_lines(&sample_welcome(), None, 110));
+        assert!(wide.contains('█'), "the wordmark is drawn:\n{wide}");
+        assert!(
+            !wide.contains("ECLIPSE"),
+            "and the name is not spelled out as well:\n{wide}"
+        );
+
+        // Narrow enough that the picture would wrap: the name instead, and no blocks at all.
+        let narrow = text_of(&welcome_lines(&sample_welcome(), None, 50));
+        assert!(narrow.contains("ECLIPSE"), "{narrow}");
+        assert!(!narrow.contains('█'), "no half-drawn wordmark:\n{narrow}");
+    }
+
+    #[test]
+    fn the_pane_never_draws_past_the_width() {
+        // The one way this pane can look broken is a line running off the right edge, so sweep
+        // the widths rather than trusting the one terminal it was built against.
+        for width in (20..140).step_by(3) {
+            for line in welcome_lines(&sample_welcome(), Some("1795875858162-956151-0"), width) {
+                let drawn: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
+                assert!(drawn <= width, "{drawn} chars at width {width}: {line:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_pane_counts_the_tools_that_are_offered() {
+        assert_eq!(sample_welcome().tool_count(), 3);
+        let shown = text_of(&welcome_lines(&sample_welcome(), None, 100));
+        assert!(shown.contains("3 offered"), "{shown}");
+    }
+
+    #[test]
+    fn the_session_column_follows_the_app_not_the_snapshot() {
+        // The pane is built before a session exists; it must not keep saying "new" afterwards.
+        let before = text_of(&welcome_lines(&sample_welcome(), None, 100));
+        assert!(before.contains("new"), "{before}");
+        let after = text_of(&welcome_lines(
+            &sample_welcome(),
+            Some("1795875858162-956151-0"),
+            100,
+        ));
+        assert!(!after.contains(" session   new"), "{after}");
+        assert!(
+            after.contains("956151-0"),
+            "the tail of the id shows: {after}"
+        );
     }
 }
