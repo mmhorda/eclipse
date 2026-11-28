@@ -97,14 +97,17 @@ fn rule(f: &mut Frame, area: Rect) {
 }
 
 /// Every block, wrapped to `width`, as styled lines ready to be windowed.
-fn build_lines(app: &App, width: usize) -> Vec<Line<'static>> {
+fn build_lines(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
     let indent = "  ";
     for block in &app.blocks {
         match block {
-            Block::Welcome(welcome) => {
-                out.extend(welcome_lines(welcome, app.session.as_deref(), width))
-            }
+            Block::Welcome(welcome) => out.extend(welcome_fitted(
+                welcome,
+                app.session.as_deref(),
+                width,
+                height,
+            )),
             Block::User(text) => {
                 let wrapped = wrap(text, width.saturating_sub(2));
                 for (i, l) in wrapped.iter().enumerate() {
@@ -202,17 +205,18 @@ fn build_lines(app: &App, width: usize) -> Vec<Line<'static>> {
 /// is exactly four wide — a narrower letter shifts everything after it and the word stops
 /// reading as a word, which is how the first attempt at this looked.
 const WORDMARK: [[&str; 5]; 7] = [
-    ["████", "█   ", "███ ", "█   ", "████"], // E
-    [" ███", "█   ", "█   ", "█   ", " ███"], // C
-    ["█   ", "█   ", "█   ", "█   ", "████"], // L
-    ["███ ", " █  ", " █  ", " █  ", "███ "], // I
-    ["███ ", "█  █", "███ ", "█   ", "█   "], // P
-    [" ███", "█   ", " ██ ", "   █", "███ "], // S
-    ["████", "█   ", "███ ", "█   ", "████"], // E
+    ["█████", "█    ", "████ ", "█    ", "█████"], // E
+    ["▄███▄", "█    ", "█    ", "█    ", "▀███▀"], // C
+    ["█    ", "█    ", "█    ", "█    ", "█████"], // L
+    ["█████", "  █  ", "  █  ", "  █  ", "█████"], // I
+    ["████ ", "█   █", "████ ", "█    ", "█    "], // P
+    ["▄███▄", "█    ", "▀███▄", "    █", "▀███▀"], // S
+    ["█████", "█    ", "████ ", "█    ", "█████"], // E
 ];
 
-/// Width as drawn: four cells per letter plus a gap between them.
-const WORDMARK_COLS: usize = 7 * 4 + 6;
+/// Width as drawn: five cells per letter, two between. One cell was not enough — at one the
+/// letters touch and `ECLIPSE` reads as a row of blocks rather than a word.
+const WORDMARK_COLS: usize = 7 * 5 + 6 * 2;
 
 /// Render the wordmark into five rows of equal width.
 fn wordmark() -> Vec<String> {
@@ -222,7 +226,7 @@ fn wordmark() -> Vec<String> {
                 .iter()
                 .map(|letter| letter[row])
                 .collect::<Vec<_>>()
-                .join(" ")
+                .join("  ")
         })
         .collect()
 }
@@ -254,11 +258,65 @@ fn fitting(pairs: Vec<(String, Style)>, width: usize) -> Line<'static> {
     Line::from(spans)
 }
 
-fn welcome_lines(welcome: &Welcome, session: Option<&str>, width: usize) -> Vec<Line<'static>> {
-    let mut out: Vec<Line<'static>> = Vec::new();
-    let art = wordmark();
+/// Which of the three arrangements the pane is drawn in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Shape {
+    /// The mark on the left, the name over the facts on the right.
+    Splash,
+    /// The name with the facts beside it.
+    SideBySide,
+    /// The name spelled out, the facts beneath.
+    Plain,
+}
 
-    let mut facts: Vec<(&str, String)> = vec![
+#[cfg(test)]
+fn welcome_lines(welcome: &Welcome, session: Option<&str>, width: usize) -> Vec<Line<'static>> {
+    welcome_fitted(welcome, session, width, usize::MAX)
+}
+
+/// The pane in the widest arrangement it can *afford*. Width is the obvious constraint and height
+/// is the one that bit: a pane asking for more lines than the terminal has is scrolled, and the
+/// line that scrolls off a splash is its first — the top of the mark and the top row of the name.
+fn welcome_fitted(
+    welcome: &Welcome,
+    session: Option<&str>,
+    width: usize,
+    height: usize,
+) -> Vec<Line<'static>> {
+    let facts = facts(welcome, session);
+    let label_width = label_width(&facts);
+    let value_width = facts
+        .iter()
+        .map(|(_, v)| v.chars().count())
+        .max()
+        .unwrap_or(0);
+
+    // Widest first. The splash is what the pane is for; the other two are what is left when the
+    // terminal cannot hold a picture and a column of values without one of them wrapping.
+    let shapes = [Shape::Splash, Shape::SideBySide, Shape::Plain];
+    for shape in shapes {
+        let wide_enough = match shape {
+            Shape::Splash => width >= logo::MARK_COLS + 3 + WORDMARK_COLS,
+            Shape::SideBySide => width >= WORDMARK_COLS + 3 + label_width + value_width,
+            Shape::Plain => true,
+        };
+        if !wide_enough {
+            continue;
+        }
+        // Within a shape, the picture beats the lists: on a short terminal the mark stays and
+        // the skills go, because the mark is what the pane is for and the lists are an aside.
+        for (tools, skills) in [(true, true), (true, false), (false, false)] {
+            let lines = pane(welcome, &facts, width, shape, tools, skills);
+            if lines.len() <= height {
+                return lines;
+            }
+        }
+    }
+    pane(welcome, &facts, width, Shape::Plain, false, false)
+}
+
+fn facts(welcome: &Welcome, session: Option<&str>) -> Vec<(&'static str, String)> {
+    let mut facts: Vec<(&'static str, String)> = vec![
         ("version", welcome.version.clone()),
         ("model", welcome.model.clone()),
         ("endpoint", welcome.endpoint.clone()),
@@ -273,137 +331,145 @@ fn welcome_lines(welcome: &Welcome, session: Option<&str>, width: usize) -> Vec<
     if let Some(profile) = &welcome.profile {
         facts.insert(1, ("profile", profile.clone()));
     }
+    facts
+}
 
-    // Side by side when there is room for both: the wordmark with the facts beside it reads as a
-    // designed pane, stacked it reads as a dump. `facts.get` rather than `zip` so a shorter facts
-    // list still draws the whole wordmark.
-    // Widest label plus a two-space gutter, so `workspace` lines up with `model` rather than
-    // sitting one space off.
-    let label_width = facts
+/// Widest label plus a two-space gutter, so `workspace` lines up with `model` rather than
+/// sitting one space off.
+fn label_width(facts: &[(&str, String)]) -> usize {
+    facts
         .iter()
         .map(|(l, _)| l.chars().count())
         .max()
         .unwrap_or(0)
-        + 2;
-    let value_width = facts
-        .iter()
-        .map(|(_, v)| v.chars().count())
-        .max()
-        .unwrap_or(0);
+        + 2
+}
 
-    // Three shapes, widest first. The splash — the mark on the left, the name over the facts on
-    // the right — is what the pane is for. The other two are what is left when the terminal is
-    // too narrow to hold a picture and a column of values without one of them wrapping: first
-    // the name with the facts beside it, then the name spelled out with the facts beneath.
-    let splash = width >= logo::MARK_COLS + 3 + WORDMARK_COLS;
-    let side_by_side = width >= WORDMARK_COLS + 3 + label_width + value_width;
+/// The pane itself, in one arrangement, with or without its two lists.
+fn pane(
+    welcome: &Welcome,
+    facts: &[(&'static str, String)],
+    width: usize,
+    shape: Shape,
+    with_tools: bool,
+    with_skills: bool,
+) -> Vec<Line<'static>> {
+    let mut out: Vec<Line<'static>> = Vec::new();
+    let art = wordmark();
+    let label_width = label_width(facts);
 
-    if splash {
-        let right_width = width - logo::MARK_COLS - 3;
-        let mut right: Vec<Vec<Span<'static>>> = art
-            .iter()
-            .enumerate()
-            .map(|(row, line)| {
-                vec![Span::styled(
-                    line.clone(),
-                    Style::default().fg(logo::wordmark_row_colour(row, art.len())),
-                )]
-            })
-            .collect();
-        right.push(Vec::new());
-        for (label, value) in &facts {
-            right.push(vec![
-                Span::styled(format!("{label:<label_width$}"), Style::default().fg(FAINT)),
-                Span::styled(
-                    truncate(value, right_width.saturating_sub(label_width)),
-                    Style::default().fg(colour_for(label)),
-                ),
-            ]);
-        }
+    match shape {
+        Shape::Splash => {
+            let right_width = width - logo::MARK_COLS - 3;
+            let mut right: Vec<Vec<Span<'static>>> = art
+                .iter()
+                .enumerate()
+                .map(|(row, line)| {
+                    vec![Span::styled(
+                        line.clone(),
+                        Style::default().fg(logo::wordmark_row_colour(row, art.len())),
+                    )]
+                })
+                .collect();
+            right.push(Vec::new());
+            for (label, value) in facts.iter() {
+                right.push(vec![
+                    Span::styled(format!("{label:<label_width$}"), Style::default().fg(FAINT)),
+                    Span::styled(
+                        truncate(value, right_width.saturating_sub(label_width)),
+                        Style::default().fg(colour_for(label)),
+                    ),
+                ]);
+            }
 
-        // The facts column is shorter than the mark, so it is centred against it rather than
-        // hanging off the top — the mark is the tall thing here, not the text.
-        let mark = logo::mark();
-        let rows = mark.len().max(right.len());
-        let pad = rows.saturating_sub(right.len()) / 2;
-        for i in 0..rows {
-            let mut spans: Vec<Span<'static>> = Vec::new();
-            match mark.get(i) {
-                Some(line) => spans.extend(line.spans.iter().cloned()),
-                None => spans.push(Span::raw(" ".repeat(logo::MARK_COLS))),
+            // The facts column is shorter than the mark, so it is centred against it rather than
+            // hanging off the top — the mark is the tall thing here, not the text.
+            let mark = logo::mark();
+            let rows = mark.len().max(right.len());
+            let pad = rows.saturating_sub(right.len()) / 2;
+            for i in 0..rows {
+                let mut spans: Vec<Span<'static>> = Vec::new();
+                match mark.get(i) {
+                    Some(line) => spans.extend(line.spans.iter().cloned()),
+                    None => spans.push(Span::raw(" ".repeat(logo::MARK_COLS))),
+                }
+                spans.push(Span::raw("   "));
+                if let Some(line) = i.checked_sub(pad).and_then(|j| right.get(j)) {
+                    spans.extend(line.iter().cloned());
+                }
+                out.push(Line::from(spans));
             }
-            spans.push(Span::raw("   "));
-            if let Some(line) = i.checked_sub(pad).and_then(|j| right.get(j)) {
-                spans.extend(line.iter().cloned());
+        }
+        Shape::SideBySide => {
+            for (i, row) in art.iter().enumerate() {
+                let mut spans = vec![Span::styled(
+                    format!("{row}   "),
+                    Style::default().fg(logo::wordmark_row_colour(i, art.len())),
+                )];
+                if let Some((label, value)) = facts.get(i) {
+                    spans.push(Span::styled(
+                        format!("{label:<label_width$}"),
+                        Style::default().fg(FAINT),
+                    ));
+                    // The art is fixed width, so the value gets whatever is left of the line.
+                    let room = width.saturating_sub(WORDMARK_COLS + 3 + label_width);
+                    spans.push(Span::styled(
+                        truncate(value, room),
+                        Style::default().fg(colour_for(label)),
+                    ));
+                }
+                out.push(Line::from(spans));
             }
-            out.push(Line::from(spans));
-        }
-    } else if side_by_side {
-        for (i, row) in art.iter().enumerate() {
-            let mut spans = vec![Span::styled(
-                format!("{row}   "),
-                Style::default().fg(logo::wordmark_row_colour(i, art.len())),
-            )];
-            if let Some((label, value)) = facts.get(i) {
-                spans.push(Span::styled(
-                    format!("{label:<label_width$}"),
-                    Style::default().fg(FAINT),
-                ));
-                // The art is fixed width, so the value gets whatever is left of the line.
-                let room = width.saturating_sub(WORDMARK_COLS + 3 + label_width);
-                spans.push(Span::styled(
-                    truncate(value, room),
-                    Style::default().fg(colour_for(label)),
-                ));
-            }
-            out.push(Line::from(spans));
-        }
-        // Anything the wordmark had no row for goes underneath rather than vanishing.
-        for (label, value) in facts.iter().skip(art.len()) {
-            out.push(Line::from(vec![
-                Span::styled(
-                    format!("{:<WORDMARK_COLS$}   {label:<label_width$}", ""),
-                    Style::default().fg(FAINT),
-                ),
-                Span::styled(value.clone(), Style::default().fg(colour_for(label))),
-            ]));
-        }
-    } else {
-        // Narrow: the name and the facts, no picture. A wordmark that wraps is worse than none.
-        out.push(Line::from(vec![
-            Span::styled("ECLIPSE", Style::default().fg(ACCENT)),
-            Span::styled(format!(" {}", welcome.version), Style::default().fg(DIM)),
-        ]));
-        out.push(Line::from(""));
-        for (label, value) in &facts {
-            out.push(fitting(
-                vec![
-                    (
-                        format!("{:<label_width$}", label),
+            // Anything the wordmark had no row for goes underneath rather than vanishing.
+            for (label, value) in facts.iter().skip(art.len()) {
+                out.push(Line::from(vec![
+                    Span::styled(
+                        format!("{:<WORDMARK_COLS$}   {label:<label_width$}", ""),
                         Style::default().fg(FAINT),
                     ),
-                    (value.clone(), Style::default().fg(colour_for(label))),
-                ],
-                width,
-            ));
+                    Span::styled(value.clone(), Style::default().fg(colour_for(label))),
+                ]));
+            }
+        }
+        Shape::Plain => {
+            // Narrow: the name and the facts, no picture. A wordmark that wraps is worse than none.
+            out.push(Line::from(vec![
+                Span::styled("ECLIPSE", Style::default().fg(ACCENT)),
+                Span::styled(format!(" {}", welcome.version), Style::default().fg(DIM)),
+            ]));
+            out.push(Line::from(""));
+            for (label, value) in facts.iter() {
+                out.push(fitting(
+                    vec![
+                        (
+                            format!("{:<label_width$}", label),
+                            Style::default().fg(FAINT),
+                        ),
+                        (value.clone(), Style::default().fg(colour_for(label))),
+                    ],
+                    width,
+                ));
+            }
         }
     }
 
-    out.push(Line::from(""));
-    let count = welcome.tool_count();
-    out.push(fitting(
-        vec![
-            ("tools".to_string(), Style::default().fg(FAINT)),
-            (format!("  {count}"), Style::default().fg(OK)),
-            (" offered".to_string(), Style::default().fg(FAINT)),
-        ],
-        width,
-    ));
-    for (source, names) in &welcome.groups {
-        wrapped_group(&mut out, source, names, width);
+    if with_tools {
+        out.push(Line::from(""));
+        let count = welcome.tool_count();
+        out.push(fitting(
+            vec![
+                ("tools".to_string(), Style::default().fg(FAINT)),
+                (format!("  {count}"), Style::default().fg(OK)),
+                (" offered".to_string(), Style::default().fg(FAINT)),
+            ],
+            width,
+        ));
+        for (source, names) in &welcome.groups {
+            wrapped_group(&mut out, source, names, width);
+        }
     }
 
-    if welcome.skill_count() > 0 {
+    if with_skills && welcome.skill_count() > 0 {
         out.push(fitting(
             vec![
                 ("skills".to_string(), Style::default().fg(FAINT)),
@@ -449,8 +515,14 @@ fn wrapped_group(out: &mut Vec<Line<'static>>, source: &str, names: &[String], w
             format!(", {name}")
         };
         if line.chars().count() + piece.chars().count() > width.saturating_sub(1) {
-            out.push(Line::from(Span::styled(line, Style::default().fg(DIM))));
-            line = "    ".to_string();
+            // A wrapped line does not start with the separator: `, skill_view` at the left edge
+            // reads as a typo, and the indent already says the line continues.
+            out.push(Line::from(Span::styled(
+                line.trim_end().to_string(),
+                Style::default().fg(DIM),
+            )));
+            line = format!("    {name}");
+            continue;
         }
         line.push_str(&piece);
     }
@@ -485,7 +557,7 @@ fn colour_for(label: &str) -> Color {
 }
 
 fn transcript(f: &mut Frame, app: &App, area: Rect) {
-    let lines = build_lines(app, area.width as usize);
+    let lines = build_lines(app, area.width as usize, area.height as usize);
     let height = area.height as usize;
     let total = lines.len();
     // Window: the tail by default, or `scroll` lines above it when the reader has scrolled.
@@ -1065,9 +1137,11 @@ mod tests {
     #[test]
     fn the_pane_draws_the_mark_beside_the_name_when_there_is_room() {
         let wide = text_of(&welcome_lines(&sample_welcome(), None, 100));
+        // Half-blocks only: the mark's rows are the ones drawn with `▀`/`▄`, since its edges are
+        // now transparent instead of a painted backdrop.
         let mark_rows = wide
             .lines()
-            .filter(|l| l.contains('▀'))
+            .filter(|l| l.contains('\u{2580}') || l.contains('\u{2584}'))
             .collect::<Vec<_>>()
             .len();
         assert_eq!(
@@ -1095,16 +1169,89 @@ mod tests {
     }
 
     #[test]
+    fn a_wrapped_tool_list_does_not_start_its_continuation_with_a_comma() {
+        let mut welcome = sample_welcome();
+        welcome.groups = vec![(
+            "builtin".to_string(),
+            (0..40).map(|i| format!("tool{i}")).collect(),
+        )];
+        let shown = text_of(&welcome_lines(&welcome, None, 60));
+        for line in shown.lines().skip(1) {
+            assert!(
+                !line.trim_start().starts_with(','),
+                "a line opens with a comma:\n{shown}"
+            );
+        }
+        assert!(shown.contains("tool0"), "{shown}");
+        assert!(shown.contains("tool39"), "the last one is still listed");
+    }
+
+    #[test]
+    fn the_pane_never_asks_for_more_lines_than_the_terminal_has() {
+        // A pane taller than its area is scrolled, and what scrolls off the top of a splash is
+        // its first line — which is how the wordmark lost a row and read as nonsense.
+        for width in [40usize, 64, 80, 96, 140] {
+            for height in 12usize..=44 {
+                let lines = welcome_fitted(&sample_welcome(), None, width, height);
+                assert!(
+                    lines.len() <= height,
+                    "{width}x{height}: the pane asks for {} lines",
+                    lines.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_short_terminal_keeps_the_mark_and_gives_up_the_lists() {
+        // The picture is what the pane is for; the lists are an aside. At a height that fits
+        // the mark but not both lists, the mark stays.
+        let roomy = welcome_fitted(&sample_welcome(), None, 96, 30);
+        assert!(text_of(&roomy).contains("skills"));
+        let tight = welcome_fitted(&sample_welcome(), None, 96, 18);
+        assert!(text_of(&tight).contains('▀'), "{}", text_of(&tight));
+        assert!(
+            !text_of(&tight).contains("skills"),
+            "the lists go first:\n{}",
+            text_of(&tight)
+        );
+        assert!(text_of(&tight).contains("/model"), "the keys stay");
+    }
+
+    #[test]
+    fn the_splash_fits_the_eighty_columns_a_default_terminal_gives() {
+        // The narrowest terminal that still gets the designed pane: mark, gutter, seven letters.
+        let shown = text_of(&welcome_lines(&sample_welcome(), None, 80));
+        assert!(
+            shown.contains('▀'),
+            "the mark is drawn at 80 columns:\n{shown}"
+        );
+        assert!(shown.contains('█'), "and the wordmark beside it:\n{shown}");
+        let widest = welcome_lines(&sample_welcome(), None, 80)
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.chars().count())
+                    .sum::<usize>()
+            })
+            .max()
+            .unwrap();
+        assert!(widest <= 80, "nothing overflows: {widest}");
+    }
+
+    #[test]
     fn the_mark_gives_way_to_the_name_when_the_terminal_is_too_narrow() {
         // One column short of holding the mark and the name: the picture goes, the facts stay.
         let just_too_narrow = super::logo::MARK_COLS + 3 + WORDMARK_COLS - 1;
         let shown = text_of(&welcome_lines(&sample_welcome(), None, just_too_narrow));
         assert!(!shown.contains('▀'), "no half-drawn mark:\n{shown}");
+        assert!(shown.contains("workspace"), "the facts stay:\n{shown}");
+        // The name survives in whatever form fits: blocks, the spelt-out line, or both.
         assert!(
-            shown.contains('█'),
-            "the wordmark takes its place:\n{shown}"
+            shown.contains('█') || shown.contains("ECLIPSE"),
+            "the name takes its place:\n{shown}"
         );
-        assert!(shown.contains("workspace"), "{shown}");
     }
 
     #[test]
