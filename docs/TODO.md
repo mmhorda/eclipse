@@ -767,9 +767,8 @@ honouring it "sometimes" would be worse), and the checkout stays where the user 
 in `install.json` rather than copied into the root — a working tree with `target/` is 2GB and
 belongs where it is edited.
 
-**Still to do:** `install.sh` builds and installs (see below); no tags, no CHANGELOG release
-notes, no release automation. The cron timer from M21's `cronjob_manage` belongs here too —
-`install.sh` is what would install the systemd user timer.
+**Still to do:** the cron timer from M21's `cronjob_manage` belongs here too — `install.sh` is
+what would install the systemd user timer.
 
 **Landed:** `install.sh` (build release, install into `--prefix`, default `$ECLIPSE_HOME` or
 `~/.eclipse`, write config if absent, print the PATH line; `--uninstall` keeps config/state,
@@ -782,6 +781,19 @@ error. `.github/workflows/release.yml` builds on a `v*` tag and refuses a tag th
 with `Cargo.toml`, runs the suite first, and attaches the tarball, `SHA256SUMS` and the
 CHANGELOG section as the notes. `CHANGELOG.md` carries one `0.1.0` section (nothing in it was
 ever released) and `v0.1.0` is tagged.
+
+**The release exists:** `v0.1.0` is tagged and published with
+`eclipse-v0.1.0-x86_64-unknown-linux-gnu.tar.gz` and `SHA256SUMS`; the tarball was downloaded
+again, checksum-verified, unpacked and run (`eclipse 0.1.0`). Two bugs only a real run finds,
+both now fixed in the workflow: `sha256sum -- *` matched the staging directory as well as the
+tarball, and `ubuntu-latest` had glibc 2.43 — newer than Debian 13's 2.41 — so the first
+published binary could not start on the machine it was built for. The release now builds on
+`ubuntu-22.04` (a 2.35 floor) and packaging reads the newest `GLIBC_` symbol in the binary and
+fails if it rises above that floor. The download needs GLIBC 2.34 as published.
+
+**Not yet done:** the repository is still private, so nothing points at the release: M18's
+`[update]` check and the README's clone line become true when it flips. That is a one-way door
+and is Max's call.
 
 **Still to do:** the systemd user timer for the cron tool — `install.sh` is what would install
 it, and it lands with the scheduling milestone rather than before it. macOS and Windows
