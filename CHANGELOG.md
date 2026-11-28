@@ -96,6 +96,10 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Changed
 
+- The summary of trimmed turns now goes through an **auxiliary provider slot** rather than
+  straight to the main provider. It defaults to the main one, so behaviour is unchanged; the
+  slot is what M12 will point at a cheaper route.
+
 - The guards for a turn — in-process `dispatch` hooks and plugin `before_tool` — now all run
   *before* any of that turn's tool calls, so a guard that refuses or stops means nothing in
   that turn ran. A later call's guard used to be able to stop a run after an earlier call had

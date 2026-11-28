@@ -8,7 +8,7 @@ milestone below carries the design decisions already made so they are not re-lit
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
 - **Status:** 0.1.0, alpha. Core loop, CLI, dashboard, sessions, streaming, cancellation,
   approvals, plugins, profiles, provider wire profiles all work and are tested.
-  444 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
+  446 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (public, Apache-2.0).
 - **Read next:** [docs/USER.md](USER.md) for how it behaves today,
   [docs/TECHNICAL.md](TECHNICAL.md) for how it is built, [docs/RIG-STUDY.md](RIG-STUDY.md)
@@ -30,6 +30,8 @@ surface (`975318d`). Details in `CHANGELOG.md`.
 | M5 | `scripts/` the agent writes | small, high value: a workflow becomes a file | S |
 | M6 | `install.sh`, versions, releases | so it can be installed and versioned by anyone, incl. Max | S |
 | **M16** | First run: `eclipse setup` | **done** — the door: no install should need a hand-edited TOML to start | M |
+| M17 | Resume and switch sessions | picking up where you left off is a daily action, and the store already answers every query | S–M |
+| M18 | Update check and `eclipse upgrade` | a self-hosted tool still has to be updatable without a manual clone | S–M |
 | M10 | Provider options and error taxonomy | **done** — the wire: what we send, and what we say when it fails | M |
 | M7 | MCP plugin kind | the cheapest way to jump capability | M |
 | M8 | Hardening leftovers | known gaps, none blocking daily use | M–XL |
@@ -43,7 +45,7 @@ product around it). Order matters: M9 is the extension point every later milesto
 | **M9** | Hook surface + per-turn request patch | **done** (`975318d`) — surface in, no hooks shipped on purpose; M9b leftovers are listed under the section | L |
 | **M11** | Per-run budget + tool concurrency | **done** — `run --max-iterations`, the web body field, and `[tools] concurrency`; see the section | S–M |
 | **M10** | Provider options + error taxonomy | **done** (`32009f9`) — `ProviderFailure` with status/body/request id/hint, a policy that retries what never got an answer and repeats a cut stream once, and typed `top_p`/`seed`/`stop`/`reasoning_effort`/`parallel_tool_calls`/`tool_choice` | M |
-| **M12** | Model routes, fallback, subagents | local-first/degrade-on-failure cannot be written down today; this is Max's real runtime shape | M |
+| **M12** | Model routes, fallback, aux tasks, subagents | local-first/degrade-on-failure cannot be written down today; this is Max's real runtime shape, and the aux slot for housekeeping already exists | L |
 | **M14** | Streaming + tracing + cassette | reasoning and tool-argument deltas, spans you can ship, record/replay for the loop | M |
 | **M13** | Durable runs, out-of-process approvals | approval that survives a restart; scoped to pending calls, not a second state machine | L |
 | **M15** | Structured output (`prompt_typed`) | typed extraction and machine-checkable replies; smallest of the seven | S–M |
@@ -57,7 +59,7 @@ the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved
 
 **State:** M1, M2, M9, M10, M11 and M16 are done. `.env`, precedence and redaction, `[cli]`,
 `[web]`, the hook surface and the context files are all in, and every one of them drives
-something real; 444 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
+something real; 446 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
 with M2, which is what it was waiting for.
 
 Next, in this order:
@@ -65,6 +67,8 @@ Next, in this order:
 1. **M3 — one tool schema, then M4 (skills).** The spine the plan was built around: M2 gave the
    agent a persona, a user model and a memory; M4 turns a workflow into a file, and it needs M3
    so that plugins, skills and docs all describe tools the same way.
+   Then **M12** (routes, aux tasks, subagents), then **M17** (resume) and **M18** (upgrade) —
+   both small, both felt daily, and neither needs anything that is not already in place.
 2. **M9b — make the hooks reachable.** A `[hooks]` table naming shipped hooks
    (`redact-secrets` first). It needs a settings story before it needs code. The other two
    M9b items are blocked, not skipped: `documents` / `history` in `RequestPatch` wait for
@@ -231,10 +235,88 @@ global rule, the repo rule, the leaf rule, the user model and the memory, in tha
 labelled; the model then called `memory add`, the file grew, and the tool result came back in
 the next request.
 
+One seam was cut early, for M12: the trimmed-turn summary no longer calls the main provider
+directly. `Agent::with_aux_provider` is what `summarise()` uses, and it defaults to the main
+provider — so today nothing changes, but assigning housekeeping to a cheaper model becomes
+config plus a route lookup instead of surgery on the loop. Two tests pin it either way
+(`the_summary_is_an_auxiliary_task_and_can_go_to_another_provider`,
+`without_an_aux_provider_the_main_one_does_both`).
+
 Left for later, deliberately: skills (`SKILL.md`, M4) on top of this; a `[user]` overlay that
 differs per profile *surface* (CLI vs dashboard) — the section is one file today; and a
 `MEMORY.md` conflict strategy beyond "last writer wins inside the lock" (no merging, no
 provenance).
+
+## M17 — Resume and switch sessions
+
+**Today:** sessions persist in SQLite with titles, previews and full-text search, `eclipse -s
+<id>` resumes one in the REPL and `eclipse run -s <id>` continues one for a single prompt. What
+is missing is the part you actually do twenty times a day: picking up where you left off
+without knowing an id.
+
+Wanted:
+
+- **`eclipse --continue`** (and `eclipse resume`) reopen the most recent session for this
+  profile — optionally for this workspace only, since "most recent" across two projects is a
+  coin flip. `-s <id>` keeps working as the precise form.
+- **A picker in the interface.** `/resume` lists the recent sessions (title, age, last message,
+  message count) with the same fuzzy feel as `/status`, and switches into one. `/new` starts a
+  fresh session without leaving. The dashboard gets the same list, since it already has the
+  store.
+- **Continuing an interrupted session says so.** A run cancelled mid-tool-call leaves a call
+  the model never saw answered; today the next run answers it with a placeholder (documented in
+  TECHNICAL's limits). Resume must show that line once — "last turn was interrupted; its tool
+  call is being answered with a placeholder" — rather than leaving the model to find a
+  stranger's answer in its own history.
+- **`eclipse sessions show <id> --last N`** for a quick look before switching, and `resume`
+  honouring `--profile` (a session belongs to a profile; resuming across profiles is refused,
+  not merged).
+
+Done when: `eclipse --continue` reopens the newest session with its history and the interface
+starts in it; `/resume` switches without a restart; an interrupted session continues with its
+dangling call resolved visibly; a session id from another profile is refused with a message
+naming the profile.
+
+Nothing here is structural — the store already answers every query this needs.
+
+## M18 — Update check and `eclipse upgrade`
+
+**Today:** no version source beyond the crate version. `install.sh` builds from a checkout and
+there is nothing to upgrade *to* until M6 tags releases, so this is the half of M6 that faces
+the user.
+
+Wanted:
+
+- **A marker, so `upgrade` knows what it is upgrading.** `install.sh` writes
+  `<state>/install.json`: `channel` (`source` | `release`), `prefix`, `commit`, `installed_at`.
+  Without it `upgrade` guesses, and guessing at "did I install from a checkout or a tarball"
+  is how a self-updater overwrites the wrong thing.
+- **`eclipse upgrade`** for a source install: `git fetch` in the recorded checkout, show what
+  is new (`git log --oneline HEAD..origin/main`, capped), refuse on a dirty tree instead of
+  clobbering local edits, `git pull --ff-only`, then rebuild and reinstall through
+  `install.sh --no-build` semantics. Config and sessions are never touched.
+- **`eclipse upgrade --check`**: exit 0 when current, 1 when behind, printing the commits.
+  Scriptable, and the only thing a cron job needs.
+- **A notice, not a phone-home.** Once a day at most, one unauthenticated `GET` to the public
+  repo (or a release tag once they exist), 2 s timeout, cached in the state dir, failures
+  silent, never blocking a run. `[update] check = "daily" | "weekly" | "off"`, and the docs say
+  plainly that this is the only outbound request the tool makes that is not a model call. A
+  sovereign tool that quietly checks in is not sovereign.
+
+Decisions:
+
+- **Release installs need M6's tags to exist first.** A `release` channel upgrade downloads a
+  binary and its checksum from GitHub Releases, verifies, and replaces the binary atomically
+  (keeping `.old` for one rollback). Until there are releases, only `source` can be upgraded —
+  and `upgrade` should say exactly that rather than half-working.
+- **Never upgrade during a run.** A run holds the binary; replacing it mid-turn is a way to
+  lose a session.
+- **No silent major-version jumps.** A `release` upgrade that crosses a semver major prints
+  what changes and asks, even with `--yes`.
+
+Done when: a source checkout upgrades with one command and reports the commits it took; a
+dirty tree is refused with the reason; `--check` exits 1 when behind; a release-channel upgrade
+verifies its checksum and can be rolled back by renaming `.old` back.
 
 ## M3 — Tools schema
 
@@ -681,12 +763,16 @@ streaming the budget to the TUI as a live number (`/status` and the panel have i
 `RunOptions` for anything other than the budget — temperature and the rest belong to M10's
 typed provider options and M9's `RequestPatch`, not here.
 
-## M12 — Model routes, fallback, and subagents
+## M12 — Model routes, fallback, auxiliary tasks and subagents
 
 **Today:** one `[provider]` per process. The chain Max actually runs — local model first,
-the big box second, cloud last — cannot be expressed.
+the big box second, cloud last — cannot be expressed, the agent's own housekeeping (the
+trimmed-turn summary) uses the same model the user is talking to, and there is no way to hand
+a job to another model.
 
-**Wanted, in two slices:**
+**One idea underneath all of it: a route.** Everything else — fallback, auxiliary tasks,
+subagents — is *a route by name* plus a rule about when to use which. Build the routes first
+and the rest is wiring.
 
 1. **Routes.** `[[provider.route]] name = "local" | base_url | model | api_key_env`, with the
    existing `[provider]` becoming the `default` route. Then:
@@ -697,14 +783,42 @@ the big box second, cloud last — cannot be expressed.
      (`route: local → big (timeout)`), never silently;
    - a `LoopHook::on_model_select` equivalent so a route can be picked per turn. That is M9's
      event, so M12 depends on it and cannot ship first.
-2. **Subagents (`M12b`).** `delegate` as a built-in tool: spawn a child agent from a named
+2. **Auxiliary tasks.** Work the agent does on its own behalf, never for the user: the
+   summary of trimmed turns (exists, wired to the aux slot), session titles, and whatever the
+   compaction work needs later. `[provider] aux = "cheap"` names a route; unset means "the
+   default route", which is what happens today.
+   - The slot already exists in code: `Agent::with_aux_provider` is what `summarise()` calls,
+     and it defaults to the main provider, so this slice is config plus a route lookup — not a
+     refactor of the loop. Two tests already pin it (`the_summary_is_an_auxiliary_task_and_can_go_to_another_provider`).
+   - A role table, printed by `eclipse config show` and the TUI panel, is the contract:
+     `summary → cheap`, `title → cheap`, `delegate → big`. A role with no route falls back to
+     `default`, and silently using the main model is a bug worth a warning, not a guess.
+   - Aux work is one request with no tools, no session and no approval — it is not a run, and
+     it must never touch the transcript.
+3. **Subagents (`M12b`).** `delegate` as a built-in tool: spawn a child agent from a named
    route with its own preamble and budget, return its final answer as the tool result. Keep
    it a tool, not a scheduler — no queues, no fan-out beyond a small cap, and no child
-   writing to the parent's session.
+   writing to the parent's session. Reuse the `Agent` construction that exists; a child is an
+   `Agent` with its own provider, prompt and `max_iterations`, and its own session id that the
+   parent never sees.
 
-Done when: with the first route's server stopped, a run completes on the second route and
-the readout shows the hop; a run pinned to one route fails rather than silently falling back;
-a subagent's answer arrives as a tool result with its own usage reported separately.
+Decisions worth not re-litigating:
+
+- **A route is a full provider config plus a name.** Not a delta over `[provider]`: a fallback
+  chain whose entries inherit half their settings from the last one is a debugging hazard.
+- **Fallback is a policy, not a hope.** One attempt per route, in order, only for failures
+  `is_retryable()` calls transient, and the readout says which route answered. A run pinned
+  with `--route` does not fall back: pinning means pinned.
+- **Aux is not a second agent.** If a task needs tools, a transcript or approvals, it is a
+  subagent (slice 3) and it belongs to the user's run, not to housekeeping.
+- **The aux model is allowed to be worse.** That is the point: summaries and titles are
+  throwaway work, and spending the big model on them is how a local setup becomes unusable.
+
+Done when: with the first route's server stopped, a run completes on the second route and the
+readout shows the hop; a run pinned to one route fails rather than silently falling back; the
+summary request goes to the `aux` route (visible in the server's log) while the turn goes to
+the default; a subagent's answer arrives as a tool result with its own usage reported
+separately.
 
 ## M13 — Durable runs and out-of-process approvals
 
@@ -805,7 +919,7 @@ exactly once and is visible in the readout.
 ```sh
 cd /mnt/sandbox/projects/rust-agent
 git pull                              # repo: github.com/mmhorda/eclipse
-cargo test --workspace --offline      # 444 tests, must be green before anything else
+cargo test --workspace --offline      # 446 tests, must be green before anything else
 ./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why
 ```
 

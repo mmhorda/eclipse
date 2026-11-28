@@ -107,6 +107,12 @@ impl RunOptions {
 /// blank line. Fragments are additive only: a plugin cannot rewrite or drop the prompt.
 pub struct Agent {
     provider: Arc<dyn ChatProvider>,
+    /// The provider for auxiliary work the agent does on its own behalf — the summary of
+    /// trimmed turns today. A separate slot rather than a second `Agent`, because an aux task
+    /// is one request with its own model, not a run: it has no tools, no session and no
+    /// approval. Defaults to the main provider, so nothing changes until something sets it.
+    /// M12 turns this into a route by name (`[provider] aux = "cheap"`).
+    aux: Arc<dyn ChatProvider>,
     tools: Arc<ToolRegistry>,
     store: SessionStore,
     system_prompt: String,
@@ -164,6 +170,7 @@ impl Agent {
         max_iterations: usize,
     ) -> Self {
         Self {
+            aux: Arc::clone(&provider),
             provider,
             tools,
             store,
@@ -268,6 +275,22 @@ impl Agent {
     pub fn with_context_summary(mut self, on: bool) -> Self {
         self.context_summarize = on;
         self
+    }
+
+    /// Send the agent's own auxiliary requests (the trimmed-turn summary) to a different
+    /// provider. The agent does the rest of the work with the main one.
+    pub fn with_aux_provider(mut self, aux: Arc<dyn ChatProvider>) -> Self {
+        self.aux = aux;
+        self
+    }
+
+    pub fn aux_provider(&self) -> &Arc<dyn ChatProvider> {
+        &self.aux
+    }
+
+    /// The main provider, for callers that compare it with [`Self::aux_provider`].
+    pub fn provider_ref(&self) -> &Arc<dyn ChatProvider> {
+        &self.provider
     }
 
     /// The context files gathered for this agent (`AGENT.md`, `USER.md`, `MEMORY.md`), in
@@ -380,12 +403,15 @@ impl Agent {
         Ok(())
     }
 
-    /// Ask the provider (without tools, not streamed) to summarise the dropped turns.
+    /// Ask the auxiliary provider (without tools, not streamed) to summarise the dropped turns.
     /// Any failure, empty answer or tool-call-only answer is an `Err` with the reason.
+    ///
+    /// This is the agent's first auxiliary task: work done on its own behalf rather than for
+    /// the user, which is why it goes to `aux` and not to the model the user is talking to.
     async fn summarise(&self, dropped: &[Message]) -> std::result::Result<(String, bool), String> {
         let (request, input_cut) = crate::context::summary_request(dropped);
         let reply = self
-            .provider
+            .aux
             .chat(&request, &[])
             .await
             .map_err(|e| e.to_string())?;
@@ -1733,6 +1759,81 @@ mod tests {
             sid = Some(r.session_id);
         }
         (sid.unwrap(), events.into_inner().unwrap())
+    }
+
+    /// Records every request it gets and answers with one fixed reply.
+    struct Recorder {
+        reply: Message,
+        seen: Mutex<Vec<Vec<Message>>>,
+    }
+
+    #[async_trait]
+    impl ChatProvider for Recorder {
+        async fn chat(&self, messages: &[Message], _: &[ToolSpec]) -> Result<Message> {
+            self.seen.lock().unwrap().push(messages.to_vec());
+            Ok(self.reply.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn the_summary_is_an_auxiliary_task_and_can_go_to_another_provider() {
+        // The main provider is scripted with no summaries at all: if the agent asked it, the
+        // summary would fail and the plain "[trimmed …]" note would be used instead.
+        let dir = tempfile::tempdir().unwrap();
+        let replies = (0..4)
+            .map(|i| Message::assistant(format!("a{i}")))
+            .collect();
+        let main = Split::new(replies, vec![]);
+        let aux = Arc::new(Recorder {
+            reply: Message::assistant("AUX-SUMMARY: earlier turns were about padding"),
+            seen: Mutex::default(),
+        });
+        let a = agent_with(main.clone(), dir.path(), 5)
+            .with_context_budget(250)
+            .with_context_summary(true)
+            .with_aux_provider(aux.clone());
+        four_padded_prompts(&a).await;
+
+        let asked = aux.seen.lock().unwrap();
+        assert!(
+            !asked.is_empty(),
+            "the auxiliary provider did the summarising"
+        );
+        assert!(
+            asked[0]
+                .iter()
+                .filter_map(|m| m.content.as_deref())
+                .any(|c| c.contains("Conversation excerpt to summarise")),
+            "it was asked to summarise, not to answer the user: {:?}",
+            asked[0]
+        );
+        let seen = main.main_seen.lock().unwrap();
+        let sys = system_text(seen.last().unwrap()).to_string();
+        assert!(sys.contains("AUX-SUMMARY"), "{sys}");
+        assert_eq!(
+            main.summary_calls(),
+            0,
+            "the model the user is talking to was not asked to summarise"
+        );
+    }
+
+    #[tokio::test]
+    async fn without_an_aux_provider_the_main_one_does_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let replies = (0..4)
+            .map(|i| Message::assistant(format!("a{i}")))
+            .collect();
+        let sums = (1..=4)
+            .map(|i| Ok(Message::assistant(format!("S{i}"))))
+            .collect();
+        let p = Split::new(replies, sums);
+        let a = agent_with(p.clone(), dir.path(), 5)
+            .with_context_budget(250)
+            .with_context_summary(true);
+        // The default is the main provider: nothing to configure, nothing changed.
+        assert!(Arc::ptr_eq(a.aux_provider(), a.provider_ref()));
+        four_padded_prompts(&a).await;
+        assert!(p.summary_calls() > 0, "the default still summarises");
     }
 
     #[tokio::test]
