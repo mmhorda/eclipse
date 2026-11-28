@@ -35,11 +35,13 @@ version = "0.1.0"
 dependencies = [
  "agent-core",
  "anyhow",
+ "async-trait",
  "axum",
  "clap",
  "futures-util",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tower",
 ]
