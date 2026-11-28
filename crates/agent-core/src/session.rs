@@ -121,6 +121,71 @@ pub struct SessionStore {
     dir: PathBuf,
 }
 
+/// How long a run waits for another *process* to release a session before giving up.
+pub const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How often the wait re-tries the lock.
+const LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// A held session lock. Dropping it releases the lock (the OS does the same if the
+/// process dies, so a crash cannot leave a session permanently locked).
+#[derive(Debug)]
+pub struct SessionLock {
+    id: String,
+    /// The locked file: closing it drops the `flock`.
+    _file: std::fs::File,
+}
+
+impl SessionLock {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+}
+
+fn open_lock_file(path: &Path) -> Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path).map_err(|e| Error::io(path, e))
+}
+
+/// Record who holds the lock, so a refusal elsewhere can name them. Best effort: a failed
+/// write must not fail the lock.
+fn write_lock_holder(file: &mut std::fs::File) {
+    let text = format!("pid {}\n", std::process::id());
+    let _ = file.set_len(0);
+    let _ = file.seek(SeekFrom::Start(0));
+    let _ = file.write_all(text.as_bytes());
+    let _ = file.flush();
+}
+
+#[cfg(unix)]
+fn try_lock_exclusive(file: &std::fs::File) -> std::io::Result<bool> {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: `file` owns a valid descriptor for the duration of the call.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 {
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        // Another process holds it; anywhere else would be a real error.
+        Some(libc::EWOULDBLOCK) => Ok(false),
+        _ => Err(err),
+    }
+}
+
+#[cfg(not(unix))]
+fn try_lock_exclusive(_file: &std::fs::File) -> std::io::Result<bool> {
+    // No portable advisory lock without extra dependencies; the per-process mutex in the
+    // runtime is all there is here (see the docs' limitations).
+    Ok(true)
+}
+
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub fn now_ms() -> u64 {
@@ -172,6 +237,52 @@ impl SessionStore {
     fn memory_path(&self, id: &str) -> Result<PathBuf> {
         validate_id(id)?;
         Ok(self.dir.join(format!("{id}.memory.json")))
+    }
+
+    fn lock_path(&self, id: &str) -> Result<PathBuf> {
+        validate_id(id)?;
+        Ok(self.dir.join(format!("{id}.lock")))
+    }
+
+    /// Take an exclusive lock on one session so two *processes* (the CLI and the
+    /// dashboard, or two shells) cannot interleave their messages into the same
+    /// transcript. Waits up to `wait` for a holder to finish. Dropping the guard releases
+    /// it, and the OS releases it if the process dies, so a crashed run leaves nothing
+    /// stuck.
+    ///
+    /// On non-Unix targets no cross-process lock is taken (the guard is inert); within one
+    /// process the runtime's own per-session mutex still applies.
+    pub async fn lock(&self, id: &str, wait: std::time::Duration) -> Result<SessionLock> {
+        let path = self.lock_path(id)?;
+        std::fs::create_dir_all(&self.dir).map_err(|e| Error::io(&self.dir, e))?;
+        let mut file = open_lock_file(&path)?;
+        let started = std::time::Instant::now();
+        loop {
+            match try_lock_exclusive(&file) {
+                Ok(true) => {
+                    write_lock_holder(&mut file);
+                    return Ok(SessionLock {
+                        id: id.to_string(),
+                        _file: file,
+                    });
+                }
+                Ok(false) => {
+                    if started.elapsed() >= wait {
+                        let holder = std::fs::read_to_string(&path)
+                            .ok()
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| "another process".to_string());
+                        return Err(Error::Session(format!(
+                            "session {id} is in use by {holder}; waited {}s",
+                            wait.as_secs()
+                        )));
+                    }
+                    tokio::time::sleep(LOCK_POLL).await;
+                }
+                Err(e) => return Err(Error::io(&path, e)),
+            }
+        }
     }
 
     pub fn exists(&self, id: &str) -> bool {
@@ -411,7 +522,11 @@ impl SessionStore {
             }
             Err(e) => return Err(Error::io(&path, e)),
         }
-        for sidecar in [self.meta_path(id)?, self.memory_path(id)?] {
+        for sidecar in [
+            self.meta_path(id)?,
+            self.memory_path(id)?,
+            self.lock_path(id)?,
+        ] {
             match std::fs::remove_file(&sidecar) {
                 Ok(()) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1267,5 +1382,71 @@ mod tests {
         store.auto_prune(1, 0, now_ms(), Some("new")).unwrap();
         assert!(!dir.path().join("auto.memory.json").exists());
         assert!(dir.path().join("new.memory.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_session_lock_excludes_a_second_holder_and_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (
+            SessionStore::new(dir.path().join("s")),
+            SessionStore::new(dir.path().join("s")),
+        );
+        let held = a.lock("shared", std::time::Duration::ZERO).await.unwrap();
+        assert_eq!(held.id(), "shared");
+
+        // A second holder (a separate open, so the kernel sees a different holder) is
+        // refused at once with a zero wait, and the error names the pid holding it.
+        let err = b
+            .lock("shared", std::time::Duration::ZERO)
+            .await
+            .expect_err("the lock must not be handed out twice");
+        let text = err.to_string();
+        assert!(text.contains("in use by pid"), "{text}");
+        assert!(text.contains(&std::process::id().to_string()), "{text}");
+
+        // Released on drop.
+        drop(held);
+        let again = b
+            .lock("shared", std::time::Duration::ZERO)
+            .await
+            .expect("the lock must be free again once dropped");
+        drop(again);
+
+        // Another session is unaffected.
+        a.lock("other", std::time::Duration::ZERO).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_session_lock_gives_up_after_the_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let (a, b) = (
+            SessionStore::new(dir.path().join("s")),
+            SessionStore::new(dir.path().join("s")),
+        );
+        let _held = a.lock("busy", std::time::Duration::ZERO).await.unwrap();
+        let started = std::time::Instant::now();
+        let err = b
+            .lock("busy", std::time::Duration::from_millis(150))
+            .await
+            .expect_err("must time out");
+        assert!(err.to_string().contains("waited 0s"), "{err}");
+        assert!(
+            started.elapsed() >= std::time::Duration::from_millis(150),
+            "it must actually wait"
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_a_session_removes_its_lock_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+        write_session(dir.path(), "s1", now_ms());
+        store.lock("s1", std::time::Duration::ZERO).await.unwrap();
+        assert!(dir.path().join("s1.lock").exists());
+        store.delete("s1").unwrap();
+        assert!(!dir.path().join("s1.lock").exists());
+        assert!(!dir.path().join("s1.jsonl").exists());
     }
 }

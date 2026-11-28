@@ -20,6 +20,8 @@ pub enum Error {
     Session(String),
     #[error("agent stopped after {0} iterations without a final answer")]
     MaxIterations(usize),
+    #[error("cancelled")]
+    Cancelled,
 }
 
 impl Error {

@@ -83,6 +83,7 @@ pub struct Agent {
     max_iterations: usize,
     context_budget_tokens: usize,
     context_summarize: bool,
+    lock_wait: std::time::Duration,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -102,8 +103,16 @@ impl Agent {
             max_iterations: max_iterations.max(1),
             context_budget_tokens: 0,
             context_summarize: false,
+            lock_wait: crate::session::LOCK_WAIT,
             locks: Mutex::default(),
         }
+    }
+
+    /// How long a run waits for another process holding the same session. 0 = fail on the
+    /// first refusal.
+    pub fn with_lock_wait(mut self, wait: std::time::Duration) -> Self {
+        self.lock_wait = wait;
+        self
     }
 
     /// Bound each request to roughly this many estimated tokens (0 = no limit); see
@@ -140,7 +149,8 @@ impl Agent {
             cfg.agent.max_iterations,
         )
         .with_context_budget(cfg.provider.context_budget_tokens)
-        .with_context_summary(cfg.provider.context_summarize))
+        .with_context_summary(cfg.provider.context_summarize)
+        .with_lock_wait(std::time::Duration::from_secs(cfg.sessions.lock_wait_secs)))
     }
 
     pub fn store(&self) -> &SessionStore {
@@ -213,12 +223,44 @@ impl Agent {
 
     /// Run one user prompt to completion, continuing `session_id` if it exists
     /// (or creating it under that id), otherwise starting a new session.
+    /// Not cancellable; see [`run_cancellable`](Self::run_cancellable).
     pub async fn run(
         &self,
         session_id: Option<&str>,
         prompt: &str,
         approver: &dyn Approver,
         on_event: &(dyn Fn(AgentEvent) + Send + Sync),
+    ) -> Result<RunResult> {
+        self.run_cancellable(
+            session_id,
+            prompt,
+            approver,
+            on_event,
+            &crate::cancel::Cancel::new(),
+        )
+        .await
+    }
+
+    /// [`run`](Self::run) with a cancellation signal. The flag is checked before the run
+    /// starts, before every provider request, before every tool call and between
+    /// iterations; when it is set the run stops and returns [`Error::Cancelled`].
+    ///
+    /// Cancelling is cooperative: a request or tool already in flight is dropped, not
+    /// finished, and nothing is written for it. The user message stays in the session, so a
+    /// tool call that was interrupted is answered by the dangling-call repair on the next
+    /// run.
+    ///
+    /// Runs on the same session are serialised twice: by an in-process mutex, and by an
+    /// exclusive lock on `<id>.lock` that also excludes *other processes* (the CLI and the
+    /// dashboard sharing a state directory). The second one waits up to
+    /// [`LOCK_WAIT`](crate::session::LOCK_WAIT).
+    pub async fn run_cancellable(
+        &self,
+        session_id: Option<&str>,
+        prompt: &str,
+        approver: &dyn Approver,
+        on_event: &(dyn Fn(AgentEvent) + Send + Sync),
+        cancel: &crate::cancel::Cancel,
     ) -> Result<RunResult> {
         let session_id = match session_id {
             Some(id) => {
@@ -228,6 +270,13 @@ impl Agent {
             None => self.store.new_id(),
         };
         let _guard = self.lock_session(&session_id).await;
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let _session_lock = self.store.lock(&session_id, self.lock_wait).await?;
+        if cancel.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
         let mut history = if self.store.exists(&session_id) {
             self.store.load(&session_id)?
         } else {
@@ -249,6 +298,9 @@ impl Agent {
         // At most one summarisation request per run, whether it worked or not.
         let mut summary = Summary::Untried;
         for _ in 0..self.max_iterations {
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
             let (keep_from, trimmed) = crate::context::plan_trim(
                 &system,
                 &history,
@@ -344,10 +396,13 @@ impl Agent {
             last_trimmed = trimmed;
 
             let on_delta = |text: &str| on_event(AgentEvent::Delta(text.to_string()));
-            let reply = self
-                .provider
-                .chat_stream(&messages, &specs, &on_delta)
-                .await?;
+            // `biased`: a run that is already cancelled does not start a new request, and
+            // it never finishes one after the flag is set.
+            let reply = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err(Error::Cancelled),
+                reply = self.provider.chat_stream(&messages, &specs, &on_delta) => reply?,
+            };
             self.store.append(&session_id, &reply)?;
             history.push(reply.clone());
 
@@ -361,15 +416,24 @@ impl Agent {
             }
 
             for call in &reply.tool_calls {
+                if cancel.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
                 let name = &call.function.name;
                 on_event(AgentEvent::ToolCall {
                     name: name.clone(),
                     arguments: call.function.arguments.clone(),
                 });
-                let outcome = self
-                    .tools
-                    .dispatch(name, &call.function.arguments, approver)
-                    .await;
+                // Dropping the dispatch future aborts the tool: `shell` kills its child on
+                // drop. No result is written for a cancelled call, so the next run repairs
+                // the dangling call instead of replaying half an answer.
+                let outcome = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err(Error::Cancelled),
+                    outcome = self
+                        .tools
+                        .dispatch(name, &call.function.arguments, approver) => outcome,
+                };
                 on_event(AgentEvent::ToolResult {
                     name: name.clone(),
                     output: outcome.output.clone(),
@@ -438,6 +502,25 @@ mod tests {
             on_delta("one ");
             on_delta("two");
             Ok(Message::assistant("one two"))
+        }
+    }
+
+    /// Never answers: a run against it stays in flight until it is cancelled.
+    struct Hangs;
+
+    #[async_trait]
+    impl ChatProvider for Hangs {
+        async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> Result<Message> {
+            unreachable!("runtime must use chat_stream")
+        }
+        async fn chat_stream(
+            &self,
+            _: &[Message],
+            _: &[ToolSpec],
+            _: crate::stream::DeltaFn<'_>,
+        ) -> Result<Message> {
+            tokio::time::sleep(std::time::Duration::from_secs(600)).await;
+            Ok(Message::assistant("too late"))
         }
     }
 
@@ -1319,5 +1402,119 @@ mod tests {
         let first = system_text(&p.main_seen.lock().unwrap()[0]).to_string();
         assert!(first.contains("[trimmed ") && !first.contains("REMEMBERED"));
         assert_eq!(trims(&events)[0].1, MemoryStatus::NotUsed);
+    }
+
+    #[tokio::test]
+    async fn a_run_in_flight_stops_when_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let a = Agent::new(
+            Arc::new(Hangs),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            "sys".into(),
+            3,
+        );
+        let cancel = crate::cancel::Cancel::new();
+        let canceller = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            canceller.cancel();
+        });
+        let started = std::time::Instant::now();
+        let err = a
+            .run_cancellable(Some("s1"), "go", &DenyAll, &|_| {}, &cancel)
+            .await
+            .expect_err("the run must not finish");
+        assert!(matches!(err, Error::Cancelled), "{err}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "cancellation must be prompt, not wait for the provider"
+        );
+        // The prompt is in the transcript (so the next run continues the same turn), but no
+        // assistant message was invented for the abandoned request.
+        let history = store.load("s1").unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].role, Role::User);
+    }
+
+    #[tokio::test]
+    async fn an_already_cancelled_token_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let a = Agent::new(
+            Scripted::new(vec![Message::assistant("never used")]),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            "sys".into(),
+            3,
+        );
+        let cancel = crate::cancel::Cancel::new();
+        cancel.cancel();
+        let err = a
+            .run_cancellable(Some("s1"), "go", &DenyAll, &|_| {}, &cancel)
+            .await
+            .expect_err("a cancelled token must not run");
+        assert!(matches!(err, Error::Cancelled), "{err}");
+        assert!(!store.exists("s1"), "no transcript may be created");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_tool_call_is_repaired_on_the_next_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        // First run: the model asks for `shell`, the run is cancelled before it finishes.
+        let a = Agent::new(
+            Scripted::new(vec![
+                Message::assistant_tool_calls(
+                    None,
+                    vec![ToolCall {
+                        id: "c1".into(),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: "shell".into(),
+                            arguments: r#"{"command":"sleep 30"}"#.into(),
+                        },
+                    }],
+                ),
+                Message::assistant("done"),
+            ]),
+            Arc::new(ToolRegistry::from_config(
+                &ToolsConfig {
+                    shell: Policy::Allow,
+                    shell_timeout_secs: 60,
+                    ..ToolsConfig::default()
+                },
+                dir.path().to_path_buf(),
+            )),
+            store.clone(),
+            "sys".into(),
+            3,
+        );
+        let cancel = crate::cancel::Cancel::new();
+        let canceller = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            canceller.cancel();
+        });
+        let err = a
+            .run_cancellable(Some("s1"), "go", &AllowAll, &|_| {}, &cancel)
+            .await
+            .expect_err("cancel while the tool runs");
+        assert!(matches!(err, Error::Cancelled), "{err}");
+
+        // Second run, no cancellation: the unanswered call is answered by the repair, so the
+        // history the provider sees is valid again.
+        let r = a
+            .run(Some("s1"), "go on", &AllowAll, &|_| {})
+            .await
+            .unwrap();
+        assert_eq!(r.reply, "done");
+        let history = store.load("s1").unwrap();
+        assert!(
+            history.iter().any(|m| m.role == Role::Tool
+                && m.content.as_deref() == Some("interrupted before the tool finished")),
+            "the dangling call must be answered"
+        );
     }
 }

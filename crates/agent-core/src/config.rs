@@ -198,7 +198,7 @@ impl Default for ToolsConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SessionsConfig {
     /// Defaults to `<state_dir>/sessions`.
@@ -214,6 +214,21 @@ pub struct SessionsConfig {
     /// it warns and deletes nothing. With both limits 0 it does nothing. The web dashboard
     /// never prunes.
     pub auto_prune: bool,
+    /// How long a run waits for another *process* to release the same session before it
+    /// fails. 0 = do not wait at all (fail on the first refusal).
+    pub lock_wait_secs: u64,
+}
+
+impl Default for SessionsConfig {
+    fn default() -> Self {
+        Self {
+            dir: None,
+            retention_keep_days: 0,
+            retention_keep_count: 0,
+            auto_prune: false,
+            lock_wait_secs: 30,
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -414,6 +429,9 @@ max_output_bytes = 32768
 # limits above at startup, but only deletes if at most 10 sessions would go; otherwise
 # it prints a warning and deletes nothing. Does nothing if both limits are 0.
 # auto_prune = false
+# How long a run waits for another process (the dashboard, another shell) to release the
+# same session before failing. 0 = fail immediately instead of waiting.
+# lock_wait_secs = 30
 
 [web]
 host = "127.0.0.1"

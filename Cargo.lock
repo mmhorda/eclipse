@@ -10,6 +10,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "clap",
+ "libc",
  "rustyline",
  "serde_json",
  "tempfile",
