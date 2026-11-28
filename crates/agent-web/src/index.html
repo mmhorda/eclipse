@@ -53,6 +53,7 @@
   const list = document.getElementById('sessions');
   let sessionId = null;
   let busy = false;
+  let live = null; // assistant bubble currently being filled by `delta` events
 
   function add(kind, text) {
     const el = document.createElement('div');
@@ -103,10 +104,18 @@
         }
         markActive();
         break;
-      case 'tool_call': add('tool', '→ ' + data.name + '(' + data.arguments + ')'); break;
+      case 'delta':
+        if (!live) live = add('assistant', '');
+        live.textContent += data.text;
+        log.scrollTop = log.scrollHeight;
+        break;
+      case 'tool_call': live = null; add('tool', '→ ' + data.name + '(' + data.arguments + ')'); break;
       case 'tool_result': add(data.is_error ? 'error' : 'tool', '  ' + data.output); break;
-      case 'message': add('assistant', data.text); break;
-      case 'error': add('error', data.message); break;
+      case 'message':
+        // The final text is authoritative; it replaces whatever was streamed.
+        if (live) { live.textContent = data.text; live = null; } else add('assistant', data.text);
+        break;
+      case 'error': live = null; add('error', data.message); break;
     }
   }
 
@@ -114,6 +123,7 @@
     const text = input.value.trim();
     if (!text || busy) return;
     busy = true;
+    live = null;
     input.value = '';
     input.dataset.last = text.slice(0, 50);
     add('user', text);

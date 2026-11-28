@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use clap::{Parser, Subcommand};
 use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
-use ui::{clip, format_utc, sanitize, Style};
+use ui::{format_utc, sanitize, EventPrinter, Style};
 
 #[derive(Parser)]
 #[command(
@@ -102,31 +102,6 @@ impl Approver for TtyApprover {
     }
 }
 
-fn print_event(style: Style, event: &AgentEvent) {
-    match event {
-        AgentEvent::ToolCall { name, arguments } => {
-            eprintln!(
-                "{}",
-                style.dim(&format!("→ {name}({})", clip(arguments, 100)))
-            );
-        }
-        AgentEvent::ToolResult {
-            output, is_error, ..
-        } => {
-            let line = format!("  {}", clip(output, 100));
-            eprintln!(
-                "{}",
-                if *is_error {
-                    style.red(&line)
-                } else {
-                    style.dim(&line)
-                }
-            );
-        }
-        AgentEvent::Message(_) => {}
-    }
-}
-
 async fn run_prompt(
     agent: &Agent,
     session: Option<&str>,
@@ -134,15 +109,16 @@ async fn run_prompt(
     yes: bool,
 ) -> Result<String> {
     let err_style = Style::for_stderr();
-    let sink = move |e: AgentEvent| print_event(err_style, &e);
+    let printer = EventPrinter::new(err_style);
+    let sink = |e: AgentEvent| printer.handle(&e);
     let result = if yes {
-        agent.run(session, prompt, &AllowAll, &sink).await?
+        agent.run(session, prompt, &AllowAll, &sink).await
     } else {
         let approver = TtyApprover { style: err_style };
-        agent.run(session, prompt, &approver, &sink).await?
+        agent.run(session, prompt, &approver, &sink).await
     };
-    println!("{}", sanitize(&result.reply, true));
-    Ok(result.session_id)
+    printer.finish();
+    Ok(result?.session_id)
 }
 
 async fn repl(agent: Agent, mut session: Option<String>, yes: bool) -> Result<()> {

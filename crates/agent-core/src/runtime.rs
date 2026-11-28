@@ -21,7 +21,10 @@ pub enum AgentEvent {
         output: String,
         is_error: bool,
     },
-    /// Final assistant text for this turn.
+    /// A piece of assistant text, as generated. Only sent by streaming providers; may be
+    /// followed by tool calls instead of a final [`Message`](Self::Message).
+    Delta(String),
+    /// Complete assistant text for this turn (always sent, streamed or not).
     Message(String),
 }
 
@@ -148,7 +151,11 @@ impl Agent {
             messages.push(Message::system(&self.system_prompt));
             messages.extend(history.iter().cloned());
 
-            let reply = self.provider.chat(&messages, &specs).await?;
+            let on_delta = |text: &str| on_event(AgentEvent::Delta(text.to_string()));
+            let reply = self
+                .provider
+                .chat_stream(&messages, &specs, &on_delta)
+                .await?;
             self.store.append(&session_id, &reply)?;
             history.push(reply.clone());
 
@@ -220,6 +227,52 @@ mod tests {
                 .pop()
                 .ok_or_else(|| Error::Provider("script exhausted".into()))
         }
+    }
+
+    /// Streams its reply in word-sized deltas.
+    struct Streaming;
+
+    #[async_trait]
+    impl ChatProvider for Streaming {
+        async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> Result<Message> {
+            unreachable!("runtime must use chat_stream")
+        }
+        async fn chat_stream(
+            &self,
+            _: &[Message],
+            _: &[ToolSpec],
+            on_delta: crate::stream::DeltaFn<'_>,
+        ) -> Result<Message> {
+            on_delta("one ");
+            on_delta("two");
+            Ok(Message::assistant("one two"))
+        }
+    }
+
+    #[tokio::test]
+    async fn streamed_deltas_are_forwarded_before_the_final_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Agent::new(
+            Arc::new(Streaming),
+            Arc::new(ToolRegistry::default()),
+            SessionStore::new(dir.path().join("sessions")),
+            "sys".into(),
+            3,
+        );
+        let events = Mutex::new(Vec::new());
+        let r = a
+            .run(None, "go", &DenyAll, &|e| events.lock().unwrap().push(e))
+            .await
+            .unwrap();
+        assert_eq!(r.reply, "one two");
+        assert_eq!(
+            events.into_inner().unwrap(),
+            [
+                AgentEvent::Delta("one ".into()),
+                AgentEvent::Delta("two".into()),
+                AgentEvent::Message("one two".into()),
+            ]
+        );
     }
 
     fn tool_call(id: &str, name: &str, args: &str) -> Message {

@@ -213,9 +213,9 @@ fn sse(name: &str, data: serde_json::Value) -> Event {
     Event::default().event(name).data(data.to_string())
 }
 
-/// Streams agent progress as server-sent events: `session`, then `tool_call` /
-/// `tool_result` as they happen, then `message` (or `error`), then `done`.
-/// TODO: token-level streaming; the final message currently arrives in one event.
+/// Streams agent progress as server-sent events: `session`, then `delta` (assistant text
+/// as it is generated, when the provider streams), `tool_call` / `tool_result` as they
+/// happen, then `message` (the complete text, always sent) or `error`, then `done`.
 async fn chat(
     State(st): State<Shared>,
     Json(req): Json<ChatRequest>,
@@ -278,6 +278,7 @@ async fn chat(
                 "tool_result",
                 json!({"name": name, "output": output, "is_error": is_error}),
             ),
+            Out::Event(AgentEvent::Delta(text)) => sse("delta", json!({"text": text})),
             Out::Event(AgentEvent::Message(text)) => sse("message", json!({"text": text})),
             Out::Failed(message) => sse("error", json!({"message": message})),
             Out::Done => sse("done", json!({})),
@@ -305,6 +306,25 @@ mod tests {
     impl ChatProvider for Canned {
         async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> CoreResult<Message> {
             Ok(Message::assistant("canned reply"))
+        }
+    }
+
+    struct Streaming;
+
+    #[async_trait]
+    impl ChatProvider for Streaming {
+        async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> CoreResult<Message> {
+            unreachable!()
+        }
+        async fn chat_stream(
+            &self,
+            _: &[Message],
+            _: &[ToolSpec],
+            on_delta: agent_core::stream::DeltaFn<'_>,
+        ) -> CoreResult<Message> {
+            on_delta("tok");
+            on_delta("ens");
+            Ok(Message::assistant("tokens"))
         }
     }
 
@@ -470,6 +490,40 @@ mod tests {
         let list = st.store.list().unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].messages, 2);
+    }
+
+    #[tokio::test]
+    async fn chat_emits_a_delta_event_per_chunk_before_the_final_message() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let agent = Agent::new(
+            Arc::new(Streaming),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            "sys".into(),
+            3,
+        );
+        let st = Arc::new(AppState::new(
+            Some(Arc::new(agent)),
+            store,
+            "m".into(),
+            None,
+        ));
+        let body = text(
+            router(st)
+                .oneshot(chat_req(json!({"message": "hi"})))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let at = |needle: &str| {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("missing {needle} in {body}"))
+        };
+        assert_eq!(body.matches("event: delta").count(), 2);
+        assert!(at("data: {\"text\":\"tok\"}") < at("data: {\"text\":\"ens\"}"));
+        assert!(at("event: delta") < at("event: message"));
+        assert!(body.contains("data: {\"text\":\"tokens\"}"));
     }
 
     #[tokio::test]

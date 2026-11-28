@@ -1,6 +1,8 @@
 //! Minimal terminal styling: ANSI colors, disabled when not a TTY or `NO_COLOR` is set.
 
-use std::io::IsTerminal;
+use agent_core::runtime::AgentEvent;
+use std::io::{IsTerminal, Write};
+use std::sync::Mutex;
 
 #[derive(Clone, Copy)]
 pub struct Style {
@@ -47,6 +49,90 @@ impl Style {
     }
     pub fn cyan(&self, s: &str) -> String {
         self.paint("36", s)
+    }
+}
+
+#[derive(Default)]
+struct PrintState {
+    /// Streamed text is on stdout without its trailing newline yet.
+    line_open: bool,
+    /// The current model reply was already printed as deltas.
+    streamed: bool,
+}
+
+/// Renders agent events: assistant text goes to stdout (incrementally when the
+/// provider streams), tool activity to stderr.
+pub struct EventPrinter {
+    err_style: Style,
+    state: Mutex<PrintState>,
+}
+
+impl EventPrinter {
+    pub fn new(err_style: Style) -> Self {
+        Self {
+            err_style,
+            state: Mutex::default(),
+        }
+    }
+
+    pub fn handle(&self, event: &AgentEvent) {
+        self.handle_to(event, &mut std::io::stdout(), &mut std::io::stderr());
+    }
+
+    /// Terminate a half-printed streamed line, e.g. after an error mid-reply.
+    pub fn finish(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if std::mem::take(&mut state.line_open) {
+            let mut out = std::io::stdout();
+            let _ = writeln!(out);
+            let _ = out.flush();
+        }
+    }
+
+    pub fn handle_to(&self, event: &AgentEvent, out: &mut dyn Write, err: &mut dyn Write) {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let style = self.err_style;
+        match event {
+            AgentEvent::Delta(text) => {
+                let _ = write!(out, "{}", sanitize(text, true));
+                let _ = out.flush();
+                state.line_open = true;
+                state.streamed = true;
+            }
+            AgentEvent::Message(text) => {
+                if !state.streamed {
+                    let _ = writeln!(out, "{}", sanitize(text, true));
+                } else if state.line_open {
+                    let _ = writeln!(out);
+                }
+                *state = PrintState::default();
+            }
+            AgentEvent::ToolCall { name, arguments } => {
+                if state.line_open {
+                    let _ = writeln!(out);
+                }
+                *state = PrintState::default();
+                let _ = writeln!(
+                    err,
+                    "{}",
+                    style.dim(&format!("→ {name}({})", clip(arguments, 100)))
+                );
+            }
+            AgentEvent::ToolResult {
+                output, is_error, ..
+            } => {
+                let line = format!("  {}", clip(output, 100));
+                let _ = writeln!(
+                    err,
+                    "{}",
+                    if *is_error {
+                        style.red(&line)
+                    } else {
+                        style.dim(&line)
+                    }
+                );
+            }
+        }
     }
 }
 
@@ -121,6 +207,48 @@ mod tests {
     fn clip_flattens_and_truncates() {
         assert_eq!(clip("a\n b", 10), "a b");
         assert_eq!(clip("abcdef", 3), "abc…");
+    }
+
+    fn render(events: &[AgentEvent]) -> (String, String) {
+        let printer = EventPrinter::new(Style { color: false });
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        for e in events {
+            printer.handle_to(e, &mut out, &mut err);
+        }
+        (
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    #[test]
+    fn streamed_reply_is_printed_once_with_one_newline() {
+        let (out, _) = render(&[
+            AgentEvent::Delta("Hel".into()),
+            AgentEvent::Delta("lo\x1b[2J".into()),
+            AgentEvent::Message("Hello\x1b[2J".into()),
+        ]);
+        assert_eq!(out, "Hello\\u{1b}[2J\n");
+    }
+
+    #[test]
+    fn unstreamed_reply_is_printed_from_the_final_message() {
+        let (out, err) = render(&[AgentEvent::Message("whole".into())]);
+        assert_eq!((out.as_str(), err.as_str()), ("whole\n", ""));
+    }
+
+    #[test]
+    fn streamed_preamble_is_closed_before_tool_activity() {
+        let (out, err) = render(&[
+            AgentEvent::Delta("let me look".into()),
+            AgentEvent::ToolCall {
+                name: "read_file".into(),
+                arguments: "{}".into(),
+            },
+            AgentEvent::Message("done".into()),
+        ]);
+        assert_eq!(out, "let me look\ndone\n");
+        assert!(err.contains("→ read_file({})"));
     }
 
     #[test]

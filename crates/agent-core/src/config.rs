@@ -78,6 +78,9 @@ pub struct ProviderConfig {
     pub model: String,
     pub temperature: Option<f64>,
     pub timeout_secs: u64,
+    /// Ask the endpoint for a token-by-token (SSE) reply. Endpoints that ignore the
+    /// request and answer with plain JSON still work; set `false` to never ask.
+    pub stream: bool,
 }
 
 impl Default for ProviderConfig {
@@ -89,6 +92,7 @@ impl Default for ProviderConfig {
             model: String::new(),
             temperature: None,
             timeout_secs: 120,
+            stream: true,
         }
     }
 }
@@ -102,6 +106,7 @@ impl fmt::Debug for ProviderConfig {
             .field("model", &self.model)
             .field("temperature", &self.temperature)
             .field("timeout_secs", &self.timeout_secs)
+            .field("stream", &self.stream)
             .finish()
     }
 }
@@ -298,6 +303,8 @@ model = ""
 # api_key = "..."
 # temperature = 0.7
 timeout_secs = 120
+# Stream replies token by token (falls back to a normal reply if the server cannot).
+# stream = true
 
 [agent]
 max_iterations = 10
