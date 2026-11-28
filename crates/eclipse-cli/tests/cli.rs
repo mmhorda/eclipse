@@ -2837,3 +2837,47 @@ fn slash_status_names_the_aux_route_only_when_one_is_set() {
     let without = status(false);
     assert!(!without.contains("summary"), "{without}");
 }
+
+/// A child session made the way `delegate` makes one, newer than everything else in the store.
+fn seed_subagent(home: &std::path::Path, id: &str, parent: &str, route: &str) {
+    let store =
+        eclipse_core::session::SessionStore::new(home.join(".local/state/eclipse/sessions"));
+    store.begin_subagent(id, parent, route).unwrap();
+    store
+        .append(id, &eclipse_core::message::Message::user("CHILD-JOB"))
+        .unwrap();
+}
+
+#[test]
+fn sessions_list_shows_a_subagent_session_and_whose_it_is() {
+    let home = tempfile::tempdir().unwrap();
+    seed_session(home.path(), "parent1");
+    seed_subagent(home.path(), "child1", "parent1", "big");
+    let list = stdout(&run(home.path(), &["sessions", "list"]));
+    let child = list.lines().find(|l| l.contains("child1")).expect(&list);
+    assert!(
+        child.contains("[subagent of parent1 \u{b7} big]") && child.contains("CHILD-JOB"),
+        "{list}"
+    );
+    let parent = list.lines().find(|l| l.contains("parent1  ")).expect(&list);
+    assert!(!parent.contains("subagent"), "{list}");
+}
+
+#[test]
+fn continue_skips_a_subagent_session_even_when_it_is_the_newest() {
+    let home = tempfile::tempdir().unwrap();
+    seed_session(home.path(), "parent1");
+    seed_subagent(home.path(), "child1", "parent1", "big");
+    let (base, server) = serve_capturing("ok");
+    write_config(
+        home.path(),
+        &format!("[provider]\nbase_url = \"{base}\"\nmodel = \"m\"\n"),
+    );
+    let out = run(home.path(), &["--continue", "run", "next"]);
+    assert!(out.status.success(), "{out:?}");
+    let sent = server.join().unwrap();
+    assert!(
+        sent.contains("what is in a.txt?") && !sent.contains("CHILD-JOB"),
+        "--continue went to the conversation, not the child:\n{sent}"
+    );
+}

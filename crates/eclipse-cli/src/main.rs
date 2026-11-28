@@ -941,12 +941,16 @@ fn config_target(cli: &Cli) -> Result<PathBuf> {
 
 /// The session `--continue` should reopen: the most recently touched one for this profile.
 ///
+/// A subagent's session is never it: the child of the last run is newer than the conversation
+/// that started it, and continuing it would put the user inside a job they never typed.
+///
 /// Deliberately *not* workspace-scoped: the store does not record which workspace a session was
 /// used in, and guessing from the preview would be worse than saying so. One workspace, one
 /// history — until a `workspace` column exists.
 fn newest_session(cfg: &Config) -> Result<String> {
     let store = SessionStore::new(cfg.sessions_dir(&process_env)?);
     let mut sessions = store.list()?;
+    sessions.retain(|s| s.subagent().is_none());
     if sessions.is_empty() {
         anyhow::bail!("no sessions to continue yet — send a message first, or drop --continue");
     }
@@ -1307,8 +1311,21 @@ async fn real_main() -> Result<()> {
                         println!("no sessions in {}", store.dir().display());
                     }
                     for s in list {
+                        // A child is listed, and says whose it is: it is not a conversation.
+                        let origin = s
+                            .subagent()
+                            .map(|o| {
+                                format!(
+                                    "{} ",
+                                    style.amber(&format!(
+                                        "[subagent of {} \u{b7} {}]",
+                                        o.parent, o.route
+                                    ))
+                                )
+                            })
+                            .unwrap_or_default();
                         println!(
-                            "{}  {}  {:>3} msgs  {}",
+                            "{}  {}  {:>3} msgs  {origin}{}",
                             style.cyan(&s.id),
                             style.dim(&format_utc(s.updated_ms)),
                             s.messages,

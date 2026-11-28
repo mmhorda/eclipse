@@ -38,9 +38,39 @@ pub struct SessionInfo {
     pub preview: String,
     /// Name set with `rename`, if any.
     pub title: Option<String>,
+    /// Where the session came from: `native`, `jsonl` (imported) or `subagent:<parent>:<route>`.
+    pub origin: String,
 }
 
+/// What a subagent session says about itself: the session whose run started it and the route
+/// it ran on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubagentOrigin<'a> {
+    pub parent: &'a str,
+    pub route: &'a str,
+}
+
+/// The prefix of a subagent session's `origin`. Ids contain no `:`, so the parent ends at the
+/// first one after it; a route name may contain anything and is last.
+const SUBAGENT_ORIGIN: &str = "subagent:";
+
 impl SessionInfo {
+    /// Set when the session is a child that a `delegate` call ran, not a conversation.
+    pub fn subagent(&self) -> Option<SubagentOrigin<'_>> {
+        let rest = self.origin.strip_prefix(SUBAGENT_ORIGIN)?;
+        let (parent, route) = rest.split_once(':')?;
+        Some(SubagentOrigin { parent, route })
+    }
+
+    /// [`label`](Self::label), with `[subagent · route]` in front of a child's, for the
+    /// places that list sessions beside conversations and have no room for the parent's id.
+    pub fn tagged_label(&self) -> String {
+        match self.subagent() {
+            Some(o) => format!("[subagent \u{b7} {}] {}", o.route, self.label()),
+            None => self.label().to_string(),
+        }
+    }
+
     /// What to call the session in listings: its title, else the preview, else the id.
     pub fn label(&self) -> &str {
         match (&self.title, self.preview.is_empty()) {
@@ -389,6 +419,26 @@ impl SessionStore {
         })
     }
 
+    /// Create the session row for a subagent, marked with where it came from, before it has a
+    /// message. The origin is what `sessions list` shows and what `--continue` skips; the
+    /// transcript of the parent never mentions the child. A row that already exists is left
+    /// as it is.
+    pub fn begin_subagent(&self, id: &str, parent: &str, route: &str) -> Result<()> {
+        validate_id(id)?;
+        validate_id(parent)?;
+        let now = now_ms() as i64;
+        let origin = format!("{SUBAGENT_ORIGIN}{parent}:{route}");
+        self.with_db(|db| {
+            db.conn.execute(
+                "INSERT INTO sessions (id, created_ms, updated_ms, title, preview, messages, origin)
+                 VALUES (?1, ?2, ?2, NULL, NULL, 0, ?3)
+                 ON CONFLICT(id) DO NOTHING",
+                params![id, now, origin],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Load all records in order. A row whose stored body cannot be parsed is an error
     /// naming the session and the record, because silently dropping a message would make
     /// the transcript lie.
@@ -669,7 +719,7 @@ impl SessionStore {
     pub fn list(&self) -> Result<Vec<SessionInfo>> {
         self.with_db(|db| {
             let mut stmt = db.conn.prepare(
-                "SELECT id, title, preview, messages, updated_ms FROM sessions
+                "SELECT id, title, preview, messages, updated_ms, origin FROM sessions
                  ORDER BY updated_ms DESC, id DESC",
             )?;
             let rows = stmt.query_map([], |r| {
@@ -681,6 +731,7 @@ impl SessionStore {
                     preview: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
                     messages: messages.max(0) as usize,
                     updated_ms: updated.max(0) as u64,
+                    origin: r.get(5)?,
                 })
             })?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -1987,5 +2038,39 @@ mod tests {
         assert_eq!(hits[0].seq, 2, "the tool result is the third message");
         assert_eq!(hits[0].role, "tool");
         assert!(hits[0].at_ms > 0);
+    }
+
+    #[test]
+    fn a_subagent_session_says_where_it_came_from_and_a_native_one_does_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let parent = store.new_id();
+        let child = store.new_id();
+        store.append(&parent, &Message::user("big job")).unwrap();
+        store.begin_subagent(&child, &parent, "big:v2").unwrap();
+        store.append(&child, &Message::user("sub job")).unwrap();
+
+        let list = store.list().unwrap();
+        let find = |id: &str| list.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(find(&parent).origin, "native");
+        assert!(find(&parent).subagent().is_none());
+        let origin = find(&child).subagent().unwrap();
+        assert_eq!((origin.parent, origin.route), (parent.as_str(), "big:v2"));
+        assert_eq!(
+            find(&child).preview,
+            "sub job",
+            "the first message still names it"
+        );
+    }
+
+    #[test]
+    fn beginning_a_subagent_twice_keeps_the_first_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        store.begin_subagent("c1", "p1", "big").unwrap();
+        store.begin_subagent("c1", "p2", "other").unwrap();
+        let info = store.list().unwrap().remove(0);
+        assert_eq!(info.subagent().unwrap().parent, "p1");
+        assert!(store.begin_subagent("c2", "../p", "big").is_err());
     }
 }

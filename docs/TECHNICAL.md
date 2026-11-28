@@ -873,6 +873,15 @@ directory outside the workspace `write_file` may write.
 | `memory(session_id PK, body)` | the model-written summary, one per session, cascaded with it |
 | `messages_fts(session_id, seq, content)` | a plain FTS5 table for search; message rows stay the source of truth |
 
+- **`origin` says what made the row**: `native` (a conversation), `jsonl` (imported from a
+  legacy file) or `subagent:<parent id>:<route>` (the session a `delegate` call ran its child
+  in; see [Subagents](#subagents-the-delegate-tool)). `SessionStore::begin_subagent` creates the
+  row with that origin before the child's first message, so the mark survives `append`'s
+  `ON CONFLICT DO NOTHING`. `SessionInfo::subagent()` parses it; `sessions list`, the
+  dashboard's list and the TUI picker show it, and `--continue` skips it: the child of the last
+  run is newer than the conversation, and reopening it would be reopening a job the user never
+  typed. It stays an ordinary row otherwise: `sessions show`, `export`, `search`, `delete` and
+  retention treat it as any session, so `keep_count` counts children too.
 - **Why a database rather than one file per session**: listing, searching, titles and
   pruning are index problems. Walking files meant reading every transcript to render a
   list, and sidecar files that could be orphaned by a rename or a delete.

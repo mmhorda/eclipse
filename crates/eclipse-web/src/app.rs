@@ -455,11 +455,10 @@ async fn index(State(st): State<Shared>) -> Html<String> {
         .unwrap_or_default()
         .into_iter()
         .map(|s| {
-            let label = s.label();
             format!(
                 "<li data-id=\"{}\">{}</li>",
                 escape_html(&s.id),
-                escape_html(label)
+                escape_html(&s.tagged_label())
             )
         })
         .collect::<String>();
@@ -490,7 +489,11 @@ async fn list_sessions(State(st): State<Shared>) -> Response {
         Ok(list) => Json(
             list.into_iter()
                 .map(|s| {
-                    json!({"id": s.id, "messages": s.messages, "updated_ms": s.updated_ms, "preview": s.preview, "title": s.title})
+                    json!({
+                        "id": s.id, "messages": s.messages, "updated_ms": s.updated_ms,
+                        "preview": s.preview, "title": s.title,
+                        "subagent": s.subagent().map(|o| json!({"parent": o.parent, "route": o.route})),
+                    })
                 })
                 .collect::<Vec<_>>(),
         )

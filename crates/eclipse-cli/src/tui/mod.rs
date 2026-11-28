@@ -336,12 +336,20 @@ fn ask_sessions(l: &Loop, app: &mut App) {
             .map(|infos| {
                 infos
                     .into_iter()
-                    .map(|s| app::Picked {
-                        id: s.id,
-                        title: s.title,
-                        ago: app::ago(s.updated_ms),
-                        messages: s.messages,
-                        preview: s.preview,
+                    .map(|s| {
+                        // A child shows what it is; the title still wins when there is one.
+                        let preview = if s.subagent().is_some() {
+                            s.tagged_label()
+                        } else {
+                            s.preview
+                        };
+                        app::Picked {
+                            id: s.id,
+                            title: s.title,
+                            ago: app::ago(s.updated_ms),
+                            messages: s.messages,
+                            preview,
+                        }
                     })
                     .collect::<Vec<_>>()
             })
