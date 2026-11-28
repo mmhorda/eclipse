@@ -740,3 +740,68 @@ async fn an_agent_built_from_a_config_carries_the_delegate_tool() {
     let fx = Fixture::new(&toml, &[]);
     assert!(fx.agent().tool_names().contains(&"delegate".to_string()));
 }
+
+#[tokio::test]
+async fn choosing_a_route_changes_which_endpoint_the_next_run_asks() {
+    // Two servers, each with its own model, so "which endpoint" is answerable from the request.
+    let (base_a, seen_a) = serve_recording(OK_BODY).await;
+    let (base_b, seen_b) = serve_recording(OK_BODY).await;
+    let toml = format!(
+        "[provider]\nfallback = [\"a\", \"b\"]\n{}{}",
+        route("a", &base_a),
+        route("b", &base_b)
+    );
+    let fx = Fixture::new(&toml, &[]);
+    let agent = fx.agent();
+
+    assert_eq!(
+        agent.model().as_deref(),
+        Some("a-model"),
+        "the first route to start"
+    );
+
+    agent.set_route(Some("b")).expect("b is a route");
+    // A model is a name one endpoint serves; the one chosen for the old route goes with it.
+    assert_eq!(
+        agent.model().as_deref(),
+        Some("b-model"),
+        "the selected route's own model"
+    );
+    agent.run(None, "hi", &AllowAll, &|_| {}).await.unwrap();
+    assert_eq!(seen_b.lock().unwrap().len(), 1, "asked b");
+    assert!(seen_a.lock().unwrap().is_empty(), "did not ask a first");
+
+    // The chosen route leads, and the rest of the chain is still behind it.
+    let infos = agent.route_infos();
+    assert_eq!(infos[0].name, "b");
+    assert_eq!(infos[0].model, "b-model");
+
+    agent.set_route(None).expect("clearing is not an error");
+    assert_eq!(
+        agent.model().as_deref(),
+        Some("a-model"),
+        "back to the first route"
+    );
+}
+
+#[test]
+fn a_route_that_is_not_in_the_chain_is_refused_with_the_ones_that_are() {
+    let toml = format!(
+        "[provider]\nfallback = [\"fast\", \"cheap\"]\n{}{}",
+        route("fast", &dead()),
+        route("cheap", &dead())
+    );
+    let fx = Fixture::new(&toml, &[]);
+    let agent = fx.agent();
+    let err = agent.set_route(Some("fasr")).unwrap_err().to_string();
+    assert!(err.contains("no route `fasr`"), "{err}");
+    assert!(
+        err.contains("fast, cheap"),
+        "names the ones that exist: {err}"
+    );
+    // Refused means unchanged, not half-applied.
+    assert_eq!(
+        agent.route_infos().first().map(|r| r.name.as_str()),
+        Some("fast")
+    );
+}

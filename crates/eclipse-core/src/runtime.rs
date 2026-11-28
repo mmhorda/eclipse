@@ -147,6 +147,10 @@ pub struct Agent {
     /// Shared with the `delegate` tool, so a child sent to the selected route uses the model
     /// the user switched to as well.
     model_override: Arc<Mutex<Option<String>>>,
+    /// A route chosen at runtime, by `/model`'s provider step: the next run starts from it and
+    /// the rest of the chain follows in configured order. `None` means the first route, which is
+    /// what a chain is without anyone choosing.
+    route_override: Arc<Mutex<Option<String>>>,
     /// The provider for auxiliary work the agent does on its own behalf — the summary of
     /// trimmed turns today. A separate slot rather than a second `Agent`, because an aux task
     /// is one request with its own model, not a run: it has no tools, no session and no
@@ -406,6 +410,7 @@ impl Agent {
             routes: Vec::new(),
             chain_source: crate::config::ChainSource::Default,
             model_override: Arc::default(),
+            route_override: Arc::default(),
             aux: Arc::clone(&provider),
             aux_name: None,
             delegate_name: None,
@@ -575,10 +580,15 @@ impl Agent {
                 .map(|c| info(crate::config::DEFAULT_ROUTE, c, true))
                 .collect();
         }
-        self.routes
-            .iter()
-            .enumerate()
-            .map(|(i, r)| info(&r.name, &r.config, i == 0))
+        // Chosen route first, then the rest in configured order: the same order a run tries
+        // them in, so the list cannot disagree with what the next run does.
+        let chosen = self.selected_index();
+        (0..self.routes.len())
+            .map(|k| {
+                let i = (chosen + k) % self.routes.len();
+                let r = &self.routes[i];
+                info(&r.name, &r.config, i == chosen)
+            })
             .collect()
     }
 
@@ -634,12 +644,81 @@ impl Agent {
         &self.aux
     }
 
-    /// The model this agent will use next, override or configuration.
+    /// The model this agent will use next: the one chosen at runtime, else the one the selected
+    /// route is configured with.
     pub fn model(&self) -> Option<String> {
         if let Some(model) = self.model_override.lock().ok().and_then(|m| m.clone()) {
             return Some(model);
         }
-        self.provider_cfg.as_ref().map(|c| c.model.clone())
+        self.effective_cfg().map(|c| c.model.clone())
+    }
+
+    /// Which route a run starts from: the one `/model` chose, or the first.
+    fn selected_index(&self) -> usize {
+        self.route_override
+            .lock()
+            .ok()
+            .and_then(|name| {
+                name.as_ref()
+                    .and_then(|n| self.routes.iter().position(|r| &r.name == n))
+            })
+            .unwrap_or(0)
+    }
+
+    /// The settings of the route a run will start from. `provider_cfg` when no chain is in use,
+    /// which is every agent that has one provider.
+    fn effective_cfg(&self) -> Option<crate::config::ProviderConfig> {
+        match self.routes.get(self.selected_index()) {
+            Some(route) => Some(route.config.clone()),
+            None => self.provider_cfg.clone(),
+        }
+    }
+
+    /// Choose the route the next runs start from, by name. `None` goes back to the first.
+    ///
+    /// The model chosen for the previous route is cleared with it: a model is a name one endpoint
+    /// serves, and carrying it to another endpoint is how a run fails with a 404 halfway through.
+    /// The name is checked here, where the person is, so a typo does not wait for a turn to fail.
+    pub fn set_route(&self, name: Option<&str>) -> Result<()> {
+        if let Some(name) = name {
+            if !self.routes.iter().any(|r| r.name == name) {
+                let known: Vec<&str> = self.routes.iter().map(|r| r.name.as_str()).collect();
+                return Err(Error::Config(if known.is_empty() {
+                    format!("no route `{name}`: this agent has no route chain")
+                } else {
+                    format!("no route `{name}`; configured: {}", known.join(", "))
+                }));
+            }
+            if let Ok(mut slot) = self.model_override.lock() {
+                *slot = None;
+            }
+        }
+        if let Ok(mut slot) = self.route_override.lock() {
+            *slot = name.map(str::to_string);
+        }
+        Ok(())
+    }
+
+    /// What the endpoint behind `route` says it serves, or the selected one when `None`. This is
+    /// the provider step of `/model`: choosing where to look comes before choosing what.
+    pub async fn list_models_for(&self, route: Option<&str>) -> Result<Vec<String>> {
+        let cfg = match route {
+            Some(name) => self
+                .routes
+                .iter()
+                .find(|r| r.name == name)
+                .map(|r| r.config.clone())
+                .ok_or_else(|| Error::Config(format!("no route `{name}`")))?,
+            None => self.effective_cfg().ok_or_else(|| {
+                Error::Config("this agent was not built from a provider configuration".into())
+            })?,
+        };
+        crate::provider::list_models(
+            &cfg.base_url,
+            cfg.api_key.as_deref(),
+            std::time::Duration::from_secs(4),
+        )
+        .await
     }
 
     /// Use `model` from the next run on, leaving the configuration file alone. `None` clears
@@ -651,13 +730,13 @@ impl Agent {
     /// provider it started with.
     pub fn set_model(&self, model: Option<String>) -> Result<()> {
         if let Some(name) = &model {
-            let Some(cfg) = &self.provider_cfg else {
+            let Some(cfg) = self.effective_cfg() else {
                 return Err(Error::Config(format!(
                     "cannot switch to `{name}`: this agent was not built from a provider \
                      configuration"
                 )));
             };
-            let mut cfg = cfg.clone();
+            let mut cfg = cfg;
             cfg.model = name.clone();
             // Build it once to prove the name is acceptable; the result is dropped and the run
             // will build its own.
@@ -673,17 +752,7 @@ impl Agent {
     /// an error when it cannot be reached, because "no models" and "wrong address" are
     /// different problems and deserve different words.
     pub async fn list_models(&self) -> Result<Vec<String>> {
-        let Some(cfg) = &self.provider_cfg else {
-            return Err(Error::Config(
-                "this agent was not built from a provider configuration".into(),
-            ));
-        };
-        crate::provider::list_models(
-            &cfg.base_url,
-            cfg.api_key.as_deref(),
-            std::time::Duration::from_secs(4),
-        )
-        .await
+        self.list_models_for(None).await
     }
 
     /// The provider for the next run: the override applied to the stored configuration, or the
@@ -691,20 +760,26 @@ impl Agent {
     /// chain is in use. Fresh per run, because the router's state is the run's record of which
     /// routes have already failed.
     fn provider_for_run(&self) -> Result<RunProvider> {
+        let chosen = self.selected_index();
         let first = match (
             self.model_override.lock().ok().and_then(|m| m.clone()),
-            &self.provider_cfg,
+            self.effective_cfg(),
         ) {
             (Some(model), Some(cfg)) => {
-                let mut cfg = cfg.clone();
+                let mut cfg = cfg;
                 cfg.model = model;
                 let provider: Arc<dyn ChatProvider> = Arc::new(
                     OpenAiProvider::with_profiles(&cfg, &self.plugins.provider_profiles())
-                        .map_err(|e| self.name_route(0, e))?,
+                        .map_err(|e| self.name_route(chosen, e))?,
                 );
                 provider
             }
-            _ => Arc::clone(&self.provider),
+            // No model chosen: the provider as it was built — the agent's own for the first
+            // route, that route's for any other.
+            _ => match self.routes.get(chosen) {
+                Some(route) => Arc::clone(&route.provider),
+                None => Arc::clone(&self.provider),
+            },
         };
         if self.routes.is_empty() {
             return Ok(RunProvider {
@@ -712,17 +787,21 @@ impl Agent {
                 router: None,
             });
         }
-        let entries = self
-            .routes
-            .iter()
-            .enumerate()
-            .map(|(i, r)| crate::router::RouterEntry {
-                name: r.name.clone(),
-                provider: if i == 0 {
-                    Arc::clone(&first)
-                } else {
-                    Arc::clone(&r.provider)
-                },
+        // The chosen route first, the rest of the chain behind it in configured order: a chain
+        // is a list of places to try, and choosing one says where to try first, not that the
+        // others stopped existing.
+        let entries = (0..self.routes.len())
+            .map(|k| {
+                let i = (chosen + k) % self.routes.len();
+                let r = &self.routes[i];
+                crate::router::RouterEntry {
+                    name: r.name.clone(),
+                    provider: if i == chosen {
+                        Arc::clone(&first)
+                    } else {
+                        Arc::clone(&r.provider)
+                    },
+                }
             })
             .collect();
         let router = Arc::new(crate::router::Router::new(entries)?);

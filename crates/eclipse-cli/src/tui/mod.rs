@@ -41,8 +41,9 @@ pub enum UiEvent {
         summary: String,
         reply: tokio::sync::oneshot::Sender<Choice>,
     },
-    /// What the endpoint says it serves, and what went wrong if it said nothing.
-    Models(Result<Vec<String>, String>),
+    /// What the endpoint behind `route` says it serves, and what went wrong if it said nothing.
+    /// The route travels with the answer so the list can be attributed to the place it came from.
+    Models(Option<String>, Result<Vec<String>, String>),
     /// The stored sessions, for `/resume`.
     Sessions(Result<Vec<app::Picked>, String>),
     /// A session that has been read back: its id, its transcript, and whether it was cut off
@@ -240,8 +241,8 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 app.approval = Some(Approval::new(tool, summary, reply));
                 redraw = true;
             }
-            Ok(UiEvent::Models(Ok(models))) => {
-                app.set_models(models);
+            Ok(UiEvent::Models(route, Ok(models))) => {
+                app.set_models_from(route, models);
                 redraw = true;
             }
             Ok(UiEvent::Sessions(Ok(items))) => {
@@ -263,8 +264,14 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 );
                 redraw = true;
             }
-            Ok(UiEvent::Models(Err(why))) => {
-                app.note(NoteKind::Warn, format!("could not list models: {why}"));
+            Ok(UiEvent::Models(route, Err(why))) => {
+                app.note(
+                    NoteKind::Warn,
+                    match &route {
+                        Some(name) => format!("could not list models from `{name}`: {why}"),
+                        None => format!("could not list models: {why}"),
+                    },
+                );
                 redraw = true;
             }
             Ok(UiEvent::Paste(text)) => {
@@ -303,8 +310,11 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                             let _ = tx.send(UiEvent::Resumed(loaded));
                         });
                     }
-                    Action::PickModel(name) => {
-                        apply_model(&l, &mut app, name, &mut model);
+                    Action::PickModel(name, route) => {
+                        apply_model(&l, &mut app, name, route.as_deref(), &mut model);
+                    }
+                    Action::PickProvider(route) => {
+                        ask_models_from(&l, &mut app, Some(route));
                     }
                     Action::Command(cmd) => {
                         match command(&mut app, &cmd, &mut running_cancel) {
@@ -391,18 +401,38 @@ fn ask_sessions(l: &Loop, app: &mut App) {
 
 /// Use `name` from the next turn on. One implementation for the menu and for typing it, so the
 /// two cannot disagree about what a switch does or what it says.
-fn apply_model(l: &Loop, app: &mut App, name: String, model: &mut String) {
+fn apply_model(l: &Loop, app: &mut App, name: String, route: Option<&str>, model: &mut String) {
+    // The route first: setting the model before the route would validate the name against the
+    // endpoint that is about to be left.
+    if let Some(route) = route {
+        if let Err(e) = l.agent.set_route(Some(route)) {
+            app.note(NoteKind::Warn, format!("{e:#}"));
+            return;
+        }
+    }
     if name == *model {
-        app.note(NoteKind::Info, format!("model: {name} — already in use"));
+        // The route may still have changed, which is a real change even when the model name is
+        // the same one the old endpoint served.
+        app.note(
+            NoteKind::Info,
+            match route {
+                Some(route) => format!("provider: {route}, model: {name} — already in use"),
+                None => format!("model: {name} — already in use"),
+            },
+        );
         return;
     }
     match l.agent.set_model(Some(name.clone())) {
         Ok(()) => {
             *model = name.clone();
             app.set_model_name(&name);
+            let where_ = match route {
+                Some(route) => format!("provider: {route}, model: {name}"),
+                None => format!("model: {name}"),
+            };
             app.note(
                 NoteKind::Info,
-                format!("model: {name} — this session only; `[provider] model` is unchanged"),
+                format!("{where_} — this session only; the configuration file is unchanged"),
             );
         }
         Err(e) => app.note(NoteKind::Warn, format!("{e:#}")),
@@ -412,16 +442,18 @@ fn apply_model(l: &Loop, app: &mut App, name: String, model: &mut String) {
 /// `/model` and `/model <n|name>`: ask the endpoint, or switch to what it already told us.
 fn ask_models(l: &Loop, app: &mut App, arg: &str, model: &mut String) {
     if arg.is_empty() {
-        app.note(
-            NoteKind::Info,
-            "asking the endpoint which models it serves…",
-        );
-        let agent = Arc::clone(&l.agent);
-        let tx = l.tx.clone();
-        l.handle.spawn(async move {
-            let listed = agent.list_models().await.map_err(|e| format!("{e:#}"));
-            let _ = tx.send(UiEvent::Models(listed));
-        });
+        // Which endpoint to ask is only a question when the configuration has more than one. With
+        // one, the old single-step `/model` is the whole answer.
+        let routes = l.agent.route_infos();
+        if routes.len() > 1 {
+            let current = routes
+                .iter()
+                .find(|r| r.model == *model)
+                .map(|r| r.name.clone());
+            app.open_providers(&routes, current.as_deref());
+            return;
+        }
+        ask_models_from(l, app, None);
         return;
     }
     let Some(name) = app.resolve_model(arg) else {
@@ -434,7 +466,27 @@ fn ask_models(l: &Loop, app: &mut App, arg: &str, model: &mut String) {
         );
         return;
     };
-    apply_model(l, app, name, model);
+    apply_model(l, app, name, None, model);
+}
+
+/// Ask one route what it serves, or the selected one when `route` is `None`.
+fn ask_models_from(l: &Loop, app: &mut App, route: Option<String>) {
+    app.note(
+        NoteKind::Info,
+        match &route {
+            Some(name) => format!("asking `{name}` which models it serves…"),
+            None => "asking the endpoint which models it serves…".to_string(),
+        },
+    );
+    let agent = Arc::clone(&l.agent);
+    let tx = l.tx.clone();
+    l.handle.spawn(async move {
+        let listed = agent
+            .list_models_for(route.as_deref())
+            .await
+            .map_err(|e| format!("{e:#}"));
+        let _ = tx.send(UiEvent::Models(route, listed));
+    });
 }
 
 /// The reader thread: terminal events in, [`UiEvent`] out. Ends when the loop is gone.
@@ -544,9 +596,18 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                     Some((app::PickerKind::Sessions, item)) => Action::Resume(item.id),
                     // The list closes here; switching the model is the loop's job, because it
                     // holds the agent.
-                    Some((app::PickerKind::Model, item)) => {
+                    // Step one: the route names the next list, so the menu closes and a request
+                    // goes out for what that endpoint serves.
+                    Some((app::PickerKind::Provider, item)) => {
                         app.picker = None;
-                        Action::PickModel(item.id)
+                        Action::PickProvider(item.id)
+                    }
+                    Some((app::PickerKind::Model, item)) => {
+                        // The route the list came from travels with the choice: `None` when there
+                        // was only one to ask.
+                        let route = app.picker.as_ref().and_then(|p| p.route.clone());
+                        app.picker = None;
+                        Action::PickModel(item.id, route)
                     }
                     None => Action::None,
                 };
@@ -1342,7 +1403,7 @@ mod tests {
     #[test]
     fn the_model_menu_switches_with_the_arrow_keys_and_closes_on_escape() {
         let mut a = app();
-        a.set_models(vec!["alpha".into(), "beta".into(), "gamma".into()]);
+        a.set_models_from(None, vec!["alpha".into(), "beta".into(), "gamma".into()]);
         assert!(
             a.picker.is_some(),
             "an arrowless listing would be the old behaviour"
@@ -1350,13 +1411,19 @@ mod tests {
         // `act` is the key path the terminal actually takes, not a helper that mimics it.
         act(&mut a, key(KeyCode::Down));
         match act(&mut a, key(KeyCode::Enter)) {
-            Action::PickModel(name) => assert_eq!(name, "beta"),
+            Action::PickModel(name, route) => {
+                assert_eq!(name, "beta");
+                assert_eq!(
+                    route, None,
+                    "one route: the model step is the whole of /model"
+                );
+            }
             other => panic!("enter on a model must pick it, got {other:?}"),
         }
         assert!(a.picker.is_none(), "the list closes on a choice");
 
         let mut a = app();
-        a.set_models(vec!["alpha".into(), "beta".into()]);
+        a.set_models_from(None, vec!["alpha".into(), "beta".into()]);
         act(&mut a, key(KeyCode::Down));
         act(&mut a, key(KeyCode::Esc));
         assert!(a.picker.is_none(), "escape closes without choosing");
@@ -1364,15 +1431,76 @@ mod tests {
 
         // An empty answer is not an empty menu: it says so and shows no list.
         let mut a = app();
-        a.set_models(vec![]);
+        a.set_models_from(None, vec![]);
         assert!(a.picker.is_none());
+    }
+
+    #[test]
+    fn the_provider_step_comes_first_and_the_route_travels_with_the_model() {
+        let routes = vec![
+            eclipse_core::router::RouteInfo {
+                name: "local".into(),
+                model: "inkling-2-mini".into(),
+                endpoint: "127.0.0.1:18045/v1".into(),
+            },
+            eclipse_core::router::RouteInfo {
+                name: "cloud".into(),
+                model: "big".into(),
+                endpoint: "ollama.example:443/v1".into(),
+            },
+        ];
+        let mut a = app();
+        a.open_providers(&routes, Some("local"));
+        let picker = a.picker.as_ref().expect("a menu, not a printed list");
+        assert_eq!(picker.kind, app::PickerKind::Provider);
+        assert_eq!(
+            picker.cursor_name(),
+            Some("local"),
+            "the cursor starts where you are"
+        );
+        assert_eq!(
+            picker.items[1].preview, "ollama.example:443/v1",
+            "the endpoint is the detail line: two routes can be the same box"
+        );
+
+        // Down, Enter: that is a request for the second endpoint's models, not a choice yet.
+        act(&mut a, key(KeyCode::Down));
+        match act(&mut a, key(KeyCode::Enter)) {
+            Action::PickProvider(name) => assert_eq!(name, "cloud"),
+            other => panic!("enter on a provider must ask it, got {other:?}"),
+        }
+        assert!(
+            a.picker.is_none(),
+            "asking is not choosing: the menu closes"
+        );
+
+        // The answer opens the model list, remembering whose answer it was.
+        a.set_models_from(Some("cloud".into()), vec!["big".into(), "small".into()]);
+        let picker = a.picker.as_ref().expect("the model list");
+        assert_eq!(picker.kind, app::PickerKind::Model);
+        assert_eq!(picker.route.as_deref(), Some("cloud"));
+        match act(&mut a, key(KeyCode::Enter)) {
+            Action::PickModel(name, route) => {
+                assert_eq!(name, "big");
+                assert_eq!(
+                    route.as_deref(),
+                    Some("cloud"),
+                    "the model is set on that route"
+                );
+            }
+            other => panic!("enter on a model must pick it, got {other:?}"),
+        }
+        // `/model 2` still resolves against the list that was just shown.
+        let mut b = app();
+        b.set_models_from(Some("cloud".into()), vec!["big".into(), "small".into()]);
+        assert_eq!(b.resolve_model("2").as_deref(), Some("small"));
     }
 
     #[test]
     fn typing_a_number_still_picks_from_the_last_list() {
         // `/model 2` is kept for a name that is hard to type; the menu did not remove it.
         let mut a = app();
-        a.set_models(vec!["alpha".into(), "beta".into()]);
+        a.set_models_from(None, vec!["alpha".into(), "beta".into()]);
         assert_eq!(a.resolve_model("2").as_deref(), Some("beta"));
         assert_eq!(a.resolve_model("beta").as_deref(), Some("beta"));
         assert_eq!(a.resolve_model("9"), None);

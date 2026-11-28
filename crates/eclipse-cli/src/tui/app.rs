@@ -109,7 +109,10 @@ pub enum Action {
     /// A slash command the loop handles; carries the command word.
     Command(String),
     /// Use this model from the next turn on, for this session only.
-    PickModel(String),
+    /// `/model`: the chosen model, and the route its list came from (`None` for a lone route).
+    PickModel(String, Option<String>),
+    /// `/model` step one: ask this route what it serves.
+    PickProvider(String),
 }
 
 #[derive(Debug, Default)]
@@ -378,7 +381,9 @@ pub enum PickerKind {
     /// `/resume`: a stored session.
     #[default]
     Sessions,
-    /// `/model`: a model this endpoint serves.
+    /// `/model`, first step: which route to ask, when the configuration has more than one.
+    Provider,
+    /// `/model`, second step: a model the chosen endpoint serves.
     Model,
 }
 
@@ -391,6 +396,9 @@ pub struct Picker {
     pub title: &'static str,
     pub items: Vec<Picked>,
     pub cursor: usize,
+    /// `/model`'s first step, carried into the second: which route the list of models came from.
+    /// `None` when there was only one route to ask, so the two steps collapse into the old one.
+    pub route: Option<String>,
 }
 
 impl Picker {
@@ -405,6 +413,12 @@ impl Picker {
 
     pub fn current(&self) -> Option<&Picked> {
         self.items.get(self.cursor)
+    }
+
+    /// The name under the cursor, for tests that care which row a key landed on.
+    #[cfg(test)]
+    pub fn cursor_name(&self) -> Option<&str> {
+        self.current().map(|p| p.id.as_str())
     }
 }
 
@@ -479,13 +493,16 @@ impl App {
             title: "session",
             items,
             cursor: 0,
+            route: None,
         });
     }
 
     /// `/model`: put the endpoint's list up as a menu, with the one in use marked and the cursor
     /// on it. A list you have to read and then type from is the thing this replaces — the number
     /// it prints is worth keeping only where there are no arrow keys.
-    pub fn open_models(&mut self, models: Vec<String>) {
+    /// The same list, remembering which route it came from: the model is then set on that route
+    /// rather than on whichever one the run would have used.
+    pub fn open_models_from(&mut self, route: Option<String>, models: Vec<String>) {
         if models.is_empty() {
             self.note(
                 NoteKind::Warn,
@@ -517,6 +534,44 @@ impl App {
             title: "model",
             items,
             cursor,
+            route,
+        });
+    }
+
+    /// `/model`'s first step: which route to ask. Only shown when there is more than one, because
+    /// a menu with a single row is a question with one answer.
+    ///
+    /// The row's detail line is the endpoint, which is the thing that actually differs between
+    /// two routes called `cheap` and `fast` when both point at the same box.
+    pub fn open_providers(
+        &mut self,
+        routes: &[eclipse_core::router::RouteInfo],
+        current: Option<&str>,
+    ) {
+        let items: Vec<Picked> = routes
+            .iter()
+            .map(|r| Picked {
+                id: r.name.clone(),
+                note: if Some(r.name.as_str()) == current {
+                    "current".to_string()
+                } else {
+                    String::new()
+                },
+                title: Some(r.name.clone()),
+                ago: String::new(),
+                messages: 0,
+                preview: r.endpoint.clone(),
+            })
+            .collect();
+        let cursor = current
+            .and_then(|c| items.iter().position(|p| p.id == c))
+            .unwrap_or(0);
+        self.picker = Some(Picker {
+            kind: PickerKind::Provider,
+            title: "provider",
+            items,
+            cursor,
+            route: None,
         });
     }
 
@@ -556,7 +611,9 @@ impl App {
     ///
     /// The numbers are kept even though the menu is the way in now, because a name is not always
     /// easy to type and `/model 3` is. What is gone is the need to read a list and retype it.
-    pub fn set_models(&mut self, models: Vec<String>) {
+    /// The same, remembering which route answered: `/model <n>` then resolves against that list,
+    /// and the model is set on that route.
+    pub fn set_models_from(&mut self, route: Option<String>, models: Vec<String>) {
         if models.is_empty() {
             self.note(
                 NoteKind::Warn,
@@ -567,7 +624,7 @@ impl App {
             return;
         }
         self.models = models.clone();
-        self.open_models(models);
+        self.open_models_from(route, models);
     }
 
     /// A number from the last listing, or an exact name.

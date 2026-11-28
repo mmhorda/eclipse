@@ -540,8 +540,17 @@ and, after a run, what hopped; a pinned run shows `routes: local (pinned, no fal
 REPL and the full-screen interface print the same `route:` line when a turn hopped.
 `eclipse config show` prints the route table, with keys masked exactly as `[provider]`'s are.
 
-`--model` and `/model` change the model of the first route of the chain (or of the pinned
-route) only. The context budget and the summary setting come from the first route; a hop to a
+`/model` with more than one route configured asks **which provider first**: `/model` puts up the
+routes, each with the endpoint it points at, and the one you pick is the one the rest of the
+session starts from. The model list that follows belongs to that endpoint, and choosing a model
+sets both — the route and the model — so a model name that only one of your servers serves cannot
+land on the other. Clearing the choice (`/model` → the first route) is not needed: the first route
+is where a session starts.
+
+`--model` changes the model of the route the run starts from — the pinned route, or the first one
+— and nothing else. `/model` in the full-screen interface goes further: it can move the session
+onto another route, then pick a model from that route's list. The choice lasts for the session;
+the configuration file is not touched. The context budget and the summary setting come from the first route; a hop to a
 route with a smaller context window will be refused by that server with a 400, which fails
 the run and names the route. The web dashboard uses the configured chain but does not show
 hops yet; that is deliberately left for later.

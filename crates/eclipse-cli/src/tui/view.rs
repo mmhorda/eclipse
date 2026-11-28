@@ -526,15 +526,16 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
     // there are. A model list has no "stored"; it has what the endpoint just said it serves.
     let count = match picker.kind {
         crate::tui::app::PickerKind::Sessions => format!("  {} stored", picker.items.len()),
+        crate::tui::app::PickerKind::Provider => format!("  {} configured", picker.items.len()),
         crate::tui::app::PickerKind::Model => format!("  {} served", picker.items.len()),
     };
     let mut lines = vec![
         Line::from(vec![
             Span::styled(
-                if picker.kind == crate::tui::app::PickerKind::Model {
-                    "Switch "
-                } else {
-                    "Resume "
+                match picker.kind {
+                    crate::tui::app::PickerKind::Model => "Switch ",
+                    crate::tui::app::PickerKind::Provider => "Ask ",
+                    crate::tui::app::PickerKind::Sessions => "Resume ",
                 },
                 Style::default().fg(DIM),
             ),
@@ -1219,11 +1220,14 @@ mod tests {
             "/w",
             None,
         );
-        app.set_models(vec![
-            "gemma-4-12b".into(),
-            "inkling-2-mini".into(),
-            "qwen-3.8-27b".into(),
-        ]);
+        app.set_models_from(
+            None,
+            vec![
+                "gemma-4-12b".into(),
+                "inkling-2-mini".into(),
+                "qwen-3.8-27b".into(),
+            ],
+        );
         let picker = app.picker.as_ref().expect("the list is up");
         assert_eq!(picker.kind, crate::tui::app::PickerKind::Model);
         assert_eq!(picker.items.len(), 3);

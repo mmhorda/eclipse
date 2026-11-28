@@ -22,6 +22,12 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Added
 
+- **`/model` asks which provider first, when there is more than one.** With a route chain
+  configured, `/model` opens a picker of the routes — each with the endpoint it points at — and
+  the model list that follows belongs to the endpoint you chose. Choosing a model sets the route
+  too, so a model name one server happens to share with another cannot land in the wrong place.
+  The choice is for the session; the model chosen for the old route is dropped with it. One
+  provider behaves exactly as before: a menu with one row is a question with one answer.
 - **`execute_code`, and a bridge that lets a program call tools.** `execute_code` runs a short
   program the model writes for one job — `sh`, `bash` or `python` by name — from a temporary file
   in the scripts directory, in the **workspace**, deleted afterwards. Same limits as `script`:
