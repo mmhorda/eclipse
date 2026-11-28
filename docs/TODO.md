@@ -1501,8 +1501,10 @@ Behaviour in `docs/USER.md` → "The REPL" and the interface's *Commands*; desig
   word is the deliberate edge. It is where completion stops being cheap, as the request said.
 - **A menu in the plain REPL.** `rustyline` lists candidates and nothing more without custom
   drawing; that is the "propose" half and it is all that was asked of it.
-- **The menu itself was never driven by hand.** It is covered by key-map tests, a `TestBackend`
-  draw at several sizes, and the row/width tests; nobody has looked at it in a terminal.
+- **The menu was covered by tests before it was looked at.** It has key-map tests, a `TestBackend`
+  draw at several sizes down to 3×3, and row/width tests; it has since been driven by hand in a
+  pty at 100×30 — `/` drew the bordered *commands* list with all eight rows, two `↓` moved the
+  mark to `/model`, `Tab` filled it in without running it, and `Enter` ran it.
 
 **Decisions to keep.**
 
