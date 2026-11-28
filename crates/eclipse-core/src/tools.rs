@@ -597,7 +597,7 @@ pub struct Shell {
     kill_grace: Duration,
 }
 
-const SHELL_KILL_GRACE: Duration = Duration::from_secs(2);
+pub(crate) const SHELL_KILL_GRACE: Duration = Duration::from_secs(2);
 
 /// The shell runs in its own process group so a timeout can stop background
 /// grandchildren too, not just the direct child.
@@ -802,47 +802,65 @@ Pass `cwd` to run it somewhere else inside the workspace, or inside a skill's ow
         };
         let dir = self.working_dir(cwd)?;
         let mut cmd = self.build_command(command)?;
-        cmd.current_dir(&dir)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        #[cfg(unix)]
-        cmd.process_group(0);
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| ToolError::Failed(format!("failed to start: {e}")))?;
-        let pgid = child.id();
-        let mut guard = pgroup::Guard::new(pgid);
-        let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-        let cap = self.max_bytes;
-        let run = async {
-            let (out, err) = tokio::join!(read_capped(stdout, cap), read_capped(stderr, cap));
-            (out, err, child.wait().await)
-        };
-        let finished = tokio::time::timeout(self.timeout, run).await;
-        guard.disarm();
-        let ((out, out_cut), (err, err_cut), status) = match finished {
-            Ok(done) => done,
-            Err(_) => {
-                if let Some(pgid) = pgid {
-                    pgroup::terminate(&mut child, pgid, self.kill_grace).await;
-                }
-                return Err(ToolError::Failed(format!(
-                    "timed out after {}s",
-                    self.timeout.as_secs()
-                )));
-            }
-        };
-        let status = status.map_err(|e| ToolError::Failed(format!("failed to wait: {e}")))?;
-        let note = |cut| if cut { "\n[truncated]" } else { "" };
-        Ok(format!(
-            "exit code: {}\nstdout:\n{out}{}\nstderr:\n{err}{}",
-            status.code().map_or("signal".into(), |c| c.to_string()),
-            note(out_cut),
-            note(err_cut)
-        ))
+        cmd.current_dir(&dir);
+        run_to_completion(cmd, self.timeout, self.max_bytes, self.kill_grace).await
     }
+}
+
+/// Start `cmd` with no stdin and piped output, in its own process group, and wait for it.
+///
+/// This is what `shell` and `script` have in common, so they keep the same guarantees by
+/// being the same code: the run is bounded by `timeout`, a timeout stops the whole process
+/// group (a background child cannot keep the run alive) and is reported as a timeout, output
+/// is read up to `max_bytes` per stream and a flooding child is cut off, and dropping the
+/// future kills the group.
+pub(crate) async fn run_to_completion(
+    mut cmd: tokio::process::Command,
+    timeout: Duration,
+    max_bytes: usize,
+    kill_grace: Duration,
+) -> Result<String, ToolError> {
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| ToolError::Failed(format!("failed to start: {e}")))?;
+    let pgid = child.id();
+    let mut guard = pgroup::Guard::new(pgid);
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let run = async {
+        let (out, err) = tokio::join!(
+            read_capped(stdout, max_bytes),
+            read_capped(stderr, max_bytes)
+        );
+        (out, err, child.wait().await)
+    };
+    let finished = tokio::time::timeout(timeout, run).await;
+    guard.disarm();
+    let ((out, out_cut), (err, err_cut), status) = match finished {
+        Ok(done) => done,
+        Err(_) => {
+            if let Some(pgid) = pgid {
+                pgroup::terminate(&mut child, pgid, kill_grace).await;
+            }
+            return Err(ToolError::Failed(format!(
+                "timed out after {}s",
+                timeout.as_secs()
+            )));
+        }
+    };
+    let status = status.map_err(|e| ToolError::Failed(format!("failed to wait: {e}")))?;
+    let note = |cut| if cut { "\n[truncated]" } else { "" };
+    Ok(format!(
+        "exit code: {}\nstdout:\n{out}{}\nstderr:\n{err}{}",
+        status.code().map_or("signal".into(), |c| c.to_string()),
+        note(out_cut),
+        note(err_cut)
+    ))
 }
 
 /// When converting HTML to text, read up to this many times `max_bytes` of markup so
