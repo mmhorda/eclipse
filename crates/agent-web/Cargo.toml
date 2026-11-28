@@ -13,6 +13,7 @@ path = "src/main.rs"
 [dependencies]
 agent-core = { path = "../agent-core" }
 anyhow.workspace = true
+async-trait.workspace = true
 axum.workspace = true
 clap.workspace = true
 futures-util.workspace = true
@@ -21,6 +22,5 @@ serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
 tempfile.workspace = true
 tower = { version = "0.5", features = ["util"] }

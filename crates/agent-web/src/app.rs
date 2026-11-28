@@ -2,7 +2,8 @@
 
 use agent_core::message::Message;
 use agent_core::runtime::{Agent, AgentEvent};
-use agent_core::tools::DenyAll;
+use agent_core::tools::Approver;
+use async_trait::async_trait;
 use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
@@ -14,14 +15,135 @@ use futures_util::stream::{self, Stream};
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::HashMap;
 use std::convert::Infallible;
-use std::sync::Arc;
-use tokio::sync::{mpsc, Semaphore};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot, Semaphore};
 
 const INDEX_HTML: &str = include_str!("index.html");
 
 /// Agent runs allowed in flight at once; further chat requests get HTTP 429.
 const MAX_CONCURRENT_CHATS: usize = 4;
+
+/// How long a tool approval may stay unanswered before it counts as declined.
+const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
+
+struct Pending {
+    run: u64,
+    decide: oneshot::Sender<bool>,
+}
+
+/// Approval requests waiting for a click. Each belongs to one agent run and is removed
+/// when it is answered, times out, or its run ends, so nothing outlives the run.
+#[derive(Default)]
+struct Approvals {
+    pending: Mutex<HashMap<String, Pending>>,
+    next_run: AtomicU64,
+}
+
+impl Approvals {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Pending>> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Deliver a decision. `false` if the id is unknown, already answered or expired.
+    fn resolve(&self, id: &str, approved: bool) -> bool {
+        match self.lock().remove(id) {
+            Some(p) => {
+                let _ = p.decide.send(approved);
+                true
+            }
+            None => false,
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.lock().len()
+    }
+}
+
+/// Drops every approval still pending for a run when the run's task ends.
+struct RunScope {
+    state: Shared,
+    run: u64,
+}
+
+impl Drop for RunScope {
+    fn drop(&mut self) {
+        self.state.approvals.lock().retain(|_, p| p.run != self.run);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Approved,
+    Denied,
+    TimedOut,
+    Cancelled,
+}
+
+impl Verdict {
+    fn as_str(self) -> &'static str {
+        match self {
+            Verdict::Approved => "approved",
+            Verdict::Denied => "denied",
+            Verdict::TimedOut => "timeout",
+            Verdict::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// Asks the browser: emits an `approval_request` SSE event and waits for the decision
+/// POSTed to `/api/approvals/:id`. Anything but an explicit approval declines the tool.
+struct WebApprover {
+    state: Shared,
+    run: u64,
+    events: mpsc::UnboundedSender<Out>,
+}
+
+#[async_trait]
+impl Approver for WebApprover {
+    async fn approve(&self, tool: &str, summary: &str) -> bool {
+        let Ok(id) = agent_core::token::random_hex(16) else {
+            return false;
+        };
+        let (decide, answer) = oneshot::channel();
+        // Registered before the event goes out so the answer can never beat it.
+        self.state.approvals.lock().insert(
+            id.clone(),
+            Pending {
+                run: self.run,
+                decide,
+            },
+        );
+        let request = Out::ApprovalRequest {
+            id: id.clone(),
+            tool: tool.to_string(),
+            summary: summary.to_string(),
+            timeout_secs: self.state.approval_timeout.as_secs(),
+        };
+        let verdict = if self.events.send(request).is_err() {
+            Verdict::Cancelled
+        } else {
+            tokio::select! {
+                r = answer => match r {
+                    Ok(true) => Verdict::Approved,
+                    Ok(false) => Verdict::Denied,
+                    Err(_) => Verdict::Cancelled,
+                },
+                _ = tokio::time::sleep(self.state.approval_timeout) => Verdict::TimedOut,
+                // The browser went away; nobody is left to answer.
+                _ = self.events.closed() => Verdict::Cancelled,
+            }
+        };
+        self.state.approvals.lock().remove(&id);
+        let _ = self.events.send(Out::ApprovalResolved { id, verdict });
+        verdict == Verdict::Approved
+    }
+}
 
 pub struct AppState {
     /// `None` when the provider is not configured; the dashboard still starts.
@@ -30,6 +152,8 @@ pub struct AppState {
     pub model: String,
     pub config_error: Option<String>,
     chat_slots: Arc<Semaphore>,
+    approvals: Approvals,
+    approval_timeout: Duration,
 }
 
 impl AppState {
@@ -45,7 +169,15 @@ impl AppState {
             model,
             config_error,
             chat_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_CHATS)),
+            approvals: Approvals::default(),
+            approval_timeout: APPROVAL_TIMEOUT,
         }
+    }
+
+    #[cfg(test)]
+    fn with_approval_timeout(mut self, timeout: Duration) -> Self {
+        self.approval_timeout = timeout;
+        self
     }
 }
 
@@ -58,6 +190,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/sessions", get(list_sessions))
         .route("/api/sessions/:id", get(get_session))
         .route("/api/chat", post(chat))
+        .route("/api/approvals/:id", post(decide_approval))
         .layer(middleware::from_fn(guard_local_origin))
         .with_state(state)
 }
@@ -205,8 +338,43 @@ struct ChatRequest {
 
 enum Out {
     Event(AgentEvent),
+    ApprovalRequest {
+        id: String,
+        tool: String,
+        summary: String,
+        timeout_secs: u64,
+    },
+    ApprovalResolved {
+        id: String,
+        verdict: Verdict,
+    },
     Failed(String),
     Done,
+}
+
+#[derive(Deserialize)]
+struct Decision {
+    approved: bool,
+}
+
+/// `POST /api/approvals/:id` `{"approved": bool}` answers a pending `approval_request`.
+async fn decide_approval(
+    State(st): State<Shared>,
+    Path(id): Path<String>,
+    Json(decision): Json<Decision>,
+) -> Response {
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return error(StatusCode::BAD_REQUEST, "invalid approval id").into_response();
+    }
+    if st.approvals.resolve(&id, decision.approved) {
+        Json(json!({"ok": true})).into_response()
+    } else {
+        error(
+            StatusCode::NOT_FOUND,
+            "no such pending approval (already answered or expired)",
+        )
+        .into_response()
+    }
 }
 
 fn sse(name: &str, data: serde_json::Value) -> Event {
@@ -216,6 +384,9 @@ fn sse(name: &str, data: serde_json::Value) -> Event {
 /// Streams agent progress as server-sent events: `session`, then `delta` (assistant text
 /// as it is generated, when the provider streams), `tool_call` / `tool_result` as they
 /// happen, then `message` (the complete text, always sent) or `error`, then `done`.
+/// A tool whose policy is "ask" first sends `approval_request` `{id, tool, summary,
+/// timeout_secs}`; the UI answers via `POST /api/approvals/:id`, and `approval_resolved`
+/// `{id, outcome}` follows (`approved`, `denied`, `timeout` or `cancelled`).
 async fn chat(
     State(st): State<Shared>,
     Json(req): Json<ChatRequest>,
@@ -248,14 +419,23 @@ async fn chat(
 
     let (tx, rx) = mpsc::unbounded_channel::<Out>();
     let sid = session_id.clone();
+    let run = st.approvals.next_run.fetch_add(1, Ordering::Relaxed);
     tokio::spawn(async move {
         let _permit = permit;
+        let _scope = RunScope {
+            state: st.clone(),
+            run,
+        };
         let events = tx.clone();
         let sink = move |e: AgentEvent| {
             let _ = events.send(Out::Event(e));
         };
-        // The dashboard has no approval UI yet, so tools with policy "ask" are declined.
-        if let Err(e) = agent.run(Some(&sid), &req.message, &DenyAll, &sink).await {
+        let approver = WebApprover {
+            state: st.clone(),
+            run,
+            events: tx.clone(),
+        };
+        if let Err(e) = agent.run(Some(&sid), &req.message, &approver, &sink).await {
             let _ = tx.send(Out::Failed(e.to_string()));
         }
         let _ = tx.send(Out::Done);
@@ -280,6 +460,19 @@ async fn chat(
             ),
             Out::Event(AgentEvent::Delta(text)) => sse("delta", json!({"text": text})),
             Out::Event(AgentEvent::Message(text)) => sse("message", json!({"text": text})),
+            Out::ApprovalRequest {
+                id,
+                tool,
+                summary,
+                timeout_secs,
+            } => sse(
+                "approval_request",
+                json!({"id": id, "tool": tool, "summary": summary, "timeout_secs": timeout_secs}),
+            ),
+            Out::ApprovalResolved { id, verdict } => sse(
+                "approval_resolved",
+                json!({"id": id, "outcome": verdict.as_str()}),
+            ),
             Out::Failed(message) => sse("error", json!({"message": message})),
             Out::Done => sse("done", json!({})),
         };
@@ -306,6 +499,23 @@ mod tests {
     impl ChatProvider for Canned {
         async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> CoreResult<Message> {
             Ok(Message::assistant("canned reply"))
+        }
+    }
+
+    /// Replays scripted replies, one per model call.
+    struct Scripted(Mutex<Vec<Message>>);
+
+    impl Scripted {
+        fn new(mut replies: Vec<Message>) -> Arc<Self> {
+            replies.reverse();
+            Arc::new(Self(Mutex::new(replies)))
+        }
+    }
+
+    #[async_trait]
+    impl ChatProvider for Scripted {
+        async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> CoreResult<Message> {
+            Ok(self.0.lock().unwrap().pop().expect("script exhausted"))
         }
     }
 
@@ -524,6 +734,200 @@ mod tests {
         assert!(at("data: {\"text\":\"tok\"}") < at("data: {\"text\":\"ens\"}"));
         assert!(at("event: delta") < at("event: message"));
         assert!(body.contains("data: {\"text\":\"tokens\"}"));
+    }
+
+    /// App whose model asks to write `ws/o.txt` (policy "ask") and then finishes.
+    fn approval_app(dir: &std::path::Path, timeout: Duration) -> (Router, Shared) {
+        use agent_core::config::ToolsConfig;
+        std::fs::create_dir_all(dir.join("ws")).unwrap();
+        let store = SessionStore::new(dir.join("sessions"));
+        let call = Message::assistant_tool_calls(
+            None,
+            vec![agent_core::message::ToolCall {
+                id: "c1".into(),
+                kind: "function".into(),
+                function: agent_core::message::FunctionCall {
+                    name: "write_file".into(),
+                    arguments: r#"{"path":"o.txt","content":"x"}"#.into(),
+                },
+            }],
+        );
+        let agent = Agent::new(
+            Scripted::new(vec![call, Message::assistant("finished")]),
+            Arc::new(ToolRegistry::from_config(
+                &ToolsConfig::default(),
+                dir.join("ws"),
+            )),
+            store.clone(),
+            "sys".into(),
+            4,
+        );
+        let st = Arc::new(
+            AppState::new(Some(Arc::new(agent)), store, "m".into(), None)
+                .with_approval_timeout(timeout),
+        );
+        (router(st.clone()), st)
+    }
+
+    async fn read_until(
+        body: &mut (impl Stream<Item = Result<axum::body::Bytes, axum::Error>> + Unpin),
+        seen: &mut String,
+        needle: &str,
+    ) {
+        while !seen.contains(needle) {
+            let chunk = tokio::time::timeout(Duration::from_secs(5), body.next())
+                .await
+                .unwrap_or_else(|_| panic!("timed out waiting for {needle} in {seen}"))
+                .unwrap_or_else(|| panic!("stream ended before {needle}: {seen}"))
+                .unwrap();
+            seen.push_str(&String::from_utf8_lossy(&chunk));
+        }
+    }
+
+    /// Value of the first `"id":"…"` after `event: approval_request`.
+    fn request_id(seen: &str) -> String {
+        let at = seen.find("event: approval_request").unwrap();
+        let data = seen[at..]
+            .lines()
+            .nth(1)
+            .unwrap()
+            .trim_start_matches("data: ");
+        serde_json::from_str::<serde_json::Value>(data).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    fn decision_req(id: &str, body: serde_json::Value) -> HttpRequest<Body> {
+        HttpRequest::post(format!("/api/approvals/{id}"))
+            .header("host", "127.0.0.1:8787")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    async fn run_with_decision(approved: bool) -> (String, bool, usize) {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, st) = approval_app(dir.path(), Duration::from_secs(30));
+        let resp = app
+            .clone()
+            .oneshot(chat_req(json!({"message": "write it"})))
+            .await
+            .unwrap();
+        let mut body = resp.into_body().into_data_stream();
+        let mut seen = String::new();
+        read_until(&mut body, &mut seen, "event: approval_request").await;
+        read_until(&mut body, &mut seen, "\"tool\":\"write_file\"}").await;
+        let id = request_id(&seen);
+        // Nothing may have run before the decision.
+        assert!(!dir.path().join("ws/o.txt").exists());
+        let r = app
+            .clone()
+            .oneshot(decision_req(&id, json!({"approved": approved})))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        while let Some(chunk) = body.next().await {
+            seen.push_str(&String::from_utf8_lossy(&chunk.unwrap()));
+        }
+        // A second answer for the same request is refused.
+        let again = app
+            .oneshot(decision_req(&id, json!({"approved": true})))
+            .await
+            .unwrap();
+        assert_eq!(again.status(), StatusCode::NOT_FOUND);
+        let written = dir.path().join("ws/o.txt").exists();
+        (seen, written, st.approvals.len())
+    }
+
+    #[tokio::test]
+    async fn approving_an_ask_tool_in_the_ui_runs_it() {
+        let (events, written, pending) = run_with_decision(true).await;
+        assert!(written, "{events}");
+        assert!(events.contains(r#""outcome":"approved""#), "{events}");
+        assert!(events.contains("event: done") && events.contains("finished"));
+        assert_eq!(pending, 0);
+    }
+
+    #[tokio::test]
+    async fn denying_an_ask_tool_in_the_ui_declines_it_and_the_run_continues() {
+        let (events, written, pending) = run_with_decision(false).await;
+        assert!(!written, "{events}");
+        assert!(events.contains(r#""outcome":"denied""#), "{events}");
+        assert!(events.contains("declined"), "{events}");
+        assert!(events.contains("finished"));
+        assert_eq!(pending, 0);
+    }
+
+    #[tokio::test]
+    async fn unanswered_approval_times_out_declined_and_is_cleaned_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, st) = approval_app(dir.path(), Duration::from_millis(100));
+        let resp = app
+            .clone()
+            .oneshot(chat_req(json!({"message": "write it"})))
+            .await
+            .unwrap();
+        let events = text(resp).await;
+        assert!(events.contains(r#""outcome":"timeout""#), "{events}");
+        assert!(events.contains("declined") && events.contains("event: done"));
+        assert!(!dir.path().join("ws/o.txt").exists());
+        assert_eq!(st.approvals.len(), 0);
+        let id = request_id(&events);
+        let late = app
+            .oneshot(decision_req(&id, json!({"approved": true})))
+            .await
+            .unwrap();
+        assert_eq!(late.status(), StatusCode::NOT_FOUND);
+        assert!(!dir.path().join("ws/o.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn disconnecting_while_an_approval_is_pending_frees_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, st) = approval_app(dir.path(), Duration::from_secs(60));
+        let resp = app
+            .oneshot(chat_req(json!({"message": "write it"})))
+            .await
+            .unwrap();
+        let mut body = resp.into_body().into_data_stream();
+        let mut seen = String::new();
+        read_until(&mut body, &mut seen, "event: approval_request").await;
+        assert_eq!(st.approvals.len(), 1);
+        drop(body);
+        for _ in 0..100 {
+            if st.approvals.len() == 0 && st.chat_slots.available_permits() == MAX_CONCURRENT_CHATS
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(st.approvals.len(), 0);
+        assert_eq!(st.chat_slots.available_permits(), MAX_CONCURRENT_CHATS);
+        assert!(!dir.path().join("ws/o.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn approval_endpoint_rejects_bad_ids_and_bodies() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = approval_app(dir.path(), Duration::from_secs(1));
+        let r = app
+            .clone()
+            .oneshot(decision_req("deadbeef", json!({"approved": true})))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+        let r = app
+            .clone()
+            .oneshot(decision_req("not-hex!", json!({"approved": true})))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let r = app
+            .oneshot(decision_req("deadbeef", json!({"approve": true})))
+            .await
+            .unwrap();
+        assert!(r.status().is_client_error());
     }
 
     #[tokio::test]

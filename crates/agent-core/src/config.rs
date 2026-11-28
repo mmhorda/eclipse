@@ -311,7 +311,8 @@ max_iterations = 10
 # system_prompt = "You are a helpful personal assistant."
 
 # Tool policies: "deny" (never), "ask" (needs approval), "allow" (no prompt).
-# Front-ends without an approver (e.g. the web dashboard) treat "ask" as "deny".
+# The CLI asks on the terminal; the web dashboard shows Approve/Deny buttons. An
+# unanswered request is declined.
 [tools]
 # File tools are confined to this directory (default: current directory).
 # workspace_root = "~/notes"

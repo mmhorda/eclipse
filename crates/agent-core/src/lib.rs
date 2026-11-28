@@ -8,6 +8,7 @@ pub mod provider;
 pub mod runtime;
 pub mod session;
 pub mod stream;
+pub mod token;
 pub mod tools;
 
 pub use error::{Error, Result};
