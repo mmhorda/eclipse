@@ -50,9 +50,26 @@ impl Style {
     }
 }
 
+/// Escape control characters so model- or tool-supplied text cannot drive the terminal
+/// (colour codes, cursor moves, `\r` overwrites that could disguise an approval prompt).
+/// Newlines and tabs are kept unless `keep_layout` is false.
+pub fn sanitize(s: &str, keep_layout: bool) -> String {
+    s.chars()
+        .flat_map(|c| {
+            let escape = c.is_control() && !(keep_layout && (c == '\n' || c == '\t'));
+            let (plain, escaped) = if escape {
+                (None, Some(c.escape_default()))
+            } else {
+                (Some(c), None)
+            };
+            plain.into_iter().chain(escaped.into_iter().flatten())
+        })
+        .collect()
+}
+
 /// Clip to `max` chars on a single line, appending an ellipsis if cut.
 pub fn clip(s: &str, max: usize) -> String {
-    let one_line = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let one_line = sanitize(&s.split_whitespace().collect::<Vec<_>>().join(" "), false);
     if one_line.chars().count() <= max {
         one_line
     } else {
@@ -104,5 +121,13 @@ mod tests {
     fn clip_flattens_and_truncates() {
         assert_eq!(clip("a\n b", 10), "a b");
         assert_eq!(clip("abcdef", 3), "abc…");
+    }
+
+    #[test]
+    fn sanitize_escapes_terminal_control_sequences() {
+        assert_eq!(sanitize("a\x1b[2Jb\rc", true), "a\\u{1b}[2Jb\\rc");
+        assert_eq!(sanitize("l1\n\tl2", true), "l1\n\tl2");
+        assert_eq!(sanitize("l1\nl2", false), "l1\\nl2");
+        assert!(!clip("\x1b[31mred", 20).contains('\x1b'));
     }
 }

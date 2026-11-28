@@ -10,7 +10,7 @@ use async_trait::async_trait;
 use clap::{Parser, Subcommand};
 use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
-use ui::{clip, format_utc, Style};
+use ui::{clip, format_utc, sanitize, Style};
 
 #[derive(Parser)]
 #[command(
@@ -85,8 +85,9 @@ impl Approver for TtyApprover {
         let prompt = format!(
             "{} {} {} [y/N] ",
             self.style.yellow("?"),
-            self.style.bold(&format!("Allow {tool}:")),
-            summary
+            self.style
+                .bold(&format!("Allow {}:", sanitize(tool, false))),
+            sanitize(summary, false)
         );
         tokio::task::spawn_blocking(move || {
             let mut err = std::io::stderr();
@@ -140,7 +141,7 @@ async fn run_prompt(
         let approver = TtyApprover { style: err_style };
         agent.run(session, prompt, &approver, &sink).await?
     };
-    println!("{}", result.reply);
+    println!("{}", sanitize(&result.reply, true));
     Ok(result.session_id)
 }
 
@@ -183,7 +184,11 @@ async fn repl(agent: Agent, mut session: Option<String>, yes: bool) -> Result<()
             }
             _ => {}
         }
-        match run_prompt(&agent, session.as_deref(), line, yes).await {
+        // Fix the id up front so a failed first turn can be retried in the same session.
+        let id = session
+            .get_or_insert_with(|| agent.store().new_id())
+            .clone();
+        match run_prompt(&agent, Some(&id), line, yes).await {
             Ok(id) => session = Some(id),
             Err(e) => eprintln!("{} {e:#}", out.red("error:")),
         }
@@ -246,11 +251,12 @@ async fn real_main() -> Result<()> {
                         for c in &m.tool_calls {
                             println!(
                                 "{who}: [call {}({})]",
-                                c.function.name, c.function.arguments
+                                sanitize(&c.function.name, false),
+                                sanitize(&c.function.arguments, false)
                             );
                         }
                         if let Some(t) = &m.content {
-                            println!("{who}: {t}");
+                            println!("{who}: {}", sanitize(t, true));
                         }
                     }
                 }
