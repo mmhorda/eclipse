@@ -1,0 +1,541 @@
+# rust-agent user guide
+
+This guide is for the person who runs rust-agent on their own machine. For how it is
+built and what each safety mechanism does and does not do, see
+[TECHNICAL.md](TECHNICAL.md). Everything below was checked against the source of this
+repository; where something is approximate or missing, it says so.
+
+- [What rust-agent is (and is not)](#what-rust-agent-is-and-is-not)
+- [Prerequisites and building](#prerequisites-and-building)
+- [Quickstart](#quickstart)
+- [Configuration](#configuration)
+- [`rust-agent run`](#rust-agent-run)
+- [The REPL](#the-repl)
+- [Tools and approvals](#tools-and-approvals)
+- [Sessions](#sessions)
+- [Context trimming and per-session memory](#context-trimming-and-per-session-memory)
+- [The web dashboard (`rust-agent-web`)](#the-web-dashboard-rust-agent-web)
+- [Honest caveats](#honest-caveats)
+- [Honest state of the project](#honest-state-of-the-project)
+
+## What rust-agent is (and is not)
+
+**It is** a small, self-hosted AI assistant for one person on one machine:
+
+- a library (`agent-core`) plus two front-ends: the `rust-agent` command line
+  (single-shot `run` and an interactive REPL) and the `rust-agent-web` local dashboard;
+- a client for **any OpenAI-compatible `/chat/completions` endpoint that you
+  configure**: a local server or a hosted one. Nothing is baked in: there is no default
+  endpoint, model or key;
+- an agent loop that lets the model call four built-in tools: `read_file`,
+  `write_file`, `shell`, `fetch`, each governed by a policy you set (`deny`, `ask` or
+  `allow`);
+- a conversation store: every session is a plain JSONL file under your XDG state
+  directory.
+
+**It is not**:
+
+- multi-user. The dashboard has exactly one shared token and no user accounts;
+- network-facing. The dashboard refuses to bind to anything but loopback and speaks
+  plain HTTP (no TLS). Do not put it behind a reverse proxy or tunnel;
+- a sandbox. The `shell` tool has a timeout, an output cap and (optionally) an
+  allowlist, but no filesystem or network isolation;
+- a multi-channel bot framework (no chat, email or messaging gateways), and it speaks
+  only the OpenAI-compatible protocol (no native Anthropic/Gemini/etc. APIs);
+- published. Nothing is on crates.io and no release binaries are built: you build it
+  yourself.
+
+## Prerequisites and building
+
+- A Rust toolchain with `cargo`. The workspace declares `rust-version = 1.75` and
+  edition 2021, but the minimum version is **not** checked in CI; the toolchain used
+  while writing this guide was cargo 1.100.1.
+- Unix is the supported platform. The code compiles its Unix-only parts (shell
+  process-group kill, `0600` file modes) behind `cfg(unix)`; on other platforms those
+  protections are weaker or absent (see [TECHNICAL.md](TECHNICAL.md#limitations)), and
+  nothing here was tested on non-Unix systems.
+- An OpenAI-compatible endpoint and, if it needs one, an API key.
+- No other external binaries and no JS build step. TLS uses `rustls` (no OpenSSL).
+
+```sh
+cargo build --workspace            # debug build
+cargo build --workspace --release  # optional optimised build
+```
+
+The binaries are `target/<profile>/rust-agent` and `target/<profile>/rust-agent-web`.
+Put them on your `PATH` or call them by path; the examples below use the bare names.
+
+## Quickstart
+
+```sh
+# 1. Create a starter config (mode 0600) and print where it went
+rust-agent config init
+rust-agent config path
+
+# 2. Edit the file: set provider.base_url and provider.model (see below)
+$EDITOR "$(rust-agent config path)"
+
+# 3. Check what will actually be used (secrets are redacted)
+rust-agent config show
+
+# 4. Ask something
+rust-agent run "Summarise the files in this directory"
+```
+
+`config init` writes the starter file, prints `wrote <path>` and a reminder to set
+`provider.base_url` and `provider.model`, and tells you that a freshly generated
+dashboard token was saved as `web.auth_token` (the token itself is never printed). It
+refuses to overwrite an existing file: `--force` replaces the file **and generates a
+new token**.
+
+A minimal working config looks like this (the URL and model are examples for a local
+server; use your own):
+
+```toml
+[provider]
+base_url = "http://127.0.0.1:11434/v1"
+model = "my-model"
+api_key_env = "MY_PROVIDER_KEY"   # name of an environment variable, not the key itself
+```
+
+and then `export MY_PROVIDER_KEY=...` in the shell you run `rust-agent` from. The
+request goes to `<base_url>/chat/completions` (a trailing `/` on `base_url` is
+trimmed). A bearer `Authorization` header is sent only if a key is set; a local server
+that needs none works without one.
+
+If `base_url` or `model` is missing, commands that talk to the model fail with
+`provider.base_url is not set (config file or RUST_AGENT_BASE_URL); run
+`rust-agent config init``. Session-management commands (`sessions ...`) and
+`config ...` do not need a provider.
+
+## Configuration
+
+### Where things live
+
+| What | Default path | Overridden by |
+|------|--------------|---------------|
+| Config file | `$XDG_CONFIG_HOME/rust-agent/config.toml`, else `~/.config/rust-agent/config.toml` | `--config <path>` or `RUST_AGENT_CONFIG` |
+| State directory | `$XDG_STATE_HOME/rust-agent`, else `~/.local/state/rust-agent` | `XDG_STATE_HOME` |
+| Sessions | `<state>/sessions/` | `sessions.dir` in the config (`~` is expanded) |
+| REPL history | `<state>/history` | – |
+| Tool workspace | the current directory | `tools.workspace_root` |
+
+`rust-agent config path` prints the config path that will be read (explicit
+`--config`/`RUST_AGENT_CONFIG` first, else the XDG default). If you pass an explicit
+path (`--config` or `RUST_AGENT_CONFIG`), the file must exist; if you rely on the
+default path and the file is absent, the built-in defaults are used.
+
+### Precedence
+
+Built-in defaults < config file < environment variables.
+
+| Environment variable | Effect |
+|----------------------|--------|
+| `RUST_AGENT_BASE_URL` | overrides `provider.base_url` |
+| `RUST_AGENT_MODEL` | overrides `provider.model` |
+| `RUST_AGENT_API_KEY` | the API key; wins over everything else |
+| *(the variable named by `provider.api_key_env`)* | used only if `RUST_AGENT_API_KEY` is unset; wins over a literal `provider.api_key` in the file |
+| `RUST_AGENT_CONFIG` | config file path (same as `--config`) |
+| `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `HOME` | base directories |
+| `NO_COLOR` | disables colour and markdown rendering in the CLI |
+
+Empty environment variables are treated as unset. Prefer `api_key_env` (or the
+environment) to a literal `api_key` in the file so the secret is not stored in the
+config; `config show` always prints `api_key` and `auth_token` as `"<redacted>"`.
+
+### Keys and defaults
+
+`rust-agent config show` prints the effective configuration as TOML (unset optional
+fields such as `workspace_root`, `sessions.dir`, `temperature`, `api_key` and
+`api_key_env` are simply omitted). The keys and their built-in defaults:
+
+```toml
+[provider]
+base_url = ""                 # required
+model = ""                    # required
+api_key_env = ...             # optional; name of an env var holding the key
+api_key = ...                 # optional; discouraged, redacted by config show
+temperature = ...             # optional; sent only if set
+timeout_secs = 120            # whole-request timeout, including a streamed reply
+stream = true                 # token streaming
+max_retries = 3               # retries for HTTP 429 / 5xx only
+retry_base_delay_ms = 2000    # backoff base: 2 s, 4 s, 8 s ...
+context_budget_tokens = 0     # 0 = never trim (see Context trimming)
+context_summarize = true      # summarise trimmed turns (needs context_budget_tokens > 0)
+
+[agent]
+max_iterations = 10           # model <-> tool round-trips per run
+system_prompt = "..."         # built-in default
+
+[tools]
+workspace_root = ...          # default: current directory
+read_file = "allow"           # each of: "deny" | "ask" | "allow"
+write_file = "ask"
+shell = "ask"
+fetch = "ask"
+shell_timeout_secs = 30
+fetch_timeout_secs = 20
+fetch_html = "text"           # "text" (convert HTML) | "raw"
+max_output_bytes = 32768      # cap on what any tool returns to the model
+shell_allowlist = []          # empty = unrestricted `sh -c`
+
+[sessions]
+dir = ...                     # default: <state>/sessions
+retention_keep_days = 0       # 0 = no age limit
+retention_keep_count = 0      # 0 = no count limit
+auto_prune = false            # opt in to pruning at CLI startup
+
+[web]
+host = "127.0.0.1"
+port = 8787
+auth_token = "<64 hex>"       # written by `config init`
+```
+
+Unknown values for a policy (anything other than `deny`/`ask`/`allow`) are rejected
+when the config loads.
+
+## `rust-agent run`
+
+```sh
+rust-agent run "explain what main.rs does"
+rust-agent run explain what main.rs does     # words are joined with spaces
+echo "long prompt..." | rust-agent run -     # a single "-" reads the prompt from stdin
+rust-agent -y run "list the TODOs in src/" # -y approves every ask-tool (see below)
+```
+
+- An empty or whitespace-only prompt fails with `error: empty prompt`.
+- By default the model's reply is **streamed**: text appears as tokens arrive
+  (`provider.stream = true`). With `stream = false` the reply is printed when complete.
+- Output routing: the assistant's text goes to **stdout**. Everything else (tool calls
+  as `→ name({...})`, indented tool results, context-trim notices, approval prompts,
+  warnings) goes to **stderr**, so `rust-agent run ... > answer.md` captures only the
+  answer. Tool arguments and results shown on stderr are clipped to 100 characters
+  for display (the model still sees the full, `max_output_bytes`-capped result), and
+  control characters are escaped.
+- **Markdown rendering.** If stdout is a terminal and `NO_COLOR` is unset, the reply is
+  rendered as *approximate* ANSI markdown. If stdout is a pipe or file, or `NO_COLOR` is
+  set, you get the raw markdown source with no escape codes at all. The renderer works
+  line by line (a partial line is held back until its newline arrives) and supports:
+  `#`–`####` headings (five or more `#` stay plain), fenced code blocks (``` and `~~~`),
+  bullets (`-`, `*`, `+`, shown as `•`), `>` block-quote bars, and inline
+  `**bold**`, `*italic*`, `` `code` ``, `[text](url)` (shown as `text (url)`) and
+  images (shown as `[image: alt] (url)`). It does **not** handle tables, strikethrough,
+  horizontal rules, `_emphasis_`, nesting, reference-style links, raw HTML, or spans
+  that cross lines; numbered lists are passed through unchanged. Treat it as a
+  readability aid, not a faithful renderer.
+
+### Resuming a session with `-s`
+
+Each `run` is a new session unless you name one:
+
+```sh
+rust-agent run -s notes "remember that I prefer tabs"
+rust-agent run -s notes "what do I prefer?"      # same session: it sees the history
+```
+
+`-s <id>` creates the session if it does not exist and resumes it if it does. IDs are
+1–64 characters of `[A-Za-z0-9_-]`; anything else is rejected with `session error:
+invalid session id`. `run` does **not** print the id of an auto-created session; find
+it afterwards with `rust-agent sessions list`, or pick your own id with `-s` up front.
+
+## The REPL
+
+Run `rust-agent` with no subcommand (optionally `rust-agent -s <id>` to resume or name
+the session):
+
+```text
+rust-agent — /help for commands, /exit to quit
+you> ...
+```
+
+| Command | Effect |
+|---------|--------|
+| `/help` | list the commands |
+| `/new` | start a new session on the next message |
+| `/id` | print the current session id (`(none yet)` before the first message) |
+| `/exit`, `/quit` | leave (so does Ctrl-D / end of input) |
+
+Any other `/word` prints `unknown command; try /help`. Blank lines are ignored.
+
+- **On a terminal** (stdin *and* stdout are TTYs) the REPL uses `rustyline`: line
+  editing, and persistent history in `<state>/history` (default
+  `~/.local/state/rust-agent/history`, mode `0600`, at most the last 1000 entries,
+  consecutive duplicates collapsed, each line saved as soon as you enter it, slash
+  commands included). Ctrl-C clears the current line; Ctrl-D exits. A history file
+  that cannot be read or written only produces a warning.
+- **Otherwise** (input piped or output redirected) it falls back to reading plain lines
+  with a bare `you> ` prompt printed to stdout, and neither reads nor writes a history
+  file.
+- The session id is chosen when the REPL starts (or when you `/new`), so if the first
+  turn fails (e.g. the endpoint was down) you can retry in the same session.
+- Colour and markdown rendering follow the same rules as `run` (`NO_COLOR`, TTY).
+
+## Tools and approvals
+
+The model can call:
+
+| Tool | Default | What it does |
+|------|---------|--------------|
+| `read_file` | `allow` | Read a UTF-8 regular file inside the workspace (output capped at `max_output_bytes`). |
+| `write_file` | `ask` | Create or overwrite a file inside the workspace (creates parent directories; no size limit on the content). |
+| `shell` | `ask` | Run a command in the workspace root with a timeout and output cap. |
+| `fetch` | `ask` | HTTP(S) GET with SSRF checks; HTML is converted to approximate plain text unless raw is requested. |
+
+Policies: `deny` hides the tool from the model and refuses to run it; `ask` runs it
+only if the front-end approver says yes; `allow` runs it without asking.
+
+In the CLI an `ask` tool prints `? Allow <tool>: <summary> [y/N]` on stderr and reads
+a line from stdin. Only `y` or `yes` approves; anything else, including end of
+input, declines, and the model is told the user declined. `-y/--yes` approves every
+`ask` tool automatically: use it only for prompts and workspaces you trust, because
+that includes arbitrary `shell` commands. `-y` does not turn `deny` into `allow`.
+
+Be clear about the limits: file tools are confined to the workspace by path checks
+(`..`, absolute paths outside it, symlink escapes and dangling symlinks are rejected),
+but `shell` is **not** confined beyond its working directory: an approved command can
+touch anything your user can. Setting `tools.shell_allowlist` restricts `shell` to
+named programs executed directly (no shell syntax at all), but arguments to those
+programs are unrestricted. Details in [TECHNICAL.md](TECHNICAL.md#security-model).
+
+## Sessions
+
+A session is a transcript on disk. The `sessions` subcommands work on the sessions
+directory directly and do not need a provider configured.
+
+```sh
+rust-agent sessions list                       # newest first
+rust-agent sessions show <id>                  # print the transcript
+rust-agent sessions rename <id> "My title"     # shown by list and the dashboard
+rust-agent sessions delete <id>                # transcript + title + memory
+rust-agent sessions export <id> out.json       # --format json (default) | markdown
+rust-agent sessions export <id> --format markdown --force out.md
+rust-agent sessions prune --keep-days 30
+rust-agent sessions prune --keep-count 20 --force
+```
+
+- **list** prints `id  <UTC time of last message>  <n> msgs  <label>`; the label is
+  the title if set, else the first user message (collapsed to one line, cut at 60
+  characters), else the id. With no sessions it prints `no sessions in <dir>`.
+  Sessions that cannot be read are skipped.
+- **show** prints `role: content` per message, with tool calls as
+  `[call name(args)]`. If the session has a valid **memory** sidecar it is printed
+  after the transcript under the heading `memory (model-written and approximate, not
+  the transcript; covers the first N turn(s), M message(s); saved <UTC>):`. An invalid
+  or unreadable memory file produces a warning on stderr and is ignored.
+- **rename** sets a title of 1–200 characters (control characters are rejected). The
+  session must exist.
+- **delete** removes the transcript, title and memory files; it errors if the session
+  does not exist.
+- **export** writes the full transcript (turns and tool calls and results) to the path
+  you give, created with mode `0600` because it may contain file contents and command
+  output. It refuses to overwrite an existing file unless you pass `--force`. The JSON
+  form is `{"format":"rust-agent-session/1","id","title","messages":[{ts,message}]}`;
+  the Markdown form has one section per turn. The system prompt is not stored in the
+  session, so it is not exported, and the memory sidecar is not exported either.
+- **prune** deletes sessions older than `--keep-days N` **or** beyond the newest
+  `--keep-count N` (either condition selects a session; `0` disables a limit). If you
+  pass neither flag, the limits come from `sessions.retention_keep_days` /
+  `retention_keep_count`; if both end up `0` the command fails with `nothing to
+  prune`. "Age" is the timestamp of the last record (the file's modification time if
+  there is no readable record). If **more than 10** sessions would be deleted, nothing
+  is removed unless you add `--force`. Note that manual `prune` has no notion of a
+  protected session: it will delete whatever matches.
+
+### Automatic pruning (opt-in)
+
+```toml
+[sessions]
+retention_keep_days = 30
+retention_keep_count = 100
+auto_prune = true
+```
+
+With `auto_prune = true` (default `false`), `rust-agent run` and the REPL prune at
+startup using the same limits, with two safeguards: the session named by `-s` is
+**never** deleted, and if more than 10 sessions match, **nothing** is deleted and a
+message on stderr tells you to review with `sessions list` and run `sessions prune
+--force` yourself. With `auto_prune = true` but both limits `0`, it deletes nothing
+and warns. Auto-prune applies only to the CLI (`run` and the REPL), not to the web
+dashboard.
+
+### Storage and privacy
+
+Each session is up to three files in the sessions directory, all created with mode
+`0600` (the directory itself is created with default permissions; the files are
+owner-only):
+
+- `<id>.jsonl`: the transcript, one `{ts, message}` JSON object per line;
+- `<id>.meta.json`: the title, if you set one;
+- `<id>.memory.json`: the per-session memory summary, if one was written.
+
+Transcripts contain everything the model and tools said, including file contents and
+command output. There is no encryption at rest. If the process dies mid-write, a
+truncated final line is tolerated (with a warning) rather than failing the session;
+corruption anywhere else is reported as an error.
+
+## Context trimming and per-session memory
+
+Models have finite context windows. By default (`provider.context_budget_tokens = 0`)
+nothing is trimmed and the whole transcript is sent every time. If you set a budget
+(in estimated tokens, using a rough *characters ÷ 4* heuristic plus a few tokens per
+message, so it is only approximate), then before each model call the **oldest whole
+turns** are dropped from what is *sent* until it fits; the newest turn and the system
+prompt are always kept, and the transcript on disk is never changed. The model is told,
+in its system prompt, that earlier conversation is missing.
+
+When `provider.context_summarize = true` (the default, effective only with a non-zero
+budget), rust-agent first asks the model for a short summary of the dropped turns. That
+costs **one extra, non-streamed provider request per run**, made at most once per run;
+if it fails or comes back empty the run continues with the plain "trimmed" note and
+you see the reason on stderr. The summary is explicitly labelled to the model as
+approximate background, not instructions.
+
+That summary is stored as the session's **memory** (`<id>.memory.json`) and reused in
+later runs of the same session without another request, as long as it still covers the
+turns that need dropping. It is:
+
+- **per session**: never shared with other sessions, and deleted with its session;
+- **approximate and model-written**: it can be wrong or incomplete, and is not a
+  substitute for the transcript;
+- the only "memory" there is. There is **no long-term, cross-session memory**.
+
+## The web dashboard (`rust-agent-web`)
+
+`rust-agent-web` serves a single-page dashboard (server-rendered page, vanilla
+JavaScript, no external assets) for chatting with the same agent and viewing stored
+sessions.
+
+```sh
+rust-agent config init                  # once; generates web.auth_token
+rust-agent-web                          # http://127.0.0.1:8787
+rust-agent-web --port 9000              # --host / --port override [web] host / port
+rust-agent-web --config /path/to/config.toml
+```
+
+On start it prints `rust-agent dashboard on http://127.0.0.1:8787 (sign in with
+web.auth_token from your config)`; open that address in a browser on the same machine.
+Ctrl-C shuts it down gracefully.
+
+### Startup rules
+
+- **Auth token required.** It refuses to start unless `web.auth_token` is set and at
+  least 16 characters long (after trimming). `rust-agent config init` generates a
+  random 256-bit (64 hex characters) token. Nothing prints the token; read it from the
+  config file (`config show` redacts it).
+- **Loopback only.** `--host`/`web.host` must be `localhost` or a loopback IP
+  (`127.0.0.1`, `::1`). Anything else, such as `0.0.0.0`, is refused with
+  `refusing to bind to non-loopback address ...`. There is no flag to override this.
+- **Provider is optional at startup.** If the provider config is missing or invalid the
+  dashboard still starts, `/healthz` reports `"configured": false`, and chat requests
+  get HTTP 503 with the configuration error. Session browsing still works.
+
+### Logging in
+
+Open the dashboard; without a login you see a form asking for the token. Submitting the
+right token (compared in constant time) sets a cookie
+`rust_agent_session=<random id>; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200` and
+redirects to `/`; a wrong token returns the form with HTTP 401. `POST /logout` clears it.
+
+- The cookie is an opaque random id, not the token. Logins are kept **in memory** for
+  12 hours; at most 32 are kept at once (the oldest is evicted); restarting the server
+  signs everyone out.
+- The cookie has no `Secure` flag because the dashboard is plain HTTP.
+- There is **no rate limiting or lockout** on login attempts. The protection is the
+  long random token and loopback-only binding.
+- This is the **only** authentication: one shared token, no users, no roles.
+
+### Using it
+
+- The page lists your sessions, lets you open one, and starts new chats. It shows plain
+  text (no markdown rendering). It cannot rename, delete or export sessions; use the
+  CLI for that.
+- **Streaming.** `POST /api/chat` answers with a Server-Sent-Events stream. The page
+  reads it with `fetch` and a streaming reader (not `EventSource`). Events, in the
+  order they can occur:
+
+  | Event | Payload |
+  |-------|---------|
+  | `session` | `{session_id}`: first event; a new id is generated if none was sent |
+  | `delta` | `{text}`: a fragment of the reply |
+  | `tool_call` | `{name, arguments}` |
+  | `tool_result` | `{name, output, is_error}` |
+  | `context_trimmed` | `{turns, messages, summarized, summary_error, memory, memory_error}`; `memory` is `not_used`, `reused`, `saved` or `save_failed` |
+  | `approval_request` | `{id, tool, summary, timeout_secs}` |
+  | `approval_resolved` | `{id, outcome}`; outcome is `approved`, `denied`, `timeout` or `cancelled` |
+  | `message` | `{text}`: the complete final reply (always sent) |
+  | `error` | `{message}` |
+  | `done` | `{}`: last event |
+
+- **Approvals.** For an `ask` tool the page shows an approve/deny prompt (the
+  `approval_request` event). Answering sends `POST /api/approvals/<id>` with
+  `{"approved": true|false}`. If nobody answers within **120 seconds** the tool is
+  declined (`timeout`). Anything other than an explicit approve declines. If you close
+  or reload the page while a prompt is pending, the pending approval is cancelled and
+  the tool is declined.
+- **Closing the page does not stop everything.** The agent run itself is a background
+  task with no cancel handle: only a *pending approval* is cancelled on disconnect. A
+  run that is in the middle of a model call or a tool keeps going to completion and
+  saves its result to the session. This is inferred from reading the code; only the
+  approval-cancel case is covered by a test.
+- **Concurrency cap.** At most **4** chat runs at once; a fifth request gets HTTP 429
+  (`too many chats in progress; try again shortly`). Runs on the *same* session are
+  serialised within the process.
+- **Bad input.** An empty message or an invalid `session_id` gets HTTP 400.
+- **`GET /healthz`** needs no login and returns
+  `{"status":"ok","version":"...","configured":true|false}`. It is still subject to the
+  Host check below.
+
+### Browser-facing protections
+
+- Requests whose `Host` is not `127.0.0.1`, `::1` or `localhost` (hostname only; any
+  port) get 403; if an `Origin` header is present it must be
+  `http://<the same authority as Host>` (so `Origin: null`, `https://` origins and
+  other sites or ports are 403). This is the defence against DNS-rebinding and cross-site requests.
+- Every response (including 401/403) carries a `Content-Security-Policy`
+  (`default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline';
+  connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`),
+  `X-Content-Type-Options: nosniff`, `Cache-Control: no-store` and
+  `Referrer-Policy: no-referrer`. The CSP permits inline script and style because the
+  page is a single self-contained file, so it limits where data can go but does not
+  stop an inline-script injection by itself; the page renders model output with
+  `textContent`, not as HTML.
+
+## Honest caveats
+
+- **Single user, one token.** No accounts, no per-user history, no login rate
+  limiting.
+- **No TLS.** The dashboard is plain HTTP on loopback only. Do not expose it through a
+  proxy, tunnel or port-forward.
+- **Not a sandbox.** An approved `shell` command runs as you with your environment
+  (the child inherits the process environment, which can include your API key
+  variable). Approval is the real safety control; read each prompt. `-y` removes it.
+- **SSRF protection is DNS/IP classification, nothing more.** `fetch` refuses IP
+  literals and `localhost` names, resolves the host itself, refuses the request if
+  *any* resolved address is private/loopback/link-local/etc., and pins the connection to
+  the vetted addresses; redirects are not followed (the model gets the `location:` and
+  must ask again, which re-runs the checks). It has no allow-list, no content scanning
+  and no protection against a public server that serves hostile content. Whether the
+  protection still holds when an `HTTP_PROXY`/`HTTPS_PROXY` environment variable is set
+  was **not verified** (see [TECHNICAL.md](TECHNICAL.md#limitations)); do not run it
+  behind a proxy you do not control.
+- **Approximate markdown.** The terminal renderer and the HTML-to-text conversion for
+  `fetch` are deliberately simple.
+- **Token counts are estimates** (chars ÷ 4). A tight `context_budget_tokens` may
+  still overflow the provider's real limit, or trim more than necessary.
+- **Memory is per session and model-written.** No long-term, cross-session memory.
+- **Provider support.** OpenAI-compatible chat completions only. Retries cover HTTP
+  429 and 5xx only; network errors and other 4xx fail immediately, and a stream that
+  breaks mid-reply is reported as an error, not resumed.
+- **Plain-text storage.** Transcripts and the config (which may hold the token and, if
+  you chose, an API key) are plain files protected only by `0600` permissions.
+
+## Honest state of the project
+
+rust-agent is **early / alpha**: the core loop, the CLI and the local dashboard work
+end to end and are covered by the tests described in
+[TECHNICAL.md](TECHNICAL.md#test-coverage-map), but many things are deliberately not
+there yet (multi-channel gateways, non-OpenAI providers, extension/MCP support, real
+shell sandboxing, TLS and multi-user auth, published releases). The authoritative list
+of what is done and what is **not** implemented is the
+[TODO section of the README](../README.md#todo); this guide describes the code as it
+is and should be updated together with it.

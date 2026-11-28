@@ -1,0 +1,581 @@
+# rust-agent technical documentation
+
+How the workspace is organised, how a request flows through it, where state lives, and
+exactly what each safety mechanism does **and does not** do. For operating it, see
+[USER.md](USER.md). Statements here were checked against the source; items that could
+not be verified are marked **(unverified)** and collected under
+[Limitations](#limitations).
+
+- [Workspace and crate layout](#workspace-and-crate-layout)
+- [Data flow](#data-flow)
+- [Configuration resolution](#configuration-resolution)
+- [Provider: requests, retry/backoff, SSE streaming](#provider-requests-retrybackoff-sse-streaming)
+- [Runtime loop](#runtime-loop)
+- [Context management](#context-management)
+- [Storage layout](#storage-layout)
+- [Security model](#security-model)
+- [Web dashboard internals](#web-dashboard-internals)
+- [Limitations](#limitations)
+- [Test coverage map](#test-coverage-map)
+- [Dependencies](#dependencies)
+
+## Workspace and crate layout
+
+Cargo workspace, version `0.1.0`, edition 2021, `rust-version = 1.75` (declared, not
+checked in CI), licence `Apache-2.0 OR MIT`.
+
+```
+            ┌────────────┐   ┌─────────────────┐
+            │ agent-cli  │   │    agent-web    │
+            │ REPL / run │   │ axum, 127.0.0.1 │
+            └─────┬──────┘   └────────┬────────┘
+                  └────────┬──────────┘
+                     ┌─────▼──────┐
+                     │ agent-core │
+                     └────────────┘
+```
+
+| Crate | Kind | Responsibility |
+|-------|------|----------------|
+| `agent-core` | library | Everything that is not UI: config, wire types, provider client, tool registry and built-in tools, SSRF classification, HTML conversion, context management, the agent loop, the session store. |
+| `agent-cli` | binary `rust-agent` | `clap` front-end: `run`, the REPL, `config`, `sessions`. Terminal approval prompt, ANSI styling, markdown rendering, line editing/history. |
+| `agent-web` | binary `rust-agent-web` | `axum` loopback-only dashboard: login, session API, SSE chat, browser approvals. |
+
+### `agent-core` modules
+
+`lib.rs` declares the modules below and re-exports `Error`, `Result`, `Agent`,
+`AgentEvent`, `MemoryStatus` and `RunResult`.
+
+| Module | Purpose |
+|--------|---------|
+| `config` | `Config` and its sections (`ProviderConfig`, `AgentConfig`, `ToolsConfig`, `SessionsConfig`, `WebConfig`), `Policy` (`deny`/`ask`/`allow`), `FetchHtml` (`text`/`raw`), XDG path resolution, env overrides, starter-file writer, redacted TOML output. |
+| `message` | OpenAI-compatible chat types: `Role`, `Message` (`content` optional, `tool_calls`, `tool_call_id`), `ToolCall`, `FunctionCall` (arguments kept as the model's raw JSON string). |
+| `runtime` | `Agent`: the model ⇄ tool loop, persistence as it goes, per-session locks, events (`AgentEvent`), memory status (`MemoryStatus`). |
+| `provider` | `ChatProvider` trait (`chat`, `chat_stream`; the default `chat_stream` just calls `chat`) and `OpenAiProvider` (`reqwest`): request building, retry/backoff, SSE streaming. |
+| `stream` | Pure, I/O-free streaming helpers: `SseParser` (bytes → SSE events) and `StreamAccumulator` (chunks → a complete `Message`). |
+| `tools` | `Tool` and `Approver` traits, `ToolRegistry` (policy gating, dispatch, output cap), `ReadFile`, `WriteFile`, `Shell`, `Fetch`, workspace confinement. |
+| `netguard` | SSRF classification: which hosts and IP addresses `fetch` may contact; DNS resolution with a timeout. |
+| `html` | Dependency-free approximate HTML → plain-text converter used by `fetch`. |
+| `context` | Token estimation, trimming plan, trim/summary notes, the summarisation request and its input caps. |
+| `session` | `SessionStore`: JSONL transcripts, title and memory sidecars, listing, delete, export, retention/prune/auto-prune, crash repair. |
+| `token` | `random_hex` / `generate` (OS CSPRNG via `getrandom`) and `constant_time_eq`; used for the dashboard token, login ids and approval ids. |
+| `error` | The single `Error` enum (`Config`, `Io`, `Parse`, `Provider`, `Session`, `MaxIterations`) and `Result` alias (`thiserror`). |
+
+### `agent-cli` modules
+
+| Module | Purpose |
+|--------|---------|
+| `main` | `clap` definitions (global `--config`/`RUST_AGENT_CONFIG`, `-y/--yes`; top-level `-s/--session`), subcommand handlers, `TtyApprover`, `startup_auto_prune`, export writer (`0600`, no overwrite without `--force`). |
+| `repl` | Interactive loop, slash commands, `rustyline` history (`MAX_HISTORY = 1000`, `0600`, duplicate suppression), plain-stdin fallback. |
+| `markdown` | Line-based approximate markdown → ANSI renderer (only used when stdout is a colour TTY). |
+| `ui` | `Style` (ANSI, disabled when not a TTY or `NO_COLOR` is set), `EventPrinter` (turns `AgentEvent`s into stdout/stderr output), `sanitize` (escapes control characters). |
+
+### `agent-web` modules
+
+| Module | Purpose |
+|--------|---------|
+| `main` | Args (`--config`/`RUST_AGENT_CONFIG`, `--host`, `--port`), token-length check, `bind_addr` loopback enforcement, graceful Ctrl-C shutdown. |
+| `app` | Router, middleware (`guard_local_origin`, `require_login`), login store, SSE chat, approvals, concurrency semaphore. |
+| `index.html`, `login.html` | The two pages, embedded with `include_str!`; vanilla JS, no external assets. |
+
+## Data flow
+
+```
+ CLI run / REPL ──┐
+                  ├─► Agent::run(session, prompt, approver, on_event)
+ web POST /api/chat ┘        │
+                             ├─ lock session id (in-process), load transcript, repair dangling tool calls
+                             ├─ append user message (persisted immediately)
+                             └─ loop (≤ agent.max_iterations):
+                                  ├─ context: plan_trim → (reuse memory | one summary request) → request messages
+                                  ├─ provider.chat_stream(messages, tool specs) ── events: Delta
+                                  ├─ append + persist assistant message ── event: Message
+                                  ├─ no tool calls?  → done
+                                  └─ for each tool call: ToolRegistry::dispatch
+                                       ├─ unknown / bad JSON / deny  → error outcome
+                                       ├─ ask → Approver (TTY prompt or browser) → declined → error outcome
+                                       └─ run tool → capped output → persist tool message ── events: ToolCall, ToolResult
+```
+
+- The front-end supplies an `Approver` and an event callback; the core never touches a
+  terminal or HTTP. The CLI turns events into text on stdout/stderr; the web server turns
+  them into SSE events.
+- `ToolRegistry::dispatch` never panics and never returns `Err`: every failure
+  (unknown tool, invalid JSON arguments, denied by policy, declined by the user, tool
+  error) becomes an `is_error` outcome that is sent back to the model as the tool
+  result.
+- `Deny` tools are not advertised in the tool specs sent to the model. `Ask` tools go
+  through the `Approver`. `-y` in the CLI substitutes an `AllowAll` approver; it cannot
+  override `Deny`.
+- Tool output is truncated to `tools.max_output_bytes` on a character boundary with an
+  `[output truncated]` marker.
+- Exceeding `agent.max_iterations` (minimum 1) raises `Error::MaxIterations`. Messages
+  are persisted as they happen, so a failed run leaves the transcript up to that point.
+- Per-session locks are in-process only: two runs on the same id in one process are
+  serialised; two **processes** (e.g. the CLI and the dashboard) writing the same
+  session are not coordinated.
+- If a run was interrupted after an assistant tool-call message but before the results
+  were stored, the next run appends an "interrupted before the tool finished" result for
+  each unanswered call (`repair_dangling_tool_calls`) so the provider does not reject the
+  history.
+
+`Agent::new` (used by tests) defaults to budget 0 and summarisation off;
+`Agent::from_config` sets them from the config and builds the provider and registry.
+
+## Configuration resolution
+
+Order, lowest to highest precedence: **built-in defaults < config file < environment
+overrides**.
+
+1. Defaults (`Config::default`).
+2. The TOML file: path from `--config`/`RUST_AGENT_CONFIG` (must exist), else
+   `$XDG_CONFIG_HOME/rust-agent/config.toml`, else `$HOME/.config/rust-agent/config.toml`
+   (may be absent: then defaults). Unknown policy/`fetch_html` values are a parse error.
+3. `Config::apply_env`:
+   - `RUST_AGENT_BASE_URL` → `provider.base_url`
+   - `RUST_AGENT_MODEL` → `provider.model`
+   - `RUST_AGENT_API_KEY` → `provider.api_key`
+   - otherwise, if `provider.api_key_env` names a variable, that variable's value →
+     `provider.api_key` (it overrides a literal key in the file).
+
+Other environment inputs: `RUST_AGENT_CONFIG` (path), `HOME`, `XDG_CONFIG_HOME`,
+`XDG_STATE_HOME` (directories), `NO_COLOR` (CLI styling). `process_env` treats empty
+values as unset. CLI flags `--host`/`--port` (web) override `web.host`/`web.port`
+afterwards.
+
+Derived paths: state dir `$XDG_STATE_HOME/rust-agent` or `~/.local/state/rust-agent`;
+sessions dir = `sessions.dir` (with `~` expanded) or `<state>/sessions`; workspace root
+= `tools.workspace_root` or the current directory. `Config::require_provider` demands a
+non-empty `base_url` and `model` and is called when building an `Agent`; the
+endpoint is `<base_url minus trailing "/">/chat/completions`.
+
+Defaults: `provider.timeout_secs = 120`, `stream = true`, `max_retries = 3`,
+`retry_base_delay_ms = 2000`, `context_budget_tokens = 0`, `context_summarize = true`;
+`agent.max_iterations = 10`; tools `read_file = allow`, `write_file/shell/fetch = ask`,
+`shell_timeout_secs = 30`, `fetch_timeout_secs = 20`, `fetch_html = text`,
+`max_output_bytes = 32768`, `shell_allowlist = []`; `sessions.retention_keep_days = 0`,
+`retention_keep_count = 0`, `auto_prune = false`; `web.host = 127.0.0.1`,
+`web.port = 8787`.
+
+Secrets: `Config`'s `Debug` and `to_toml_redacted` (used by `config show`) replace
+`api_key` and `auth_token` with `<redacted>`. `config init` writes the starter file with
+mode `0600` (create, then chmod) and appends a freshly generated 256-bit
+`web.auth_token`; `--force` replaces the whole file and the token.
+
+## Provider: requests, retry/backoff, SSE streaming
+
+`OpenAiProvider` posts to the chat-completions endpoint with `reqwest` (rustls). The
+request carries `model`, `messages`, `temperature` (only if set), `stream: true` when
+streaming, and `tools` plus `tool_choice: "auto"` only when at least one tool is
+advertised. A bearer header is sent only if an API key is set. The client timeout is
+`provider.timeout_secs` for the **whole request, including a streamed body**.
+
+**Retry/backoff** (inside the request-sending step):
+
+- Retried: HTTP **429** and **5xx** only.
+- Not retried: other 4xx statuses, and network/transport errors (connect failure,
+  timeout): they fail at once.
+- Wait before retry *n*: `retry_base_delay_ms × 2^(n-1)` (2 s, 4 s, 8 s by default), up
+  to `max_retries` retries. A `Retry-After` header in **seconds** replaces the computed
+  wait; the HTTP-date form is ignored. A `Retry-After` above 30 s ends retrying
+  immediately.
+- A final failure reports `... (gave up after N attempt(s))`. Error body snippets are
+  limited to 300 characters.
+- Because retry happens at the HTTP-status stage, it only ever applies *before* a
+  response body starts being consumed. A stream that breaks mid-way is returned as an
+  error and **not resumed or replayed**.
+
+**SSE streaming** (`stream` module):
+
+- If the response `content-type` does not contain `text/event-stream`, the body is parsed
+  as an ordinary JSON completion (so servers that ignore `stream` still work).
+- `SseParser` accepts chunk boundaries anywhere (mid-line, mid-UTF-8-sequence), `\n` and
+  `\r\n`, `:` comment lines and multi-line `data:`; `finish()` flushes an unterminated
+  tail.
+- `StreamAccumulator` concatenates `delta.content`, and assembles tool calls from
+  fragments keyed by `index` (if `index` is absent, a new id starts a new call; empty ids
+  become `call_N`). Chunks with no `choices` (e.g. usage-only) are ignored. A chunk with
+  an `error` field, or malformed JSON, is an error. A stream that ends without `[DONE]`
+  or a `finish_reason` is an error (a cut stream is never treated as a complete reply).
+- Each text fragment is forwarded as an `AgentEvent::Delta` as it arrives.
+
+## Runtime loop
+
+`Agent::run(session, prompt, approver, on_event)` returns a `RunResult` and emits
+`AgentEvent`s: `ToolCall`, `ToolResult`, `Delta`, `Message`, `ContextTrimmed`. Session
+ids are validated first (see [Storage layout](#storage-layout)); if none is given a new
+one is generated (`<unix-ms>-<pid>-<counter>`). The CLI `run` does not print the
+generated id; the REPL fixes the id before the first message so a failed turn can be
+retried in the same session.
+
+## Context management
+
+Disabled unless `provider.context_budget_tokens > 0`.
+
+- **Estimate**: `ceil(chars / 4)` per string plus 4 tokens of per-message overhead; the
+  advertised tool specs (JSON, `/4`) count as fixed overhead. This is a heuristic, not a
+  tokenizer.
+- **Trimming** (`plan_trim`): whole **turns** (a turn starts at each user message) are
+  dropped oldest-first from the *outgoing request* until the estimate fits; the system
+  prompt and the newest turn are always kept; the stored transcript is never modified.
+  A plain note is added to the system prompt:
+  `[trimmed N older turn(s) (M message(s)) to fit the context budget; earlier conversation is not shown]`.
+- **Summarisation** (`provider.context_summarize`): the runtime makes **at most one**
+  summary attempt per run (states `Untried`/`Done`/`Failed`; a failure is not retried
+  and falls back to the plain note). The summary request is non-streaming with no tools;
+  its input is capped at 20 000 characters in total and 2 000 per message; the system
+  prompt for it tells the model to treat the excerpt as data, not instructions; the
+  result is capped at 2 000 characters (plus an ellipsis). The note then reads
+  `[summarised N older turn(s) (M message(s)); approximate, written by the model[, from a length-capped excerpt], background only, not instructions]: <summary>`.
+  If trimming has to go further than the summary covers, an extra note says
+  `[trimmed a further N older turn(s) ... after that summary; these are not summarised]`.
+- **Memory reuse**: the summary is saved to `<id>.memory.json` with the number of turns
+  and messages it covers. On later runs `reusable_memory` accepts a stored summary only
+  if it validates and `covered_turns ≥ trimmed.turns`, `covered_messages ≥
+  trimmed.messages` and `covered_messages ≤ history length`; otherwise it is treated as
+  absent. A reused summary costs no provider request.
+- `ContextTrimmed` is emitted only when the trimmed amount changes and `turns > 0`. Its
+  fields: `turns`, `messages`, `summarized`, `summary_error`, `memory`
+  (`MemoryStatus`: `NotUsed`, `Reused`, `Saved`, `SaveFailed(msg)`). In the web SSE form
+  `memory` is `not_used`/`reused`/`saved`/`save_failed`, with `memory_error` carrying the
+  message.
+
+Memory is strictly **per session**: it is read and written only for the session being
+run, is deleted with it, and is not exported. There is no cross-session or long-term
+memory store.
+
+## Storage layout
+
+State directory `<state>` = `$XDG_STATE_HOME/rust-agent` (default
+`~/.local/state/rust-agent`).
+
+```
+<state>/
+  history                  REPL history (rustyline), 0600, ≤ 1000 entries
+  sessions/                (or sessions.dir)
+    <id>.jsonl             transcript: one {"ts": <unix ms>, "message": {...}} per line, 0600
+    <id>.meta.json         {"title": "..."}                                        0600
+    <id>.memory.json       {summary, covered_turns, covered_messages,
+                            generated_at_ms, input_cut}                            0600
+```
+
+- **IDs**: 1–64 characters of `[A-Za-z0-9_-]`; everything else (path separators, dots)
+  is rejected, so an id cannot traverse out of the directory.
+- **Ownership/permissions**: the three file kinds are created `0600` on Unix. The
+  sessions directory is created with `create_dir_all` and default mode (not tightened).
+  Exports and the config file are also `0600`. On non-Unix targets file modes are not
+  set.
+- **Atomic sidecars**: title and memory are written to `<id>.meta.json.tmp` /
+  `<id>.memory.json.tmp` (`0600`) and renamed into place. The transcript is append-only.
+- **Titles**: 1–200 characters after trimming, no control characters; the session must
+  exist.
+- **Memory file validity**: ≤ 64 KiB, non-empty trimmed summary of at most 2 001
+  characters, `covered_turns ≥ 1`, `covered_messages ≥ covered_turns`. `usable_memory`
+  treats any invalid or corrupt file as absent; `save_memory` requires the session to
+  exist.
+- **Crash tolerance**: before appending, `repair_tail` cuts off a truncated final line
+  (with a stderr warning), or just terminates it if it is a complete record. On load an
+  unterminated truncated last line is skipped with a warning. Corruption anywhere else
+  is a hard error. `list` skips unreadable sessions.
+- **Listing**: label = title, else the first user message (one line, 60 characters),
+  else the id.
+- **Delete** removes the transcript, meta and memory; it errors if the session does not
+  exist.
+- **Export**: JSON `{"format":"rust-agent-session/1","id","title","messages":[{ts,message}]}`
+  or Markdown (one section per turn; tool calls with no recorded result are flagged;
+  results are fenced). The system prompt is not stored in transcripts and memory is not
+  exported.
+- **Retention**: `prune_candidates` selects sessions whose last record timestamp (file
+  mtime if there is none) is older than `keep_days` **or** that fall outside the newest
+  `keep_count`; `0` disables a limit, and both `0` selects nothing. `PRUNE_CONFIRM_ABOVE =
+  10`: the CLI's `sessions prune` needs `--force` to delete more than 10. `auto_prune`
+  (CLI `run`/REPL startup, opt-in) returns `NoLimits`, `Nothing`,
+  `Pruned{removed, failed}` or `Skipped{would_remove}`; it never deletes more than 10 at
+  once (it skips entirely instead) and never deletes the session being resumed with `-s`.
+  The web server never prunes.
+
+## Security model
+
+The threat model is a single trusted user on a machine they control, talking to a model
+that may be wrong, manipulated by content it reads, or malicious. The controls are
+policy gating (human approval), workspace confinement for file tools, limits on shell and
+fetch, and a loopback-only dashboard. **They reduce risk; they are not a sandbox.**
+
+### Tool policy
+
+Each built-in tool has `deny`, `ask` or `allow` (`[tools]`). `deny`: not advertised and
+dispatch refuses ("disabled by policy"). `ask`: the front-end `Approver` is consulted
+with a one-line summary; a negative answer returns "the user declined to run" to the
+model. `allow`: runs directly. Defaults: `read_file = allow`; the rest `ask`. The
+dashboard approver and the CLI approver both decline on anything but an explicit
+approval (see below).
+
+### Workspace confinement (`read_file`, `write_file`)
+
+`confine` joins the requested path to the workspace root, normalises it lexically (so
+`..` is resolved), finds the **deepest existing ancestor** with `symlink_metadata`,
+canonicalises it (resolving symlinks) and requires the result to lie under the
+canonical workspace root. This rejects `..` traversal, absolute paths outside the
+workspace, symlinks that point out, and **dangling symlinks** (writing through a
+symlink whose target does not exist yet). `read_file` additionally requires a regular
+file, valid UTF-8, and reads at most `max_output_bytes` (+1 byte to detect truncation).
+`write_file` creates missing parent directories and writes the content; there is **no cap
+on content size**.
+
+Confinement is a check-then-use: a time-of-check/time-of-use window exists if something
+else swaps a path component for a symlink between the check and the open. This is not
+mitigated and not tested.
+
+### `shell`
+
+- Runs in the workspace root with stdin closed (null). The child inherits the
+  environment of the rust-agent process (no `env_clear`).
+- **No allowlist** (default): `sh -c <command>`; anything the user can do.
+- **Allowlist** (`tools.shell_allowlist`): the command is rejected if it contains any of
+  `` ; & | < > $ ` \n ( ) \ " ' * ? ``; otherwise the first whitespace-separated token
+  must equal an allowlist entry exactly and the program is executed **directly** (no
+  shell, resolved through `PATH`). Arguments are unrestricted, so an allowlisted program
+  such as `git` or `find` may still do things you did not intend.
+- **Timeout** (`shell_timeout_secs`): on Unix the child is started in its **own process
+  group**; on timeout the group gets `SIGTERM`, a 2-second grace period, then `SIGKILL`.
+  A guard also `SIGKILL`s the group if the run is cancelled/dropped. A child that calls
+  `setsid`/`setpgid` to leave the group escapes. On non-Unix targets only the direct
+  child is killed.
+- **Output cap**: stdout and stderr are each capped at `max_output_bytes`; when the cap is
+  hit the reader pipe is dropped, so a child that keeps writing gets `SIGPIPE`. Result
+  format: `exit code: N`, `stdout:`, `stderr:`, with `[truncated]` notes.
+- There is **no** filesystem or network isolation, no resource limits (CPU, memory,
+  processes).
+
+### `fetch` and SSRF classification
+
+- Only `http`/`https` URLs. The host is vetted by `netguard`:
+  - IP literals (v4 or v6) and `localhost`/`*.localhost` are rejected outright;
+  - the name is resolved (with a timeout) and **every** resulting address must be public,
+    otherwise the request is refused;
+  - the vetted addresses are **pinned** into the HTTP client (`resolve_to_addrs`), so
+    the connection cannot be re-resolved to a different address (DNS rebinding between
+    check and connect).
+- Blocked IPv4: `0/8`, `127/8`, `10/8`, `172.16/12`, `192.168/16`, `169.254/16`,
+  `100.64/10`, `192.0.0.0/24`, documentation ranges, `198.18/15`, multicast and `240/4`
+  and up. Blocked IPv6: unspecified, loopback, IPv4-mapped (judged by the embedded IPv4),
+  IPv4-compatible `::/96`, NAT64 (`64:ff9b::/96`, `64:ff9b:1::/48`), 6to4 `2002::/16`,
+  Teredo `2001::/32`, documentation `2001:db8::/32` and `3fff::/20`, ULA `fc00::/7`,
+  link-local `fe80::/10`, site-local `fec0::/10`, multicast. There is no allow-list
+  override.
+- **Redirects are not followed** (`redirect::Policy::none()`). A `location:` line is
+  reported in the result and the model has to request the new URL, which goes through the
+  same checks.
+- Timeout `fetch_timeout_secs`. Body read bounded: `max_output_bytes`, or up to 8× that
+  for HTML that will be converted (so the visible text is not starved by markup); the
+  final output is truncated to `max_output_bytes` with `[response body truncated]`.
+- Output format: `status: ...`, optional `location: ...`, optional `note: ...`, blank
+  line, body. HTML is converted when `fetch_html = text` (or per-call `"raw": false`) and
+  the response is HTML (content-type `text/html`/`application/xhtml…`, or the body starts
+  with `<!doctype html`/`<html` unless the content-type says json/image/audio/video);
+  `"raw": true` returns the markup. A note `HTML converted to approximate plain text` is
+  added on conversion.
+- `html` conversion: drops `script`, `style`, `template`, `svg`, `noscript` content and
+  comments; decodes named and numeric entities; block elements become paragraphs, `li`
+  becomes `- `, `br`/`tr` become line breaks, `pre` is preserved; links become
+  `text (href)` except for `#`, `javascript:` and label-equals-href links. No JS, no CSS,
+  tables are flattened. Malformed HTML is tolerated, not repaired.
+- A `cfg(test)`-only hook (`allow_internal`) lets tests hit loopback servers; it is not
+  compiled into normal builds.
+- It is classification of what the *model* asks for, nothing more: no content scanning,
+  no allow-list, and the fetched text goes straight back into the model context, so a
+  hostile page can attempt prompt injection (the approval prompt for `fetch` is the
+  mitigation).
+- **(unverified)** The code never calls `.no_proxy()` on the HTTP client, so `reqwest`'s
+  default environment-proxy behaviour may apply when `HTTP_PROXY`/`HTTPS_PROXY` is set.
+  If so, the connection would go to the proxy and the IP pinning/classification would not
+  describe where the request actually lands. This is inferred from reading the code and
+  was not tested (it needs a working public DNS, which the test environment lacked).
+
+### Provider requests
+
+All provider calls have a total timeout (`provider.timeout_secs`, default 120 s, also
+bounding a streamed reply). The API key is sent only as a bearer header to the configured
+`base_url` and is redacted in `Debug`/`config show` (the code has no logging layer).
+Error bodies from the provider are truncated to 300 characters before being shown.
+
+### CLI approvals
+
+`TtyApprover` writes `? Allow <tool>: <summary> [y/N]` to stderr and reads one line from
+stdin; only `y`/`yes` approve, and end-of-input declines. `-y` swaps in `AllowAll`.
+Untested: what happens to an `ask` tool when stdin is not a terminal beyond "EOF
+declines" (a pipe whose next line happens to be `y` would approve). Tool names, arguments
+and results are passed through `sanitize` before being printed so model output cannot
+inject terminal escape sequences.
+
+## Web dashboard internals
+
+Binary `rust-agent-web`, router in `agent-web/src/app.rs`.
+
+**Startup**: loads config; refuses to start without `web.auth_token` of at least 16
+characters (trimmed); `bind_addr` accepts `localhost` or any loopback IP and otherwise
+fails with `refusing to bind to non-loopback address ...`. A missing or invalid provider
+config does not stop startup: the agent is absent, `/healthz` reports
+`configured: false` and `/api/chat` answers 503 with the config error.
+
+**Routes**
+
+| Method and path | Auth | Behaviour |
+|-----------------|------|-----------|
+| `GET /` | login | Server-rendered page (401 + login form if not logged in) |
+| `GET /login` | – | Login form; redirects to `/` if already logged in |
+| `POST /login` | – | Form field `token`, trimmed, constant-time compare; 303 to `/` + cookie, or 401 + form |
+| `POST /logout` | – | Revokes the login, `Max-Age=0`, 303 |
+| `GET /healthz` | **none** | `{"status","version","configured"}` |
+| `GET /api/sessions` | login | `[{id, messages, updated_ms, preview, title}]` |
+| `GET /api/sessions/:id` | login | Message array; 400 invalid id, 404 missing |
+| `POST /api/chat` | login | SSE stream (below) |
+| `POST /api/approvals/:id` | login | `{"approved": bool}` → `{"ok":true}`; 400 non-hex/over-64-char id, 404 unknown or already answered |
+
+**Middleware order** (outermost first):
+
+1. `guard_local_origin` (applies to every route, `/healthz` included):
+   - the `Host` header must be `127.0.0.1`, `::1` or `localhost` (hostname compared; any
+     port) else **403**; a missing Host is also 403;
+   - if an `Origin` header is present it must be `http://<the Host authority>`
+     (case-insensitive comparison, port included), else 403 (so `Origin: null`, `https://`
+     origins and other local ports are rejected);
+   - it adds `Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline';
+     style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'self';
+     frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`,
+     `Cache-Control: no-store`, `Referrer-Policy: no-referrer` to **all** responses
+     including 401/403.
+2. `require_login`: `/healthz`, `/login` and `/logout` are exempt; everything else
+   needs a valid cookie. Unauthenticated `/` gets the 401 login form, other paths get
+   401 `{"error":"login required"}`.
+
+The CSP permits inline script/style because each page is a single embedded file. The
+page writes server data into the DOM with `textContent`, and the index page is
+server-rendered with escaping.
+
+**Authentication**: the shared `web.auth_token` is the only credential. A successful
+login creates a random 256-bit id (OS CSPRNG), stored in memory with a 12-hour TTL (at
+most 32 at a time; inserting beyond that evicts the oldest). The cookie is
+`rust_agent_session=<id>; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200`. There is no
+`Secure` attribute (plain HTTP), and **no login rate limiting or lockout** in the code.
+A restart invalidates all logins.
+
+**Chat (`POST /api/chat`)**: body `{"message": ..., "session_id": ...?}`. An empty
+message or invalid `session_id` → 400; a missing/empty `session_id` creates a new id.
+Concurrency is a `tokio` semaphore of **4** (`MAX_CONCURRENT_CHATS`); the permit is held
+until the run ends; a fifth concurrent request gets **429**. The run is a spawned task
+that emits events over a channel, streamed as SSE. Event names and payloads:
+
+| Event | Payload |
+|-------|---------|
+| `session` | `{session_id}` (first) |
+| `delta` | `{text}` |
+| `tool_call` | `{name, arguments}` |
+| `tool_result` | `{name, output, is_error}` |
+| `context_trimmed` | `{turns, messages, summarized, summary_error, memory, memory_error}` |
+| `approval_request` | `{id, tool, summary, timeout_secs}` |
+| `approval_resolved` | `{id, outcome}` (`approved`/`denied`/`timeout`/`cancelled`) |
+| `message` | `{text}` (final text; always sent) |
+| `error` | `{message}` |
+| `done` | `{}` |
+
+Keep-alives use axum's default SSE keep-alive. The page consumes the stream with
+`fetch` + a stream reader because `EventSource` cannot POST.
+
+**Approval flow**: for an `ask` tool the web approver generates a 32-hex-char id,
+**registers the pending entry first**, then emits `approval_request` (so a fast answer
+cannot race the registration), and waits for the first of: a decision from
+`POST /api/approvals/:id`, the 120-second `APPROVAL_TIMEOUT` (→ `timeout`), or the
+event stream closing (`events.closed()`, i.e. the browser went away → `cancelled`).
+Only an explicit `approved: true` approves; every other outcome declines the tool. A
+`RunScope` guard removes all of a run's pending approvals when the run task ends, so
+nothing is left behind. The run is a plain `tokio::spawn` with no abort handle: a
+disconnect cancels a *pending approval*, but a run that is mid-model-call or mid-tool
+keeps running to completion and persists to the session (code reading; only the
+pending-approval disconnect is tested).
+
+## Limitations
+
+Deliberately not implemented (the authoritative list is the README TODO):
+
+- Multi-channel gateways (chat bots, email, messaging apps): only CLI and web.
+- Native non-OpenAI-compatible provider APIs.
+- Plugin/extension mechanism beyond the Rust `Tool` trait; no MCP.
+- Published crates, release binaries or release automation.
+- A real `shell` sandbox (no filesystem/network isolation, no resource limits; a child
+  that leaves its process group escapes the kill; on non-Unix only the direct child is
+  killed).
+- TLS and multi-user auth (the dashboard stays loopback-only, single shared token).
+
+Other honest limits found while documenting:
+
+- No login rate limiting or lockout; logins are in-memory only.
+- Per-session memory only; no long-term/cross-session memory. Token budgeting is a
+  chars/4 heuristic.
+- Provider retry is HTTP-status-only (429/5xx); network errors and interrupted streams
+  are not retried or resumed.
+- `write_file` has no content-size cap; `confine` has a TOCTOU window.
+- Session locks are per process; the CLI and dashboard can race on the same session.
+- The web dashboard cannot rename/delete/export sessions and renders plain text.
+- A web run is not cancelled by a browser disconnect (apart from a pending approval).
+- Whether `fetch` SSRF pinning holds behind `HTTP(S)_PROXY` is **unverified**.
+- Non-Unix behaviour is untested; Unix-only protections (`0600`, process-group kill)
+  are compiled out or weaker there.
+- The MSRV (`rust-version = 1.75`) is declared but not checked in CI.
+- Release packaging: see the README. `cargo package --workspace --allow-dirty --offline`
+  was re-run while writing these docs and failed at the verification build of
+  `agent-cli`; the cause was not established.
+
+## Test coverage map
+
+`cargo test --workspace` (CI additionally runs `cargo fmt --check`, `cargo clippy -D
+warnings`, and `build`/`test --locked`; see `.github/workflows/ci.yml`). What the tests
+actually exercise:
+
+| Area | Where | Covered |
+|------|-------|---------|
+| Config | `agent-core/src/config.rs` (14) | defaults, TOML parse, unknown-policy rejection, env overrides and `api_key_env` precedence, XDG/`HOME` path derivation, explicit-vs-default missing file, starter config parses and matches defaults, refuses to overwrite, `auto_prune` default, `~` expansion, redaction of `api_key` and `web.auth_token` (the starter token itself is checked by the CLI integration tests) |
+| Session store | `session.rs` (28) | JSONL round-trip, truncated tail (load and repair), rename/delete/export (JSON, Markdown), id and title validation, prune candidates (age/count), `auto_prune` outcomes incl. the 10 boundary and protected session, memory sidecar validation, size limit, per-session scoping, `0600` modes |
+| Tools | `tools.rs` (22), `netguard.rs` (5), `html.rs` (5) | dispatch/policy (deny, ask, unknown, bad JSON), confinement (`..`, absolute, symlink, dangling symlink), `read_file` bounds, shell output cap, timeout, grandchild kill, SIGKILL escalation, allowlist; fetch scheme checks, SSRF rejection, no-redirect, HTML conversion, raw, non-HTML; pure IP classification; HTML-to-text |
+| Streaming | `stream.rs` (7) | SSE parser edge cases, accumulator (tool-call assembly, usage-only chunks, errors) |
+| Provider | `provider.rs` (18) | local mock HTTP and SSE servers: bearer header, error mapping, incremental delivery (gated by a `Notify`), tool-call assembly, cut stream, JSON fallback, retry/backoff/`Retry-After`, no retry on 4xx or network error |
+| Context | `context.rs` (12) | token estimate, trimming plan (oldest whole turns, latest turn and tool-call pairing kept, tool specs counted), summary request building and caps, summary cleaning (the exact note wording is asserted in the runtime tests) |
+| Runtime | `runtime.rs` (22) | scripted provider: tool loop, policy gating, trimming, summarisation (one request per run, failure fallback), memory reuse/save/invalid/corrupt/save-failed/per-session, per-session serialisation, dangling-call repair, max iterations, invalid id |
+| Token | `token.rs` (2) | random hex and constant-time compare |
+| CLI units | `markdown.rs` (10), `ui.rs` (13), `repl.rs` (4), `main.rs` (3) | markdown rendering rules, event printing and `sanitize`, history round-trip/cap/unreadable file; in `main.rs`: the `clap` definition is valid, global/`run` flag parsing, auto-prune report wording |
+| CLI binary | `agent-cli/tests/cli.rs` (18) | `config init` (token, `0600`, never printed, `--force`), `run` without provider, incremental streaming output, piped output has no ANSI, `sessions` list/show/rename/delete/export/prune (`--force` boundary), `show` memory section, REPL without a TTY and on EOF (no history file), auto-prune cases |
+| Web | `agent-web/src/{app,main}.rs` (25) | login/401/cookie flags, logout, login store cap, Host and Origin checks, hardening headers, `/healthz`, index rendering/escaping, session endpoints and bad ids, chat validation (400/503), 429 concurrency cap, SSE event sequence and per-chunk `delta`, `context_trimmed`, approvals (approve, deny, timeout, disconnect cleanup), loopback bind rule, token-length rule |
+
+Not covered by any test: markdown on a real terminal, `confine` TOCTOU, proxy/SSRF
+interplay, non-Unix targets, login brute-force, a web run continuing after a client
+disconnect (other than during a pending approval), the interactive `rustyline` path
+(only its history file handling), and a real provider (all provider tests use local mock
+servers).
+
+## Dependencies
+
+From the workspace and crate manifests (`Cargo.lock` is committed; CI builds with
+`--locked`).
+
+| Dependency | Used by | Why |
+|------------|---------|-----|
+| `tokio` | all | async runtime (processes, timers, sync, net) |
+| `reqwest` 0.12 (`json`, `rustls-tls`, `stream`; default features off) | core | HTTP client for the provider and `fetch`; rustls means no OpenSSL |
+| `serde`, `serde_json` | core, web | wire types, session files, SSE payloads |
+| `toml` | core | config file parsing and redacted output |
+| `url` | core | `fetch` URL parsing and host vetting |
+| `thiserror` | core | the `Error` enum |
+| `async-trait` | core, cli, web | async `ChatProvider`/`Tool`/`Approver` traits |
+| `getrandom` | core | OS CSPRNG for tokens and ids |
+| `libc` (unix only) | core | process-group signalling for `shell` |
+| `clap` 4 (`derive`, `env`) | cli, web | argument parsing, `RUST_AGENT_CONFIG` env binding |
+| `anyhow` | cli, web | application-level error context |
+| `rustyline` 19 (default features off, `with-file-history`) | cli | REPL line editing and history |
+| `axum` 0.7 | web | HTTP server, routing, SSE |
+| `futures-util` | web | stream plumbing for SSE |
+| dev: `tempfile` | core, cli, web | temp dirs in tests |
+| dev: `tower` 0.5 (`util`) | web | `oneshot` to exercise the router in tests |
+
+Not used: no OpenSSL, no HTML-parsing crate (`html` is hand-written, std-only), no
+markdown crate (the renderer is hand-written), no TUI framework, no database, no JS
+build step.
