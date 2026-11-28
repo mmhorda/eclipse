@@ -81,6 +81,15 @@ pub struct ProviderConfig {
     /// Ask the endpoint for a token-by-token (SSE) reply. Endpoints that ignore the
     /// request and answer with plain JSON still work; set `false` to never ask.
     pub stream: bool,
+    /// Extra attempts after a request fails with HTTP 429 or 5xx (0 = never retry).
+    /// Waits `retry_base_delay_ms`, then double, then double again: 2 s, 4 s, 8 s with
+    /// the defaults. Other 4xx statuses and network errors are never retried.
+    pub max_retries: u32,
+    pub retry_base_delay_ms: u64,
+    /// Soft cap on the conversation sent to the model, in estimated tokens (characters
+    /// / 4, a rough heuristic). When exceeded, the oldest turns are dropped and replaced
+    /// by a marker note. 0 = disabled.
+    pub context_budget_tokens: usize,
 }
 
 impl Default for ProviderConfig {
@@ -93,6 +102,9 @@ impl Default for ProviderConfig {
             temperature: None,
             timeout_secs: 120,
             stream: true,
+            max_retries: 3,
+            retry_base_delay_ms: 2000,
+            context_budget_tokens: 0,
         }
     }
 }
@@ -107,6 +119,9 @@ impl fmt::Debug for ProviderConfig {
             .field("temperature", &self.temperature)
             .field("timeout_secs", &self.timeout_secs)
             .field("stream", &self.stream)
+            .field("max_retries", &self.max_retries)
+            .field("retry_base_delay_ms", &self.retry_base_delay_ms)
+            .field("context_budget_tokens", &self.context_budget_tokens)
             .finish()
     }
 }
@@ -331,6 +346,13 @@ model = ""
 timeout_secs = 120
 # Stream replies token by token (falls back to a normal reply if the server cannot).
 # stream = true
+# Retry HTTP 429 / 5xx with exponential backoff (2s, 4s, 8s); 0 disables. Other 4xx
+# errors and network errors are not retried. Streams are only retried before they start.
+# max_retries = 3
+# retry_base_delay_ms = 2000
+# Approximate cap (chars/4 estimate) on the context sent per request; the oldest turns
+# are trimmed past it, with a "[trimmed N older turns]" note. 0 = disabled.
+# context_budget_tokens = 0
 
 [agent]
 max_iterations = 10

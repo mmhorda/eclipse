@@ -36,6 +36,34 @@ pub struct OpenAiProvider {
     model: String,
     temperature: Option<f64>,
     stream: bool,
+    max_retries: u32,
+    retry_base_delay: Duration,
+}
+
+/// Longest wait honoured from a `Retry-After` header; a server asking for more is
+/// treated as a final failure rather than stalling the agent.
+const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
+
+/// Only rate limiting and server-side failures are worth repeating.
+fn is_retryable(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+/// Wait before retry number `retry` (1-based): base, 2x base, 4x base, ...
+fn backoff_delay(base: Duration, retry: u32) -> Duration {
+    base.saturating_mul(1u32 << (retry - 1).min(16))
+}
+
+/// A `Retry-After` given in seconds (the HTTP-date form is ignored).
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .map(Duration::from_secs)
 }
 
 impl fmt::Debug for OpenAiProvider {
@@ -64,6 +92,8 @@ impl OpenAiProvider {
             model: cfg.model.clone(),
             temperature: cfg.temperature,
             stream: cfg.stream,
+            max_retries: cfg.max_retries,
+            retry_base_delay: Duration::from_millis(cfg.retry_base_delay_ms),
         })
     }
 
@@ -105,23 +135,46 @@ fn clip(v: &Value) -> String {
 }
 
 impl OpenAiProvider {
-    /// POST the request; non-2xx statuses become errors carrying a snippet of the body.
+    /// POST the request. HTTP 429 and 5xx are retried up to `max_retries` times with
+    /// exponential backoff (a `Retry-After` in seconds replaces the computed wait, capped
+    /// at 30 s; a longer one ends the retries). Any other non-2xx status and any network
+    /// error fails immediately. The error says how many attempts were made. Only the
+    /// request is retried: a stream that breaks after it started is not resumed.
     async fn send(&self, body: &Value) -> Result<reqwest::Response> {
-        let mut req = self.client.post(&self.url).json(body);
-        if let Some(k) = &self.api_key {
-            req = req.bearer_auth(k);
+        let mut retries = 0u32;
+        loop {
+            let mut req = self.client.post(&self.url).json(body);
+            if let Some(k) = &self.api_key {
+                req = req.bearer_auth(k);
+            }
+            let resp = req.send().await.map_err(|e| {
+                let earlier = if retries > 0 {
+                    format!(" (after {retries} retried HTTP failure(s))")
+                } else {
+                    String::new()
+                };
+                Error::Provider(format!("request to {} failed: {e}{earlier}", self.url))
+            })?;
+            let status = resp.status();
+            if status.is_success() {
+                return Ok(resp);
+            }
+            let wait = retry_after(resp.headers());
+            let text = resp.text().await.unwrap_or_default();
+            let snippet: String = text.chars().take(300).collect();
+            let mut msg = format!("HTTP {status}: {snippet}");
+            if is_retryable(status) && self.max_retries > 0 {
+                if retries < self.max_retries && wait.map_or(true, |w| w <= MAX_RETRY_AFTER) {
+                    retries += 1;
+                    let delay =
+                        wait.unwrap_or_else(|| backoff_delay(self.retry_base_delay, retries));
+                    tokio::time::sleep(delay).await;
+                    continue;
+                }
+                msg.push_str(&format!(" (gave up after {} attempt(s))", retries + 1));
+            }
+            return Err(Error::Provider(msg));
         }
-        let resp = req
-            .send()
-            .await
-            .map_err(|e| Error::Provider(format!("request to {} failed: {e}", self.url)))?;
-        let status = resp.status();
-        if status.is_success() {
-            return Ok(resp);
-        }
-        let text = resp.text().await.unwrap_or_default();
-        let snippet: String = text.chars().take(300).collect();
-        Err(Error::Provider(format!("HTTP {status}: {snippet}")))
     }
 
     async fn read_json_reply(resp: reqwest::Response) -> Result<Message> {
@@ -193,6 +246,7 @@ mod tests {
             base_url: base.into(),
             model: "m".into(),
             api_key: Some("k".into()),
+            retry_base_delay_ms: 20,
             ..ProviderConfig::default()
         }
     }
@@ -458,12 +512,216 @@ mod tests {
         assert!(!h.await.unwrap().contains("\"stream\""));
 
         let (base, _h) = serve_once("500 Internal Server Error", "boom").await;
-        let p = OpenAiProvider::new(&cfg(&base)).unwrap();
+        let mut c = cfg(&base);
+        c.max_retries = 0;
+        let p = OpenAiProvider::new(&c).unwrap();
         let err = p
             .chat_stream(&[Message::user("x")], &[], &|_| {})
             .await
             .unwrap_err()
             .to_string();
         assert!(err.contains("500") && err.contains("boom"), "{err}");
+    }
+
+    /// Serves one canned `(status, extra headers, body)` per connection, in order, and
+    /// returns how many requests it saw.
+    async fn serve_script(
+        script: Vec<(&'static str, &'static str, &'static str)>,
+    ) -> (String, tokio::task::JoinHandle<usize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let h = tokio::spawn(async move {
+            let mut seen = 0;
+            for (status, headers, body) in script {
+                let accepted = tokio::time::timeout(Duration::from_millis(500), listener.accept());
+                let Ok(Ok((mut s, _))) = accepted.await else {
+                    break;
+                };
+                read_request(&mut s).await;
+                seen += 1;
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                s.write_all(resp.as_bytes()).await.unwrap();
+            }
+            seen
+        });
+        (base, h)
+    }
+
+    const OK_BODY: &str = r#"{"choices":[{"message":{"role":"assistant","content":"ok"}}]}"#;
+
+    #[test]
+    fn backoff_doubles_from_the_base() {
+        let base = Duration::from_secs(2);
+        let waits: Vec<_> = (1..=3).map(|n| backoff_delay(base, n).as_secs()).collect();
+        assert_eq!(waits, [2, 4, 8]);
+        assert!(is_retryable(reqwest::StatusCode::TOO_MANY_REQUESTS));
+        assert!(is_retryable(reqwest::StatusCode::BAD_GATEWAY));
+        for s in [400, 401, 403, 404, 422] {
+            assert!(!is_retryable(reqwest::StatusCode::from_u16(s).unwrap()));
+        }
+        assert_eq!(ProviderConfig::default().max_retries, 3);
+        assert_eq!(ProviderConfig::default().retry_base_delay_ms, 2000);
+    }
+
+    #[tokio::test]
+    async fn retries_429_and_5xx_then_succeeds_with_backoff() {
+        let (base, server) = serve_script(vec![
+            ("429 Too Many Requests", "", "slow down"),
+            ("503 Service Unavailable", "", "busy"),
+            ("200 OK", "", OK_BODY),
+        ])
+        .await;
+        let mut c = cfg(&base);
+        c.retry_base_delay_ms = 60;
+        let p = OpenAiProvider::new(&c).unwrap();
+        let start = std::time::Instant::now();
+        let reply = p.chat(&[Message::user("x")], &[]).await.unwrap();
+        assert_eq!(reply.content.as_deref(), Some("ok"));
+        assert_eq!(server.await.unwrap(), 3);
+        assert!(
+            start.elapsed() >= Duration::from_millis(60 + 120),
+            "waited only {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn gives_up_after_max_retries_and_reports_it() {
+        let (base, server) = serve_script(vec![
+            ("500 Internal Server Error", "", "e1"),
+            ("500 Internal Server Error", "", "e2"),
+            ("500 Internal Server Error", "", "e3"),
+            ("502 Bad Gateway", "", "last"),
+            ("200 OK", "", OK_BODY),
+        ])
+        .await;
+        let p = OpenAiProvider::new(&cfg(&base)).unwrap();
+        let err = p
+            .chat(&[Message::user("x")], &[])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("502") && err.contains("last") && err.contains("gave up after 4 attempt"),
+            "{err}"
+        );
+        assert_eq!(server.await.unwrap(), 4, "1 try + 3 retries, no more");
+    }
+
+    #[tokio::test]
+    async fn other_4xx_are_not_retried() {
+        for status in ["400 Bad Request", "401 Unauthorized", "404 Not Found"] {
+            let (base, server) =
+                serve_script(vec![(status, "", "no"), ("200 OK", "", OK_BODY)]).await;
+            let p = OpenAiProvider::new(&cfg(&base)).unwrap();
+            let err = p
+                .chat(&[Message::user("x")], &[])
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains(&status[..3]) && !err.contains("gave up"),
+                "{err}"
+            );
+            assert_eq!(server.await.unwrap(), 1, "{status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn retries_can_be_disabled_and_retry_after_is_honoured() {
+        let (base, server) = serve_script(vec![
+            ("503 Service Unavailable", "", "down"),
+            ("200 OK", "", OK_BODY),
+        ])
+        .await;
+        let mut c = cfg(&base);
+        c.max_retries = 0;
+        let err = OpenAiProvider::new(&c)
+            .unwrap()
+            .chat(&[Message::user("x")], &[])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("503") && !err.contains("gave up"), "{err}");
+        assert_eq!(server.await.unwrap(), 1);
+
+        // `Retry-After: 0` replaces the (here huge) computed backoff.
+        let (base, server) = serve_script(vec![
+            ("429 Too Many Requests", "retry-after: 0\r\n", "wait"),
+            ("200 OK", "", OK_BODY),
+        ])
+        .await;
+        let mut c = cfg(&base);
+        c.retry_base_delay_ms = 600_000;
+        let reply = tokio::time::timeout(
+            Duration::from_secs(5),
+            OpenAiProvider::new(&c)
+                .unwrap()
+                .chat(&[Message::user("x")], &[]),
+        )
+        .await
+        .expect("Retry-After was ignored")
+        .unwrap();
+        assert_eq!(reply.content.as_deref(), Some("ok"));
+        assert_eq!(server.await.unwrap(), 2);
+
+        // A Retry-After beyond the cap is a final failure, not a long sleep.
+        let (base, server) = serve_script(vec![(
+            "429 Too Many Requests",
+            "retry-after: 3600\r\n",
+            "later",
+        )])
+        .await;
+        let err = OpenAiProvider::new(&cfg(&base))
+            .unwrap()
+            .chat(&[Message::user("x")], &[])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("429") && err.contains("gave up after 1 attempt"),
+            "{err}"
+        );
+        assert_eq!(server.await.unwrap(), 1);
+    }
+
+    #[tokio::test]
+    async fn streaming_requests_are_retried_before_the_stream_starts() {
+        let (base, server) = serve_script(vec![
+            ("503 Service Unavailable", "", "busy"),
+            ("200 OK", "", OK_BODY),
+        ])
+        .await;
+        let p = OpenAiProvider::new(&cfg(&base)).unwrap();
+        let reply = p
+            .chat_stream(&[Message::user("x")], &[], &|_| {})
+            .await
+            .unwrap();
+        assert_eq!(reply.content.as_deref(), Some("ok"));
+        assert_eq!(server.await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn network_errors_are_not_retried() {
+        // Nothing listens here: one failed connection, reported as is.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        drop(listener);
+        let mut c = cfg(&base);
+        c.retry_base_delay_ms = 600_000;
+        let err = tokio::time::timeout(
+            Duration::from_secs(5),
+            OpenAiProvider::new(&c)
+                .unwrap()
+                .chat(&[Message::user("x")], &[]),
+        )
+        .await
+        .expect("network error was retried with backoff")
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("failed"), "{err}");
     }
 }
