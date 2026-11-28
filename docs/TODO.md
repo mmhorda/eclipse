@@ -8,7 +8,7 @@ milestone below carries the design decisions already made so they are not re-lit
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
 - **Status:** 0.1.0, alpha. Core loop, CLI, dashboard, sessions, streaming, cancellation,
   approvals, plugins, profiles, provider wire profiles all work and are tested.
-  532 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
+  535 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (public, Apache-2.0).
 - **Read next:** [docs/USER.md](USER.md) for how it behaves today,
   [docs/TECHNICAL.md](TECHNICAL.md) for how it is built, [docs/RIG-STUDY.md](RIG-STUDY.md)
@@ -60,7 +60,7 @@ the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved
 
 **State:** M1, M2, M3, M4, M9, M10, M11 and M16 are done. `.env`, precedence and redaction, `[cli]`,
 `[web]`, the hook surface and the context files are all in, and every one of them drives
-something real; 532 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
+something real; 535 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
 with M2, which is what it was waiting for.
 
 Next, in this order:
@@ -1077,7 +1077,7 @@ exactly once and is visible in the readout.
 ```sh
 cd /mnt/sandbox/projects/rust-agent
 git pull                              # repo: github.com/mmhorda/eclipse
-CARGO_NET_OFFLINE=1 ./verify.sh      # 532 tests, fmt + clippy, must be green
+CARGO_NET_OFFLINE=1 ./verify.sh      # 535 tests, fmt + clippy, must be green
 ./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why
 ```
 
