@@ -8,7 +8,7 @@ milestone below carries the design decisions already made so they are not re-lit
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
 - **Status:** 0.1.0, alpha. Core loop, CLI, dashboard, sessions, streaming, cancellation,
   approvals, plugins, profiles, provider wire profiles all work and are tested.
-  535 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
+  577 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (public, Apache-2.0).
 - **Read next:** [docs/USER.md](USER.md) for how it behaves today,
   [docs/TECHNICAL.md](TECHNICAL.md) for how it is built, [docs/RIG-STUDY.md](RIG-STUDY.md)
@@ -26,8 +26,8 @@ surface (`975318d`). Details in `CHANGELOG.md`.
 | **M1** | `.env` + per-surface, per-profile config | **done** — `[user]` landed with M2 | M |
 | **M2** | Context files: `AGENT.md`, `USER.md`, `MEMORY.md` | **done** — the agent knows who it is talking to, and a repo can tell it how to work | L |
 | **M3** | Tools schema, one source of truth | **done** — `tools list`, `tools schema`, `[tools] disabled`; plugins, skills and docs all describe the one descriptor | M |
-| **M4** | Skills (`SKILL.md`) | **done** — the big capability multiplier, and the reason for M2's memory; the `script` tool is M5's | L |
-| M5 | `scripts/` the agent writes | small, high value: a workflow becomes a file | S |
+| **M4** | Skills (`SKILL.md`) | **done** — the big capability multiplier, and the reason for M2's memory; the `script` tool followed in M5 | L |
+| **M5** | `scripts/` the agent writes | **done** — a workflow becomes a file: `script` tool, `eclipse scripts`, `write_file` into the directory, scripts on `shell`'s `PATH` | S |
 | M6 | `install.sh`, versions, releases | so it can be installed and versioned by anyone, incl. Max | S |
 | **M16** | First run: `eclipse setup` | **done** — the door: no install should need a hand-edited TOML to start | M |
 | **M3b** | Approvals and model selection | **done** — the two things felt within an hour of installing: a y/N prompt for everything, and one model with no way to see what the server serves | S |
@@ -56,20 +56,19 @@ Recommended order is the table order. M10 can swap with M11 if a provider is fla
 M1 → M2 → M4 is the spine: config decides where the files live, M2 defines what goes into
 the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved.
 
-## Now — M1, M2, M3, M4, M9, M10, M11 and M16 landed; next is M5
+## Now — M1, M2, M3, M4, M5, M9, M10, M11 and M16 landed; next is M12
 
-**State:** M1, M2, M3, M4, M9, M10, M11 and M16 are done. `.env`, precedence and redaction, `[cli]`,
+**State:** M1, M2, M3, M4, M5, M9, M10, M11 and M16 are done. `.env`, precedence and redaction, `[cli]`,
 `[web]`, the hook surface and the context files are all in, and every one of them drives
-something real; 535 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
+something real; 577 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
 with M2, which is what it was waiting for.
 
 Next, in this order:
 
-1. **M5 — `scripts/` the agent writes.** M4 left it a head start: skills already ship
-   `scripts/`, and `shell` takes a `cwd` inside a skill's directory, which is the stand-in the
-   `script` tool replaces.
-   Then **M12** (routes, aux tasks, subagents), then **M18** (upgrade) — M17 (resume) is done —
-   both small, both felt daily, and neither needs anything that is not already in place.
+1. **M12 — model routes, fallback, aux tasks, subagents.** The aux slot for housekeeping
+   already exists, and local-first with degrade-on-failure cannot be written down today.
+   Then **M18** (upgrade) — M17 (resume) is done — small, felt daily, and it needs nothing that
+   is not already in place. M5 is done; its section says what it left for later.
 2. **M9b — make the hooks reachable.** A `[hooks]` table naming shipped hooks
    (`redact-secrets` first). It needs a settings story before it needs code. The other two
    M9b items are blocked, not skipped: `documents` / `history` in `RequestPatch` wait for
@@ -533,7 +532,91 @@ non-zero.
 editing plugin-shipped skills; enforcing `requires`; and showing a skill's `version` or `tags`
 anywhere but `skills view`.
 
-## M5 — `scripts/`: workflows the agent writes
+## M5 state — what landed
+
+**State: done.**
+
+**What landed:**
+
+- `Config::scripts_dir(env)` and `[tools] script` (`ask`). The directory is `scripts/` under
+  `context_dir`, so it is the profile's when a profile is in effect and the shared one
+  otherwise, and it is always absolute.
+- `tools_script.rs`: the `script` tool (`list`, or run by name with `args`), the refusal table,
+  the listing, and the environment a script gets. `shell` and `script` share one
+  `run_to_completion` (timeout with a process-group kill, output cap, drop kills the group), so
+  they cannot drift apart. `ToolRegistry::from_config_full` takes the scripts directory;
+  `registry_for` passes it.
+- `shell`: scripts directory first on `PATH` and `ECLIPSE_SCRIPTS_DIR`; `cwd` accepts it.
+  Plugin tool and hook processes get `ECLIPSE_SCRIPTS_DIR` (`Plugins::with_scripts_dir`).
+- `write_file`: the scripts directory is a second allowed root, confined against its own
+  canonical form; every other path is refused with both roots named.
+- `eclipse scripts list [--json] | run <name> [args...] | cat <name>`.
+- Docs: USER (a Scripts section), TECHNICAL (module rows, storage layout, tool environment,
+  build-once description, coverage map), CHANGELOG.
+
+**Decisions worth keeping (the plan was ambiguous, or silent, on each):**
+
+- **`list` needs no approval, decided once.** `Tool::needs_approval(&self, args) -> bool`
+  (default `true`) is consulted by `ToolRegistry::dispatch_call` when the policy is `ask`;
+  `ScriptTool` answers `false` for exactly the calls that parse as `{"list": true}`. A
+  call that does not parse needs approval, so a malformed call can never skip the prompt.
+  `deny` and `disabled` still block listing: they never ask anything. There is no second
+  tool and no second code path.
+- **`list` refuses `args` as well as `name`.** The plan only names `name`; `args` with no
+  `name` has no meaning either, and silently dropping it is the guess the plan says not to
+  make.
+- **`null` is an absent argument; any other wrong type is `InvalidArgs`**, naming the argument
+  (and `args[i]` for an element). This is M4's lesson, applied.
+- **The plan says `PATH` of `shell` *and plugin tools*; the task says only `shell`, and
+  `ECLIPSE_SCRIPTS_DIR` for plugins.** Plugins get the variable and no `PATH` change. A plugin
+  runs a command it trusts, and putting an agent-writable directory ahead of the system on its
+  `PATH` would let a script named `git` replace the `git` a plugin meant to run.
+- **With `shell_allowlist` set, the scripts directory is not put on `shell`'s `PATH`**, only in
+  `ECLIPSE_SCRIPTS_DIR`. The allowlist resolves its program through `PATH`, so otherwise a
+  script named after an allowed program would run in its place and the allowlist would be
+  decoration. The allowlist still constrains `shell` only; `script` has its own policy.
+- **`write_file` does not set the executable bit.** It would be one more thing the approval
+  prompt does not show. The agent runs `chmod +x` through `shell`; the descriptions of
+  `write_file` and `script` say so, and a script that is not executable is refused with
+  `chmod +x` in the reason and is flagged (not hidden) in `list`.
+- **A file with no `#!` line** is refused by the kernel (`ENOEXEC`); the tool says what to add
+  rather than printing `Exec format error`. Eclipse does not guess an interpreter.
+- **Scripts are flat.** A name has no separator, so the directory has no subdirectories as far
+  as the tool is concerned; `list` shows regular files only, and skips dotfiles (editor swap
+  files, `.DS_Store`).
+- **A description is the first `#` line after an optional shebang; empty `#` lines are
+  skipped** and the result is cut at 200 characters. Only the first 4 KiB of each file is
+  read, and a listing is capped at 200 scripts with "N more not shown". A symlink that leaves
+  the directory is listed, flagged, and never read, so `list` cannot be used to read a file
+  elsewhere.
+- **The tool description is built once, when the registry is created.** `Tool::description`
+  cannot be computed per call. It names up to 20 scripts; `{"list": true}` is the
+  authoritative answer if the directory changed during the run, and the description says so.
+- **`eclipse scripts run` has no timeout and inherits stdio.** The timeout limits an agent; a
+  person can press Ctrl-C, and a pipeline needs the script's real stdin and stdout. It exits
+  with the script's code (`128+n` for a signal). A refusal goes to stderr and exits `126`, so
+  it cannot be confused with a script that returned `1`.
+- **`eclipse scripts cat` reads at most 1 MiB** (the M4 rule: bound any read of a file the
+  agent wrote) and works on a file that is not executable.
+- The script's `$0` is its canonical path, so what was checked is what runs.
+- `--config <file>` does not move the scripts directory: it follows `context_dir`, like the
+  other per-profile directories, which derives from `XDG_CONFIG_HOME` / `HOME`.
+
+**Done when** (each a test by name; see the coverage map): a live run writes a script and a
+second run calls it by name (`a_run_writes_a_script_and_a_later_run_calls_it_by_name`);
+traversal, an absolute path, a missing file and a non-executable file are each refused with a
+reason; a script that overruns `shell_timeout_secs` is killed along with a child it started;
+`PATH` and `ECLIPSE_SCRIPTS_DIR` reach `shell` and `ECLIPSE_SCRIPTS_DIR` reaches a plugin
+process; `write_file` refuses a path outside both roots, naming both.
+
+**Left for later, deliberately:** `read_file` into the scripts directory (the agent can
+`shell cat` it, and `eclipse scripts cat` is for people); subdirectories; a `PATH` change for
+plugins; a timeout on `eclipse scripts run`; setting the executable bit from `write_file`;
+interpreter guessing for a file with no shebang; per-script policy (every script is `ask`
+together, or none); a `scripts` allowance for tools other than `write_file`; and Windows
+(executability is a Unix mode check, and the process-group kill is Unix only).
+
+## M5 — `scripts/`: workflows the agent writes — DONE
 
 **Today:** the agent can only run shell commands inline; a procedure it works out is lost
 unless it writes it into a file itself and remembers.
@@ -1077,7 +1160,7 @@ exactly once and is visible in the readout.
 ```sh
 cd /mnt/sandbox/projects/rust-agent
 git pull                              # repo: github.com/mmhorda/eclipse
-CARGO_NET_OFFLINE=1 ./verify.sh      # 535 tests, fmt + clippy, must be green
+CARGO_NET_OFFLINE=1 ./verify.sh      # 577 tests, fmt + clippy, must be green
 ./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why
 ```
 

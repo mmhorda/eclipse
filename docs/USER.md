@@ -546,7 +546,8 @@ reason and an unknown name with the names that exist.
   are yours: a plugin's files are refused. A skill created mid-session can be loaded at once;
   it joins the prompt index next session.
 
-**Running a skill's script.** There is no separate script tool yet. A skill that ships
+**Running a skill's script.** The [`script` tool](#scripts) runs scripts *you and the agent
+wrote*, from one directory; a skill's own files are run through `shell`. A skill that ships
 `scripts/backup.sh` says `bash scripts/backup.sh`, and the agent runs it with the `shell` tool
 and `cwd` set to the skill's directory, so the relative path means what the author meant.
 `cwd` is accepted for the workspace and for a skill's directory and nothing else; the refusal

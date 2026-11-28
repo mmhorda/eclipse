@@ -31,7 +31,30 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 - The opening pane gains a `skills` group, by source.
 - **`shell` takes an optional `cwd`**, accepted only inside the workspace or inside a
   discovered skill's directory, so a skill's `bash scripts/backup.sh` runs as it was written.
-  This stands in for M5's `script` tool, which is not built.
+  This was the stand-in for the `script` tool, which now runs the scripts the agent writes.
+
+- **Scripts: workflows the agent writes.** `<config dir>/scripts/` (or the profile's
+  `scripts/`) is a directory the agent is meant to write into. The new **`script`** tool
+  (`ask` by default, `[tools] script`) lists what is there with each file's first comment line
+  (`{"list": true}`, answered without a prompt), or runs one by name with arguments, from that
+  directory, with the limits `shell` has: `shell_timeout_secs` with a process-group kill, and
+  `max_output_bytes`. An empty name, `/`, `\` or `..`, an absolute path, a missing file, a
+  non-regular file, a file that is not executable (the reason says `chmod +x`) and a symlink
+  that leads out of the directory are each refused with a reason. `list` combined with `name`
+  or `args` is refused rather than guessed at.
+- **`shell` finds scripts as commands.** The scripts directory is first on its `PATH` and in
+  `ECLIPSE_SCRIPTS_DIR`, and is accepted as a `cwd`. With `shell_allowlist` set only the
+  variable is given, so a script cannot stand in for an allowed program. Plugin tool and hook
+  processes get `ECLIPSE_SCRIPTS_DIR` too.
+- **`write_file` may write inside the scripts directory** as well as the workspace, and
+  refuses anything else with a message naming both. It does not set the executable bit; the
+  agent runs `chmod +x` through `shell`.
+- **`eclipse scripts list [--json] | run <name> [args...] | cat <name>`.** `run` gives the
+  script this terminal's stdio and exits with its exit code (`126` when it is refused).
+  `script` appears in `eclipse tools list` and `eclipse tools schema`, its description
+  naming the scripts that existed when the registry was built.
+- `Tool::needs_approval`, so one tool can have a form that runs nothing (`script`'s listing)
+  beside one that does, without a second tool.
 
 - **Pick up where you left off.** `eclipse -c` reopens the most recently used session for the
   profile, and `-c run "…"` continues it for a single prompt. In the interface, `/resume` lists
