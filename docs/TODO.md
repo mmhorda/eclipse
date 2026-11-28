@@ -1688,7 +1688,7 @@ Nothing is waiting here right now.
 ```sh
 cd ~/src/eclipse
 git pull                              # repo: github.com/mmhorda/eclipse
-CARGO_NET_OFFLINE=1 ./verify.sh      # 836 tests, fmt + clippy, must be green
+CARGO_NET_OFFLINE=1 ./verify.sh      # 932 tests, fmt + clippy, must be green
 ./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why
 ```
 
