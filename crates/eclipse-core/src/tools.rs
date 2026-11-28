@@ -14,6 +14,12 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 
+/// `~` and `/` are the two characters a JSON Pointer escapes; tool names avoid them today,
+/// but a name is a string and this keeps `$ref` honest for a plugin that does not.
+fn json_pointer_token(name: &str) -> String {
+    name.replace('~', "~0").replace('/', "~1")
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ToolError {
     #[error("invalid arguments: {0}")]
@@ -73,6 +79,59 @@ pub struct ToolSpecFunction {
     pub parameters: Value,
 }
 
+/// Who put this tool in the registry. Shown by `eclipse tools list`, in the panel and in the
+/// schema document's description of itself, because "which tool is this and who added it" is
+/// the first question when an extension misbehaves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ToolSource {
+    /// Compiled in, or registered by the runtime on the agent's behalf (the `memory` tool).
+    Builtin,
+    /// A `kind = "tool"` plugin. The name is the plugin directory's name.
+    Plugin(String),
+    /// A skill that declared `requires` and had its tool registered (M4).
+    Skill(String),
+}
+
+impl ToolSource {
+    /// `builtin`, `plugin:<name>` or `skill:<name>` — one spelling, used everywhere.
+    pub fn label(&self) -> String {
+        match self {
+            Self::Builtin => "builtin".to_string(),
+            Self::Plugin(name) => format!("plugin:{name}"),
+            Self::Skill(name) => format!("skill:{name}"),
+        }
+    }
+}
+
+impl Serialize for ToolSource {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.serialize_str(&self.label())
+    }
+}
+
+/// Everything known about one tool, in one place.
+///
+/// The model request ([`ToolSpec`]), `eclipse tools list`, `eclipse tools schema` and the tests
+/// all derive from this, so the four cannot disagree about what a tool is called, what it takes
+/// or who added it. `advertised` is the only field that is about this *configuration* rather
+/// than the tool: the descriptor still reports a denied tool, because an operator needs to see
+/// that it exists and why it is not offered.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct ToolDescriptor {
+    pub name: String,
+    pub description: String,
+    /// JSON Schema for the arguments object.
+    pub parameters: Value,
+    pub policy: Policy,
+    pub source: ToolSource,
+    /// Whether the model is offered this tool. False for a policy of `deny` or for anything
+    /// named in `[tools] disabled`.
+    pub advertised: bool,
+}
+
+/// The `$id` of the document `eclipse tools schema` prints.
+pub const TOOL_SCHEMA_ID: &str = "urn:eclipse:tools";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolOutcome {
     pub output: String,
@@ -111,6 +170,9 @@ impl ToolOutcome {
 struct Entry {
     tool: Arc<dyn Tool>,
     policy: Policy,
+    source: ToolSource,
+    /// Named in `[tools] disabled`: never advertised, never runs, whatever the policy says.
+    disabled: bool,
 }
 
 pub struct ToolRegistry {
@@ -180,26 +242,122 @@ impl ToolRegistry {
         r
     }
 
+    /// Register a built-in (or runtime-provided) tool.
     pub fn register(&mut self, tool: Arc<dyn Tool>, policy: Policy) {
+        self.register_with_source(tool, policy, ToolSource::Builtin);
+    }
+
+    /// Register a tool and say who added it. Plugins use this so that `tools list` can point
+    /// at the directory to look at when something is wrong.
+    pub fn register_with_source(
+        &mut self,
+        tool: Arc<dyn Tool>,
+        policy: Policy,
+        source: ToolSource,
+    ) {
+        self.tools.insert(
+            tool.name().to_string(),
+            Entry {
+                tool,
+                policy,
+                source,
+                disabled: false,
+            },
+        );
+    }
+
+    /// Remove tools named in `[tools] disabled`, returning the names that matched nothing.
+    ///
+    /// Called once after everything is registered — built-ins, plugin tools, the memory tool —
+    /// because a plugin tool can only be found after plugins load. The unknown names come back
+    /// instead of being ignored: a typo in this list is a tool the operator believes is off.
+    pub fn disable(&mut self, names: &[String]) -> Vec<String> {
+        let mut unknown = Vec::new();
+        for name in names {
+            match self.tools.get_mut(name) {
+                Some(entry) => entry.disabled = true,
+                None => unknown.push(name.clone()),
+            }
+        }
+        unknown
+    }
+
+    /// Every registered tool, advertised or not, in name order.
+    pub fn descriptors(&self) -> Vec<ToolDescriptor> {
         self.tools
-            .insert(tool.name().to_string(), Entry { tool, policy });
+            .iter()
+            .map(|(name, entry)| ToolDescriptor {
+                name: name.clone(),
+                description: entry.tool.description().to_string(),
+                parameters: entry.tool.parameters(),
+                policy: entry.policy,
+                source: entry.source.clone(),
+                advertised: !entry.disabled && entry.policy != Policy::Deny,
+            })
+            .collect()
+    }
+
+    /// Names the model is offered, in name order.
+    pub fn advertised_names(&self) -> Vec<String> {
+        self.descriptors()
+            .into_iter()
+            .filter(|d| d.advertised)
+            .map(|d| d.name)
+            .collect()
+    }
+
+    /// One JSON Schema document describing every tool call this registry allows.
+    ///
+    /// A call is `{"name": …, "arguments": {…}}`; `oneOf` gives one branch per *advertised*
+    /// tool, pinning `name` with `const` and validating `arguments` against the tool's
+    /// parameters schema in `$defs`. `$defs` carries every registered tool's schema, including
+    /// ones this configuration does not offer, so an external client can validate a call it
+    /// got hold of even after the policy changed.
+    pub fn schema_document(&self) -> Value {
+        let mut defs = serde_json::Map::new();
+        let mut branches = Vec::new();
+        for d in self.descriptors() {
+            let pointer = json_pointer_token(&d.name);
+            defs.insert(d.name.clone(), d.parameters.clone());
+            if !d.advertised {
+                continue;
+            }
+            branches.push(json!({
+                "type": "object",
+                "description": d.description,
+                "properties": {
+                    "name": { "const": d.name },
+                    "arguments": { "$ref": format!("#/$defs/{pointer}") },
+                },
+                "required": ["name", "arguments"],
+                "additionalProperties": false,
+            }));
+        }
+        json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": TOOL_SCHEMA_ID,
+            "title": "Eclipse tool calls",
+            "description": "One branch per tool the model is offered: `name` pins the tool and                             `arguments` is validated against its parameters schema in `$defs`.",
+            "oneOf": branches,
+            "$defs": defs,
+        })
     }
 
     pub fn names(&self) -> Vec<String> {
         self.tools.keys().cloned().collect()
     }
 
-    /// Specs for every tool that is not denied.
+    /// Specs for every tool the model is offered, derived from [`Self::descriptors`].
     pub fn specs(&self) -> Vec<ToolSpec> {
-        self.tools
-            .values()
-            .filter(|e| e.policy != Policy::Deny)
-            .map(|e| ToolSpec {
+        self.descriptors()
+            .into_iter()
+            .filter(|d| d.advertised)
+            .map(|d| ToolSpec {
                 kind: "function",
                 function: ToolSpecFunction {
-                    name: e.tool.name().to_string(),
-                    description: e.tool.description().to_string(),
-                    parameters: e.tool.parameters(),
+                    name: d.name,
+                    description: d.description,
+                    parameters: d.parameters,
                 },
             })
             .collect()
@@ -243,6 +401,11 @@ impl ToolRegistry {
                 }
             }
         };
+        if entry.disabled {
+            return ToolOutcome::err(format!(
+                "tool `{name}` is disabled in the config (`[tools] disabled`)"
+            ));
+        }
         if entry.policy == Policy::Deny {
             return ToolOutcome::err(format!("tool `{name}` is disabled by policy"));
         }
@@ -788,6 +951,48 @@ mod tests {
         }
     }
 
+    struct Other;
+
+    #[async_trait]
+    impl Tool for Other {
+        fn name(&self) -> &str {
+            "other"
+        }
+        fn description(&self) -> &str {
+            "the other one"
+        }
+        fn parameters(&self) -> Value {
+            json!({
+                "type": "object",
+                "properties": {"text": {"type": "string", "description": "what to say"}},
+                "required": ["text"],
+                "additionalProperties": false
+            })
+        }
+        async fn call(&self, _: Value) -> Result<String, ToolError> {
+            Ok("other".into())
+        }
+    }
+
+    /// A name JSON Pointers need to escape.
+    struct Slashed;
+
+    #[async_trait]
+    impl Tool for Slashed {
+        fn name(&self) -> &str {
+            "a/b~c"
+        }
+        fn description(&self) -> &str {
+            "escaped"
+        }
+        fn parameters(&self) -> Value {
+            json!({"type": "object", "properties": {}})
+        }
+        async fn call(&self, _: Value) -> Result<String, ToolError> {
+            Ok(String::new())
+        }
+    }
+
     struct CountingApprover(AtomicUsize, bool);
 
     #[async_trait]
@@ -802,6 +1007,265 @@ mod tests {
         let mut r = ToolRegistry::new(64);
         r.register(Arc::new(Echo), policy);
         r
+    }
+
+    /// A deliberately small JSON Schema checker for the keywords this project emits.
+    ///
+    /// Written by hand rather than pulling in a validator: the point is not to be general, it
+    /// is to catch the failure that actually hurts — a typo'd keyword (`requried`,
+    /// `descrition`) that every model server silently ignores, leaving a tool whose arguments
+    /// are unconstrained. A closed vocabulary turns those into a failing test.
+    const KEYWORDS: &[&str] = &[
+        "$schema",
+        "$id",
+        "$ref",
+        "$defs",
+        "$comment",
+        "title",
+        "description",
+        "type",
+        "properties",
+        "required",
+        "additionalProperties",
+        "items",
+        "enum",
+        "const",
+        "default",
+        "oneOf",
+        "anyOf",
+        "allOf",
+        "not",
+        "minLength",
+        "maxLength",
+        "pattern",
+        "format",
+        "minimum",
+        "maximum",
+        "minItems",
+        "maxItems",
+        "uniqueItems",
+        "examples",
+        "deprecated",
+    ];
+
+    fn check_schema(node: &Value, path: &str, problems: &mut Vec<String>) {
+        match node {
+            Value::Object(map) => {
+                for (k, v) in map {
+                    if k == "properties" || k == "$defs" {
+                        // A map of *user-chosen* names, each holding a schema: only the
+                        // values are schemas, so do not judge the keys here.
+                        if let Value::Object(props) = v {
+                            for (name, sub) in props {
+                                check_schema(sub, &format!("{path}.{k}.{name}"), problems);
+                            }
+                        } else {
+                            problems.push(format!("{path}.{k} is not an object"));
+                        }
+                        continue;
+                    }
+                    if !KEYWORDS.contains(&k.as_str()) {
+                        problems.push(format!("{path}: unknown keyword `{k}`"));
+                    }
+                    check_schema(v, &format!("{path}.{k}"), problems);
+                }
+                if let Some(Value::Array(req)) = map.get("required") {
+                    if let Some(Value::Object(props)) = map.get("properties") {
+                        for r in req {
+                            if let Some(name) = r.as_str() {
+                                if !props.contains_key(name) {
+                                    problems.push(format!(
+                                        "{path}: `required` names `{name}`, which is not in `properties`"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Value::Array(items) => {
+                for (i, v) in items.iter().enumerate() {
+                    check_schema(v, &format!("{path}[{i}]"), problems);
+                }
+            }
+            Value::String(_) if path.ends_with(".$ref") => {}
+            _ => {}
+        }
+    }
+
+    /// Resolve every `$ref` in the document, then check the vocabulary of everything it points
+    /// at. Fails with a readable list rather than one assertion.
+    fn assert_schema_is_sound(doc: &Value, defs: &serde_json::Map<String, Value>) {
+        let mut problems = Vec::new();
+        check_schema(doc, "$", &mut problems);
+        let mut refs = Vec::new();
+        fn collect_refs(node: &Value, out: &mut Vec<String>) {
+            match node {
+                Value::Object(map) => {
+                    for (k, v) in map {
+                        if k == "$ref" {
+                            if let Some(r) = v.as_str() {
+                                out.push(r.to_string());
+                            }
+                        }
+                        collect_refs(v, out);
+                    }
+                }
+                Value::Array(a) => a.iter().for_each(|v| collect_refs(v, out)),
+                _ => {}
+            }
+        }
+        collect_refs(doc, &mut refs);
+        assert!(!refs.is_empty(), "the document refers to $defs");
+        for r in &refs {
+            let target = r
+                .strip_prefix("#/$defs/")
+                .unwrap_or_else(|| panic!("a $ref must point into $defs: {r}"));
+            // A JSON Pointer escapes `~` as `~0` and `/` as `~1`; the key in `$defs` is the
+            // raw name.
+            let key = target.replace("~1", "/").replace("~0", "~");
+            if !defs.contains_key(&key) {
+                problems.push(format!("$ref {r} does not resolve"));
+            }
+        }
+        assert!(problems.is_empty(), "{problems:#?}");
+    }
+
+    #[test]
+    fn every_tool_describes_itself_in_one_place() {
+        let r = registry(Policy::Allow);
+        let d = r.descriptors();
+        assert_eq!(d.len(), 1);
+        assert_eq!(d[0].name, "echo");
+        assert_eq!(d[0].policy, Policy::Allow);
+        assert_eq!(d[0].source, ToolSource::Builtin);
+        assert!(d[0].advertised);
+        // The model request and the listing cannot drift apart.
+        assert_eq!(r.specs()[0].function.parameters, d[0].parameters);
+        assert_eq!(r.specs()[0].function.description, d[0].description);
+    }
+
+    #[test]
+    fn provenance_says_which_plugin_offered_a_tool() {
+        let mut r = ToolRegistry::new(64);
+        r.register(Arc::new(Echo), Policy::Ask);
+        assert_eq!(r.descriptors()[0].source.label(), "builtin");
+        let mut r = ToolRegistry::new(64);
+        r.register_with_source(
+            Arc::new(Echo),
+            Policy::Ask,
+            ToolSource::Plugin("memory-bank".into()),
+        );
+        assert_eq!(r.descriptors()[0].source.label(), "plugin:memory-bank");
+        let json = serde_json::to_value(r.descriptors()).unwrap();
+        assert_eq!(json[0]["source"], "plugin:memory-bank");
+    }
+
+    #[test]
+    fn the_schema_document_describes_every_advertised_tool_and_only_those_branches() {
+        let mut r = ToolRegistry::new(64);
+        r.register(Arc::new(Echo), Policy::Allow);
+        r.register_with_source(Arc::new(Other), Policy::Deny, ToolSource::Builtin);
+        let doc = r.schema_document();
+        assert_eq!(
+            doc["$schema"],
+            "https://json-schema.org/draft/2020-12/schema"
+        );
+        assert_eq!(doc["$id"], TOOL_SCHEMA_ID);
+
+        let defs = doc["$defs"].as_object().expect("$defs is an object");
+        assert!(defs.contains_key("echo") && defs.contains_key("other"));
+        assert_schema_is_sound(&doc, defs);
+
+        // A denied tool exists in $defs (its schema is still worth validating against) but is
+        // not something a client may call, so it is not a branch.
+        let branches = doc["oneOf"].as_array().expect("oneOf is an array");
+        assert_eq!(branches.len(), 1, "{branches:#?}");
+        assert_eq!(branches[0]["properties"]["name"]["const"], "echo");
+        assert_eq!(
+            branches[0]["properties"]["arguments"]["$ref"],
+            "#/$defs/echo"
+        );
+    }
+
+    #[test]
+    fn a_real_argument_object_validates_against_its_own_branch() {
+        let mut r = ToolRegistry::new(64);
+        r.register_with_source(Arc::new(Other), Policy::Allow, ToolSource::Builtin);
+        let doc = r.schema_document();
+        let defs = doc["$defs"].as_object().unwrap();
+        assert_schema_is_sound(&doc, defs);
+
+        // Follow the branch the way a client would: name -> const, arguments -> $defs.
+        let branch = &doc["oneOf"][0];
+        let name = branch["properties"]["name"]["const"].as_str().unwrap();
+        assert_eq!(name, "other");
+        let target = branch["properties"]["arguments"]["$ref"]
+            .as_str()
+            .unwrap()
+            .strip_prefix("#/$defs/")
+            .unwrap();
+        let schema = &defs[target];
+        let required: Vec<&str> = schema["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(required, ["text"]);
+        let args = json!({"text": "hi"});
+        for key in &required {
+            assert!(args.get(*key).is_some(), "missing {key}");
+            let want = schema["properties"][*key]["type"].as_str().unwrap();
+            assert_eq!(
+                want,
+                match &args[*key] {
+                    Value::String(_) => "string",
+                    Value::Number(_) => "number",
+                    _ => "other",
+                }
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_disabled_tool_is_not_offered_and_cannot_be_called() {
+        let mut r = registry(Policy::Allow);
+        assert_eq!(r.advertised_names(), ["echo"]);
+        assert!(r.disable(&["echo".into()]).is_empty());
+        assert!(r.specs().is_empty(), "not offered to the model");
+        assert!(r.advertised_names().is_empty());
+        // Still registered, so the listing can say it exists and why it is off.
+        assert_eq!(r.descriptors().len(), 1);
+        assert!(!r.descriptors()[0].advertised);
+        assert_eq!(r.names(), ["echo"]);
+        // A call that names it is refused, and the refusal names the reason, not the policy.
+        let out = r.dispatch("echo", "{\"text\":\"x\"}", &AllowAll).await;
+        assert!(out.is_error);
+        assert!(out.output.contains("`[tools] disabled`"), "{}", out.output);
+    }
+
+    #[test]
+    fn disabling_overrides_an_allow_policy_and_reports_names_that_match_nothing() {
+        let mut r = ToolRegistry::new(64);
+        r.register(Arc::new(Echo), Policy::Allow);
+        let unknown = r.disable(&["echo".into(), "nosuchtool".into()]);
+        assert_eq!(unknown, ["nosuchtool"], "a typo is reported, not ignored");
+        assert!(r.specs().is_empty());
+        // Deny and disabled are different states, and say so differently.
+        let mut r = ToolRegistry::new(64);
+        r.register(Arc::new(Echo), Policy::Deny);
+        assert!(!r.descriptors()[0].advertised);
+        assert!(r.descriptors()[0].source == ToolSource::Builtin);
+    }
+
+    #[test]
+    fn a_tool_name_with_pointer_characters_still_produces_a_resolving_ref() {
+        let mut r = ToolRegistry::new(64);
+        r.register_with_source(Arc::new(Slashed), Policy::Allow, ToolSource::Builtin);
+        let doc = r.schema_document();
+        let defs = doc["$defs"].as_object().unwrap();
+        assert_schema_is_sound(&doc, defs);
     }
 
     #[tokio::test]

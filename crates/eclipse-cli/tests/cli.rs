@@ -1682,3 +1682,182 @@ fn a_context_file_over_the_total_budget_is_dropped_and_said_so() {
         "the drop is never silent: {shown}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn tools_list_shows_policy_provenance_and_whether_the_model_is_offered_a_tool() {
+    let home = tempfile::tempdir().unwrap();
+    write_plugin(
+        home.path(),
+        "greeter",
+        "name = \"greeter\"\nversion = \"0.1.0\"\n\
+         [[tool]]\nname = \"greet\"\ndescription = \"Say hello\"\n\
+         command = [\"true\"]\npolicy = \"allow\"\n",
+    );
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\
+         [plugins]\nenabled = [\"greeter\"]\n\
+         [tools]\ndisabled = [\"shell\"]\n",
+    );
+
+    let out = run(home.path(), &["tools", "list"]);
+    assert!(out.status.success(), "{out:?}");
+    let listed = stdout(&out);
+
+    // Every built-in is there, with the policy the defaults give it.
+    for row in [
+        "read_file   allow   builtin",
+        "write_file  ask     builtin",
+        "fetch       ask     builtin",
+        "memory      allow   builtin",
+    ] {
+        assert!(listed.contains(row), "{row} missing from:\n{listed}");
+    }
+    // A plugin's tool says which plugin.
+    assert!(
+        listed.contains("greet       allow   plugin:greeter"),
+        "{listed}"
+    );
+    // Disabled is not the same as denied, and the listing says which.
+    assert!(listed.contains("no (disabled)"), "{listed}");
+    assert!(listed.contains("5 offered to the model"), "{listed}");
+
+    // --json is the same facts, machine-readable.
+    let out = run(home.path(), &["tools", "list", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    let described: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let by_name = |name: &str| {
+        described
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["name"] == name)
+            .unwrap_or_else(|| panic!("{name} missing"))
+            .clone()
+    };
+    assert_eq!(by_name("greet")["source"], "plugin:greeter");
+    assert_eq!(by_name("greet")["policy"], "allow");
+    assert_eq!(by_name("greet")["advertised"], true);
+    assert_eq!(by_name("shell")["advertised"], false);
+    assert_eq!(
+        by_name("shell")["policy"],
+        "ask",
+        "disabled is not a policy change"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn tools_schema_is_one_document_and_leaves_disabled_tools_out_of_its_branches() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\
+         [tools]\ndisabled = [\"shell\"]\n",
+    );
+    let out = run(home.path(), &["tools", "schema"]);
+    assert!(out.status.success(), "{out:?}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+
+    assert_eq!(
+        doc["$schema"],
+        "https://json-schema.org/draft/2020-12/schema"
+    );
+    assert_eq!(doc["$id"], "urn:eclipse:tools");
+    let branches: Vec<&str> = doc["oneOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["properties"]["name"]["const"].as_str().unwrap())
+        .collect();
+    assert!(
+        branches.contains(&"read_file") && branches.contains(&"memory"),
+        "{branches:?}"
+    );
+    assert!(
+        !branches.contains(&"shell"),
+        "a disabled tool is not a branch"
+    );
+    // Its arguments schema is still described: the tool exists, this configuration just does
+    // not offer it.
+    assert!(doc["$defs"]["shell"].is_object(), "{:?}", doc["$defs"]);
+    // Every $ref resolves into $defs.
+    for b in doc["oneOf"].as_array().unwrap() {
+        let r = b["properties"]["arguments"]["$ref"].as_str().unwrap();
+        let name = r.strip_prefix("#/$defs/").expect("a local ref");
+        assert!(doc["$defs"].get(name).is_some(), "{r} does not resolve");
+    }
+    // The schema is a usable description of the arguments, not just names.
+    let read = &doc["$defs"]["read_file"];
+    assert_eq!(read["type"], "object");
+    assert!(read["properties"]["path"]["type"] == "string", "{read:#?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_disabled_tool_is_neither_offered_to_the_model_nor_run_when_the_model_asks_anyway() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = home.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let (base, bodies, server) = serve_tool_then_reply(
+        "shell",
+        r#"{"command":"touch canary.txt"}"#,
+        "I could not run it",
+    );
+    write_config(
+        home.path(),
+        &format!(
+            "[provider]\nbase_url = \"{base}\"\nmodel = \"m\"\n\
+             [tools]\nworkspace_root = \"{}\"\nshell = \"allow\"\ndisabled = [\"shell\"]\n",
+            workspace.display()
+        ),
+    );
+
+    let out = run(home.path(), &["run", "make a file"]);
+    server.join().unwrap();
+    assert!(
+        out.status.success(),
+        "the run survives a refused call: {out:?}"
+    );
+
+    let first = bodies.recv().unwrap();
+    let body: serde_json::Value = serde_json::from_str(&first).unwrap();
+    let offered: Vec<&str> = body["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["function"]["name"].as_str().unwrap())
+        .collect();
+    assert!(
+        !offered.contains(&"shell"),
+        "not advertised even though its policy is allow: {offered:?}"
+    );
+    assert!(offered.contains(&"read_file"), "{offered:?}");
+
+    // The model asked anyway — a hallucinated call gets a refusal that names the reason.
+    let second = bodies.recv().unwrap();
+    assert!(
+        second.contains("disabled in the config"),
+        "the refusal says why: {second}"
+    );
+    assert!(
+        !workspace.join("canary.txt").exists(),
+        "the command never ran"
+    );
+}
+
+#[test]
+fn a_disabled_entry_that_names_nothing_is_reported_rather_than_ignored() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\
+         [tools]\ndisabled = [\"shel\"]\n",
+    );
+    let out = run(home.path(), &["tools", "list"]);
+    assert!(out.status.success(), "{out:?}");
+    let warned = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(warned.contains("shel"), "{warned}");
+    assert!(warned.contains("Available:"), "{warned}");
+}

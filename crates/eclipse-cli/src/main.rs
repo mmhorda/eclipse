@@ -9,7 +9,7 @@ use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use clap::{Parser, Subcommand};
 use eclipse_core::cancel::Cancel;
-use eclipse_core::config::{self, process_env, Config};
+use eclipse_core::config::{self, process_env, Config, Policy};
 use eclipse_core::context_files;
 use eclipse_core::message::Role;
 use eclipse_core::plugins;
@@ -90,6 +90,11 @@ enum Cmd {
         #[command(subcommand)]
         action: MemoryCmd,
     },
+    /// Inspect the tools the model is offered, and the schema that describes them
+    Tools {
+        #[command(subcommand)]
+        action: ToolsCmd,
+    },
 }
 
 #[derive(Subcommand)]
@@ -106,6 +111,18 @@ enum MemoryCmd {
     Edit,
     /// Drop the oldest entries until the file fits its budget
     Prune,
+}
+
+#[derive(Subcommand)]
+enum ToolsCmd {
+    /// Every registered tool: policy, where it came from, whether the model is offered it
+    List {
+        /// Machine-readable: one JSON descriptor per tool
+        #[arg(long)]
+        json: bool,
+    },
+    /// One JSON Schema document describing every tool call this configuration allows
+    Schema,
 }
 
 #[derive(Subcommand)]
@@ -572,6 +589,122 @@ fn warn_about_plugins(agent: &Agent) {
     }
 }
 
+/// The registry this configuration produces, plus anything that went wrong building it.
+/// `eclipse tools list` and `eclipse tools schema` both print this one object, built by the
+/// same function the agent uses, so neither can describe a registry that does not exist.
+fn build_registry(cfg: &Config) -> (eclipse_core::tools::ToolRegistry, Vec<String>) {
+    let loaded = plugins::load(&cfg.plugins_dirs(&process_env), &cfg.plugins.enabled);
+    let workspace = cfg.workspace_root(&process_env);
+    let mut problems = loaded.problems.clone();
+    let registry =
+        eclipse_core::runtime::registry_for(cfg, &loaded, &workspace, &process_env, &mut problems);
+    (registry, problems)
+}
+
+fn print_tools(cfg: &Config, style: &Style, json: bool) {
+    let (registry, problems) = build_registry(cfg);
+    let described = registry.descriptors();
+    for problem in &problems {
+        eprintln!("{} {problem}", style.yellow("warning:"));
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&described).unwrap_or_else(|_| "[]".into())
+        );
+        return;
+    }
+    println!(
+        "{} {}",
+        style.dim("profile:"),
+        style.cyan(cfg.profile_name())
+    );
+    println!(
+        "{} {} tools, {} offered to the model",
+        style.dim("registry:"),
+        described.len(),
+        described.iter().filter(|d| d.advertised).count()
+    );
+    println!();
+    let width = described
+        .iter()
+        .map(|d| d.name.len())
+        .chain(std::iter::once(4))
+        .max()
+        .unwrap_or(4);
+    let source_width = described
+        .iter()
+        .map(|d| d.source.label().len())
+        .chain(std::iter::once(6))
+        .max()
+        .unwrap_or(6);
+    // Widest cell wins, so a long source name or "no (disabled)" cannot bend the columns.
+    let rows: Vec<(String, String, String, String, String)> = described
+        .iter()
+        .map(|d| {
+            let offered = if d.advertised {
+                "yes".to_string()
+            } else if d.policy == Policy::Deny {
+                "no (policy)".to_string()
+            } else {
+                "no (disabled)".to_string()
+            };
+            (
+                d.name.clone(),
+                format!("{:?}", d.policy).to_lowercase(),
+                d.source.label(),
+                offered,
+                first_line(&d.description),
+            )
+        })
+        .collect();
+    let offered_width = rows
+        .iter()
+        .map(|r| r.3.len())
+        .chain(std::iter::once("OFFERED".len()))
+        .max()
+        .unwrap_or(7);
+    println!(
+        "{}",
+        style.dim(&format!(
+            "{:<width$}  {:<6}  {:<source_width$}  {:<offered_width$}  {}",
+            "NAME", "POLICY", "SOURCE", "OFFERED", "DESCRIPTION"
+        ))
+    );
+    for (name, policy, source, offered, description) in &rows {
+        println!(
+            "{:<width$}  {:<6}  {:<source_width$}  {:<offered_width$}  {}",
+            name, policy, source, offered, description
+        );
+    }
+    if described.iter().any(|d| !d.advertised) {
+        println!();
+        println!(
+            "{}",
+            style.dim(
+                "a tool that is not offered is still listed: `eclipse tools schema` describes \
+                 its arguments, and a call that names it is refused."
+            )
+        );
+    }
+    println!();
+    println!(
+        "{} {}",
+        style.dim("schema:"),
+        style.dim("eclipse tools schema > tools.schema.json")
+    );
+}
+
+/// The first line only: a description is prose, and a table wants one row.
+fn first_line(text: &str) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    if line.chars().count() > 96 {
+        format!("{}…", line.chars().take(95).collect::<String>())
+    } else {
+        line.to_string()
+    }
+}
+
 fn print_plugins(cfg: &Config, style: &Style) {
     let dirs = cfg.plugins_dirs(&process_env);
     let loaded = plugins::load(&dirs, &cfg.plugins.enabled);
@@ -727,6 +860,23 @@ async fn real_main() -> Result<()> {
             PluginsCmd::List => {
                 let cfg = load_config(&cli)?;
                 print_plugins(&cfg, &style);
+            }
+        },
+        Some(Cmd::Tools { action }) => match action {
+            ToolsCmd::List { json } => {
+                let cfg = load_config(&cli)?;
+                print_tools(&cfg, &style, *json);
+            }
+            ToolsCmd::Schema => {
+                let cfg = load_config(&cli)?;
+                let (registry, problems) = build_registry(&cfg);
+                for problem in &problems {
+                    eprintln!("{} {problem}", style.yellow("warning:"));
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&registry.schema_document())?
+                );
             }
         },
         Some(Cmd::Profiles { action }) => match action {

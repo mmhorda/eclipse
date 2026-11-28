@@ -6,8 +6,9 @@ use crate::message::Message;
 use crate::plugins::{self, Hooks, Plugins};
 use crate::provider::{ChatProvider, OpenAiProvider};
 use crate::session::SessionStore;
-use crate::tools::{Approver, ToolRegistry};
+use crate::tools::{Approver, ToolRegistry, ToolSource};
 use std::collections::HashMap;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 /// Progress notifications emitted while a prompt is being processed.
@@ -161,6 +162,59 @@ impl Approver for SerialApprover<'_> {
     }
 }
 
+/// The tool registry a configuration produces: built-ins with their policies, the tools of
+/// any enabled plugin, the `memory` tool, minus everything named in `[tools] disabled`.
+///
+/// [`Agent::from_config_with_env`] and `eclipse tools list` both call this. That is the whole
+/// point of it: a listing built by a second code path would eventually describe a registry the
+/// agent does not have.
+pub fn registry_for(
+    cfg: &Config,
+    loaded: &Plugins,
+    workspace: &Path,
+    env: EnvFn,
+    problems: &mut Vec<String>,
+) -> ToolRegistry {
+    let mut registry = ToolRegistry::from_config(&cfg.tools, workspace.to_path_buf());
+    let builtin = registry.names();
+    let (plugin_tools, plugin_problems) =
+        loaded.tools(workspace, cfg.tools.max_output_bytes, &builtin);
+    problems.extend(plugin_problems);
+    for offered in plugin_tools {
+        registry.register_with_source(
+            offered.tool,
+            offered.policy,
+            ToolSource::Plugin(offered.plugin),
+        );
+    }
+
+    // The memory tool writes MEMORY.md, which is the agent's own file rather than the user's
+    // data: it is registered as `allow` so remembering a fact does not turn every turn into an
+    // approval prompt. Every change is reported in the transcript anyway.
+    if let Some(dir) = cfg.context_dir(env) {
+        let memory = crate::memory::Memory::new(
+            dir.join(&cfg.user.memory_file),
+            cfg.user.memory_budget_chars,
+        );
+        registry.register(
+            Arc::new(crate::tools_memory::MemoryTool::new(memory)),
+            crate::config::Policy::Allow,
+        );
+    }
+
+    // `[tools] disabled` is applied last: a plugin tool's name is only known once plugins have
+    // loaded, and the list must be able to name any of them.
+    let unknown = registry.disable(&cfg.tools.disabled);
+    if !unknown.is_empty() {
+        problems.push(format!(
+            "`[tools] disabled` names no registered tool: {}. Available: {}",
+            unknown.join(", "),
+            registry.names().join(", ")
+        ));
+    }
+    registry
+}
+
 impl Agent {
     pub fn new(
         provider: Arc<dyn ChatProvider>,
@@ -238,7 +292,7 @@ impl Agent {
 
     /// Every tool the model can call, in registry order — what the CLI banner lists.
     pub fn tool_names(&self) -> Vec<String> {
-        self.tools.names()
+        self.tools.advertised_names()
     }
 
     /// The context budget this agent trims to (0 = no budget set).
@@ -317,30 +371,11 @@ impl Agent {
         let provider = OpenAiProvider::with_profiles(&cfg.provider, &loaded.provider_profiles())?;
 
         let workspace = cfg.workspace_root(env);
-        let mut registry = ToolRegistry::from_config(&cfg.tools, workspace.clone());
-        let builtin = registry.names();
-        let (plugin_tools, problems) =
-            loaded.tools(&workspace, cfg.tools.max_output_bytes, &builtin);
-        loaded.problems.extend(problems);
-        for (tool, policy) in plugin_tools {
-            registry.register(tool, policy);
-        }
+        let mut problems = std::mem::take(&mut loaded.problems);
+        let mut registry = registry_for(cfg, &loaded, &workspace, env, &mut problems);
+        loaded.problems = problems;
         let hooks = Hooks::new(loaded.hooks(), workspace, cfg.profile_name());
-        let mut registry = registry.with_hooks(hooks);
-
-        // The memory tool writes MEMORY.md, which is the agent's own file rather than the
-        // user's data: it is registered as `allow` so remembering a fact does not turn every
-        // turn into an approval prompt. Every change is reported in the transcript anyway.
-        if let Some(dir) = cfg.context_dir(env) {
-            let memory = crate::memory::Memory::new(
-                dir.join(&cfg.user.memory_file),
-                cfg.user.memory_budget_chars,
-            );
-            registry.register(
-                Arc::new(crate::tools_memory::MemoryTool::new(memory)),
-                crate::config::Policy::Allow,
-            );
-        }
+        registry = registry.with_hooks(hooks);
 
         let store = SessionStore::new(cfg.sessions_dir(env)?);
         // The layered context: the configured prompt, the AGENT.md files found from the
@@ -2558,8 +2593,8 @@ mod tests {
         let mut registry = ToolRegistry::from_config(&ToolsConfig::default(), workspace.clone());
         let (tools, problems) = loaded.tools(&workspace, 4096, &registry.names());
         assert!(problems.is_empty(), "{problems:?}");
-        for (tool, policy) in tools {
-            registry.register(tool, policy);
+        for offered in tools {
+            registry.register(offered.tool, offered.policy);
         }
         let registry = registry.with_hooks(crate::plugins::Hooks::new(
             loaded.hooks(),

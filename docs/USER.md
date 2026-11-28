@@ -552,6 +552,25 @@ The model can call:
 Policies: `deny` hides the tool from the model and refuses to run it; `ask` runs it
 only if the front-end approver says yes; `allow` runs it without asking.
 
+`eclipse tools list` prints the same table for *your* install — including whatever
+plugins added — with each tool's policy, where it came from (`builtin`, `plugin:<name>`)
+and whether the model is currently offered it. `eclipse tools list --json` is the same
+facts for a script, and `eclipse tools schema` prints one JSON Schema document
+describing every tool call the configuration allows, which is what an external client
+should validate its arguments against.
+
+To remove a tool outright, name it in `[tools] disabled`:
+
+```toml
+[tools]
+disabled = ["shell", "greet"]
+```
+
+That is stronger than `deny`: the tool is not offered, a call that names it is refused
+with a message saying why, and it applies to plugin tools too. A name that matches
+nothing is reported rather than ignored, because a silent typo in this list is a tool you
+believe is off and is not.
+
 In the CLI an `ask` tool prints `? Allow <tool>: <summary> [y/N]` on stderr and reads
 a line from stdin. Only `y` or `yes` approves; anything else, including end of
 input, declines, and the model is told the user declined. `-y/--yes` approves every

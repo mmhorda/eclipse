@@ -422,6 +422,35 @@ status check:
   or a `finish_reason` is an error (a cut stream is never treated as a complete reply).
 - Each text fragment is forwarded as an `AgentEvent::Delta` as it arrives.
 
+## One description per tool
+
+`ToolRegistry::descriptors()` returns a `ToolDescriptor` per registered tool — name,
+description, JSON Schema for its arguments, policy, source (`builtin`, `plugin:<name>`,
+`skill:<name>`) and whether the model is offered it. Everything else derives from that: the
+`tools` array in the request (`specs()`), `eclipse tools list`, `eclipse tools list --json`,
+and the JSON Schema document `eclipse tools schema` prints. The CLI builds its registry through
+`runtime::registry_for`, the same function the agent uses, so a listing cannot describe a
+registry the agent does not have.
+
+That document is `$id: urn:eclipse:tools`, draft 2020-12, with `$defs` holding every
+registered tool's parameters schema and `oneOf` holding one branch per *advertised* tool:
+
+```json
+{"type": "object",
+ "properties": {"name": {"const": "read_file"},
+                "arguments": {"$ref": "#/$defs/read_file"}},
+ "required": ["name", "arguments"]}
+```
+
+A call is therefore validated as a pair: the name must be one that is offered, and the
+arguments must match that tool's schema. A tool that is not offered (policy `deny`, or named
+in `[tools] disabled`) is absent from `oneOf` and still present in `$defs` — the document
+refuses the call without forgetting how to describe it.
+
+The keyword vocabulary is closed and asserted by `check_schema` in `tools.rs`. It is not a
+general validator and does not try to be one; it exists to fail on a typo'd keyword
+(`requried`), which every model server silently ignores, leaving the arguments unconstrained.
+
 ## Runtime loop
 
 `Agent::run(session, prompt, approver, on_event)` returns a `RunResult` and emits

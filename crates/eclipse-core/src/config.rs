@@ -311,6 +311,10 @@ pub struct ToolsConfig {
     /// one after another; 0 is treated as 1. Results are committed in the order the model
     /// emitted the calls, whatever this is set to.
     pub concurrency: usize,
+    /// Tools to remove entirely, whatever their policy says. Not offered to the model, and a
+    /// call that names one is refused — the point is that a hallucinated call cannot slip
+    /// through. Stronger than `deny`: it also survives a plugin claiming the name.
+    pub disabled: Vec<String>,
 }
 
 impl Default for ToolsConfig {
@@ -327,6 +331,7 @@ impl Default for ToolsConfig {
             fetch_html: FetchHtml::Text,
             max_output_bytes: 32 * 1024,
             concurrency: 1,
+            disabled: Vec::new(),
         }
     }
 }
@@ -858,6 +863,9 @@ max_output_bytes = 32768
 # another; 0 is treated as 1. Results are always committed in the order the model asked for
 # them, and approvals are still asked one at a time.
 # concurrency = 1
+# Tools to remove entirely, whatever their policy says: not offered to the model, and a call
+# that names one is refused. Stronger than "deny".
+# disabled = ["shell"]
 
 [sessions]
 # dir = "~/.local/state/eclipse/sessions"

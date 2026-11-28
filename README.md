@@ -30,6 +30,10 @@ or keys.
 - **A real full-screen interface:** transcript, composer and a live readout (context fill,
   time to first token, tokens/s, cache hits, session totals) with tool calls shown as they
   run and approvals in a modal. `--plain`, or a pipe, gives the line-based REPL instead.
+- **Tools you can inspect:** every tool the model is offered is one description, printed by
+  `eclipse tools list` with its policy and where it came from, and emitted by
+  `eclipse tools schema` as a single JSON Schema document an external client can validate
+  arguments against. `[tools] disabled` removes a tool outright.
 - **Tells you what it is doing:** the CLI opens with a panel (model, endpoint, profile,
   every tool and plugin with what it contributes, context budget, workspace, session) and
   reports each request under the prompt — context used against the budget with a bar,

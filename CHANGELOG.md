@@ -8,6 +8,16 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Added
 
+- **Tools you can inspect.** Every tool the model is offered — built-in or from a plugin — is
+  one description: `eclipse tools list` prints policy, provenance (`builtin`,
+  `plugin:<name>`) and whether the model is offered it, `--json` prints the same facts, and
+  `eclipse tools schema` emits one JSON Schema (draft 2020-12, `$id: urn:eclipse:tools`)
+  document describing every tool call the configuration allows, for an external client to
+  validate arguments against.
+- **`[tools] disabled = ["shell"]`** removes tools outright: not offered to the model, and a
+  call that names one is refused with a message saying why. Stronger than `deny`, and it
+  applies to plugin tools too. A name that matches nothing is reported with the real names.
+
 - **Context files, layered onto the system prompt.** `AGENT.md` (the config directory, plus
   every one from the workspace up to its repository root), `USER.md` and `MEMORY.md` are read
   per run and injected in a documented order, each labelled `## <file> (<path>)` so a bad rule
@@ -93,6 +103,17 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   emitting calls that cannot be used at all, instead of spinning to the iteration cap.
 - `ChatProvider::chat_stream_patched` applies a patch to the request body; a provider that
   cannot express one refuses it rather than silently dropping it.
+
+### Added
+
+- **`eclipse tools list` / `eclipse tools list --json` / `eclipse tools schema`.** Every
+  registered tool with its policy, where it came from (`builtin`, `plugin:<name>`) and whether
+  the model is offered it; and one JSON Schema (draft 2020-12, `$id: urn:eclipse:tools`)
+  document describing every tool call the configuration allows, for an external client to
+  validate arguments against.
+- **`[tools] disabled = ["shell"]`** removes tools outright — not offered, and a call that
+  names one is refused with a message saying why. Stronger than `deny`, and it applies to
+  plugin tools. A name that matches nothing is reported with the list of real names.
 
 ### Changed
 

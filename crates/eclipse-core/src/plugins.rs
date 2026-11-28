@@ -201,7 +201,15 @@ pub struct Plugin {
 }
 
 /// What [`Plugins::tools`] produces: tools to register, and the reasons some were rejected.
-pub type ToolsAndProblems = (Vec<(Arc<dyn Tool>, Policy)>, Vec<String>);
+/// One tool a plugin offers, with the policy it asked for and the plugin to blame or credit.
+#[derive(Clone)]
+pub struct PluginTool {
+    pub tool: Arc<dyn Tool>,
+    pub policy: Policy,
+    pub plugin: String,
+}
+
+pub type ToolsAndProblems = (Vec<PluginTool>, Vec<String>);
 
 /// Everything that loaded, and everything that did not (with the reason).
 #[derive(Debug, Clone, Default)]
@@ -254,15 +262,16 @@ impl Plugins {
         out
     }
 
-    /// Tools to register, each with the policy it should get. `builtin` is the set of names
-    /// the registry already has. Rejections come back as problems.
+    /// Tools to register, each with the policy it should get and the plugin that offers it,
+    /// so the registry can say where a tool came from. `builtin` is the set of names the
+    /// registry already has. Rejections come back as problems.
     pub fn tools(
         &self,
         workspace: &Path,
         max_bytes: usize,
         builtin: &[String],
     ) -> ToolsAndProblems {
-        let mut out: Vec<(Arc<dyn Tool>, Policy)> = Vec::new();
+        let mut out: Vec<PluginTool> = Vec::new();
         let mut problems = Vec::new();
         for plugin in &self.plugins {
             for def in &plugin.manifest.tools {
@@ -281,7 +290,7 @@ impl Plugins {
                     continue;
                 }
                 let taken = builtin.iter().any(|b| b == &def.name)
-                    || out.iter().any(|(t, _)| t.name() == def.name);
+                    || out.iter().any(|t| t.tool.name() == def.name);
                 if taken && !def.override_builtin {
                     problem(
                         "collides with a tool that already exists; set `override = true` on it \
@@ -330,7 +339,11 @@ impl Plugins {
                     env: def.env.clone(),
                     max_bytes,
                 };
-                out.push((Arc::new(tool) as Arc<dyn Tool>, policy));
+                out.push(PluginTool {
+                    tool: Arc::new(tool) as Arc<dyn Tool>,
+                    policy,
+                    plugin: plugin.name.clone(),
+                });
             }
         }
         (out, problems)
@@ -852,8 +865,8 @@ mod tests {
         let (tools, problems) = loaded.tools(tmp.path(), 4096, &[]);
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(tools.len(), 1);
-        assert_eq!(tools[0].0.name(), "greet");
-        assert_eq!(tools[0].1, Policy::Allow);
+        assert_eq!(tools[0].tool.name(), "greet");
+        assert_eq!(tools[0].policy, Policy::Allow);
     }
 
     #[test]
@@ -1010,9 +1023,12 @@ mod tests {
         let loaded = load(std::slice::from_ref(&dir), &["p".into()]);
         let (tools, problems) = loaded.tools(tmp.path(), 1024, &[]);
         assert!(problems.is_empty(), "{problems:?}");
-        assert_eq!(tools[0].0.parameters()["properties"]["n"]["type"], "string");
         assert_eq!(
-            tools[1].0.parameters()["properties"]["n"]["type"],
+            tools[0].tool.parameters()["properties"]["n"]["type"],
+            "string"
+        );
+        assert_eq!(
+            tools[1].tool.parameters()["properties"]["n"]["type"],
             "integer"
         );
 
@@ -1038,7 +1054,7 @@ mod tests {
         let loaded = load(&[dir], &["echoer".into()]);
         let (tools, _) = loaded.tools(tmp.path(), 4096, &[]);
         let out = tools[0]
-            .0
+            .tool
             .call(json!({"path": "a.txt"}))
             .await
             .expect("tool should succeed");
@@ -1060,7 +1076,7 @@ mod tests {
         );
         let loaded = load(&[dir], &["fail".into()]);
         let (tools, _) = loaded.tools(tmp.path(), 4096, &[]);
-        let err = tools[0].0.call(json!({})).await.unwrap_err().to_string();
+        let err = tools[0].tool.call(json!({})).await.unwrap_err().to_string();
         assert!(err.contains("exit code 3"), "{err}");
         assert!(err.contains("out") && err.contains("bad"), "{err}");
     }
@@ -1083,7 +1099,7 @@ mod tests {
         );
         let loaded = load(&[dir], &["env".into()]);
         let (tools, _) = loaded.tools(&ws, 4096, &[]);
-        let out = tools[0].0.call(json!({})).await.unwrap();
+        let out = tools[0].tool.call(json!({})).await.unwrap();
         let canonical = std::fs::canonicalize(&ws).unwrap();
         assert!(out.contains(&canonical.display().to_string()), "{out}");
         assert!(
@@ -1109,7 +1125,7 @@ mod tests {
         let loaded = load(&[dir], &["slow".into()]);
         let (tools, _) = loaded.tools(tmp.path(), 4096, &[]);
         let started = std::time::Instant::now();
-        let err = tools[0].0.call(json!({})).await.unwrap_err().to_string();
+        let err = tools[0].tool.call(json!({})).await.unwrap_err().to_string();
         assert!(err.contains("timed out after 1s"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(10));
     }

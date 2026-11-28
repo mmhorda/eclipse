@@ -8,7 +8,7 @@ milestone below carries the design decisions already made so they are not re-lit
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
 - **Status:** 0.1.0, alpha. Core loop, CLI, dashboard, sessions, streaming, cancellation,
   approvals, plugins, profiles, provider wire profiles all work and are tested.
-  446 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
+  457 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (public, Apache-2.0).
 - **Read next:** [docs/USER.md](USER.md) for how it behaves today,
   [docs/TECHNICAL.md](TECHNICAL.md) for how it is built, [docs/RIG-STUDY.md](RIG-STUDY.md)
@@ -59,14 +59,15 @@ the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved
 
 **State:** M1, M2, M9, M10, M11 and M16 are done. `.env`, precedence and redaction, `[cli]`,
 `[web]`, the hook surface and the context files are all in, and every one of them drives
-something real; 446 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
+something real; 457 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
 with M2, which is what it was waiting for.
 
 Next, in this order:
 
-1. **M3 — one tool schema, then M4 (skills).** The spine the plan was built around: M2 gave the
-   agent a persona, a user model and a memory; M4 turns a workflow into a file, and it needs M3
-   so that plugins, skills and docs all describe tools the same way.
+1. **M4 — skills.** M3 landed: every tool now has one description, `eclipse tools list` shows
+   it and `eclipse tools schema` emits a document an external client can validate against. M4
+   turns a workflow into a file, and it needs that description to declare `requires = ["shell"]`
+   honestly.
    Then **M12** (routes, aux tasks, subagents), then **M17** (resume) and **M18** (upgrade) —
    both small, both felt daily, and neither needs anything that is not already in place.
 2. **M9b — make the hooks reachable.** A `[hooks]` table naming shipped hooks
@@ -320,22 +321,48 @@ verifies its checksum and can be rolled back by renaming `.old` back.
 
 ## M3 — Tools schema
 
-**Today:** built-ins implement `Tool` and describe themselves in code; plugin tools carry a
-JSON Schema file; the dashboard lists names; nothing emits a machine-readable schema.
+**Done.** One description of every tool, and four consumers that cannot disagree about it.
 
-**Wanted:** one description of every tool, used by the model request, the docs, the dashboard
-and integration tests.
+`ToolDescriptor { name, description, parameters, policy, source, advertised }` is built by
+`ToolRegistry::descriptors()`; the model request (`specs()`), `eclipse tools list`,
+`eclipse tools list --json` and `eclipse tools schema` all derive from it. `source` is
+`builtin`, `plugin:<name>` or `skill:<name>` (the last for M4) — and a plugin tool now carries
+its directory's name through `plugins::PluginTool`, so the listing can say who to blame.
 
-Design: a `ToolSpec { name, description, parameters: JsonSchema, policy, surface, source }`
-where `source` is `builtin | plugin:<name> | skill:<name>`. `ToolRegistry` builds specs,
-`eclipse tools list [--json]` and `eclipse tools schema` print them (`tools.schema.json` as a
-single JSON-Schema document with `$defs` per tool, so an external client can validate
-arguments). Per-profile disabling: `[tools] disabled = ["shell"]` — removed from the model's
-tool list *and* rejected by the registry, so a hallucinated call cannot slip through.
+- **One registry, two callers.** The CLI and the agent both build their registry through
+  `runtime::registry_for`, extracted for exactly this reason: a listing assembled by a second
+  code path is a listing that will eventually describe a registry the agent does not have.
+- **`eclipse tools schema`** prints one JSON Schema (2020-12) document: `$id urn:eclipse:tools`,
+  `$defs` holding every registered tool's parameters schema, and `oneOf` with one branch per
+  *advertised* tool, pinning `name` with `const` and pointing `arguments` at `$def`
+  through a JSON Pointer (escaped, so a plugin cannot break it with a `/` or `~` in a name).
+  A denied or disabled tool is in `$defs` and not in `oneOf`: the document says what a client
+  may call, and still describes the arguments of what it may not.
+- **The keyword vocabulary is closed, in a test.** `check_schema` in `tools.rs` walks the
+  emitted document against a fixed keyword list and resolves every `$ref`. This is not a
+  general validator and is not meant to be: it catches the failure that actually hurts — a
+  typo'd keyword (`requried`, `descrition`) that every model server silently ignores, leaving
+  a tool whose arguments are unconstrained. It was checked from outside as well, by a
+  throwaway Python checker against the real `tools schema` output: right calls valid, missing
+  required field invalid, wrong type invalid, a disabled tool's call invalid, an unknown name
+  invalid, an extra property invalid.
+- **`[tools] disabled = ["shell"]`** is stronger than `deny` and applies to plugin tools:
+  `ToolRegistry::disable` runs once after everything is registered (a plugin tool's name is
+  only known once plugins load), the tool leaves `specs()`, and a call that names it is
+  refused with "disabled in the config (`[tools] disabled`)" rather than the generic
+  "disabled by policy". A name that matches nothing is reported with the list of what does
+  exist: a silent typo here is a tool the operator believes is off.
 
-Done when: every built-in and plugin tool appears in `eclipse tools schema`; a test validates
-the emitted document as JSON Schema and checks each tool's parameters against it; docs list
-tools from the schema rather than by hand.
+Amended from the plan: `surface` was dropped. It was meant to say which interface may call a
+tool, but nothing needs that distinction — the policy already decides what runs, and inventing
+a second axis would have given two answers to one question. `advertised` covers the one thing
+the listing genuinely has to report.
+
+**Left for later, deliberately:** `[tools] disabled` is a list of names, not a pattern or a
+group. The dashboard has no tool view at all today — when it gets one, it should read
+`tools list --json` rather than grow a second registry walker. And the hand-written table in
+`docs/USER.md` stays: it documents the *default policies*, which the arguments schema does not
+carry, while `eclipse tools list` is authoritative for a particular install.
 
 ## M4 — Skills (`SKILL.md`)
 
@@ -919,7 +946,7 @@ exactly once and is visible in the readout.
 ```sh
 cd /mnt/sandbox/projects/rust-agent
 git pull                              # repo: github.com/mmhorda/eclipse
-cargo test --workspace --offline      # 446 tests, must be green before anything else
+cargo test --workspace --offline      # 457 tests, must be green before anything else
 ./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why
 ```
 
