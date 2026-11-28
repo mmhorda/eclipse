@@ -8,7 +8,7 @@ milestone below carries the design decisions already made so they are not re-lit
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
 - **Status:** 0.1.0, alpha. Core loop, CLI, dashboard, sessions, streaming, cancellation,
   approvals, plugins, profiles, provider wire profiles all work and are tested.
-  310 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
+  338 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (private).
 - **Read next:** [docs/USER.md](USER.md) for how it behaves today,
   [docs/TECHNICAL.md](TECHNICAL.md) for how it is built.
@@ -16,8 +16,9 @@ milestone below carries the design decisions already made so they are not re-lit
 ## Order of work
 
 **Shipped recently** (so nobody re-opens it): the startup panel and per-request readout
-(`7011ca5`), the full-screen TUI (`a8eae92`), sessions in SQLite with search (`bf8691a`).
-Details in `CHANGELOG.md`.
+(`7011ca5`), the full-screen TUI (`a8eae92`), sessions in SQLite with search (`bf8691a`),
+and M1's first slice — `.env`, `${VAR}`, precedence, redaction (`601c048`). Details in
+`CHANGELOG.md`.
 
 | # | Milestone | Why it is here | Size |
 |---|---|---|---|
@@ -330,6 +331,13 @@ produces a tool error, not a hang.
   extension, not a hack in the request body.
 - **Channels:** CLI and web only; no chat-bot/email gateways.
 - **Plugin runtime:** command-only. No WASM, no embedded scripting, no signing/registry.
+- **Unknown config keys are ignored.** A typo (`bogus_setting = 5`) or a key in the wrong
+  table (`api_key` under `[web]`) loads silently and does nothing. Found while verifying M1:
+  a misplaced `${VAR}` error reported `web.api_key`, which made the mistake obvious only by
+  accident. `#[serde(deny_unknown_fields)]` would catch it, and needs care, because plugin
+  provider profiles and profile overlays may legitimately carry keys a given build does not
+  know yet. Better as a warning-first pass (`config check` listing unknown keys) than a hard
+  failure.
 
 ## Decisions already made (do not re-litigate)
 
