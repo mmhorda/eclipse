@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ToolError {
@@ -120,13 +121,20 @@ impl ToolRegistry {
     pub fn from_config(cfg: &ToolsConfig, workspace_root: PathBuf) -> Self {
         let root = std::fs::canonicalize(&workspace_root).unwrap_or(workspace_root);
         let mut r = Self::new(cfg.max_output_bytes);
-        r.register(Arc::new(ReadFile { root: root.clone() }), cfg.read_file);
+        r.register(
+            Arc::new(ReadFile {
+                root: root.clone(),
+                max_bytes: cfg.max_output_bytes,
+            }),
+            cfg.read_file,
+        );
         r.register(Arc::new(WriteFile { root: root.clone() }), cfg.write_file);
         r.register(
             Arc::new(Shell {
                 root,
                 timeout: Duration::from_secs(cfg.shell_timeout_secs),
                 allowlist: cfg.shell_allowlist.clone(),
+                max_bytes: cfg.max_output_bytes,
             }),
             cfg.shell,
         );
@@ -143,10 +151,6 @@ impl ToolRegistry {
     pub fn register(&mut self, tool: Arc<dyn Tool>, policy: Policy) {
         self.tools
             .insert(tool.name().to_string(), Entry { tool, policy });
-    }
-
-    pub fn policy(&self, name: &str) -> Option<Policy> {
-        self.tools.get(name).map(|e| e.policy)
     }
 
     pub fn names(&self) -> Vec<String> {
@@ -247,7 +251,9 @@ fn normalize(p: &Path) -> PathBuf {
 pub fn confine(root: &Path, requested: &str) -> Result<PathBuf, ToolError> {
     let joined = normalize(&root.join(requested));
     let mut existing = joined.as_path();
-    while !existing.exists() {
+    // `symlink_metadata` so a dangling symlink is resolved (and rejected if it points
+    // outside) instead of being skipped as a missing path that a write would follow.
+    while std::fs::symlink_metadata(existing).is_err() {
         existing = existing
             .parent()
             .ok_or_else(|| ToolError::Failed("path has no existing ancestor".into()))?;
@@ -264,6 +270,7 @@ pub fn confine(root: &Path, requested: &str) -> Result<PathBuf, ToolError> {
 
 pub struct ReadFile {
     root: PathBuf,
+    max_bytes: usize,
 }
 
 #[async_trait]
@@ -282,9 +289,25 @@ impl Tool for ReadFile {
     }
     async fn call(&self, args: Value) -> Result<String, ToolError> {
         let path = confine(&self.root, str_arg(&args, "path")?)?;
-        tokio::fs::read_to_string(&path)
+        let fail = |e: std::io::Error| ToolError::Failed(format!("{}: {e}", path.display()));
+        let file = tokio::fs::File::open(&path).await.map_err(fail)?;
+        if !file.metadata().await.map_err(fail)?.is_file() {
+            return Err(ToolError::Failed(format!(
+                "{}: not a regular file",
+                path.display()
+            )));
+        }
+        // Read one byte past the cap so the registry can tell the output was cut.
+        let mut buf = Vec::new();
+        file.take(self.max_bytes as u64 + 1)
+            .read_to_end(&mut buf)
             .await
-            .map_err(|e| ToolError::Failed(format!("{}: {e}", path.display())))
+            .map_err(fail)?;
+        if buf.len() > self.max_bytes {
+            return Ok(String::from_utf8_lossy(&buf).into_owned());
+        }
+        String::from_utf8(buf)
+            .map_err(|_| ToolError::Failed(format!("{}: not valid UTF-8", path.display())))
     }
 }
 
@@ -335,6 +358,19 @@ pub struct Shell {
     root: PathBuf,
     timeout: Duration,
     allowlist: Vec<String>,
+    max_bytes: usize,
+}
+
+/// Read at most `cap` bytes, then drop the pipe so a flooding child gets SIGPIPE
+/// instead of growing our memory.
+async fn read_capped<R: AsyncRead + Unpin>(pipe: Option<R>, cap: usize) -> (String, bool) {
+    let mut buf = Vec::new();
+    if let Some(pipe) = pipe {
+        let _ = pipe.take(cap as u64 + 1).read_to_end(&mut buf).await;
+    }
+    let cut = buf.len() > cap;
+    buf.truncate(cap);
+    (String::from_utf8_lossy(&buf).into_owned(), cut)
 }
 
 const SHELL_META: &[char] = &[
@@ -387,16 +423,30 @@ impl Tool for Shell {
         let mut cmd = self.build_command(command)?;
         cmd.current_dir(&self.root)
             .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
-        let out = tokio::time::timeout(self.timeout, cmd.output())
-            .await
-            .map_err(|_| ToolError::Failed(format!("timed out after {}s", self.timeout.as_secs())))?
+        let mut child = cmd
+            .spawn()
             .map_err(|e| ToolError::Failed(format!("failed to start: {e}")))?;
+        let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+        let cap = self.max_bytes;
+        let run = async {
+            let (out, err) = tokio::join!(read_capped(stdout, cap), read_capped(stderr, cap));
+            (out, err, child.wait().await)
+        };
+        // On timeout `child` is dropped, which kills it (`kill_on_drop`).
+        let ((out, out_cut), (err, err_cut), status) =
+            tokio::time::timeout(self.timeout, run).await.map_err(|_| {
+                ToolError::Failed(format!("timed out after {}s", self.timeout.as_secs()))
+            })?;
+        let status = status.map_err(|e| ToolError::Failed(format!("failed to wait: {e}")))?;
+        let note = |cut| if cut { "\n[truncated]" } else { "" };
         Ok(format!(
-            "exit code: {}\nstdout:\n{}\nstderr:\n{}",
-            out.status.code().map_or("signal".into(), |c| c.to_string()),
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
+            "exit code: {}\nstdout:\n{out}{}\nstderr:\n{err}{}",
+            status.code().map_or("signal".into(), |c| c.to_string()),
+            note(out_cut),
+            note(err_cut)
         ))
     }
 }
@@ -427,8 +477,11 @@ impl Tool for Fetch {
                 "only http(s) URLs are allowed".into(),
             ));
         }
+        // Redirects are not followed: approval covered this URL only, so a redirect
+        // target is reported and the model must ask (and be approved) again.
         let client = reqwest::Client::builder()
             .timeout(self.timeout)
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|e| ToolError::Failed(e.to_string()))?;
         let mut resp = client
@@ -437,6 +490,11 @@ impl Tool for Fetch {
             .await
             .map_err(|e| ToolError::Failed(e.to_string()))?;
         let status = resp.status();
+        let location = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .map(|v| format!("location: {}\n", String::from_utf8_lossy(v.as_bytes())))
+            .unwrap_or_default();
         let mut body = Vec::new();
         while let Some(chunk) = resp
             .chunk()
@@ -449,7 +507,7 @@ impl Tool for Fetch {
             }
         }
         Ok(format!(
-            "status: {status}\n{}",
+            "status: {status}\n{location}{}",
             String::from_utf8_lossy(&body)
         ))
     }
@@ -634,6 +692,50 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
+    async fn dangling_symlink_cannot_be_written_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let target = outside.path().join("created");
+        std::os::unix::fs::symlink(&target, dir.path().join("evil")).unwrap();
+        let r = builtin(dir.path(), |_| {});
+        let out = r
+            .dispatch("write_file", r#"{"path":"evil","content":"x"}"#, &DenyAll)
+            .await;
+        assert!(out.is_error, "{}", out.output);
+        assert!(!target.exists());
+    }
+
+    #[tokio::test]
+    async fn read_file_is_bounded_and_regular_files_only() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("big.txt"), "é".repeat(1000)).unwrap();
+        std::fs::create_dir(dir.path().join("d")).unwrap();
+        let r = builtin(dir.path(), |c| c.max_output_bytes = 64);
+        let out = r
+            .dispatch("read_file", r#"{"path":"big.txt"}"#, &DenyAll)
+            .await;
+        assert!(!out.is_error && out.output.ends_with("[output truncated]"));
+        assert!(out.output.len() < 100);
+        let out = r.dispatch("read_file", r#"{"path":"d"}"#, &DenyAll).await;
+        assert!(out.is_error && out.output.contains("not a regular"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_output_is_capped_and_flooding_child_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = builtin(dir.path(), |c| {
+            c.max_output_bytes = 256;
+            c.shell_timeout_secs = 10;
+        });
+        let out = r.dispatch("shell", r#"{"command":"yes"}"#, &DenyAll).await;
+        assert!(!out.is_error, "{}", out.output);
+        assert!(out.output.contains("[truncated]") || out.output.contains("[output truncated]"));
+        assert!(out.output.len() < 300);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
     async fn shell_runs_in_workspace_with_timeout_and_allowlist() {
         let dir = tempfile::tempdir().unwrap();
         let r = builtin(dir.path(), |c| c.shell_timeout_secs = 1);
@@ -668,6 +770,36 @@ mod tests {
             .dispatch("fetch", r#"{"url":"file:///etc/passwd"}"#, &DenyAll)
             .await;
         assert!(out.is_error && out.output.contains("http"));
+    }
+
+    #[tokio::test]
+    async fn fetch_does_not_follow_redirects() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            s.write_all(
+                b"HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:9/elsewhere\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let r = builtin(dir.path(), |c| c.fetch = Policy::Allow);
+        let out = r
+            .dispatch("fetch", &json!({"url": url}).to_string(), &DenyAll)
+            .await;
+        server.await.unwrap();
+        assert!(!out.is_error, "{}", out.output);
+        assert!(
+            out.output.contains("302")
+                && out
+                    .output
+                    .contains("location: http://127.0.0.1:9/elsewhere")
+        );
     }
 
     #[test]
