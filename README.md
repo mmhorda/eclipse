@@ -67,7 +67,8 @@ Quick start from a checkout (details in the user guide):
 
 ```sh
 cargo build --workspace
-./target/debug/eclipse config init      # then set provider.base_url and provider.model
+./target/debug/eclipse setup            # server, model, key, tools, dashboard (asks)
+./target/debug/eclipse                  # full-screen interface
 ./target/debug/eclipse run "summarise README.md"
 ```
 

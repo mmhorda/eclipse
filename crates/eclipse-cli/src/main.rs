@@ -1,5 +1,6 @@
 mod markdown;
 mod repl;
+mod setup;
 mod status;
 mod tui;
 mod ui;
@@ -45,6 +46,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Set up (or reconfigure) the model server, the tools and the dashboard, interactively
+    Setup,
     /// Run a single prompt and print the reply ("-" reads the prompt from stdin)
     Run {
         prompt: Vec<String>,
@@ -705,6 +708,25 @@ async fn real_main() -> Result<()> {
                 print_profiles(&cfg, &style);
             }
         },
+        Some(Cmd::Setup) => {
+            let path = config_target(&cli)?;
+            match setup::run(&path, true).await? {
+                setup::Outcome::Wrote(done) => {
+                    println!();
+                    if done.dashboard {
+                        println!(
+                            "  Ready. `eclipse` opens the interface; `eclipse-web` serves the dashboard."
+                        );
+                    } else {
+                        println!("  Ready. `eclipse` opens the interface.");
+                    }
+                    if !Style::for_stdout().tty {
+                        println!("  (run it from a terminal to get the full-screen interface)");
+                    }
+                }
+                setup::Outcome::Cancelled => bail!("setup cancelled; nothing was written"),
+            }
+        }
         Some(Cmd::Config { action }) => match action {
             ConfigCmd::Init { force } => {
                 let path = config_target(&cli)?;
@@ -932,7 +954,22 @@ async fn real_main() -> Result<()> {
             }
         }
         None => {
-            let cfg = load_config(&cli)?;
+            let mut cfg = load_config(&cli)?;
+            if cfg.require_provider().is_err() {
+                // This is the front door. A first install should not be told to go and edit
+                // TOML: offer the wizard, then fall through into the interface. With nobody
+                // on stdin the question reads EOF and this bails below instead of hanging.
+                println!("\n  eclipse is installed, but no model server is configured yet.");
+                match setup::confirm("Set it up now?", true)? {
+                    Some(true) => match setup::run(&config_target(&cli)?, false).await? {
+                        setup::Outcome::Wrote(_) => cfg = load_config(&cli)?,
+                        setup::Outcome::Cancelled => {
+                            bail!("setup cancelled; nothing was written")
+                        }
+                    },
+                    _ => bail!("nothing configured yet; run `eclipse setup` when you are ready"),
+                }
+            }
             let agent = Agent::from_config(&cfg)?;
             warn_about_plugins(&agent);
             startup_auto_prune(&cfg, cli.session.as_deref());

@@ -1,0 +1,354 @@
+//! The first five minutes.
+//!
+//! `eclipse setup` is the front door: it asks the questions a working install needs — which
+//! model server, which model, a key if the server wants one, how much the tools may do, and
+//! whether the local dashboard is wanted — and writes them into the config the rest of the
+//! program reads. Bare `eclipse` on an install with no provider offers it, so `install.sh`
+//! plus one answer gets you into a running TUI.
+//!
+//! What it does not do, on purpose: it never starts a server, never prints a secret back, and
+//! never rewrites a line it did not ask about. Every question defaults to the current value,
+//! so a second run changes one thing and leaves the rest alone.
+//!
+//! Output goes to stdout and input comes from stdin, one line at a time. With no stdin at all
+//! it says so and writes nothing: a half-written config is worse than none.
+
+use anyhow::{bail, Context, Result};
+use eclipse_core::config::{self, STARTER_CONFIG};
+use std::io::{BufRead, Write};
+use std::path::Path;
+
+/// Enough for the caller to say what to do next. Everything the wizard wants to tell the
+/// user it has already printed — this is not a second summary.
+pub struct Done {
+    pub dashboard: bool,
+}
+
+pub enum Outcome {
+    Wrote(Done),
+    /// No input (EOF, or nothing left to read). Nothing was written.
+    Cancelled,
+}
+
+/// How much the model may do without asking.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Preset {
+    Standard,
+    ReadOnly,
+    Trusting,
+}
+
+impl Preset {
+    fn policies(self) -> [(&'static str, &'static str); 4] {
+        match self {
+            // The defaults the starter config ships with.
+            Preset::Standard => [
+                ("read_file", "allow"),
+                ("write_file", "ask"),
+                ("shell", "ask"),
+                ("fetch", "ask"),
+            ],
+            // A guard rail for a first run with a model you do not trust yet.
+            Preset::ReadOnly => [
+                ("read_file", "allow"),
+                ("write_file", "deny"),
+                ("shell", "deny"),
+                ("fetch", "deny"),
+            ],
+            // Everything runs: only for a workspace and a model you trust completely.
+            Preset::Trusting => [
+                ("read_file", "allow"),
+                ("write_file", "allow"),
+                ("shell", "allow"),
+                ("fetch", "allow"),
+            ],
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Preset::Standard => "standard",
+            Preset::ReadOnly => "read-only",
+            Preset::Trusting => "trusting",
+        }
+    }
+}
+
+/// One answered question, or `None` when stdin ended (Ctrl-D, or a script that gave fewer
+/// answers than the wizard asked for).
+fn ask(prompt: &str, default: Option<&str>) -> Result<Option<String>> {
+    match default {
+        Some(d) if !d.is_empty() => print!("{prompt} [{d}]: "),
+        _ => print!("{prompt}: "),
+    }
+    std::io::stdout().flush().ok();
+    let mut line = String::new();
+    if std::io::stdin().lock().read_line(&mut line)? == 0 {
+        println!();
+        return Ok(None);
+    }
+    let answer = line.trim();
+    Ok(Some(match (answer.is_empty(), default) {
+        (true, Some(d)) => d.to_string(),
+        _ => answer.to_string(),
+    }))
+}
+
+/// `[Y/n]` / `[y/N]`, with the default taken on an empty line.
+fn ask_yes_no(prompt: &str, default: bool) -> Result<Option<bool>> {
+    let hint = if default { "Y/n" } else { "y/N" };
+    loop {
+        let Some(answer) = ask(&format!("{prompt} [{hint}]"), None)? else {
+            return Ok(None);
+        };
+        match answer.trim().to_ascii_lowercase().as_str() {
+            "" => return Ok(Some(default)),
+            "y" | "yes" => return Ok(Some(true)),
+            "n" | "no" => return Ok(Some(false)),
+            other => println!("  say y or n, not `{other}`"),
+        }
+    }
+}
+
+/// Ask until the answer names one of `labels` (by number or by word), then return its index.
+fn ask_choice(prompt: &str, labels: &[&str], default: usize) -> Result<Option<usize>> {
+    loop {
+        let Some(answer) = ask(prompt, Some(&(default + 1).to_string()))? else {
+            return Ok(None);
+        };
+        let a = answer.trim().to_ascii_lowercase();
+        if let Ok(n) = a.parse::<usize>() {
+            if n >= 1 && n <= labels.len() {
+                return Ok(Some(n - 1));
+            }
+        }
+        if let Some(i) = labels.iter().position(|l| *l == a) {
+            return Ok(Some(i));
+        }
+        println!("  pick 1-{} ({})", labels.len(), labels.join(", "));
+    }
+}
+
+/// A yes/no question for the caller (bare `eclipse`: "set it up now?").
+pub fn confirm(prompt: &str, default: bool) -> Result<Option<bool>> {
+    ask_yes_no(prompt, default)
+}
+
+fn valid_url(url: &str) -> bool {
+    let rest = url
+        .strip_prefix("http://")
+        .or_else(|| url.strip_prefix("https://"));
+    matches!(rest, Some(r) if !r.trim().is_empty() && !r.starts_with('/'))
+}
+
+/// Run the wizard. Writes only once every answer is in and the result parses as a config.
+pub async fn run(config_path: &Path, verbose: bool) -> Result<Outcome> {
+    let dotenv = config_path.parent().unwrap_or(Path::new(".")).join(".env");
+    let existing = std::fs::read_to_string(config_path).ok();
+    // A first run starts from the starter config, comments and all: the file the user ends up
+    // reading should be the documented one, not a three-line minimum.
+    let base = existing
+        .clone()
+        .unwrap_or_else(|| STARTER_CONFIG.to_string());
+    let current = |section: &str, key: &str| -> Option<String> {
+        config::toml_value(&base, section, key).filter(|v| !v.is_empty())
+    };
+    let saved_key = config::dotenv_var(&dotenv, "ECLIPSE_API_KEY").filter(|k| !k.is_empty());
+
+    println!();
+    if existing.is_none() {
+        println!("  eclipse is installed. A few questions and it runs.");
+    } else {
+        println!(
+            "  Reconfiguring {}. Enter keeps what is there.",
+            config_path.display()
+        );
+    }
+
+    // 1. Where the model lives.
+    let url_default = current("provider", "base_url")
+        .or_else(|| std::env::var("ECLIPSE_BASE_URL").ok())
+        .filter(|u| !u.is_empty());
+    let base_url = loop {
+        let Some(answer) = ask(
+            "\nModel server URL (OpenAI-compatible, up to the /v1)",
+            url_default.as_deref(),
+        )?
+        else {
+            return Ok(Outcome::Cancelled);
+        };
+        let a = answer.trim().trim_end_matches('/').to_string();
+        if valid_url(&a) {
+            break a;
+        }
+        println!("  that needs http:// or https://, e.g. http://127.0.0.1:8080/v1");
+    };
+
+    // 2. A key, if the server wants one. Asked before the model so the model list can use it.
+    let keep_note = saved_key.as_ref().map(|_| "(keep the saved key)");
+    let Some(answer) = ask("\nAPI key (empty = none)", keep_note)? else {
+        return Ok(Outcome::Cancelled);
+    };
+    let typed_key = match answer.trim() {
+        "" => None,
+        // That default is a note, not a value: enter means "keep what is in .env".
+        "(keep the saved key)" => None,
+        t => Some(t.to_string()),
+    };
+    let key_to_use = typed_key.clone().or_else(|| saved_key.clone());
+
+    // 3. Which model. Offer the server's own list when it answers.
+    let (models, unreachable) = match eclipse_core::provider::list_models(
+        &base_url,
+        key_to_use.as_deref(),
+        std::time::Duration::from_secs(4),
+    )
+    .await
+    {
+        Ok(list) if !list.is_empty() => {
+            println!("\n  {} says it serves:", base_url);
+            for (i, m) in list.iter().take(12).enumerate() {
+                println!("    {}) {m}", i + 1);
+            }
+            if list.len() > 12 {
+                println!("    ... and {} more", list.len() - 12);
+            }
+            (Some(list), None)
+        }
+        Ok(_) => {
+            println!("\n  {base_url} answered but listed no models; type one by hand.");
+            (None, None)
+        }
+        Err(why) => {
+            println!("\n  could not list models; type one by hand.");
+            (None, Some(why.to_string()))
+        }
+    };
+    let model = loop {
+        let Some(answer) = ask("Model", current("provider", "model").as_deref())? else {
+            return Ok(Outcome::Cancelled);
+        };
+        let a = answer.trim().to_string();
+        if a.is_empty() {
+            println!("  a model name is required");
+            continue;
+        }
+        // A number picks from the list just printed; anything else is taken as written.
+        match (&models, a.parse::<usize>()) {
+            (Some(list), Ok(n)) if n >= 1 && n <= list.len() => break list[n - 1].clone(),
+            _ => break a,
+        }
+    };
+
+    // 4. Wire profile: how the request is spelled for this backend.
+    let profile_labels = ["openai", "llamacpp"];
+    let profile_default =
+        usize::from(current("provider", "profile").as_deref() == Some("llamacpp"));
+    let Some(p) = ask_choice(
+        "\nWire profile (1 = any OpenAI-compatible server, 2 = llama.cpp)",
+        &profile_labels,
+        profile_default,
+    )?
+    else {
+        return Ok(Outcome::Cancelled);
+    };
+    let profile = profile_labels[p];
+
+    // 5. How much the model may do on its own.
+    let presets = [Preset::Standard, Preset::ReadOnly, Preset::Trusting];
+    let preset_default = match current("tools", "shell").as_deref() {
+        Some("deny") => 1,
+        Some("allow") => 2,
+        _ => 0,
+    };
+    let Some(pi) = ask_choice(
+        "\nTool permissions (1 = ask before writes/shell/fetch, 2 = read-only, 3 = allow everything)",
+        &["standard", "read-only", "trusting"],
+        preset_default,
+    )?
+    else {
+        return Ok(Outcome::Cancelled);
+    };
+    let preset = presets[pi];
+
+    // 6. The dashboard is a second binary; this only decides whether it is set up.
+    let Some(dashboard) = ask_yes_no("\nSet up the local dashboard (eclipse-web)?", true)? else {
+        return Ok(Outcome::Cancelled);
+    };
+
+    // Nothing is written until the whole result loads the way the real loader loads it.
+    let mut text = base.clone();
+    text = config::toml_set_string(&text, "provider", "base_url", &base_url);
+    text = config::toml_set_string(&text, "provider", "model", &model);
+    text = config::toml_set_string(&text, "provider", "profile", profile);
+    if key_to_use.is_some() {
+        // The secret stays in .env; the config only names the variable, so the file remains
+        // safe to paste into a bug report.
+        text = config::toml_set_string(&text, "provider", "api_key_env", "ECLIPSE_API_KEY");
+    }
+    for (name, policy) in preset.policies() {
+        text = config::toml_set_string(&text, "tools", name, policy);
+    }
+    let parsed = config::parse_text(&text).context("the setup result does not parse")?;
+    if parsed.provider.base_url != base_url || parsed.provider.model != model {
+        bail!("the edited config does not read back as what was asked; nothing was written");
+    }
+    if let Some(dir) = config_path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    }
+    config::save_config_text(config_path, &text)
+        .with_context(|| format!("writing {}", config_path.display()))?;
+
+    if let Some(key) = &typed_key {
+        config::save_dotenv_var(&dotenv, "ECLIPSE_API_KEY", key)
+            .with_context(|| format!("writing {}", dotenv.display()))?;
+    }
+    // The starter config refers to `${ECLIPSE_WEB_AUTH_TOKEN}`, so a missing token makes the
+    // whole config unloadable — "no dashboard" must not mean "eclipse refuses to start". The
+    // token is written either way; the answer only decides what the wizard sets up and says.
+    let mut made_token = false;
+    if config::dotenv_var(&dotenv, "ECLIPSE_WEB_AUTH_TOKEN").is_none() {
+        let token = eclipse_core::token::generate()?;
+        config::save_dotenv_var(&dotenv, "ECLIPSE_WEB_AUTH_TOKEN", &token)
+            .with_context(|| format!("writing {}", dotenv.display()))?;
+        made_token = true;
+    }
+
+    println!("\n  Wrote {}", config_path.display());
+    println!("    server    {base_url}");
+    println!("    model     {model}");
+    println!("    profile   {profile}");
+    println!("    tools     {}", preset.label());
+    println!(
+        "    api key   {}",
+        match (&typed_key, &saved_key) {
+            (Some(_), _) => "saved to .env",
+            (None, Some(_)) => "unchanged (already in .env)",
+            (None, None) => "none",
+        }
+    );
+    if dashboard {
+        println!(
+            "    dashboard http://127.0.0.1:8787 — start it with `eclipse-web`{}",
+            if made_token {
+                " (token written to .env)"
+            } else {
+                ""
+            }
+        );
+    } else {
+        println!("    dashboard left alone (start it with `eclipse-web` if you change your mind)");
+    }
+    if let Some(why) = &unreachable {
+        println!(
+            "    server    not reachable right now{} — saved anyway",
+            if verbose {
+                format!(" ({why})")
+            } else {
+                String::new()
+            }
+        );
+    }
+
+    Ok(Outcome::Wrote(Done { dashboard }))
+}

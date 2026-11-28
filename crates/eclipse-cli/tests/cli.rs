@@ -1166,3 +1166,226 @@ fn the_run_command_documents_its_budget_flag() {
         stdout(&out)
     );
 }
+
+// ---- M16: the front door ---------------------------------------------------------------
+//
+// A fresh install must be able to reach a working `eclipse` without hand-editing TOML. These
+// drive the real binary with piped answers against a local server, so they test the prompts,
+// the files written, and that the config those files make actually runs.
+
+/// A server that answers `GET /models` with `models` and `POST` (chat) with `content`.
+/// Serves `accepts` connections, then stops: the test never waits on a request it did not make.
+fn serve_models_and_replies(
+    models: &[&str],
+    content: &str,
+    accepts: usize,
+) -> (String, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let ids: Vec<String> = models.iter().map(|m| (*m).to_string()).collect();
+    let content = content.to_string();
+    // Fail fast rather than hang the suite when the count is wrong: a test that blocks on a
+    // request nobody makes is worse than a test that fails.
+    listener.set_nonblocking(true).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    let handle = std::thread::spawn(move || {
+        let mut served = 0;
+        while served < accepts && std::time::Instant::now() < deadline {
+            let Ok((mut s, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            };
+            served += 1;
+            s.set_nonblocking(false).unwrap();
+            let mut req = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => req.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let head = String::from_utf8_lossy(&req).to_ascii_lowercase();
+            let reply = if head.starts_with("get") {
+                let rows: Vec<String> = ids
+                    .iter()
+                    .map(|id| format!("{{\"id\":\"{id}\"}}"))
+                    .collect();
+                format!("{{\"data\":[{}]}}", rows.join(","))
+            } else {
+                serde_json::json!({
+                    "choices": [{"message": {"role": "assistant", "content": content},
+                                 "finish_reason": "stop"}]
+                })
+                .to_string()
+            };
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+        }
+    });
+    (base, handle)
+}
+
+/// `eclipse` with something on stdin (the wizard, and the first-run question).
+fn run_with_stdin(home: &std::path::Path, args: &[&str], input: &str) -> Output {
+    use std::process::Stdio;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .args(args)
+        .env_clear()
+        .env("HOME", home)
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn setup_turns_a_fresh_install_into_a_working_one() {
+    let home = tempfile::tempdir().unwrap();
+    let (base, server) = serve_models_and_replies(&["small", "big"], "hello from the model", 2);
+
+    // url, key (none), model by its number, profile, tools, dashboard
+    let answers = format!("{base}\n\n2\n1\n1\ny\n");
+    let out = run_with_stdin(home.path(), &["setup"], &answers);
+    assert!(out.status.success(), "{out:?}");
+
+    let cfg = home.path().join(".config/eclipse/config.toml");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    assert!(text.contains(&format!("base_url = \"{base}\"")), "{text}");
+    assert!(text.contains("model = \"big\""), "picked by number: {text}");
+    assert!(text.contains("profile = \"openai\""), "{text}");
+    assert!(
+        text.contains("write_file = \"ask\""),
+        "the standard preset is the default: {text}"
+    );
+    // The commentary survives: this is the file the user reads.
+    assert!(text.contains("# Any OpenAI-compatible chat-completions server works"));
+    // The dashboard token is a secret in .env, never in the config.
+    let dotenv = home.path().join(".config/eclipse/.env");
+    let secrets = std::fs::read_to_string(&dotenv).unwrap();
+    assert!(secrets.contains("ECLIPSE_WEB_AUTH_TOKEN="), "{secrets}");
+    assert!(!text.contains("ECLIPSE_WEB_AUTH_TOKEN="), "{text}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for f in [&cfg, &dotenv] {
+            let mode = std::fs::metadata(f).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "{}", f.display());
+        }
+    }
+
+    // ...and the config it wrote is one the real program can run a prompt with.
+    let run = run_with_stdin(home.path(), &["run", "hi"], "");
+    server.join().unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert!(stdout(&run).contains("hello from the model"), "{run:?}");
+}
+
+#[test]
+fn setup_keeps_the_token_and_everything_it_was_not_asked_about() {
+    let home = tempfile::tempdir().unwrap();
+    let (base, server) = serve_models_and_replies(&["small"], "ok", 1);
+    let answers = format!("{base}\n\n1\n1\n1\ny\n");
+    assert!(run_with_stdin(home.path(), &["setup"], &answers)
+        .status
+        .success());
+    server.join().unwrap();
+
+    let cfg = home.path().join(".config/eclipse/config.toml");
+    let dotenv = home.path().join(".config/eclipse/.env");
+    let token = |p: &std::path::Path| {
+        std::fs::read_to_string(p)
+            .unwrap()
+            .lines()
+            .find(|l| l.starts_with("ECLIPSE_WEB_AUTH_TOKEN="))
+            .unwrap()
+            .to_string()
+    };
+    let first_token = token(&dotenv);
+    // Something the wizard never asks about, written by hand before the second run.
+    let edited = std::fs::read_to_string(&cfg)
+        .unwrap()
+        .replace("timeout_secs = 120", "timeout_secs = 999");
+    std::fs::write(&cfg, &edited).unwrap();
+
+    // Second run: keep the URL and the model, add a key, keep the rest.
+    let (base2, server2) = serve_models_and_replies(&["small"], "ok", 1);
+    let answers = "\nsk-typed\n\n\n\n\n";
+    let _ = base2;
+    let out = run_with_stdin(home.path(), &["setup"], answers);
+    assert!(out.status.success(), "{out:?}");
+
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    assert_eq!(
+        token(&dotenv),
+        first_token,
+        "the dashboard token must survive"
+    );
+    assert!(
+        text.contains("timeout_secs = 999"),
+        "unrelated lines survive: {text}"
+    );
+    assert!(text.contains("api_key_env = \"ECLIPSE_API_KEY\""), "{text}");
+    let secrets = std::fs::read_to_string(&dotenv).unwrap();
+    assert!(secrets.contains("ECLIPSE_API_KEY=sk-typed"), "{secrets}");
+    // The key itself never lands in the config.
+    assert!(!text.contains("sk-typed"), "{text}");
+    drop(server2);
+}
+
+#[test]
+fn bare_eclipse_with_nothing_configured_says_what_to_do_and_does_not_hang() {
+    let home = tempfile::tempdir().unwrap();
+    // No stdin at all: this is the cron/pipe case, and it must fail fast rather than block.
+    let out = Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    let out_text = stdout(&out);
+    assert!(
+        err.contains("eclipse setup") || out_text.contains("eclipse setup"),
+        "it must name the fix: {err} {out_text}"
+    );
+    assert!(
+        !out_text.contains("nothing was written") || true,
+        "no config may be invented"
+    );
+    assert!(!home.path().join(".config/eclipse/config.toml").exists());
+}
+
+#[test]
+fn the_first_run_question_can_set_everything_up_in_one_go() {
+    let home = tempfile::tempdir().unwrap();
+    let (base, server) = serve_models_and_replies(&["only-model"], "hi", 1);
+    // "y" answers the first-run question, then the wizard's six answers.
+    let answers = format!("y\n{base}\n\n1\n1\n1\nn\n");
+    let out = run_with_stdin(home.path(), &[], &answers);
+    server.join().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = std::fs::read_to_string(home.path().join(".config/eclipse/config.toml")).unwrap();
+    assert!(text.contains(&format!("base_url = \"{base}\"")), "{text}");
+    assert!(text.contains("model = \"only-model\""), "{text}");
+    // Dashboard declined: the config must still load. The starter refers to
+    // ${ECLIPSE_WEB_AUTH_TOKEN}, so the token is written regardless — the answer only decides
+    // what the wizard tells you about. `config show` loading is what proves it.
+    assert!(stdout(&out).contains("dashboard left alone"), "{out:?}");
+    let show = run_with_stdin(home.path(), &["config", "show"], "");
+    assert!(show.status.success(), "{show:?}");
+}

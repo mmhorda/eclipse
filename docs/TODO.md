@@ -8,7 +8,7 @@ milestone below carries the design decisions already made so they are not re-lit
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
 - **Status:** 0.1.0, alpha. Core loop, CLI, dashboard, sessions, streaming, cancellation,
   approvals, plugins, profiles, provider wire profiles all work and are tested.
-  379 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
+  390 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (public, Apache-2.0).
 - **Read next:** [docs/USER.md](USER.md) for how it behaves today,
   [docs/TECHNICAL.md](TECHNICAL.md) for how it is built, [docs/RIG-STUDY.md](RIG-STUDY.md)
@@ -29,6 +29,7 @@ surface (`975318d`). Details in `CHANGELOG.md`.
 | M4 | Skills (`SKILL.md`) | the big capability multiplier, and the reason for M2's memory | L |
 | M5 | `scripts/` the agent writes | small, high value: a workflow becomes a file | S |
 | M6 | `install.sh`, versions, releases | so it can be installed and versioned by anyone, incl. Max | S |
+| **M16** | First run: `eclipse setup` | **done** — the door: no install should need a hand-edited TOML to start | M |
 | M7 | MCP plugin kind | the cheapest way to jump capability | M |
 | M8 | Hardening leftovers | known gaps, none blocking daily use | M–XL |
 | — | M5.4 leftovers (picker, dashboard search) | small, and the store already answers the queries | S |
@@ -51,10 +52,10 @@ Recommended order is the table order. M10 can swap with M11 if a provider is fla
 M1 → M2 → M4 is the spine: config decides where the files live, M2 defines what goes into
 the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved.
 
-## Now — M9 and M11 landed, next is M9b's `[hooks]` table or M10
+## Now — M9, M11 and M16 landed; next is M9b's `[hooks]` table or M10
 
-**State:** M1, M9 and M11 are done. `.env`, precedence and redaction, `[cli]`,
-`[web]` and the hook surface are all in, and every one of them drives something real; 379
+**State:** M1, M9, M11 and M16 are done. `.env`, precedence and redaction, `[cli]`,
+`[web]` and the hook surface are all in, and every one of them drives something real; 390
 tests, `fmt` + `clippy -D warnings` clean. M1's only open item is `[user]`, which waits for
 the file M2 delivers.
 
@@ -67,6 +68,9 @@ Next, in this order:
 2. **M10 — provider options and an error taxonomy.** The one that costs a real turn: a
    reset connection or a stream cut mid-reply fails the run today. M10 may swap forward
    with M9b whenever a provider starts flaking.
+
+A profile-aware `setup` (writing a profile overlay instead of the main config) is the
+obvious next slice of M16, and belongs with M2's `[user]` file rather than on its own.
 
 ### M1 slice record (closed)
 
@@ -337,6 +341,61 @@ shows `--` in both.
 
 Done when: a clean machine can `git clone` → `./install.sh` → `eclipse --version`; uninstall
 leaves nothing behind but config; a tag produces a release with binaries.
+
+## M16 — First run: `eclipse setup`
+
+**Today (before this):** `install.sh` installed two binaries and `eclipse config init` wrote
+a starter config with `base_url = ""`. Typing `eclipse` then failed with *"provider.base_url
+is not set … run `eclipse config init`"* — advice that leads back to the same empty file. The
+real first five minutes were: run init, open an editor, paste a URL and a model, run again.
+The TUI was there and working; it was just locked behind a hand-edited TOML.
+
+**Wanted:** the door. `eclipse setup` asks for the six things a working install needs and
+writes them; bare `eclipse` on an install with no provider offers the same, then continues
+into the interface.
+
+Design decisions to hold:
+
+- **A wizard, not a form.** Line prompts on stdout, answers on stdin, every question with a
+  default that is the current value — so the second run is "change one thing". No TUI for
+  this: it has to work over ssh on a 40-column terminal and in a test with piped stdin.
+- **Write only what was asked.** `config::toml_set_string` replaces one line inside one
+  section (or un-comments a template line, or adds the key). Comments, ordering and every
+  line the wizard never mentioned survive. `config init` still exists and still writes the
+  whole starter.
+- **Secrets go to `.env`, never the config.** The key is written as `ECLIPSE_API_KEY=` in
+  `.env` (`0600`) and the config only names the variable (`api_key_env`), so the config
+  stays paste-into-a-bug-report safe. The key is never echoed back.
+- **Prove it before writing.** The edited text is parsed as a `Config` and read back
+  (`base_url`/`model` must equal what was asked) *before* the file is replaced; a wizard that
+  can leave an unloadable config behind is worse than no wizard.
+- **The server is asked, not assumed.** `GET {base_url}/models` (4 s) lists what is served so
+  the model is a number, and a server that does not answer is reported but never blocks the
+  write — a server you have not started yet is not a reason to refuse to save.
+- **The dashboard answer cannot break the config.** The starter refers to
+  `${ECLIPSE_WEB_AUTH_TOKEN}`, so the token is written either way; "no" only means the wizard
+  does not set it up or point at it. (Found by a test, not by reasoning: declining it
+  produced a config that failed to load.)
+- **No input, no file.** EOF at any question cancels and writes nothing.
+
+Done when: a fresh install reaches a working `eclipse` with no hand-editing, a second run
+changes one answer and keeps everything else, and the config the wizard writes is the config
+the program runs with.
+
+**State: done.** `eclipse-cli/src/setup.rs` (the questions, the presets, the `.env` writes),
+`config::toml_value` / `toml_set_string` / `parse_text` / `save_config_text` /
+`save_dotenv_var` / `dotenv_var` and `provider::list_models` in core, `eclipse setup` in the
+CLI, and the first-run question in the no-subcommand path. Four integration tests drive the
+real binary with piped answers against a local server: setup→run, setup twice (token and
+untouched lines survive), bare `eclipse` with no stdin (fails fast, writes nothing), and the
+first-run question setting everything up in one go. Verified by hand as well: after `setup`,
+bare `eclipse` in a real pty draws the interface with the model the wizard picked.
+
+Left for later, deliberately: a `setup` that writes a **profile** overlay (`--profile work`)
+rather than the main config — it needs M2's `[user]` file to decide what a profile means;
+prompting for `context_budget_tokens`/`temperature` (both have honest defaults and are better
+edited once you have used it); and a `setup --check` that re-tests the server without asking
+anything.
 
 ## M7 — MCP as a plugin kind
 
@@ -664,7 +723,7 @@ exactly once and is visible in the readout.
 ```sh
 cd /mnt/sandbox/projects/rust-agent
 git pull                              # repo: github.com/mmhorda/eclipse
-cargo test --workspace --offline      # 379 tests, must be green before anything else
+cargo test --workspace --offline      # 390 tests, must be green before anything else
 ./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why
 ```
 

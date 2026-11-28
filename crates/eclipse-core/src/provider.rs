@@ -484,6 +484,52 @@ impl OpenAiProvider {
     }
 }
 
+/// Which models an OpenAI-compatible server says it serves: `GET {base_url}/models`.
+///
+/// Written for `eclipse setup`, so it fails small and fast: the wizard wants "what can I
+/// pick from?" and treats any failure as "ask the user to type a name". A server that
+/// answers with something other than the OpenAI shape yields an empty list rather than an
+/// error, because the endpoint exists but the answer is not usable either way.
+pub async fn list_models(
+    base_url: &str,
+    api_key: Option<&str>,
+    timeout: std::time::Duration,
+) -> Result<Vec<String>> {
+    let url = format!("{}/models", base_url.trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|e| Error::Provider(e.to_string()))?;
+    let mut req = client.get(&url);
+    if let Some(key) = api_key {
+        req = req.bearer_auth(key);
+    }
+    let resp = req
+        .send()
+        .await
+        .map_err(|e| Error::Provider(format!("{url}: {e}")))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(Error::Provider(format!("{url}: HTTP {status}")));
+    }
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| Error::Provider(format!("{url}: {e}")))?;
+    let mut out: Vec<String> = body
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .map(|rows| {
+            rows.iter()
+                .filter_map(|r| r.get("id").and_then(serde_json::Value::as_str))
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    out.dedup();
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1128,5 +1174,53 @@ mod tests {
         let err = OpenAiProvider::new(&c).unwrap_err().to_string();
         assert!(err.contains("unknown provider profile"), "{err}");
         assert!(err.contains("llamacpp"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn listing_models_reads_the_openai_shape_and_fails_small() {
+        // A server that answers `/models` like a real one, and 404s anything else.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let serving = std::thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 2048];
+                use std::io::{Read, Write};
+                let n = s.read(&mut buf).unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let (code, body) = if req.contains("/wrong") {
+                    ("404 Not Found", r#"{"error":"nope"}"#)
+                } else if req.contains("/models") {
+                    (
+                        "200 OK",
+                        r#"{"data":[{"id":"m-one"},{"id":"m-two"},{"id":"m-two"}]}"#,
+                    )
+                } else {
+                    ("404 Not Found", r#"{"error":"nope"}"#)
+                };
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 {code}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+
+        let models = list_models(&base, None, std::time::Duration::from_secs(2))
+            .await
+            .unwrap();
+        assert_eq!(models, vec!["m-one", "m-two"], "ids, deduplicated");
+
+        // A base URL that points somewhere else (or a dead server) is an Err, not a panic:
+        // the wizard only needs to know it cannot offer a list.
+        let err = list_models(
+            &format!("{base}/wrong"),
+            None,
+            std::time::Duration::from_secs(2),
+        )
+        .await
+        .expect_err("404 is not a model list");
+        assert!(err.to_string().contains("404"), "{err}");
+        serving.join().unwrap();
     }
 }

@@ -8,6 +8,23 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Added
 
+- **`eclipse setup`, and a first run that does not need an editor.** A fresh install used to
+  be: `config init` writes a config with `base_url = ""`, `eclipse` refuses to start, edit the
+  TOML by hand, try again. `setup` now asks for the model server URL, the API key, the model
+  (offering the server's own `GET /models` list when it answers), the wire profile, a tool
+  permission preset (standard / read-only / trusting) and whether to set up the dashboard —
+  then writes them and says what it wrote. Bare `eclipse` with no provider configured offers
+  the same wizard and falls straight through into the interface.
+- `config::toml_set_string` (and friends): edit one key inside one section of a TOML file
+  without touching comments, ordering or any other line, which is how a re-run of `setup`
+  changes one answer and keeps the rest.
+- `provider::list_models(base_url, key, timeout)` — the model list the wizard offers, and the
+  reachability check behind "the server answers".
+- Secrets from the wizard go to `.env` (`0600`) as `ECLIPSE_API_KEY`; the config carries only
+  `api_key_env`, so it stays safe to paste into a bug report. The key is never printed back.
+- The edited config is parsed and read back *before* it replaces the file, and a run with no
+  input (Ctrl-D, or a script that runs out of answers) writes nothing at all.
+
 - **A per-run turn budget.** `RunOptions { max_iterations }` with `Agent::run_with` /
   `run_cancellable_with`, `Agent::with_max_iterations`, `eclipse run --max-iterations N`, and
   an optional `max_iterations` in the dashboard's `POST /api/chat` body. The number that will

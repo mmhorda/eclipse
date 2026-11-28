@@ -840,6 +840,176 @@ pub fn write_starter_config(path: &Path, force: bool) -> Result<InitReport> {
     })
 }
 
+/// The value `[section] key = ...` holds in this TOML text, unquoted, if the key is set.
+/// Commented-out template lines do not count: they are documentation, not config.
+pub fn toml_value(text: &str, section: &str, key: &str) -> Option<String> {
+    let mut in_section = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if let Some(name) = section_header(trimmed) {
+            in_section = name == section;
+            continue;
+        }
+        if !in_section || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = key_value(trimmed) {
+            if k == key {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// Set `[section] key = "value"` in this TOML text and return the whole text back.
+///
+/// Everything the wizard does not ask about survives untouched — comments, ordering, other
+/// sections — because this rewrites one line rather than re-serialising the config. An
+/// uncommented line is replaced in place; a commented template line (`# key = ...`) becomes
+/// the real one; otherwise the key is added under the section header, and the section itself
+/// is appended if it was missing.
+pub fn toml_set_string(text: &str, section: &str, key: &str, value: &str) -> String {
+    let quoted = format!("{key} = \"{}\"", escape_toml(value));
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let mut in_section = false;
+    let mut header_at: Option<usize> = None;
+    let mut commented_at: Option<usize> = None;
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if let Some(name) = section_header(trimmed) {
+            in_section = name == section;
+            if in_section && header_at.is_none() {
+                header_at = Some(i);
+            }
+            continue;
+        }
+        if !in_section {
+            continue;
+        }
+        if let Some((k, _)) = key_value(trimmed) {
+            if k == key {
+                lines[i] = quoted;
+                return join_lines(lines);
+            }
+        } else if let Some(rest) = trimmed.strip_prefix('#') {
+            // `# key = "default"` is how the starter documents an optional key.
+            if let Some((k, _)) = key_value(rest.trim()) {
+                if k == key && commented_at.is_none() {
+                    commented_at = Some(i);
+                }
+            }
+        }
+    }
+    match (header_at, commented_at) {
+        (_, Some(i)) => lines[i] = quoted,
+        (Some(i), None) => lines.insert(i + 1, quoted),
+        (None, None) => {
+            lines.push(String::new());
+            lines.push(format!("[{section}]"));
+            lines.push(quoted);
+        }
+    }
+    join_lines(lines)
+}
+
+/// `[section]` → `section`, and nothing else (a `[[table]]` array header is not a section we
+/// edit, and `[a.b]` is its own name, not `a`).
+fn section_header(trimmed: &str) -> Option<&str> {
+    if trimmed.starts_with("[[") {
+        return None;
+    }
+    let rest = trimmed.strip_prefix('[')?;
+    let name = rest.strip_suffix(']')?;
+    if name.contains(['[', ']']) || name.trim() != name || name.is_empty() {
+        return None;
+    }
+    Some(name)
+}
+
+/// `key = value` → (`key`, unquoted value). Anything without an `=` or with an empty key is
+/// not a key/value line.
+fn key_value(trimmed: &str) -> Option<(&str, String)> {
+    let (k, v) = trimmed.split_once('=')?;
+    let k = k.trim();
+    if k.is_empty() || k.contains([' ', '"', '\\']) {
+        return None;
+    }
+    let v = v.trim();
+    let unquoted = match v.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
+        Some(inner) => inner.replace("\\\"", "\"").replace("\\\\", "\\"),
+        None => v.to_string(),
+    };
+    Some((k, unquoted))
+}
+
+fn escape_toml(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+fn join_lines(lines: Vec<String>) -> String {
+    let mut out = lines.join("\n");
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// Write config text back with the same permissions as the starter (`0600`) — the file can
+/// carry `api_key`, and a config people paste into bug reports should still be readable only
+/// by them.
+pub fn save_config_text(path: &Path, text: &str) -> Result<()> {
+    write_private(path, text)
+}
+
+/// Parse config text exactly as the loader would. A writer uses this to prove what it is
+/// about to save is loadable *before* it replaces the user's file.
+pub fn parse_text(text: &str) -> Result<Config> {
+    toml::from_str(text).map_err(|e| Error::Config(format!("invalid config: {e}")))
+}
+
+/// Set `KEY=value` in a `.env`, creating it `0600` if it does not exist. An existing line for
+/// that key is replaced; every other line, comment included, is kept. Values are written raw:
+/// a `.env` is not TOML and the loader takes the rest of the line as the value.
+pub fn save_dotenv_var(path: &Path, key: &str, value: &str) -> Result<()> {
+    let existing = std::fs::read_to_string(path).unwrap_or_default();
+    let line = format!("{key}={value}");
+    let mut out = String::new();
+    let mut replaced = false;
+    for l in existing.lines() {
+        let is_key = l
+            .trim_start()
+            .strip_prefix(key)
+            .map(|rest| rest.starts_with('='))
+            .unwrap_or(false);
+        if is_key {
+            out.push_str(&line);
+            out.push('\n');
+            replaced = true;
+        } else {
+            out.push_str(l);
+            out.push('\n');
+        }
+    }
+    if !replaced {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    write_private(path, &out)
+}
+
+/// The value of `KEY` in a `.env` file, if it has one.
+pub fn dotenv_var(path: &Path, key: &str) -> Option<String> {
+    std::fs::read_to_string(path).ok()?.lines().find_map(|l| {
+        let rest = l.trim_start().strip_prefix(key)?;
+        let value = rest.strip_prefix('=')?;
+        Some(value.trim().to_string())
+    })
+}
+
 /// Write a file that only its owner may read: created `0600` on Unix, and replaced in place
 /// rather than appended to.
 fn write_private(path: &Path, text: &str) -> Result<()> {
@@ -1256,5 +1426,103 @@ mod tests {
         assert!(cfg.plugins.dir.is_none());
         let parsed = Config::from_toml_str("[plugins]\nenabled = [\"a\", \"b\"]\n").unwrap();
         assert_eq!(parsed.plugins.enabled, ["a", "b"]);
+    }
+
+    // ---- editing a config file in place (what `eclipse setup` does) ----------------------
+
+    #[test]
+    fn setting_a_key_fills_the_blank_line_and_keeps_every_comment() {
+        let text = toml_set_string(STARTER_CONFIG, "provider", "base_url", "http://h:1/v1");
+        let text = toml_set_string(&text, "provider", "model", "some-model");
+        assert!(text.contains("base_url = \"http://h:1/v1\""), "{text}");
+        assert!(text.contains("model = \"some-model\""), "{text}");
+        // The starter is the file a person reads: everything else must survive.
+        assert!(text.contains("# Any OpenAI-compatible chat-completions server works"));
+        assert!(text.contains("[agent]"));
+        assert!(
+            !text.contains("base_url = \"\""),
+            "the empty blank must be gone: {text}"
+        );
+        // And it is still a config the real loader accepts.
+        let cfg: Config = toml::from_str(&text).expect("edited config must parse");
+        assert_eq!(cfg.provider.base_url, "http://h:1/v1");
+        assert_eq!(cfg.provider.model, "some-model");
+    }
+
+    #[test]
+    fn setting_a_key_turns_a_commented_template_line_into_the_real_one() {
+        let text = toml_set_string(STARTER_CONFIG, "provider", "profile", "llamacpp");
+        assert!(text.contains("\nprofile = \"llamacpp\""), "{text}");
+        assert!(!text.contains("# profile = \"openai\""), "{text}");
+        assert_eq!(
+            text.matches("\nprofile = ").count(),
+            1,
+            "no duplicate key (the commented [web] default_profile is a different key): {text}"
+        );
+        let cfg: Config = toml::from_str(&text).unwrap();
+        assert_eq!(cfg.provider.profile.as_deref(), Some("llamacpp"));
+    }
+
+    #[test]
+    fn setting_a_key_does_not_reach_into_another_section_with_the_same_name() {
+        // `[sessions] dir` and `[plugins] dir` both exist; only the one asked for may change.
+        let text = toml_set_string(STARTER_CONFIG, "sessions", "dir", "/tmp/sessions-here");
+        let cfg: Config = toml::from_str(&text).unwrap();
+        assert_eq!(
+            cfg.sessions.dir.as_deref(),
+            Some(std::path::Path::new("/tmp/sessions-here"))
+        );
+        assert_eq!(cfg.plugins.dir, None, "{text}");
+    }
+
+    #[test]
+    fn setting_a_key_in_a_missing_section_adds_the_section() {
+        let text = toml_set_string("[agent]\nmax_iterations = 5\n", "web", "host", "0.0.0.0");
+        let cfg: Config = toml::from_str(&text).unwrap();
+        assert_eq!(cfg.web.host, "0.0.0.0");
+        assert_eq!(cfg.agent.max_iterations, 5);
+    }
+
+    #[test]
+    fn reading_a_key_ignores_the_commented_template() {
+        assert_eq!(
+            toml_value(STARTER_CONFIG, "provider", "base_url"),
+            Some(String::new())
+        );
+        assert_eq!(toml_value(STARTER_CONFIG, "provider", "profile"), None);
+        assert_eq!(
+            toml_value(STARTER_CONFIG, "agent", "max_iterations").as_deref(),
+            Some("10")
+        );
+    }
+
+    #[test]
+    fn a_config_written_by_setup_is_private_and_a_dotenv_keeps_its_other_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.toml");
+        let dotenv = dir.path().join(".env");
+        save_config_text(&cfg_path, "[provider]\nbase_url = \"h\"\n").unwrap();
+        save_dotenv_var(&dotenv, "ECLIPSE_WEB_AUTH_TOKEN", "tok").unwrap();
+        save_dotenv_var(&dotenv, "ECLIPSE_API_KEY", "sk-1").unwrap();
+        save_dotenv_var(&dotenv, "ECLIPSE_API_KEY", "sk-2").unwrap();
+        let body = std::fs::read_to_string(&dotenv).unwrap();
+        assert_eq!(body.matches("ECLIPSE_API_KEY").count(), 1, "{body}");
+        assert_eq!(
+            dotenv_var(&dotenv, "ECLIPSE_API_KEY").as_deref(),
+            Some("sk-2")
+        );
+        assert_eq!(
+            dotenv_var(&dotenv, "ECLIPSE_WEB_AUTH_TOKEN").as_deref(),
+            Some("tok"),
+            "an unrelated secret must survive"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for f in [&cfg_path, &dotenv] {
+                let mode = std::fs::metadata(f).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{}", f.display());
+            }
+        }
     }
 }

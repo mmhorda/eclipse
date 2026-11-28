@@ -188,6 +188,8 @@ do_install() {
         say "  existing config kept: $CONFIG_DIR/config.toml"
     else
         run mkdir -p "$CONFIG_DIR"
+        # The starter, not the wizard: a script (or --dry-run) cannot answer questions, and
+        # `eclipse setup` fills this same file in interactively right after.
         if [ "$DRY_RUN" = 1 ]; then
             say "  would run: $BIN_DIR/$NAME config init"
         else
@@ -210,9 +212,9 @@ do_install() {
     esac
     say ""
     say "Next:"
-    say "  1. put your endpoint and key in $CONFIG_DIR (provider.base_url, .env in M1)"
-    say "  2. $NAME run \"hello\""
-    say "  3. $NAME-web   # dashboard on http://127.0.0.1:8787"
+    say "  1. $NAME setup     # server, model, key, tools, dashboard (asks; or just run $NAME)"
+    say "  2. $NAME           # full-screen interface"
+    say "  3. $NAME-web       # dashboard on http://127.0.0.1:8787"
 }
 
 if [ "$ACTION" = "uninstall" ]; then

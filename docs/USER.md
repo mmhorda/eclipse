@@ -9,6 +9,7 @@ repository; where something is approximate or missing, it says so.
 - [Installing](#installing)
 - [Prerequisites and building](#prerequisites-and-building)
 - [Quickstart](#quickstart)
+- [First run](#first-run)
 - [Configuration](#configuration)
 - [`eclipse run`](#eclipse-run)
 - [The REPL](#the-repl)
@@ -63,10 +64,11 @@ without needing root and without touching a config that already exists.
 ./install.sh --no-build            # install whatever is already in target/
 ```
 
-Then the config: a first install writes a starter `config.toml` under
-`$XDG_CONFIG_HOME/eclipse` (default `~/.config/eclipse`) with a generated dashboard token.
-It never overwrites an existing one — if you want a fresh starter file, move the old one
-aside first.
+Then configure it. `install.sh` writes a starter `config.toml` under
+`$XDG_CONFIG_HOME/eclipse` (default `~/.config/eclipse`), and `eclipse setup` fills it in by
+asking (see [First run](#first-run)); `eclipse` with nothing configured offers the same thing.
+`config init` never overwrites an existing file — if you want a fresh starter, move the old
+one aside first.
 
 To remove it:
 
@@ -103,23 +105,54 @@ Put them on your `PATH` or call them by path; the examples below use the bare na
 ## Quickstart
 
 ```sh
-# 1. Create a starter config (mode 0600) and print where it went
-eclipse config init
-eclipse config path
+# 1. Answer a few questions: server, model, key, tools, dashboard
+eclipse setup
 
-# 2. Edit the file: set provider.base_url and provider.model (see below)
-$EDITOR "$(eclipse config path)"
+# 2. Open the interface
+eclipse
 
-# 3. Check what will actually be used (secrets are redacted)
-eclipse config show
+# 3. Or ask one thing and leave
+eclipse run "Summarise the files in this directory"
+```
 
-# 4. Ask something
+## First run
+
+`eclipse setup` is the front door, and typing `eclipse` on an install with no provider
+configured offers it too, so a fresh `install.sh` plus `eclipse` is all it takes. It asks, in
+order:
+
+| Question | What it sets |
+|---|---|
+| Model server URL | `provider.base_url` — anything OpenAI-compatible, up to the `/v1` |
+| API key | written to `.env` as `ECLIPSE_API_KEY`; the config only names the variable. Empty for a local server that wants none |
+| Model | `provider.model`. If the server answers `GET /models` the wizard lists what it serves and a number picks from the list; otherwise type the name |
+| Wire profile | `provider.profile` — `openai` for almost everything, `llamacpp` for llama.cpp's quirks |
+| Tool permissions | `standard` (ask before writes/shell/fetch, the default), `read-only` (only `read_file`), or `trusting` (everything allowed) |
+| Dashboard | whether the wizard sets up and tells you about `eclipse-web`. The login token goes to `.env` either way, because the starter config refers to it |
+
+Every answer defaults to what is already there, so running it a second time changes one thing
+and leaves the rest — including any line it never asked about. It reports what it wrote, and
+says so if the server does not answer right now (it saves the config anyway: a server you have
+not started yet is not a reason to refuse). It never starts a server and never prints a secret
+back; secrets land in `.env` (`0600`), the config stays safe to paste into a bug report.
+
+If you answer nothing at all (Ctrl-D, or a script that runs out of input), it writes nothing —
+a half-written config would be worse than none.
+
+Prefer files to prompts? `eclipse config init` writes the fully commented starter and
+`eclipse config path` prints where it is:
+
+```sh
+eclipse config init                 # starter config (0600) + .env with a dashboard token
+$EDITOR "$(eclipse config path)"    # set provider.base_url and provider.model
+eclipse config show                 # what will actually be used (secrets redacted)
 eclipse run "Summarise the files in this directory"
 ```
 
 `config init` writes the starter file, prints `wrote <path>` and a reminder to set
 `provider.base_url` and `provider.model`, and tells you that a freshly generated
-dashboard token was saved as `web.auth_token` (the token itself is never printed). It
+dashboard token was saved (as `web.auth_token`, or in `.env` — the token itself is never
+printed). It
 refuses to overwrite an existing file: `--force` replaces the file **and generates a
 new token**.
 
