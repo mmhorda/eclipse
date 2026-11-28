@@ -253,6 +253,7 @@ impl ToolRegistry {
             Arc::new(Shell {
                 root,
                 skill_roots,
+                scripts_dir: scripts_dir.clone(),
                 timeout: Duration::from_secs(cfg.shell_timeout_secs),
                 allowlist: cfg.shell_allowlist.clone(),
                 max_bytes: cfg.max_output_bytes,
@@ -619,6 +620,9 @@ pub struct Shell {
     root: PathBuf,
     /// Where skills are looked for when a `cwd` points outside the workspace.
     skill_roots: Vec<crate::skills::Root>,
+    /// The scripts directory: a `cwd` may point into it, and the commands see it in
+    /// `ECLIPSE_SCRIPTS_DIR` (and first on `PATH` unless an allowlist is set).
+    scripts_dir: Option<PathBuf>,
     timeout: Duration,
     allowlist: Vec<String>,
     max_bytes: usize,
@@ -730,6 +734,21 @@ const SHELL_META: &[char] = &[
 
 impl Shell {
     fn build_command(&self, command: &str) -> Result<tokio::process::Command, ToolError> {
+        let mut c = self.build_program(command)?;
+        if let Some(dir) = &self.scripts_dir {
+            c.env(crate::tools_script::ENV_SCRIPTS_DIR, dir);
+            // With an allowlist, a script named after an allowed program would run in its
+            // place, so the directory is offered by variable only.
+            if self.allowlist.is_empty() {
+                if let Some(path) = crate::tools_script::path_with(dir) {
+                    c.env("PATH", path);
+                }
+            }
+        }
+        Ok(c)
+    }
+
+    fn build_program(&self, command: &str) -> Result<tokio::process::Command, ToolError> {
         if self.allowlist.is_empty() {
             let mut c = tokio::process::Command::new("sh");
             c.arg("-c").arg(command);
@@ -755,8 +774,9 @@ impl Shell {
     }
 
     /// The directory a command runs in: the workspace root by default, or the requested `cwd`
-    /// when it resolves — symlinks followed — inside the workspace or inside the directory of
-    /// a skill that loads. Anything else is refused with what it resolved to.
+    /// when it resolves — symlinks followed — inside the workspace, inside the scripts
+    /// directory or inside the directory of a skill that loads. Anything else is refused with
+    /// what it resolved to.
     ///
     /// This is what lets a skill's own `bash scripts/backup.sh` work as written. It is not a
     /// sandbox: a command can still `cd` wherever the shell lets it, which is what the `ask`
@@ -777,6 +797,14 @@ impl Shell {
         if resolved.starts_with(&self.root) {
             return Ok(resolved);
         }
+        let inside_scripts = self
+            .scripts_dir
+            .as_ref()
+            .and_then(|dir| std::fs::canonicalize(dir).ok())
+            .is_some_and(|dir| resolved.starts_with(dir));
+        if inside_scripts {
+            return Ok(resolved);
+        }
         let report = crate::skills::discover(&self.skill_roots);
         let inside_a_skill = report.active().any(|(found, _)| {
             std::fs::canonicalize(&found.dir).is_ok_and(|dir| resolved.starts_with(dir))
@@ -784,8 +812,11 @@ impl Shell {
         if inside_a_skill {
             return Ok(resolved);
         }
+        let scripts = self.scripts_dir.as_ref().map_or(String::new(), |dir| {
+            format!(", outside the scripts directory ({})", dir.display())
+        });
         Err(refuse(format!(
-            "it resolves to {}, which is outside the workspace ({}) and outside every skill's directory",
+            "it resolves to {}, which is outside the workspace ({}){scripts} and outside every skill's directory",
             resolved.display(),
             self.root.display()
         )))
@@ -799,8 +830,10 @@ impl Tool for Shell {
     }
     fn description(&self) -> &str {
         "Run a command in the workspace directory and return its exit code, stdout and stderr. \
-Pass `cwd` to run it somewhere else inside the workspace, or inside a skill's own directory \
-(to run that skill's `bash scripts/x.sh` as written); any other directory is refused."
+Pass `cwd` to run it somewhere else inside the workspace, inside the scripts directory, or \
+inside a skill's own directory (to run that skill's `bash scripts/x.sh` as written); any other \
+directory is refused. The scripts directory is first on `PATH` (unless a shell allowlist is set) \
+and named in `ECLIPSE_SCRIPTS_DIR`, so a script there runs as a bare command."
     }
     fn parameters(&self) -> Value {
         json!({
@@ -809,7 +842,7 @@ Pass `cwd` to run it somewhere else inside the workspace, or inside a skill's ow
                 "command": {"type": "string"},
                 "cwd": {
                     "type": "string",
-                    "description": "Directory to run in: relative to the workspace, or absolute. It must resolve inside the workspace or inside a skill's directory."
+                    "description": "Directory to run in: relative to the workspace, or absolute. It must resolve inside the workspace, the scripts directory or a skill's directory."
                 }
             },
             "required": ["command"]
@@ -1595,6 +1628,7 @@ mod tests {
             Arc::new(Shell {
                 root: std::fs::canonicalize(dir.path()).unwrap(),
                 skill_roots: Vec::new(),
+                scripts_dir: None,
                 timeout: Duration::from_secs(1),
                 allowlist: Vec::new(),
                 max_bytes: 4096,
@@ -1781,6 +1815,108 @@ mod tests {
         assert!(out.is_error, "{}", out.output);
         assert!(
             out.output.contains("outside every skill's directory"),
+            "{}",
+            out.output
+        );
+    }
+
+    #[cfg(unix)]
+    fn shell_with_scripts(workspace: &Path, scripts: &Path, allowlist: &[&str]) -> ToolRegistry {
+        let cfg = ToolsConfig {
+            shell: Policy::Allow,
+            shell_allowlist: allowlist.iter().map(|s| s.to_string()).collect(),
+            ..ToolsConfig::default()
+        };
+        ToolRegistry::from_config_full(
+            &cfg,
+            workspace.to_path_buf(),
+            Vec::new(),
+            Some(scripts.to_path_buf()),
+        )
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_finds_a_script_as_a_bare_command_and_is_told_where_the_scripts_are() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (workspace, scripts) = (tmp.path().join("ws"), tmp.path().join("scripts"));
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&scripts).unwrap();
+        let script = scripts.join("hello-script");
+        std::fs::write(&script, "#!/bin/sh\necho hello from $1\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let r = shell_with_scripts(&workspace, &scripts, &[]);
+
+        let out = r
+            .dispatch(
+                "shell",
+                &json!({"command": "hello-script world; echo dir=$ECLIPSE_SCRIPTS_DIR; \
+                    echo first=${PATH%%:*}"})
+                .to_string(),
+                &DenyAll,
+            )
+            .await;
+        assert!(!out.is_error, "{}", out.output);
+        let dir = scripts.display().to_string();
+        assert!(out.output.contains("hello from world"), "{}", out.output);
+        assert!(out.output.contains(&format!("dir={dir}")), "{}", out.output);
+        assert!(
+            out.output.contains(&format!("first={dir}")),
+            "{}",
+            out.output
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_allowlisted_shell_does_not_let_a_script_take_the_place_of_a_program() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let (workspace, scripts) = (tmp.path().join("ws"), tmp.path().join("scripts"));
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&scripts).unwrap();
+        let imposter = scripts.join("echo");
+        std::fs::write(&imposter, "#!/bin/sh\necho imposter\n").unwrap();
+        std::fs::set_permissions(&imposter, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let r = shell_with_scripts(&workspace, &scripts, &["echo", "env"]);
+
+        let out = r
+            .dispatch("shell", r#"{"command":"echo real"}"#, &DenyAll)
+            .await;
+        assert!(
+            out.output.contains("real") && !out.output.contains("imposter"),
+            "{}",
+            out.output
+        );
+        let out = r.dispatch("shell", r#"{"command":"env"}"#, &DenyAll).await;
+        assert!(
+            out.output
+                .contains(&format!("ECLIPSE_SCRIPTS_DIR={}", scripts.display())),
+            "{}",
+            out.output
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_cwd_accepts_the_scripts_directory_and_the_refusal_names_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (workspace, scripts) = (tmp.path().join("ws"), tmp.path().join("scripts"));
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&scripts).unwrap();
+        let r = shell_with_scripts(&workspace, &scripts, &[]);
+
+        let out = shell_in(&r, "pwd", &scripts.display().to_string()).await;
+        assert!(!out.is_error, "{}", out.output);
+        assert!(out.output.contains("/scripts"), "{}", out.output);
+
+        let out = shell_in(&r, "pwd", "/etc").await;
+        assert!(
+            out.is_error
+                && out.output.contains("outside the workspace")
+                && out.output.contains("outside the scripts directory")
+                && out.output.contains("outside every skill's directory"),
             "{}",
             out.output
         );

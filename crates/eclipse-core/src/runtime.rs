@@ -479,7 +479,8 @@ impl Agent {
     /// prompt (with any plugin prompt fragments) and the session store for this profile.
     pub fn from_config_with_env(cfg: &Config, env: EnvFn) -> Result<Self> {
         cfg.require_provider()?;
-        let mut loaded = plugins::load(&cfg.plugins_dirs(env), &cfg.plugins.enabled);
+        let mut loaded = plugins::load(&cfg.plugins_dirs(env), &cfg.plugins.enabled)
+            .with_scripts_dir(cfg.scripts_dir(env));
         let provider = OpenAiProvider::with_profiles(&cfg.provider, &loaded.provider_profiles())?;
 
         let workspace = cfg.workspace_root(env);

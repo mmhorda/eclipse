@@ -825,7 +825,7 @@ they never stop the agent, because a broken plugin must not lock you out of your
 | stdout | the tool result / the hook's new output, capped at `max_output_bytes` (`read_capped`, same as `shell`) |
 | stderr | carried back to the model on failure; the refusal reason for `before_tool` |
 | exit | `0` = success; anything else = failure (or refusal, for `before_tool`) |
-| env | `env_clear()` then `PATH`, `HOME`, `LANG`, `TZ`, the manifest's `env` names, `ECLIPSE_TOOL`, `ECLIPSE_ARGS`, `ECLIPSE_WORKSPACE`, `ECLIPSE_PLUGIN_DIR` — never the agent's whole environment, which can hold the API key |
+| env | `env_clear()` then `PATH`, `HOME`, `LANG`, `TZ`, the manifest's `env` names, `ECLIPSE_TOOL`, `ECLIPSE_ARGS`, `ECLIPSE_WORKSPACE`, `ECLIPSE_PLUGIN_DIR`, and `ECLIPSE_SCRIPTS_DIR` when a scripts directory is known (`PATH` itself is passed unchanged) — never the agent's whole environment, which can hold the API key |
 | lifetime | `kill_on_drop(true)`, own process group on Unix, timeout default 30 s clamped to 1–600 s |
 
 Hooks: a `before_tool` hook that cannot run (spawn failure, timeout, no such file) yields
@@ -998,15 +998,22 @@ mitigated and not tested.
 ### `shell`
 
 - Runs in the workspace root with stdin closed (null). The child inherits the
-  environment of the eclipse process (no `env_clear`).
+  environment of the eclipse process (no `env_clear`), plus `ECLIPSE_SCRIPTS_DIR` and the
+  scripts directory first on `PATH` (see below for the allowlist exception).
 - **`cwd`** (optional): the directory to run in. It is resolved (relative to the workspace
   root, symlinks followed) and accepted only if it is a directory inside the canonical
-  workspace root or inside the canonical directory of a skill that loads, found at call time
-  through the same roots as the prompt index. A broken skill's directory does not count.
-  Anything else is refused with the `cwd` given, what it resolved to, and why. This exists so a
-  skill's own `bash scripts/backup.sh` runs as written; it is **not** a sandbox, because the
-  command itself can `cd` anywhere the user can, which is what `ask` and the allowlist are for.
-  It is deliberately not the M5 `script` tool, which this milestone does not build.
+  workspace root, inside the canonical scripts directory, or inside the canonical directory of
+  a skill that loads, found at call time through the same roots as the prompt index. A broken
+  skill's directory does not count. Anything else is refused with the `cwd` given, what it
+  resolved to, and why. This exists so a skill's own `bash scripts/backup.sh` runs as written;
+  it is **not** a sandbox, because the command itself can `cd` anywhere the user can, which is
+  what `ask` and the allowlist are for.
+- **Scripts on `PATH`**: the scripts directory is put first on `PATH` and named in
+  `ECLIPSE_SCRIPTS_DIR`, so a script the agent wrote is a bare command. When
+  `shell_allowlist` is set the directory is **not** put on `PATH`, only in the variable: the
+  allowlist resolves its program through `PATH`, and a script named `git` would otherwise run
+  in place of the allowed one. The allowlist constrains `shell` only; `script` has its own
+  policy.
 - **No allowlist** (default): `sh -c <command>`; anything the user can do.
 - **Allowlist** (`tools.shell_allowlist`): the command is rejected if it contains any of
   `` ; & | < > $ ` \n ( ) \ " ' * ? ``; otherwise the first whitespace-separated token

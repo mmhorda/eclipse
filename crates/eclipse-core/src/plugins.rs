@@ -218,9 +218,19 @@ pub struct Plugins {
     /// Why a plugin or part of one was rejected. Never fatal: a broken plugin must not lock
     /// you out of your own agent.
     pub problems: Vec<String>,
+    /// The scripts directory handed to every plugin process as `ECLIPSE_SCRIPTS_DIR`; `None`
+    /// leaves the variable unset.
+    scripts_dir: Option<PathBuf>,
 }
 
 impl Plugins {
+    /// These plugins' processes will be told where the agent's scripts live. Set after
+    /// [`load`], before [`Self::tools`] and [`Self::hooks`] copy it into what they build.
+    pub fn with_scripts_dir(mut self, dir: Option<PathBuf>) -> Self {
+        self.scripts_dir = dir;
+        self
+    }
+
     pub fn get(&self, name: &str) -> Option<&Plugin> {
         self.plugins.iter().find(|p| p.name == name)
     }
@@ -338,6 +348,7 @@ impl Plugins {
                     timeout: clamp_timeout(def.timeout_secs),
                     env: def.env.clone(),
                     max_bytes,
+                    scripts_dir: self.scripts_dir.clone(),
                 };
                 out.push(PluginTool {
                     tool: Arc::new(tool) as Arc<dyn Tool>,
@@ -365,6 +376,7 @@ impl Plugins {
                         plugin_dir: p.dir.clone(),
                         plugin: p.name.clone(),
                         max_bytes: 64 * 1024,
+                        scripts_dir: self.scripts_dir.clone(),
                     })
                 })
             })
@@ -504,14 +516,17 @@ fn read_manifest(dir: &Path, dir_name: &str) -> Result<Plugin, String> {
 }
 
 /// Environment a plugin process gets: never the agent's whole environment (which can hold
-/// the API key), only these, plus the `ECLIPSE_*` context and any name the manifest
-/// lists.
+/// the API key), only these, plus the `ECLIPSE_*` context (including `ECLIPSE_SCRIPTS_DIR`
+/// when there is a scripts directory) and any name the manifest lists. `PATH` is passed as it
+/// is: the scripts directory is not put on it, so a script cannot take the place of a program
+/// a plugin relies on.
 const INHERITED_ENV: [&str; 4] = ["PATH", "HOME", "LANG", "TZ"];
 
 struct Context<'a> {
     plugin_dir: &'a Path,
     workspace: &'a Path,
     extra_env: &'a [String],
+    scripts_dir: Option<&'a Path>,
     max_bytes: usize,
 }
 
@@ -550,6 +565,9 @@ async fn run_command(
         if let Ok(v) = std::env::var(key) {
             cmd.env(key, v);
         }
+    }
+    if let Some(dir) = ctx.scripts_dir {
+        cmd.env("ECLIPSE_SCRIPTS_DIR", dir);
     }
     cmd.env("ECLIPSE_PLUGIN_DIR", ctx.plugin_dir)
         .env("ECLIPSE_WORKSPACE", ctx.workspace)
@@ -600,6 +618,7 @@ struct CommandTool {
     timeout: Duration,
     env: Vec<String>,
     max_bytes: usize,
+    scripts_dir: Option<PathBuf>,
 }
 
 #[async_trait]
@@ -635,6 +654,7 @@ impl Tool for CommandTool {
                 plugin_dir: &self.plugin_dir,
                 workspace: &self.workspace,
                 extra_env: &self.env,
+                scripts_dir: self.scripts_dir.as_deref(),
                 max_bytes: self.max_bytes,
             },
             payload,
@@ -668,6 +688,7 @@ pub struct Hook {
     plugin_dir: PathBuf,
     plugin: String,
     max_bytes: usize,
+    scripts_dir: Option<PathBuf>,
 }
 
 impl Hook {
@@ -797,6 +818,7 @@ impl Hooks {
                 plugin_dir: &hook.plugin_dir,
                 workspace: &self.workspace,
                 extra_env: &hook.env,
+                scripts_dir: hook.scripts_dir.as_deref(),
                 max_bytes: hook.max_bytes,
             },
             payload,
@@ -1109,6 +1131,60 @@ mod tests {
         assert!(out.contains("allowed=[ok]"), "{out}");
         std::env::remove_var("PLUGIN_TEST_SECRET");
         std::env::remove_var("PLUGIN_TEST_ALLOWED");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_plugin_tool_is_told_where_the_scripts_are_and_its_path_is_left_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        let scripts = tmp.path().join("scripts");
+        write(
+            &dir.join("env"),
+            "plugin.toml",
+            "name = \"env\"\n[[tool]]\nname = \"envdump\"\ndescription = \"x\"\n\
+             command = [\"sh\", \"-c\", \"echo scripts=[${ECLIPSE_SCRIPTS_DIR:-}]; echo path=[$PATH]\"]\n\
+             policy = \"allow\"\n",
+        );
+        let with = load(std::slice::from_ref(&dir), &["env".into()])
+            .with_scripts_dir(Some(scripts.clone()));
+        let (tools, _) = with.tools(tmp.path(), 4096, &[]);
+        let out = tools[0].tool.call(json!({})).await.unwrap();
+        assert!(
+            out.contains(&format!("scripts=[{}]", scripts.display())),
+            "{out}"
+        );
+        let path_line = out.lines().find(|l| l.starts_with("path=")).unwrap();
+        assert!(
+            !path_line.contains(&scripts.display().to_string()),
+            "a plugin's PATH must not gain the scripts directory: {out}"
+        );
+
+        let without = load(&[dir], &["env".into()]);
+        let (tools, _) = without.tools(tmp.path(), 4096, &[]);
+        let out = tools[0].tool.call(json!({})).await.unwrap();
+        assert!(out.contains("scripts=[]"), "{out}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hook_process_is_told_where_the_scripts_are_too() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        write(
+            &dir.join("guard"),
+            "plugin.toml",
+            "name = \"guard\"\n\
+             [[hook]]\nevent = \"before_tool\"\n\
+             command = [\"sh\", \"-c\", \"echo $ECLIPSE_SCRIPTS_DIR >&2; exit 2\"]\n",
+        );
+        let loaded = load(&[dir], &["guard".into()])
+            .with_scripts_dir(Some(PathBuf::from("/somewhere/scripts")));
+        let hooks = Hooks::new(loaded.hooks(), PathBuf::from("/tmp"), "default");
+        match hooks.before("shell", &json!({}), None).await {
+            Verdict::Deny(why) => assert_eq!(why, "/somewhere/scripts"),
+            Verdict::Allow => panic!("the hook should have refused"),
+        }
     }
 
     #[cfg(unix)]

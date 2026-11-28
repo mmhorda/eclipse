@@ -615,7 +615,8 @@ fn warn_about_skills(agent: &Agent) {
 /// `eclipse tools list` and `eclipse tools schema` both print this one object, built by the
 /// same function the agent uses, so neither can describe a registry that does not exist.
 fn build_registry(cfg: &Config) -> (eclipse_core::tools::ToolRegistry, Vec<String>) {
-    let loaded = plugins::load(&cfg.plugins_dirs(&process_env), &cfg.plugins.enabled);
+    let loaded = plugins::load(&cfg.plugins_dirs(&process_env), &cfg.plugins.enabled)
+        .with_scripts_dir(cfg.scripts_dir(&process_env));
     let workspace = cfg.workspace_root(&process_env);
     let mut problems = loaded.problems.clone();
     let registry =

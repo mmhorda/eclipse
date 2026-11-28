@@ -733,7 +733,7 @@ The model can call:
 |------|---------|--------------|
 | `read_file` | `allow` | Read a UTF-8 regular file inside the workspace (output capped at `max_output_bytes`). |
 | `write_file` | `ask` | Create or overwrite a file inside the workspace (creates parent directories; no size limit on the content). |
-| `shell` | `ask` | Run a command in the workspace root with a timeout and output cap. An optional `cwd` runs it in another directory inside the workspace or inside a skill's own directory; any other directory is refused. |
+| `shell` | `ask` | Run a command in the workspace root with a timeout and output cap. An optional `cwd` runs it in another directory inside the workspace, in the scripts directory or inside a skill's own directory; any other directory is refused. The scripts directory is first on `PATH`. |
 | `script` | `ask` | List the scripts in your scripts directory, or run one by name (see [Scripts](#scripts)). |
 | `fetch` | `ask` | HTTP(S) GET with SSRF checks; HTML is converted to approximate plain text unless raw is requested. |
 | `skill_view` | `allow` | Load a skill by name, or one file it links (see [Skills](#skills)). |
@@ -1070,7 +1070,8 @@ ignored.
   The model's arguments are passed through as it wrote them.
 - **environment**: a fixed minimum (`PATH`, `HOME`, `LANG`, `TZ`), plus the names in the
   tool's `env`, plus `ECLIPSE_TOOL`, `ECLIPSE_ARGS` (the same JSON as stdin),
-  `ECLIPSE_WORKSPACE` and `ECLIPSE_PLUGIN_DIR`. **The rest of the agent's environment
+  `ECLIPSE_WORKSPACE`, `ECLIPSE_PLUGIN_DIR` and `ECLIPSE_SCRIPTS_DIR` (where the agent's
+  scripts live; `PATH` is not changed for plugins). **The rest of the agent's environment
   is not passed**, so an API key in your shell is not exposed to plugin code by accident.
 - **stdout** becomes the tool result (capped by `tools.max_output_bytes`); a non-zero exit
   is a tool error that carries stdout *and* stderr back to the model.
