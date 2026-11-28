@@ -6,7 +6,12 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
-Nothing yet.
+### Changed
+
+- **`fallback` is the whole chain, and a `[provider]` endpoint left out of it is now refused.**
+  `[provider]` with a `base_url` and `fallback = ["local"]` used to run `local` and never touch
+  the endpoint written in `[provider]`. It now fails to load and says both ways out: name
+  `"default"` first in `fallback`, or move those keys into a route.
 
 ## [0.1.0] - 2026-11-28
 

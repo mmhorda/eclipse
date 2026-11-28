@@ -499,6 +499,12 @@ route name, a route without `base_url` or `model`, a `fallback` naming a route t
 exist (the message lists the ones that do), a repeated name in `fallback`, and an empty
 `fallback` (an empty chain is a typo, not a policy).
 
+`fallback` is the whole chain, so it only includes `[provider]`'s own endpoint if you name it.
+Write `fallback = ["default", "local"]` to try `[provider]` first and hop to `local` when it
+gives up. A `[provider]` that sets a connection but does not appear in `fallback` is refused
+rather than run: that endpoint would never be called, and a chain that quietly drops the
+server you configured is not a chain worth having.
+
 Without `fallback` and without `--route`, nothing changes: the run uses `[provider]` alone.
 
 **Choosing a route.** `eclipse run --route NAME` (or `ECLIPSE_ROUTE=NAME` when the flag is

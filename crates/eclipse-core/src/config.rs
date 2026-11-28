@@ -1140,6 +1140,19 @@ impl Config {
                 }
                 listed.push(name);
             }
+            // `[provider]` set a connection key, so it *is* the route `default` — and `fallback`
+            // is the whole chain, without it. The endpoint the user wrote down would never be
+            // called. Refused rather than run: both ways out are one word, and a chain that
+            // quietly omits the primary is the kind of thing found months later from a bill.
+            if p.declares_connection() && !listed.contains(&DEFAULT_ROUTE) {
+                return Err(Error::Config(
+                    "`[provider]` sets a connection, but provider.fallback is the whole chain \
+                     and does not list `default`, so that endpoint would never be called. Put \
+                     `default` first in `fallback`, or move the connection keys into a route \
+                     and leave `[provider]` to `fallback` alone"
+                        .into(),
+                ));
+            }
         }
         if let Some(aux) = &p.aux {
             if aux.trim().is_empty() {
@@ -2658,6 +2671,51 @@ timeout_secs = 30
             c.declared_routes().iter().all(|r| r.name != "default"),
             "no phantom default route appears"
         );
+    }
+
+    #[test]
+    fn a_provider_endpoint_left_out_of_the_chain_is_refused_not_ignored() {
+        // `fallback` is the whole chain. Writing a base_url into `[provider]` and then a
+        // fallback that does not list `default` is a config where the endpoint the user typed
+        // is never called — the sort of thing discovered later from a bill.
+        let text = r#"
+[provider]
+base_url = "https://api.example.com/v1"
+model = "gpt"
+fallback = ["local"]
+
+[[provider.route]]
+name = "local"
+base_url = "http://127.0.0.1:8080/v1"
+model = "qwen3-coder"
+"#;
+        let err = parse(text).validate_routes().unwrap_err().to_string();
+        assert!(err.contains("would never be called"), "{err}");
+        assert!(
+            err.contains("Put `default` first"),
+            "it says what to type: {err}"
+        );
+    }
+
+    #[test]
+    fn listing_default_first_puts_the_provider_endpoint_back_in_front() {
+        let text = r#"
+[provider]
+base_url = "https://api.example.com/v1"
+model = "gpt"
+fallback = ["default", "local"]
+
+[[provider.route]]
+name = "local"
+base_url = "http://127.0.0.1:8080/v1"
+model = "qwen3-coder"
+"#;
+        let c = parse(text);
+        c.validate_routes().unwrap();
+        let chain = c.chain().unwrap();
+        let names: Vec<_> = chain.routes.iter().map(|r| r.name.as_str()).collect();
+        assert_eq!(names, ["default", "local"]);
+        assert_eq!(chain.routes[0].config.model, "gpt");
     }
 
     #[test]
