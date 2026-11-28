@@ -582,6 +582,15 @@ fn warn_about_plugins(agent: &Agent) {
     }
 }
 
+/// A skill that is broken, or an index that had to leave entries out, is a warning on stderr:
+/// the agent carries on without them, and `eclipse skills list` shows the detail.
+fn warn_about_skills(agent: &Agent) {
+    let style = Style::for_stderr();
+    for note in &agent.context().skill_notes {
+        eprintln!("{} {note}", style.yellow("skills:"));
+    }
+}
+
 /// The registry this configuration produces, plus anything that went wrong building it.
 /// `eclipse tools list` and `eclipse tools schema` both print this one object, built by the
 /// same function the agent uses, so neither can describe a registry that does not exist.
@@ -1009,14 +1018,19 @@ async fn real_main() -> Result<()> {
         Some(Cmd::Context { action }) => match action {
             ContextCmd::Show => {
                 let cfg = load_config(&cli)?;
-                let ctx = context_files::for_config(&cfg, &process_env);
+                let loaded = plugins::load(&cfg.plugins_dirs(&process_env), &cfg.plugins.enabled);
+                let ctx = context_files::for_config(&cfg, &process_env, &loaded);
                 println!("# profile: {}", cfg.profile_name());
                 println!(
                     "# budget: {} chars across files, {} per file",
                     cfg.agent.context_files_budget_chars, cfg.agent.context_file_max_chars
                 );
+                println!(
+                    "# skills index budget: {} chars",
+                    cfg.skills.index_budget_chars
+                );
                 if ctx.is_empty() {
-                    println!("  (no context files: nothing to inject)");
+                    println!("  (no context files or skills: nothing to inject)");
                 }
                 let mut seen = 0usize;
                 for layer in ctx.layers() {
@@ -1027,14 +1041,24 @@ async fn real_main() -> Result<()> {
                         String::new()
                     };
                     println!(
-                        "{seen}. {} — {} chars{cut} — {}",
+                        "{seen}. {} — {} chars, {} bytes{cut} — {}",
                         layer.name,
                         layer.chars,
+                        layer.body.len(),
                         layer.path.display()
                     );
                 }
+                if let Some(index) = &ctx.skills {
+                    println!(
+                        "{}. skills index — {} chars, {} bytes — {} skill(s)",
+                        seen + 1,
+                        index.chars,
+                        index.body.len(),
+                        index.names.len()
+                    );
+                }
                 println!("# total: {} chars in {} file(s)", ctx.total_chars(), seen);
-                for note in &ctx.notes {
+                for note in ctx.notes.iter().chain(&ctx.skill_notes) {
                     println!("# {note}");
                 }
                 println!();
@@ -1316,6 +1340,7 @@ async fn real_main() -> Result<()> {
             // new session instead of continuing the last one.
             let session = session.clone().or_else(|| cli.session.clone());
             warn_about_plugins(&agent);
+            warn_about_skills(&agent);
             startup_auto_prune(&cfg, session.as_deref());
             let started = std::time::Instant::now();
             match run_prompt(
@@ -1369,6 +1394,7 @@ async fn real_main() -> Result<()> {
                 agent.set_model(Some(model))?;
             }
             warn_about_plugins(&agent);
+            warn_about_skills(&agent);
             startup_auto_prune(&cfg, cli.session.as_deref());
             let history = cfg.state_dir(&process_env).ok();
             let cfg = load_config(&cli)?;

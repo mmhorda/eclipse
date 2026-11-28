@@ -323,6 +323,9 @@ file = "USER.md"              # relative to this profile's directory
 memory_file = "MEMORY.md"
 memory_budget_chars = 3000    # the memory tool refuses past this
 
+[skills]
+index_budget_chars = 4000     # the skills index in the prompt; 0 = no cap
+
 [sessions]
 dir = ...                     # default: <state>/sessions
 retention_keep_days = 0       # 0 = no age limit
@@ -404,8 +407,8 @@ file in its root can hide it. The order is outermost first: a nested project rul
 the repo's, which overrides the global one.
 
 **What gets injected.** The configured `[agent] system_prompt` first, then the `AGENT.md`
-files, then any plugin prompt fragments, then `USER.md`, then `MEMORY.md`. Each file layer is
-labelled with its own path:
+files, then any plugin prompt fragments, then `USER.md`, then `MEMORY.md`, then the skills index
+(see [Skills](#skills)). Each file layer is labelled with its own path:
 
 ```
 ## AGENT.md (/home/you/repo/AGENT.md)
@@ -425,8 +428,9 @@ middle; the marker counts towards the cap, so 6000 means 6000. `agent.context_fi
 to fit rather than thrown away**: an oversized `USER.md` loses its tail, and the agent still
 knows who it is talking to. Every drop and clip is named in `eclipse context show`.
 
-`eclipse context show` prints all of it: each layer with its path and character count, the
-notes, and the exact prompt they produce. It is a read-only command — nothing is sent anywhere.
+`eclipse context show` prints all of it: each layer with its path and its size in characters
+and bytes, the skills index as the last layer, the notes (including what the index left out), and
+the exact prompt they produce. It is a read-only command — nothing is sent anywhere.
 
 **Memory.** The agent has a `memory` tool (`add`, `patch`, `remove`, `list`) that writes
 `MEMORY.md`. It refuses past `[user] memory_budget_chars` (default 3000) and hands back the
@@ -446,6 +450,69 @@ eclipse memory prune     # drop the oldest entries until it fits
 `prune` treats "oldest" as "earlier in the file" — entries carry no timestamps, because the
 file is meant to be readable and editable by hand. A memory that needs a date says so in its
 text.
+
+## Skills
+
+A skill is a saved procedure: a directory holding a `SKILL.md`. The agent sees only a one-line
+entry for each skill in its prompt, and loads the whole thing when the task matches. That keeps
+a library of fifty skills from costing fifty skills' worth of context on every turn.
+
+**Writing one.**
+
+```
+skills/backup-notes/
+  SKILL.md
+  references/layout.md      # optional: background the skill links to
+  scripts/backup.sh         # optional: something the skill runs
+  templates/report.md       # optional: a file the skill fills in
+```
+
+```markdown
+---
+name: backup-notes
+description: Copy the notes directory to the NAS and verify the copy
+version: 1.0.0
+tags: [backup, notes]
+requires: [shell]
+---
+
+1. Run `bash scripts/backup.sh`.
+2. Compare the file counts it prints and report any difference.
+```
+
+Only `name` is required, and the body must not be empty. `description` is what the agent reads
+to decide whether the skill applies, so write it for that. `version`, `tags` and `requires`
+are optional; `requires` lists the tools the skill needs and shows up in the index as a note,
+nothing more — it is not checked. Values may be plain or quoted, lists may be written
+`[a, b]` or one `- item` per line, and empty values are fine. Any other key, including a nested
+block such as the `metadata: hermes:` that skills from the Hermes ecosystem carry, is ignored
+rather than rejected, so a skill written for another agent loads as it is.
+
+**Where skills are found.** Later wins, by `name`:
+
+1. `<config dir>/skills/` — shared by every profile
+2. `<config dir>/profiles/<profile>/skills/` — this profile only
+3. `<workspace>/.eclipse/skills/` — this project
+4. `skills/` inside each loaded plugin
+
+So a profile's `backup-notes` replaces the shared one, and a project can replace both.
+`eclipse skills list` says which path won and which it shadowed. Directories without a
+`SKILL.md` are searched up to three levels down, so a category layout
+(`skills/devops/backup-notes/SKILL.md`) works. Symlinked directories are followed.
+
+**The index and its budget.** The prompt carries `- name: description` per skill, under a short
+paragraph on how to load one, as the last layer after `MEMORY.md`. `[skills] index_budget_chars`
+(default 4000, 0 for no cap) limits the whole block. When there are too many skills for it,
+the last entries are dropped — workspace skills are kept first, then the profile's, then
+plugins', then shared ones, alphabetically within each — and `eclipse context show` names every
+one it left out. A dropped skill can still be loaded by name; it is only missing from the list.
+Nothing is ever cut in half to make it fit.
+
+**A broken skill is reported, not ignored.** A skill with no `name`, a frontmatter fence that
+never closes, an empty body, a file that is not UTF-8, or a `SKILL.md` that is a directory is
+*broken*. It is not put in the prompt, it never replaces a working skill of the same name, and
+it appears in `eclipse skills list` marked `BROKEN` with the reason and the path. The agent's
+startup prints the same reasons on stderr.
 
 ## `eclipse run`
 

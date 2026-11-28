@@ -8,6 +8,10 @@
 //! | `USER.md` | the user | per profile | who the operator is: preferences, environment, standing rules |
 //! | `MEMORY.md` | the agent | per profile | durable facts it learned; `§`-separated, budgeted |
 //!
+//! A fourth layer, the skills index, comes after them. It is not a file and has its own budget
+//! (`[skills] index_budget_chars`), so it neither counts against the file budget nor is dropped by
+//! it; see [`crate::skills`].
+//!
 //! Everything here is pure: paths in, labelled text out. Nothing is written by this module
 //! except through [`crate::memory`], which owns `MEMORY.md`'s budget and lock.
 
@@ -69,8 +73,15 @@ pub struct Context {
     pub instructions: Vec<Layer>,
     pub user: Option<Layer>,
     pub memory: Option<Layer>,
+    /// The skills index, after `MEMORY.md`. Absent when there are no skills to list, or when
+    /// the budget leaves room for none (and then `skill_notes` says so).
+    pub skills: Option<crate::skills::Index>,
     /// What was truncated or dropped, in plain words, for the user and for `context show`.
     pub notes: Vec<String>,
+    /// The same for skills: what the index left out, and every skill that is broken. Kept apart
+    /// from `notes` because the CLI warns about these when it starts, and a dropped context
+    /// file is not something it has ever warned about.
+    pub skill_notes: Vec<String>,
 }
 
 impl Context {
@@ -87,7 +98,15 @@ impl Context {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.layers().next().is_none()
+        self.layers().next().is_none() && self.skills.is_none()
+    }
+
+    /// Add the skills index for `report`, within `budget` characters (0 = no cap).
+    pub fn with_skills(mut self, report: &crate::skills::Report, budget: usize) -> Self {
+        let (index, notes) = crate::skills::index(report, budget);
+        self.skills = index;
+        self.skill_notes = notes;
+        self
     }
 }
 
@@ -315,9 +334,14 @@ fn dropped(layer: &Layer, total: usize) -> String {
     )
 }
 
-/// Gather the context files this configuration describes — the one entry point both the
-/// runtime and `eclipse context show` use, so what the CLI prints is what gets injected.
-pub fn for_config(cfg: &crate::config::Config, env: crate::config::EnvFn) -> Context {
+/// Gather the context files and the skills index this configuration describes — the one entry
+/// point both the runtime and `eclipse context show` use, so what the CLI prints is what gets
+/// injected. `plugins` is what loaded: a plugin's own skills are part of the index.
+pub fn for_config(
+    cfg: &crate::config::Config,
+    env: crate::config::EnvFn,
+    plugins: &crate::plugins::Plugins,
+) -> Context {
     let workspace = cfg.workspace_root(env);
     let config_root = cfg.global_context_dir(env);
     let profile_dir = cfg.context_dir(env);
@@ -330,6 +354,7 @@ pub fn for_config(cfg: &crate::config::Config, env: crate::config::EnvFn) -> Con
         user_file: &cfg.user.file,
         memory_file: &cfg.user.memory_file,
     };
+    let report = crate::skills::discover(&crate::skills::roots_for(cfg, env, plugins, &workspace));
     gather(
         &sources,
         Budget {
@@ -337,10 +362,11 @@ pub fn for_config(cfg: &crate::config::Config, env: crate::config::EnvFn) -> Con
             total_chars: cfg.agent.context_files_budget_chars,
         },
     )
+    .with_skills(&report, cfg.skills.index_budget_chars)
 }
 
 /// The system prompt: the configured base, then the instruction files, then plugin prompt
-/// fragments, then the user model, then memory.
+/// fragments, then the user model, then memory, then the skills index.
 ///
 /// Every file layer is labelled `## <file> (<path>)` so the model can tell a project rule
 /// from a global one, and so a bad rule is traceable to the path it came from.
@@ -364,6 +390,11 @@ pub fn assemble(base: &str, ctx: &Context, fragments: &[String]) -> String {
     }
     if let Some(memory) = &ctx.memory {
         parts.push(labelled(memory));
+    }
+    if let Some(skills) = &ctx.skills {
+        // No path in the label: the index is drawn from several directories, and each entry's
+        // origin is one `skill_view` away.
+        parts.push(format!("## Skills\n\n{}", skills.body));
     }
     parts.join("\n\n")
 }
@@ -647,7 +678,9 @@ mod tests {
                 original_chars: 3,
             }),
             memory: None,
+            skills: None,
             notes: Vec::new(),
+            skill_notes: Vec::new(),
         };
         let prompt = assemble("base", &ctx, &["frag".into(), "  ".into()]);
         let prompt = prompt.replace("\n", " ");
@@ -657,5 +690,102 @@ mod tests {
             "{compact}"
         );
         assert_eq!(ctx.total_chars(), 8);
+    }
+
+    fn skill(dir: &Path, name: &str, description: &str) {
+        write(
+            &dir.join(name).join("SKILL.md"),
+            &format!("---\nname: {name}\ndescription: {description}\n---\nDo {name}.\n"),
+        );
+    }
+
+    fn env_for(home: &Path) -> impl Fn(&str) -> Option<String> {
+        let home = home.display().to_string();
+        move |key: &str| (key == "HOME").then(|| home.clone())
+    }
+
+    #[test]
+    fn the_skills_index_is_the_last_labelled_layer_after_memory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (config, profile, workspace) = (
+            tmp.path().join("c"),
+            tmp.path().join("p"),
+            tmp.path().join("w"),
+        );
+        write(&config.join("AGENT.md"), "RULES");
+        write(&profile.join("USER.md"), "WHO");
+        write(&profile.join("MEMORY.md"), "a fact");
+        skill(&config.join("skills"), "backup", "back things up");
+        let report = crate::skills::discover(&[crate::skills::Root {
+            source: crate::skills::Source::Shared,
+            dir: config.join("skills"),
+        }]);
+        let ctx = gather(&sources(&config, &profile, &workspace), Budget::default())
+            .with_skills(&report, 4000);
+
+        let prompt = assemble("base", &ctx, &[]);
+        let at = |needle: &str| {
+            prompt
+                .find(needle)
+                .unwrap_or_else(|| panic!("{needle}: {prompt}"))
+        };
+        assert!(at("a fact") < at("## Skills"), "after MEMORY.md: {prompt}");
+        assert!(prompt.contains("- backup: back things up"), "{prompt}");
+        assert!(
+            !prompt.contains("Do backup."),
+            "the body is loaded on demand: {prompt}"
+        );
+        assert!(prompt.trim_end().ends_with("back things up"), "{prompt}");
+        assert!(!ctx.is_empty());
+        assert_eq!(
+            ctx.total_chars(),
+            "RULES".len() + "WHO".len() + "- a fact".len()
+        );
+    }
+
+    #[test]
+    fn the_config_reaches_the_shared_profile_and_workspace_skills_and_the_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let config = home.join(".config/eclipse");
+        let workspace = home.join("ws");
+        skill(&config.join("skills"), "backup", "the shared one");
+        skill(&config.join("skills"), "other", "shared only");
+        skill(
+            &config.join("profiles/work/skills"),
+            "backup",
+            "the profile one",
+        );
+        skill(&workspace.join(".eclipse/skills"), "deploy", "this project");
+
+        let mut cfg = crate::config::Config {
+            profile: Some("work".into()),
+            ..Default::default()
+        };
+        cfg.tools.workspace_root = Some(workspace.clone());
+        let env = env_for(home);
+        let plugins = crate::plugins::Plugins::default();
+
+        let ctx = for_config(&cfg, &env, &plugins);
+        let index = ctx.skills.as_ref().unwrap();
+        assert!(index.body.contains("the profile one"), "{}", index.body);
+        assert!(
+            !index.body.contains("the shared one"),
+            "the profile shadows it"
+        );
+        assert!(index.body.contains("- deploy: this project"));
+        assert!(index.body.contains("- other: shared only"));
+        assert!(ctx.skill_notes.is_empty(), "{:?}", ctx.skill_notes);
+
+        cfg.skills.index_budget_chars = index.chars - 10;
+        let ctx = for_config(&cfg, &env, &plugins);
+        assert_eq!(ctx.skills.as_ref().unwrap().names.len(), 2);
+        assert!(
+            ctx.skill_notes
+                .iter()
+                .any(|n| n.contains("left out 1 of 3")),
+            "{:?}",
+            ctx.skill_notes
+        );
     }
 }

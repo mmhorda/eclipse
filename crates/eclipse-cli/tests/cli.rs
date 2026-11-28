@@ -1555,6 +1555,58 @@ fn context_show_prints_what_would_be_injected() {
 }
 
 #[test]
+fn context_show_prints_the_skills_index_with_byte_counts_and_the_drop_notes() {
+    let (home, _repo, _leaf) = context_fixture();
+    let skills = home.path().join(".config/eclipse/skills");
+    for (name, desc) in [("backup", "back up the notes"), ("deploy", "ship it")] {
+        std::fs::create_dir_all(skills.join(name)).unwrap();
+        std::fs::write(
+            skills.join(name).join("SKILL.md"),
+            format!("---\nname: {name}\ndescription: {desc}\n---\nSTEPS for {name}\n"),
+        )
+        .unwrap();
+    }
+    std::fs::create_dir_all(skills.join("nameless")).unwrap();
+    std::fs::write(
+        skills.join("nameless/SKILL.md"),
+        "---\ndescription: x\n---\nbody\n",
+    )
+    .unwrap();
+
+    let out = run(home.path(), &["context", "show"]);
+    assert!(out.status.success(), "{out:?}");
+    let text = stdout(&out);
+    assert!(text.contains("skills index"), "{text}");
+    assert!(text.contains("bytes"), "{text}");
+    assert!(text.contains("## Skills"), "{text}");
+    assert!(text.contains("- backup: back up the notes"), "{text}");
+    assert!(
+        !text.contains("STEPS for backup"),
+        "the body is not injected: {text}"
+    );
+    assert!(
+        text.find("MEMORY FACT").unwrap() < text.find("## Skills").unwrap(),
+        "the index follows MEMORY.md: {text}"
+    );
+    assert!(text.contains("# skill `nameless` is broken"), "{text}");
+
+    let cfg = home.path().join(".config/eclipse/config.toml");
+    let tight = format!(
+        "{}\n[skills]\nindex_budget_chars = 225\n",
+        std::fs::read_to_string(&cfg).unwrap()
+    );
+    std::fs::write(&cfg, tight).unwrap();
+    let out = run(home.path(), &["context", "show"]);
+    let text = stdout(&out);
+    assert!(text.contains("# skills index budget: 225 chars"), "{text}");
+    assert!(text.contains("left out 1 of 2 skills"), "{text}");
+    assert!(
+        text.contains("- backup:") && !text.contains("- deploy:"),
+        "{text}"
+    );
+}
+
+#[test]
 fn the_memory_tool_writes_the_profiles_memory_file() {
     let home = tempfile::tempdir().unwrap();
     let workspace = home.path().join("ws");

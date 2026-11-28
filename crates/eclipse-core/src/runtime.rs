@@ -437,7 +437,7 @@ impl Agent {
         &self.provider
     }
 
-    /// The context files gathered for this agent (`AGENT.md`, `USER.md`, `MEMORY.md`), in
+    /// The context files gathered for this agent (`AGENT.md`, `USER.md`, `MEMORY.md`) and the skills index, in
     /// injection order, with what was truncated or dropped.
     pub fn context(&self) -> &crate::context_files::Context {
         &self.context
@@ -469,8 +469,8 @@ impl Agent {
 
         let store = SessionStore::new(cfg.sessions_dir(env)?);
         // The layered context: the configured prompt, the AGENT.md files found from the
-        // workspace, plugin fragments, then USER.md and MEMORY.md.
-        let ctx = crate::context_files::for_config(cfg, env);
+        // workspace, plugin fragments, then USER.md, MEMORY.md and the skills index.
+        let ctx = crate::context_files::for_config(cfg, env, &loaded);
         let prompt =
             crate::context_files::assemble(&cfg.agent.system_prompt, &ctx, &loaded.prompts());
         Ok(Self::new(

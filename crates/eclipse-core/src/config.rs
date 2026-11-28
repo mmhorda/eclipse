@@ -462,6 +462,7 @@ pub struct Config {
     pub web: WebConfig,
     pub cli: CliConfig,
     pub user: UserConfig,
+    pub skills: SkillsConfig,
     /// Which profile this was loaded as. Not part of the file: it comes from `--profile` /
     /// `ECLIPSE_PROFILE`, and only decides which overlay and which directories apply.
     #[serde(skip)]
@@ -491,6 +492,27 @@ impl Default for UserConfig {
             file: "USER.md".into(),
             memory_file: "MEMORY.md".into(),
             memory_budget_chars: crate::memory::DEFAULT_BUDGET_CHARS,
+        }
+    }
+}
+
+/// `[skills]`: how much of the prompt the skills index may take.
+///
+/// One field, because one thing reads it. Where skills are searched is fixed by the layout
+/// (shared, profile, workspace, plugins), and a skill is off by being absent; a `dirs` or
+/// `enabled` key would be a setting nothing consumes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SkillsConfig {
+    /// Ceiling for the index in the system prompt, in characters. Entries that do not fit are
+    /// left out and named in `eclipse context show`; 0 = no cap.
+    pub index_budget_chars: usize,
+}
+
+impl Default for SkillsConfig {
+    fn default() -> Self {
+        Self {
+            index_budget_chars: crate::skills::DEFAULT_INDEX_BUDGET_CHARS,
         }
     }
 }
@@ -841,6 +863,15 @@ max_iterations = 10
 # memory_file = "MEMORY.md"
 # Ceiling for MEMORY.md; the `memory` tool refuses past it rather than overwriting.
 # memory_budget_chars = 3000
+
+# Skills are procedures kept as SKILL.md files: <config dir>/skills, then this profile's, then
+# <workspace>/.eclipse/skills, then any enabled plugin's. The prompt carries an index (name and
+# description), and the agent loads a body with `skill_view` when it applies. `eclipse skills
+# list` shows what was found and what is broken.
+[skills]
+# Ceiling for that index, in characters. Entries that do not fit are left out and named by
+# `eclipse context show`; 0 = no cap.
+# index_budget_chars = 4000
 
 # Tool policies: "deny" (never), "ask" (needs approval), "allow" (no prompt).
 # The CLI asks on the terminal; the web dashboard shows Approve/Deny buttons. An
@@ -1688,6 +1719,25 @@ mod tests {
             cfg.context_dir(&env),
             Some(PathBuf::from("/home/m/.config/eclipse/profiles/work"))
         );
+    }
+
+    #[test]
+    fn the_skills_budget_has_its_documented_default_and_can_be_set_in_the_file() {
+        assert_eq!(Config::default().skills.index_budget_chars, 4000);
+        let cfg = Config::from_toml_str("[skills]\nindex_budget_chars = 250\n").unwrap();
+        assert_eq!(cfg.skills.index_budget_chars, 250);
+        assert!(STARTER_CONFIG.contains("[skills]"));
+        let starter = Config::from_toml_str(STARTER_CONFIG).unwrap();
+        assert_eq!(starter.skills.index_budget_chars, 4000);
+    }
+
+    #[test]
+    fn the_redacted_config_shows_the_skills_section() {
+        let mut cfg = Config::default();
+        cfg.skills.index_budget_chars = 123;
+        let shown = cfg.to_toml_redacted().unwrap();
+        assert!(shown.contains("[skills]"), "{shown}");
+        assert!(shown.contains("index_budget_chars = 123"), "{shown}");
     }
 
     #[test]
