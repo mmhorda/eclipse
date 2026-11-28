@@ -2010,6 +2010,14 @@ async fn real_main() -> Result<()> {
 
 #[tokio::main]
 async fn main() {
+    // RUST_LOG drives the subscriber; an absent filter means silence. The dashboard does not
+    // install one: a web process does not spew logs on stderr.
+    let _tracing_guard = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_ansi(false)
+        .with_writer(std::io::stderr)
+        .try_init()
+        .ok();
     // Rust ignores SIGPIPE, so `eclipse sessions list | head` used to die with a panic about
     // a broken pipe. A CLI that is piped should exit quietly, the way every other one does.
     #[cfg(unix)]

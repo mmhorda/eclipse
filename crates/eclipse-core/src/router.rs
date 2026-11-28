@@ -238,16 +238,20 @@ impl Router {
             let result = match &call {
                 Call::Chat => entry.provider.chat(messages, tools).await,
                 Call::Stream(on_delta) => {
-                    let counted = |s: &str| {
-                        shown.fetch_add(s.len(), Ordering::Relaxed);
-                        on_delta(s);
+                    let counted = |d: crate::stream::Delta| {
+                        if let crate::stream::Delta::Text(t) = &d {
+                            shown.fetch_add(t.len(), Ordering::Relaxed);
+                        }
+                        on_delta(d);
                     };
                     entry.provider.chat_stream(messages, tools, &counted).await
                 }
                 Call::Patched(on_delta, patch) => {
-                    let counted = |s: &str| {
-                        shown.fetch_add(s.len(), Ordering::Relaxed);
-                        on_delta(s);
+                    let counted = |d: crate::stream::Delta| {
+                        if let crate::stream::Delta::Text(t) = &d {
+                            shown.fetch_add(t.len(), Ordering::Relaxed);
+                        }
+                        on_delta(d);
                     };
                     entry
                         .provider
@@ -407,7 +411,7 @@ mod tests {
             on_delta: DeltaFn<'_>,
         ) -> Result<Message> {
             if let Some(t) = self.text_first {
-                on_delta(t);
+                on_delta(crate::stream::Delta::Text(t.into()));
             }
             self.next()
         }
@@ -630,7 +634,11 @@ mod tests {
         let r = router(&[("a", &a), ("b", &b)]);
         let seen = Mutex::new(String::new());
         let got = r
-            .chat_stream(&[], &[], &|s| seen.lock().unwrap().push_str(s))
+            .chat_stream(&[], &[], &|d| {
+                if let crate::stream::Delta::Text(t) = d {
+                    seen.lock().unwrap().push_str(&t);
+                }
+            })
             .await
             .unwrap();
         assert_eq!(text(&got), "whole");
@@ -650,7 +658,11 @@ mod tests {
         let r = router(&[("a", &a), ("b", &b)]);
         let seen = Mutex::new(String::new());
         let err = r
-            .chat_stream(&[], &[], &|s| seen.lock().unwrap().push_str(s))
+            .chat_stream(&[], &[], &|d| {
+                if let crate::stream::Delta::Text(t) = d {
+                    seen.lock().unwrap().push_str(&t);
+                }
+            })
             .await
             .unwrap_err();
         assert_eq!(b.calls(), 0, "the reader already has the start of a reply");
@@ -683,9 +695,13 @@ mod tests {
         let b = Scripted::streaming_then("hello", reply("hello"));
         let r = router(&[("a", &a), ("b", &b)]);
         let seen = Mutex::new(String::new());
-        r.chat_stream(&[], &[], &|s| seen.lock().unwrap().push_str(s))
-            .await
-            .unwrap();
+        r.chat_stream(&[], &[], &|d| {
+            if let crate::stream::Delta::Text(t) = d {
+                seen.lock().unwrap().push_str(&t);
+            }
+        })
+        .await
+        .unwrap();
         assert_eq!(&*seen.lock().unwrap(), "hello");
     }
 

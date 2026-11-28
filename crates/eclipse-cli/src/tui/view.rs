@@ -141,6 +141,16 @@ fn build_lines(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
                 }
                 out.push(Line::from(""));
             }
+            Block::Reasoning { text, .. } => {
+                let wrapped = wrap(text, width.saturating_sub(4));
+                for (i, l) in wrapped.iter().enumerate() {
+                    let head = if i == 0 { "💭 " } else { "  " };
+                    out.push(Line::from(vec![
+                        Span::styled(format!("{indent}{head}"), Style::default().fg(FAINT)),
+                        Span::styled(l.clone(), Style::default().fg(DIM)),
+                    ]));
+                }
+            }
             Block::Tool {
                 name,
                 args,

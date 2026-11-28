@@ -719,6 +719,10 @@ async fn chat(
                 json!({"name": name, "output": output, "is_error": is_error}),
             ),
             Out::Event(AgentEvent::Delta(text)) => sse("delta", json!({"text": text})),
+            Out::Event(AgentEvent::ReasoningDelta(text)) => sse("reasoning", json!({"text": text})),
+            Out::Event(AgentEvent::ToolCallDelta { index, json }) => {
+                sse("tool_call_delta", json!({"index": index, "json": json}))
+            }
             Out::Event(AgentEvent::Message(text)) => sse("message", json!({"text": text})),
             Out::Event(AgentEvent::TurnStats {
                 usage,
@@ -838,8 +842,8 @@ mod tests {
             _: &[ToolSpec],
             on_delta: eclipse_core::stream::DeltaFn<'_>,
         ) -> CoreResult<Message> {
-            on_delta("tok");
-            on_delta("ens");
+            on_delta(eclipse_core::stream::Delta::Text("tok".into()));
+            on_delta(eclipse_core::stream::Delta::Text("ens".into()));
             Ok(Message::assistant("tokens"))
         }
     }

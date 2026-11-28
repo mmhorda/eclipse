@@ -35,6 +35,19 @@ pub struct Message {
     pub role: Role,
     #[serde(default)]
     pub content: Option<String>,
+    /// Reasoning/thinking text emitted by reasoning-capable models. Kept so a backend that
+    /// needs it round-tripped in the next request can get it — but only included in the
+    /// request body when the profile says the backend wants it.
+    #[serde(
+        rename = "reasoning_content",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reasoning: Option<String>,
+    /// The finish reason the server reported (`stop`, `tool_calls`, `length`, ...). Metadata,
+    /// not wire payload: skipped on serialize so history never echoes a lie about the reply.
+    #[serde(skip)]
+    pub finish_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -58,6 +71,8 @@ impl Message {
         Self {
             role: Role::Assistant,
             content,
+            reasoning: None,
+            finish_reason: None,
             tool_calls: calls,
             tool_call_id: None,
         }
@@ -67,6 +82,8 @@ impl Message {
         Self {
             role: Role::Tool,
             content: Some(text.into()),
+            reasoning: None,
+            finish_reason: None,
             tool_calls: Vec::new(),
             tool_call_id: Some(call_id.into()),
         }
@@ -76,6 +93,8 @@ impl Message {
         Self {
             role,
             content: Some(text.into()),
+            reasoning: None,
+            finish_reason: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
         }

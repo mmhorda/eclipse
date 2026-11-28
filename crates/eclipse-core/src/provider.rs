@@ -138,6 +138,8 @@ pub struct ProviderProfile {
     pub max_tokens_field: Option<String>,
     /// Advertise tools at all. `false` for backends that break on the `tools` array.
     pub supports_tools: bool,
+    /// Round-trip the assistant's reasoning into the next request's message body.
+    pub send_reasoning: bool,
     /// Merged into every request body last, so it wins over the fields above. This is the
     /// escape hatch for `chat_template_kwargs`, `reasoning_effort` and friends.
     pub body: serde_json::Value,
@@ -157,6 +159,7 @@ impl ProviderProfile {
             stream_usage,
             max_tokens_field: Some("max_tokens".into()),
             supports_tools: true,
+            send_reasoning: false,
             body,
         }
     }
@@ -164,7 +167,11 @@ impl ProviderProfile {
     /// One of the profiles compiled in, or `None` if there is no such built-in.
     pub fn builtin(name: &str) -> Option<Self> {
         match name {
-            "openai" | "" => Some(Self::make("openai", true, true, json!({}))),
+            "openai" | "" => {
+                let mut p = Self::make("openai", true, true, json!({}));
+                p.send_reasoning = true;
+                Some(p)
+            }
             // llama.cpp (and most local servers) accept `tools` but choke on
             // `stream_options`; they have no `tool_choice` knob worth sending.
             "llamacpp" => Some(Self::make("llamacpp", false, false, json!({}))),
@@ -387,7 +394,20 @@ impl OpenAiProvider {
         tools: &[ToolSpec],
         patch: &crate::hooks::RequestPatch,
     ) -> Value {
-        let mut body = json!({"model": self.model, "messages": messages});
+        // Reasoning is kept off the wire unless the profile says the backend wants it.
+        let wire_messages: Vec<Value> = messages
+            .iter()
+            .map(|m| {
+                let mut v = serde_json::to_value(m).expect("a message serializes");
+                if !self.profile.send_reasoning {
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.remove("reasoning_content");
+                    }
+                }
+                v
+            })
+            .collect();
+        let mut body = json!({"model": self.model, "messages": wire_messages});
         if self.profile.supports_tools && !tools.is_empty() {
             body["tools"] = json!(tools);
             // The profile says whether this backend understands the field; the config says
@@ -484,6 +504,10 @@ pub fn parse_response(body: &Value) -> Result<Message> {
         })
     })?;
     m.role = Role::Assistant;
+    m.finish_reason = body
+        .pointer("/choices/0/finish_reason")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     for (i, call) in m.tool_calls.iter_mut().enumerate() {
         if call.id.is_empty() {
             call.id = format!("call_{i}");
@@ -719,9 +743,9 @@ impl OpenAiProvider {
         }
         // Atomic rather than a Cell: `on_delta` is Send + Sync, so the counter has to be too.
         let shown = std::sync::atomic::AtomicUsize::new(0);
-        let counting = |text: &str| {
+        let counting = |d: crate::stream::Delta| {
             shown.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            on_delta(text);
+            on_delta(d);
         };
         let mut attempts = 0u32;
         loop {
@@ -939,6 +963,25 @@ mod tests {
     }
 
     #[test]
+    fn reasoning_is_round_tripped_only_when_the_profile_wants_it() {
+        let mut m = Message::assistant("done");
+        m.reasoning = Some("thinking".into());
+        let openai = OpenAiProvider::new(&cfg("http://h/v1")).unwrap();
+        assert_eq!(
+            openai.request_body(&[m.clone()], &[])["messages"][0]["reasoning_content"],
+            json!("thinking")
+        );
+        let mut c = cfg("http://h/v1");
+        c.profile = Some("llamacpp".into());
+        let local = OpenAiProvider::new(&c).unwrap();
+        let body = local.request_body(&[m], &[]);
+        assert!(
+            body["messages"][0].get("reasoning_content").is_none(),
+            "a backend that did not ask for it must not see it: {body}"
+        );
+    }
+
+    #[test]
     fn request_body_shape() {
         let p = OpenAiProvider::new(&cfg("http://h/v1")).unwrap();
         let b = p.request_body(&[Message::user("hi")], &[]);
@@ -1129,11 +1172,13 @@ mod tests {
         let seen = Mutex::new(Vec::<String>::new());
         // Releases the rest of the body only once two deltas have been observed, so a
         // provider that buffered the whole response would hang until the timeout.
-        let sink = |t: &str| {
-            let mut seen = seen.lock().unwrap();
-            seen.push(t.to_string());
-            if seen.len() == 2 {
-                gate.notify_one();
+        let sink = |d: crate::stream::Delta| {
+            if let crate::stream::Delta::Text(t) = d {
+                let mut seen = seen.lock().unwrap();
+                seen.push(t);
+                if seen.len() == 2 {
+                    gate.notify_one();
+                }
             }
         };
         let reply = tokio::time::timeout(
@@ -1553,6 +1598,7 @@ mod tests {
             stream_usage: false,
             max_tokens_field: Some("max_completion_tokens".into()),
             supports_tools: true,
+            send_reasoning: false,
             body: json!({"chat_template_kwargs": {"enable_thinking": false}}),
         };
         let p = OpenAiProvider::with_profiles(&c, &[plugin]).unwrap();
@@ -1583,6 +1629,7 @@ mod tests {
             stream_usage: true,
             max_tokens_field: None,
             supports_tools: false,
+            send_reasoning: false,
             body: json!({}),
         };
         let p = OpenAiProvider::with_profiles(&c, &[plugin]).unwrap();
@@ -1943,8 +1990,10 @@ mod tests {
         let p = OpenAiProvider::new(&cfg(&base)).unwrap();
         let seen = Mutex::new(Vec::<String>::new());
         let err = p
-            .chat_stream(&[Message::user("x")], &[], &|t| {
-                seen.lock().unwrap().push(t.to_string())
+            .chat_stream(&[Message::user("x")], &[], &|d| {
+                if let crate::stream::Delta::Text(t) = d {
+                    seen.lock().unwrap().push(t);
+                }
             })
             .await
             .unwrap_err();

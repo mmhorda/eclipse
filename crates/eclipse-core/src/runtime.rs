@@ -11,6 +11,7 @@ use crate::tools::{Approver, ToolRegistry, ToolSource};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use tracing::Instrument;
 
 /// Progress notifications emitted while a prompt is being processed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +28,13 @@ pub enum AgentEvent {
     /// A piece of assistant text, as generated. Only sent by streaming providers; may be
     /// followed by tool calls instead of a final [`Message`](Self::Message).
     Delta(String),
+    /// A piece of reasoning/thinking text, as generated.
+    ReasoningDelta(String),
+    /// A fragment of a tool call's JSON arguments, as generated.
+    ToolCallDelta {
+        index: u64,
+        json: String,
+    },
     /// Complete assistant text for this turn (always sent, streamed or not).
     Message(String),
     /// Older turns were left out of the request to respect
@@ -161,6 +169,8 @@ pub struct Agent {
     aux_name: Option<String>,
     /// `[provider] delegate`, for the role table; the tool itself holds the routes.
     delegate_name: Option<String>,
+    /// Include prompts/arguments/results in spans. Off by default.
+    trace_content: bool,
     tools: Arc<ToolRegistry>,
     store: SessionStore,
     system_prompt: String,
@@ -205,6 +215,8 @@ struct RunCtx<'a> {
     opts: &'a RunOptions,
     /// What tools that start children need to know about this run.
     scope: &'a crate::tools::RunScope,
+    /// Which route this run is talking through (for the chat span).
+    route_name: &'a str,
 }
 
 #[async_trait::async_trait]
@@ -437,6 +449,7 @@ impl Agent {
             max_malformed_calls: 0,
             tool_concurrency: 1,
             context: crate::context_files::Context::default(),
+            trace_content: false,
             locks: Mutex::default(),
         }
     }
@@ -459,6 +472,17 @@ impl Agent {
     pub fn with_tool_concurrency(mut self, n: usize) -> Self {
         self.tool_concurrency = n.max(1);
         self
+    }
+
+    /// Include prompts, arguments and results in tracing spans. Off by default: the transcript
+    /// already shows them, and the spans exist for timing and routing.
+    pub fn with_trace_content(mut self, on: bool) -> Self {
+        self.trace_content = on;
+        self
+    }
+
+    pub fn trace_content(&self) -> bool {
+        self.trace_content
     }
 
     /// The tool gate this agent runs with.
@@ -957,7 +981,8 @@ impl Agent {
         .with_model_cell(model_cell)
         .with_delegate_route(chain.delegate.as_ref().map(|r| r.name.clone()))
         .with_hooks(loop_hooks)
-        .with_plugins(loaded);
+        .with_plugins(loaded)
+        .with_trace_content(cfg.agent.trace_content);
         Ok(match aux {
             Some(aux) => agent.with_aux_route(aux),
             None => agent,
@@ -1137,6 +1162,11 @@ impl Agent {
         let mut turns = 0usize;
         let run_provider = self.provider_for_run()?;
         let scope = crate::tools::RunScope::new(&session_id);
+        let route_name = run_provider
+            .router
+            .as_ref()
+            .map(|r| r.current().to_string())
+            .unwrap_or_else(|| "main".to_string());
         let ctx = RunCtx {
             session: &session_id,
             provider: &*run_provider.provider,
@@ -1146,8 +1176,14 @@ impl Agent {
             cancel,
             opts,
             scope: &scope,
+            route_name: &route_name,
         };
-        let result = self.drive(&ctx, &mut turns).await;
+        let invoke = tracing::info_span!(
+            "invoke_agent",
+            "gen_ai.session" = %session_id,
+            "gen_ai.user_prompt" = if self.trace_content { tracing::field::display(prompt) } else { tracing::field::display("<hidden>") },
+        );
+        let result = tracing::Instrument::instrument(self.drive(&ctx, &mut turns), invoke).await;
         // One place reports how the run ended, whichever path got here: a hook that audits or
         // cleans up should not have to be called from five return points.
         let failure = result.as_ref().err().map(|e| e.to_string());
@@ -1188,6 +1224,7 @@ impl Agent {
             cancel,
             opts,
             scope,
+            route_name: _,
         } = *ctx;
         let mut history = if self.store.exists(session_id) {
             self.store.load(session_id)?
@@ -1361,7 +1398,7 @@ impl Agent {
             // numbers that tell you whether a slow turn is prefill or decode.
             let started = std::time::Instant::now();
             let first_delta = std::sync::atomic::AtomicU64::new(0);
-            let on_delta = |text: &str| {
+            let on_delta = |d: crate::stream::Delta| {
                 let ms = started.elapsed().as_millis() as u64;
                 let _ = first_delta.compare_exchange(
                     0,
@@ -1369,17 +1406,50 @@ impl Agent {
                     std::sync::atomic::Ordering::Relaxed,
                     std::sync::atomic::Ordering::Relaxed,
                 );
-                on_event(AgentEvent::Delta(text.to_string()));
+                match d {
+                    crate::stream::Delta::Text(t) => on_event(AgentEvent::Delta(t)),
+                    crate::stream::Delta::Reasoning(r) => on_event(AgentEvent::ReasoningDelta(r)),
+                    crate::stream::Delta::ToolCallArgs { index, json } => {
+                        on_event(AgentEvent::ToolCallDelta { index, json })
+                    }
+                }
             };
             // `biased`: a run that is already cancelled does not start a new request, and
             // it never finishes one after the flag is set.
-            let reply = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err(Error::Cancelled),
-                reply = provider.chat_stream_patched(&messages, &turn_specs, &on_delta, &patch) => reply?,
-            };
+            let model = self
+                .provider_cfg
+                .as_ref()
+                .map(|c| c.model.clone())
+                .unwrap_or_else(|| "unknown".into());
+            let chat = tracing::info_span!(
+                "chat",
+                "gen_ai.system" = "openai",
+                "gen_ai.request.model" = %model,
+                "gen_ai.route" = ctx.route_name,
+            );
+            let reply = async {
+                let reply = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => Err(Error::Cancelled),
+                    reply = provider.chat_stream_patched(&messages, &turn_specs, &on_delta, &patch) => reply,
+                };
+                match reply {
+                    Ok(reply) => {
+                        let usage = provider.take_usage().unwrap_or_default();
+                        chat.record("gen_ai.response.finish_reason", reply.finish_reason.clone().unwrap_or_else(|| "stop".into()));
+                        chat.record("gen_ai.usage.input_tokens", usage.prompt_tokens.unwrap_or(0));
+                        chat.record("gen_ai.usage.output_tokens", usage.completion_tokens.unwrap_or(0));
+                        chat.record("gen_ai.usage.cache_hits", usage.cached_tokens.unwrap_or(0));
+                        chat.record("gen_ai.usage.latency_ms", usage.latency_ms);
+                        Ok((reply, usage))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+            .instrument(chat.clone())
+            .await?;
+            let (reply, mut usage) = reply;
             let elapsed_ms = started.elapsed().as_millis() as u64;
-            let mut usage = provider.take_usage().unwrap_or_default();
             if usage.latency_ms == 0 {
                 usage.latency_ms = elapsed_ms;
             }
@@ -1473,6 +1543,7 @@ impl Agent {
             let pending = futures_util::future::join_all(calls.iter().map(|call| {
                 let gate = Arc::clone(&gate);
                 let serial = &serial;
+                let trace_content = self.trace_content;
                 async move {
                     // The semaphore is never closed, so this cannot fail; if it somehow did,
                     // the call has to come back unusable rather than run unthrottled.
@@ -1481,15 +1552,43 @@ impl Agent {
                             "the tool gate closed before this call could run",
                         );
                     };
-                    self.tools
-                        .dispatch_scoped(
-                            &call.function.name,
-                            &call.function.arguments,
-                            serial,
-                            Some(&call.id),
-                            scope,
-                        )
-                        .await
+                    let name = call.function.name.clone();
+                    let args = call.function.arguments.clone();
+                    let id = call.id.clone();
+                    let span = tracing::info_span!(
+                        "execute_tool",
+                        "gen_ai.tool.name" = %name,
+                        "gen_ai.tool.id" = %id,
+                    );
+                    let started = std::time::Instant::now();
+                    let outcome = {
+                        let s = span.enter();
+                        let outcome = self
+                            .tools
+                            .dispatch_scoped(&name, &args, serial, Some(&id), scope)
+                            .await;
+                        span.record(
+                            "gen_ai.tool.outcome",
+                            if outcome.is_error { "error" } else { "ok" },
+                        );
+                        span.record(
+                            "gen_ai.tool.duration_ms",
+                            started.elapsed().as_millis() as u64,
+                        );
+                        if trace_content {
+                            span.record(
+                                "gen_ai.tool.arguments",
+                                args.chars().take(500).collect::<String>(),
+                            );
+                            span.record(
+                                "gen_ai.tool.result",
+                                outcome.output.chars().take(500).collect::<String>(),
+                            );
+                        }
+                        drop(s);
+                        outcome
+                    };
+                    outcome
                 }
             }));
             // Dropping the batch aborts every call still in flight — `shell` kills its child
@@ -1609,7 +1708,7 @@ mod tests {
             &self,
             messages: &[Message],
             tools: &[ToolSpec],
-            _on_delta: &(dyn for<'a> Fn(&'a str) + Send + Sync),
+            _on_delta: &(dyn Fn(crate::stream::Delta) + Send + Sync),
             patch: &crate::hooks::RequestPatch,
         ) -> Result<Message> {
             self.patches.lock().unwrap().push(patch.clone());
@@ -1633,7 +1732,7 @@ mod tests {
             _: &[ToolSpec],
             on_delta: crate::stream::DeltaFn<'_>,
         ) -> Result<Message> {
-            on_delta("done");
+            on_delta(crate::stream::Delta::Text("done".into()));
             Ok(Message::assistant("done"))
         }
         fn take_usage(&self) -> Option<crate::usage::TurnUsage> {
@@ -1700,8 +1799,8 @@ mod tests {
             _: &[ToolSpec],
             on_delta: crate::stream::DeltaFn<'_>,
         ) -> Result<Message> {
-            on_delta("one ");
-            on_delta("two");
+            on_delta(crate::stream::Delta::Text("one ".into()));
+            on_delta(crate::stream::Delta::Text("two".into()));
             Ok(Message::assistant("one two"))
         }
     }

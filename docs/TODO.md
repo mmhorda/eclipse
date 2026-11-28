@@ -1496,6 +1496,37 @@ the replay fail naming the effect; a span tree from a two-turn tool run shows on
 request and one `execute_tool` per call; reasoning deltas render in the TUI without breaking
 the transcript.
 
+### M14 state — streaming, tracing, cassette (in flight)
+
+**Done — streaming parity.** `Delta` is now `Text` | `Reasoning` | `ToolCallArgs { index, json }`,
+threaded through the provider, the router and the CLI/TUI/web. Reasoning deltas come from
+`delta.reasoning_content` (reasoning-capable backends); tool-call argument fragments are forwarded
+with their call index so a UI can show a `write_file` being composed. `Message` carries
+`reasoning` (skipped when empty, included in the request body only when the profile says the
+backend wants it — `openai` does, `llamacpp` does not) and now `finish_reason` (skipped on
+serialize; sourced from the wire, not guessed). The TUI renders reasoning as its own dim block
+(`💭`), keeps a partial-args tail on the running tool block, closes the block on the next reply,
+and restores reasoning blocks when replaying a session from disk. The REPL printer ignores both
+fragment events — prose is the reply. The dashboard emits `reasoning` and `tool_call_delta` SSE.
+
+**Done — tracing.** `invoke_agent` (one run), `chat` (one request: model, route, finish reason,
+tokens, cache hits, latency) and `execute_tool` (name, call id, outcome, duration) spans, with
+OpenTelemetry GenAI-style attribute names (`gen_ai.system`, `gen_ai.request.model`,
+`gen_ai.route`, `gen_ai.usage.*`, `gen_ai.tool.*`). Content is off by default; `[agent]
+trace_content = true` opts in, and tool args/results are then recorded at 500-char caps.
+`RUST_LOG` drives the CLI's subscriber; the dashboard installs none.
+
+**Done — cassette, narrowly.** `cassette.rs`: `RecordingProvider` (wraps any provider, records
+requests and replies in order, saves to `<state>/cassettes/<name>.json`), `ReplayProvider`
+(answers from the recording, fails at the first divergence naming the turn), with unit tests.
+It covers provider traffic only — the transcript and hooks own tool side effects — and the
+CLI flag is not wired yet: `--cassette`/`--replay-cassette` are the natural next step, and the
+full "recorded llama.cpp run replays with no server" check needs a live server.
+
+**Not done:** the recording run → CI check (needs a real recorded run), the dashboard's
+reasoning rendering (it receives the events; a `<reasoning>` panel is a follow-up), and the
+CLI cassette flags.
+
 ## M15 — Structured output
 
 **Wanted:** `agent.prompt_typed::<T>(p)` equivalent: send `response_format: {"type":

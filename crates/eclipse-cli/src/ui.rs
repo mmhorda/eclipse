@@ -226,6 +226,9 @@ impl EventPrinter {
                 };
                 let _ = writeln!(err, "{}", style.dim(&line));
             }
+            // Reasoning and tool-call argument fragments are for the TUI; the REPL reply
+            // is prose, and printing fragments here would garble it.
+            AgentEvent::ReasoningDelta(_) | AgentEvent::ToolCallDelta { .. } => {}
             // The status line owns this: printing here would fight with the prompt.
             AgentEvent::TurnStats { .. } => {}
             AgentEvent::ToolResult {

@@ -8,8 +8,19 @@ use crate::message::{FunctionCall, Message, ToolCall};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-/// Receives each piece of assistant text as it arrives.
-pub type DeltaFn<'a> = &'a (dyn Fn(&str) + Send + Sync);
+/// One piece of a reply as it arrives.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Delta {
+    /// Assistant text.
+    Text(String),
+    /// Reasoning/thinking text emitted by a backend that streams it.
+    Reasoning(String),
+    /// A fragment of a tool call's JSON arguments, tagged with its call index.
+    ToolCallArgs { index: u64, json: String },
+}
+
+/// Receives each piece of the reply as it arrives.
+pub type DeltaFn<'a> = &'a (dyn Fn(Delta) + Send + Sync);
 
 /// Incremental SSE decoder. Feed it raw bytes in arbitrary chunks (a chunk may end in
 /// the middle of a line or of a UTF-8 character); it returns each completed event's
@@ -77,6 +88,8 @@ struct PartialCall {
 #[derive(Default)]
 pub struct StreamAccumulator {
     content: String,
+    reasoning: String,
+    finish_reason: Option<String>,
     calls: BTreeMap<u64, PartialCall>,
     finished: bool,
     /// Whatever the stream said about cost: a trailing `usage` chunk (OpenAI) and/or
@@ -124,23 +137,36 @@ impl StreamAccumulator {
             .filter(|t| !t.is_empty())
         {
             self.content.push_str(text);
-            on_delta(text);
+            on_delta(Delta::Text(text.to_string()));
+        }
+        if let Some(reasoning) = choice
+            .pointer("/delta/reasoning_content")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+        {
+            self.reasoning.push_str(reasoning);
+            on_delta(Delta::Reasoning(reasoning.to_string()));
         }
         if let Some(calls) = choice
             .pointer("/delta/tool_calls")
             .and_then(Value::as_array)
         {
             for call in calls {
-                self.push_tool_call(call);
+                self.push_tool_call(call, on_delta);
             }
         }
-        if choice.get("finish_reason").is_some_and(|f| !f.is_null()) {
+        if let Some(f) = choice
+            .get("finish_reason")
+            .and_then(Value::as_str)
+            .filter(|f| !f.is_empty())
+        {
+            self.finish_reason = Some(f.to_string());
             self.finished = true;
         }
         Ok(())
     }
 
-    fn push_tool_call(&mut self, call: &Value) {
+    fn push_tool_call(&mut self, call: &Value, on_delta: DeltaFn<'_>) {
         let id = call.get("id").and_then(Value::as_str).unwrap_or("");
         // Some servers omit `index`; a fresh id then starts a new call and anything
         // else continues the latest one.
@@ -162,6 +188,12 @@ impl StreamAccumulator {
             }
         }
         if let Some(args) = call.pointer("/function/arguments").and_then(Value::as_str) {
+            if !args.is_empty() {
+                on_delta(Delta::ToolCallArgs {
+                    index,
+                    json: args.to_string(),
+                });
+            }
             entry.arguments.push_str(args);
         }
     }
@@ -181,8 +213,12 @@ impl StreamAccumulator {
             }));
         }
         let content = (!self.content.is_empty()).then_some(self.content);
+        let reasoning = (!self.reasoning.is_empty()).then_some(self.reasoning);
         if self.calls.is_empty() {
-            return Ok(Message::assistant(content.unwrap_or_default()));
+            let mut m = Message::assistant(content.unwrap_or_default());
+            m.reasoning = reasoning;
+            m.finish_reason = self.finish_reason.clone();
+            return Ok(m);
         }
         let calls = self
             .calls
@@ -201,7 +237,10 @@ impl StreamAccumulator {
                 },
             })
             .collect();
-        Ok(Message::assistant_tool_calls(content, calls))
+        let mut m = Message::assistant_tool_calls(content, calls);
+        m.reasoning = reasoning;
+        m.finish_reason = self.finish_reason.clone();
+        Ok(m)
     }
 }
 
@@ -240,9 +279,9 @@ mod tests {
         assert_eq!(p.finish(), ["[DONE]"]);
     }
 
-    fn feed(events: &[&str]) -> (Result<Message>, Vec<String>) {
+    fn feed(events: &[&str]) -> (Result<Message>, Vec<Delta>) {
         let deltas = Mutex::new(Vec::new());
-        let sink = |t: &str| deltas.lock().unwrap().push(t.to_string());
+        let sink = |d: Delta| deltas.lock().unwrap().push(d);
         let mut acc = StreamAccumulator::default();
         for e in events {
             if let Err(e) = acc.push_event(e, &sink) {
@@ -250,6 +289,15 @@ mod tests {
             }
         }
         (acc.finish(), deltas.into_inner().unwrap())
+    }
+
+    fn text_deltas(d: &[Delta]) -> Vec<String> {
+        d.iter()
+            .filter_map(|x| match x {
+                Delta::Text(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect()
     }
 
     #[test]
@@ -262,8 +310,10 @@ mod tests {
             r#"{"choices":[],"usage":{"total_tokens":3}}"#,
             "[DONE]",
         ]);
-        assert_eq!(deltas, ["Hel", "lo"]);
-        assert_eq!(msg.unwrap(), Message::assistant("Hello"));
+        assert_eq!(text_deltas(&deltas), ["Hel", "lo"]);
+        let msg = msg.unwrap();
+        assert_eq!(msg.content.as_deref(), Some("Hello"));
+        assert_eq!(msg.finish_reason.as_deref(), Some("stop"));
     }
 
     #[test]
@@ -276,7 +326,7 @@ mod tests {
             r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a\"}"}}]}}]}"#,
             r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
         ]);
-        assert_eq!(deltas, ["checking"]);
+        assert_eq!(text_deltas(&deltas), ["checking"]);
         let m = msg.unwrap();
         assert_eq!(m.content.as_deref(), Some("checking"));
         assert_eq!(m.tool_calls.len(), 2);
@@ -308,7 +358,7 @@ mod tests {
     #[test]
     fn stream_without_completion_or_with_error_chunk_fails() {
         let (msg, deltas) = feed(&[r#"{"choices":[{"delta":{"content":"partial"}}]}"#]);
-        assert_eq!(deltas, ["partial"]);
+        assert_eq!(text_deltas(&deltas), ["partial"]);
         let err = msg.unwrap_err();
         assert!(err.to_string().contains("before it finished"), "{err}");
         assert_eq!(
@@ -320,5 +370,72 @@ mod tests {
         assert!(msg.unwrap_err().to_string().contains("overloaded"));
         let (msg, _) = feed(&["{not json"]);
         assert!(msg.unwrap_err().to_string().contains("malformed"));
+    }
+}
+
+#[cfg(test)]
+mod reasoning_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    #[test]
+    fn reasoning_deltas_are_forwarded_and_assembled() {
+        let deltas = Mutex::new(Vec::new());
+        let sink = |d: Delta| deltas.lock().unwrap().push(d);
+        let mut acc = StreamAccumulator::default();
+        acc.push_event(
+            r#"{"choices":[{"delta":{"reasoning_content":"thinking "}}]}"#,
+            &sink,
+        )
+        .unwrap();
+        acc.push_event(
+            r#"{"choices":[{"delta":{"reasoning_content":"hard"}}]}"#,
+            &sink,
+        )
+        .unwrap();
+        acc.push_event(
+            r#"{"choices":[{"delta":{"content":"answer"},"finish_reason":"stop"}]}"#,
+            &sink,
+        )
+        .unwrap();
+        let msg = acc.finish().unwrap();
+        let got = deltas.into_inner().unwrap();
+        assert!(got.contains(&Delta::Reasoning("thinking ".into())));
+        assert!(got.contains(&Delta::Reasoning("hard".into())));
+        assert_eq!(msg.reasoning.as_deref(), Some("thinking hard"));
+        assert_eq!(msg.content.as_deref(), Some("answer"));
+    }
+
+    #[test]
+    fn tool_call_arg_fragments_are_forwarded_with_their_index() {
+        let deltas = Mutex::new(Vec::new());
+        let sink = |d: Delta| deltas.lock().unwrap().push(d);
+        let mut acc = StreamAccumulator::default();
+        acc.push_event(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c1","function":{"name":"w","arguments":"{\"a\":"}}]}}]}"#,
+            &sink,
+        )
+        .unwrap();
+        acc.push_event(
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]},"finish_reason":"tool_calls"}]}"#,
+            &sink,
+        )
+        .unwrap();
+        let got = deltas.into_inner().unwrap();
+        assert_eq!(
+            got,
+            [
+                Delta::ToolCallArgs {
+                    index: 0,
+                    json: "{\"a\":".into()
+                },
+                Delta::ToolCallArgs {
+                    index: 0,
+                    json: "1}".into()
+                },
+            ]
+        );
+        let msg = acc.finish().unwrap();
+        assert_eq!(msg.tool_calls[0].function.arguments, "{\"a\":1}");
     }
 }

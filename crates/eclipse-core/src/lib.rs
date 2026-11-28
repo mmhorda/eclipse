@@ -1,6 +1,7 @@
 //! Core library for eclipse: configuration, sessions, LLM provider, tools and runtime.
 
 pub mod cancel;
+pub mod cassette;
 pub mod config;
 pub mod context;
 pub mod context_files;

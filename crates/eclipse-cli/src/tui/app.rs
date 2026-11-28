@@ -27,6 +27,12 @@ pub enum Block {
         text: String,
         done: bool,
     },
+    /// Reasoning/thinking text emitted by a reasoning-capable model. Rendered dim,
+    /// distinct from the reply so the answer stays readable next to it.
+    Reasoning {
+        text: String,
+        done: bool,
+    },
     Tool {
         name: String,
         args: String,
@@ -276,6 +282,14 @@ pub fn blocks_from(records: &[eclipse_core::session::Record]) -> (Vec<Block>, bo
             Role::Assistant => {
                 // An assistant turn can be prose, calls, or both; an empty content with calls
                 // is the normal shape, so only non-blank text becomes a reply.
+                if let Some(reasoning) = &message.reasoning {
+                    if !reasoning.trim().is_empty() {
+                        blocks.push(Block::Reasoning {
+                            text: reasoning.clone(),
+                            done: true,
+                        });
+                    }
+                }
                 if let Some(text) = &message.content {
                     if !text.trim().is_empty() {
                         blocks.push(Block::Reply {
@@ -678,7 +692,33 @@ impl App {
                 }
                 self.tail();
             }
+            AgentEvent::ReasoningDelta(text) => {
+                match self.blocks.last_mut() {
+                    Some(Block::Reasoning {
+                        text: t,
+                        done: false,
+                    }) => t.push_str(&text),
+                    _ => self.blocks.push(Block::Reasoning { text, done: false }),
+                }
+                self.tail();
+            }
+            AgentEvent::ToolCallDelta { json, .. } => {
+                // Partial arguments for the call currently being composed. Attach only to a
+                // running Tool block; a fragment with no call waiting for it is noise.
+                if let Some(Block::Tool {
+                    args,
+                    state: ToolState::Running,
+                    ..
+                }) = self.blocks.last_mut()
+                {
+                    args.push_str(&json);
+                }
+                self.tail();
+            }
             AgentEvent::Message(text) => {
+                if let Some(Block::Reasoning { done, .. }) = self.blocks.last_mut() {
+                    *done = true;
+                }
                 // The complete text supersedes whatever the deltas assembled.
                 match self.blocks.last_mut() {
                     Some(Block::Reply { text: t, done }) => {
@@ -691,6 +731,9 @@ impl App {
                 self.tail();
             }
             AgentEvent::ToolCall { name, arguments } => {
+                if let Some(Block::Reasoning { done, .. }) = self.blocks.last_mut() {
+                    *done = true;
+                }
                 self.activity = Activity::Tool(name.clone());
                 self.blocks.push(Block::Tool {
                     name,

@@ -8,6 +8,21 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Added
 
+- **Reasoning and tool-argument deltas.** `AgentEvent` now carries `ReasoningDelta` and
+  `ToolCallDelta { index, json }` alongside `Delta`, threaded through the provider, the router
+  and the CLI/TUI/dashboard. Reasoning-capable backends stream `reasoning_content`; the TUI
+  renders it as a dim `💭` block, the dashboard emits an `reasoning` SSE event, and the
+  REPL ignores it. `Message` keeps `reasoning_content` end to end (skipped when empty, and
+  only sent back to the server when the profile says it wants it) and now also records
+  `finish_reason` from the wire, skipped on serialize so history never echoes a guess.
+- **Tracing spans.** `invoke_agent` (one run), `chat` (one request: model, route, finish
+  reason, tokens, cache hits, latency) and `execute_tool` (name, id, outcome, duration), with
+  OpenTelemetry GenAI-style attribute names. Content is off by default; `[agent]
+  trace_content = true` opts in (500-char caps). `RUST_LOG` drives the CLI's subscriber.
+- **A cassette module.** `cassette.rs` — `RecordingProvider` wraps any provider and records
+  every request and reply; `ReplayProvider` answers from the recording and fails at the first
+  divergence naming the turn. Covers provider traffic only; the CLI flag is not wired yet.
+
 - **Scheduled prompts: `eclipse cron`.** `add`, `list`, `run`, `logs`, `remove`, and a systemd
   user timer (`install-timer`, or `install.sh --with-timer`) that ticks once a minute. Schedules
   are local time — `every 30m`, `hourly`, `daily 07:30`, `weekly mon 09:00` — kept in

@@ -257,6 +257,7 @@ impl Plugins {
                     stream_usage: def.stream_usage,
                     max_tokens_field: def.max_tokens_field.clone(),
                     supports_tools: def.supports_tools,
+                    send_reasoning: false,
                     body: def
                         .body
                         .as_ref()

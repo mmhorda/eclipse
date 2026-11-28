@@ -498,6 +498,9 @@ pub struct AgentConfig {
     /// Ceiling across every context file; whole files are dropped past it, broadest first,
     /// and `eclipse context show` says which. 0 = no cap.
     pub context_files_budget_chars: usize,
+    /// Include prompts, arguments and results in tracing spans. Off by default: the
+    /// transcript is already readable; the spans exist for timing and routing.
+    pub trace_content: bool,
 }
 
 impl Default for AgentConfig {
@@ -511,6 +514,7 @@ Use tools only when they are needed, and explain briefly what you did."
             max_consecutive_malformed_tool_calls: 0,
             context_file_max_chars: crate::context_files::DEFAULT_MAX_FILE_CHARS,
             context_files_budget_chars: crate::context_files::DEFAULT_BUDGET_CHARS,
+            trace_content: false,
         }
     }
 }
@@ -2489,6 +2493,18 @@ mod tests {
                 assert_eq!(mode, 0o600, "{}", f.display());
             }
         }
+    }
+
+    #[test]
+    fn trace_content_is_off_by_default_and_can_be_set() {
+        assert!(!Config::default().agent.trace_content);
+        let cfg = Config::from_toml_str(
+            "[agent]
+trace_content = true
+",
+        )
+        .unwrap();
+        assert!(cfg.agent.trace_content);
     }
 
     #[test]
