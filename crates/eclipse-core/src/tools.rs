@@ -5,6 +5,7 @@
 
 use crate::config::{FetchHtml, Policy, ToolsConfig};
 use crate::plugins::{Hooks, Verdict};
+use crate::tools_defer::matches_pattern;
 use async_trait::async_trait;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -72,10 +73,19 @@ impl RunScope {
     }
 }
 
-/// The run a single tool call belongs to, and the approver that call's policy was put to.
+/// The run a single tool call belongs to, the approver that call's policy was put to, and the
+/// registry the call arrived through.
+///
+/// The registry is here for `tool_call`, which is a router: it has to dispatch the tool it was
+/// given *through this funnel*, so that a deferred tool faces the same policy check, the same
+/// approval prompt and the same hooks as a call the model made directly. Handing the reference
+/// down from `dispatch_scoped` costs nothing and is honest about it — the alternative is a
+/// registry that owns a tool holding an `Arc` back to the registry, which is a reference cycle
+/// in the one place a mistake would leak every plugin.
 pub struct CallScope<'a> {
     pub approver: &'a dyn Approver,
     pub run: &'a RunScope,
+    pub registry: &'a ToolRegistry,
 }
 
 /// Decides whether a tool with `Policy::Ask` may run.
@@ -162,9 +172,16 @@ pub struct ToolDescriptor {
     pub parameters: Value,
     pub policy: Policy,
     pub source: ToolSource,
-    /// Whether the model is offered this tool. False for a policy of `deny` or for anything
-    /// named in `[tools] disabled`.
+    /// Whether the model is offered this tool. False for a policy of `deny`, for anything named
+    /// in `[tools] disabled`, and for anything deferred — the last of which is reachable through
+    /// `tool_call`, so [`deferred`](Self::deferred) is the field that says why.
     pub advertised: bool,
+    /// Registered and callable, but withheld from the request to save its description's tokens.
+    pub deferred: bool,
+    /// Named in `[tools] disabled`: not offered and not callable at all. Kept apart from a
+    /// `deny` policy because the two are removed by different hands and a listing should say
+    /// which.
+    pub disabled: bool,
 }
 
 /// The `$id` of the document `eclipse tools schema` prints.
@@ -211,6 +228,9 @@ struct Entry {
     source: ToolSource,
     /// Named in `[tools] disabled`: never advertised, never runs, whatever the policy says.
     disabled: bool,
+    /// Named by `[tools] deferred`: registered and callable, but not described in the request.
+    /// Reachable through `tool_call`, which is the whole point.
+    deferred: bool,
 }
 
 pub struct ToolRegistry {
@@ -218,6 +238,27 @@ pub struct ToolRegistry {
     max_output_bytes: usize,
     /// Plugin hooks run around every dispatch; empty unless plugins are enabled.
     hooks: Hooks,
+    /// Policies for `tool_search`, `tool_describe` and `tool_call`, held until [`Self::defer`]
+    /// registers them — which it may never do, when nothing is deferred.
+    deferral: DeferralPolicies,
+}
+
+/// The three policies that belong to tools which may never be registered.
+#[derive(Debug, Clone, Copy)]
+struct DeferralPolicies {
+    search: Policy,
+    describe: Policy,
+    call: Policy,
+}
+
+impl Default for DeferralPolicies {
+    fn default() -> Self {
+        Self {
+            search: Policy::Allow,
+            describe: Policy::Allow,
+            call: Policy::Allow,
+        }
+    }
 }
 
 impl Default for ToolRegistry {
@@ -232,7 +273,20 @@ impl ToolRegistry {
             tools: BTreeMap::new(),
             max_output_bytes,
             hooks: Hooks::default(),
+            deferral: DeferralPolicies::default(),
         }
+    }
+
+    /// Take the deferral tools' policies from the config. Separate from `from_config_full`
+    /// because the policies are only *used* if something is deferred, which `defer` decides much
+    /// later — once plugin tools have names.
+    pub fn with_deferral_policies(mut self, cfg: &ToolsConfig) -> Self {
+        self.deferral = DeferralPolicies {
+            search: cfg.tool_search,
+            describe: cfg.tool_describe,
+            call: cfg.tool_call,
+        };
+        self
     }
 
     /// Attach plugin hooks to every tool call.
@@ -323,7 +377,7 @@ impl ToolRegistry {
             ),
             cfg.fetch,
         );
-        r
+        r.with_deferral_policies(cfg)
     }
 
     /// Register a built-in (or runtime-provided) tool.
@@ -346,6 +400,7 @@ impl ToolRegistry {
                 policy,
                 source,
                 disabled: false,
+                deferred: false,
             },
         );
     }
@@ -366,6 +421,75 @@ impl ToolRegistry {
         unknown
     }
 
+    /// Withhold tools from the request without removing them: they stay registered and runnable,
+    /// and the three tools that reach them are registered here — but only if something was
+    /// actually deferred, because a config that defers nothing should not spend prompt tokens on
+    /// three tools with nothing to reach.
+    ///
+    /// Called once, after everything is registered, for the same reason as [`Self::disable`]:
+    /// a plugin's name is only known once plugins have loaded. Returns the patterns that matched
+    /// nothing, so a typo is reported rather than silently doing nothing.
+    pub fn defer(&mut self, patterns: &[String]) -> Vec<String> {
+        let mut unknown = Vec::new();
+        let mut deferred = Vec::new();
+        for pattern in patterns {
+            let matched: Vec<String> = self
+                .tools
+                .keys()
+                .filter(|name| matches_pattern(pattern, name))
+                .cloned()
+                .collect();
+            if matched.is_empty() {
+                unknown.push(pattern.clone());
+            }
+            deferred.extend(matched);
+        }
+        for name in &deferred {
+            if let Some(entry) = self.tools.get_mut(name) {
+                entry.deferred = true;
+            }
+        }
+        if !deferred.is_empty() {
+            self.register_deferral_tools();
+        }
+        unknown
+    }
+
+    /// The three tools with which the model reaches a deferred one. Registered by [`Self::defer`]
+    /// only, and never themselves deferred: a tool the model cannot name is one it cannot search
+    /// for either.
+    fn register_deferral_tools(&mut self) {
+        for (tool, policy) in [
+            (
+                Arc::new(crate::tools_defer::ToolSearch) as Arc<dyn Tool>,
+                self.deferral_policy(crate::tools_defer::SEARCH),
+            ),
+            (
+                Arc::new(crate::tools_defer::ToolDescribe) as Arc<dyn Tool>,
+                self.deferral_policy(crate::tools_defer::DESCRIBE),
+            ),
+            (
+                Arc::new(crate::tools_defer::ToolCall) as Arc<dyn Tool>,
+                self.deferral_policy(crate::tools_defer::CALL),
+            ),
+        ] {
+            if !self.tools.contains_key(tool.name()) {
+                self.register(tool, policy);
+            }
+        }
+    }
+
+    /// The policy a deferral tool was configured with, defaulting to the `ToolsConfig` default
+    /// when the registry was built without one (tests, plugins that build their own).
+    fn deferral_policy(&self, name: &str) -> Policy {
+        match name {
+            crate::tools_defer::SEARCH => self.deferral.search,
+            crate::tools_defer::DESCRIBE => self.deferral.describe,
+            crate::tools_defer::CALL => self.deferral.call,
+            _ => Policy::Allow,
+        }
+    }
+
     /// Every registered tool, advertised or not, in name order.
     pub fn descriptors(&self) -> Vec<ToolDescriptor> {
         self.tools
@@ -376,7 +500,9 @@ impl ToolRegistry {
                 parameters: entry.tool.parameters(),
                 policy: entry.policy,
                 source: entry.source.clone(),
-                advertised: !entry.disabled && entry.policy != Policy::Deny,
+                advertised: !entry.disabled && entry.policy != Policy::Deny && !entry.deferred,
+                deferred: entry.deferred,
+                disabled: entry.disabled,
             })
             .collect()
     }
@@ -521,7 +647,11 @@ impl ToolRegistry {
                 return ToolOutcome::err(format!("the user declined to run `{name}`"));
             }
         }
-        let scope = CallScope { approver, run };
+        let scope = CallScope {
+            approver,
+            run,
+            registry: self,
+        };
         let outcome = match entry.tool.call_scoped(args.clone(), &scope).await {
             Ok(out) => ToolOutcome::ok(truncate(out, self.max_output_bytes)),
             Err(e) => ToolOutcome::err(truncate(e.to_string(), self.max_output_bytes)),

@@ -758,7 +758,18 @@ mod tests {
         approver: &dyn Approver,
         args: Value,
     ) -> Result<String, ToolError> {
-        tool.call_scoped(args, &CallScope { approver, run }).await
+        // `delegate` reads the approver and the run, never the registry: the empty one here is
+        // a placeholder for a tool that does not route.
+        let registry = crate::tools::ToolRegistry::new(4096);
+        tool.call_scoped(
+            args,
+            &CallScope {
+                approver,
+                run,
+                registry: &registry,
+            },
+        )
+        .await
     }
 
     fn assistant_calling(tool: &str, args: &str) -> Message {

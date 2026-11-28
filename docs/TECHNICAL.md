@@ -1371,6 +1371,32 @@ model. `allow`: runs directly. Defaults: `read_file = allow`; the rest `ask`. Th
 dashboard approver and the CLI approver both decline on anything but an explicit
 approval (see below).
 
+### Deferral: `tool_search`, `tool_describe`, `tool_call`
+
+`[tools] deferred` marks an entry `deferred`; the descriptor keeps reporting it, `advertised`
+becomes false, and `specs()` leaves it out of the request. Nothing else about it changes — the
+policy, the source and the call path are the same, which is the whole design: deferral is a
+statement about the *prompt*, not about permission.
+
+`ToolRegistry::defer` runs where `disable` does — after everything is registered, because a
+plugin tool has no name until plugins have loaded — and registers the three tools that reach the
+deferred ones, **only if something was actually deferred**. A config that defers nothing pays no
+tokens for three tools with nothing to reach.
+
+`tool_call` dispatches through `ToolRegistry::dispatch_scoped`, the same funnel the loop uses:
+`disabled`, `deny`, `before_tool` hooks, the approval prompt on the *inner* tool's
+`describe_call`, `call_scoped`, the output cap, `after_tool`. It gets the registry from
+`CallScope`, which `dispatch_scoped` fills in with `&self`; the alternative — a tool holding an
+`Arc<ToolRegistry>` that owns the tool — is a reference cycle in the place where a leak would
+keep every plugin alive. It refuses `tool_call` as a target, the one name that would nest
+without bound.
+
+Search is keyword, in four tiers (whole query in the name; every word in the name; every word in
+the description; *some* words, ranked by how many). The fourth tier exists because of an
+observed failure: asked for "edit file", a tool whose description says "text file" matched
+nothing, and a model that gets nothing concludes there is nothing. A listing shows the first
+sentence, capped at 100 characters — it is for scanning, not reading.
+
 ### `patch`: one edit, one place
 
 `patch` is the same side effect as `write_file` with a smaller blast radius: it takes

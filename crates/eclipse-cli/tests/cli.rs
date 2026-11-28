@@ -1949,6 +1949,70 @@ fn tools_list_shows_policy_provenance_and_whether_the_model_is_offered_a_tool() 
 
 #[cfg(unix)]
 #[test]
+fn a_deferred_tool_is_listed_as_deferred_and_adds_exactly_three_offered_tools() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\
+         [tools]\ndeferred = [\"shell\", \"note_*\"]\n",
+    );
+    // `note_*` matches nothing, and saying so is the point: a pattern that silently defers
+    // nothing is a tool the operator believes is out of the prompt.
+    let out = run(home.path(), &["tools", "list"]);
+    assert!(out.status.success(), "{out:?}");
+    let listed = stdout(&out);
+    // A pattern that matches nothing is a warning, not a row: it is a mistake in the file, so it
+    // goes where the other problems go.
+    let warned = stderr(&out);
+    assert!(
+        warned.contains("matches no registered tool: note_*"),
+        "{warned}"
+    );
+    assert!(listed.contains("deferred  Run a command"), "{listed}");
+    // Deferred, not disabled: the policy is untouched and the tool is still there.
+    assert!(
+        listed.contains("shell          ask     builtin  deferred"),
+        "{listed}"
+    );
+    // Ten built-ins, of which one is deferred, plus the three that reach it.
+    assert!(
+        listed.contains("13 tools, 12 offered to the model"),
+        "{listed}"
+    );
+    assert!(listed.contains("tool_search"), "{listed}");
+    assert!(listed.contains("tool_describe"), "{listed}");
+    assert!(listed.contains("tool_call"), "{listed}");
+
+    // Without a deferral the three are not registered at all: no tokens for nothing to reach.
+    let plain = tempfile::tempdir().unwrap();
+    write_config(
+        plain.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n[tools]\n",
+    );
+    let listed = stdout(&run(plain.path(), &["tools", "list"]));
+    assert!(!listed.contains("tool_search"), "{listed}");
+    assert!(listed.contains("10 offered to the model"), "{listed}");
+
+    // A deferred tool is in the schema's `$defs` and not in its `oneOf`, like a disabled one:
+    // the document says what may be called and still describes what may not.
+    let out = run(home.path(), &["tools", "schema"]);
+    assert!(out.status.success(), "{out:?}");
+    let doc: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let branches = doc["oneOf"].as_array().unwrap();
+    assert!(!branches
+        .iter()
+        .any(|b| b["properties"]["name"]["const"] == "shell"));
+    assert!(branches
+        .iter()
+        .any(|b| b["properties"]["name"]["const"] == "tool_call"));
+    assert!(
+        doc["$defs"]["shell"].is_object(),
+        "still described in $defs"
+    );
+}
+
+#[cfg(unix)]
+#[test]
 fn tools_schema_is_one_document_and_leaves_disabled_tools_out_of_its_branches() {
     let home = tempfile::tempdir().unwrap();
     write_config(

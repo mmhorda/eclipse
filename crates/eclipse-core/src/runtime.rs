@@ -377,6 +377,19 @@ fn base_registry(
             registry.names().join(", ")
         ));
     }
+
+    // `[tools] deferred` is applied at the same point and for the same reason: a plugin tool has
+    // no name until plugins have loaded. This also registers `tool_search` / `tool_describe` /
+    // `tool_call` — but only if something was actually deferred, so a config that defers nothing
+    // does not carry three tools with nothing to reach.
+    let unmatched = registry.defer(&cfg.tools.deferred);
+    if !unmatched.is_empty() {
+        problems.push(format!(
+            "`[tools] deferred` matches no registered tool: {}. Available: {}",
+            unmatched.join(", "),
+            registry.names().join(", ")
+        ));
+    }
     registry
 }
 

@@ -36,7 +36,7 @@ Commit messages and `CHANGELOG.md` say what changed and when; this file says why
 
 `Order of work` · `Now` · M1 · M2 · M17 · M18 · M3 · M3b · M4 (+ state) · M5 (+ state) · M5.4 ·
 M5.5 · M6 · M16 · M7 · M8 · M9 (+ M9b state) · M10 · M11 · M12 (+ 3 state slices) · M13 · M14 ·
-M15 · M19 (+ state) · Later · Decisions · If this session is dead
+M15 · M19 (+ state) · M20 · Later · Decisions · If this session is dead
 
 ## Order of work
 
@@ -58,6 +58,7 @@ surface (`975318d`). Details in `CHANGELOG.md`.
 | ~~M17~~ | ~~Resume and switch sessions~~ | **done** — `-c`, `/resume`, `/new`, `--last`; workspace scoping deliberately left out | S |
 | **M18** | Update check and `eclipse upgrade` | **done** — source installs upgrade with one command and `--check` for cron; the release channel waits for M6's tags | S–M |
 | **M19** | Slash-command completion | **done** — one command table behind both front ends and `/help`; Tab in the REPL, a `/` menu in the TUI; `## M19 state` lists what it did not deliver | S |
+| **M20** | Deferred tools (`tool_search`/`tool_describe`/`tool_call`) | **done** — `[tools] deferred`; the three are registered only when something is deferred, and `tool_call` routes through the same funnel as a direct call | M |
 | M7 | MCP plugin kind | the cheapest way to jump capability | M |
 | M8 | Hardening leftovers | known gaps, none blocking daily use | M–XL |
 | — | M5.4 leftovers (picker, dashboard search) | small, and the store already answers the queries | S |
@@ -80,9 +81,9 @@ Recommended order is the table order. M10 can swap with M11 if a provider is fla
 M1 → M2 → M4 is the spine: config decides where the files live, M2 defines what goes into
 the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved.
 
-## Now — M1, M2, M3, M4, M5, M9, M9b, M10, M11, M12, M16, M18 and M19 landed
+## Now — M1, M2, M3, M4, M5, M9, M9b, M10, M11, M12, M16, M18, M19 and M20 landed
 
-**State:** M1, M2, M3, M4, M5, M9, M9b, M10, M11, M12, M16, M18 and M19 are done. `.env`, precedence and redaction, `[cli]`,
+**State:** M1, M2, M3, M4, M5, M9, M9b, M10, M11, M12, M16, M18, M19 and M20 are done. `.env`, precedence and redaction, `[cli]`,
 `[web]`, the hook surface and the context files are all in, and every one of them drives
 something real; 836 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
 with M2, which is what it was waiting for.
@@ -1460,6 +1461,44 @@ empty value.
 Done when: a typed prompt round-trips a struct against llama.cpp; a backend that ignores the
 schema still yields a parsed value or a clear error; one retry with the serde error happens
 exactly once and is visible in the readout.
+
+## M20 — Deferred tools — DONE
+
+**The problem, in one number.** Every tool in the request is described on every turn. Ten
+built-ins is a few hundred tokens; an MCP server that registers forty is a few thousand, paid
+whether or not the model calls anything, and the model's attention on the one tool it wants is
+diluted by the thirty-nine it does not. M7 is next, and M7's whole point is other people's tool
+sets.
+
+**The shape.** `[tools] deferred` marks a tool deferred: still registered, still callable, not
+described. `tool_search` finds one by keyword, `tool_describe` gives its arguments, `tool_call`
+runs it. `ToolRegistry::defer` runs where `disable` does — after everything is registered,
+because a plugin tool's name is not known until plugins load — and registers the three **only if
+something was actually deferred**, so a configuration that defers nothing carries no extra tools.
+
+**Why `tool_call` is a router and not a second door.** It dispatches through
+`ToolRegistry::dispatch_scoped`, so the named tool faces `[tools] disabled`, the policy, the
+`before_tool` hooks, the approval prompt on its *own* `describe_call`, and the output cap — the
+same funnel the loop uses. It gets the registry from `CallScope`, filled in with `&self` by
+`dispatch_scoped`; a tool holding an `Arc` back to the registry that owns it would be a reference
+cycle in the one place a leak keeps every plugin alive. It refuses itself as a target, the single
+name that would nest without bound.
+
+**Why all three default to `allow`.** None has a side effect of its own, and the thing being
+approved is the tool on the other side of the call. Asking twice for one side effect trains the
+user to hold down Enter, which is how an approval prompt stops being read.
+
+**The search, and the failure that shaped it.** Four tiers: the whole query in the name; every
+word in the name; every word in the description; *some* words, ranked by how many. The last tier
+exists because of what a real model did: asked to edit a file with no edit tool in its list, it
+searched for "edit file", no tool's description contained both words, and it got nothing back —
+so it concluded there was nothing. Ranked partial matches beat a clean empty result, because the
+model can always narrow a list and cannot widen a void.
+
+**Deliberately not done:** no wildcard beyond a trailing `*`; no per-turn cache of what the model
+has already described (it re-reads a schema when it forgets, which is cheap and needs no state);
+no dashboard view of deferred tools; `tool_search` does not consider a tool's parameter
+descriptions, only its name and description.
 
 ## M19 — Slash-command completion — DONE
 

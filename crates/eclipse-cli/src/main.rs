@@ -779,8 +779,12 @@ fn print_tools(cfg: &Config, style: &Style, json: bool) {
                 "yes".to_string()
             } else if d.policy == Policy::Deny {
                 "no (policy)".to_string()
-            } else {
+            } else if d.disabled {
                 "no (disabled)".to_string()
+            } else {
+                // Registered, callable and reachable through `tool_call`, just not described in
+                // the request. Worth its own word: "no" alone reads like a mistake.
+                "deferred".to_string()
             };
             (
                 d.name.clone(),
@@ -810,15 +814,31 @@ fn print_tools(cfg: &Config, style: &Style, json: bool) {
             name, policy, source, offered, description
         );
     }
-    if described.iter().any(|d| !d.advertised) {
+    // The three reasons a tool is not offered are not the same fact, so the footnote names
+    // whichever ones are actually present rather than averaging them into one sentence.
+    let deferred = described.iter().any(|d| d.deferred);
+    let withheld = described.iter().any(|d| !d.advertised && !d.deferred);
+    if deferred || withheld {
         println!();
-        println!(
-            "{}",
-            style.dim(
-                "a tool that is not offered is still listed: `eclipse tools schema` describes \
-                 its arguments, and a call that names it is refused."
-            )
-        );
+        if deferred {
+            println!(
+                "{}",
+                style.dim(
+                    "a deferred tool is not described in the request, to save its tokens: the \
+                     model finds it with `tool_search`, reads it with `tool_describe` and runs \
+                     it with `tool_call`, through the same policy and approval."
+                )
+            );
+        }
+        if withheld {
+            println!(
+                "{}",
+                style.dim(
+                    "a tool that is not offered is still listed: `eclipse tools schema` \
+                     describes its arguments, and a call that names it is refused."
+                )
+            );
+        }
     }
     println!();
     println!(

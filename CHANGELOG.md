@@ -8,6 +8,19 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Added
 
+- **Deferred tools: `tool_search`, `tool_describe`, `tool_call`.** `[tools] deferred` keeps a
+  tool registered and callable but out of the request, so its description costs nothing on a turn
+  the model does not use it — the difference between four tools and a plugin's forty. The model
+  finds a deferred tool with `tool_search` (keyword, ranked; a query in its own words still finds
+  the tool whose description matches *some* of them), reads its arguments with `tool_describe`,
+  and runs it with `tool_call`. `tool_call` is a router and not a way around anything: it
+  dispatches through the same funnel as a direct call — `[tools] disabled`, policy, plugin hooks,
+  the approval prompt, the output cap — which is why all three default to `allow`; the thing
+  being approved is the tool on the other side. The three are registered only when something is
+  actually deferred, `"*"` defers everything, a trailing `*` is a prefix, and a pattern that
+  matches nothing is reported rather than silently doing nothing. `eclipse tools list` shows a
+  deferred tool as `deferred` in its `OFFERED` column.
+
 - **`patch`: an edit, not a rewrite.** New built-in tool (`patch = "ask"` in `[tools]`). It takes
   `old_string` and `new_string` and replaces exactly that text, so changing one line of a
   two-hundred-line file no longer means re-emitting the whole file — no wasted output, and no

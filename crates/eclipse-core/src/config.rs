@@ -506,6 +506,21 @@ pub struct ToolsConfig {
     /// call that names one is refused — the point is that a hallucinated call cannot slip
     /// through. Stronger than `deny`: it also survives a plugin claiming the name.
     pub disabled: Vec<String>,
+    /// Tools that stay registered and callable but are **not** described in the request, so they
+    /// cost no tokens until they are needed. `tool_search` finds them by keyword,
+    /// `tool_describe` gives their arguments, and `tool_call` runs them — all three through the
+    /// same policy, approval and hook path as a direct call, so deferring a tool moves it out of
+    /// the prompt and changes nothing else. `"*"` defers everything registered, and a trailing
+    /// `*` is a prefix (`"mcp_github_*"`), because deferring is mostly something a whole MCP
+    /// server's worth of tools wants at once.
+    pub deferred: Vec<String>,
+    /// The three tools that reach the deferred ones. `allow` by default: none of them has a
+    /// side effect of its own, and `tool_call` is a router — the tool it routes *to* is what
+    /// the policy and the approval prompt are about, so asking twice would only train the user
+    /// to hold down Enter.
+    pub tool_search: Policy,
+    pub tool_describe: Policy,
+    pub tool_call: Policy,
 }
 
 impl Default for ToolsConfig {
@@ -526,6 +541,10 @@ impl Default for ToolsConfig {
             max_output_bytes: 32 * 1024,
             concurrency: 1,
             disabled: Vec::new(),
+            deferred: Vec::new(),
+            tool_search: Policy::Allow,
+            tool_describe: Policy::Allow,
+            tool_call: Policy::Allow,
         }
     }
 }
@@ -1424,6 +1443,16 @@ max_output_bytes = 32768
 # Tools to remove entirely, whatever their policy says: not offered to the model, and a call
 # that names one is refused. Stronger than "deny".
 # disabled = ["shell"]
+# Tools that stay registered and callable but are not described in the request, to save their
+# description on every turn. The model finds them with `tool_search`, reads them with
+# `tool_describe` and runs them with `tool_call` — through the same policy, approval and hooks
+# as a direct call. `"*"` defers everything; a trailing `*` is a prefix.
+deferred = []
+# The three tools that reach a deferred one. `allow` because none of them has a side effect of
+# its own: `tool_call` is a router, and the tool it routes to is what gets approved.
+# tool_search = "allow"
+# tool_describe = "allow"
+# tool_call = "allow"
 
 [sessions]
 # dir = "~/.local/state/eclipse/sessions"

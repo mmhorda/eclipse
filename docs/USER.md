@@ -1089,6 +1089,37 @@ facts for a script, and `eclipse tools schema` prints one JSON Schema document
 describing every tool call the configuration allows, which is what an external client
 should validate its arguments against.
 
+### Deferring tools
+
+Every tool in the request is described on every turn, whether or not the model calls it. With
+a handful of tools that is nothing; with a plugin that registers forty it is thousands of tokens
+of promise each turn, and the model's attention on the one it wants is diluted by the rest. So a
+tool can be **deferred** — registered, callable, and simply not described:
+
+```toml
+[tools]
+deferred = ["shell", "patch"]
+# "*" defers everything; a trailing "*" is a prefix: "mcp_github_*"
+```
+
+Three tools exist to reach them, and are registered only if something is deferred:
+
+| Tool | Default | What it does |
+|------|---------|--------------|
+| `tool_search` | `allow` | Keyword search over the deferred tools' names and descriptions, best match first. |
+| `tool_describe` | `allow` | The full argument schema of one tool, or a list of them. |
+| `tool_call` | `allow` | Run a tool by name. |
+
+`tool_call` is a **router**, not an escape hatch: it dispatches through the same path as a direct
+call, so the tool it names faces the *same* policy check, the same `disabled` list, the same
+plugin hooks and the same approval prompt. That is why all three default to `allow` — none of
+them has a side effect of its own, and the thing being approved is the tool on the other side.
+It refuses to call itself.
+
+`eclipse tools list` shows a deferred tool as `deferred` in the `OFFERED` column. A name in
+`deferred` that matches nothing is reported, for the same reason a typo in `disabled` is: a
+silent no-op is a tool the operator believes is out of the prompt.
+
 To remove a tool outright, name it in `[tools] disabled`:
 
 ```toml
