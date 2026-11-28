@@ -18,6 +18,26 @@ milestone below carries the design decisions already made so they are not re-lit
   [docs/TECHNICAL.md](TECHNICAL.md) for how it is built, [docs/RIG-STUDY.md](RIG-STUDY.md)
   for the gap analysis against rig.rs that M9–M15 come from.
 
+## Reading this file
+
+Four things live here, and each has its own kind of section:
+
+- **What is done and what is next** — the two tables under *Order of work*, then *Now*, which
+  names the next milestone in one paragraph and points at its blockers.
+- **The design of a milestone, and its "done when"** — its own `## M<n>` section.
+- **What a landed milestone did *not* deliver** — the matching `## M<n> state` section (M4, M5,
+  M12 slices 1–3, M18, M9b). Read it before re-opening anything.
+- **Requests with no design yet, and known defects** — *Later*, *Hardening leftovers* (M8), and
+  *Decisions already made* for the things settled once so they are not argued again.
+
+Commit messages and `CHANGELOG.md` say what changed and when; this file says why.
+
+## Contents
+
+`Order of work` · `Now` · M1 · M2 · M17 · M18 · M3 · M3b · M4 (+ state) · M5 (+ state) · M5.4 ·
+M5.5 · M6 · M16 · M7 · M8 · M9 (+ M9b state) · M10 · M11 · M12 (+ 3 state slices) · M13 · M14 ·
+M15 · Later · Decisions · If this session is dead
+
 ## Order of work
 
 **Shipped recently** (so nobody re-opens it): the startup panel and per-request readout
@@ -37,7 +57,6 @@ surface (`975318d`). Details in `CHANGELOG.md`.
 | **M3b** | Approvals and model selection | **done** — the two things felt within an hour of installing: a y/N prompt for everything, and one model with no way to see what the server serves | S |
 | ~~M17~~ | ~~Resume and switch sessions~~ | **done** — `-c`, `/resume`, `/new`, `--last`; workspace scoping deliberately left out | S |
 | **M18** | Update check and `eclipse upgrade` | **done** — source installs upgrade with one command and `--check` for cron; the release channel waits for M6's tags | S–M |
-| M10 | Provider options and error taxonomy | **done** — the wire: what we send, and what we say when it fails | M |
 | M7 | MCP plugin kind | the cheapest way to jump capability | M |
 | M8 | Hardening leftovers | known gaps, none blocking daily use | M–XL |
 | — | M5.4 leftovers (picker, dashboard search) | small, and the store already answers the queries | S |
@@ -835,6 +854,14 @@ produces a tool error, not a hang.
   provider profiles and profile overlays may legitimately carry keys a given build does not
   know yet. Better as a warning-first pass (`config check` listing unknown keys) than a hard
   failure.
+- **Two tests flake under parallel load.** Seen while running `./verify.sh` back to back, both
+  unrelated to the change under test: `tools_script::tests::a_script_has_no_stdin_and_sees_its_
+  directory_first_on_path` fails with `Text file busy` when the freshly written script is exec'd
+  while a thread still holds it open, and the CLI's
+  `auto_prune_without_any_limit_never_deletes` fails with `Connection refused` when its stub
+  server's port is taken or not yet bound. Both pass alone and on a second run. They will cost a
+  CI re-run one day: the script test wants a retry on `ETXTBSY` (or a close-then-exec), and the
+  CLI test wants to bind port 0 and read back what it got rather than pick a port.
 
 ## M9 — Hook surface and per-turn request patch
 
