@@ -3,7 +3,10 @@
 pub mod config;
 pub mod error;
 pub mod message;
+pub mod provider;
+pub mod runtime;
 pub mod session;
 pub mod tools;
 
 pub use error::{Error, Result};
+pub use runtime::{Agent, AgentEvent, RunResult};
