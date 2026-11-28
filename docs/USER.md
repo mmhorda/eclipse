@@ -1377,12 +1377,17 @@ Hand-written scanning, no regular-expression engine, tuned for few false alarms:
 
 A name matches when it *ends* with one of those words, so `API_TOKEN=…` and `DB_PASSWORD=…` are
 caught; `SECRET_KEY` is not on the list. A value that is `${…}`, `$(…)`, a path, or shorter than 12
-characters is left alone. Ordinary prose and logs pass through byte for byte, an
-already-`[redacted:…]` region is not touched, and running the filter twice changes nothing.
+characters is left alone, and so is a value shaped like a name out of code — an uppercase letter
+inside it and no digit, as in `token: AccessTokenRequest` or `MY_SECRET_VALUE` — because the filter
+reads far more code than secret files. Lowercase runs (`token=abcdefghijkl`) are still taken.
+Ordinary prose and logs pass through byte for byte, an already-`[redacted:…]` region is not
+touched, and running the filter twice changes nothing.
 
 It is a filter of known shapes, not proof of absence. A secret in no recognised shape gets
-through, a truncated tool output can leave half of a key, and the assignment rule will sometimes
-redact a long identifier (`token = some_long_variable_name`) that was not a secret.
+through: a truncated tool output can leave half of a key, and a token that is all letters in
+camel or snake case looks exactly like a field name, so it is left alone rather than guessed at.
+Passwords are the exception — an all-letter password is ordinary, so `password: correcthorse…`
+is still redacted.
 
 ### What it does not cover
 

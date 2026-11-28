@@ -375,6 +375,24 @@ fn secret_name(ident: &[u8]) -> Option<&'static str> {
         .copied()
 }
 
+/// A value shaped like a name out of code — an uppercase letter inside it and no digit,
+/// `AccessTokenRequest`, `ApiKeyConfig`, `MY_SECRET_VALUE` — is a type, a field or a reference to
+/// another variable far more often than it is a secret, and this rule reads a great deal of code.
+/// Such a value is taken only under a password name, where an all-letter secret is ordinary.
+/// A lowercase run (`abcdefghijkl`) is what an unremarkable `.env` token looks like, so it stays;
+/// a real key of any prefix is caught by the prefix rules regardless.
+fn is_bare_identifier(value: &[u8]) -> bool {
+    let Some((first, rest)) = value.split_first() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || *first == b'_') {
+        return false;
+    }
+    let shaped = rest.iter().all(|c| c.is_ascii_alphanumeric() || *c == b'_')
+        && !value.iter().any(u8::is_ascii_digit);
+    shaped && rest.iter().any(u8::is_ascii_uppercase)
+}
+
 fn assignment(b: &[u8], i: usize) -> Option<Hit> {
     if !is_ident(b[i]) {
         return None;
@@ -407,6 +425,10 @@ fn assignment(b: &[u8], i: usize) -> Option<Hit> {
     let end = run(b, j, |c| is_b64url(c) || matches!(c, b'/' | b'+' | b'='));
     // `${…}`, `$(…)` and `~/…` never start a run; an absolute path does, and is not a secret.
     if end - j < 12 || b[j] == b'/' {
+        return None;
+    }
+    // A type or a variable name where a secret was expected: `token: AccessTokenRequest` is code.
+    if !matches!(label, "password" | "passwd" | "pwd") && is_bare_identifier(&b[j..end]) {
         return None;
     }
     let closed = match b.get(end) {
@@ -778,6 +800,11 @@ mod tests {
             "access_key=abcdef0123456789",
             "access_key=[redacted:access_key]",
         );
+        // The exception above is for names that carry keys; a password may be all letters.
+        fires(
+            "DB_PASSWORD=correcthorsebatterystaple",
+            "DB_PASSWORD=[redacted:password]",
+        );
     }
 
     #[test]
@@ -795,6 +822,12 @@ mod tests {
         passes("tokenizer=abcdefghijklmnop");
         passes("max_tokens=1234567890123");
         passes("password=abcdefghijkl!zzz"); // not a plain run
+                                             // A type or a variable where a secret was expected. Seen in the agent's own source, so it
+                                             // is the case that matters most: a redacted field name degrades every read of a codebase.
+        passes("token: AccessTokenRequest");
+        passes("api_key: ApiKeyConfig");
+        passes("access_key: AuthenticationProvider");
+        passes("secret: SomeLongIdentifierName");
     }
 
     #[test]

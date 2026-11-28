@@ -254,6 +254,14 @@ block falls back to the run of base64 lines that follows the header. A fuzz test
 pathological-input test guard both properties. `allow` strings are literal, and a hit is skipped
 only if it lies wholly inside one.
 
+**Precision over recall in the assignment rule.** A value shaped like a name out of code — an
+uppercase letter inside it and no digit (`token: AccessTokenRequest`, `MY_SECRET_VALUE`) — is not
+taken under a name other than a password, because the filter reads far more code than secret
+files and a redacted field name misleads the model on every read of a source tree. A lowercase
+run (`token=abcdefghijkl`) is still taken: that is what an unremarkable `.env` token looks like.
+The trade is explicit — an all-letter camel-case secret escapes this rule, while the prefix rules
+(`sk-`, `ghp_`, `AKIA`, …) catch the real keys regardless of shape.
+
 **Reporting.** `RedactSecrets` counts replacements per session and, on `on_run_settled`, says
 so once and forgets the session. `Reporting` chooses the sink: stderr (CLI), a collecting sink
 the TUI drains into a transcript note on `Done` (stderr would garble the alternate screen), and
