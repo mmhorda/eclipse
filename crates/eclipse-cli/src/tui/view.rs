@@ -506,12 +506,16 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
     // line per row when the frame cannot give it — better a short list than a list whose rows
     // are indistinguishable.
     let count = picker.items.len() as u16;
-    let generous = count * 2 + 5;
-    let h = if generous <= area.height {
-        generous
-    } else {
-        (count + 5).min(area.height)
+    // A row is one line, or more when it can afford its detail: a stored session adds its facts
+    // line, a route adds `current` and its endpoint. Six lines are the frame itself — two
+    // borders, the title, a blank, a blank and the keys — so the box asks for exactly what it
+    // will draw. Under-counting it clipped the key line off a two-route list.
+    let per_row = match picker.kind {
+        crate::tui::app::PickerKind::Provider => 3,
+        _ => 2,
     };
+    let want = count.saturating_mul(per_row).saturating_add(6);
+    let h = want.min(area.height);
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
     let rect = Rect {
@@ -544,10 +548,15 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
         ]),
         Line::from(""),
     ];
-    // The room left after the title, the blank and the key line.
-    let room = rect.height.saturating_sub(5) as usize;
-    let detail = room >= picker.items.len() * 2;
-    let rows = if detail { room / 2 } else { room };
+    // The room left after the frame's own six lines, and whether every row can afford its
+    // detail in it.
+    let room = rect.height.saturating_sub(6) as usize;
+    let detail = room >= picker.items.len() * per_row as usize;
+    let rows = if detail {
+        room / per_row as usize
+    } else {
+        room
+    };
     // A window that follows the cursor rather than moving the list.
     let first = picker.cursor.saturating_sub(rows.saturating_sub(1));
     for (i, item) in picker.items.iter().enumerate().skip(first).take(rows) {
@@ -567,6 +576,19 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
             // `current` beside the model in use: the one fact a model list needs beyond names.
             lines.push(Line::from(Span::styled(
                 format!("     {}", item.note),
+                Style::default().fg(FAINT),
+            )));
+            // A route also says where it goes. Two routes called `cheap` and `fast` on the same
+            // box are told apart by nothing else, and `current` has no room for it.
+            if picker.kind == crate::tui::app::PickerKind::Provider && detail {
+                lines.push(Line::from(Span::styled(
+                    format!("     {}", item.preview),
+                    Style::default().fg(FAINT),
+                )));
+            }
+        } else if picker.kind == crate::tui::app::PickerKind::Provider && detail {
+            lines.push(Line::from(Span::styled(
+                format!("     {}", item.preview),
                 Style::default().fg(FAINT),
             )));
         } else if detail && picker.kind == crate::tui::app::PickerKind::Sessions {
@@ -596,7 +618,16 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
     let block = Box_::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(ACCENT))
-        .title(Span::styled(" resume ", Style::default().fg(ACCENT)));
+        // The frame is named for the question it is asking. It said "resume" for every list —
+        // the model list and the provider list included — which reads as the wrong menu.
+        .title(Span::styled(
+            match picker.kind {
+                crate::tui::app::PickerKind::Sessions => " resume ",
+                crate::tui::app::PickerKind::Provider => " provider ",
+                crate::tui::app::PickerKind::Model => " model ",
+            },
+            Style::default().fg(ACCENT),
+        ));
     f.render_widget(
         Paragraph::new(Text::from(lines))
             .block(block)
@@ -1207,6 +1238,54 @@ mod tests {
             screen.contains("commands") && screen.contains("/status"),
             "{screen}"
         );
+    }
+
+    /// The provider step: the routes, each with the endpoint it points at, drawn as a real frame
+    /// so that "it looks like a list of places" is checked and not assumed.
+    #[test]
+    fn the_provider_picker_draws_each_route_with_the_endpoint_it_points_at() {
+        use ratatui::backend::TestBackend;
+        let mut app = App::new(
+            status::Status::new("inkling-2-mini", "h:1", 1000, "/w".into()),
+            "inkling-2-mini",
+            "/w",
+            None,
+        );
+        let routes = vec![
+            eclipse_core::router::RouteInfo {
+                name: "local".into(),
+                model: "inkling-2-mini".into(),
+                endpoint: "http://127.0.0.1:18045/v1".into(),
+            },
+            eclipse_core::router::RouteInfo {
+                name: "cloud".into(),
+                model: "big".into(),
+                endpoint: "https://ollama.example/v1".into(),
+            },
+        ];
+        app.open_providers(&routes, Some("local"));
+        let mut term = ratatui::Terminal::new(TestBackend::new(80, 22)).expect("test terminal");
+        term.draw(|f| draw(f, &app)).expect("draw");
+        let screen: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(screen.contains("Ask"), "{screen}");
+        assert!(screen.contains("provider"), "{screen}");
+        assert!(screen.contains("2 configured"), "{screen}");
+        assert!(screen.contains("local"), "{screen}");
+        assert!(screen.contains("cloud"), "{screen}");
+        // The endpoint is the row's detail line: two routes can be the same box, and the name
+        // alone does not tell you which one you are moving to.
+        assert!(screen.contains("127.0.0.1:18045"), "{screen}");
+        assert!(screen.contains("ollama.example"), "{screen}");
+        assert!(screen.contains("current"), "{screen}");
+        // It is not a model list or a session list.
+        assert!(!screen.contains("served"), "{screen}");
+        assert!(!screen.contains("stored"), "{screen}");
     }
 
     /// The `/model` menu: the endpoint's list, arrow keys, the model in use marked, and the
