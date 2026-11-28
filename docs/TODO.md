@@ -42,7 +42,7 @@ product around it). Order matters: M9 is the extension point every later milesto
 |---|---|---|---|
 | **M9** | Hook surface + per-turn request patch | **done** (`975318d`) — surface in, no hooks shipped on purpose; M9b leftovers are listed under the section | L |
 | **M11** | Per-run budget + tool concurrency | **done** — `run --max-iterations`, the web body field, and `[tools] concurrency`; see the section | S–M |
-| **M10** | Provider options + error taxonomy | a dropped connection or a cut stream loses the turn; options are three fields and a JSON escape hatch — next, unless M9b's `[hooks]` table comes first | M |
+| **M10** | Provider options + error taxonomy | **done** (`32009f9`) — `ProviderFailure` with status/body/request id/hint, a policy that retries what never got an answer and repeats a cut stream once, and typed `top_p`/`seed`/`stop`/`reasoning_effort`/`parallel_tool_calls`/`tool_choice` | M |
 | **M12** | Model routes, fallback, subagents | local-first/degrade-on-failure cannot be written down today; this is Max's real runtime shape | M |
 | **M14** | Streaming + tracing + cassette | reasoning and tool-argument deltas, spans you can ship, record/replay for the loop | M |
 | **M13** | Durable runs, out-of-process approvals | approval that survives a restart; scoped to pending calls, not a second state machine | L |
