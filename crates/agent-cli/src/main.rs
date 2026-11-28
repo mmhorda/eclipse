@@ -1,3 +1,4 @@
+mod markdown;
 mod repl;
 mod ui;
 
@@ -175,7 +176,7 @@ async fn run_prompt(
     yes: bool,
 ) -> Result<String> {
     let err_style = Style::for_stderr();
-    let printer = EventPrinter::new(err_style);
+    let printer = EventPrinter::new(err_style).with_markdown(Style::for_stdout().color);
     let sink = |e: AgentEvent| printer.handle(&e);
     let result = if yes {
         agent.run(session, prompt, &AllowAll, &sink).await

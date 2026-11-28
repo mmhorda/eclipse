@@ -38,7 +38,7 @@ or keys.
 | Crate | Kind | Purpose |
 |-------|------|---------|
 | `agent-core` | library | Config loader, JSONL session store, OpenAI-compatible provider (`reqwest` + `serde`), tool registry with policy gating and built-in tools, agent runtime. |
-| `agent-cli` | binary `rust-agent` | `clap` CLI: REPL, single-shot `run`, `config init/show/path`, `sessions list/show/delete/rename/export/prune`. Streams replies as they are generated. The REPL has line editing and persistent history (`rustyline`) on a terminal. Plain ANSI colors, no TUI framework. |
+| `agent-cli` | binary `rust-agent` | `clap` CLI: REPL, single-shot `run`, `config init/show/path`, `sessions list/show/delete/rename/export/prune`. Streams replies as they are generated. On a terminal, replies are shown as approximate ANSI markdown (see [Markdown in the CLI](#markdown-in-the-cli)). The REPL has line editing and persistent history (`rustyline`) on a terminal. Plain ANSI colors, no TUI framework. |
 | `agent-web` | binary `rust-agent-web` | `axum` dashboard bound to loopback behind a token login: server-rendered single page, vanilla JS, `/healthz`, session API, SSE chat API with token streaming and in-page tool approval. |
 
 ### Tools and gating
@@ -120,6 +120,33 @@ are **not** retried: they fail at once. A stream is retried only if it failed be
 first byte; once text has started arriving a failure is reported, not replayed. When
 attempts run out the error names the status and says `gave up after N attempt(s)`.
 Set `max_retries = 0` to disable.
+
+### Markdown in the CLI
+
+When **stdout is a terminal** (and `NO_COLOR` is not set) assistant replies, in `run` and
+in the REPL, are rendered as ANSI-coloured markdown. This is a small std-only renderer
+and the output is **approximate**, not a full markdown implementation.
+
+Supported (each line is rendered on its own):
+
+- `#` to `####` headers (five or more `#` stay as text),
+- fenced code blocks (``` or `~~~`), shown in one colour, no syntax highlighting,
+- `-`, `*`, `+` bullet lists (shown as `•`, indentation kept),
+- `>` blockquotes (a dim `│` per level),
+- inline `**bold**`, `*italic*`, `` `code` `` and `[text](url)`, shown as `text (url)`
+  (images as `[image: alt] (url)`).
+
+Not supported, and shown as typed: tables, strikethrough, horizontal rules,
+`_underscore_` emphasis, nested structure (e.g. a list inside a quote), reference-style
+links, HTML, and any span that crosses a line break. Numbered lists are left as written.
+
+Streaming still works, but on a terminal text appears **one complete line at a time**
+(a line is held back until its newline arrives) so that each line can be rendered as a
+unit. Control characters are escaped before rendering, so model text cannot inject its own
+escape sequences. When stdout is not a terminal (pipe, file, CI) or `NO_COLOR` is set,
+nothing is rendered: the raw markdown text is printed with no ANSI at all. Tool activity
+on stderr is unaffected. The terminal rendering was checked by hand on a pseudo-terminal
+and by unit tests; it has not been tried on a range of terminal emulators.
 
 ### Context budget
 
@@ -277,8 +304,9 @@ classification for SSRF, shell process-group kill (a grandchild must die), the p
 binaries (incl. incremental output and session commands) and the web routes (login/401,
 approval approve/deny/timeout, delta events), session retention pruning (incl. meta
 sidecars and the `--force` guard), provider retry/backoff against a scripted mock server,
-HTML-to-text and the raw option, REPL history round-trip and the no-TTY fallback, and
-context-budget trimming. CI
+HTML-to-text and the raw option, REPL history round-trip and the no-TTY fallback,
+context-budget trimming, and the markdown renderer (unit tests plus a piped-stdout check
+that no ANSI is emitted). CI
 (`.github/workflows/ci.yml`) runs `fmt`, `clippy -D warnings` and tests.
 
 ## TODO
@@ -299,13 +327,13 @@ Done (see the sections above):
 - [x] REPL line editing and persistent history.
 - [x] Context-window management by trimming oldest turns to
       `provider.context_budget_tokens` (heuristic chars/4).
+- [x] Approximate markdown rendering in the CLI on a terminal (plain text otherwise).
 
 Honest list of what is **not** implemented:
 
 - [ ] Multi-channel gateways (chat bots, email, messaging apps) — currently only CLI and web.
 - [ ] Long-term memory and summarisation of long sessions (trimming exists; nothing is
       summarised or remembered).
-- [ ] Markdown rendering in the CLI.
 - [ ] Native (non-OpenAI-compatible) provider APIs.
 - [ ] Plugin/tool extension mechanism beyond the Rust `Tool` trait; MCP support.
 - [ ] Release packaging and published crates.

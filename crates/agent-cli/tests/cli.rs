@@ -456,3 +456,58 @@ fn repl_ends_cleanly_on_eof() {
         .unwrap();
     assert!(out.status.success(), "{out:?}");
 }
+
+/// Serve one plain (non-streaming) chat completion whose text is `content`.
+fn serve_one_reply(content: &str) -> (String, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let body = serde_json::json!({
+        "choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}]
+    })
+    .to_string();
+    let handle = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut req = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = s.read(&mut chunk).unwrap();
+            if n == 0 {
+                return;
+            }
+            req.extend_from_slice(&chunk[..n]);
+        }
+        // The body is small; give it a moment to arrive before answering.
+        std::thread::sleep(Duration::from_millis(100));
+        write!(
+            s,
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+    (base, handle)
+}
+
+/// stdout is a pipe here, so the markdown renderer must stay off: no ANSI, source
+/// text untouched, even though `NO_COLOR` is not set.
+#[test]
+fn run_with_piped_stdout_prints_markdown_source_without_ansi() {
+    let (base, server) = serve_one_reply("# Title\n**bold** and `code`\n- item\n> quote");
+    let home = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_rust-agent"))
+        .args(["run", "hi"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("RUST_AGENT_BASE_URL", &base)
+        .env("RUST_AGENT_MODEL", "m")
+        .env("TERM", "xterm-256color")
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        stdout(&out),
+        "# Title\n**bold** and `code`\n- item\n> quote\n"
+    );
+    assert!(!out.stderr.contains(&0x1b), "no ANSI on stderr either");
+}

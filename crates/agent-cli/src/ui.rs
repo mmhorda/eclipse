@@ -1,5 +1,6 @@
 //! Minimal terminal styling: ANSI colors, disabled when not a TTY or `NO_COLOR` is set.
 
+use crate::markdown;
 use agent_core::runtime::AgentEvent;
 use std::io::{IsTerminal, Write};
 use std::sync::Mutex;
@@ -58,12 +59,32 @@ struct PrintState {
     line_open: bool,
     /// The current model reply was already printed as deltas.
     streamed: bool,
+    /// Markdown mode only: the incomplete last line, held back until its newline
+    /// arrives (or the reply ends) because each line is rendered as a unit.
+    pending: String,
+    md: markdown::Renderer,
+}
+
+impl PrintState {
+    /// Write the held-back partial line (markdown mode) and end any open line.
+    fn close_line(&mut self, out: &mut dyn Write) {
+        if !self.pending.is_empty() {
+            let line = std::mem::take(&mut self.pending);
+            let _ = writeln!(out, "{}", self.md.line(&line));
+        } else if self.line_open {
+            let _ = writeln!(out);
+        }
+        self.line_open = false;
+    }
 }
 
 /// Renders agent events: assistant text goes to stdout (incrementally when the
-/// provider streams), tool activity to stderr.
+/// provider streams), tool activity to stderr. With `markdown` on (the CLI enables it
+/// only when stdout is a colour terminal) assistant text is rendered as approximate
+/// ANSI markdown, one complete line at a time; otherwise it is printed as-is.
 pub struct EventPrinter {
     err_style: Style,
+    markdown: bool,
     state: Mutex<PrintState>,
 }
 
@@ -71,8 +92,14 @@ impl EventPrinter {
     pub fn new(err_style: Style) -> Self {
         Self {
             err_style,
+            markdown: false,
             state: Mutex::default(),
         }
+    }
+
+    pub fn with_markdown(mut self, on: bool) -> Self {
+        self.markdown = on;
+        self
     }
 
     pub fn handle(&self, event: &AgentEvent) {
@@ -82,11 +109,10 @@ impl EventPrinter {
     /// Terminate a half-printed streamed line, e.g. after an error mid-reply.
     pub fn finish(&self) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if std::mem::take(&mut state.line_open) {
-            let mut out = std::io::stdout();
-            let _ = writeln!(out);
-            let _ = out.flush();
-        }
+        let mut out = std::io::stdout();
+        state.close_line(&mut out);
+        state.md.reset();
+        let _ = out.flush();
     }
 
     pub fn handle_to(&self, event: &AgentEvent, out: &mut dyn Write, err: &mut dyn Write) {
@@ -94,23 +120,36 @@ impl EventPrinter {
         let style = self.err_style;
         match event {
             AgentEvent::Delta(text) => {
-                let _ = write!(out, "{}", sanitize(text, true));
+                let text = sanitize(text, true);
+                if self.markdown {
+                    state.pending.push_str(&text);
+                    while let Some(nl) = state.pending.find('\n') {
+                        let line: String = state.pending.drain(..=nl).collect();
+                        let rendered = state.md.line(line.trim_end_matches('\n'));
+                        let _ = writeln!(out, "{rendered}");
+                    }
+                } else {
+                    let _ = write!(out, "{text}");
+                    state.line_open = true;
+                }
                 let _ = out.flush();
-                state.line_open = true;
                 state.streamed = true;
             }
             AgentEvent::Message(text) => {
                 if !state.streamed {
-                    let _ = writeln!(out, "{}", sanitize(text, true));
-                } else if state.line_open {
-                    let _ = writeln!(out);
+                    let text = sanitize(text, true);
+                    if self.markdown {
+                        let _ = writeln!(out, "{}", markdown::render(&text));
+                    } else {
+                        let _ = writeln!(out, "{text}");
+                    }
+                } else {
+                    state.close_line(out);
                 }
                 *state = PrintState::default();
             }
             AgentEvent::ToolCall { name, arguments } => {
-                if state.line_open {
-                    let _ = writeln!(out);
-                }
+                state.close_line(out);
                 *state = PrintState::default();
                 let _ = writeln!(
                     err,
@@ -119,9 +158,7 @@ impl EventPrinter {
                 );
             }
             AgentEvent::ContextTrimmed { turns, messages } => {
-                if state.line_open {
-                    let _ = writeln!(out);
-                }
+                state.close_line(out);
                 *state = PrintState::default();
                 let _ = writeln!(
                     err,
@@ -249,6 +286,83 @@ mod tests {
             err.contains("3 older turn(s)") && err.contains("12 message(s)"),
             "{err}"
         );
+    }
+
+    fn render_md(events: &[AgentEvent]) -> String {
+        let printer = EventPrinter::new(Style { color: false }).with_markdown(true);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        for e in events {
+            printer.handle_to(e, &mut out, &mut err);
+        }
+        String::from_utf8(out).unwrap()
+    }
+
+    #[test]
+    fn markdown_off_never_emits_ansi_even_for_markdown_text() {
+        let (out, _) = render(&[
+            AgentEvent::Delta("# T\n**b** `c`\n".into()),
+            AgentEvent::Message("# T\n**b** `c`\n".into()),
+        ]);
+        assert!(!out.contains('\x1b'), "{out:?}");
+        assert!(out.starts_with("# T\n**b** `c`\n"));
+        let (out, _) = render(&[AgentEvent::Message("**b**".into())]);
+        assert_eq!(out, "**b**\n");
+    }
+
+    #[test]
+    fn markdown_streams_whole_lines_and_renders_them() {
+        let out = render_md(&[
+            AgentEvent::Delta("# Ti".into()),
+            AgentEvent::Delta("tle\nsome **bo".into()),
+            AgentEvent::Delta("ld** text\n- item".into()),
+            AgentEvent::Message("# Title\nsome **bold** text\n- item".into()),
+        ]);
+        assert_eq!(
+            out,
+            "\x1b[1;4;36mTitle\x1b[0m\nsome \x1b[1mbold\x1b[0m text\n\x1b[36m•\x1b[0m item\n"
+        );
+    }
+
+    #[test]
+    fn markdown_holds_back_a_partial_line_until_it_is_complete() {
+        let printer = EventPrinter::new(Style { color: false }).with_markdown(true);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        printer.handle_to(&AgentEvent::Delta("half **li".into()), &mut out, &mut err);
+        assert!(out.is_empty(), "nothing printed before the newline");
+        printer.handle_to(&AgentEvent::Delta("ne**".into()), &mut out, &mut err);
+        assert!(out.is_empty());
+        printer.handle_to(
+            &AgentEvent::Message("half **line**".into()),
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(String::from_utf8(out).unwrap(), "half \x1b[1mline\x1b[0m\n");
+    }
+
+    #[test]
+    fn markdown_unstreamed_reply_and_fence_state_do_not_leak_between_replies() {
+        let out = render_md(&[
+            AgentEvent::Message("```\n*x*".into()),
+            AgentEvent::Message("*y*".into()),
+        ]);
+        assert_eq!(
+            out,
+            "\x1b[2m```\x1b[0m\n\x1b[33m*x*\x1b[0m\n\x1b[3my\x1b[0m\n"
+        );
+    }
+
+    #[test]
+    fn markdown_flushes_partial_line_before_tool_activity_and_escapes_controls() {
+        let out = render_md(&[
+            AgentEvent::Delta("look \x1b[2J**now**".into()),
+            AgentEvent::ToolCall {
+                name: "t".into(),
+                arguments: "{}".into(),
+            },
+        ]);
+        assert!(out.ends_with('\n'));
+        assert!(!out.contains("\x1b[2J"), "{out:?}");
+        assert!(out.contains("\\u{1b}[2J"));
     }
 
     #[test]
