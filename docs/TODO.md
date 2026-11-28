@@ -8,7 +8,7 @@ milestone below carries the design decisions already made so they are not re-lit
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
 - **Status:** 0.1.0, alpha. Core loop, CLI, dashboard, sessions, streaming, cancellation,
   approvals, plugins, profiles, provider wire profiles all work and are tested.
-  466 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
+  532 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (public, Apache-2.0).
 - **Read next:** [docs/USER.md](USER.md) for how it behaves today,
   [docs/TECHNICAL.md](TECHNICAL.md) for how it is built, [docs/RIG-STUDY.md](RIG-STUDY.md)
@@ -26,7 +26,7 @@ surface (`975318d`). Details in `CHANGELOG.md`.
 | **M1** | `.env` + per-surface, per-profile config | **done** — `[user]` landed with M2 | M |
 | **M2** | Context files: `AGENT.md`, `USER.md`, `MEMORY.md` | **done** — the agent knows who it is talking to, and a repo can tell it how to work | L |
 | M3 | Tools schema, one source of truth | plugins, skills and docs all describe tools; needs one schema | M |
-| M4 | Skills (`SKILL.md`) | the big capability multiplier, and the reason for M2's memory | L |
+| **M4** | Skills (`SKILL.md`) | **done** — the big capability multiplier, and the reason for M2's memory; the `script` tool is M5's | L |
 | M5 | `scripts/` the agent writes | small, high value: a workflow becomes a file | S |
 | M6 | `install.sh`, versions, releases | so it can be installed and versioned by anyone, incl. Max | S |
 | **M16** | First run: `eclipse setup` | **done** — the door: no install should need a hand-edited TOML to start | M |
@@ -56,19 +56,18 @@ Recommended order is the table order. M10 can swap with M11 if a provider is fla
 M1 → M2 → M4 is the spine: config decides where the files live, M2 defines what goes into
 the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved.
 
-## Now — M1, M2, M9, M10, M11 and M16 landed; next is M3 → M4
+## Now — M1, M2, M3, M4, M9, M10, M11 and M16 landed; next is M12
 
-**State:** M1, M2, M9, M10, M11 and M16 are done. `.env`, precedence and redaction, `[cli]`,
+**State:** M1, M2, M3, M4, M9, M10, M11 and M16 are done. `.env`, precedence and redaction, `[cli]`,
 `[web]`, the hook surface and the context files are all in, and every one of them drives
-something real; 480 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
+something real; 532 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
 with M2, which is what it was waiting for.
 
 Next, in this order:
 
-1. **M4 — skills.** M3 landed: every tool now has one description, `eclipse tools list` shows
-   it and `eclipse tools schema` emits a document an external client can validate against. M4
-   turns a workflow into a file, and it needs that description to declare `requires = ["shell"]`
-   honestly.
+1. **M5 — `scripts/` the agent writes.** M4 left it a head start: skills already ship
+   `scripts/`, and `shell` takes a `cwd` inside a skill's directory, which is the stand-in the
+   `script` tool replaces.
    Then **M12** (routes, aux tasks, subagents), then **M18** (upgrade) — M17 (resume) is done —
    both small, both felt daily, and neither needs anything that is not already in place.
 2. **M9b — make the hooks reachable.** A `[hooks]` table naming shipped hooks
@@ -423,7 +422,9 @@ model picker either; when it gets one it should call the same `Agent::list_model
 
 ## M4 — Skills (`SKILL.md`)
 
-**Today:** nothing. The model has tools, no procedures.
+**State: done.** What landed, and what was decided, is under "M4 state" below the plan.
+
+**Today (before M4):** nothing. The model had tools, no procedures.
 
 **Wanted:** the Hermes/Pi skill format, loadable unmodified from a Hermes install, so the
 library Max already has is usable in Eclipse.
@@ -458,6 +459,79 @@ Done when: a copy of a real Hermes skill (e.g. `hermes-administration`) loads an
 without edits; a skill's `scripts/x.sh` runs through the `script` tool with the skill's
 directory as cwd; `eclipse skills list|view|validate`; frontmatter errors are reported, not
 ignored; tests for shadowing, index budget and a broken skill.
+
+## M4 state — what landed
+
+**State: done.**
+
+**What landed:**
+
+- `skills.rs`: a hand-written frontmatter parser (no YAML crate; the registry cache has none and
+  the build is offline), discovery across the four roots, shadowing by `name`, and the budgeted
+  index. Plain and quoted scalars, flow and block sequences, block scalars, trailing comments,
+  empty values, CRLF and a BOM are accepted. Unknown keys and nested blocks such as Hermes's
+  `metadata.hermes` are ignored. A verbatim Hermes skill
+  (`crates/eclipse-core/tests/fixtures/hermes-skill/SKILL.md`) loads with no edits.
+- Errors are reported, never ignored: missing `name`, an unterminated fence, an empty body,
+  invalid UTF-8, a `SKILL.md` that is a directory, a malformed value under a known key (the
+  line is named). A broken skill is listed as broken with the reason and is not in the prompt.
+- `[skills] index_budget_chars` (default 4000). The index is the last layer of the system
+  prompt, after `MEMORY.md`; `eclipse context show` prints it with chars and bytes per layer
+  and the drop notes.
+- `skill_view` (`allow`) and `skill_manage` (`ask`: `create`, `patch`, `write_file`), both in
+  `runtime::registry_for` so the CLI listing and the agent cannot disagree.
+- `eclipse skills list [--json] | view <name> | validate`; `validate` exits non-zero and names
+  each broken skill. The opening pane has a `skills` group by source.
+
+**Decisions worth keeping:**
+
+- **A broken skill never shadows a working one.** Otherwise a typo in a profile's copy would
+  hide the shared one without any sign in the prompt. The report still lists it and says so.
+- **The budget covers the whole injected text, preamble included**, and entries are dropped from
+  the end of the order workspace, profile, plugin, shared, then by name. The drop note names
+  every dropped skill. `index_budget_chars = 0` means no cap. The index is not counted against
+  `context_files_budget_chars`; it has its own number.
+- **The plan's "newest-usage-last" is not implemented.** Nothing records skill usage, and
+  inventing a counter for one ordering rule would be a second store. The order is by closeness
+  to the user instead, and the note says what went.
+- **No `dirs` or `enabled` in `[skills]`.** Nothing would read them. No `ECLIPSE_SKILLS_*`
+  environment override either: `[agent]`, `[user]` and the other sections have none, and
+  `apply_env` only handles provider keys.
+- **The prompt index is a snapshot taken when the agent is built; the tools rediscover on every
+  call.** A skill the agent creates is visible to `skill_view` at once and to the prompt on the
+  next run.
+- **`create` writes the profile's skills directory when a profile is active**, the shared one
+  otherwise, and refuses any existing name, broken or not. `patch` needs `old` to match
+  exactly once and refuses an edit that would leave `SKILL.md` unparseable or rename the skill.
+  `write_file` is limited to `references/`, `scripts/` and `templates/`, and will not write
+  through a symlink. Plugin skills are read-only.
+- **`requires` is informational.** It adds a note to the index line; nothing checks that the
+  named tools exist or are enabled.
+- Category folders (`skills/<category>/<name>/SKILL.md`, as Hermes lays them out) are walked to
+  depth 3; hidden directories are skipped.
+- `ToolSource::Skill(name)` stays **unused**. M3 added the variant for the listing, and M4 has
+  no honest user for it: a skill is a procedure for the model, not a tool provider, and
+  registering a fake tool per skill would only put noise in `eclipse tools list`.
+
+**The deviation from the plan, and why:** the plan's done-when says a skill's `scripts/x.sh`
+runs through the `script` tool with the skill's directory as cwd. There is no `script` tool;
+that is M5 and M4 does not build it. Instead the existing `shell` tool takes an optional
+`cwd`, accepted only when it resolves (symlinks followed) inside the workspace or inside the
+directory of a valid discovered skill. Anything else is refused, naming the path, where it
+resolved to and why. It is not a sandbox — the command can still `cd` elsewhere — it is what
+lets a skill's `bash scripts/backup.sh` behave as written. M5's `script` tool replaces this
+stand-in for scripts the agent writes.
+
+**Done when** (each a test by name; see the coverage map in `TECHNICAL.md`): a real Hermes
+skill loads unmodified; shadowing names the winner; the budget drops entries with a visible
+note; a broken skill is reported and kept out of the index; a linked file is readable and
+`../` is refused; `skill_manage create` refuses an existing name; `skills validate` exits
+non-zero.
+
+**Left for later, deliberately:** the `script` tool (M5); skill-provided tools and any use of
+`ToolSource::Skill`; usage-based dropping from the index; a `dirs` list for extra roots;
+editing plugin-shipped skills; enforcing `requires`; and showing a skill's `version` or `tags`
+anywhere but `skills view`.
 
 ## M5 — `scripts/`: workflows the agent writes
 
@@ -1003,7 +1077,7 @@ exactly once and is visible in the readout.
 ```sh
 cd /mnt/sandbox/projects/rust-agent
 git pull                              # repo: github.com/mmhorda/eclipse
-CARGO_NET_OFFLINE=1 ./verify.sh      # 480 tests, fmt + clippy, must be green
+CARGO_NET_OFFLINE=1 ./verify.sh      # 532 tests, fmt + clippy, must be green
 ./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why
 ```
 

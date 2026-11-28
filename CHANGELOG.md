@@ -8,6 +8,29 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Added
 
+- **Skills (`SKILL.md`).** A directory with a `SKILL.md` is a skill; the format is Hermes's,
+  and a real Hermes skill loads unmodified (nested `metadata` blocks are tolerated and
+  ignored). Discovered under `<config dir>/skills/`, the profile's `skills/`,
+  `<workspace>/.eclipse/skills/` and each loaded plugin's `skills/`; a later one shadows an
+  earlier one by name, and the report says which path won. The frontmatter parser is written
+  by hand, because there is no YAML crate and the build is offline.
+- **A skills index in the system prompt**, after `MEMORY.md`: name, description and a note when
+  the skill `requires` tools. `[skills] index_budget_chars` (default 4000) caps it; what does
+  not fit is dropped with a note that names it.
+- **Broken skills are reported, not ignored**: a missing `name`, an unterminated fence, an
+  empty body, invalid UTF-8 or a `SKILL.md` that is a directory shows up marked broken with
+  the reason, and stays out of the prompt.
+- **`skill_view`** (`allow`) loads a skill's body, or a linked file under `references/`,
+  `scripts/` or `templates/`; `../`, absolute paths and symlinks that leave the skill's
+  directory are refused. **`skill_manage`** (`ask`) creates a skill (never over an existing
+  one), patches `SKILL.md` or a supporting file, and writes supporting files.
+- **`eclipse skills list [--json]`, `eclipse skills view <name>` and `eclipse skills
+  validate`** (exits non-zero and names every broken skill).
+- The opening pane gains a `skills` group, by source.
+- **`shell` takes an optional `cwd`**, accepted only inside the workspace or inside a
+  discovered skill's directory, so a skill's `bash scripts/backup.sh` runs as it was written.
+  This stands in for M5's `script` tool, which is not built.
+
 - **Pick up where you left off.** `eclipse -c` reopens the most recently used session for the
   profile, and `-c run "…"` continues it for a single prompt. In the interface, `/resume` lists
   the recent sessions (age, size, id) with arrow keys and switches without a restart; `/new`
@@ -148,6 +171,11 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Changed
 
+- `eclipse context show` prints chars and bytes for every layer, the skills index, and the
+  notes about what was dropped.
+- `Context::for_config` takes the loaded plugins, because plugins can ship skills.
+- `ToolRegistry::from_config_with` takes the skill directories `shell` may use as a `cwd`;
+  `from_config` is unchanged and passes none.
 - The summary of trimmed turns now goes through an **auxiliary provider slot** rather than
   straight to the main provider. It defaults to the main one, so behaviour is unchanged; the
   slot is what M12 will point at a cheaper route.
