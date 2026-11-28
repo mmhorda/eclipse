@@ -46,6 +46,36 @@ pub trait Tool: Send + Sync {
         true
     }
     async fn call(&self, args: Value) -> Result<String, ToolError>;
+    /// [`call`](Self::call) for a tool that needs to know which run it is part of: who may be
+    /// asked, which session it belongs to, how many children the run has started. Almost no
+    /// tool does, so the default ignores the scope.
+    async fn call_scoped(&self, args: Value, _scope: &CallScope<'_>) -> Result<String, ToolError> {
+        self.call(args).await
+    }
+}
+
+/// What one run is, as far as a tool that starts children needs to know.
+#[derive(Default)]
+pub struct RunScope {
+    /// The session the run is writing to. A child session records it as its parent.
+    pub session: String,
+    /// The children this run has started so far.
+    pub children: crate::tools_delegate::ChildLedger,
+}
+
+impl RunScope {
+    pub fn new(session: &str) -> Self {
+        Self {
+            session: session.to_string(),
+            children: crate::tools_delegate::ChildLedger::default(),
+        }
+    }
+}
+
+/// The run a single tool call belongs to, and the approver that call's policy was put to.
+pub struct CallScope<'a> {
+    pub approver: &'a dyn Approver,
+    pub run: &'a RunScope,
 }
 
 /// Decides whether a tool with `Policy::Ask` may run.
@@ -433,6 +463,20 @@ impl ToolRegistry {
         approver: &dyn Approver,
         call_id: Option<&str>,
     ) -> ToolOutcome {
+        self.dispatch_scoped(name, raw_args, approver, call_id, &RunScope::default())
+            .await
+    }
+
+    /// [`dispatch_call`](Self::dispatch_call) for a call made by a run: `run` is that run's
+    /// scope, which a tool that starts children reads through [`Tool::call_scoped`].
+    pub async fn dispatch_scoped(
+        &self,
+        name: &str,
+        raw_args: &str,
+        approver: &dyn Approver,
+        call_id: Option<&str>,
+        run: &RunScope,
+    ) -> ToolOutcome {
         let Some(entry) = self.tools.get(name) else {
             return ToolOutcome::unusable(format!("unknown tool `{name}`"));
         };
@@ -468,7 +512,8 @@ impl ToolRegistry {
                 return ToolOutcome::err(format!("the user declined to run `{name}`"));
             }
         }
-        let outcome = match entry.tool.call(args.clone()).await {
+        let scope = CallScope { approver, run };
+        let outcome = match entry.tool.call_scoped(args.clone(), &scope).await {
             Ok(out) => ToolOutcome::ok(truncate(out, self.max_output_bytes)),
             Err(e) => ToolOutcome::err(truncate(e.to_string(), self.max_output_bytes)),
         };

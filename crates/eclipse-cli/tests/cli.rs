@@ -1909,6 +1909,7 @@ fn tools_list_shows_policy_provenance_and_whether_the_model_is_offered_a_tool() 
         "memory        allow   builtin",
         "skill_view    allow   builtin",
         "skill_manage  ask     builtin",
+        "delegate      ask     builtin",
     ] {
         assert!(listed.contains(row), "{row} missing from:\n{listed}");
     }
@@ -1919,7 +1920,7 @@ fn tools_list_shows_policy_provenance_and_whether_the_model_is_offered_a_tool() 
     );
     // Disabled is not the same as denied, and the listing says which.
     assert!(listed.contains("no (disabled)"), "{listed}");
-    assert!(listed.contains("8 offered to the model"), "{listed}");
+    assert!(listed.contains("9 offered to the model"), "{listed}");
 
     // --json is the same facts, machine-readable.
     let out = run(home.path(), &["tools", "list", "--json"]);
@@ -2739,9 +2740,11 @@ fn config_show_prints_the_aux_key_and_the_role_table() {
         "{shown}"
     );
     assert!(
-        !shown.contains("title") && !shown.contains("delegate"),
+        shown.contains("#   delegate \u{2192} local (no delegate route set)"),
         "{shown}"
     );
+    assert!(shown.contains("# delegate: (not set)"), "{shown}");
+    assert!(!shown.contains("title"), "{shown}");
 
     let text = std::fs::read_to_string(&cfg).unwrap();
     std::fs::write(
@@ -2831,11 +2834,54 @@ fn slash_status_names_the_aux_route_only_when_one_is_set() {
     };
     let with = status(true);
     assert!(
-        with.contains("aux") && with.contains("summary \u{2192} big"),
+        with.contains("roles") && with.contains("summary \u{2192} big"),
         "{with}"
     );
     let without = status(false);
     assert!(!without.contains("summary"), "{without}");
+}
+
+#[test]
+fn config_show_and_slash_status_say_where_delegate_goes_when_it_has_a_route() {
+    let home = tempfile::tempdir().unwrap();
+    let cfg = routes_config(home.path(), "http://127.0.0.1:9/v1");
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    std::fs::write(
+        &cfg,
+        text.replacen("fallback", "delegate = \"big\"\nfallback", 1),
+    )
+    .unwrap();
+    let shown = stdout(&eclipse_with(home.path(), &cfg, &[], &["config", "show"]));
+    assert!(shown.contains("# delegate: big"), "{shown}");
+    assert!(shown.contains("#   delegate \u{2192} big\n"), "{shown}");
+    assert!(
+        shown.contains("#   summary \u{2192} local (no aux route set)"),
+        "{shown}"
+    );
+
+    let mut child = Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .args(["--config", cfg.to_str().unwrap()])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"/status\n/exit\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    let status = stdout(&out);
+    assert!(
+        status.contains("roles") && status.contains("delegate \u{2192} big"),
+        "{status}"
+    );
+    assert!(!status.contains("summary"), "{status}");
 }
 
 /// A child session made the way `delegate` makes one, newer than everything else in the store.

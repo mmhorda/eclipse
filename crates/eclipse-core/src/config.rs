@@ -220,6 +220,11 @@ pub struct ProviderConfig {
     /// one is a config error. Unset means "the route this run is on".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub aux: Option<String>,
+    /// The route a `delegate` call's child agent runs on unless the call names one. Only
+    /// meaningful directly under `[provider]`; a route that carries one is a config error.
+    /// Unset means "the route this run is on".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub delegate: Option<String>,
     /// `[[provider.route]]`: named, complete provider configurations. Only meaningful
     /// directly under `[provider]`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -301,6 +306,7 @@ impl NamedRoute {
         config.route.clear();
         config.fallback = None;
         config.aux = None;
+        config.delegate = None;
         Self {
             name: name.to_string(),
             config,
@@ -348,6 +354,8 @@ pub struct Chain {
     pub source: ChainSource,
     /// The route `[provider] aux` names; `None` when unset, which means the first of `routes`.
     pub aux: Option<NamedRoute>,
+    /// The route `[provider] delegate` names; `None` when unset, which means the first of `routes`.
+    pub delegate: Option<NamedRoute>,
 }
 
 impl Chain {
@@ -355,6 +363,7 @@ impl Chain {
     pub fn roles(&self) -> Vec<crate::router::RoleRoute> {
         crate::router::role_table(
             self.aux.as_ref().map(|r| r.name.as_str()),
+            self.delegate.as_ref().map(|r| r.name.as_str()),
             self.routes.first().map_or("", |r| r.name.as_str()),
         )
     }
@@ -397,6 +406,7 @@ impl Default for ProviderConfig {
             extra_body: None,
             fallback: None,
             aux: None,
+            delegate: None,
             route: Vec::new(),
         }
     }
@@ -418,6 +428,7 @@ impl fmt::Debug for ProviderConfig {
             .field("context_summarize", &self.context_summarize)
             .field("fallback", &self.fallback)
             .field("aux", &self.aux)
+            .field("delegate", &self.delegate)
             .field("route", &self.route)
             .finish()
     }
@@ -468,6 +479,10 @@ pub struct ToolsConfig {
     /// script is arbitrary code, and one the agent wrote itself is no more trustworthy for it.
     /// A bare `{"list": true}` is a read of a directory the user owns and is not asked about.
     pub script: Policy,
+    /// The `delegate` tool, which hands a job to a child agent. `ask` by default: a child
+    /// spends tokens, possibly on a bigger model than the one you are talking to, and may run
+    /// tools of its own.
+    pub delegate: Policy,
     /// Timeout for `shell` and for `script`: they are the same kind of thing, a process the
     /// agent started, and one number keeps them honest with each other.
     pub shell_timeout_secs: u64,
@@ -498,6 +513,7 @@ impl Default for ToolsConfig {
             shell: Policy::Ask,
             fetch: Policy::Ask,
             script: Policy::Ask,
+            delegate: Policy::Ask,
             shell_timeout_secs: 30,
             shell_allowlist: Vec::new(),
             fetch_timeout_secs: 20,
@@ -923,10 +939,14 @@ impl Config {
                      route of that name; rename the route, or move its settings out of [provider]"
                 )));
             }
-            if r.config.fallback.is_some() || r.config.aux.is_some() || !r.config.route.is_empty() {
+            if r.config.fallback.is_some()
+                || r.config.aux.is_some()
+                || r.config.delegate.is_some()
+                || !r.config.route.is_empty()
+            {
                 return Err(Error::Config(format!(
-                    "route `{name}` has its own `fallback`, `aux` or `route`; those belong \
-                     directly under [provider], not inside a route"
+                    "route `{name}` has its own `fallback`, `aux`, `delegate` or `route`; those \
+                     belong directly under [provider], not inside a route"
                 )));
             }
             if r.config.base_url.trim().is_empty() {
@@ -980,6 +1000,22 @@ impl Config {
             if !self.declared_routes().iter().any(|r| &r.name == aux) {
                 return Err(Error::Config(format!(
                     "provider.aux names `{aux}`, which is not a route. Routes that exist: {}",
+                    self.route_names()
+                )));
+            }
+        }
+        if let Some(delegate) = &p.delegate {
+            if delegate.trim().is_empty() {
+                return Err(Error::Config(
+                    "provider.delegate is empty; name the route subagents run on, or remove \
+                     the key to use the route the run is on"
+                        .into(),
+                ));
+            }
+            if !self.declared_routes().iter().any(|r| &r.name == delegate) {
+                return Err(Error::Config(format!(
+                    "provider.delegate names `{delegate}`, which is not a route. Routes that \
+                     exist: {}",
                     self.route_names()
                 )));
             }
@@ -1057,10 +1093,15 @@ impl Config {
         if let Some(aux) = &aux {
             aux.require_endpoint(source)?;
         }
+        let delegate = self.provider.delegate.as_deref().and_then(find);
+        if let Some(delegate) = &delegate {
+            delegate.require_endpoint(source)?;
+        }
         Ok(Chain {
             routes,
             source,
             aux,
+            delegate,
         })
     }
 
@@ -1272,6 +1313,9 @@ fetch = "ask"
 # Runs a file from `<config dir>/scripts/` (the profile's own `scripts/` under a profile);
 # `write_file` may write there too. Listing the scripts is never asked about.
 script = "ask"
+# Hands a job to a child agent on a route (`[provider] delegate`, or the call's own `route`).
+# The child spends tokens and may run tools, so it is asked about like `shell`.
+delegate = "ask"
 # Timeout for `shell` and `script`.
 shell_timeout_secs = 30
 # When non-empty, `shell` runs only these programs, directly (no shell syntax).
@@ -2370,8 +2414,60 @@ model = \"cm\"
         assert_eq!(chain.aux.as_ref().map(|r| r.name.as_str()), Some("cheap"));
         assert_eq!(chain.aux.unwrap().config.model, "cm");
         let roles = parse(WITH_AUX).chain().unwrap().roles();
-        assert_eq!(roles.len(), 1, "only roles that exist get a row");
+        assert_eq!(roles.len(), 2, "only roles that exist get a row");
         assert_eq!(roles[0].to_string(), "summary \u{2192} cheap");
+        assert_eq!(
+            roles[1].to_string(),
+            "delegate \u{2192} default (no delegate route set)"
+        );
+    }
+
+    #[test]
+    fn delegate_names_a_route_and_the_role_table_says_so() {
+        let c = parse(&WITH_AUX.replace("aux = \"cheap\"", "delegate = \"cheap\""));
+        let chain = c.chain().unwrap();
+        assert_eq!(
+            chain.delegate.as_ref().map(|r| r.name.as_str()),
+            Some("cheap")
+        );
+        assert!(chain.aux.is_none());
+        let roles = chain.roles();
+        assert_eq!(
+            roles[0].to_string(),
+            "summary \u{2192} default (no aux route set)"
+        );
+        assert_eq!(roles[1].to_string(), "delegate \u{2192} cheap");
+    }
+
+    #[test]
+    fn an_unknown_empty_or_nested_delegate_route_is_refused_with_the_routes_that_exist() {
+        let e = refusal(&WITH_AUX.replace("aux = \"cheap\"", "delegate = \"ghost\""));
+        assert!(
+            e.contains("provider.delegate names `ghost`") && e.contains("default, cheap"),
+            "{e}"
+        );
+        let e = refusal(&WITH_AUX.replace("aux = \"cheap\"", "delegate = \"\""));
+        assert!(e.contains("provider.delegate is empty"), "{e}");
+        let e = refusal(
+            "[[provider.route]]\nname=\"r\"\nbase_url=\"u\"\nmodel=\"m\"\ndelegate=\"r\"\n\
+             [provider]\nfallback=[\"r\"]\n",
+        );
+        assert!(
+            e.contains("`r`") && e.contains("`delegate`") && e.contains("directly"),
+            "{e}"
+        );
+        let e = Config::from_toml_str("[provider]\ndelegate = 3\n").unwrap_err();
+        assert!(e.contains("delegate"), "{e}");
+    }
+
+    #[test]
+    fn the_delegate_tool_is_asked_about_by_default_and_the_policy_can_be_set_in_the_file() {
+        assert_eq!(Config::default().tools.delegate, Policy::Ask);
+        let cfg = Config::from_toml_str("[tools]\ndelegate = \"deny\"\n").unwrap();
+        assert_eq!(cfg.tools.delegate, Policy::Deny);
+        let starter = Config::from_toml_str(STARTER_CONFIG).unwrap();
+        assert_eq!(starter.tools.delegate, Policy::Ask);
+        assert!(Config::from_toml_str("[tools]\ndelegate = \"yolo\"\n").is_err());
     }
 
     #[test]

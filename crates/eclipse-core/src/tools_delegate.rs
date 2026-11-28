@@ -1,0 +1,1344 @@
+//! The `delegate` tool: hand one job to a child agent on a route of its own.
+//!
+//! A child is an [`Agent`], not a second loop. It has the provider of the route it was sent to,
+//! a session of its own that the parent never sees, a preamble that says what it is, a small
+//! iteration budget and the same tools as the parent minus this one. It runs to its final
+//! answer, and that text is the tool's result; what it cost is reported beside it, separately,
+//! so the parent's own usage line does not quietly absorb it.
+//!
+//! This is a cap, not a scheduler. A child cannot delegate (the tool is not in its registry), a
+//! run may start at most [`MAX_CHILDREN_PER_RUN`], and there is no queue, no background run and
+//! no write to the parent's session: the parent's transcript holds the call and the answer.
+//! A child that fails is a tool result with the reason, which the model reads like any other.
+
+use crate::config::NamedRoute;
+use crate::error::Error;
+use crate::provider::{ChatProvider, OpenAiProvider, ProviderProfile};
+use crate::router::RouteInfo;
+use crate::runtime::{Agent, AgentEvent};
+use crate::session::SessionStore;
+use crate::tools::{truncate, Approver, CallScope, Tool, ToolError, ToolRegistry};
+use async_trait::async_trait;
+use serde_json::{json, Value};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// The most children one run may start. A child is a request to a possibly bigger model that
+/// may run tools, so the bound is on spend, and four is room for a few independent jobs
+/// without leaving a model free to fan out on every turn.
+pub const MAX_CHILDREN_PER_RUN: usize = 4;
+
+/// The budget a child gets when the call names none. Each iteration is a request to a
+/// possibly big model; six is enough to look at a few things and answer, and short enough
+/// that a child that is wandering is stopped before it is expensive.
+pub const DEFAULT_CHILD_ITERATIONS: usize = 6;
+
+/// The most a call may ask for. A job that needs more is a job to split.
+pub const MAX_CHILD_ITERATIONS: usize = 20;
+
+/// How much of a prompt's first line the approval summary shows, in characters.
+const SUMMARY_PROMPT_CHARS: usize = 100;
+
+/// What the child is told it is. The parent's own system prompt, context files, skills and
+/// memory are deliberately not passed on: the child sees the job, not the conversation.
+const PREAMBLE: &str = "You are a subagent. Another agent handed you one job and will read \
+only your final message, so make that message the answer itself: no greeting, no recap of \
+what you did unless it matters, no questions back. You cannot ask the user anything and you \
+cannot delegate. Use the tools you have to do the job, and finish within your iteration \
+budget.";
+
+/// A route as a child needs it: a provider of its own and the per-agent settings that belong
+/// to that route.
+pub struct ChildRoute {
+    pub name: String,
+    pub provider: Arc<dyn ChatProvider>,
+    pub context_budget_tokens: usize,
+}
+
+/// Where children get their providers. A trait so the tool can be tested without a server and
+/// so it never holds the configuration itself.
+pub trait ChildProviders: Send + Sync {
+    /// The routes a call may name, in the order they are listed to the model.
+    fn routes(&self) -> Vec<RouteInfo>;
+    /// The route a call that names none goes to.
+    fn default_route(&self) -> String;
+    /// A provider for `route`, fresh for this child: a provider holds the usage of its last
+    /// request, so two children sharing one would read each other's cost.
+    fn provider(&self, route: &str) -> Result<ChildRoute, String>;
+}
+
+/// [`ChildProviders`] over the configuration's routes.
+pub struct ConfigRoutes {
+    routes: Vec<NamedRoute>,
+    profiles: Vec<ProviderProfile>,
+    /// `[provider] delegate`: the route a call with no `route` goes to.
+    delegate: Option<String>,
+    /// The route the parent's run is on, which a call with no `route` goes to when the config
+    /// names none.
+    selected: String,
+    /// `--model` / `/model`, shared with the agent: it changes the selected route's model.
+    model: Arc<Mutex<Option<String>>>,
+}
+
+impl ConfigRoutes {
+    pub fn new(
+        routes: Vec<NamedRoute>,
+        profiles: Vec<ProviderProfile>,
+        delegate: Option<String>,
+        selected: String,
+        model: Arc<Mutex<Option<String>>>,
+    ) -> Self {
+        Self {
+            routes,
+            profiles,
+            delegate,
+            selected,
+            model,
+        }
+    }
+}
+
+impl ChildProviders for ConfigRoutes {
+    fn routes(&self) -> Vec<RouteInfo> {
+        self.routes
+            .iter()
+            .map(|r| RouteInfo {
+                name: r.name.clone(),
+                model: r.config.model.clone(),
+                endpoint: r.config.base_url.clone(),
+            })
+            .collect()
+    }
+
+    fn default_route(&self) -> String {
+        self.delegate
+            .clone()
+            .unwrap_or_else(|| self.selected.clone())
+    }
+
+    fn provider(&self, route: &str) -> Result<ChildRoute, String> {
+        let named = self
+            .routes
+            .iter()
+            .find(|r| r.name == route)
+            .ok_or_else(|| format!("route `{route}` is not configured"))?;
+        let mut cfg = named.config.clone();
+        if route == self.selected {
+            if let Some(model) = self.model.lock().ok().and_then(|m| m.clone()) {
+                cfg.model = model;
+            }
+        }
+        if cfg.base_url.trim().is_empty() || cfg.model.trim().is_empty() {
+            return Err(format!("route `{route}` has no base_url or no model"));
+        }
+        let provider = OpenAiProvider::with_profiles(&cfg, &self.profiles)
+            .map_err(|e| format!("route `{route}`: {e}"))?;
+        Ok(ChildRoute {
+            name: route.to_string(),
+            provider: Arc::new(provider),
+            context_budget_tokens: cfg.context_budget_tokens,
+        })
+    }
+}
+
+/// What one child cost and how it ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildRun {
+    pub route: String,
+    /// The child's own session, which `eclipse sessions list` shows as a subagent's.
+    pub session_id: String,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    /// Requests the child made to its model.
+    pub iterations: usize,
+    pub failed: bool,
+}
+
+/// The children one run has started: how many (the cap), and what each cost (the readout).
+/// One per run, so two runs on one agent do not share a cap.
+#[derive(Default)]
+pub struct ChildLedger {
+    started: Mutex<usize>,
+    runs: Mutex<Vec<ChildRun>>,
+}
+
+impl ChildLedger {
+    /// Claim a place for one more child, or `None` when the run is at the cap. Claimed before
+    /// the child starts, so calls running at the same time cannot get past it together.
+    fn reserve(&self) -> Option<()> {
+        let mut started = self.started.lock().ok()?;
+        (*started < MAX_CHILDREN_PER_RUN).then(|| *started += 1)
+    }
+
+    fn record(&self, run: ChildRun) {
+        if let Ok(mut runs) = self.runs.lock() {
+            runs.push(run);
+        }
+    }
+
+    /// The children that have finished, in the order they finished.
+    pub fn runs(&self) -> Vec<ChildRun> {
+        self.runs.lock().map(|r| r.clone()).unwrap_or_default()
+    }
+}
+
+fn sum(values: impl Iterator<Item = Option<u64>>) -> Option<u64> {
+    values.flatten().reduce(|a, b| a.saturating_add(b))
+}
+
+fn count_tokens(n: Option<u64>) -> String {
+    n.map_or_else(|| "?".to_string(), |n| n.to_string())
+}
+
+fn usage_line(prompt: Option<u64>, completion: Option<u64>, iterations: usize) -> String {
+    let iterations = format!(
+        "{iterations} iteration{}",
+        if iterations == 1 { "" } else { "s" }
+    );
+    if prompt.is_none() && completion.is_none() {
+        return format!("child usage: tokens not reported by the server, {iterations}");
+    }
+    format!(
+        "child usage: {} prompt / {} completion tokens, {iterations}",
+        count_tokens(prompt),
+        count_tokens(completion)
+    )
+}
+
+/// The line a run that delegated prints beside its own usage, or `None` when nothing was
+/// delegated. The children's cost is summed here and nowhere else, so it is never merged into
+/// the parent's token count.
+pub fn describe_children(children: &[ChildRun]) -> Option<String> {
+    if children.is_empty() {
+        return None;
+    }
+    let routes: Vec<&str> = children.iter().map(|c| c.route.as_str()).collect();
+    let failed = children.iter().filter(|c| c.failed).count();
+    let usage = usage_line(
+        sum(children.iter().map(|c| c.prompt_tokens)),
+        sum(children.iter().map(|c| c.completion_tokens)),
+        children.iter().map(|c| c.iterations).sum(),
+    );
+    Some(format!(
+        "delegated: {} subagent{} ({}{}) \u{2014} {usage}",
+        children.len(),
+        if children.len() == 1 { "" } else { "s" },
+        routes.join(", "),
+        if failed == 0 {
+            String::new()
+        } else {
+            format!("; {failed} failed")
+        }
+    ))
+}
+
+/// Puts the route in front of a child's approval requests, so a prompt for a child's `shell`
+/// says whose it is. Approving `delegate` is not approving what the child then does.
+struct ChildApprover<'a> {
+    inner: &'a dyn Approver,
+    route: &'a str,
+}
+
+#[async_trait]
+impl Approver for ChildApprover<'_> {
+    async fn approve(&self, tool: &str, summary: &str) -> bool {
+        self.inner
+            .approve(tool, &format!("[subagent on {}] {summary}", self.route))
+            .await
+    }
+}
+
+/// What a child is built with that does not depend on the call.
+pub struct DelegateSettings {
+    pub max_output_bytes: usize,
+    pub max_malformed_calls: usize,
+    pub tool_concurrency: usize,
+    pub lock_wait: Duration,
+}
+
+pub struct DelegateTool {
+    providers: Arc<dyn ChildProviders>,
+    /// The registry every child gets: the parent's, built the same way, without this tool.
+    tools: Arc<ToolRegistry>,
+    store: SessionStore,
+    settings: DelegateSettings,
+    description: String,
+}
+
+impl DelegateTool {
+    pub fn new(
+        providers: Arc<dyn ChildProviders>,
+        tools: Arc<ToolRegistry>,
+        store: SessionStore,
+        settings: DelegateSettings,
+    ) -> Self {
+        let routes = providers.routes();
+        let listed: Vec<String> = routes
+            .iter()
+            .map(|r| format!("`{}` ({})", r.name, r.model))
+            .collect();
+        let description = format!(
+            "Hand one self-contained job to a subagent and get its final answer back as this \
+             tool's result. The subagent sees only `prompt` (and `system`), not this \
+             conversation, so put everything it needs in the prompt. It has the same tools as \
+             you except `delegate`, a small iteration budget (default {DEFAULT_CHILD_ITERATIONS}, \
+             at most {MAX_CHILD_ITERATIONS}), and a run may start at most \
+             {MAX_CHILDREN_PER_RUN} of them. Worth it for a large, separable job that can be \
+             stated completely, or one that suits a different model; not for a lookup you can do \
+             yourself. `route` picks the model: {}. Default: `{}`.",
+            if listed.is_empty() {
+                "none configured".to_string()
+            } else {
+                listed.join(", ")
+            },
+            providers.default_route(),
+        );
+        Self {
+            providers,
+            tools,
+            store,
+            settings,
+            description,
+        }
+    }
+
+    /// The tools a child gets, for `eclipse tools list` and for tests that say it cannot
+    /// delegate.
+    pub fn child_tool_names(&self) -> Vec<String> {
+        self.tools.advertised_names()
+    }
+
+    fn known_routes(&self) -> String {
+        let names: Vec<String> = self
+            .providers
+            .routes()
+            .into_iter()
+            .map(|r| r.name)
+            .collect();
+        if names.is_empty() {
+            "none".to_string()
+        } else {
+            names.join(", ")
+        }
+    }
+
+    /// The route a call goes to: the one it names, else the configured default.
+    fn resolve_route(&self, args: &Value) -> Result<String, ToolError> {
+        match args.get("route") {
+            None | Some(Value::Null) => Ok(self.providers.default_route()),
+            Some(Value::String(name)) => {
+                let known = self.providers.routes();
+                if known.iter().any(|r| &r.name == name) {
+                    Ok(name.clone())
+                } else {
+                    Err(ToolError::Failed(format!(
+                        "unknown route `{name}`. Routes that exist: {}",
+                        self.known_routes()
+                    )))
+                }
+            }
+            Some(_) => Err(ToolError::InvalidArgs("`route` must be a string".into())),
+        }
+    }
+}
+
+fn optional_string<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s)),
+        Some(_) => Err(ToolError::InvalidArgs(format!("`{key}` must be a string"))),
+    }
+}
+
+fn budget_arg(args: &Value) -> Result<usize, ToolError> {
+    match args.get("max_iterations") {
+        None | Some(Value::Null) => Ok(DEFAULT_CHILD_ITERATIONS),
+        Some(v) => match v.as_u64() {
+            Some(n) if (1..=MAX_CHILD_ITERATIONS as u64).contains(&n) => Ok(n as usize),
+            _ => Err(ToolError::InvalidArgs(format!(
+                "`max_iterations` must be a whole number from 1 to {MAX_CHILD_ITERATIONS}"
+            ))),
+        },
+    }
+}
+
+/// The first line of a prompt for a one-line summary: control characters removed and cut to
+/// [`SUMMARY_PROMPT_CHARS`]; with how many further lines there are.
+fn first_line(prompt: &str) -> (String, usize) {
+    let mut lines = prompt.trim().lines();
+    let first: String = lines
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let mut chars = first.chars();
+    let mut out: String = chars.by_ref().take(SUMMARY_PROMPT_CHARS).collect();
+    if chars.next().is_some() {
+        out.push_str("...");
+    }
+    (out, lines.count())
+}
+
+#[async_trait]
+impl Tool for DelegateTool {
+    fn name(&self) -> &str {
+        "delegate"
+    }
+
+    fn description(&self) -> &str {
+        &self.description
+    }
+
+    fn parameters(&self) -> Value {
+        json!({
+            "type": "object",
+            "properties": {
+                "prompt": {
+                    "type": "string",
+                    "description": "The whole job, stated so it makes sense with no other context."
+                },
+                "route": {
+                    "type": "string",
+                    "description": "Which route (model) the subagent runs on. Unset: the \
+                                    configured delegate route, else the route this run is on."
+                },
+                "system": {
+                    "type": "string",
+                    "description": "Extra instructions for the subagent, added to its preamble."
+                },
+                "max_iterations": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_CHILD_ITERATIONS,
+                    "description": format!(
+                        "How many model requests the subagent may make (default {DEFAULT_CHILD_ITERATIONS})."
+                    )
+                }
+            },
+            "required": ["prompt"]
+        })
+    }
+
+    /// The route, the prompt's first line and the budget: enough to decide on. Written to
+    /// survive arguments of the wrong type, because it runs before they are checked.
+    fn describe_call(&self, args: &Value) -> String {
+        let route = match args.get("route") {
+            None | Some(Value::Null) => self.providers.default_route(),
+            Some(Value::String(s)) => s.clone(),
+            Some(_) => "(invalid route)".to_string(),
+        };
+        let prompt = args.get("prompt").and_then(Value::as_str).unwrap_or("");
+        let budget = match budget_arg(args) {
+            Ok(n) => n.to_string(),
+            Err(_) => "(invalid)".to_string(),
+        };
+        let custom = match args.get("system") {
+            Some(Value::String(s)) if !s.trim().is_empty() => ", with its own system prompt",
+            _ => "",
+        };
+        let (line, more) = first_line(prompt);
+        let more = match more {
+            0 => String::new(),
+            1 => " (+1 more line)".to_string(),
+            n => format!(" (+{n} more lines)"),
+        };
+        format!(
+            "delegate to a subagent on route `{route}`: \"{line}\"{more} \
+             (up to {budget} iterations{custom})"
+        )
+    }
+
+    async fn call(&self, _args: Value) -> Result<String, ToolError> {
+        Err(ToolError::Failed(
+            "`delegate` only runs inside an agent run".into(),
+        ))
+    }
+
+    async fn call_scoped(&self, args: Value, scope: &CallScope<'_>) -> Result<String, ToolError> {
+        let prompt = crate::tools::str_arg(&args, "prompt")?;
+        if prompt.trim().is_empty() {
+            return Err(ToolError::InvalidArgs("`prompt` is empty".into()));
+        }
+        let system = optional_string(&args, "system")?;
+        let budget = budget_arg(&args)?;
+        let route_name = self.resolve_route(&args)?;
+
+        if scope.run.children.reserve().is_none() {
+            return Err(ToolError::Failed(format!(
+                "this run has already started {MAX_CHILDREN_PER_RUN} subagents, which is the \
+                 most one run may start. Do the remaining work yourself, or put it in one \
+                 prompt to a subagent you already have the answer from."
+            )));
+        }
+
+        let child_id = self.store.new_id();
+        let mut preamble = PREAMBLE.to_string();
+        if let Some(extra) = system.filter(|s| !s.trim().is_empty()) {
+            preamble.push_str("\n\n");
+            preamble.push_str(extra.trim());
+        }
+
+        let finish = |usage: &Usage, failed: bool| {
+            scope.run.children.record(ChildRun {
+                route: route_name.clone(),
+                session_id: child_id.clone(),
+                prompt_tokens: usage.prompt,
+                completion_tokens: usage.completion,
+                iterations: usage.iterations,
+                failed,
+            });
+        };
+        let route = match self.providers.provider(&route_name) {
+            Ok(route) => route,
+            Err(reason) => {
+                finish(&Usage::default(), true);
+                return Err(ToolError::Failed(format!(
+                    "the subagent could not start: {reason}"
+                )));
+            }
+        };
+        if let Err(e) = self
+            .store
+            .begin_subagent(&child_id, &scope.run.session, &route.name)
+        {
+            finish(&Usage::default(), true);
+            return Err(ToolError::Failed(format!(
+                "the subagent could not start: {e}"
+            )));
+        }
+
+        let child = Agent::new(
+            route.provider,
+            Arc::clone(&self.tools),
+            self.store.clone(),
+            preamble,
+            budget,
+        )
+        .with_context_budget(route.context_budget_tokens)
+        .with_max_malformed_calls(self.settings.max_malformed_calls)
+        .with_tool_concurrency(self.settings.tool_concurrency)
+        .with_lock_wait(self.settings.lock_wait);
+
+        let usage = Mutex::new(Usage::default());
+        let approver = ChildApprover {
+            inner: scope.approver,
+            route: &route.name,
+        };
+        let outcome = child
+            .run(Some(&child_id), prompt, &approver, &|event| {
+                if let AgentEvent::TurnStats { usage: turn, .. } = event {
+                    if let Ok(mut total) = usage.lock() {
+                        total.add(&turn);
+                    }
+                }
+            })
+            .await;
+        let usage = usage.into_inner().unwrap_or_default();
+        let footer = usage_line(usage.prompt, usage.completion, usage.iterations);
+
+        let reason = match outcome {
+            Ok(run) if !run.reply.trim().is_empty() => {
+                finish(&usage, false);
+                // The answer is cut to leave room for the footer, which must survive.
+                let note = "\n[output truncated]".len();
+                let room = self
+                    .settings
+                    .max_output_bytes
+                    .saturating_sub(footer.len() + 2 + note);
+                return Ok(format!("{}\n\n{footer}", truncate(run.reply, room)));
+            }
+            Ok(_) => "it finished without any text to return".to_string(),
+            Err(Error::MaxIterations(n)) => format!(
+                "it used all {n} of its iterations without a final answer; raise \
+                 `max_iterations` or split the job"
+            ),
+            Err(e) => e.to_string(),
+        };
+        finish(&usage, true);
+        Err(ToolError::Failed(format!(
+            "the subagent on route `{}` failed: {reason}\n\n{footer}",
+            route.name
+        )))
+    }
+}
+
+#[derive(Default)]
+struct Usage {
+    prompt: Option<u64>,
+    completion: Option<u64>,
+    iterations: usize,
+}
+
+impl Usage {
+    fn add(&mut self, turn: &crate::usage::TurnUsage) {
+        self.iterations += 1;
+        self.prompt = sum([self.prompt, turn.prompt_tokens].into_iter());
+        self.completion = sum([self.completion, turn.completion_tokens].into_iter());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{Policy, ToolsConfig};
+    use crate::message::Message;
+    use crate::message::{FunctionCall, ToolCall};
+    use crate::tools::{AllowAll, DenyAll, ToolSpec};
+    use crate::usage::TurnUsage;
+
+    /// Answers from a script and keeps what it was sent, and what tools it was offered.
+    struct Recording {
+        replies: Mutex<Vec<crate::error::Result<Message>>>,
+        seen: Mutex<Vec<Vec<Message>>>,
+        offered: Mutex<Vec<Vec<String>>>,
+        usage: Mutex<Option<TurnUsage>>,
+        reported: Option<(u64, u64)>,
+    }
+
+    impl Recording {
+        fn new(
+            mut replies: Vec<crate::error::Result<Message>>,
+            reported: Option<(u64, u64)>,
+        ) -> Arc<Self> {
+            replies.reverse();
+            Arc::new(Self {
+                replies: Mutex::new(replies),
+                seen: Mutex::default(),
+                offered: Mutex::default(),
+                usage: Mutex::default(),
+                reported,
+            })
+        }
+        fn texts(&self) -> Vec<String> {
+            self.seen
+                .lock()
+                .unwrap()
+                .iter()
+                .flatten()
+                .filter_map(|m| m.content.clone())
+                .collect()
+        }
+    }
+
+    #[async_trait]
+    impl ChatProvider for Recording {
+        async fn chat(&self, messages: &[Message], tools: &[ToolSpec]) -> crate::Result<Message> {
+            self.seen.lock().unwrap().push(messages.to_vec());
+            self.offered
+                .lock()
+                .unwrap()
+                .push(tools.iter().map(|t| t.function.name.clone()).collect());
+            *self.usage.lock().unwrap() = self.reported.map(|(p, c)| TurnUsage {
+                prompt_tokens: Some(p),
+                completion_tokens: Some(c),
+                ..TurnUsage::default()
+            });
+            self.replies
+                .lock()
+                .unwrap()
+                .pop()
+                .unwrap_or_else(|| Err(Error::Provider("script exhausted".into())))
+        }
+        fn take_usage(&self) -> Option<TurnUsage> {
+            self.usage.lock().unwrap().take()
+        }
+    }
+
+    struct Fixed {
+        routes: Vec<(String, Arc<Recording>)>,
+        default: String,
+    }
+
+    impl ChildProviders for Fixed {
+        fn routes(&self) -> Vec<RouteInfo> {
+            self.routes
+                .iter()
+                .map(|(n, _)| RouteInfo {
+                    name: n.clone(),
+                    model: format!("{n}-model"),
+                    endpoint: String::new(),
+                })
+                .collect()
+        }
+        fn default_route(&self) -> String {
+            self.default.clone()
+        }
+        fn provider(&self, route: &str) -> Result<ChildRoute, String> {
+            let (name, provider) = self
+                .routes
+                .iter()
+                .find(|(n, _)| n == route)
+                .ok_or("no such route")?;
+            Ok(ChildRoute {
+                name: name.clone(),
+                provider: provider.clone(),
+                context_budget_tokens: 0,
+            })
+        }
+    }
+
+    fn tool_with(
+        routes: Vec<(&str, Arc<Recording>)>,
+        default: &str,
+        dir: &std::path::Path,
+    ) -> DelegateTool {
+        let providers = Fixed {
+            routes: routes
+                .into_iter()
+                .map(|(n, p)| (n.to_string(), p))
+                .collect(),
+            default: default.to_string(),
+        };
+        let tools = ToolRegistry::from_config(&ToolsConfig::default(), dir.to_path_buf());
+        DelegateTool::new(
+            Arc::new(providers),
+            Arc::new(tools),
+            SessionStore::new(dir.join("sessions")),
+            DelegateSettings {
+                max_output_bytes: 4096,
+                max_malformed_calls: 3,
+                tool_concurrency: 1,
+                lock_wait: Duration::from_secs(1),
+            },
+        )
+    }
+
+    /// Runs `args` as the model of a parent run on session `parent` would.
+    async fn call(
+        tool: &DelegateTool,
+        run: &crate::tools::RunScope,
+        approver: &dyn Approver,
+        args: Value,
+    ) -> Result<String, ToolError> {
+        tool.call_scoped(args, &CallScope { approver, run }).await
+    }
+
+    fn assistant_calling(tool: &str, args: &str) -> Message {
+        Message::assistant_tool_calls(
+            None,
+            vec![ToolCall {
+                id: "c1".into(),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: tool.into(),
+                    arguments: args.into(),
+                },
+            }],
+        )
+    }
+
+    #[tokio::test]
+    async fn the_childs_final_text_is_the_tool_result_with_its_own_usage_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = Recording::new(vec![Ok(Message::assistant("the answer"))], Some((120, 7)));
+        let tool = tool_with(vec![("big", big.clone())], "big", dir.path());
+        let run = crate::tools::RunScope::new("parent1");
+        let out = call(&tool, &run, &DenyAll, json!({"prompt": "work it out"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            "the answer\n\nchild usage: 120 prompt / 7 completion tokens, 1 iteration"
+        );
+        let children = run.children.runs();
+        assert_eq!(children.len(), 1);
+        assert_eq!(children[0].route, "big");
+        assert_eq!(
+            (children[0].prompt_tokens, children[0].completion_tokens),
+            (Some(120), Some(7))
+        );
+        assert!(!children[0].failed);
+        // The child's own session holds its prompt and its answer, and says whose it is.
+        let child = tool.store.load(&children[0].session_id).unwrap();
+        assert_eq!(child.len(), 2);
+        assert_eq!(child[0].content.as_deref(), Some("work it out"));
+        let listed = tool.store.list().unwrap();
+        let info = listed
+            .iter()
+            .find(|s| s.id == children[0].session_id)
+            .unwrap();
+        let origin = info.subagent().unwrap();
+        assert_eq!((origin.parent, origin.route), ("parent1", "big"));
+    }
+
+    #[tokio::test]
+    async fn a_subagents_answer_arrives_as_a_tool_result_with_its_own_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let child = Recording::new(vec![Ok(Message::assistant("CHILD ANSWER"))], Some((120, 7)));
+        let tool = tool_with(vec![("big", child.clone())], "big", dir.path());
+        let mut registry = ToolRegistry::new(4096);
+        registry.register(Arc::new(tool), Policy::Ask);
+        let parent_provider = Recording::new(
+            vec![
+                Ok(assistant_calling(
+                    "delegate",
+                    r#"{"prompt":"find the thing","route":"big"}"#,
+                )),
+                Ok(Message::assistant("PARENT FINAL")),
+            ],
+            Some((1000, 50)),
+        );
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let agent = Agent::new(
+            parent_provider.clone(),
+            Arc::new(registry),
+            store.clone(),
+            "parent system".into(),
+            5,
+        );
+        let events = Mutex::new(Vec::new());
+        let run = agent
+            .run(None, "PARENT USER PROMPT", &AllowAll, &|e| {
+                events.lock().unwrap().push(e)
+            })
+            .await
+            .unwrap();
+        let events = events.into_inner().unwrap();
+
+        // The child's final text is the tool result, with its usage beside it.
+        let want = "CHILD ANSWER\n\nchild usage: 120 prompt / 7 completion tokens, 1 iteration";
+        let result = events
+            .iter()
+            .find_map(|e| match e {
+                AgentEvent::ToolResult {
+                    name,
+                    output,
+                    is_error,
+                } if name == "delegate" => Some((output.clone(), *is_error)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(result, (want.to_string(), false));
+        assert_eq!(run.reply, "PARENT FINAL");
+
+        // The usage is separate: the parent's own requests add up to the parent's numbers,
+        // and the child's 120/7 are in `children`, in neither of them.
+        let parent_prompt: u64 = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::TurnStats { usage, .. } => usage.prompt_tokens,
+                _ => None,
+            })
+            .sum();
+        assert_eq!(parent_prompt, 2000);
+        assert_eq!(run.children.len(), 1);
+        assert_eq!(
+            (
+                run.children[0].route.as_str(),
+                run.children[0].prompt_tokens,
+                run.children[0].completion_tokens,
+                run.children[0].iterations,
+            ),
+            ("big", Some(120), Some(7), 1)
+        );
+
+        // The parent's session holds the call and the answer, and nothing of the child.
+        let parent = store.load(&run.session_id).unwrap();
+        let roles: Vec<_> = parent.iter().map(|m| m.role).collect();
+        assert_eq!(parent.len(), 4, "{roles:?}");
+        let parent_text: String = parent
+            .iter()
+            .map(|m| m.content.clone().unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(parent_text.contains(want), "{parent_text}");
+        assert!(!parent_text.contains("You are a subagent"), "{parent_text}");
+        // ...and the child never saw the parent's conversation.
+        assert!(!child.texts().iter().any(|t| t.contains("PARENT")));
+        assert!(child.texts().iter().any(|t| t == "find the thing"));
+        // The child's session is its own row, marked as a child of this one.
+        let child_row = store
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == run.children[0].session_id)
+            .unwrap();
+        assert_ne!(child_row.id, run.session_id);
+        assert_eq!(child_row.subagent().unwrap().parent, run.session_id);
+    }
+
+    /// A parent whose registry holds `tool`, asking `calls` of its own in the first turn.
+    fn parent_calling(
+        tool: DelegateTool,
+        dir: &std::path::Path,
+        calls: Vec<Message>,
+        concurrency: usize,
+    ) -> (Agent, Arc<Recording>) {
+        let mut registry = ToolRegistry::new(4096);
+        registry.register(Arc::new(tool), Policy::Ask);
+        let mut replies = calls;
+        replies.push(Message::assistant("PARENT FINAL"));
+        let provider = Recording::new(replies.into_iter().map(Ok).collect(), None);
+        let agent = Agent::new(
+            provider.clone(),
+            Arc::new(registry),
+            SessionStore::new(dir.join("sessions")),
+            "parent".into(),
+            5,
+        )
+        .with_tool_concurrency(concurrency);
+        (agent, provider)
+    }
+
+    #[tokio::test]
+    async fn a_child_that_fails_is_a_tool_result_and_the_parent_run_carries_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let broken = Recording::new(vec![Err(Error::Provider("HTTP 503".into()))], None);
+        let tool = tool_with(vec![("big", broken)], "big", dir.path());
+        let (agent, parent) = parent_calling(
+            tool,
+            dir.path(),
+            vec![assistant_calling("delegate", r#"{"prompt":"x"}"#)],
+            1,
+        );
+        let events = Mutex::new(Vec::new());
+        let run = agent
+            .run(None, "go", &AllowAll, &|e| events.lock().unwrap().push(e))
+            .await
+            .expect("the parent run does not fail with its child");
+        assert_eq!(run.reply, "PARENT FINAL");
+        let result = events
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .find_map(|e| match e {
+                AgentEvent::ToolResult {
+                    output, is_error, ..
+                } => Some((output, is_error)),
+                _ => None,
+            })
+            .unwrap();
+        assert!(result.1, "a failed child is an error result");
+        assert!(
+            result.0.contains("failed") && result.0.contains("HTTP 503"),
+            "{}",
+            result.0
+        );
+        assert!(
+            parent.texts().iter().any(|t| t.contains("HTTP 503")),
+            "the model read the reason"
+        );
+        assert!(run.children[0].failed);
+    }
+
+    #[tokio::test]
+    async fn a_parent_that_asks_for_more_children_than_the_cap_in_one_turn_gets_the_cap_not_a_fifth(
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let big = Recording::new(
+            (0..MAX_CHILDREN_PER_RUN)
+                .map(|_| Ok(Message::assistant("ok")))
+                .collect(),
+            None,
+        );
+        let tool = tool_with(vec![("big", big.clone())], "big", dir.path());
+        let many = Message::assistant_tool_calls(
+            None,
+            (0..MAX_CHILDREN_PER_RUN + 1)
+                .map(|i| ToolCall {
+                    id: format!("c{i}"),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "delegate".into(),
+                        arguments: r#"{"prompt":"x"}"#.into(),
+                    },
+                })
+                .collect(),
+        );
+        // Concurrent calls must not get past the cap together.
+        let (agent, _) = parent_calling(tool, dir.path(), vec![many], MAX_CHILDREN_PER_RUN + 1);
+        let events = Mutex::new(Vec::new());
+        let run = agent
+            .run(None, "go", &AllowAll, &|e| events.lock().unwrap().push(e))
+            .await
+            .unwrap();
+        let results: Vec<bool> = events
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .filter_map(|e| match e {
+                AgentEvent::ToolResult { is_error, .. } => Some(is_error),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(results.iter().filter(|e| **e).count(), 1, "{results:?}");
+        assert_eq!(run.children.len(), MAX_CHILDREN_PER_RUN);
+        assert_eq!(big.seen.lock().unwrap().len(), MAX_CHILDREN_PER_RUN);
+    }
+
+    #[tokio::test]
+    async fn a_child_is_told_what_it_is_and_given_only_the_job_and_the_callers_instructions() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = Recording::new(vec![Ok(Message::assistant("ok"))], None);
+        let tool = tool_with(vec![("big", big.clone())], "big", dir.path());
+        let run = crate::tools::RunScope::new("p");
+        call(
+            &tool,
+            &run,
+            &DenyAll,
+            json!({"prompt": "JOB", "system": "ANSWER IN FRENCH"}),
+        )
+        .await
+        .unwrap();
+        let sent = big.seen.lock().unwrap()[0].clone();
+        let system = sent[0].content.clone().unwrap();
+        assert!(system.contains("You are a subagent"), "{system}");
+        assert!(system.ends_with("ANSWER IN FRENCH"), "{system}");
+        assert_eq!(
+            sent.len(),
+            2,
+            "the preamble and the prompt, nothing of the parent"
+        );
+        assert_eq!(sent[1].content.as_deref(), Some("JOB"));
+    }
+
+    #[tokio::test]
+    async fn a_child_that_reports_no_usage_says_so_instead_of_counting_zero() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = Recording::new(vec![Ok(Message::assistant("ok"))], None);
+        let tool = tool_with(vec![("big", big)], "big", dir.path());
+        let out = call(
+            &tool,
+            &crate::tools::RunScope::new("p"),
+            &DenyAll,
+            json!({"prompt": "x"}),
+        )
+        .await
+        .unwrap();
+        assert!(
+            out.ends_with("child usage: tokens not reported by the server, 1 iteration"),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unknown_route_is_a_tool_error_listing_the_routes_that_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = tool_with(
+            vec![
+                ("big", Recording::new(vec![], None)),
+                ("local", Recording::new(vec![], None)),
+            ],
+            "big",
+            dir.path(),
+        );
+        let run = crate::tools::RunScope::new("p");
+        let e = call(
+            &tool,
+            &run,
+            &DenyAll,
+            json!({"prompt": "x", "route": "ghost"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(e, ToolError::Failed(_)), "{e:?}");
+        let text = e.to_string();
+        assert!(
+            text.contains("unknown route `ghost`") && text.contains("big, local"),
+            "{text}"
+        );
+        assert!(
+            run.children.runs().is_empty(),
+            "a refused call spends no place"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_n_plus_first_child_is_refused_with_a_reason_the_model_can_act_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let replies = (0..MAX_CHILDREN_PER_RUN + 1)
+            .map(|_| Ok(Message::assistant("ok")))
+            .collect();
+        let tool = tool_with(
+            vec![("big", Recording::new(replies, None))],
+            "big",
+            dir.path(),
+        );
+        let run = crate::tools::RunScope::new("p");
+        for _ in 0..MAX_CHILDREN_PER_RUN {
+            call(&tool, &run, &DenyAll, json!({"prompt": "x"}))
+                .await
+                .unwrap();
+        }
+        let e = call(&tool, &run, &DenyAll, json!({"prompt": "x"}))
+            .await
+            .unwrap_err();
+        let text = e.to_string();
+        assert!(
+            text.contains(&format!("already started {MAX_CHILDREN_PER_RUN} subagents"))
+                && text.contains("yourself"),
+            "{text}"
+        );
+        assert_eq!(run.children.runs().len(), MAX_CHILDREN_PER_RUN);
+        // Another run has a cap of its own.
+        call(
+            &tool,
+            &crate::tools::RunScope::new("other"),
+            &DenyAll,
+            json!({"prompt": "x"}),
+        )
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_child_that_fails_comes_back_as_an_error_with_the_reason_and_its_cost() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = Recording::new(
+            vec![
+                Ok(assistant_calling("read_file", r#"{"path":"nope"}"#)),
+                Ok(assistant_calling("read_file", r#"{"path":"nope"}"#)),
+            ],
+            Some((10, 1)),
+        );
+        let tool = tool_with(vec![("big", big)], "big", dir.path());
+        let run = crate::tools::RunScope::new("p");
+        let e = call(
+            &tool,
+            &run,
+            &DenyAll,
+            json!({"prompt": "x", "max_iterations": 2}),
+        )
+        .await
+        .unwrap_err();
+        let text = e.to_string();
+        assert!(
+            text.contains("failed")
+                && text.contains("used all 2 of its iterations")
+                && text.ends_with("child usage: 20 prompt / 2 completion tokens, 2 iterations"),
+            "{text}"
+        );
+        assert!(run.children.runs()[0].failed);
+
+        let broken = Recording::new(vec![Err(Error::Provider("HTTP 500".into()))], None);
+        let tool = tool_with(vec![("big", broken)], "big", dir.path());
+        let e = call(
+            &tool,
+            &crate::tools::RunScope::new("p"),
+            &DenyAll,
+            json!({"prompt": "x"}),
+        )
+        .await
+        .unwrap_err();
+        assert!(e.to_string().contains("HTTP 500"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_child_is_offered_the_parents_tools_but_not_delegate() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = Recording::new(vec![Ok(Message::assistant("ok"))], None);
+        let tool = tool_with(vec![("big", big.clone())], "big", dir.path());
+        call(
+            &tool,
+            &crate::tools::RunScope::new("p"),
+            &DenyAll,
+            json!({"prompt": "x"}),
+        )
+        .await
+        .unwrap();
+        let offered = big.offered.lock().unwrap()[0].clone();
+        assert!(offered.contains(&"read_file".to_string()), "{offered:?}");
+        assert!(!offered.contains(&"delegate".to_string()), "{offered:?}");
+        assert!(!tool.child_tool_names().contains(&"delegate".to_string()));
+    }
+
+    #[derive(Default)]
+    struct Recorder(Mutex<Vec<(String, String)>>);
+
+    #[async_trait]
+    impl Approver for Recorder {
+        async fn approve(&self, tool: &str, summary: &str) -> bool {
+            self.0
+                .lock()
+                .unwrap()
+                .push((tool.to_string(), summary.to_string()));
+            false
+        }
+    }
+
+    #[tokio::test]
+    async fn a_childs_own_approvals_reach_the_same_approver_marked_as_the_childs() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = Recording::new(
+            vec![
+                Ok(assistant_calling("shell", r#"{"command":"echo hi"}"#)),
+                Ok(Message::assistant("it was declined")),
+            ],
+            None,
+        );
+        let tool = tool_with(vec![("big", big.clone())], "big", dir.path());
+        let approver = Recorder::default();
+        let out = call(
+            &tool,
+            &crate::tools::RunScope::new("p"),
+            &approver,
+            json!({"prompt": "x"}),
+        )
+        .await
+        .unwrap();
+        assert!(out.starts_with("it was declined"), "{out}");
+        let asked = approver.0.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        assert_eq!(asked[0].0, "shell");
+        assert!(
+            asked[0].1.starts_with("[subagent on big] "),
+            "{}",
+            asked[0].1
+        );
+        assert!(
+            big.texts().iter().any(|t| t.contains("declined")),
+            "the child read the refusal as a tool result"
+        );
+    }
+
+    #[tokio::test]
+    async fn wrong_typed_arguments_are_invalid_args_naming_the_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = tool_with(
+            vec![("big", Recording::new(vec![], None))],
+            "big",
+            dir.path(),
+        );
+        let run = crate::tools::RunScope::new("p");
+        for (args, key) in [
+            (json!({}), "prompt"),
+            (json!({"prompt": 3}), "prompt"),
+            (json!({"prompt": "  "}), "prompt"),
+            (json!({"prompt": "x", "route": 3}), "route"),
+            (json!({"prompt": "x", "system": []}), "system"),
+            (
+                json!({"prompt": "x", "max_iterations": "8"}),
+                "max_iterations",
+            ),
+            (
+                json!({"prompt": "x", "max_iterations": 0}),
+                "max_iterations",
+            ),
+            (
+                json!({"prompt": "x", "max_iterations": 21}),
+                "max_iterations",
+            ),
+            (
+                json!({"prompt": "x", "max_iterations": 1.5}),
+                "max_iterations",
+            ),
+        ] {
+            let e = call(&tool, &run, &DenyAll, args.clone()).await.unwrap_err();
+            assert!(
+                matches!(e, ToolError::InvalidArgs(_)) && e.to_string().contains(key),
+                "{args}: {e}"
+            );
+        }
+        assert!(run.children.runs().is_empty());
+    }
+
+    #[test]
+    fn the_approval_summary_names_the_route_the_first_line_and_the_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = tool_with(
+            vec![
+                ("big", Recording::new(vec![], None)),
+                ("local", Recording::new(vec![], None)),
+            ],
+            "big",
+            dir.path(),
+        );
+        let s =
+            tool.describe_call(&json!({"prompt": "Audit the parser\nthen the lexer\nand more"}));
+        assert_eq!(
+            s,
+            "delegate to a subagent on route `big`: \"Audit the parser\" (+2 more lines) \
+             (up to 6 iterations)"
+        );
+        let s = tool.describe_call(
+            &json!({"prompt": "x", "route": "local", "max_iterations": 3, "system": "be brief"}),
+        );
+        assert!(
+            s.contains("route `local`")
+                && s.contains("up to 3 iterations, with its own system prompt"),
+            "{s}"
+        );
+        // It runs before the arguments are checked, so a bad one must not break it.
+        let s = tool.describe_call(&json!({"prompt": 3, "route": 4, "max_iterations": "x"}));
+        assert!(
+            s.contains("(invalid route)") && s.contains("(invalid)"),
+            "{s}"
+        );
+        let long = "x".repeat(500);
+        assert!(tool.describe_call(&json!({ "prompt": long })).len() < 260);
+    }
+
+    #[test]
+    fn the_delegate_policy_defaults_to_ask() {
+        assert_eq!(ToolsConfig::default().delegate, Policy::Ask);
+    }
+
+    #[test]
+    fn the_description_lists_the_routes_and_says_which_is_the_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = tool_with(
+            vec![
+                ("big", Recording::new(vec![], None)),
+                ("local", Recording::new(vec![], None)),
+            ],
+            "local",
+            dir.path(),
+        );
+        let d = tool.description();
+        assert!(
+            d.contains("`big` (big-model)") && d.contains("Default: `local`"),
+            "{d}"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_too_long_for_the_output_cap_is_cut_but_keeps_the_usage_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = Recording::new(
+            vec![Ok(Message::assistant("a".repeat(10_000)))],
+            Some((5, 5)),
+        );
+        let tool = tool_with(vec![("big", big)], "big", dir.path());
+        let out = call(
+            &tool,
+            &crate::tools::RunScope::new("p"),
+            &AllowAll,
+            json!({"prompt": "x"}),
+        )
+        .await
+        .unwrap();
+        assert!(out.len() <= 4096, "{}", out.len());
+        assert!(out.contains("[output truncated]"));
+        assert!(out.ends_with("child usage: 5 prompt / 5 completion tokens, 1 iteration"));
+    }
+
+    #[test]
+    fn the_readout_sums_the_children_and_says_how_many_failed() {
+        assert_eq!(describe_children(&[]), None);
+        let run = |route: &str, p, c, i, failed| ChildRun {
+            route: route.into(),
+            session_id: "s".into(),
+            prompt_tokens: p,
+            completion_tokens: c,
+            iterations: i,
+            failed,
+        };
+        let one = describe_children(&[run("big", Some(100), Some(10), 2, false)]).unwrap();
+        assert_eq!(
+            one,
+            "delegated: 1 subagent (big) \u{2014} child usage: 100 prompt / 10 completion tokens, 2 iterations"
+        );
+        let two = describe_children(&[
+            run("big", Some(100), Some(10), 2, false),
+            run("local", None, None, 1, true),
+        ])
+        .unwrap();
+        assert_eq!(
+            two,
+            "delegated: 2 subagents (big, local; 1 failed) \u{2014} child usage: 100 prompt / 10 completion tokens, 3 iterations"
+        );
+        let none = describe_children(&[run("big", None, None, 1, false)]).unwrap();
+        assert!(none.contains("tokens not reported by the server"), "{none}");
+    }
+}

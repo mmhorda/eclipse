@@ -45,9 +45,9 @@ pub struct Status {
     pub last_hops: Vec<Hop>,
 }
 
-/// `summary → cheap`: the roles that have a route of their own, on one line; `None` when
-/// `aux` is unset.
-pub fn aux_line(roles: &[RoleRoute]) -> Option<String> {
+/// `summary → cheap, delegate → big`: the roles that have a route of their own, on one line;
+/// `None` when none does.
+pub fn roles_line(roles: &[RoleRoute]) -> Option<String> {
     let set: Vec<String> = roles
         .iter()
         .filter(|r| r.set)
@@ -306,8 +306,8 @@ impl Status {
                 );
             }
         }
-        if let Some(aux) = aux_line(&self.roles) {
-            row("aux", aux);
+        if let Some(roles) = roles_line(&self.roles) {
+            row("roles", roles);
         }
         if let Some(hops) = describe_hops(&self.last_hops) {
             row("last hop", hops.trim_start_matches("route: ").to_string());
@@ -479,8 +479,8 @@ impl Panel {
                 out.push_str(&format!("  {}{}: {}\n", " ".repeat(11), r.name, r.model));
             }
         }
-        if let Some(aux) = aux_line(&self.roles) {
-            emit(&mut out, style, "aux", &aux);
+        if let Some(roles) = roles_line(&self.roles) {
+            emit(&mut out, style, "roles", &roles);
         }
         if !self.tools.is_empty() {
             let body = format!("({}) {}", self.tools.len(), self.tools.join(", "));
@@ -613,21 +613,21 @@ mod tests {
     }
 
     fn roles(aux: Option<&str>) -> Vec<RoleRoute> {
-        eclipse_core::router::role_table(aux, "local")
+        eclipse_core::router::role_table(aux, None, "local")
     }
 
     #[test]
-    fn status_and_the_panel_name_the_aux_route_and_say_nothing_when_it_is_unset() {
+    fn status_and_the_panel_name_the_roles_that_have_a_route_and_say_nothing_when_none_does() {
         let mut s = Status::new("m", "h:1", 1000, "/w".into());
         s.routes = chain();
         s.roles = roles(Some("cheap"));
         assert!(
-            flat(&s.detail(&plain())).contains("aux summary \u{2192} cheap"),
+            flat(&s.detail(&plain())).contains("roles summary \u{2192} cheap"),
             "{}",
             s.detail(&plain())
         );
         s.roles = roles(None);
-        assert!(!s.detail(&plain()).contains("aux"));
+        assert!(!s.detail(&plain()).contains("roles"));
 
         let mut panel = Panel {
             version: "0".into(),
@@ -648,12 +648,24 @@ mod tests {
             plugin_problems: Vec::new(),
         };
         assert!(
-            flat(&panel.render(&plain())).contains("aux summary \u{2192} cheap"),
+            flat(&panel.render(&plain())).contains("roles summary \u{2192} cheap"),
             "{}",
             panel.render(&plain())
         );
         panel.roles = roles(None);
-        assert!(!panel.render(&plain()).contains("aux"));
+        assert!(!panel.render(&plain()).contains("roles"));
+    }
+
+    #[test]
+    fn the_roles_row_lists_only_the_roles_with_a_route_of_their_own() {
+        let both = eclipse_core::router::role_table(Some("cheap"), Some("big"), "local");
+        assert_eq!(
+            roles_line(&both).unwrap(),
+            "summary \u{2192} cheap, delegate \u{2192} big"
+        );
+        let delegate_only = eclipse_core::router::role_table(None, Some("big"), "local");
+        assert_eq!(roles_line(&delegate_only).unwrap(), "delegate \u{2192} big");
+        assert_eq!(roles_line(&roles(None)), None);
     }
 
     #[test]

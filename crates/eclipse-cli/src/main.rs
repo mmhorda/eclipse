@@ -1147,6 +1147,10 @@ async fn real_main() -> Result<()> {
                         "# aux: {}",
                         cfg.provider.aux.as_deref().unwrap_or("(not set)")
                     );
+                    println!(
+                        "# delegate: {}",
+                        cfg.provider.delegate.as_deref().unwrap_or("(not set)")
+                    );
                     println!("# roles:");
                     for role in chain.roles() {
                         println!("#   {role}");

@@ -15,31 +15,31 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 const OK_BODY: &str =
     r#"{"choices":[{"message":{"role":"assistant","content":"hello from here"}}]}"#;
 
-/// A server that answers every request with `status` and `body`, handing each request body to
-/// `record`.
-async fn spawn_server(
-    status: &'static str,
-    body: &'static str,
-    record: impl Fn(String) + Send + Sync + 'static,
+/// A server that answers the n-th request with what `respond(n, request body)` returns: a
+/// status line and a body.
+async fn spawn_with(
+    respond: impl Fn(usize, &str) -> (&'static str, String) + Send + Sync + 'static,
 ) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
-    let record = Arc::new(record);
+    let respond = Arc::new(respond);
+    let count = Arc::new(AtomicUsize::new(0));
     tokio::spawn(async move {
         loop {
             let Ok((mut s, _)) = listener.accept().await else {
                 break;
             };
-            let record = Arc::clone(&record);
+            let respond = Arc::clone(&respond);
+            let n = count.fetch_add(1, Ordering::SeqCst);
             tokio::spawn(async move {
                 let mut buf = Vec::new();
-                loop {
+                let request = loop {
                     let mut chunk = [0u8; 4096];
-                    let n = s.read(&mut chunk).await.unwrap_or(0);
-                    buf.extend_from_slice(&chunk[..n]);
+                    let read = s.read(&mut chunk).await.unwrap_or(0);
+                    buf.extend_from_slice(&chunk[..read]);
                     let text = String::from_utf8_lossy(&buf).to_string();
                     let Some(idx) = text.find("\r\n\r\n") else {
-                        if n == 0 {
+                        if read == 0 {
                             return;
                         }
                         continue;
@@ -50,10 +50,10 @@ async fn spawn_server(
                         .find_map(|l| l.strip_prefix("content-length: ")?.trim().parse().ok())
                         .unwrap_or(0usize);
                     if buf.len() >= idx + 4 + len {
-                        record(text[idx + 4..].to_string());
-                        break;
+                        break text[idx + 4..].to_string();
                     }
-                }
+                };
+                let (status, body) = respond(n, &request);
                 let resp = format!(
                     "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
@@ -63,6 +63,20 @@ async fn spawn_server(
         }
     });
     base
+}
+
+/// A server that answers every request with `status` and `body`, handing each request body to
+/// `record`.
+async fn spawn_server(
+    status: &'static str,
+    body: &'static str,
+    record: impl Fn(String) + Send + Sync + 'static,
+) -> String {
+    spawn_with(move |_, request| {
+        record(request.to_string());
+        (status, body.to_string())
+    })
+    .await
 }
 
 /// A server that answers every request with `status` and `body`, counting them.
@@ -533,4 +547,122 @@ async fn a_dead_aux_route_costs_the_summary_and_nothing_else() {
             ..
         }
     )));
+}
+
+// ---- subagents (M12, slice 3) ----
+
+fn delegate_call(args: &str) -> String {
+    let args = args.replace('"', "\\\"");
+    format!(
+        r#"{{"choices":[{{"message":{{"role":"assistant","content":null,"tool_calls":[{{"id":"c1","type":"function","function":{{"name":"delegate","arguments":"{args}"}}}}]}}}}]}}"#
+    )
+}
+
+const CHILD_BODY: &str = r#"{"choices":[{"message":{"role":"assistant","content":"CHILD-ANSWER"}}],"usage":{"prompt_tokens":11,"completion_tokens":5}}"#;
+
+/// A parent server that asks to delegate on its first request and finishes on its second;
+/// it keeps what it was sent.
+async fn delegating_parent(args: &str) -> (String, Arc<Mutex<Vec<String>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    let first = delegate_call(args);
+    let base = spawn_with(move |n, request| {
+        log.lock().unwrap().push(request.to_string());
+        if n == 0 {
+            ("200 OK", first.clone())
+        } else {
+            ("200 OK", OK_BODY.to_string())
+        }
+    })
+    .await;
+    (base, seen)
+}
+
+fn tool_names_in(request: &str) -> Vec<String> {
+    let json: serde_json::Value = serde_json::from_str(request).unwrap();
+    json["tools"]
+        .as_array()
+        .map(|tools| {
+            tools
+                .iter()
+                .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+async fn a_delegated_job_runs_on_the_delegate_route_with_no_delegate_tool_of_its_own() {
+    let (big, big_seen) = serve_recording(CHILD_BODY).await;
+    let (local, local_seen) = delegating_parent(r#"{"prompt":"find the thing"}"#).await;
+    let toml = format!(
+        "[provider]\nfallback = [\"local\"]\ndelegate = \"big\"\n{}{}",
+        route("local", &local),
+        route("big", &big)
+    );
+    let fx = Fixture::new(&toml, &[]);
+    let agent = fx.agent();
+    let events = Mutex::new(Vec::new());
+    let run = agent
+        .run(None, "go", &AllowAll, &|e| events.lock().unwrap().push(e))
+        .await
+        .unwrap();
+
+    let big_requests = big_seen.lock().unwrap();
+    assert_eq!(big_requests.len(), 1, "the child went to the big route");
+    assert!(big_requests[0].contains("big-model"));
+    assert!(big_requests[0].contains("find the thing"));
+    assert!(
+        !tool_names_in(&big_requests[0]).contains(&"delegate".to_string()),
+        "a child cannot delegate again"
+    );
+    assert!(
+        !tool_names_in(&big_requests[0]).is_empty(),
+        "but it has its tools"
+    );
+    let local_requests = local_seen.lock().unwrap();
+    assert!(tool_names_in(&local_requests[0]).contains(&"delegate".to_string()));
+    assert!(
+        local_requests[1].contains("CHILD-ANSWER") && local_requests[1].contains("11 prompt"),
+        "the parent read the answer and the child's own usage"
+    );
+    assert_eq!(run.children.len(), 1);
+    assert_eq!(run.children[0].route, "big");
+    assert_eq!(run.children[0].prompt_tokens, Some(11));
+}
+
+#[tokio::test]
+async fn an_unset_delegate_route_means_the_route_the_run_is_on_and_follows_the_model_override() {
+    let (local, local_seen) = delegating_parent(r#"{"prompt":"x"}"#).await;
+    let toml = format!(
+        "[provider]\nfallback = [\"local\"]\n{}",
+        route("local", &local)
+    );
+    let fx = Fixture::new(&toml, &[]);
+    let agent = fx.agent();
+    agent.set_model(Some("swapped".into())).unwrap();
+    let roles = agent.roles();
+    assert!(
+        roles.iter().any(|r| r.to_string().contains("no delegate")),
+        "the role table says the role has no route of its own"
+    );
+    let run = agent.run(None, "go", &AllowAll, &|_| {}).await.unwrap();
+    // The parent's own two requests plus the child's one all land on the same server.
+    let seen = local_seen.lock().unwrap();
+    assert_eq!(run.children.len(), 1);
+    assert_eq!(run.children[0].route, "local");
+    assert!(
+        seen.iter().all(|r| r.contains("swapped")),
+        "the child uses the model the user swapped to"
+    );
+}
+
+#[tokio::test]
+async fn an_agent_built_from_a_config_carries_the_delegate_tool() {
+    let toml = format!(
+        "[provider]\nfallback = [\"local\"]\n{}",
+        route("local", &dead())
+    );
+    let fx = Fixture::new(&toml, &[]);
+    assert!(fx.agent().tool_names().contains(&"delegate".to_string()));
 }

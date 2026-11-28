@@ -84,42 +84,59 @@ pub struct RouteInfo {
 
 /// The jobs the agent does on its own behalf that can be sent to a route of their own.
 ///
-/// Only roles with a consumer are listed. `summary` is the summary of trimmed turns. There is
-/// no `title` role: nothing generates a session title (a title is a `rename`, typed by the
-/// user), so a `title` row would be a config key with no consumer. `delegate` belongs to the
-/// subagents of M12 slice 3 and arrives with them.
-pub const ROLES: &[&str] = &["summary"];
+/// Only roles with a consumer are listed. `summary` is the summary of trimmed turns
+/// (`[provider] aux`); `delegate` is the child agent a `delegate` call starts
+/// (`[provider] delegate`). There is no `title` role: nothing generates a session title (a
+/// title is a `rename`, typed by the user), so a `title` row would be a config key with no
+/// consumer.
+pub const ROLES: &[&str] = &["summary", "delegate"];
 
 /// Which route one role uses, and whether the config said so.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoleRoute {
     pub role: &'static str,
     pub route: String,
-    /// `false` when `[provider] aux` is unset and the role uses the route the run is on.
+    /// `false` when the role's own key is unset and it uses the route the run is on.
     pub set: bool,
+}
+
+impl RoleRoute {
+    /// The `[provider]` key that sets this role's route.
+    pub fn key(&self) -> &'static str {
+        match self.role {
+            "delegate" => "delegate",
+            _ => "aux",
+        }
+    }
 }
 
 impl fmt::Display for RoleRoute {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} \u{2192} {}", self.role, self.route)?;
         if !self.set {
-            write!(f, " (no aux route set)")?;
+            write!(f, " (no {} route set)", self.key())?;
         }
         Ok(())
     }
 }
 
 /// Which route each role uses. The one answer to the question: `eclipse config show`, `/status`
-/// and the startup panel all print this, so they cannot disagree. `aux` is `[provider] aux`;
-/// `selected` is the first route of the chain, which is where a role with no route of its own
-/// goes.
-pub fn role_table(aux: Option<&str>, selected: &str) -> Vec<RoleRoute> {
+/// and the startup panel all print this, so they cannot disagree. `aux` is `[provider] aux` and
+/// `delegate` is `[provider] delegate`; `selected` is the first route of the chain, which is
+/// where a role with no route of its own goes.
+pub fn role_table(aux: Option<&str>, delegate: Option<&str>, selected: &str) -> Vec<RoleRoute> {
     ROLES
         .iter()
-        .map(|role| RoleRoute {
-            role,
-            route: aux.unwrap_or(selected).to_string(),
-            set: aux.is_some(),
+        .map(|role| {
+            let own = match *role {
+                "delegate" => delegate,
+                _ => aux,
+            };
+            RoleRoute {
+                role,
+                route: own.unwrap_or(selected).to_string(),
+                set: own.is_some(),
+            }
         })
         .collect()
 }

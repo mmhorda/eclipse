@@ -88,6 +88,10 @@ pub struct RunResult {
     /// The route hops made to get this answer, oldest first. Empty when the first route
     /// answered, and always empty without a `fallback` chain: nothing hopped, so nothing is said.
     pub hops: Vec<crate::router::Hop>,
+    /// The subagents this run started through `delegate`, in the order they finished, with
+    /// what each cost. Kept apart from the run's own usage on purpose: a child's tokens are not
+    /// the parent's. Empty when nothing was delegated.
+    pub children: Vec<crate::tools_delegate::ChildRun>,
 }
 
 /// One route as the agent holds it: the name it answers to, the settings it was built from and
@@ -139,7 +143,9 @@ pub struct Agent {
     chain_source: crate::config::ChainSource,
     /// A model chosen for this agent after construction: `--model`, or `/model` in an
     /// interface. `None` means "whatever the configuration says".
-    model_override: Mutex<Option<String>>,
+    /// Shared with the `delegate` tool, so a child sent to the selected route uses the model
+    /// the user switched to as well.
+    model_override: Arc<Mutex<Option<String>>>,
     /// The provider for auxiliary work the agent does on its own behalf — the summary of
     /// trimmed turns today. A separate slot rather than a second `Agent`, because an aux task
     /// is one request with its own model, not a run: it has no tools, no session and no
@@ -148,6 +154,8 @@ pub struct Agent {
     aux: Arc<dyn ChatProvider>,
     /// The route `aux` came from; `None` when it is the selected route's own provider.
     aux_name: Option<String>,
+    /// `[provider] delegate`, for the role table; the tool itself holds the routes.
+    delegate_name: Option<String>,
     tools: Arc<ToolRegistry>,
     store: SessionStore,
     system_prompt: String,
@@ -190,6 +198,8 @@ struct RunCtx<'a> {
     on_event: &'a (dyn Fn(AgentEvent) + Send + Sync),
     cancel: &'a crate::cancel::Cancel,
     opts: &'a RunOptions,
+    /// What tools that start children need to know about this run.
+    scope: &'a crate::tools::RunScope,
 }
 
 #[async_trait::async_trait]
@@ -201,8 +211,9 @@ impl Approver for SerialApprover<'_> {
 }
 
 /// The tool registry a configuration produces: built-ins with their policies, the tools of
-/// any enabled plugin, the `memory` tool, the two skill tools and, when a scripts directory can
-/// be worked out, `script` (policy `[tools] script`), minus everything named in `[tools] disabled`.
+/// any enabled plugin, the `memory` tool, the two skill tools, `delegate` (policy
+/// `[tools] delegate`) and, when a scripts directory can be worked out, `script` (policy
+/// `[tools] script`), minus everything named in `[tools] disabled`.
 ///
 /// [`Agent::from_config_with_env`] and `eclipse tools list` both call this. That is the whole
 /// point of it: a listing built by a second code path would eventually describe a registry the
@@ -214,6 +225,62 @@ pub fn registry_for(
     env: EnvFn,
     problems: &mut Vec<String>,
 ) -> ToolRegistry {
+    registry_sharing_model(cfg, loaded, workspace, env, problems, Arc::default())
+}
+
+/// [`registry_for`], with the cell a `--model` choice is written to, so the `delegate` tool
+/// sees a model switched after the registry was built.
+fn registry_sharing_model(
+    cfg: &Config,
+    loaded: &Plugins,
+    workspace: &Path,
+    env: EnvFn,
+    problems: &mut Vec<String>,
+    model: Arc<Mutex<Option<String>>>,
+) -> ToolRegistry {
+    // What a child gets is this registry built the same way without `delegate`: same policies,
+    // same `[tools] disabled`, same plugin tools and hooks, same workspace. Built here, once,
+    // so a child is made without the configuration or the environment at hand.
+    let child_tools = base_registry(cfg, loaded, workspace, env, &mut Vec::new(), None).with_hooks(
+        Hooks::new(loaded.hooks(), workspace.to_path_buf(), cfg.profile_name()),
+    );
+    let delegate = cfg.sessions_dir(env).ok().map(|dir| {
+        let (routes, selected) = match cfg.chain() {
+            Ok(chain) => (
+                cfg.declared_routes(),
+                chain.routes.first().map(|r| r.name.clone()),
+            ),
+            Err(_) => (cfg.declared_routes(), None),
+        };
+        crate::tools_delegate::DelegateTool::new(
+            Arc::new(crate::tools_delegate::ConfigRoutes::new(
+                routes,
+                loaded.provider_profiles(),
+                cfg.provider.delegate.clone(),
+                selected.unwrap_or_else(|| crate::config::DEFAULT_ROUTE.to_string()),
+                model,
+            )),
+            Arc::new(child_tools),
+            SessionStore::new(dir),
+            crate::tools_delegate::DelegateSettings {
+                max_output_bytes: cfg.tools.max_output_bytes,
+                max_malformed_calls: cfg.agent.max_consecutive_malformed_tool_calls,
+                tool_concurrency: cfg.tools.concurrency,
+                lock_wait: std::time::Duration::from_secs(cfg.sessions.lock_wait_secs),
+            },
+        )
+    });
+    base_registry(cfg, loaded, workspace, env, problems, delegate)
+}
+
+fn base_registry(
+    cfg: &Config,
+    loaded: &Plugins,
+    workspace: &Path,
+    env: EnvFn,
+    problems: &mut Vec<String>,
+    delegate: Option<crate::tools_delegate::DelegateTool>,
+) -> ToolRegistry {
     let roots = crate::skills::roots_for(cfg, env, loaded, workspace);
     let mut registry = ToolRegistry::from_config_full(
         &cfg.tools,
@@ -221,6 +288,11 @@ pub fn registry_for(
         roots.clone(),
         cfg.scripts_dir(env),
     );
+    // Before the plugin tools are matched against the built-in names, so a plugin that
+    // claims `delegate` is refused like one that claims `shell`.
+    if let Some(delegate) = delegate {
+        registry.register(Arc::new(delegate), cfg.tools.delegate);
+    }
     let builtin = registry.names();
     let (plugin_tools, plugin_problems) =
         loaded.tools(workspace, cfg.tools.max_output_bytes, &builtin);
@@ -287,9 +359,10 @@ impl Agent {
             provider_cfg: None,
             routes: Vec::new(),
             chain_source: crate::config::ChainSource::Default,
-            model_override: Mutex::default(),
+            model_override: Arc::default(),
             aux: Arc::clone(&provider),
             aux_name: None,
+            delegate_name: None,
             provider,
             tools,
             store,
@@ -489,7 +562,25 @@ impl Agent {
             .first()
             .map(|r| r.name.as_str())
             .unwrap_or(crate::config::DEFAULT_ROUTE);
-        crate::router::role_table(self.aux_name.as_deref(), selected)
+        crate::router::role_table(
+            self.aux_name.as_deref(),
+            self.delegate_name.as_deref(),
+            selected,
+        )
+    }
+
+    /// Record the route `[provider] delegate` names, for the role table. The `delegate` tool
+    /// is what uses it; this only lets the readouts say so.
+    pub fn with_delegate_route(mut self, name: Option<String>) -> Self {
+        self.delegate_name = name;
+        self
+    }
+
+    /// Share the cell `--model` / `/model` writes with whoever else needs to see it. The
+    /// `delegate` tool reads the same cell, built before the agent exists.
+    pub fn with_model_cell(mut self, cell: Arc<Mutex<Option<String>>>) -> Self {
+        self.model_override = cell;
+        self
     }
 
     pub fn aux_provider(&self) -> &Arc<dyn ChatProvider> {
@@ -658,7 +749,15 @@ impl Agent {
 
         let workspace = cfg.workspace_root(env);
         let mut problems = std::mem::take(&mut loaded.problems);
-        let mut registry = registry_for(cfg, &loaded, &workspace, env, &mut problems);
+        let model_cell: Arc<Mutex<Option<String>>> = Arc::default();
+        let mut registry = registry_sharing_model(
+            cfg,
+            &loaded,
+            &workspace,
+            env,
+            &mut problems,
+            Arc::clone(&model_cell),
+        );
         loaded.problems = problems;
         let hooks = Hooks::new(loaded.hooks(), workspace, cfg.profile_name());
         registry = registry.with_hooks(hooks);
@@ -706,6 +805,8 @@ impl Agent {
         .with_context_summary(selected.context_summarize)
         .with_lock_wait(std::time::Duration::from_secs(cfg.sessions.lock_wait_secs))
         .with_routes(routes, chain.source)
+        .with_model_cell(model_cell)
+        .with_delegate_route(chain.delegate.as_ref().map(|r| r.name.clone()))
         .with_plugins(loaded);
         Ok(match aux {
             Some(aux) => agent.with_aux_route(aux),
@@ -885,6 +986,7 @@ impl Agent {
         }
         let mut turns = 0usize;
         let run_provider = self.provider_for_run()?;
+        let scope = crate::tools::RunScope::new(&session_id);
         let ctx = RunCtx {
             session: &session_id,
             provider: &*run_provider.provider,
@@ -893,6 +995,7 @@ impl Agent {
             on_event,
             cancel,
             opts,
+            scope: &scope,
         };
         let result = self.drive(&ctx, &mut turns).await;
         // One place reports how the run ended, whichever path got here: a hook that audits or
@@ -915,6 +1018,7 @@ impl Agent {
             if let Some(router) = &run_provider.router {
                 run.hops = router.hops();
             }
+            run.children = scope.children.runs();
             run
         })
     }
@@ -933,6 +1037,7 @@ impl Agent {
             on_event,
             cancel,
             opts,
+            scope,
         } = *ctx;
         let mut history = if self.store.exists(session_id) {
             self.store.load(session_id)?
@@ -1175,6 +1280,7 @@ impl Agent {
                     session_id: session_id.to_string(),
                     reply: text,
                     hops: Vec::new(),
+                    children: Vec::new(),
                 });
             }
 
@@ -1226,11 +1332,12 @@ impl Agent {
                         );
                     };
                     self.tools
-                        .dispatch_call(
+                        .dispatch_scoped(
                             &call.function.name,
                             &call.function.arguments,
                             serial,
                             Some(&call.id),
+                            scope,
                         )
                         .await
                 }

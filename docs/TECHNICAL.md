@@ -67,6 +67,7 @@ checked in CI), licence `Apache-2.0`.
 | `context_files` | The layered context: discovery of `AGENT.md` (workspace up to the repository root, never above `$HOME`), reading `USER.md` / `MEMORY.md`, per-file truncation and the total budget's drop order, and assembly into the labelled system prompt. Pure apart from reading. |
 | `memory` | `MEMORY.md` itself: `§`-separated entries, the character budget, an advisory `flock` and an atomic replace, and the `Outcome` a mutation reports. |
 | `tools_memory` | The `memory` tool over that file: `add` / `patch` / `remove` / `list`, `allow` by default because it writes the agent's own file. |
+| `tools_delegate` | The `delegate` tool: a child `Agent` on a named route, its `ChildLedger` (the per-run cap), `ConfigRoutes` (the production route lookup), `ChildApprover`, and `describe_children` for the readout. |
 | `tools_script` | The `script` tool: `list` (no approval) and run-by-name over `<config dir>/scripts/`, with the refusal table, the process environment and `run_to_completion` shared with `shell`. The description is built once, when the registry is, from the names it could see. |
 | `tools_skills` | `skill_view` (`allow`) and `skill_manage` (`ask`): reading a skill or a file it links, and creating, patching or adding a supporting file to one, every path confined to the skill's own directory. |
 | `skills` | Skills as files: the hand-written `SKILL.md` frontmatter parser, discovery across the four roots with shadowing by name, the prompt index under its budget, linked-file listing and `resolve_inside` (the one path-confinement rule for a skill's directory). Read-only; it knows nothing about tools or the prompt. |
@@ -604,7 +605,7 @@ it never reaches the transcript: `Agent::summarise` calls `aux.chat(&request, &[
 reply becomes a note in the next request's system prompt. (The one thing it leaves behind is the
 session's `<id>.memory.json` sidecar, which is the existing M5 memory feature and belongs to the
 user's session, not to the aux call. The aux call has no session id of its own.) If a task needs
-tools, a transcript or approvals it is a subagent (slice 3), not an aux task.
+tools, a transcript or approvals it is a subagent ([`delegate`](#subagents-the-delegate-tool)), not an aux task.
 
 **The slot.** `Agent.aux` is an `Arc<dyn ChatProvider>`, defaulting to the selected route's
 provider (`Agent::new`, `with_routes`). `with_aux_provider` replaces it; `with_aux_route`
@@ -630,19 +631,87 @@ attempt per run anyway. Set `max_retries = 0` on the aux route to make it fail f
 case has the same wart as before: aux stays on the first route even after a run hopped off it.
 `/model` changes the turn's provider only; the aux provider was built at start.
 
-**The role table.** `router::role_table(aux, selected)` is the one answer to "which route does
+**The role table.** `router::role_table(aux, delegate, selected)` is the one answer to "which route does
 each role use", over the constant `ROLES`. `Chain::roles()` (used by `config show`) and
 `Agent::roles()` (used by `build_status` and `build_panel`) both call it, so the three
 readouts cannot disagree. A `RoleRoute` renders as `summary → cheap`, or
-`summary → local (no aux route set)` when `aux` is unset (`default` when no chain is configured).
-`/status` and the panel print an `aux` row only when `aux` is set, so a config that does not
-use it sees nothing new.
+`summary → local (no aux route set)` when `aux` is unset (`default` when no chain is configured);
+`delegate` reads the same way against `[provider] delegate` (`delegate → big`, or
+`delegate → local (no delegate route set)`; the parenthesis is built from the role's own key).
+`/status` and the panel print a `roles` row only when some role has a route of its own, so a
+config that uses neither sees nothing new.
 
-**Only roles that exist get a row.** `summary` exists. There is no `title` role: nothing in the
-tree generates a session title (a title is `SessionStore::rename`, typed by the user), so a
-`title` row would be a config key with no consumer. `delegate` is slice 3 (subagents) and arrives
-with it. Neither was forgotten. Adding a role means adding it to `ROLES` together with the code
-that consumes it.
+**Only roles that exist get a row.** `summary` and `delegate` exist. There is no `title` role:
+nothing in the tree generates a session title (a title is `SessionStore::rename`, typed by the
+user), so a `title` row would be a config key with no consumer. That was not forgotten and M12
+does not deliver it. Adding a role means adding it to `ROLES` together with the code that
+consumes it.
+
+## Subagents (the `delegate` tool)
+
+`tools_delegate.rs` holds the `delegate` tool. A child is an `Agent` built by `Agent::new`, the
+same loop the parent runs, not a second implementation of it.
+
+**Construction.** `registry_sharing_model` (in `runtime.rs`) builds the parent's registry in two
+steps. First the *child* registry: `base_registry` with no delegate tool, plus the plugin tools
+and tool hooks (`Hooks::new`), so policies, `[tools] disabled`, workspace confinement and plugin
+tools are the parent's. Then a `DelegateTool` that owns that registry and a `ChildProviders`
+(production: `ConfigRoutes`, over `Config::declared_routes()`), and `base_registry(..., Some(delegate))`
+registers it under `[tools] delegate` (default `ask`). Because the child registry is built
+*before* the tool exists, a child has no `delegate` and cannot gain one; there is no depth
+counter to get wrong, and `[tools] disabled = ["delegate"]` drops it from the parent only.
+
+**A call**, in this order, in `Tool::call_scoped`: validate arguments (`prompt` non-blank,
+`system` and `route` strings, `max_iterations` an integer 1..=20; a wrong type is `InvalidArgs`
+naming the key) → resolve the route (call `route` > `[provider] delegate` > the selected route;
+an unknown name is a `ToolError` listing the routes that exist) → reserve a slot in the run's
+`ChildLedger` → build a fresh `OpenAiProvider` for the route (a provider holds a usage slot, so a
+child never shares one with its parent) → `SessionStore::begin_subagent` → run an `Agent` with
+the route's context budget, no summarize, the child preamble plus the optional `system`.
+
+**`call_scoped`.** `Tool::call_scoped(args, &CallScope)` is additive: its default is `call`, and
+only `delegate` overrides it. `CallScope` carries the approver and the run's `RunScope`
+(`session`, `children: ChildLedger`). `ToolRegistry::dispatch_scoped` is `dispatch_call` plus a
+scope; `drive` builds one `RunScope` per run, so the cap is per run and a `Tool` stays stateless.
+
+**The cap.** `MAX_CHILDREN_PER_RUN = 4`. `ChildLedger::reserve` is a mutex-guarded counter, taken
+*before* the child starts, so calls dispatched concurrently in one turn cannot all pass it. A
+refused, unknown-route, invalid or declined call consumes no slot; a child that ran and failed
+does. The N+1st call returns a `ToolError` the model reads ("this run has already started 4
+subagents … do the remaining work yourself"). No queue and nothing in the background.
+
+**Approvals.** The child's own `ask` tools go through the same approver (`ChildApprover` prefixes
+the summary with `[subagent on <route>]`), so approving `delegate` does not approve the child's
+`shell`. `[cli] approval = "auto"` prompts nothing. Under a deny-all approver the child reads the
+refusal like any model would. A session-allow keyed by tool name applies to the child too.
+
+**Sessions.** The child's session id is its own and is never shown to the parent: the parent's
+transcript holds the `delegate` call and the result text and nothing else. The child's session is
+an ordinary JSONL row whose `SessionInfo.origin` is `subagent:<parent>:<route>` (see Storage
+layout). It counts toward retention and prune; `--continue` skips it; `sessions list`, the TUI
+picker and the web list show it as a child.
+
+**Usage.** A child's `AgentEvent::TurnStats` are summed in the tool and never forwarded to the
+parent's event stream, so the parent's usage line and Σ total do not absorb them. The result text
+ends with `child usage: N prompt / M completion tokens, K iterations` (`tokens not reported by the
+server` when the server sent no usage, never `0`). `RunResult.children: Vec<ChildRun>` is filled
+from the run's ledger and rendered by `describe_children` into the readout line `delegated: N
+subagent(s) (routes; K failed) — child usage: …`. A parent run that *fails* loses the structured
+`children`; the usage is still in the tool-result text the transcript holds.
+
+**Failures.** A child that errors (a provider failure, or the iteration budget running out) comes back as `ToolError::Failed("the subagent on route `x` failed:
+<reason>")` plus its usage. The parent run does not fail. The parent's own cancellation drops the
+child's future; the child does not inherit the token.
+
+**Budgets.** Default `DEFAULT_CHILD_ITERATIONS = 6`: each iteration is a request to a possibly
+large model, and a delegated job is supposed to be bounded and specific. The ceiling
+`MAX_CHILD_ITERATIONS = 20`: a larger job should be split by the parent. The child's answer is
+truncated to the tool output cap leaving room for the usage footer.
+
+**Not inherited:** the conversation, `AGENT.md`/`USER.md`/`MEMORY.md`, the skills index,
+`[agent] system_prompt`, loop hooks, the router (no fallback hops), and the parent's cancel token.
+The route's `/model` override is shared through one `Arc<Mutex<Option<String>>>` cell, but only
+for a child on the *selected* route.
 
 ## One description per tool
 
@@ -751,7 +820,7 @@ both interfaces decide the same three things. The menu is only for a terminal (`
 the stored `ProviderConfig` plus any model chosen at runtime (`--model`, `/model`). That is why
 a model switch takes effect on the next run without rebuilding the agent, and why
 `Agent::set_model` builds a provider once up front: an unusable name fails where the person is,
-not mid-turn. It is also the slot M12 will fill with a route table instead of one provider.
+not mid-turn. It is also the slot the route table (M12) fills; a `delegate` child builds its own provider from its route, not from this one.
 
 ## Runtime loop
 
