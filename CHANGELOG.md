@@ -19,6 +19,16 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   does not hop. `eclipse run` prints `route: local → big (timeout)` when it hopped, and says
   nothing otherwise; `/status`, the panel, `config show` and `models` are route-aware, and
   `run --route NAME` / `ECLIPSE_ROUTE` pin a run with no fallback.
+- **Auxiliary route (M12, slice 2).** `[provider] aux = "cheap"` names the route that writes the
+  summary of trimmed turns, so the model you talk to is not spent on housekeeping. Unset keeps
+  today's behaviour (the route the run is on) and prints nothing new; an unknown name is refused
+  at load, listing the routes that exist, and `aux` inside a `[[provider.route]]` is refused. The
+  request is one call with no tools, no session and no approval, and never in the transcript. A
+  dead aux route is not walked as a chain: the summary falls back to the plain trim note, as
+  before. `eclipse config show` prints `# aux:` and the role table (`summary → cheap`, or
+  `summary → default (no aux route set)`); `/status` and the startup panel name the aux route
+  when one is set. Only roles with a consumer have a row: no `title` (nothing generates session
+  titles), and `delegate` arrives with subagents.
 - **Skills (`SKILL.md`).** A directory with a `SKILL.md` is a skill; the format is Hermes's,
   and a real Hermes skill loads unmodified (nested `metadata` blocks are tolerated and
   ignored). Discovered under `<config dir>/skills/`, the profile's `skills/`,

@@ -8,7 +8,7 @@ milestone below carries the design decisions already made so they are not re-lit
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
 - **Status:** 0.1.0, alpha. Core loop, CLI, dashboard, sessions, streaming, cancellation,
   approvals, plugins, profiles, provider wire profiles all work and are tested.
-  638 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
+  651 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (public, Apache-2.0).
 - **Read next:** [docs/USER.md](USER.md) for how it behaves today,
   [docs/TECHNICAL.md](TECHNICAL.md) for how it is built, [docs/RIG-STUDY.md](RIG-STUDY.md)
@@ -56,18 +56,18 @@ Recommended order is the table order. M10 can swap with M11 if a provider is fla
 M1 → M2 → M4 is the spine: config decides where the files live, M2 defines what goes into
 the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved.
 
-## Now — M1, M2, M3, M4, M5, M9, M10, M11 and M16 landed; M12 is in progress (slice 1 of 3 done)
+## Now — M1, M2, M3, M4, M5, M9, M10, M11 and M16 landed; M12 is in progress (slices 1 and 2 of 3 done)
 
 **State:** M1, M2, M3, M4, M5, M9, M10, M11 and M16 are done. `.env`, precedence and redaction, `[cli]`,
 `[web]`, the hook surface and the context files are all in, and every one of them drives
-something real; 638 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
+something real; 651 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
 with M2, which is what it was waiting for.
 
 Next, in this order:
 
 1. **M12 — model routes, fallback, aux tasks, subagents.** Slice 1 (routes and fallback)
-   has landed; see `## M12 state — slice 1`. Slices 2 (aux tasks) and 3 (subagents) are next.
-   The aux slot for housekeeping already exists.
+   and slice 2 (aux tasks) have landed; see `## M12 state — slice 1` and `## M12 state — slice 2`.
+   Slice 3 (subagents, the `delegate` tool) is next and has no stubs in the tree.
    Then **M18** (upgrade) — M17 (resume) is done — small, felt daily, and it needs nothing that
    is not already in place. M5 is done; its section says what it left for later.
 2. **M9b — make the hooks reachable.** A `[hooks]` table naming shipped hooks
@@ -1031,7 +1031,7 @@ and the rest is wiring.
    default route", which is what happens today.
    - The slot already exists in code: `Agent::with_aux_provider` is what `summarise()` calls,
      and it defaults to the main provider, so this slice is config plus a route lookup — not a
-     refactor of the loop. Two tests already pin it (`the_summary_is_an_auxiliary_task_and_can_go_to_another_provider`).
+     refactor of the loop. Two tests already pin it (`the_summary_is_an_auxiliary_task_and_can_go_to_another_provider`). **Landed in slice 2.**
    - A role table, printed by `eclipse config show` and the TUI panel, is the contract:
      `summary → cheap`, `title → cheap`, `delegate → big`. A role with no route falls back to
      `default`, and silently using the main model is a bug worth a warning, not a guess.
@@ -1118,11 +1118,78 @@ and `eclipse models` asking the selected route. The done-when tests are
   provider for the whole run. Choosing a route per turn needs the loop to re-resolve a provider
   between turns. That is a change to the loop's core, not a config key, so it is deferred
   deliberately. The done-when for this slice does not depend on it.
-- **Aux tasks** (slice 2) and **subagents** (slice 3). One wart for slice 2: the aux slot stays
-  on the selected route with no fallback, so a dead local route spends its backoff before a
-  summary request fails over to the plain trim note.
+- **Aux tasks** (slice 2, now landed) and **subagents** (slice 3). The wart recorded for slice 2
+  — the aux slot stays on the selected route with no fallback, so a dead local route spends its
+  backoff before a summary request fails over to the plain trim note — is decided in
+  `## M12 state — slice 2`.
 - **The dashboard.** It uses the chain transparently and shows the first route's model name,
   but does not show hops or the chain. Not required in this slice.
+
+## M12 state — slice 2
+
+Slice 2 is the auxiliary route. Slice 3 (subagents, `delegate`) has not been started and has no
+stubs in the tree.
+
+**What landed.** `[provider] aux = "cheap"` names a route that does the agent's housekeeping,
+never the user's work. Validated at load beside `fallback` and `route` (unknown name: an error
+listing the routes that exist; empty value and `aux` inside a `[[provider.route]]`: refused).
+`Config::chain()` resolves it into `Chain.aux`; `Agent::from_config_with_env` builds a provider
+from that route's own settings and passes it through `with_aux_route`, which calls the existing
+`with_aux_provider` slot that `summarise()` uses. The loop is untouched. `router::role_table` is
+the one function that says which route each role uses, called by `Chain::roles()` (`config
+show`) and `Agent::roles()` (`/status`, the panel). `config show` prints `# aux:` and
+`# roles:` (`summary → cheap`, or `summary → default (no aux route set)`); `/status` and the
+panel add an `aux` row only when `aux` is set. The done-when test is
+`the_summary_goes_to_the_aux_route_while_the_turn_goes_to_the_default` (`tests/routes.rs`, real
+sockets: the aux server sees only summary requests, with no `tools`; the default sees only
+turns; the session store holds one session and the transcript none of it). 651 tests, up from 638.
+
+**Decisions (do not re-litigate).**
+
+- **Unset means the selected route, with no noise.** The first route of the chain, or the pinned
+  one. No warning, no new row, a config without routes untouched. The plan said "silently using
+  the main model is a bug worth a warning"; that was not done, because unset is a supported,
+  documented choice and warning on the default would be noise on every config that predates
+  `aux`. The role table does say `(no aux route set)` where the user asks to see it.
+- **Only roles that exist get a row.** `summary` exists. `title` does not: nothing in the tree
+  generates a session title (a title is `SessionStore::rename`, typed by the user), so a `title`
+  row would be a config key with no consumer. `delegate` is slice 3. The plan's example table
+  (`summary`, `title`, `delegate`) was deliberately cut to what has a consumer. A role is added
+  to `ROLES` together with the code that uses it.
+- **A dead aux route is left as it is, and that is the decision.** The aux slot has no router:
+  the route spends its own `max_retries` (about fourteen seconds with the default 3) once, then
+  the summary falls back to the plain `[trimmed ...]` note with the reason in the readout, as
+  before. Reason: a summary is throwaway work; walking a fallback chain for it would spend a
+  more expensive route's tokens on housekeeping and hide a dead route behind latency. At most
+  one attempt per run bounds the cost. `max_retries = 0` on the aux route makes it fail fast. The
+  existing "fall back to the plain note" behaviour is unchanged
+  (`a_dead_aux_route_costs_the_summary_and_nothing_else`).
+- **A pin moves the turns, not an explicit `aux`.** With `aux` unset, a pinned run summarises on
+  the pinned route. With `aux = "cheap"` and `--route big`, the summary still goes to `cheap`.
+  This follows the plan's wording ("a pinned run's aux defaults to the pinned route"): pinning is
+  about where the user's work goes. The consequence, documented in USER.md: the text of older
+  turns goes to the aux route even on a run pinned to a local route for privacy.
+- **The aux provider is its own instance**, even when `aux` names the selected route, so an aux
+  request never shares a usage slot with a turn.
+- **`aux` is not part of the fallback chain** and is not required to be in it. It may name any
+  declared route, `default` included when `[provider]` is a route.
+- **Unchanged from slice 1:** `/model` and `--model` change the selected route's model only; the
+  aux provider is built once at start and does not follow. With `aux` unset it stays on the first
+  route even after a run hopped off it.
+
+**Not built, deliberately.**
+
+- **Session titles.** Nothing generates them; see above.
+- **Aux usage in the readout.** The aux request's tokens are not added to the per-turn usage
+  line or the session totals: the aux provider has its own usage slot, which nothing reads.
+- **A per-role route beyond `aux`.** One `aux` key serves every aux role. A `[provider.roles]`
+  table is the shape if a second role ever wants a different route; it waits for the second role.
+- **The dashboard** does not show `aux`, as it does not show the chain.
+
+**Left for slice 3.** The `delegate` tool (a child `Agent` from a named route with its own
+preamble, budget and session id, answer returned as a tool result, usage reported separately)
+and the `delegate` row of the role table, which should arrive with it through `ROLES`. The
+per-turn model-selection hook from slice 1's "not built" list is still open.
 
 ## M13 — Durable runs and out-of-process approvals
 
@@ -1223,7 +1290,7 @@ exactly once and is visible in the readout.
 ```sh
 cd /mnt/sandbox/projects/rust-agent
 git pull                              # repo: github.com/mmhorda/eclipse
-CARGO_NET_OFFLINE=1 ./verify.sh      # 638 tests, fmt + clippy, must be green
+CARGO_NET_OFFLINE=1 ./verify.sh      # 651 tests, fmt + clippy, must be green
 ./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why
 ```
 
