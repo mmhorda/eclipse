@@ -18,12 +18,14 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   the skill `requires` tools. `[skills] index_budget_chars` (default 4000) caps it; what does
   not fit is dropped with a note that names it.
 - **Broken skills are reported, not ignored**: a missing `name`, an unterminated fence, an
-  empty body, invalid UTF-8 or a `SKILL.md` that is a directory shows up marked broken with
-  the reason, and stays out of the prompt.
+  empty body, invalid UTF-8, a `SKILL.md` that is a directory, or a `SKILL.md` larger than
+  256 KB shows up marked broken with the reason, and stays out of the prompt.
 - **`skill_view`** (`allow`) loads a skill's body, or a linked file under `references/`,
   `scripts/` or `templates/`; `../`, absolute paths and symlinks that leave the skill's
-  directory are refused. **`skill_manage`** (`ask`) creates a skill (never over an existing
-  one), patches `SKILL.md` or a supporting file, and writes supporting files.
+  directory are refused, and so is a linked file over 256 KB rather than read into the
+  conversation. **`skill_manage`** (`ask`) creates a skill (never over an existing
+  one), patches `SKILL.md` or a supporting file, and writes supporting files. An argument of
+  the wrong type is an error, never a silent default.
 - **`eclipse skills list [--json]`, `eclipse skills view <name>` and `eclipse skills
   validate`** (exits non-zero and names every broken skill).
 - The opening pane gains a `skills` group, by source.

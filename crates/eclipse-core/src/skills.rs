@@ -37,6 +37,11 @@ const MAX_DEPTH: usize = 3;
 /// Ceiling on the linked files listed for one skill, for the same reason.
 const MAX_LINKED: usize = 200;
 const MAX_LINKED_DEPTH: usize = 4;
+/// The largest `SKILL.md` — or file a skill links — that the loader will read. A skill is
+/// instructions, not a data store: a bigger file is reported with its size rather than slurped
+/// into memory and into the conversation. The same number is the write limit in `skill_manage`,
+/// so nothing the agent writes is too big for it to read back.
+pub const MAX_SKILL_FILE_BYTES: u64 = 256 * 1024;
 
 const PREAMBLE: &str = "Skills are saved procedures. When a task matches one, call `skill_view` \
 with its name to load it before you start, and follow it. `skill_view` with a `path` loads a \
@@ -598,6 +603,12 @@ fn read_skill(path: &Path) -> Result<Skill, String> {
     match std::fs::metadata(path) {
         Ok(m) if m.is_dir() => return Err("`SKILL.md` is a directory, not a file".into()),
         Ok(m) if !m.is_file() => return Err("`SKILL.md` is not a regular file".into()),
+        Ok(m) if m.len() > MAX_SKILL_FILE_BYTES => {
+            return Err(format!(
+                "`SKILL.md` is {} bytes; the limit is {MAX_SKILL_FILE_BYTES}",
+                m.len()
+            ))
+        }
         Ok(_) => {}
         Err(e) => return Err(format!("cannot read `SKILL.md`: {e}")),
     }
@@ -896,6 +907,25 @@ mod tests {
         );
         let err = parse("---\nname: a\ntags: [x, y\n---\nbody\n").unwrap_err();
         assert!(err.contains("`tags`"), "{err}");
+    }
+
+    #[test]
+    fn a_skill_file_over_the_size_limit_is_reported_rather_than_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path();
+        write(&dir.join("good/SKILL.md"), &skill_md("good", "works"));
+        let mut huge = skill_md("huge", "far too big");
+        huge.push_str(&"x".repeat(MAX_SKILL_FILE_BYTES as usize + 1));
+        write(&dir.join("huge/SKILL.md"), &huge);
+
+        let report = discover(&[root(Source::Shared, dir)]);
+        let broken: Vec<String> = report
+            .broken()
+            .map(|f| f.broken_reason().unwrap().to_string())
+            .collect();
+        assert_eq!(broken.len(), 1, "{broken:?}");
+        assert!(broken[0].contains("bytes; the limit is"), "{}", broken[0]);
+        assert_eq!(report.active().count(), 1, "the good skill still loads");
     }
 
     #[test]

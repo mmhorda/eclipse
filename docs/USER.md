@@ -509,10 +509,10 @@ one it left out. A dropped skill can still be loaded by name; it is only missing
 Nothing is ever cut in half to make it fit.
 
 **A broken skill is reported, not ignored.** A skill with no `name`, a frontmatter fence that
-never closes, an empty body, a file that is not UTF-8, or a `SKILL.md` that is a directory is
-*broken*. It is not put in the prompt, it never replaces a working skill of the same name, and
-it appears in `eclipse skills list` marked `BROKEN` with the reason and the path. The agent's
-startup prints the same reasons on stderr.
+never closes, an empty body, a file that is not UTF-8, a `SKILL.md` that is a directory, or a
+`SKILL.md` larger than 256 KB is *broken*. It is not put in the prompt, it never replaces a
+working skill of the same name, and it appears in `eclipse skills list` marked `BROKEN` with
+the reason and the path. The agent's startup prints the same reasons on stderr.
 
 **From the command line.**
 
@@ -531,7 +531,8 @@ reason and an unknown name with the names that exist.
 - `skill_view` (`allow`) loads a skill's instructions and lists the files it links, or reads
   one of those files when given a `path`. It only reads inside that skill's own directory:
   `..`, absolute paths and symlinks that lead out are refused, with the skill named and the
-  reason. It is `allow` because it reads a file the agent was pointed at by its own prompt.
+  reason; so is a file larger than 256 KB, rather than being read into the conversation. It is
+  `allow` because it reads a file the agent was pointed at by its own prompt.
 - `skill_manage` (`ask`) writes the skills directory, so each call is a prompt that says
   where it will write. `create` takes a name, a one-line description and a body, and refuses a
   name that already exists (even a broken one) rather than overwrite it. `patch` replaces one

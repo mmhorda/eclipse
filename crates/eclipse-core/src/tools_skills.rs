@@ -106,9 +106,10 @@ are run with the `shell` tool, with `cwd` set to the skill's directory."
                 found.path.display()
             )));
         }
-        match args["path"].as_str() {
-            Some(path) => read_linked(found, path),
+        match args.get("path").filter(|v| !v.is_null()) {
             None => Ok(render_skill(found)),
+            Some(Value::String(path)) => read_linked(found, path),
+            Some(_) => Err(invalid("`path` must be a string".into())),
         }
     }
 }
@@ -145,6 +146,13 @@ fn read_linked(found: &Found, path: &str) -> Result<String, ToolError> {
     })?;
     if !meta.is_file() {
         return Err(refuse("it is not a regular file".into()));
+    }
+    if meta.len() > skills::MAX_SKILL_FILE_BYTES {
+        return Err(refuse(format!(
+            "it is {} bytes and the limit for a file a skill loads is {}",
+            meta.len(),
+            skills::MAX_SKILL_FILE_BYTES
+        )));
     }
     let bytes = std::fs::read(&resolved).map_err(|e| refuse(format!("cannot read it: {e}")))?;
     let text = String::from_utf8(bytes).map_err(|_| refuse("it is not UTF-8 text".into()))?;
@@ -242,8 +250,22 @@ Use `patch` to change it, or choose another name",
     fn patch(&self, args: &Value) -> Result<String, ToolError> {
         let name = str_arg(args, "name")?;
         let old = str_arg(args, "old")?;
-        let new = args["new"].as_str().unwrap_or("");
-        let rel = args["path"].as_str().unwrap_or(SKILL_FILE);
+        // An argument that is present but of the wrong type is an error: reading it as "absent"
+        // would turn a malformed `new` into a silent deletion.
+        let new = match args.get("new").filter(|v| !v.is_null()) {
+            None => "",
+            Some(Value::String(new)) => new.as_str(),
+            Some(_) => {
+                return Err(invalid(
+                    "`new` must be a string; omit it to delete `old`".into(),
+                ))
+            }
+        };
+        let rel = match args.get("path").filter(|v| !v.is_null()) {
+            None => SKILL_FILE,
+            Some(Value::String(rel)) => rel.as_str(),
+            Some(_) => return Err(invalid("`path` must be a string".into())),
+        };
         if old.is_empty() {
             return Err(invalid("`old` must not be empty".into()));
         }
@@ -609,6 +631,38 @@ mod tests {
             message.contains("broken") && message.contains("name"),
             "{message}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_linked_file_over_the_size_limit_is_refused_rather_than_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        backup(tmp.path());
+        let big = tmp.path().join("skills/backup/templates/big.txt");
+        write(&big, &"x".repeat(skills::MAX_SKILL_FILE_BYTES as usize + 1));
+        let tool = SkillViewTool::new(root(tmp.path()));
+        let message = err(tool
+            .call(json!({"name": "backup", "path": "templates/big.txt"}))
+            .await);
+        assert!(message.contains("limit"), "{message}");
+        assert!(message.contains("backup"), "names the skill: {message}");
+    }
+
+    #[tokio::test]
+    async fn an_argument_of_the_wrong_type_is_an_error_rather_than_a_silent_default() {
+        let tmp = tempfile::tempdir().unwrap();
+        backup(tmp.path());
+        let view = SkillViewTool::new(root(tmp.path()));
+        let message = err(view.call(json!({"name": "backup", "path": 7})).await);
+        assert!(message.contains("`path` must be a string"), "{message}");
+
+        let manage = SkillManageTool::new(root(tmp.path()));
+        let before = std::fs::read_to_string(tmp.path().join("skills/backup/SKILL.md")).unwrap();
+        let message = err(manage
+            .call(json!({"action": "patch", "name": "backup", "old": "Run the script.", "new": 7}))
+            .await);
+        assert!(message.contains("`new` must be a string"), "{message}");
+        let after = std::fs::read_to_string(tmp.path().join("skills/backup/SKILL.md")).unwrap();
+        assert_eq!(before, after, "nothing was written");
     }
 
     #[tokio::test]
