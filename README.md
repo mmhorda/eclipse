@@ -38,7 +38,7 @@ or keys.
 | Crate | Kind | Purpose |
 |-------|------|---------|
 | `agent-core` | library | Config loader, JSONL session store, OpenAI-compatible provider (`reqwest` + `serde`), tool registry with policy gating and built-in tools, agent runtime. |
-| `agent-cli` | binary `rust-agent` | `clap` CLI: REPL, single-shot `run`, `config init/show/path`, `sessions list/show/delete/rename/export`. Streams replies as they are generated. Plain ANSI colors, no TUI framework. |
+| `agent-cli` | binary `rust-agent` | `clap` CLI: REPL, single-shot `run`, `config init/show/path`, `sessions list/show/delete/rename/export/prune`. Streams replies as they are generated. The REPL has line editing and persistent history (`rustyline`) on a terminal. Plain ANSI colors, no TUI framework. |
 | `agent-web` | binary `rust-agent-web` | `axum` dashboard bound to loopback behind a token login: server-rendered single page, vanilla JS, `/healthz`, session API, SSE chat API with token streaming and in-page tool approval. |
 
 ### Tools and gating
@@ -71,6 +71,7 @@ approver says yes) or `allow`. Defaults: `read_file = allow`, everything else `a
   swap in an internal one. Classification lives in `agent_core::netguard` and takes the
   resolved IP, so it is tested without DNS. There is no allow-list override: fetching
   internal services is intentionally impossible.
+- `fetch` turns HTML into plain text by default (see [HTML to text](#html-to-text-for-fetch)).
 - Tool output is truncated before it goes back to the model.
 - Runs on the same session are serialised within one process (not across the CLI and
   dashboard at once), and tool calls left unanswered by an
@@ -91,6 +92,51 @@ reported as an error rather than treated as a complete answer. Text the model wr
 before a tool call is printed too. The provider `timeout_secs` bounds the whole
 request, streams included.
 
+#### HTML to text for fetch
+
+When a response is HTML (a `text/html` / `application/xhtml` content type, or a body
+starting with `<!doctype html` / `<html` when the type is not json/image/audio/video),
+`fetch` converts it before returning it to the model: tags are stripped, `<script>`,
+`<style>`, `<template>`, `<svg>` and `<noscript>` content and comments are dropped,
+entities are decoded, whitespace is collapsed, block elements become blank-line separated
+paragraphs, list items become `- ` lines, `<pre>` keeps its layout and links show as
+`text (href)`. The output starts with a `note:` line saying it was converted.
+
+This is a small std-only converter, **not a renderer**: no JavaScript, CSS or layout,
+tables are flattened to text lines, and pages that build their content client-side come
+out nearly empty. Malformed or truncated HTML is tolerated, not repaired. To get the
+source instead, pass `"raw": true` in the tool call, or set `tools.fetch_html = "raw"`
+to make raw the default (the per-call argument overrides it). Output is still capped at
+`max_output_bytes` and SSRF protection is unchanged.
+
+### Provider retries
+
+`provider` requests are retried only for **HTTP 429 and 5xx**, with exponential
+backoff: `retry_base_delay_ms` (default 2000), doubled each time, so 2 s / 4 s / 8 s for
+`max_retries = 3` (up to 4 requests in total). A `Retry-After` header in seconds is
+honoured (capped at 30 s; a longer wait fails immediately rather than blocking). Other
+4xx responses (bad key, bad request) and network errors (connection refused, timeout)
+are **not** retried: they fail at once. A stream is retried only if it failed before the
+first byte; once text has started arriving a failure is reported, not replayed. When
+attempts run out the error names the status and says `gave up after N attempt(s)`.
+Set `max_retries = 0` to disable.
+
+### Context budget
+
+Long sessions eventually exceed the model's context window. Set
+`provider.context_budget_tokens` (default `0` = disabled) and, before each model call,
+the CLI and the dashboard estimate the request size (**characters / 4**, a rough
+heuristic that varies by tokenizer and language, so leave headroom) including the
+system prompt and tool definitions. If it is over budget the oldest turns are dropped
+(a turn is a user message and everything up to the next one, so a tool call is never
+separated from its result) until it fits. The system prompt and the most recent turn
+are always kept, even if that single turn alone exceeds the budget. A note such as
+`[trimmed 12 older turns (31 messages) to fit the context budget; earlier conversation
+is not shown]` is appended to the system prompt so the model knows history is missing.
+Only what is **sent** is trimmed: the stored session is untouched. The CLI prints a dim
+line on stderr and the dashboard receives a `context_trimmed` event. This is trimming,
+not summarisation: trimmed content is simply not seen by the model.
+
 ### Storage
 
 - Config: `$XDG_CONFIG_HOME/rust-agent/config.toml` (default `~/.config/rust-agent/`),
@@ -98,7 +144,13 @@ request, streams included.
 - Sessions: `$XDG_STATE_HOME/rust-agent/sessions/<id>.jsonl` (default
   `~/.local/state/rust-agent/sessions`), one `{ts, message}` record per line, files `0600`.
   A title set with `sessions rename` is kept in `<id>.meta.json` beside it; the
-  transcript is never rewritten. The system prompt is not stored.
+  transcript is never rewritten. The system prompt is not stored. Nothing is ever
+  pruned automatically; see `sessions prune`.
+- REPL history: `$XDG_STATE_HOME/rust-agent/history` (default
+  `~/.local/state/rust-agent/history`), mode `0600`, last 1000 lines, saved after each
+  entered line and shared across REPL runs. It is used only on a terminal; with piped
+  stdin or stdout the REPL reads plain lines and writes no history. Ctrl-C clears the
+  current line, Ctrl-D exits.
 - A crash can leave a truncated final line. Loading skips it with a warning on
   stderr and the session still loads; appending cuts it off first so records are never
   glued together. Corruption anywhere else is still an error.
@@ -128,6 +180,7 @@ echo "explain this" | ./target/release/rust-agent run -
 ./target/release/rust-agent sessions rename <id> "Trip planning"
 ./target/release/rust-agent sessions export <id> --format markdown transcript.md
 ./target/release/rust-agent sessions delete <id>
+./target/release/rust-agent sessions prune --keep-days 30 --keep-count 200
 ./target/release/rust-agent run -s <id> "follow-up question"
 
 # 3. local dashboard (http://127.0.0.1:8787); sign in with web.auth_token from the config
@@ -142,6 +195,14 @@ echo "explain this" | ./target/release/rust-agent run -
 | `sessions rename <id> <title>` | Set a title (1-200 chars, no control characters) |
 | `sessions delete <id>` | Remove the transcript and its title; errors if it does not exist |
 | `sessions export <id> [--format json\|markdown] [--force] <path>` | Full transcript, default `json` |
+| `sessions prune [--keep-days N] [--keep-count N] [--force]` | Delete old sessions and their `.meta.json` sidecars; prints how many were removed |
+
+`prune` is always an explicit action; nothing prunes automatically, on tool calls or
+otherwise. A session is deleted if its last activity is older than `--keep-days`, or if
+it is not among the `--keep-count` most recently active sessions. Omitted flags fall
+back to `[sessions] retention_keep_days` / `retention_keep_count` (both default `0` =
+that limit is off); if neither limit is set the command refuses to run. Deleting more
+than 10 sessions requires `--force`, otherwise nothing is removed.
 
 `export` writes every turn in order, including assistant tool calls (name, id,
 arguments) and tool results. JSON (`rust-agent-session/1`) carries each record with its
@@ -187,7 +248,8 @@ explanatory error and the dashboard starts with chat disabled.
 
 Chat SSE events, in order: `session`, then `delta` (text chunks), `tool_call` /
 `tool_result`, `approval_request` / `approval_resolved`, finally `message` (the full
-text, always sent) or `error`, then `done`. Browsers that cannot show deltas can ignore
+text, always sent) or `error`, then `done`. When the context budget trims history a
+`context_trimmed` `{turns, messages}` event is sent before the model call. Browsers that cannot show deltas can ignore
 them and use `message`.
 
 #### Approvals in the dashboard
@@ -213,7 +275,10 @@ put it behind a proxy or tunnel: it is plain HTTP with a single shared token.
 classification for SSRF, shell process-group kill (a grandchild must die), the provider
 (against local mock HTTP and SSE servers), the runtime loop (scripted provider), CLI
 binaries (incl. incremental output and session commands) and the web routes (login/401,
-approval approve/deny/timeout, delta events). CI
+approval approve/deny/timeout, delta events), session retention pruning (incl. meta
+sidecars and the `--force` guard), provider retry/backoff against a scripted mock server,
+HTML-to-text and the raw option, REPL history round-trip and the no-TTY fallback, and
+context-budget trimming. CI
 (`.github/workflows/ci.yml`) runs `fmt`, `clippy -D warnings` and tests.
 
 ## TODO
@@ -227,21 +292,26 @@ Done (see the sections above):
 - [x] Interactive approval for `ask` tools in the dashboard.
 - [x] Dashboard authentication (generated token, login cookie).
 - [x] Session delete / rename / export.
+- [x] Disk retention for sessions: explicit `sessions prune` (by age and/or count,
+      `--force` above 10); deliberately not automatic.
+- [x] Retries with exponential backoff for provider 429/5xx.
+- [x] HTML-to-text for `fetch` (approximate; raw HTML on request).
+- [x] REPL line editing and persistent history.
+- [x] Context-window management by trimming oldest turns to
+      `provider.context_budget_tokens` (heuristic chars/4).
 
 Honest list of what is **not** implemented:
 
-- [ ] Disk retention policy for sessions (nothing is ever pruned automatically; use
-      `sessions delete`).
 - [ ] Multi-channel gateways (chat bots, email, messaging apps) — currently only CLI and web.
-- [ ] Long-term memory, context-window management / summarisation of long sessions.
-- [ ] Line editing / history in the REPL; markdown rendering.
-- [ ] Native (non-OpenAI-compatible) provider APIs; retries and rate-limit backoff.
+- [ ] Long-term memory and summarisation of long sessions (trimming exists; nothing is
+      summarised or remembered).
+- [ ] Markdown rendering in the CLI.
+- [ ] Native (non-OpenAI-compatible) provider APIs.
 - [ ] Plugin/tool extension mechanism beyond the Rust `Tool` trait; MCP support.
 - [ ] Release packaging and published crates.
 - [ ] Real sandboxing for `shell` (timeout + output cap + process-group kill + optional
       allowlist only; no filesystem or network isolation, and a child that leaves its
       process group escapes the kill).
-- [ ] HTML-to-text for `fetch`.
 - [ ] TLS / multi-user auth, which binding the dashboard beyond loopback would need
       (it stays loopback-only).
 
