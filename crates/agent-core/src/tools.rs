@@ -3,7 +3,7 @@
 //! Every tool is registered with a [`Policy`]. `Deny` tools are not advertised to the
 //! model and never run; `Ask` tools run only if the front-end's [`Approver`] agrees.
 
-use crate::config::{Policy, ToolsConfig};
+use crate::config::{FetchHtml, Policy, ToolsConfig};
 use async_trait::async_trait;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -140,10 +140,13 @@ impl ToolRegistry {
             cfg.shell,
         );
         r.register(
-            Arc::new(Fetch::new(
-                Duration::from_secs(cfg.fetch_timeout_secs),
-                cfg.max_output_bytes,
-            )),
+            Arc::new(
+                Fetch::new(
+                    Duration::from_secs(cfg.fetch_timeout_secs),
+                    cfg.max_output_bytes,
+                )
+                .with_html(cfg.fetch_html),
+            ),
             cfg.fetch,
         );
         r
@@ -550,9 +553,14 @@ impl Tool for Shell {
     }
 }
 
+/// When converting HTML to text, read up to this many times `max_bytes` of markup so
+/// that the text, which is much shorter than the source, can still fill the budget.
+const HTML_READ_FACTOR: usize = 8;
+
 pub struct Fetch {
     timeout: Duration,
     max_bytes: usize,
+    html: FetchHtml,
     /// Lets tests talk to a loopback mock server; never compiled into release builds.
     #[cfg(test)]
     allow_internal: bool,
@@ -563,9 +571,15 @@ impl Fetch {
         Self {
             timeout,
             max_bytes,
+            html: FetchHtml::Text,
             #[cfg(test)]
             allow_internal: false,
         }
+    }
+
+    pub fn with_html(mut self, html: FetchHtml) -> Self {
+        self.html = html;
+        self
     }
 
     /// SSRF policy: reject IP literals and localhost names, resolve the host and
@@ -595,11 +609,15 @@ impl Tool for Fetch {
         "fetch"
     }
     fn description(&self) -> &str {
-        "HTTP GET a public http(s) URL and return the response body as text. \
+        "HTTP GET a public http(s) URL and return the response body as text. HTML pages are \
+         converted to approximate plain text unless `raw` is true. \
          Private, loopback and link-local hosts are blocked."
     }
     fn parameters(&self) -> Value {
-        json!({"type":"object","properties":{"url":{"type":"string"}},"required":["url"]})
+        json!({"type":"object","properties":{
+            "url":{"type":"string"},
+            "raw":{"type":"boolean","description":"return HTML source instead of converted text"}
+        },"required":["url"]})
     }
     fn describe_call(&self, args: &Value) -> String {
         format!("GET {}", args["url"].as_str().unwrap_or("?"))
@@ -636,6 +654,25 @@ impl Tool for Fetch {
             .get(reqwest::header::LOCATION)
             .map(|v| format!("location: {}\n", String::from_utf8_lossy(v.as_bytes())))
             .unwrap_or_default();
+        let content_type = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let want_raw = match args.get("raw").and_then(Value::as_bool) {
+            Some(raw) => raw,
+            None => self.html == FetchHtml::Raw,
+        };
+        // A declared HTML page gets a larger read budget because its text is far shorter
+        // than its markup; anything else (including sniffed HTML) uses the normal cap.
+        let declared_html = content_type
+            .as_deref()
+            .is_some_and(|c| c.to_ascii_lowercase().contains("html"));
+        let limit = if declared_html && !want_raw {
+            self.max_bytes.saturating_mul(HTML_READ_FACTOR)
+        } else {
+            self.max_bytes
+        };
         let mut body = Vec::new();
         while let Some(chunk) = resp
             .chunk()
@@ -643,13 +680,31 @@ impl Tool for Fetch {
             .map_err(|e| ToolError::Failed(e.to_string()))?
         {
             body.extend_from_slice(&chunk);
-            if body.len() > self.max_bytes {
+            if body.len() > limit {
                 break;
             }
         }
+        let cut = body.len() > limit;
+        body.truncate(limit);
+        let text = String::from_utf8_lossy(&body).into_owned();
+        let (note, text) = if !want_raw
+            && crate::html::looks_like_html(content_type.as_deref(), &text)
+        {
+            (
+                "note: HTML converted to approximate plain text (pass \"raw\": true for the source)\n",
+                crate::html::to_text(&text),
+            )
+        } else {
+            ("", text)
+        };
+        let marker = if cut {
+            "\n[response body truncated]"
+        } else {
+            ""
+        };
         Ok(format!(
-            "status: {status}\n{location}{}",
-            String::from_utf8_lossy(&body)
+            "status: {status}\n{location}{note}{}{marker}",
+            truncate(text, self.max_bytes)
         ))
     }
 }
@@ -1052,6 +1107,107 @@ mod tests {
                     .output
                     .contains("location: http://127.0.0.1:9/elsewhere")
         );
+    }
+
+    /// Serves one response with the given headers/body and fetches it through the tool.
+    async fn fetch_from_mock(
+        headers: &'static str,
+        body: &'static str,
+        html: FetchHtml,
+        args: Value,
+    ) -> ToolOutcome {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\n{headers}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(resp.as_bytes()).await.unwrap();
+        });
+        let mut r = ToolRegistry::new(4096);
+        r.register(
+            Arc::new(
+                Fetch {
+                    allow_internal: true,
+                    ..Fetch::new(Duration::from_secs(5), 4096)
+                }
+                .with_html(html),
+            ),
+            Policy::Allow,
+        );
+        let mut args = args;
+        args["url"] = json!(url);
+        let out = r.dispatch("fetch", &args.to_string(), &DenyAll).await;
+        server.await.unwrap();
+        out
+    }
+
+    const PAGE: &str = "<!doctype html><html><head><title>T</title><script>evil()</script></head>\
+        <body><h1>Hello</h1><p>one &amp; two</p></body></html>";
+
+    #[tokio::test]
+    async fn fetch_converts_html_to_text_by_default() {
+        let out = fetch_from_mock(
+            "content-type: text/html; charset=utf-8\r\n",
+            PAGE,
+            FetchHtml::Text,
+            json!({}),
+        )
+        .await;
+        assert!(!out.is_error, "{}", out.output);
+        assert!(out.output.starts_with("status: 200 OK\n"), "{}", out.output);
+        assert!(
+            out.output.contains("note: HTML converted"),
+            "{}",
+            out.output
+        );
+        assert!(
+            out.output.ends_with("T\n\nHello\n\none & two"),
+            "{}",
+            out.output
+        );
+        assert!(!out.output.contains("<p>") && !out.output.contains("evil"));
+
+        // Also when the server sends no useful content type.
+        let out = fetch_from_mock("", PAGE, FetchHtml::Text, json!({})).await;
+        assert!(out.output.contains("Hello") && !out.output.contains("<h1>"));
+    }
+
+    #[tokio::test]
+    async fn fetch_can_return_raw_html_per_call_or_by_config() {
+        let ct = "content-type: text/html\r\n";
+        let out = fetch_from_mock(ct, PAGE, FetchHtml::Text, json!({"raw": true})).await;
+        assert!(out.output.contains("<h1>Hello</h1>") && !out.output.contains("note: HTML"));
+        let out = fetch_from_mock(ct, PAGE, FetchHtml::Raw, json!({})).await;
+        assert!(
+            out.output.contains("<script>evil()</script>"),
+            "{}",
+            out.output
+        );
+        let out = fetch_from_mock(ct, PAGE, FetchHtml::Raw, json!({"raw": false})).await;
+        assert!(out.output.contains("note: HTML converted") && !out.output.contains("<h1>"));
+    }
+
+    #[tokio::test]
+    async fn fetch_leaves_non_html_bodies_alone() {
+        let out = fetch_from_mock(
+            "content-type: application/json\r\n",
+            r#"{"html":"<p>x</p>"}"#,
+            FetchHtml::Text,
+            json!({}),
+        )
+        .await;
+        assert!(
+            out.output.ends_with(r#"{"html":"<p>x</p>"}"#),
+            "{}",
+            out.output
+        );
+        assert!(!out.output.contains("note:"));
     }
 
     #[test]

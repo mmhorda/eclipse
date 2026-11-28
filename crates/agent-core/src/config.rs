@@ -55,6 +55,16 @@ fn expand_tilde(p: &Path, env: EnvFn) -> PathBuf {
 }
 
 /// What happens when the model asks for a tool.
+/// How `fetch` returns an HTML response by default.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FetchHtml {
+    /// Convert to approximate plain text (see `agent_core::html`).
+    Text,
+    /// Return the HTML source unchanged.
+    Raw,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Policy {
@@ -158,6 +168,9 @@ pub struct ToolsConfig {
     /// If non-empty, `shell` only runs these program names, without a shell.
     pub shell_allowlist: Vec<String>,
     pub fetch_timeout_secs: u64,
+    /// `text` (default) converts HTML responses to plain text; `raw` returns the source.
+    /// The model can override per call with `{"raw": true|false}`.
+    pub fetch_html: FetchHtml,
     /// Tool output is truncated to this many bytes before reaching the model.
     pub max_output_bytes: usize,
 }
@@ -173,6 +186,7 @@ impl Default for ToolsConfig {
             shell_timeout_secs: 30,
             shell_allowlist: Vec::new(),
             fetch_timeout_secs: 20,
+            fetch_html: FetchHtml::Text,
             max_output_bytes: 32 * 1024,
         }
     }
@@ -372,6 +386,8 @@ shell_timeout_secs = 30
 # When non-empty, `shell` runs only these programs, directly (no shell syntax).
 # shell_allowlist = ["ls", "git", "cat"]
 fetch_timeout_secs = 20
+# HTML responses from `fetch`: "text" (approximate plain text) or "raw" (the source).
+# fetch_html = "text"
 max_output_bytes = 32768
 
 [sessions]
