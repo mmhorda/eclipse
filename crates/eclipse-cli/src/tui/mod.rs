@@ -10,6 +10,7 @@
 //! forces it on one. That keeps piping and scripting exactly as they were.
 
 pub mod app;
+pub mod logo;
 pub mod view;
 
 use crate::approve::{Choice, SessionAllows};

@@ -875,6 +875,30 @@ not a tool, and `tool_count` sums `groups`, so mixing them would print a tool co
 Markdown files. The list comes from `skills_cli::discover`, the same discovery as the prompt
 index, and an empty list draws no section at all.
 
+**The mark is computed, not embedded.** `tui/logo.rs` renders the logo into cells from the same
+geometry as `assets/logo/build_logo.py` — no PNG, no image protocol, nothing that needs a
+terminal to support anything beyond truecolor, which the palette already assumes. One `▀` per
+cell, the upper half in the foreground and the lower half in the background, gives two subpixels
+of vertical resolution, so a 32-square grid of subpixels draws as a square 32 columns wide and 16
+rows tall. The grid is composed once (`OnceLock`) and cloned per frame; a static picture does not
+need re-deriving.
+
+Three rules in there are the result of looking at it rather than reasoning about it:
+
+- **The ring is drawn last**, over the disc's softened rim, and starts a subpixel inside it.
+  Drawn before the disc, or flush with it, every cell that straddles the rim renders half ring
+  and half disc — a grey bead — and the corona reads as a necklace.
+- **The glow is one-sided**, `glow()` rather than an annulus. An annulus has two edges, and its
+  inner edge leaves a dark seam between the ring and the bloom, so the corona looks like two
+  rings with a gap.
+- **The glow fades out before the last subpixel.** It is wider than the tile it sits on; without
+  the fade it stops dead on a straight line and the backdrop reads as a square behind the disc.
+
+The numbers are the master's proportions except for the ring, which is about five times thicker
+than `RING_W`/`BOX` and the disc slightly smaller: 9 units of 512 is a third of a subpixel at this
+size. `assets/logo/README.md` has the same story for the ≤64 px rasters, and `optics()` there is
+the same compromise.
+
 ## Approvals and the run's provider
 
 Two seams in this area are worth knowing about, because features hang off them.

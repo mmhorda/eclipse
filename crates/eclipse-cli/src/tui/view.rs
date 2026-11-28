@@ -5,6 +5,7 @@
 //! once the width is known, which is only known inside `draw`.
 
 use super::app::{self, Activity, App, Block, Menu, NoteKind, Picker, ToolState, Welcome};
+use super::logo;
 use crate::approve::Choice;
 use crate::status;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -289,13 +290,59 @@ fn welcome_lines(welcome: &Welcome, session: Option<&str>, width: usize) -> Vec<
         .map(|(_, v)| v.chars().count())
         .max()
         .unwrap_or(0);
+
+    // Three shapes, widest first. The splash — the mark on the left, the name over the facts on
+    // the right — is what the pane is for. The other two are what is left when the terminal is
+    // too narrow to hold a picture and a column of values without one of them wrapping: first
+    // the name with the facts beside it, then the name spelled out with the facts beneath.
+    let splash = width >= logo::MARK_COLS + 3 + WORDMARK_COLS;
     let side_by_side = width >= WORDMARK_COLS + 3 + label_width + value_width;
 
-    if side_by_side {
+    if splash {
+        let right_width = width - logo::MARK_COLS - 3;
+        let mut right: Vec<Vec<Span<'static>>> = art
+            .iter()
+            .enumerate()
+            .map(|(row, line)| {
+                vec![Span::styled(
+                    line.clone(),
+                    Style::default().fg(logo::wordmark_row_colour(row, art.len())),
+                )]
+            })
+            .collect();
+        right.push(Vec::new());
+        for (label, value) in &facts {
+            right.push(vec![
+                Span::styled(format!("{label:<label_width$}"), Style::default().fg(FAINT)),
+                Span::styled(
+                    truncate(value, right_width.saturating_sub(label_width)),
+                    Style::default().fg(colour_for(label)),
+                ),
+            ]);
+        }
+
+        // The facts column is shorter than the mark, so it is centred against it rather than
+        // hanging off the top — the mark is the tall thing here, not the text.
+        let mark = logo::mark();
+        let rows = mark.len().max(right.len());
+        let pad = rows.saturating_sub(right.len()) / 2;
+        for i in 0..rows {
+            let mut spans: Vec<Span<'static>> = Vec::new();
+            match mark.get(i) {
+                Some(line) => spans.extend(line.spans.iter().cloned()),
+                None => spans.push(Span::raw(" ".repeat(logo::MARK_COLS))),
+            }
+            spans.push(Span::raw("   "));
+            if let Some(line) = i.checked_sub(pad).and_then(|j| right.get(j)) {
+                spans.extend(line.iter().cloned());
+            }
+            out.push(Line::from(spans));
+        }
+    } else if side_by_side {
         for (i, row) in art.iter().enumerate() {
             let mut spans = vec![Span::styled(
                 format!("{row}   "),
-                Style::default().fg(ACCENT),
+                Style::default().fg(logo::wordmark_row_colour(i, art.len())),
             )];
             if let Some((label, value)) = facts.get(i) {
                 spans.push(Span::styled(
@@ -965,6 +1012,48 @@ mod tests {
                 assert!(drawn <= width, "{drawn} chars at width {width}: {line:?}");
             }
         }
+    }
+
+    #[test]
+    fn the_pane_draws_the_mark_beside_the_name_when_there_is_room() {
+        let wide = text_of(&welcome_lines(&sample_welcome(), None, 100));
+        let mark_rows = wide
+            .lines()
+            .filter(|l| l.contains('▀'))
+            .collect::<Vec<_>>()
+            .len();
+        assert_eq!(
+            mark_rows,
+            super::logo::MARK_ROWS,
+            "the whole mark is drawn:\n{wide}"
+        );
+        assert!(wide.contains('█'), "and the name beside it:\n{wide}");
+    }
+
+    #[test]
+    fn the_facts_sit_under_the_name_beside_the_mark() {
+        // The splash is a picture with a column of text next to it. If a value ends up on the
+        // same line as a block glyph the two have been drawn beside each other instead, which
+        // is what the pre-mark layout did and what this replaced.
+        for line in welcome_lines(&sample_welcome(), None, 100) {
+            let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+            assert!(
+                !(text.contains('█') && text.contains("workspace")),
+                "a fact shares a line with the name: {text:?}"
+            );
+        }
+        let shown = text_of(&welcome_lines(&sample_welcome(), None, 100));
+        assert!(shown.contains("workspace"), "{shown}");
+    }
+
+    #[test]
+    fn the_mark_gives_way_to_the_name_when_the_terminal_is_too_narrow() {
+        // One column short of holding the mark and the name: the picture goes, the facts stay.
+        let just_too_narrow = super::logo::MARK_COLS + 3 + WORDMARK_COLS - 1;
+        let shown = text_of(&welcome_lines(&sample_welcome(), None, just_too_narrow));
+        assert!(!shown.contains('▀'), "no half-drawn mark:\n{shown}");
+        assert!(shown.contains('█'), "the wordmark takes its place:\n{shown}");
+        assert!(shown.contains("workspace"), "{shown}");
     }
 
     #[test]

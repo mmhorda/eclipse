@@ -19,6 +19,10 @@ the dark. Two variants, because a glow mark cannot work on both backgrounds.
 - **Web/UI on a light theme:** `eclipse-mark-light.svg`.
 - **Favicon:** `eclipse.ico`, or the 32/64 px PNGs if you prefer explicit sizes.
 - **README, social card, anything that should look photographic:** `eclipse-render.png`.
+- **The terminal interface:** none of these. `crates/eclipse-cli/src/tui/logo.rs` recomputes the
+  mark into truecolor half-blocks from the same geometry, because a TUI has no image protocol.
+  If you change a radius or a colour here, change it there too; it carries the same `optics()`
+  compromise, and more of it, since a terminal cell is a coarse pixel.
 
 ## Regenerating
 

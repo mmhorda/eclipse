@@ -1140,18 +1140,24 @@ shell_allowlist = ["date", "ls", "git", "cat"]
 shell syntax, so anything else is refused rather than asked.
 
 **The opening pane.** `eclipse` opens on a pane that says what the agent is before it says
-anything else: the wordmark, the version, the model, the endpoint it will talk to, the
-workspace it may touch, every tool the model is actually offered, grouped by where each one
-came from (`builtin`, `plugin:<name>`), and the skills that loaded, grouped by where they were
+anything else: the Eclipse mark, the wordmark, the version, the model, the endpoint it will talk
+to, the workspace it may touch, every tool the model is actually offered, grouped by where each
+one came from (`builtin`, `plugin:<name>`), and the skills that loaded, grouped by where they were
 found (`shared`, `profile:<name>`, `workspace`, `plugin:<name>`). The skills are counted apart
 from the tools: a skill is Markdown the agent reads, not something it calls. It is a
 `Block` like any other, so it scrolls away as soon as there is a conversation — on a short
 terminal a pane that stays put would eat the screen.
 
+The mark is the logo, drawn in the terminal rather than pasted into it: a black disc, a white-hot
+corona ring, an amber bloom, in truecolor half-blocks. It is the same picture as
+`assets/logo/eclipse-mark.svg`, rendered at the resolution a terminal has.
+
 It shows only what exists. There is no skills section when there are no skills and no MCP
 section until there is an MCP client; a banner that lists features as if they were there is a
-lie on the first screen. Narrower than about 70 columns it drops the wordmark and keeps the
-facts, because a wrapped picture reads as a broken picture.
+lie on the first screen. The pane has three shapes, widest first: from about 70 columns the mark
+with the name and the facts stacked beside it; narrower than that the name with the facts
+alongside it; narrower still the name spelled out with the facts beneath. A wrapped picture reads
+as a broken picture, so the picture goes before the facts do.
 
 **Choosing a model.** `eclipse models` asks the server what it serves and marks the one
 the configuration uses:

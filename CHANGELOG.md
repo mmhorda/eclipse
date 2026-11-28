@@ -8,6 +8,17 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Added
 
+- **The logo, in the terminal.** The full-screen interface now opens on the actual Eclipse mark
+  beside the wordmark: black disc, white-hot corona, amber bloom, drawn as truecolor half-blocks
+  by `crates/eclipse-cli/src/tui/logo.rs` from the same geometry as `assets/logo/build_logo.py`
+  — no image protocol, nothing a terminal has to support beyond the truecolor the palette
+  already assumed. The wordmark itself is now a warm-white-to-amber gradient instead of one flat
+  colour. The pane has three shapes by width: mark plus stacked name and facts from about 70
+  columns, name and facts alone below that, and the name spelled out below that, so nothing
+  wraps. The mark's numbers are the master's proportions apart from the ring, which is drawn
+  about five times too thick because 9 units of 512 is a third of a subpixel at 32 across — the
+  same compromise `optics()` makes for the small rasters.
+
 - **Slash-command completion, from one command table (M19).** `crates/eclipse-cli/src/commands.rs`
   now holds every slash command once — name, aliases, argument hint, help line, and which
   interface has it — and the plain REPL, the full-screen interface, `/help` and completion all
