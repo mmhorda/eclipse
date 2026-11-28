@@ -333,6 +333,37 @@ fn seed_aged_session(dir: &std::path::Path, id: &str, ts: u64) {
 }
 
 #[test]
+fn sessions_show_labels_memory_and_delete_and_prune_remove_it() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = seed_session(home.path(), "abc");
+    seed_session(home.path(), "keep");
+    let memory = r#"{"summary":"user reads a.txt\u001b[2J","covered_turns":2,"covered_messages":4,"generated_at_ms":1709210099000}"#;
+    for id in ["abc", "keep"] {
+        std::fs::write(dir.join(format!("{id}.memory.json")), memory).unwrap();
+    }
+    let shown = stdout(&run(home.path(), &["sessions", "show", "abc"]));
+    assert!(
+        shown.contains("user: what is in a.txt?")
+            && shown.contains("memory (model-written and approximate, not the transcript;")
+            && shown.contains("first 2 turn(s), 4 message(s)")
+            && shown.contains("user reads a.txt"),
+        "{shown}"
+    );
+    assert!(!shown.contains('\x1b'), "memory text is escaped");
+    assert!(stdout(&run(home.path(), &["sessions", "list"])).contains("abc"));
+
+    std::fs::write(dir.join("keep.memory.json"), r#"{"summary":""}"#).unwrap();
+    let out = run(home.path(), &["sessions", "show", "keep"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("invalid and is ignored"));
+
+    let out = run(home.path(), &["sessions", "delete", "abc"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(!dir.join("abc.jsonl").exists() && !dir.join("abc.memory.json").exists());
+    assert!(dir.join("keep.memory.json").exists());
+}
+
+#[test]
 fn sessions_prune_by_age_count_and_config_defaults() {
     let home = tempfile::tempdir().unwrap();
     let dir = home.path().join(".local/state/rust-agent/sessions");
@@ -346,6 +377,11 @@ fn sessions_prune_by_age_count_and_config_defaults() {
     seed_aged_session(&dir, "old", 1_000);
     run(home.path(), &["sessions", "rename", "old", "Old title"]);
     assert!(dir.join("old.meta.json").exists());
+    std::fs::write(
+        dir.join("old.memory.json"),
+        r#"{"summary":"m","covered_turns":1,"covered_messages":2,"generated_at_ms":1}"#,
+    )
+    .unwrap();
 
     // No limits anywhere: refuses instead of deleting anything.
     let none = run(home.path(), &["sessions", "prune"]);
@@ -361,6 +397,7 @@ fn sessions_prune_by_age_count_and_config_defaults() {
         stdout(&out)
     );
     assert!(!dir.join("old.jsonl").exists() && !dir.join("old.meta.json").exists());
+    assert!(!dir.join("old.memory.json").exists());
     assert!(dir.join("recent.jsonl").exists());
 
     // Limits can come from the config file.

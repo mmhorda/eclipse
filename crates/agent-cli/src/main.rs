@@ -74,11 +74,11 @@ enum SessionsCmd {
     List,
     /// Print a session transcript
     Show { id: String },
-    /// Delete a session (its transcript and title)
+    /// Delete a session (its transcript, title and memory)
     Delete { id: String },
     /// Give a session a title, shown by `sessions list` and the dashboard
     Rename { id: String, title: String },
-    /// Delete old sessions (and their titles) by age and/or count. Limits default to
+    /// Delete old sessions (and their titles and memory) by age and/or count. Limits default to
     /// `sessions.retention_keep_days` / `retention_keep_count`; 0 disables a limit.
     Prune {
         /// Delete sessions whose last activity is older than N days
@@ -414,6 +414,26 @@ async fn real_main() -> Result<()> {
                         if let Some(t) = &m.content {
                             println!("{who}: {}", sanitize(t, true));
                         }
+                    }
+                    match store.memory(id) {
+                        Ok(None) => {}
+                        Ok(Some(m)) if m.validate().is_ok() => {
+                            println!(
+                                "\n{}",
+                                style.dim(&format!(
+                                    "memory (model-written and approximate, not the transcript; \
+                                     covers the first {} turn(s), {} message(s); saved {}):",
+                                    m.covered_turns,
+                                    m.covered_messages,
+                                    format_utc(m.generated_at_ms)
+                                ))
+                            );
+                            println!("{}", sanitize(&m.summary, true));
+                        }
+                        Ok(Some(_)) | Err(_) => eprintln!(
+                            "{} memory file for session {id} is invalid and is ignored",
+                            style.yellow("warning:")
+                        ),
                     }
                 }
             }
