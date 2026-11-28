@@ -628,6 +628,42 @@ impl Default for CliConfig {
     }
 }
 
+/// How often the update notice asks the public repository for its latest commit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum UpdateCheck {
+    /// At most once a day. The default: a notice that arrives a month late is not a notice.
+    #[default]
+    Daily,
+    Weekly,
+    /// Never. No request is made, and nothing is cached.
+    Off,
+}
+
+impl UpdateCheck {
+    /// Seconds that must pass between two checks, `None` for `Off`.
+    pub fn period_secs(self) -> Option<u64> {
+        match self {
+            UpdateCheck::Daily => Some(86_400),
+            UpdateCheck::Weekly => Some(7 * 86_400),
+            UpdateCheck::Off => None,
+        }
+    }
+}
+
+/// `[update]`: the notice that says a newer commit exists. It is the only request this tool
+/// makes that is neither a model call nor something the user asked for, so it has a switch.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateConfig {
+    pub check: UpdateCheck,
+    /// Where the latest commit is asked for, instead of the public GitHub repository: an
+    /// http(s) URL that answers with a commit id, either as the whole body or as a JSON
+    /// object with a `sha` field. Because the user wrote it, it may be a host on a private
+    /// network, which the `fetch` tool's public-hosts rule would refuse.
+    pub remote: Option<String>,
+}
+
 impl fmt::Debug for WebConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WebConfig")
@@ -651,6 +687,7 @@ pub struct Config {
     pub plugins: PluginsConfig,
     pub web: WebConfig,
     pub cli: CliConfig,
+    pub update: UpdateConfig,
     pub user: UserConfig,
     pub skills: SkillsConfig,
     /// Which profile this was loaded as. Not part of the file: it comes from `--profile` /
@@ -1385,6 +1422,17 @@ auth_token = "${ECLIPSE_WEB_AUTH_TOKEN}"
 # session_ttl_hours = 12
 # Which profile the dashboard serves when no --profile/ECLIPSE_PROFILE is given.
 # default_profile = "work"
+
+[update]
+# The notice that says a newer commit exists. At most once per period, `eclipse` asks the public
+# repository (github.com/mmhorda/eclipse) for its latest commit: one unauthenticated GET, 2 s
+# timeout, answer cached in the state directory, failures silent. It is the only request this
+# tool makes that is not a model call or one you asked for. "daily", "weekly" or "off" (no
+# request at all). It only runs for an install made by install.sh, which records what to compare.
+check = "daily"
+# Ask here instead: an http(s) URL answering with a commit id (the whole body, or JSON with a
+# `sha` field). May be a host on your own network.
+# remote = "https://git.example.org/api/eclipse/latest"
 "#;
 
 /// What `config init` did, so the caller can report it without re-deriving paths.

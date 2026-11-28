@@ -240,6 +240,74 @@ fn try_lock_exclusive(_file: &std::fs::File) -> std::io::Result<bool> {
     Ok(true)
 }
 
+/// A session some process is running right now, as seen by [`held_locks`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldLock {
+    pub id: String,
+    /// What the holder wrote into the lock file (`pid N`), or `another process`.
+    pub holder: String,
+}
+
+/// Which sessions in `dir` are locked by a live run.
+///
+/// A lock file left behind by a finished run is not a lock — the OS drops the `flock` with the
+/// process — so each file is probed with a non-blocking *shared* lock: it fails only while an
+/// exclusive holder exists, and it never creates a file or waits. A directory that does not
+/// exist holds nothing. On non-Unix targets there is no cross-process lock to ask about, and
+/// the answer is always empty.
+pub fn held_locks(dir: &Path) -> Vec<HeldLock> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut held = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(id) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(".lock"))
+        else {
+            continue;
+        };
+        if validate_id(id).is_err() {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        if is_locked_by_another(&file) {
+            let holder = std::fs::read_to_string(&path)
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "another process".to_string());
+            held.push(HeldLock {
+                id: id.to_string(),
+                holder,
+            });
+        }
+    }
+    held.sort_by(|a, b| a.id.cmp(&b.id));
+    held
+}
+
+#[cfg(unix)]
+fn is_locked_by_another(file: &std::fs::File) -> bool {
+    use std::os::unix::io::AsRawFd;
+    // SAFETY: `file` owns a valid descriptor for the duration of the call.
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) };
+    if rc == 0 {
+        // Closing the descriptor drops the probe; nothing to undo.
+        return false;
+    }
+    std::io::Error::last_os_error().raw_os_error() == Some(libc::EWOULDBLOCK)
+}
+
+#[cfg(not(unix))]
+fn is_locked_by_another(_file: &std::fs::File) -> bool {
+    false
+}
+
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
 pub fn now_ms() -> u64 {
@@ -2072,5 +2140,25 @@ mod tests {
         let info = store.list().unwrap().remove(0);
         assert_eq!(info.subagent().unwrap().parent, "p1");
         assert!(store.begin_subagent("c2", "../p", "big").is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn only_a_session_a_live_run_holds_is_reported_as_held() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let wait = std::time::Duration::from_millis(0);
+        let live = store.lock("live", wait).await.unwrap();
+        // A finished run leaves its lock file behind; the OS has dropped the lock itself.
+        drop(store.lock("finished", wait).await.unwrap());
+
+        let held = held_locks(store.dir());
+        assert_eq!(held.len(), 1, "{held:?}");
+        assert_eq!(held[0].id, "live");
+        assert!(held[0].holder.starts_with("pid "), "{held:?}");
+
+        drop(live);
+        assert!(held_locks(store.dir()).is_empty());
+        assert!(held_locks(&dir.path().join("no-such-dir")).is_empty());
     }
 }

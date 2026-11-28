@@ -8,6 +8,7 @@ pub mod dotenv;
 pub mod error;
 pub mod hooks;
 pub mod html;
+pub mod http;
 pub mod interpolate;
 pub mod memory;
 pub mod message;
@@ -25,6 +26,7 @@ pub mod tools_delegate;
 pub mod tools_memory;
 pub mod tools_script;
 pub mod tools_skills;
+pub mod update;
 pub mod usage;
 
 pub use error::{Error, Result};

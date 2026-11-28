@@ -1081,24 +1081,12 @@ impl Fetch {
         self
     }
 
-    /// SSRF policy: reject IP literals and localhost names, resolve the host and
-    /// require every address to be public. The vetted addresses are returned so the
-    /// connection is pinned to them (no second, possibly different, DNS answer).
-    async fn vet(
-        &self,
-        url: &reqwest::Url,
-    ) -> Result<Option<(String, Vec<std::net::SocketAddr>)>, ToolError> {
+    fn reach(&self) -> crate::http::Reach {
         #[cfg(test)]
         if self.allow_internal {
-            return Ok(None);
+            return crate::http::Reach::Anywhere;
         }
-        let blocked = ToolError::Failed;
-        let host = crate::netguard::check_url_host(url).map_err(blocked)?;
-        let port = url.port_or_known_default().unwrap_or(80);
-        let addrs = crate::netguard::resolve_public(&host, port, self.timeout)
-            .await
-            .map_err(ToolError::Failed)?;
-        Ok(Some((host, addrs)))
+        crate::http::Reach::Public
     }
 }
 
@@ -1130,23 +1118,11 @@ impl Tool for Fetch {
                 "only http(s) URLs are allowed".into(),
             ));
         }
-        let pinned = self.vet(&url).await?;
         // Redirects are not followed: approval covered this URL only, so a redirect
         // target is reported and the model must ask (and be approved) again.
-        let mut builder = reqwest::Client::builder()
-            .timeout(self.timeout)
-            .redirect(reqwest::redirect::Policy::none());
-        if let Some((host, addrs)) = &pinned {
-            builder = builder.resolve_to_addrs(host, addrs);
-        }
-        let client = builder
-            .build()
-            .map_err(|e| ToolError::Failed(e.to_string()))?;
-        let mut resp = client
-            .get(url)
-            .send()
+        let mut resp = crate::http::get(&url, self.timeout, self.reach(), &[])
             .await
-            .map_err(|e| ToolError::Failed(e.to_string()))?;
+            .map_err(ToolError::Failed)?;
         let status = resp.status();
         let location = resp
             .headers()
