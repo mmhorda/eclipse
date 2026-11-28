@@ -12,6 +12,8 @@
   aside h1 { font-size:16px; margin:0; padding:14px 16px; border-bottom:1px solid var(--line); }
   aside small { display:block; color:var(--dim); font-weight:normal; margin-top:2px; }
   #new { margin:10px; padding:8px; background:transparent; color:var(--accent); border:1px solid var(--line); border-radius:6px; cursor:pointer; }
+  #logout { margin:10px; }
+  #logout button { width:100%; padding:6px; background:transparent; color:var(--dim); border:1px solid var(--line); border-radius:6px; cursor:pointer; }
   #sessions { list-style:none; margin:0; padding:0; overflow-y:auto; flex:1; }
   #sessions li { padding:8px 16px; cursor:pointer; border-bottom:1px solid var(--line); font-size:13px; }
   #sessions li:hover, #sessions li.active { background:#222a34; }
@@ -28,7 +30,7 @@
   .msg.approval button { border:1px solid var(--line); border-radius:6px; padding:4px 14px; cursor:pointer; color:var(--fg); background:transparent; }
   .msg.approval button.yes { background:var(--accent); color:#04101f; border:0; font-weight:600; }
   .msg.error { color:var(--err); border:1px solid var(--err); }
-  form { display:flex; gap:8px; padding:14px 20px; border-top:1px solid var(--line); max-width:840px; width:100%; margin:0 auto; }
+  #form { display:flex; gap:8px; padding:14px 20px; border-top:1px solid var(--line); max-width:840px; width:100%; margin:0 auto; }
   textarea { flex:1; resize:none; background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:10px; font:inherit; }
   button.send { background:var(--accent); color:#04101f; border:0; border-radius:8px; padding:0 18px; font-weight:600; cursor:pointer; }
   button:disabled { opacity:.5; cursor:default; }
@@ -40,6 +42,7 @@
   <h1>rust-agent <small>model: {{MODEL}}</small></h1>
   <button id="new">+ New session</button>
   <ul id="sessions">{{SESSIONS}}</ul>
+  <form id="logout" method="post" action="/logout"><button type="submit">Sign out</button></form>
 </aside>
 <main>
   <div id="log"></div>
@@ -78,6 +81,7 @@
     let r;
     try { r = await fetch('/api/sessions/' + encodeURIComponent(id)); }
     catch (e) { return add('error', String(e)); }
+    if (r.status === 401) return location.reload();
     if (!r.ok) return add('error', 'Could not load session');
     sessionId = id;
     log.textContent = '';
@@ -186,6 +190,7 @@
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ message: text, session_id: sessionId }),
       });
+      if (resp.status === 401) { location.reload(); return; }
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({}));
         add('error', err.error || ('HTTP ' + resp.status));

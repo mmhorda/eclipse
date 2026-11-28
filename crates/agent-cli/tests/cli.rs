@@ -37,6 +37,47 @@ fn config_init_then_sessions_list_in_fresh_home() {
 }
 
 #[test]
+fn config_init_stores_a_random_dashboard_token_and_never_prints_it() {
+    let home = tempfile::tempdir().unwrap();
+    let cfg = home.path().join(".config/rust-agent/config.toml");
+    let token_of = || {
+        let text = std::fs::read_to_string(&cfg).unwrap();
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("auth_token"))
+            .expect("auth_token written");
+        line.split('"').nth(1).unwrap().to_string()
+    };
+
+    let out = run(home.path(), &["config", "init"]);
+    assert!(out.status.success(), "{out:?}");
+    let first = token_of();
+    assert_eq!(first.len(), 64);
+    assert!(first.bytes().all(|b| b.is_ascii_hexdigit()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(cfg.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    let shown = run(home.path(), &["config", "show"]);
+    assert!(shown.status.success(), "{shown:?}");
+    for o in [&out, &shown] {
+        for stream in [&o.stdout, &o.stderr] {
+            assert!(!String::from_utf8_lossy(stream).contains(&first));
+        }
+    }
+
+    let forced = run(home.path(), &["config", "init", "--force"]);
+    assert!(forced.status.success());
+    let second = token_of();
+    assert_ne!(first, second);
+    for stream in [&forced.stdout, &forced.stderr] {
+        assert!(!String::from_utf8_lossy(stream).contains(&second));
+    }
+}
+
+#[test]
 fn sessions_list_shows_stored_sessions() {
     let home = tempfile::tempdir().unwrap();
     let dir = home.path().join(".local/state/rust-agent/sessions");

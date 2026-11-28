@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>rust-agent · sign in</title>
+<style>
+  :root { color-scheme: dark; --bg:#0f1115; --panel:#171a21; --line:#2a2f3a; --fg:#e6e8ee; --dim:#8b93a5; --accent:#5aa2ff; --err:#ff6b6b; }
+  * { box-sizing:border-box; }
+  body { margin:0; min-height:100vh; display:grid; place-items:center; background:var(--bg); color:var(--fg); font:14px/1.5 system-ui, sans-serif; }
+  main { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:24px; width:min(380px, 92vw); }
+  h1 { margin:0 0 4px; font-size:18px; }
+  p { margin:0 0 16px; color:var(--dim); font-size:13px; }
+  label { display:block; font-size:12px; color:var(--dim); margin-bottom:4px; }
+  input { width:100%; padding:8px 10px; border-radius:6px; border:1px solid var(--line); background:var(--bg); color:var(--fg); font:inherit; }
+  button { margin-top:14px; width:100%; padding:8px; border:0; border-radius:6px; background:var(--accent); color:#04101f; font-weight:600; cursor:pointer; }
+  .error { color:var(--err); margin:0 0 12px; font-size:13px; }
+  .error:empty { display:none; }
+</style>
+</head>
+<body>
+<main>
+  <h1>rust-agent</h1>
+  <p>Enter the dashboard token from <code>auth_token</code> in your config file.</p>
+  <div class="error" role="alert">{{ERROR}}</div>
+  <form method="post" action="/login" autocomplete="off">
+    <label for="token">Token</label>
+    <input id="token" name="token" type="password" autocomplete="off" autofocus required>
+    <button type="submit">Sign in</button>
+  </form>
+</main>
+</body>
+</html>

@@ -5,12 +5,12 @@ use agent_core::runtime::{Agent, AgentEvent};
 use agent_core::tools::Approver;
 use async_trait::async_trait;
 use axum::extract::{Path, Request, State};
-use axum::http::{header, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
-use axum::{Json, Router};
+use axum::{Form, Json, Router};
 use futures_util::stream::{self, Stream};
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -19,10 +19,17 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, Semaphore};
 
 const INDEX_HTML: &str = include_str!("index.html");
+const LOGIN_HTML: &str = include_str!("login.html");
+
+const SESSION_COOKIE: &str = "rust_agent_session";
+
+/// How long a login lasts, and how many logins are remembered at once.
+const LOGIN_TTL: Duration = Duration::from_secs(12 * 60 * 60);
+const MAX_LOGINS: usize = 32;
 
 /// Agent runs allowed in flight at once; further chat requests get HTTP 429.
 const MAX_CONCURRENT_CHATS: usize = 4;
@@ -145,6 +152,51 @@ impl Approver for WebApprover {
     }
 }
 
+/// Logged-in browsers. The cookie carries a random id minted at login, never the
+/// token itself; ids live in memory only, so a restart logs everyone out.
+#[derive(Default)]
+struct Logins {
+    sessions: Mutex<HashMap<String, Instant>>,
+}
+
+impl Logins {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Instant>> {
+        self.sessions.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn create(&self) -> Option<String> {
+        let id = agent_core::token::random_hex(32).ok()?;
+        let now = Instant::now();
+        let mut map = self.lock();
+        map.retain(|_, expires| *expires > now);
+        while map.len() >= MAX_LOGINS {
+            let oldest = map
+                .iter()
+                .min_by_key(|(_, e)| **e)
+                .map(|(k, _)| k.clone())?;
+            map.remove(&oldest);
+        }
+        map.insert(id.clone(), now + LOGIN_TTL);
+        Some(id)
+    }
+
+    fn is_valid(&self, id: &str) -> bool {
+        let mut map = self.lock();
+        match map.get(id) {
+            Some(expires) if *expires > Instant::now() => true,
+            Some(_) => {
+                map.remove(id);
+                false
+            }
+            None => false,
+        }
+    }
+
+    fn remove(&self, id: &str) {
+        self.lock().remove(id);
+    }
+}
+
 pub struct AppState {
     /// `None` when the provider is not configured; the dashboard still starts.
     pub agent: Option<Arc<Agent>>,
@@ -154,6 +206,8 @@ pub struct AppState {
     chat_slots: Arc<Semaphore>,
     approvals: Approvals,
     approval_timeout: Duration,
+    auth_token: String,
+    logins: Logins,
 }
 
 impl AppState {
@@ -162,6 +216,7 @@ impl AppState {
         store: agent_core::session::SessionStore,
         model: String,
         config_error: Option<String>,
+        auth_token: String,
     ) -> Self {
         Self {
             agent,
@@ -171,7 +226,18 @@ impl AppState {
             chat_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_CHATS)),
             approvals: Approvals::default(),
             approval_timeout: APPROVAL_TIMEOUT,
+            auth_token,
+            logins: Logins::default(),
         }
+    }
+
+    /// Pre-authenticated browser session for tests.
+    #[cfg(test)]
+    fn with_login(self, id: &str) -> Self {
+        self.logins
+            .lock()
+            .insert(id.to_string(), Instant::now() + LOGIN_TTL);
+        self
     }
 
     #[cfg(test)]
@@ -186,13 +252,100 @@ pub type Shared = Arc<AppState>;
 pub fn router(state: Shared) -> Router {
     Router::new()
         .route("/", get(index))
+        .route("/login", get(login_page).post(login))
+        .route("/logout", post(logout))
         .route("/healthz", get(health))
         .route("/api/sessions", get(list_sessions))
         .route("/api/sessions/:id", get(get_session))
         .route("/api/chat", post(chat))
         .route("/api/approvals/:id", post(decide_approval))
+        .layer(middleware::from_fn_with_state(state.clone(), require_login))
         .layer(middleware::from_fn(guard_local_origin))
         .with_state(state)
+}
+
+fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .find_map(|pair| {
+            let (k, v) = pair.trim().split_once('=')?;
+            (k == name).then_some(v)
+        })
+}
+
+fn is_logged_in(st: &AppState, headers: &HeaderMap) -> bool {
+    cookie_value(headers, SESSION_COOKIE).is_some_and(|id| st.logins.is_valid(id))
+}
+
+fn session_cookie(value: &str, max_age_secs: u64) -> HeaderValue {
+    // Loopback is plain HTTP, so no `Secure`; HttpOnly keeps it from scripts and
+    // SameSite=Strict keeps it off cross-site requests.
+    HeaderValue::from_str(&format!(
+        "{SESSION_COOKIE}={value}; HttpOnly; SameSite=Strict; Path=/; Max-Age={max_age_secs}"
+    ))
+    .expect("cookie is ascii")
+}
+
+fn login_html(error: &str) -> Html<String> {
+    Html(LOGIN_HTML.replace("{{ERROR}}", &escape_html(error)))
+}
+
+/// Everything except `/healthz` and the login/logout routes needs a valid login cookie.
+/// Without one, `/` answers 401 with the login form and everything else 401 with JSON.
+async fn require_login(State(st): State<Shared>, req: Request, next: Next) -> Response {
+    let path = req.uri().path();
+    if matches!(path, "/healthz" | "/login" | "/logout") || is_logged_in(&st, req.headers()) {
+        return next.run(req).await;
+    }
+    if path == "/" {
+        return (StatusCode::UNAUTHORIZED, login_html("")).into_response();
+    }
+    error(StatusCode::UNAUTHORIZED, "login required").into_response()
+}
+
+async fn login_page(State(st): State<Shared>, headers: HeaderMap) -> Response {
+    if is_logged_in(&st, &headers) {
+        return redirect_home(None);
+    }
+    login_html("").into_response()
+}
+
+fn redirect_home(cookie: Option<HeaderValue>) -> Response {
+    let mut resp = (StatusCode::SEE_OTHER, [(header::LOCATION, "/")]).into_response();
+    if let Some(c) = cookie {
+        resp.headers_mut().insert(header::SET_COOKIE, c);
+    }
+    resp
+}
+
+#[derive(Deserialize)]
+struct LoginForm {
+    token: String,
+}
+
+/// `POST /login` (form field `token`): on success sets the session cookie and redirects
+/// to `/`; otherwise 401 with the form again.
+async fn login(State(st): State<Shared>, Form(form): Form<LoginForm>) -> Response {
+    if !agent_core::token::constant_time_eq(form.token.trim(), &st.auth_token) {
+        return (StatusCode::UNAUTHORIZED, login_html("Wrong token.")).into_response();
+    }
+    match st.logins.create() {
+        Some(id) => redirect_home(Some(session_cookie(&id, LOGIN_TTL.as_secs()))),
+        None => error(StatusCode::INTERNAL_SERVER_ERROR, "cannot create a session").into_response(),
+    }
+}
+
+async fn logout(State(st): State<Shared>, headers: HeaderMap) -> Response {
+    if let Some(id) = cookie_value(&headers, SESSION_COOKIE) {
+        st.logins.remove(id);
+    }
+    let mut resp = (StatusCode::SEE_OTHER, [(header::LOCATION, "/")]).into_response();
+    resp.headers_mut()
+        .insert(header::SET_COOKIE, session_cookie("", 0));
+    resp
 }
 
 fn is_loopback_host(authority: &str) -> bool {
@@ -233,7 +386,7 @@ async fn guard_local_origin(req: Request, next: Next) -> Response {
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
             "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
-             connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+             connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
         ),
     );
     h.insert(
@@ -538,6 +691,18 @@ mod tests {
         }
     }
 
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+    const LOGIN_ID: &str = "test-login-id";
+
+    fn authed(
+        agent: Option<Arc<Agent>>,
+        store: SessionStore,
+        model: &str,
+        config_error: Option<String>,
+    ) -> AppState {
+        AppState::new(agent, store, model.into(), config_error, TOKEN.into()).with_login(LOGIN_ID)
+    }
+
     fn state(dir: &std::path::Path, configured: bool) -> Shared {
         let store = SessionStore::new(dir.join("sessions"));
         let agent = configured.then(|| {
@@ -549,10 +714,10 @@ mod tests {
                 3,
             ))
         });
-        Arc::new(AppState::new(
+        Arc::new(authed(
             agent,
             store,
-            "test-<model>".into(),
+            "test-<model>",
             (!configured).then(|| "provider.base_url is not set".into()),
         ))
     }
@@ -560,6 +725,7 @@ mod tests {
     fn get_req(uri: &str, host: &str) -> HttpRequest<Body> {
         HttpRequest::get(uri)
             .header("host", host)
+            .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
             .body(Body::empty())
             .unwrap()
     }
@@ -567,6 +733,7 @@ mod tests {
     fn chat_req(body: serde_json::Value) -> HttpRequest<Body> {
         HttpRequest::post("/api/chat")
             .header("host", "127.0.0.1:8787")
+            .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
             .unwrap()
@@ -577,6 +744,211 @@ mod tests {
             .await
             .unwrap();
         String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    fn anon(method: &str, uri: &str) -> axum::http::request::Builder {
+        HttpRequest::builder()
+            .method(method)
+            .uri(uri)
+            .header("host", "127.0.0.1:8787")
+    }
+
+    fn login_req(token: &str) -> HttpRequest<Body> {
+        anon("POST", "/login")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("origin", "http://127.0.0.1:8787")
+            .body(Body::from(format!("token={token}")))
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn everything_but_healthz_and_login_needs_the_cookie() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(state(dir.path(), true));
+        for (method, uri) in [
+            ("GET", "/"),
+            ("GET", "/api/sessions"),
+            ("GET", "/api/sessions/s1"),
+            ("POST", "/api/chat"),
+            ("POST", "/api/approvals/deadbeef"),
+            ("GET", "/nonexistent"),
+        ] {
+            let r = app
+                .clone()
+                .oneshot(anon(method, uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{method} {uri}");
+        }
+        // A cookie value that was never issued is no better than none.
+        let r = app
+            .clone()
+            .oneshot(
+                anon("GET", "/api/sessions")
+                    .header("cookie", format!("{SESSION_COOKIE}=forged"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        // The token itself is not a valid cookie value either.
+        let r = app
+            .clone()
+            .oneshot(
+                anon("GET", "/api/sessions")
+                    .header("cookie", format!("{SESSION_COOKIE}={TOKEN}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+
+        for uri in ["/", "/api/sessions"] {
+            let r = app
+                .clone()
+                .oneshot(get_req(uri, "127.0.0.1:8787"))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{uri} with cookie");
+        }
+        let r = app
+            .oneshot(anon("GET", "/healthz").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn unauthenticated_index_is_the_login_form_without_the_app() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        st.store
+            .append("s1", &Message::user("secret preview"))
+            .unwrap();
+        let r = router(st)
+            .oneshot(anon("GET", "/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        let html = text(r).await;
+        assert!(html.contains("name=\"token\"") && html.contains("method=\"post\""));
+        assert!(!html.contains("secret preview") && !html.contains("test-&lt;model"));
+        let r = router(state(dir.path(), true))
+            .oneshot(anon("GET", "/login").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(text(r).await.contains("name=\"token\""));
+    }
+
+    #[tokio::test]
+    async fn login_with_the_token_sets_a_strict_httponly_cookie_that_works() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(state(dir.path(), true));
+        let r = app.clone().oneshot(login_req(TOKEN)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        assert_eq!(r.headers()[header::LOCATION], "/");
+        let set = r.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(set.starts_with(&format!("{SESSION_COOKIE}=")));
+        assert!(set.contains("HttpOnly") && set.contains("SameSite=Strict"));
+        assert!(set.contains("Path=/") && set.contains("Max-Age="));
+        assert!(!set.contains(TOKEN), "the cookie must not carry the token");
+
+        let cookie = set.split(';').next().unwrap();
+        let r = app
+            .clone()
+            .oneshot(
+                anon("GET", "/api/sessions")
+                    .header("cookie", cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        // Logging out invalidates the id on the server, not just in the browser.
+        let r = app
+            .clone()
+            .oneshot(
+                anon("POST", "/logout")
+                    .header("cookie", cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert!(r.headers()[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0"));
+        let r = app
+            .oneshot(
+                anon("GET", "/api/sessions")
+                    .header("cookie", cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn wrong_or_empty_token_is_rejected_without_a_cookie() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(state(dir.path(), true));
+        for req in [
+            login_req("nope"),
+            login_req(""),
+            login_req(&TOKEN[..TOKEN.len() - 1]),
+            login_req(&format!("{TOKEN}x")),
+        ] {
+            let r = app.clone().oneshot(req).await.unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+            assert!(r.headers().get(header::SET_COOKIE).is_none());
+        }
+        let malformed = anon("POST", "/login")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(Body::from("other=1"))
+            .unwrap();
+        let r = app.oneshot(malformed).await.unwrap();
+        assert!(r.status().is_client_error());
+        assert!(r.headers().get(header::SET_COOKIE).is_none());
+    }
+
+    #[tokio::test]
+    async fn login_from_a_foreign_origin_is_forbidden() {
+        let dir = tempfile::tempdir().unwrap();
+        let req = anon("POST", "/login")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("origin", "https://evil.example.com")
+            .body(Body::from(format!("token={TOKEN}")))
+            .unwrap();
+        let r = router(state(dir.path(), true)).oneshot(req).await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        assert!(r.headers().get(header::SET_COOKIE).is_none());
+    }
+
+    #[test]
+    fn login_ids_expire_and_are_capped() {
+        let logins = Logins::default();
+        let first = logins.create().unwrap();
+        assert!(logins.is_valid(&first));
+        for _ in 0..MAX_LOGINS + 5 {
+            logins.create().unwrap();
+        }
+        assert!(logins.lock().len() <= MAX_LOGINS);
+        logins
+            .lock()
+            .insert("old".into(), Instant::now() - Duration::from_secs(1));
+        assert!(!logins.is_valid("old"));
+        assert!(!logins.is_valid(""));
     }
 
     #[tokio::test]
@@ -713,12 +1085,7 @@ mod tests {
             "sys".into(),
             3,
         );
-        let st = Arc::new(AppState::new(
-            Some(Arc::new(agent)),
-            store,
-            "m".into(),
-            None,
-        ));
+        let st = Arc::new(authed(Some(Arc::new(agent)), store, "m", None));
         let body = text(
             router(st)
                 .oneshot(chat_req(json!({"message": "hi"})))
@@ -763,8 +1130,7 @@ mod tests {
             4,
         );
         let st = Arc::new(
-            AppState::new(Some(Arc::new(agent)), store, "m".into(), None)
-                .with_approval_timeout(timeout),
+            authed(Some(Arc::new(agent)), store, "m", None).with_approval_timeout(timeout),
         );
         (router(st.clone()), st)
     }
@@ -801,6 +1167,7 @@ mod tests {
     fn decision_req(id: &str, body: serde_json::Value) -> HttpRequest<Body> {
         HttpRequest::post(format!("/api/approvals/{id}"))
             .header("host", "127.0.0.1:8787")
+            .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
             .header("content-type", "application/json")
             .body(Body::from(body.to_string()))
             .unwrap()

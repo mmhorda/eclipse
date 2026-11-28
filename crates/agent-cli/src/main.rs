@@ -190,6 +190,10 @@ async fn real_main() -> Result<()> {
                 config::write_starter_config(&path, *force)?;
                 println!("{} {}", style.green("wrote"), path.display());
                 println!("Edit it to set provider.base_url and provider.model.");
+                println!(
+                    "A random dashboard login token was saved as web.auth_token \
+                     (it is never printed; read it from that file)."
+                );
             }
             ConfigCmd::Path => println!("{}", config_target(&cli)?.display()),
             ConfigCmd::Show => {
