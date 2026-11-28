@@ -21,6 +21,7 @@ use eclipse_core::router::describe_hops;
 use eclipse_core::runtime::{Agent, AgentEvent};
 use eclipse_core::session::{now_ms, AutoPrune, ExportFormat, SessionStore, PRUNE_CONFIRM_ABOVE};
 use eclipse_core::tools::{AllowAll, ToolRegistry};
+use eclipse_core::tools_delegate::describe_children;
 use eclipse_core::usage::TurnUsage;
 use eclipse_core::Error;
 use std::io::{IsTerminal, Read, Write};
@@ -364,6 +365,8 @@ enum PromptOutcome {
         samples: Vec<TurnSample>,
         /// Route hops made during the run; empty when the first route answered.
         hops: Vec<eclipse_core::router::Hop>,
+        /// Subagents the run started, with what they cost, apart from the run's own usage.
+        children: Vec<eclipse_core::tools_delegate::ChildRun>,
     },
     /// Ctrl-C stopped the run before it finished. The prompt stays in the session, so
     /// asking again (or a follow-up) continues the same conversation.
@@ -442,6 +445,7 @@ async fn run_prompt(
             session: run.session_id,
             samples,
             hops: run.hops,
+            children: run.children,
         }),
         Err(Error::Cancelled) => Ok(PromptOutcome::Cancelled),
         Err(e) => Err(e.into()),
@@ -530,8 +534,12 @@ async fn repl(
                 session: id,
                 samples,
                 hops,
+                children,
             }) => {
                 if let Some(line) = describe_hops(&hops) {
+                    eprintln!("{}", out.dim(&line));
+                }
+                if let Some(line) = describe_children(&children) {
                     eprintln!("{}", out.dim(&line));
                 }
                 status.record_hops(hops);
@@ -1514,11 +1522,21 @@ async fn real_main() -> Result<()> {
                     eprintln!("{}", style.dim("[cancelled]"));
                     std::process::exit(130);
                 }
-                PromptOutcome::Replied { samples, hops, .. } => {
+                PromptOutcome::Replied {
+                    samples,
+                    hops,
+                    children,
+                    ..
+                } => {
                     // Not TTY-gated: it is a fact about where the answer came from, and it
                     // goes to stderr so the reply on stdout stays pipeable. Silent when
                     // nothing hopped.
                     if let Some(line) = describe_hops(&hops) {
+                        eprintln!("{}", style.dim(&line));
+                    }
+                    // What the children cost is stated on its own line, never added to the
+                    // run's own usage below.
+                    if let Some(line) = describe_children(&children) {
                         eprintln!("{}", style.dim(&line));
                     }
                     // One-shot stays pipeable: the readout is stderr, and only on a TTY.

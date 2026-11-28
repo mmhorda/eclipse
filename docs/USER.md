@@ -313,6 +313,7 @@ write_file = "ask"
 shell = "ask"
 fetch = "ask"
 script = "ask"                # runs a file from the scripts directory; listing is never asked
+delegate = "ask"              # hands a job to a child agent (see "Subagents: `delegate`")
 shell_timeout_secs = 30       # for `shell` and `script` alike
 fetch_timeout_secs = 20
 fetch_html = "text"           # "text" (convert HTML) | "raw"
@@ -494,14 +495,92 @@ naming a route that does not exist (the message lists the ones that do), an empt
 
 ```text
 # aux: cheap
+# delegate: big
 # roles:
 #   summary → cheap
+#   delegate → big
 ```
 
-or, with none, `summary → default (no aux route set)`. `/status` and the startup panel add an
-`aux  summary → cheap` row when `aux` is set. **Only roles that exist have a row.** `summary`
-does. There is no `title` role because nothing generates a session title (a title is a
-`rename`, typed by you), and no `delegate` role until subagents land. Neither was forgotten.
+or, with none, `summary → default (no aux route set)` and `delegate → default (no delegate route
+set)`. `/status` and the startup panel add a `roles  summary → cheap, delegate → big` row when
+some role has a route of its own. **Only roles that exist have a row.** `summary` and `delegate`
+do. There is no `title` role because nothing generates a session title (a title is a `rename`,
+typed by you); that is a decision, not an oversight.
+
+### Subagents: `delegate`
+
+`delegate` lets the model hand a bounded job to a **child agent** and read only its answer:
+"read these twelve files and tell me which one defines `Foo`", "summarise this log", "draft the
+migration on the big model". The child runs its own loop on a route you name, with its own
+history, so the parent's context does not fill up with what the child read.
+
+```toml
+[provider]
+fallback = ["local", "big"]
+delegate = "big"        # where a child goes when the call does not name a route
+
+[tools]
+delegate = "ask"        # the default
+```
+
+The model's call is `{ "prompt": "...", "route": "big", "system": "...", "max_iterations": 8 }`;
+only `prompt` is required. Which route a child uses: the call's `route`, else `[provider]
+delegate`, else the route the run is on. A route that does not exist is an error the model reads,
+listing the ones that do.
+
+**When to use it.** A job that is self-contained, whose answer is short, and which would
+otherwise cost the parent a lot of reading, or that deserves a different model. **When not to.**
+When the work needs the conversation so far (the child has none of it), when you would rather watch
+each step, or when it is a single quick tool call. A child spends tokens, on a route that may be a
+paid one, and may run tools.
+
+**The approval prompt.** `delegate` is `ask`, like `shell`. The prompt names the route, the first
+line of the prompt and the budget:
+
+```text
+delegate on route big (up to 6 iterations): find where Foo is defined (+2 more lines)
+```
+
+Approving it does not approve what the child then does: a child's own `ask` tools prompt too,
+prefixed `[subagent on big]`. With `[cli] approval = "auto"` (or `--yes`) nothing prompts, for the
+child either. `deny` hides the tool; `[tools] disabled = ["delegate"]` removes it.
+
+**The cap.** A child gets at most 6 iterations unless the call asks for more (20 is the ceiling),
+because each iteration is a request to a possibly large model. A run starts at most 4 children;
+the fifth gets a message saying so and the model is told to do the work itself. A child cannot
+delegate: it has no `delegate` tool. There is no queue and nothing runs in the background; a
+call returns when its child is done.
+
+**What the child inherits.** The tools, built the same way (the same policies, `[tools] disabled`,
+workspace confinement, plugin tools and tool hooks), without `delegate`; the route's context budget;
+the malformed-call limit and tool concurrency. **What it does not.** The conversation, your
+`AGENT.md` / `USER.md` / `MEMORY.md`, the skills index, `[agent] system_prompt`, loop hooks and the
+fallback chain. If it needs context, the parent has to put it in the `prompt`.
+
+**What you see.** The answer is the tool result, followed by the child's own usage:
+
+```text
+The `Foo` struct is defined in src/foo.rs:12.
+
+child usage: 4120 prompt / 310 completion tokens, 3 iterations
+```
+
+The run's own usage line does not include it. A run that delegated prints a line next to it:
+`delegated: 1 subagent (big) — child usage: 4120 prompt / 310 completion tokens, 3 iterations`
+(`; 1 failed` when one did, and `tokens not reported by the server` when the server said nothing).
+A child that fails comes back to the model as a tool error with the reason; it does not fail your
+run.
+
+**Where the child's session goes.** Not into yours: your transcript holds the call and the answer.
+The child's own session is a row in the store, marked as a child, and
+`eclipse sessions list` shows it so you can find it:
+
+```text
+1795900000000-1234-0  [subagent of 1795899999999-1233-0 · big]  find where Foo is defined
+```
+
+`--continue` never picks a child session, and the child counts toward `eclipse sessions prune` like
+any other.
 
 ### Provider failures
 
@@ -882,6 +961,7 @@ The model can call:
 | `fetch` | `ask` | HTTP(S) GET with SSRF checks; HTML is converted to approximate plain text unless raw is requested. |
 | `skill_view` | `allow` | Load a skill by name, or one file it links (see [Skills](#skills)). |
 | `skill_manage` | `ask` | Create a skill, patch one, or write a file under its `references/`, `scripts/` or `templates/`. |
+| `delegate` | `ask` | Hand a bounded job to a child agent on a route and get its answer back (see [Subagents](#subagents-delegate)). |
 
 Policies: `deny` hides the tool from the model and refuses to run it; `ask` runs it
 only if the front-end approver says yes; `allow` runs it without asking.
@@ -1015,6 +1095,8 @@ eclipse sessions prune --keep-days 30       # delete sessions older than 30 days
 **Picking up where you left off.** `eclipse -c` (or `--continue`) reopens the most recently
 used session for this profile — no id to remember. `-s <id>` is still the precise form, and
 `-c run "…"` continues the newest session for a single prompt.
+
+A session a [`delegate`](#subagents-delegate) child ran in is listed too, marked `[subagent of <parent> · <route>]`; `-c` skips it.
 
 Inside the interface, `/resume` lists the recent sessions with their age, size and id;
 arrow keys move, Enter opens one, Esc cancels, and `/new` starts a fresh session without

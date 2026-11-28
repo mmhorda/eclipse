@@ -2927,3 +2927,103 @@ fn continue_skips_a_subagent_session_even_when_it_is_the_newest() {
         "--continue went to the conversation, not the child:\n{sent}"
     );
 }
+
+/// A server that answers its n-th request with `bodies[n]` and hands back what it was asked.
+fn serve_bodies(bodies: Vec<String>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let handle = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        for body in bodies {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let split = loop {
+                let n = s.read(&mut chunk).unwrap();
+                req.extend_from_slice(&chunk[..n]);
+                if let Some(p) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break p + 4;
+                }
+                if n == 0 {
+                    return seen;
+                }
+            };
+            let head = String::from_utf8_lossy(&req[..split]).to_ascii_lowercase();
+            let want: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0);
+            while req.len() < split + want {
+                let n = s.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&chunk[..n]);
+            }
+            seen.push(String::from_utf8_lossy(&req[split..]).into_owned());
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            s.write_all(resp.as_bytes()).unwrap();
+        }
+        seen
+    });
+    (base, handle)
+}
+
+fn chat_body(content: &str, usage: Option<(u64, u64)>) -> String {
+    let mut body = serde_json::json!({
+        "choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}]
+    });
+    if let Some((p, c)) = usage {
+        body["usage"] = serde_json::json!({"prompt_tokens": p, "completion_tokens": c});
+    }
+    body.to_string()
+}
+
+#[test]
+fn a_run_that_delegated_says_what_its_child_cost_and_the_child_session_is_listed() {
+    let home = tempfile::tempdir().unwrap();
+    let call = serde_json::json!({
+        "choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [{
+            "id": "c1", "type": "function",
+            "function": {"name": "delegate", "arguments": "{\"prompt\":\"dig into it\"}"}
+        }]}, "finish_reason": "tool_calls"}]
+    })
+    .to_string();
+    let (small, small_seen) = serve_bodies(vec![call, chat_body("PARENT-FINAL", Some((7, 3)))]);
+    let (big, big_seen) = serve_bodies(vec![chat_body("CHILD-ANSWER", Some((40, 9)))]);
+    let cfg = home.path().join("c.toml");
+    std::fs::write(
+        &cfg,
+        format!(
+            "[provider]\nfallback = [\"small\"]\ndelegate = \"big\"\n\
+             [[provider.route]]\nname = \"small\"\nbase_url = \"{small}\"\nmodel = \"s\"\n\
+             stream = false\nmax_retries = 0\n\
+             [[provider.route]]\nname = \"big\"\nbase_url = \"{big}\"\nmodel = \"b\"\n\
+             stream = false\nmax_retries = 0\n\
+             [cli]\napproval = \"auto\"\n"
+        ),
+    )
+    .unwrap();
+    let out = eclipse_with(home.path(), &cfg, &[], &["run", "go"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(stdout(&out), "PARENT-FINAL\n");
+    let err = err_text(&out);
+    assert!(
+        err.contains(
+            "delegated: 1 subagent (big) \u{2014} child usage: 40 prompt / 9 completion tokens, 1 iteration"
+        ),
+        "{err}"
+    );
+    assert!(big_seen.join().unwrap()[0].contains("dig into it"));
+    let parent_second = &small_seen.join().unwrap()[1];
+    assert!(parent_second.contains("CHILD-ANSWER"), "{parent_second}");
+
+    let listed = stdout(&eclipse_with(home.path(), &cfg, &[], &["sessions", "list"]));
+    assert!(listed.contains("[subagent of "), "{listed}");
+    assert!(listed.contains("big"), "{listed}");
+    assert!(listed.contains("hi") || listed.contains("go"), "{listed}");
+}

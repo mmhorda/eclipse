@@ -625,6 +625,14 @@ impl App {
         self.status.record_hops(hops);
     }
 
+    /// A run that delegated says how many children and what they cost, apart from the run's own
+    /// usage.
+    pub fn on_delegated(&mut self, children: &[eclipse_core::tools_delegate::ChildRun]) {
+        if let Some(line) = eclipse_core::tools_delegate::describe_children(children) {
+            self.note(NoteKind::Info, line);
+        }
+    }
+
     pub fn on_done(&mut self, outcome: Result<String, String>) {
         self.running = false;
         self.activity = Activity::Idle;

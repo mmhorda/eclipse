@@ -33,6 +33,8 @@ pub enum UiEvent {
     /// Where a successful run's answer came from: the hops it took, empty when it did not hop.
     /// Sent just before `Done`.
     Routed(Vec<eclipse_core::router::Hop>),
+    /// The subagents a successful run started and what they cost. Sent just before `Done`.
+    Delegated(Vec<eclipse_core::tools_delegate::ChildRun>),
     Approval {
         tool: String,
         summary: String,
@@ -198,6 +200,10 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
             }
             Ok(UiEvent::Routed(hops)) => {
                 app.on_routed(hops);
+                redraw = true;
+            }
+            Ok(UiEvent::Delegated(children)) => {
+                app.on_delegated(&children);
                 redraw = true;
             }
             Ok(UiEvent::Done(outcome)) => {
@@ -668,6 +674,7 @@ fn submit(l: &Loop, app: &mut App, running_cancel: &mut Option<Cancel>, text: St
         let outcome = match result {
             Ok(run) => {
                 let _ = tx.send(UiEvent::Routed(run.hops));
+                let _ = tx.send(UiEvent::Delegated(run.children));
                 Ok(run.session_id)
             }
             Err(Error::Cancelled) => Err("cancelled".to_string()),
