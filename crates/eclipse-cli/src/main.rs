@@ -534,7 +534,7 @@ async fn repl(
                 if let Some(line) = describe_hops(&hops) {
                     eprintln!("{}", out.dim(&line));
                 }
-                status.last_hops = hops;
+                status.record_hops(hops);
                 session = Some(id);
                 for s in samples {
                     status.record_with_context(s.usage, s.context_tokens, s.budget_tokens);

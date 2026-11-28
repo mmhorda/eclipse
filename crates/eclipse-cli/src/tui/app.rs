@@ -622,7 +622,7 @@ impl App {
         if let Some(line) = eclipse_core::router::describe_hops(&hops) {
             self.note(NoteKind::Info, line);
         }
-        self.status.last_hops = hops;
+        self.status.record_hops(hops);
     }
 
     pub fn on_done(&mut self, outcome: Result<String, String>) {

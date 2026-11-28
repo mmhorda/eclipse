@@ -74,6 +74,24 @@ impl Status {
         }
     }
 
+    /// Record what hopped during a run and point the model and endpoint at the route that
+    /// answered, so the line under the prompt names the server the last reply came from. A run
+    /// that did not hop puts the first route back only if an earlier one had moved it, which
+    /// leaves a model chosen with `/model` alone.
+    pub fn record_hops(&mut self, hops: Vec<Hop>) {
+        let moved = !self.last_hops.is_empty();
+        let answered = match hops.last() {
+            Some(h) => self.routes.iter().find(|r| r.name == h.to),
+            None if moved => self.routes.first(),
+            None => None,
+        };
+        if let Some(r) = answered {
+            self.model = r.model.clone();
+            self.endpoint = endpoint_host(&r.endpoint);
+        }
+        self.last_hops = hops;
+    }
+
     /// Whether the chain is worth a row: a pin, or more than one route.
     fn shows_routes(&self) -> bool {
         self.pinned || self.routes.len() > 1
@@ -596,6 +614,27 @@ mod tests {
             "{shown}"
         );
         assert!(shown.contains("cloud: cloud-model"), "{shown}");
+    }
+
+    #[test]
+    fn the_model_follows_the_route_that_answered_and_returns_when_a_run_does_not_hop() {
+        let mut s = Status::new("local-model", "local:8080", 1000, "/w".into());
+        s.routes = chain();
+        s.record_hops(vec![Hop {
+            from: "local".into(),
+            to: "big".into(),
+            reason: "timeout".into(),
+        }]);
+        assert_eq!(
+            (s.model.as_str(), s.endpoint.as_str()),
+            ("big-model", "big:8080")
+        );
+        s.record_hops(Vec::new());
+        assert_eq!(
+            (s.model.as_str(), s.endpoint.as_str()),
+            ("local-model", "local:8080")
+        );
+        assert!(s.last_hops.is_empty());
     }
 
     #[test]

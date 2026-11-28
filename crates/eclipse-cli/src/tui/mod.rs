@@ -30,7 +30,8 @@ pub enum UiEvent {
     Agent(AgentEvent),
     /// A run ended: the session id, or a message for the transcript.
     Done(Result<String, String>),
-    /// The run answered after hopping between routes; sent just before `Done`.
+    /// Where a successful run's answer came from: the hops it took, empty when it did not hop.
+    /// Sent just before `Done`.
     Routed(Vec<eclipse_core::router::Hop>),
     Approval {
         tool: String,
@@ -631,7 +632,6 @@ fn submit(l: &Loop, app: &mut App, running_cancel: &mut Option<Cancel>, text: St
         .get_or_insert_with(|| l.agent.store().new_id())
         .clone();
     app.status.session = Some(id.clone());
-    app.status.last_hops.clear();
 
     let cancel = Cancel::new();
     *running_cancel = Some(cancel.clone());
@@ -659,9 +659,7 @@ fn submit(l: &Loop, app: &mut App, running_cancel: &mut Option<Cancel>, text: St
             .await;
         let outcome = match result {
             Ok(run) => {
-                if !run.hops.is_empty() {
-                    let _ = tx.send(UiEvent::Routed(run.hops));
-                }
+                let _ = tx.send(UiEvent::Routed(run.hops));
                 Ok(run.session_id)
             }
             Err(Error::Cancelled) => Err("cancelled".to_string()),
