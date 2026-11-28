@@ -4,7 +4,7 @@
 //! window it shows depends on how many lines the blocks wrap to — which is only known
 //! once the width is known, which is only known inside `draw`.
 
-use super::app::{self, Activity, App, Block, NoteKind, Picker, ToolState, Welcome};
+use super::app::{self, Activity, App, Block, Menu, NoteKind, Picker, ToolState, Welcome};
 use crate::approve::Choice;
 use crate::status;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
@@ -44,6 +44,8 @@ pub fn draw(f: &mut Frame, app: &App) {
         picker(f, area, p);
     } else if let Some(a) = &app.approval {
         approval(f, area, &a.tool, &a.summary, a.choice);
+    } else if let Some(m) = &app.menu {
+        menu(f, area, rows[3], m);
     }
 }
 
@@ -540,6 +542,84 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
     );
 }
 
+/// The most command rows the menu shows; the rest are counted on a `… N more` line.
+const MENU_ROWS: usize = 8;
+
+/// The menu's lines, each at most `width` columns: `› /name args  help`, the cursor's row
+/// marked and bold, and a `… N more` line when the list is longer than the window.
+fn menu_lines(menu: &Menu, rows: usize, width: usize) -> Vec<Line<'static>> {
+    let rows = rows.min(MENU_ROWS).min(menu.items.len());
+    let label_width = menu
+        .items
+        .iter()
+        .map(|c| c.label().chars().count())
+        .max()
+        .unwrap_or(0);
+    // A window that follows the cursor rather than moving the list.
+    let first = menu.cursor.saturating_sub(rows.saturating_sub(1));
+    let mut lines: Vec<Line<'static>> = menu
+        .items
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(rows)
+        .map(|(i, c)| {
+            let current = i == menu.cursor;
+            let mark = if current { "› " } else { "  " };
+            let text = truncate(
+                &format!("{mark}{:<label_width$}  {}", c.label(), c.help),
+                width,
+            );
+            if current {
+                Line::from(Span::styled(
+                    text,
+                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                ))
+            } else {
+                Line::from(Span::styled(text, Style::default().fg(DIM)))
+            }
+        })
+        .collect();
+    let hidden = menu.items.len() - lines.len();
+    if hidden > 0 {
+        lines.push(Line::from(Span::styled(
+            truncate(&format!("  … {hidden} more"), width),
+            Style::default().fg(FAINT),
+        )));
+    }
+    lines
+}
+
+/// The command list, just above the line it completes. Takes the room it needs from the
+/// transcript, and fewer rows when the frame is short rather than spilling past it.
+fn menu(f: &mut Frame, area: Rect, composer: Rect, menu: &Menu) {
+    // Borders cost two rows; the header keeps its own.
+    let room = composer.y.saturating_sub(area.y + 1) as usize;
+    if room < 3 || area.width < 6 {
+        return;
+    }
+    let mut rows = MENU_ROWS.min(menu.items.len()).min(room - 2);
+    // A "more" line takes a row of its own, so give a row up for it when the list is cut.
+    if menu.items.len() > rows && rows + 3 > room {
+        rows = rows.saturating_sub(1).max(1);
+    }
+    let mut lines = menu_lines(menu, rows, area.width as usize - 2);
+    lines.truncate(room - 2);
+    let h = (lines.len() + 2) as u16;
+    let rect = Rect {
+        x: area.x,
+        y: composer.y - h,
+        width: area.width,
+        height: h,
+    };
+    f.render_widget(Clear, rect);
+    let block = Box_::bordered()
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(ACCENT))
+        .title(Span::styled(" commands ", Style::default().fg(ACCENT)));
+    f.render_widget(Paragraph::new(Text::from(lines)).block(block), rect);
+}
+
 fn composer(f: &mut Frame, app: &App, area: Rect) {
     let prompt = Span::styled("❯ ", Style::default().fg(ACCENT));
     if app.approval.is_some() {
@@ -934,6 +1014,89 @@ mod tests {
         assert!(
             after.contains("956151-0"),
             "the tail of the id shows: {after}"
+        );
+    }
+
+    fn menu_of(n: usize, cursor: usize) -> Menu {
+        let all = crate::commands::COMMANDS;
+        Menu {
+            items: all.iter().take(n).collect(),
+            cursor,
+        }
+    }
+
+    #[test]
+    fn the_menu_shows_the_command_its_arguments_and_its_help_with_the_cursor_marked() {
+        let lines = menu_lines(&menu_of(8, 2), 8, 100);
+        let text = text_of(&lines);
+        assert_eq!(lines.len(), 8);
+        assert!(
+            text.contains("/resume") && text.contains("open a stored session"),
+            "{text}"
+        );
+        assert!(text.contains("/model [number|name]"), "{text}");
+        let marked: Vec<&Line> = lines
+            .iter()
+            .filter(|l| l.spans.iter().any(|s| s.content.starts_with("› ")))
+            .collect();
+        assert_eq!(marked.len(), 1);
+        assert!(marked[0].spans[0].content.contains("/model"));
+    }
+
+    #[test]
+    fn a_long_list_shows_eight_rows_and_counts_the_rest() {
+        let mut long = menu_of(8, 0);
+        let extra = crate::commands::COMMANDS.iter().cycle().take(11);
+        long.items.extend(extra);
+        let lines = menu_lines(&long, 99, 100);
+        assert_eq!(lines.len(), 9, "eight rows and the count");
+        assert!(text_of(&lines).contains("… 11 more"), "{}", text_of(&lines));
+        // The window follows the cursor instead of hiding it.
+        long.cursor = 15;
+        let text = text_of(&menu_lines(&long, 99, 100));
+        assert_eq!(text.matches("› ").count(), 1, "{text}");
+    }
+
+    #[test]
+    fn no_menu_line_is_wider_than_the_width_it_was_given() {
+        for width in [4, 12, 30, 80] {
+            for line in menu_lines(&menu_of(8, 1), 8, width) {
+                let w: usize = line.spans.iter().map(|s| s.content.chars().count()).sum();
+                assert!(w <= width, "{w} > {width}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_menu_draws_inside_any_frame_without_overflowing_it() {
+        use ratatui::backend::TestBackend;
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.input = "/".into();
+        app.cursor = 1;
+        app.open_menu_for_slash();
+        assert!(app.menu.is_some());
+        for (w, h) in [(80, 24), (30, 12), (20, 6), (8, 5), (80, 4), (3, 3)] {
+            let mut term = ratatui::Terminal::new(TestBackend::new(w, h)).expect("test terminal");
+            term.draw(|f| draw(f, &app))
+                .expect("the draw must not panic");
+        }
+        let mut term = ratatui::Terminal::new(TestBackend::new(80, 24)).expect("test terminal");
+        term.draw(|f| draw(f, &app)).expect("draw");
+        let screen: String = term
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(
+            screen.contains("commands") && screen.contains("/status"),
+            "{screen}"
         );
     }
 }

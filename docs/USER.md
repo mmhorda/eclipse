@@ -1635,6 +1635,7 @@ stops the run.
 | Key | Does |
 |---|---|
 | `Enter` | send; `/` at the start of a line makes it a command |
+| `/`, `Tab` | open the command menu / complete a command (see below) |
 | `esc`, `⌃C` | stop the run in flight; on an empty line, clear what you typed |
 | `⌃D` | quit (deletes forward if the line is not empty) |
 | `↑` `↓` | previous/next prompt from history |
@@ -1646,7 +1647,42 @@ The composer refuses a second prompt while a run is in flight (the session is be
 to); `esc` stops the run and your text stays. A prompt interrupted with `esc` stays in the
 session, so a follow-up continues the same conversation.
 
-Commands: `/new`, `/resume` (also `/sessions`), `/model`, `/id`, `/status`, `/clear`, `/help`, `/exit` — the same table the plain REPL reads (see [The REPL](#the-repl) for the three that are full-screen only).
+**Commands.** `/` at the start of an empty line opens a menu above it with every command, one
+row each (the command, its argument, one line of help; at most eight rows, then `… N more`).
+`/help` prints the same list.
+
+| Command | Effect |
+|---|---|
+| `/new` | start a new session |
+| `/resume` (also `/sessions`) | open a stored session (↑↓, enter) |
+| `/model [number\|name]` | list the models this endpoint serves, or switch to one |
+| `/id` | show the current session id |
+| `/status` | tokens, cache, timings for this process |
+| `/clear` | clear the transcript |
+| `/help` | list the commands |
+| `/exit` (also `/quit`) | quit |
+
+While the menu is open:
+
+| Key | Does |
+|---|---|
+| `↑` `↓`, `k` `j`, `⇧Tab` | move the highlight |
+| `Tab` | put the highlighted command in the line, without running it |
+| `Enter` | put it in the line and run it, exactly as typing it and pressing Enter would |
+| `esc` | close the menu and leave what you typed |
+| any other character | added to the line; the menu narrows to the commands that still match, and closes when none do (a space also closes it: the command word is done) |
+| `Backspace` | deletes, and widens the menu again |
+
+`Tab` also works without the menu: with `/ne` in the line it fills in `/new`; with `/s` (two
+commands start that way) it opens the menu on just those. On a line that is not a command word
+— ordinary text, or `/model gem` — Tab does nothing. Any other key (an arrow sideways, `⌃U`)
+closes the menu and does its usual job. A pasted `/` goes into the line and does not open the
+menu; only typing a single `/` does. `j` and `k` move the highlight, so inside the menu they
+are not typed; press `esc` first to type a command word containing them. The menu does not
+open over an approval or the session list.
+
+Commands are the same in the plain REPL except that `/clear`, `/resume` and `/model` are
+only here (see [The REPL](#the-repl)).
 
 **When it is not a terminal**, or with `--plain`, you get the line-based REPL instead: the
 same panel and readout, but printed above the prompt rather than painted. Piping the agent

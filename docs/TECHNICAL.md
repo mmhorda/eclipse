@@ -13,6 +13,7 @@ not be verified are marked **(unverified)** and collected under
 - [Runtime loop](#runtime-loop)
 - [Context management](#context-management)
 - [Storage layout](#storage-layout)
+- [One command table](#one-command-table)
 - [The interface (`tui/`)](#the-interface-tui)
 - [Usage, timing and what the CLI shows](#usage-timing-and-what-the-cli-shows)
 - [Plugins](#plugins)
@@ -87,7 +88,8 @@ checked in CI), licence `Apache-2.0`.
 | `setup` | `eclipse setup` and the first-run question: asks for the server, model, key, wire profile, tool preset and dashboard, then writes only the config lines it asked about (via `config::toml_set_string`) after proving the result parses. Never starts a server, never prints a secret. |
 | `skills_cli` | `eclipse skills list` / `view` / `validate`, printing what `skills::discover` finds from the same roots the prompt index and the skill tools use. `validate` exits non-zero when anything is broken. Also the discovery the opening pane uses. |
 | `scripts_cli` | `eclipse scripts list` / `run` / `cat` over `tools_script`'s own listing, `resolve` and `command`, so the CLI and the tool cannot disagree. `run` inherits stdio, has no timeout and exits with the script's code (`128+n` for a signal, `126` for a refusal); `cat` reads at most 1 MiB. |
-| `repl` | Interactive loop, slash commands, `rustyline` history (`MAX_HISTORY = 1000`, `0600`, duplicate suppression), plain-stdin fallback. |
+| `commands` | The one slash-command table (`COMMANDS`) and everything derived from it: `lookup`, `matching`, `complete`, `parse`, `help`. Both interfaces, `/help` and Tab completion read it. See *One command table*. |
+| `repl` | Line reader: `rustyline` history (`MAX_HISTORY = 1000`, `0600`, duplicate suppression), Tab completion of the command word (`CommandHelper`), plain-stdin fallback. The REPL's slash-command dispatch is `repl_command` in `main`. |
 | `markdown` | Line-based approximate markdown → ANSI renderer (only used when stdout is a colour TTY). |
 | `upgrade` | `eclipse upgrade [--check\|--dry-run]`: `locate` (marker → checkout), the refusals, the git steps through a `Runner` (so tests record the commands) and the exit verdicts. |
 | `ui` | `Style` (ANSI, disabled when not a TTY or `NO_COLOR` is set), `EventPrinter` (turns `AgentEvent`s into stdout/stderr output), `sanitize` (escapes control characters). |
@@ -1174,12 +1176,73 @@ wins over both, and `sessions.dir` is not profile-aware (an explicit path is exp
 `Config::profile` is `#[serde(skip)]`, so it never appears in `config show` output — the CLI
 prints `# profile: <name>` as a comment instead.
 
+## One command table
+
+`commands.rs` holds `COMMANDS`: name, aliases, argument hint, one line of help, and which
+interface (`Front::Repl | Tui | Both`) has the command. Before it, the set lived in the REPL's
+`match`, the TUI's `match` and two hand-written `/help` strings, and had already drifted (four
+commands in one help text, seven in the other). Now `/help`, Tab completion, the TUI menu and the
+parser's idea of what exists all read the table.
+
+`parse(line, front)` is the parser both interfaces call first: it resolves the word through
+`lookup` and returns `Run(command, args)`, `Elsewhere(command)` (a real command the other
+interface has: "`/clear` is only in the full-screen interface" rather than "unknown"), or
+`Unknown`. A command given text it takes no argument for is `Unknown`, as it was before.
+
+**Why dispatch stays a `match` and is not a table of closures.** The handlers need different
+things: the REPL prints and mutates one `Option<String>`; the TUI posts notes into `App` and
+returns a `Command` for its loop to act on, because opening a picker or calling the endpoint is
+I/O the key handler must not do. A closure table needs one context type that fits both, and that
+type would be the thing that drifts. So each front end keeps a `match` on the *canonical* name
+(aliases are resolved by `lookup` first), and a test holds it to the table instead:
+
+- *every command the table gives a front end is handled there* — iterate `COMMANDS`, dispatch each
+  name and alias, assert the result is not "unknown" (and, for a command the other interface
+  owns, that it is refused with "only in");
+- *the dispatch runs nothing the table does not list* — dispatch near-misses (`/ne`, `/news`,
+  `/NEW`, `/new now`, `/`, a bare word) and assert each is refused. Because `parse` gates
+  the `match`, an arm for a word that is not in the table is unreachable rather than active; the
+  test cannot see a dead arm, which is harmless: it can never run.
+
+Adding a command is therefore one row in `COMMANDS` and one arm in each front end that claims it;
+forgetting the arm fails the first test.
+
+**Availability.** `/clear`, `/resume` (`/sessions`) and `/model` are `Front::Tui`: the plain REPL
+has no screen to clear and no picker to open, and plain-text versions are a separate change.
+`matching`, `complete` and `help` filter by front, so each interface lists, offers and completes
+only what it has.
+
+**Completion.** `complete(line, front)` answers only while the command word is being typed (the
+line starts with `/` and has no whitespace); anything else is `None`, which is what keeps Tab out
+of prose. `Command::spelling(prefix)` chooses the name unless only an alias starts with the
+prefix (`/qu` becomes `/quit`, not `/exit`), and `fill` adds a space after a command that takes an
+argument.
+
+- **REPL.** `repl::CommandHelper` is a `rustyline` `Helper` whose `Completer` returns
+  `complete`'s answer as `Pair`s (only with the cursor at the end of the line), with
+  `CompletionType::List` and `completion_show_all_if_ambiguous`, so several candidates are
+  listed at once rather than cycled. `rustyline` draws nothing more than that list, and a Tab
+  with no candidate rings the bell. The non-TTY reader has no editor and is untouched.
+- **TUI.** `App.menu: Option<Menu>` (`items`, `cursor`, `move_by`/`current` like `Picker`). `act`
+  checks, in order, an approval, the session picker, then the menu, so the menu never opens over
+  either (`open_menu` refuses while one is up). A single typed `/` that makes the line exactly
+  `/` opens it; Tab on `/prefix` fills a unique match or opens it on several; `Paste` events go
+  through `insert_str`, which never opens it. While it is open it takes `↑ ↓ k j ⇧Tab Tab Enter
+  Esc`, a character (append, then re-filter) and Backspace; any other key closes it and falls
+  through to the line's usual handling, so it cannot trap a key. Enter accepts then falls
+  through into the ordinary Enter path, which is why running from the menu is *exactly* typing
+  the command. `view::menu` draws up to eight rows above the composer (`… N more` for the rest),
+  shrinking to the room the frame has; every line is truncated to the width.
+- **Not done: argument completion** (`/model <name>`, a session id). It is where completion stops
+  being cheap — the candidates need the endpoint or the store, which the key handler may not
+  call — and `complete` returning `None` after the command word is the deliberate edge.
+
 ## The interface (`tui/`)
 
 Two interfaces over one agent. `tui/` is the full-screen one, used when stdin and stdout are
 both terminals; `repl.rs` is the line-based one, used for pipes, scripts and `--plain`. They
-share `status.rs` for the numbers and nothing else, and every test drives the REPL — so the
-TUI can be rebuilt without touching what CI verifies.
+share `status.rs` for the numbers and `commands.rs` for the slash commands, and every test drives
+the REPL — so the TUI can be rebuilt without touching what CI verifies.
 
 **Threads, not awaits.** The TUI thread owns the terminal and blocks on a channel; a second
 thread reads crossterm events into that channel; each run is a task on the tokio runtime
@@ -1658,6 +1721,7 @@ script CI runs. Numbers move; the shape does not. What the tests actually exerci
 | Cancel | `cancel.rs` (4) | starts unset and latches, clones share one flag, `cancelled()` wakes a waiter and returns at once when already set |
 | Token | `token.rs` (2) | random hex and constant-time compare |
 | CLI units | `markdown.rs` (10), `ui.rs` (14), `repl.rs` (5), `main.rs` (4) | markdown rendering rules, event printing and `sanitize`, history round-trip/cap/unreadable file; in `main.rs`: the `clap` definition is valid, global/`run` flag parsing, auto-prune report wording |
+| Slash commands | `eclipse-cli/src/commands.rs`, `main.rs`, `repl.rs`, `tui/mod.rs`, `tui/view.rs` | the table (no word listed twice), `lookup`, `matching` in table order and per front end, `complete` unique/several/none and only inside the command word, alias and argument spelling, `help` aligned and per front end, `parse`; **drift**: every command the table gives each front end is handled there, and neither front end runs a near-miss the table does not list; REPL completer: candidates for `/ne`, none for prose; TUI key map: `/` opens, arrows move, Tab fills, Enter runs, Esc closes, a letter re-filters, no menu for prose, a paste, or while an approval or picker is up; the menu's rows, window and width at any size |
 | CLI presentation | `eclipse-cli/src/status.rs` (13) | token and duration shortening, the bar (clamping and the sub-cell sliver), a fresh status admitting it knows nothing, context/speed/cache on the line, a silent server showing `--`, session totals appearing on the second request, the panel's rows, and empty sections omitted |
 | Opening pane | `eclipse-cli/src/tui/view.rs` (10) | the wordmark only when there is room, no line past the width at any width from 20 to 140, the tool count, skills listed by source without being counted as tools, no skills section when there are none, the session column following the app, and the wrapping and truncation rules the transcript shares |
 | CLI binary | `eclipse-cli/tests/cli.rs` (66) | `config init` (token, `0600`, never printed, `--force`), `run` without provider, incremental streaming output, piped output has no ANSI, `sessions` list/show/rename/delete/export/prune (`--force` boundary), `show` memory section, REPL without a TTY and on EOF (no history file), auto-prune cases, a second process refused while one holds the session (naming the holder pid) and the lock freed by killing it, SIGINT cancelling a run in-flight (exit 130, `[cancelled]`, prompt kept), `plugins list` (enabled/off/broken visibility), a broken plugin warning without stopping a run, profile overlay + per-profile sessions + `profiles list`, a `--max-iterations 0` refusal, `run --help` documenting the flag, and the first run: `setup` taking a fresh install to a config that really runs a prompt (against a local server, `0600` files, token in `.env` not the config), a second run keeping the token and the lines it never asked about, bare `eclipse` with no stdin failing fast instead of hanging, and the first-run question setting everything up in one go; the context files reaching the model labelled and in order, `context show` printing them, the memory tool writing the profile file, refusing past its budget, and `memory list`/`prune`, `context show` printing the skills index with byte counts, the broken skill and the drop note, `skills list` (source, path, the broken reason, which path won and what it shadowed, `--json`), `skills view` on a verbatim Hermes skill with its linked files and an unknown name failing, and `skills validate` exiting 1 naming each broken skill and 0 when there are none; `scripts list` with no directory, as text and as JSON, `cat` with its shebang, `run` passing arguments and exiting with the script's code, each refusal with a reason and exit 126, `script` in `tools list` and `tools schema`, and the two-run test: one `eclipse run` writes a script and runs it, a second calls it by name (against a mock provider, both transcripts asserted) |

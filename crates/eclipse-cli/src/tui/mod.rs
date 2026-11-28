@@ -531,6 +531,47 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
         }
     }
 
+    // The command list takes only the keys that mean something to it. Everything else closes
+    // it and goes on to the line, so it can never trap a key the editor would have handled.
+    if app.menu.is_some() {
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
+                if let Some(m) = app.menu.as_mut() {
+                    m.move_by(-1);
+                }
+                return Action::None;
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                if let Some(m) = app.menu.as_mut() {
+                    m.move_by(1);
+                }
+                return Action::None;
+            }
+            KeyCode::Tab => {
+                app.accept_menu();
+                return Action::None;
+            }
+            // Accept, then fall through to the Enter below: running it is exactly what typing
+            // the command and pressing Enter does.
+            KeyCode::Enter => app.accept_menu(),
+            KeyCode::Esc => {
+                app.menu = None;
+                return Action::None;
+            }
+            KeyCode::Char(ch) if !ctrl => {
+                app.insert(ch);
+                app.refilter_menu();
+                return Action::None;
+            }
+            KeyCode::Backspace => {
+                app.backspace();
+                app.refilter_menu();
+                return Action::None;
+            }
+            _ => app.menu = None,
+        }
+    }
+
     match key.code {
         KeyCode::Char('c') if ctrl => {
             if app.busy() {
@@ -590,6 +631,11 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                 return Action::None;
             }
             app.insert(ch);
+            app.open_menu_for_slash();
+            Action::None
+        }
+        KeyCode::Tab => {
+            app.complete_command();
             Action::None
         }
         KeyCode::Backspace => {
@@ -722,7 +768,8 @@ enum Command {
 }
 
 /// Keys the `/help` footer names; the commands above it come from `commands::help`.
-const KEY_HINTS: &str = "keys: esc stop · ⇧↑/⇧↓ scroll · ⌃U clear line · ⌃D quit";
+const KEY_HINTS: &str =
+    "keys: / menu · tab complete · ↑↓ choose · esc stop · ⇧↑/⇧↓ scroll · ⌃U clear line · ⌃D quit";
 
 /// The words come from `commands::COMMANDS`; the `match` stays a `match` because the handlers
 /// need the interface's own state, and the drift test below holds it to the table.
@@ -951,6 +998,240 @@ mod tests {
         let mut cancel = None;
         assert_eq!(command(&mut a, "/resume", &mut cancel), Command::Sessions);
         assert_eq!(command(&mut a, "/sessions", &mut cancel), Command::Sessions);
+    }
+
+    fn typed(a: &mut App, text: &str) {
+        for ch in text.chars() {
+            assert_eq!(act(a, key(KeyCode::Char(ch))), Action::None);
+        }
+    }
+
+    fn menu_names(a: &App) -> Vec<&'static str> {
+        a.menu
+            .as_ref()
+            .map(|m| m.items.iter().map(|c| c.name).collect())
+            .unwrap_or_default()
+    }
+
+    #[test]
+    fn a_slash_opens_the_menu_with_every_command_the_interface_has() {
+        let mut a = app();
+        typed(&mut a, "/");
+        assert_eq!(
+            menu_names(&a),
+            ["/new", "/resume", "/model", "/id", "/status", "/clear", "/help", "/exit"]
+        );
+        assert_eq!(a.menu.as_ref().map(|m| m.cursor), Some(0));
+        assert_eq!(a.input, "/");
+    }
+
+    #[test]
+    fn the_arrows_move_the_highlight_and_stop_at_the_ends() {
+        let mut a = app();
+        typed(&mut a, "/");
+        assert_eq!(act(&mut a, key(KeyCode::Up)), Action::None);
+        assert_eq!(a.menu.as_ref().map(|m| m.cursor), Some(0));
+        assert_eq!(act(&mut a, key(KeyCode::Down)), Action::None);
+        assert_eq!(act(&mut a, key(KeyCode::Char('j'))), Action::None);
+        assert_eq!(
+            a.menu.as_ref().and_then(|m| m.current()).map(|c| c.name),
+            Some("/model")
+        );
+        assert_eq!(act(&mut a, key(KeyCode::Char('k'))), Action::None);
+        assert_eq!(act(&mut a, key(KeyCode::BackTab)), Action::None);
+        assert_eq!(a.menu.as_ref().map(|m| m.cursor), Some(0));
+        for _ in 0..20 {
+            act(&mut a, key(KeyCode::Down));
+        }
+        assert_eq!(
+            a.menu.as_ref().and_then(|m| m.current()).map(|c| c.name),
+            Some("/exit")
+        );
+        assert_eq!(a.input, "/", "moving never touches the line");
+    }
+
+    #[test]
+    fn tab_in_the_menu_fills_the_highlighted_command_without_running_it() {
+        let mut a = app();
+        typed(&mut a, "/");
+        act(&mut a, key(KeyCode::Down));
+        assert_eq!(act(&mut a, key(KeyCode::Tab)), Action::None);
+        assert_eq!(a.input, "/resume");
+        assert_eq!(a.cursor, 7);
+        assert!(a.menu.is_none(), "accepting closes it");
+        assert!(a.blocks.is_empty(), "and nothing ran");
+    }
+
+    #[test]
+    fn enter_in_the_menu_runs_the_highlighted_command_like_typing_it() {
+        let mut a = app();
+        typed(&mut a, "/");
+        act(&mut a, key(KeyCode::Down));
+        assert_eq!(
+            act(&mut a, key(KeyCode::Enter)),
+            Action::Command("/resume".into())
+        );
+        assert!(a.menu.is_none() && a.input.is_empty());
+        assert!(matches!(a.blocks.last(), Some(Block::User(t)) if t == "/resume"));
+
+        // A command with an argument runs bare, as `/model` typed by hand does.
+        typed(&mut a, "/mo");
+        assert_eq!(
+            act(&mut a, key(KeyCode::Enter)),
+            Action::Command("/model".into())
+        );
+    }
+
+    #[test]
+    fn escape_closes_the_menu_and_leaves_the_text_alone() {
+        let mut a = app();
+        typed(&mut a, "/s");
+        assert!(a.menu.is_some());
+        assert_eq!(act(&mut a, key(KeyCode::Esc)), Action::None);
+        assert!(a.menu.is_none());
+        assert_eq!(a.input, "/s");
+    }
+
+    #[test]
+    fn a_typed_letter_refilters_and_no_match_closes_the_menu() {
+        let mut a = app();
+        typed(&mut a, "/s");
+        assert_eq!(menu_names(&a), ["/resume", "/status"]);
+        typed(&mut a, "t");
+        assert_eq!(menu_names(&a), ["/status"]);
+        act(&mut a, key(KeyCode::Backspace));
+        assert_eq!(menu_names(&a), ["/resume", "/status"]);
+        act(&mut a, key(KeyCode::Backspace));
+        assert_eq!(menu_names(&a).len(), 8, "back to the bare slash");
+        act(&mut a, key(KeyCode::Backspace));
+        assert!(a.menu.is_none(), "an empty line has no menu");
+
+        typed(&mut a, "/z");
+        assert!(a.menu.is_none(), "nothing matches, so nothing to show");
+        assert_eq!(a.input, "/z");
+    }
+
+    #[test]
+    fn a_space_ends_the_command_word_and_closes_the_menu() {
+        let mut a = app();
+        typed(&mut a, "/model");
+        assert!(a.menu.is_some());
+        typed(&mut a, " ");
+        assert!(a.menu.is_none());
+        typed(&mut a, "gem");
+        assert_eq!(a.input, "/model gem");
+        assert!(a.menu.is_none(), "arguments are not completed");
+    }
+
+    #[test]
+    fn a_key_the_menu_does_not_use_closes_it_and_does_its_usual_job() {
+        let mut a = app();
+        typed(&mut a, "/s");
+        assert_eq!(act(&mut a, key(KeyCode::Left)), Action::None);
+        assert!(a.menu.is_none());
+        assert_eq!(a.cursor, 1, "the arrow moved the cursor as it always does");
+        // Ctrl-U clears the line: the menu does not keep it.
+        typed(&mut a, "/");
+        let ctrl_u = KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        act(&mut a, ctrl_u);
+        assert!(a.menu.is_none() && a.input.is_empty());
+    }
+
+    #[test]
+    fn tab_fills_a_unique_prefix_and_opens_the_menu_for_several() {
+        let mut a = app();
+        typed(&mut a, "/ne");
+        assert_eq!(act(&mut a, key(KeyCode::Tab)), Action::None);
+        assert_eq!(a.input, "/new");
+        assert!(a.menu.is_none());
+
+        let mut a = app();
+        typed(&mut a, "/mo");
+        act(&mut a, key(KeyCode::Tab));
+        assert_eq!(
+            a.input, "/model ",
+            "a command with an argument gets a space"
+        );
+
+        let mut a = app();
+        typed(&mut a, "/s");
+        act(&mut a, key(KeyCode::Esc));
+        assert!(a.menu.is_none());
+        act(&mut a, key(KeyCode::Tab));
+        assert_eq!(menu_names(&a), ["/resume", "/status"]);
+        assert_eq!(a.input, "/s", "opening it does not touch the line");
+    }
+
+    #[test]
+    fn tab_does_nothing_where_there_is_no_command_to_complete() {
+        for line in ["hello", "/zzz", "/new now", "x /ne"] {
+            let mut a = app();
+            a.insert_str(line);
+            assert_eq!(act(&mut a, key(KeyCode::Tab)), Action::None);
+            assert_eq!(a.input, line);
+            assert!(a.menu.is_none(), "{line:?}");
+        }
+        // Not at the end of the line either: completing there would strand the tail.
+        let mut a = app();
+        a.insert_str("/ne");
+        a.move_left();
+        act(&mut a, key(KeyCode::Tab));
+        assert_eq!(a.input, "/ne");
+    }
+
+    #[test]
+    fn prose_never_opens_the_menu_and_a_paste_does_not_either() {
+        let mut a = app();
+        typed(&mut a, "hello /");
+        assert!(a.menu.is_none(), "a slash inside prose is just a slash");
+        let mut a = app();
+        a.insert_str("/");
+        assert!(
+            a.menu.is_none(),
+            "a paste goes to the line and nothing else"
+        );
+        assert_eq!(a.input, "/");
+    }
+
+    #[test]
+    fn the_menu_stays_shut_while_an_approval_or_a_picker_is_up() {
+        let mut a = app();
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        a.approval = Some(Approval::new("shell".into(), "date".into(), tx));
+        typed(&mut a, "/");
+        assert!(a.menu.is_none());
+        assert!(a.input.is_empty(), "the approval swallowed the key");
+
+        let mut a = app();
+        a.set_sessions(vec![app::Picked {
+            id: "a".into(),
+            title: None,
+            ago: "now".into(),
+            messages: 1,
+            preview: "hi".into(),
+        }]);
+        typed(&mut a, "/");
+        assert!(a.menu.is_none() && a.input.is_empty());
+        // Tab with a typed prefix cannot open it behind the picker either.
+        a.input = "/s".into();
+        a.cursor = 2;
+        act(&mut a, key(KeyCode::Tab));
+        assert!(a.menu.is_none());
+    }
+
+    #[test]
+    fn help_lists_every_command_the_interface_has_and_the_new_keys() {
+        let mut a = app();
+        let mut cancel = None;
+        command(&mut a, "/help", &mut cancel);
+        let text = match a.blocks.last() {
+            Some(Block::Note { text, .. }) => text.clone(),
+            other => panic!("expected a note, got {other:?}"),
+        };
+        for c in crate::commands::COMMANDS {
+            assert!(text.contains(c.name), "{} missing from\n{text}", c.name);
+        }
+        assert!(text.contains("tab") && text.contains("↑↓"), "{text}");
     }
 
     #[test]

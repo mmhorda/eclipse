@@ -8,7 +8,7 @@ milestone below carries the design decisions already made so they are not re-lit
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
 - **Status:** 0.1.0, alpha. Core loop, CLI, dashboard, sessions, streaming, cancellation,
   approvals, plugins, profiles, provider wire profiles all work and are tested.
-  798 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
+  836 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (Apache-2.0). **Private until the first public
   release.** The repository is the only remote copy, so a push is the backup; the update notice
   needs a repository readable without a token and therefore stays silent until it goes public
@@ -26,7 +26,7 @@ Four things live here, and each has its own kind of section:
   names the next milestone in one paragraph and points at its blockers.
 - **The design of a milestone, and its "done when"** — its own `## M<n>` section.
 - **What a landed milestone did *not* deliver** — the matching `## M<n> state` section (M4, M5,
-  M12 slices 1–3, M18, M9b). Read it before re-opening anything.
+  M12 slices 1–3, M18, M9b, M19). Read it before re-opening anything.
 - **Requests with no design yet, and known defects** — *Later*, *Hardening leftovers* (M8), and
   *Decisions already made* for the things settled once so they are not argued again.
 
@@ -36,7 +36,7 @@ Commit messages and `CHANGELOG.md` say what changed and when; this file says why
 
 `Order of work` · `Now` · M1 · M2 · M17 · M18 · M3 · M3b · M4 (+ state) · M5 (+ state) · M5.4 ·
 M5.5 · M6 · M16 · M7 · M8 · M9 (+ M9b state) · M10 · M11 · M12 (+ 3 state slices) · M13 · M14 ·
-M15 · Later · Decisions · If this session is dead
+M15 · M19 (+ state) · Later · Decisions · If this session is dead
 
 ## Order of work
 
@@ -57,6 +57,7 @@ surface (`975318d`). Details in `CHANGELOG.md`.
 | **M3b** | Approvals and model selection | **done** — the two things felt within an hour of installing: a y/N prompt for everything, and one model with no way to see what the server serves | S |
 | ~~M17~~ | ~~Resume and switch sessions~~ | **done** — `-c`, `/resume`, `/new`, `--last`; workspace scoping deliberately left out | S |
 | **M18** | Update check and `eclipse upgrade` | **done** — source installs upgrade with one command and `--check` for cron; the release channel waits for M6's tags | S–M |
+| **M19** | Slash-command completion | **done** — one command table behind both front ends and `/help`; Tab in the REPL, a `/` menu in the TUI; `## M19 state` lists what it did not deliver | S |
 | M7 | MCP plugin kind | the cheapest way to jump capability | M |
 | M8 | Hardening leftovers | known gaps, none blocking daily use | M–XL |
 | — | M5.4 leftovers (picker, dashboard search) | small, and the store already answers the queries | S |
@@ -79,11 +80,11 @@ Recommended order is the table order. M10 can swap with M11 if a provider is fla
 M1 → M2 → M4 is the spine: config decides where the files live, M2 defines what goes into
 the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved.
 
-## Now — M1, M2, M3, M4, M5, M9, M9b, M10, M11, M12, M16 and M18 landed
+## Now — M1, M2, M3, M4, M5, M9, M9b, M10, M11, M12, M16, M18 and M19 landed
 
-**State:** M1, M2, M3, M4, M5, M9, M9b, M10, M11, M12, M16 and M18 are done. `.env`, precedence and redaction, `[cli]`,
+**State:** M1, M2, M3, M4, M5, M9, M9b, M10, M11, M12, M16, M18 and M19 are done. `.env`, precedence and redaction, `[cli]`,
 `[web]`, the hook surface and the context files are all in, and every one of them drives
-something real; 728 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
+something real; 836 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
 with M2, which is what it was waiting for.
 
 Next, in this order:
@@ -1460,21 +1461,74 @@ Done when: a typed prompt round-trips a struct against llama.cpp; a backend that
 schema still yields a parsed value or a clear error; one retry with the serde error happens
 exactly once and is visible in the readout.
 
+## M19 — Slash-command completion — DONE
+
+Max's request, kept as written: typing `/` opens the list of commands, the arrow keys move through
+it, Enter takes the highlighted one and Tab fills it in; `/ne` then Tab completes to the single
+match when there is exactly one and shows the still-matching commands when there are several.
+Before it, the set was discoverable only through `/help`, and the command set lived in three
+places that had already drifted (the REPL's help named four commands, the interface's seven).
+
+Design, as built:
+
+1. **One table** (`crates/eclipse-cli/src/commands.rs`): `COMMANDS` with name, aliases, argument
+   hint, help line and which front end has it. `lookup`, `matching`, `complete`, `parse` and
+   `help` are derived from it; the REPL's and the interface's `/help` are generated.
+2. **Plain REPL:** Tab completes the command word through a `rustyline` `Completer`; several
+   candidates are listed. Nothing outside the command word is completed.
+3. **TUI:** `/` opens a menu above the line; `↑↓` (`k j`, `⇧Tab`) move, Tab fills, Enter runs,
+   Esc closes, a typed character re-filters; Tab on `/prefix` fills a unique match or opens the
+   menu on several. An approval, then the session picker, then the menu own the keyboard in that
+   order.
+4. **Drift is a test, not a convention:** every command the table gives a front end must be
+   handled there, and each front end must refuse near-misses the table does not list.
+
+## M19 state
+
+Landed: the table, the REPL completer, the TUI menu, generated `/help`, and the two drift tests.
+Behaviour in `docs/USER.md` → "The REPL" and the interface's *Commands*; design in
+`docs/TECHNICAL.md` → "One command table".
+
+**Not delivered — and why.**
+
+- **`/clear`, `/resume` and `/model` in the plain REPL.** The table marks them `Front::Tui`: the
+  REPL has no screen to clear and no picker to open, and guessing at plain-text versions here
+  would leave half a feature. The REPL now says "only in the full-screen interface" instead of
+  "unknown command". Giving it versions is a separate change; flipping each row to `Both` and
+  adding the REPL arm is all the table needs, and the drift test fails until it is done.
+- **Argument completion** (`/model <name>`, a session id). The candidates need the endpoint or
+  the store, which a key handler must not call, and `complete` returning `None` after the command
+  word is the deliberate edge. It is where completion stops being cheap, as the request said.
+- **A menu in the plain REPL.** `rustyline` lists candidates and nothing more without custom
+  drawing; that is the "propose" half and it is all that was asked of it.
+- **The menu itself was never driven by hand.** It is covered by key-map tests, a `TestBackend`
+  draw at several sizes, and the row/width tests; nobody has looked at it in a terminal.
+
+**Decisions to keep.**
+
+- **Dispatch stays a `match`** on the canonical name, behind `commands::parse`, with the drift
+  tests holding it to the table; a table of closures needs one context type for two front ends
+  that need different things from it. A dead arm for a word not in the table cannot run, and the
+  tests cannot see it.
+- **An alias completes to the alias** (`/qu` → `/quit`), and a command with an argument gets a
+  trailing space when it is filled in.
+- **`k` and `j` move the highlight** while the menu is open, as specified, so a future command
+  starting with either cannot be filtered into by typing it; `esc` and retype works. Revisit if
+  one is added.
+- **Any key the menu does not use closes it and does its usual job**, so it never traps a key.
+- **A paste never opens it**: `Paste` goes through `insert_str`. A terminal without bracketed
+  paste delivers a pasted `/` as a key, which is indistinguishable from typing it.
+- **The picker and the approval order was swapped** in `act` (approval first) to match the
+  stated ordering; the two cannot both be up in practice, so no behaviour changes.
+- **In the REPL, Tab with nothing to complete rings the bell** (`rustyline`'s behaviour once a
+  completer is installed); before, it was silent. Text is not touched either way.
+
 ## Later — asked for, not scheduled
 
 Not milestones. Nothing here has a design yet, none of it blocks the order above, and all of it
 is a request rather than a plan: kept so it is not lost in a chat log.
 
-- **Slash-command completion in the REPL and the TUI.** Typing `/` opens the list of commands,
-  the arrow keys move through it, Enter takes the highlighted one and Tab fills it in; `/ne` then
-  Tab completes to the single match when there is exactly one and shows the still-matching
-  commands when there are several. Today the set is discoverable only through `/help`, the parser
-  wants an exact word, and a prefix that matches nothing is just "unknown command".
-  What it needs: **one command table** shared by the parser, `/help`, and both front ends — today
-  they are three separate lists and they drift. The TUI is the harder half: completion inside an
-  owned input line, without eating a paste or a multi-line prompt, and a decision on whether Tab
-  also completes arguments (`/sessions switch <id>`), which is where this stops being cheap.
-  Worth doing before the command set grows past what `/help` can show at a glance.
+Nothing is waiting here right now.
 
 ## Decisions already made (do not re-litigate)
 
@@ -1506,7 +1560,7 @@ is a request rather than a plan: kept so it is not lost in a chat log.
 ```sh
 cd /mnt/sandbox/projects/rust-agent
 git pull                              # repo: github.com/mmhorda/eclipse
-CARGO_NET_OFFLINE=1 ./verify.sh      # 798 tests, fmt + clippy, must be green
+CARGO_NET_OFFLINE=1 ./verify.sh      # 836 tests, fmt + clippy, must be green
 ./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why
 ```
 

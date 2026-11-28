@@ -5,6 +5,7 @@
 //! result. That split is what keeps the drawing code honest.
 
 use crate::approve::Choice;
+use crate::commands::{self, Command, Completion, Front};
 use crate::status::{self, Status};
 use eclipse_core::usage::TurnUsage;
 use eclipse_core::AgentEvent;
@@ -180,6 +181,9 @@ pub struct App {
     pub model: String,
     /// The `/resume` list, when it is up.
     pub picker: Option<Picker>,
+    /// The slash-command list, when it is up. It owns a few keys, not the keyboard: anything it
+    /// does not use goes to the line as usual.
+    pub menu: Option<Menu>,
     /// What the endpoint last said it serves; empty until `/model` asks.
     pub models: Vec<String>,
     pub workspace: String,
@@ -386,6 +390,29 @@ impl Picker {
     }
 }
 
+/// The slash-command list that opens above the line on `/` or Tab: the commands whose word
+/// starts with what has been typed so far.
+#[derive(Debug, Clone, Default)]
+pub struct Menu {
+    pub items: Vec<&'static Command>,
+    pub cursor: usize,
+}
+
+impl Menu {
+    pub fn move_by(&mut self, delta: isize) {
+        if self.items.is_empty() {
+            return;
+        }
+        let last = self.items.len() - 1;
+        let next = self.cursor as isize + delta;
+        self.cursor = next.clamp(0, last as isize) as usize;
+    }
+
+    pub fn current(&self) -> Option<&'static Command> {
+        self.items.get(self.cursor).copied()
+    }
+}
+
 impl Welcome {
     /// The number of tools actually offered to the model, not the number registered.
     pub fn tool_count(&self) -> usize {
@@ -411,6 +438,7 @@ impl App {
             model: model.to_string(),
             models: Vec::new(),
             picker: None,
+            menu: None,
             workspace: workspace.to_string(),
             quit: false,
             ticks: 0,
@@ -692,6 +720,72 @@ impl App {
             .nth(chars)
             .map(|(i, _)| i)
             .unwrap_or(self.input.len())
+    }
+
+    fn set_input(&mut self, text: String) {
+        self.input = text;
+        self.end();
+        self.history.reset();
+    }
+
+    /// Open the menu for the line as it stands. Not while a picker or an approval is up, and
+    /// only for a line that is a command word being typed.
+    fn open_menu(&mut self, items: Vec<&'static Command>) {
+        if self.picker.is_some() || self.approval.is_some() || items.is_empty() {
+            return;
+        }
+        self.menu = Some(Menu { items, cursor: 0 });
+    }
+
+    /// The line became exactly `/`: show every command.
+    pub fn open_menu_for_slash(&mut self) {
+        if self.input == "/" {
+            self.open_menu(commands::matching("/", Front::Tui));
+        }
+    }
+
+    /// Re-filter after the line changed; closes the menu when nothing matches or the line is no
+    /// longer a command word. Keeps the highlight on the same command when it is still listed.
+    pub fn refilter_menu(&mut self) {
+        let Some(menu) = self.menu.take() else {
+            return;
+        };
+        let items = match commands::complete(&self.input, Front::Tui) {
+            Completion::Unique(c) => vec![c],
+            Completion::Several(found) => found,
+            Completion::None => return,
+        };
+        let cursor = menu
+            .current()
+            .and_then(|c| items.iter().position(|i| *i == c))
+            .unwrap_or(0);
+        self.menu = Some(Menu { items, cursor });
+    }
+
+    /// Tab outside the menu: fill in a unique match, open the menu on several, else nothing.
+    /// Only with the cursor at the end of the line, where completing cannot strand text.
+    pub fn complete_command(&mut self) {
+        if self.cursor != self.input.chars().count() {
+            return;
+        }
+        match commands::complete(&self.input, Front::Tui) {
+            Completion::Unique(c) => {
+                let filled = c.fill(&self.input);
+                self.set_input(filled);
+            }
+            Completion::Several(found) => self.open_menu(found),
+            Completion::None => {}
+        }
+    }
+
+    /// Put the highlighted command into the line and close the menu, without running it.
+    pub fn accept_menu(&mut self) {
+        if let Some(menu) = self.menu.take() {
+            if let Some(c) = menu.current() {
+                let filled = c.fill(&self.input);
+                self.set_input(filled);
+            }
+        }
     }
 
     pub fn take(&mut self) -> String {

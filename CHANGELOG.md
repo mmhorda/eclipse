@@ -8,6 +8,21 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Added
 
+- **Slash-command completion, from one command table (M19).** `crates/eclipse-cli/src/commands.rs`
+  now holds every slash command once — name, aliases, argument hint, help line, and which
+  interface has it — and the plain REPL, the full-screen interface, `/help` and completion all
+  read it. They had drifted: the REPL's `/help` named four commands and the interface's seven.
+  In the **plain REPL**, Tab completes a command while the word is being typed (`/ne` → `/new`)
+  and lists the candidates when several match; Tab in ordinary text is unchanged (it still
+  inserts nothing). In the **full-screen interface**, typing `/` opens a menu above the line:
+  `↑↓` (`k` `j`, `⇧Tab`) move, Tab fills the highlighted command in, Enter runs it, `esc` closes
+  it, and a typed letter narrows it; Tab on `/s` fills a unique match or opens the menu on
+  several. A paste never opens it, and it does not open over an approval or the session list.
+  `/clear`, `/resume` (`/sessions`) and `/model` remain full-screen only; the plain REPL now says
+  so instead of "unknown command". Tests prove each front end handles every command the table
+  gives it and nothing the table does not list. Not done: completing arguments (`/model <name>`).
+  No new dependencies.
+
 - **Loop hooks are reachable, and `redact-secrets` ships (M9b).** A `[hooks]` section names the
   in-process hooks and their run order: `order = ["redact-secrets"]`, with
   `[hooks.redact-secrets] allow = [...]` for literal strings that must never be redacted.
