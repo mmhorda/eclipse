@@ -139,10 +139,10 @@ impl ToolRegistry {
             cfg.shell,
         );
         r.register(
-            Arc::new(Fetch {
-                timeout: Duration::from_secs(cfg.fetch_timeout_secs),
-                max_bytes: cfg.max_output_bytes,
-            }),
+            Arc::new(Fetch::new(
+                Duration::from_secs(cfg.fetch_timeout_secs),
+                cfg.max_output_bytes,
+            )),
             cfg.fetch,
         );
         r
@@ -454,6 +454,40 @@ impl Tool for Shell {
 pub struct Fetch {
     timeout: Duration,
     max_bytes: usize,
+    /// Lets tests talk to a loopback mock server; never compiled into release builds.
+    #[cfg(test)]
+    allow_internal: bool,
+}
+
+impl Fetch {
+    pub fn new(timeout: Duration, max_bytes: usize) -> Self {
+        Self {
+            timeout,
+            max_bytes,
+            #[cfg(test)]
+            allow_internal: false,
+        }
+    }
+
+    /// SSRF policy: reject IP literals and localhost names, resolve the host and
+    /// require every address to be public. The vetted addresses are returned so the
+    /// connection is pinned to them (no second, possibly different, DNS answer).
+    async fn vet(
+        &self,
+        url: &reqwest::Url,
+    ) -> Result<Option<(String, Vec<std::net::SocketAddr>)>, ToolError> {
+        #[cfg(test)]
+        if self.allow_internal {
+            return Ok(None);
+        }
+        let blocked = ToolError::Failed;
+        let host = crate::netguard::check_url_host(url).map_err(blocked)?;
+        let port = url.port_or_known_default().unwrap_or(80);
+        let addrs = crate::netguard::resolve_public(&host, port, self.timeout)
+            .await
+            .map_err(ToolError::Failed)?;
+        Ok(Some((host, addrs)))
+    }
 }
 
 #[async_trait]
@@ -462,7 +496,8 @@ impl Tool for Fetch {
         "fetch"
     }
     fn description(&self) -> &str {
-        "HTTP GET an http(s) URL and return the response body as text."
+        "HTTP GET a public http(s) URL and return the response body as text. \
+         Private, loopback and link-local hosts are blocked."
     }
     fn parameters(&self) -> Value {
         json!({"type":"object","properties":{"url":{"type":"string"}},"required":["url"]})
@@ -471,17 +506,24 @@ impl Tool for Fetch {
         format!("GET {}", args["url"].as_str().unwrap_or("?"))
     }
     async fn call(&self, args: Value) -> Result<String, ToolError> {
-        let url = str_arg(&args, "url")?;
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
+        let raw = str_arg(&args, "url")?;
+        let url = reqwest::Url::parse(raw)
+            .map_err(|e| ToolError::InvalidArgs(format!("invalid URL: {e}")))?;
+        if !matches!(url.scheme(), "http" | "https") {
             return Err(ToolError::InvalidArgs(
                 "only http(s) URLs are allowed".into(),
             ));
         }
+        let pinned = self.vet(&url).await?;
         // Redirects are not followed: approval covered this URL only, so a redirect
         // target is reported and the model must ask (and be approved) again.
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .timeout(self.timeout)
-            .redirect(reqwest::redirect::Policy::none())
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some((host, addrs)) = &pinned {
+            builder = builder.resolve_to_addrs(host, addrs);
+        }
+        let client = builder
             .build()
             .map_err(|e| ToolError::Failed(e.to_string()))?;
         let mut resp = client
@@ -773,6 +815,36 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fetch_blocks_internal_targets_before_connecting() {
+        // A listener that must never be contacted.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let dir = tempfile::tempdir().unwrap();
+        let r = builtin(dir.path(), |c| c.fetch = Policy::Allow);
+        for url in [
+            format!("http://127.0.0.1:{port}/"),
+            format!("http://localhost:{port}/"),
+            format!("http://svc.localhost:{port}/"),
+            format!("http://[::1]:{port}/"),
+            format!("http://[::ffff:127.0.0.1]:{port}/"),
+            format!("http://2130706433:{port}/"),
+            "http://169.254.169.254/latest/meta-data/".to_string(),
+            "http://8.8.8.8/".to_string(),
+        ] {
+            let out = r
+                .dispatch("fetch", &json!({"url": url}).to_string(), &DenyAll)
+                .await;
+            assert!(
+                out.is_error && out.output.contains("blocked"),
+                "{url}: {}",
+                out.output
+            );
+        }
+        let accepted = tokio::time::timeout(Duration::from_millis(100), listener.accept()).await;
+        assert!(accepted.is_err(), "blocked fetch connected anyway");
+    }
+
+    #[tokio::test]
     async fn fetch_does_not_follow_redirects() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -787,8 +859,14 @@ mod tests {
             .await
             .unwrap();
         });
-        let dir = tempfile::tempdir().unwrap();
-        let r = builtin(dir.path(), |c| c.fetch = Policy::Allow);
+        let mut r = ToolRegistry::new(4096);
+        r.register(
+            Arc::new(Fetch {
+                allow_internal: true,
+                ..Fetch::new(Duration::from_secs(5), 4096)
+            }),
+            Policy::Allow,
+        );
         let out = r
             .dispatch("fetch", &json!({"url": url}).to_string(), &DenyAll)
             .await;
