@@ -870,6 +870,15 @@ mod tests {
         assert!(e.contains("no such file"), "{e}");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_script_with_no_shebang_says_what_to_add_instead_of_a_bare_os_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        write_script(tmp.path(), "bare.sh", "echo hi\n", 0o755);
+        let e = refused(call(&tool(tmp.path()), json!({"name": "bare.sh"})).await);
+        assert!(e.contains("no `#!` line") && e.contains("#!/bin/sh"), "{e}");
+    }
+
     #[tokio::test]
     async fn a_directory_that_does_not_exist_refuses_a_name_and_says_so() {
         let tmp = tempfile::tempdir().unwrap();
