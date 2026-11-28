@@ -88,7 +88,8 @@ pub enum ToolSource {
     Builtin,
     /// A `kind = "tool"` plugin. The name is the plugin directory's name.
     Plugin(String),
-    /// A skill that declared `requires` and had its tool registered (M4).
+    /// A tool a skill provides. Nothing registers one: M4 skills are Markdown the model reads,
+    /// not code Eclipse runs, so the variant is kept for the listing and left unused.
     Skill(String),
 }
 

@@ -1,6 +1,7 @@
 mod markdown;
 mod repl;
 mod setup;
+mod skills_cli;
 mod status;
 mod tui;
 mod ui;
@@ -100,6 +101,11 @@ enum Cmd {
         #[command(subcommand)]
         action: MemoryCmd,
     },
+    /// Inspect skills: what exists, where each came from, which are broken
+    Skills {
+        #[command(subcommand)]
+        action: SkillsCmd,
+    },
     /// Ask the configured server which models it serves
     Models,
     /// Inspect the tools the model is offered, and the schema that describes them
@@ -123,6 +129,20 @@ enum MemoryCmd {
     Edit,
     /// Drop the oldest entries until the file fits its budget
     Prune,
+}
+
+#[derive(Subcommand)]
+enum SkillsCmd {
+    /// Every skill found: name, source, path, and why it is broken if it is
+    List {
+        /// Machine-readable: one JSON object per skill
+        #[arg(long)]
+        json: bool,
+    },
+    /// One skill in full: its frontmatter, its body and the files it ships
+    View { name: String },
+    /// Exit non-zero if any skill is broken, naming each one
+    Validate,
 }
 
 #[derive(Subcommand)]
@@ -949,6 +969,14 @@ async fn real_main() -> Result<()> {
                 );
             }
         },
+        Some(Cmd::Skills { action }) => {
+            let cfg = load_config(&cli)?;
+            match action {
+                SkillsCmd::List { json } => skills_cli::list(&cfg, &style, *json)?,
+                SkillsCmd::View { name } => skills_cli::view(&cfg, &style, name)?,
+                SkillsCmd::Validate => skills_cli::validate(&cfg, &style)?,
+            }
+        }
         Some(Cmd::Profiles { action }) => match action {
             ProfilesCmd::List => {
                 let cfg = load_config(&cli)?;
@@ -1414,6 +1442,7 @@ async fn real_main() -> Result<()> {
                 for d in registry.descriptors().into_iter().filter(|d| d.advertised) {
                     by_source.entry(d.source.label()).or_default().push(d.name);
                 }
+                let (_, skills_found) = skills_cli::discover(&cfg, agent.plugins());
                 // Resuming means the screen starts where the conversation stopped, so the
                 // transcript is read here, once, rather than by the interface on a blank frame.
                 let history = match cli.session.as_deref() {
@@ -1426,6 +1455,7 @@ async fn real_main() -> Result<()> {
                 let setup = tui::Setup {
                     status,
                     groups: by_source.into_iter().collect(),
+                    skills: skills_found.by_source(),
                     history,
                     model: cfg.provider.model.clone(),
                     workspace: cfg.workspace_root(&process_env).display().to_string(),

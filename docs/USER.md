@@ -514,6 +514,18 @@ never closes, an empty body, a file that is not UTF-8, or a `SKILL.md` that is a
 it appears in `eclipse skills list` marked `BROKEN` with the reason and the path. The agent's
 startup prints the same reasons on stderr.
 
+**From the command line.**
+
+```sh
+eclipse skills list            # name, source, path; broken ones with the reason; what shadowed what
+eclipse skills list --json     # the same, for a script
+eclipse skills view backup     # frontmatter, body, and the files the skill ships
+eclipse skills validate        # exit 1, naming each broken skill, if any is broken
+```
+
+`list` prints where it looked when it finds nothing. `view` refuses a broken skill with the
+reason and an unknown name with the names that exist.
+
 **What the agent can do with skills.** Two tools:
 
 - `skill_view` (`allow`) loads a skill's instructions and lists the files it links, or reads
@@ -708,12 +720,14 @@ shell syntax, so anything else is refused rather than asked.
 
 **The opening pane.** `eclipse` opens on a pane that says what the agent is before it says
 anything else: the wordmark, the version, the model, the endpoint it will talk to, the
-workspace it may touch, and every tool the model is actually offered, grouped by where each one
-came from (`builtin`, `plugin:<name>`, and `skill:<name>` once skills exist). It is a
+workspace it may touch, every tool the model is actually offered, grouped by where each one
+came from (`builtin`, `plugin:<name>`), and the skills that loaded, grouped by where they were
+found (`shared`, `profile:<name>`, `workspace`, `plugin:<name>`). The skills are counted apart
+from the tools: a skill is Markdown the agent reads, not something it calls. It is a
 `Block` like any other, so it scrolls away as soon as there is a conversation — on a short
 terminal a pane that stays put would eat the screen.
 
-It shows only what exists. There is no skills section until there are skills and no MCP
+It shows only what exists. There is no skills section when there are no skills and no MCP
 section until there is an MCP client; a banner that lists features as if they were there is a
 lie on the first screen. Narrower than about 70 columns it drops the wordmark and keeps the
 facts, because a wrapped picture reads as a broken picture.

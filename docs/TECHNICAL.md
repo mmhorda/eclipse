@@ -43,7 +43,7 @@ checked in CI), licence `Apache-2.0`.
 | Crate | Kind | Responsibility |
 |-------|------|----------------|
 | `eclipse-core` | library | Everything that is not UI: config, wire types, provider client, tool registry and built-in tools, SSRF classification, HTML conversion, context management, the agent loop, the session store. |
-| `eclipse-cli` | binary `eclipse` | `clap` front-end: `setup`, `run`, the REPL and TUI, `config`, `sessions`. Terminal approval prompt, ANSI styling, markdown rendering, line editing/history. |
+| `eclipse-cli` | binary `eclipse` | `clap` front-end: `setup`, `run`, the REPL and TUI, `config`, `sessions`, `skills`. Terminal approval prompt, ANSI styling, markdown rendering, line editing/history. |
 | `eclipse-web` | binary `eclipse-web` | `axum` loopback-only dashboard: login, session API, SSE chat, browser approvals. |
 
 ### `eclipse-core` modules
@@ -79,6 +79,7 @@ checked in CI), licence `Apache-2.0`.
 |--------|---------|
 | `main` | `clap` definitions (global `--config`/`ECLIPSE_CONFIG`, `-y/--yes`; top-level `-s/--session`), subcommand handlers, `TtyApprover`, `startup_auto_prune`, export writer (`0600`, no overwrite without `--force`). |
 | `setup` | `eclipse setup` and the first-run question: asks for the server, model, key, wire profile, tool preset and dashboard, then writes only the config lines it asked about (via `config::toml_set_string`) after proving the result parses. Never starts a server, never prints a secret. |
+| `skills_cli` | `eclipse skills list` / `view` / `validate`, printing what `skills::discover` finds from the same roots the prompt index and the skill tools use. `validate` exits non-zero when anything is broken. Also the discovery the opening pane uses. |
 | `repl` | Interactive loop, slash commands, `rustyline` history (`MAX_HISTORY = 1000`, `0600`, duplicate suppression), plain-stdin fallback. |
 | `markdown` | Line-based approximate markdown → ANSI renderer (only used when stdout is a colour TTY). |
 | `ui` | `Style` (ANSI, disabled when not a TTY or `NO_COLOR` is set), `EventPrinter` (turns `AgentEvent`s into stdout/stderr output), `sanitize` (escapes control characters). |
@@ -587,10 +588,15 @@ that belongs to the screen goes in `blocks`. A block that started feeding the re
 the first step towards two histories that disagree.
 
 The welcome pane follows from that: `Welcome` carries facts (version, model, endpoint,
-workspace, tools grouped by source), the renderer decides the layout from the width it is given,
+workspace, tools grouped by source, skills grouped by source), the renderer decides the layout from the width it is given,
 and `fitting()` trims every line to that width. Values the program does not control — an
 endpoint, a workspace path — are therefore never able to draw past the edge, which a test sweeps
 widths 20 to 140 to prove.
+
+Skills are a second list of the same shape, `Welcome::skills`, not entries in `groups`: a skill is
+not a tool, and `tool_count` sums `groups`, so mixing them would print a tool count that includes
+Markdown files. The list comes from `skills_cli::discover`, the same discovery as the prompt
+index, and an empty list draws no section at all.
 
 ## Approvals and the run's provider
 
@@ -1248,7 +1254,8 @@ script CI runs. Numbers move; the shape does not. What the tests actually exerci
 | Token | `token.rs` (2) | random hex and constant-time compare |
 | CLI units | `markdown.rs` (10), `ui.rs` (14), `repl.rs` (5), `main.rs` (4) | markdown rendering rules, event printing and `sanitize`, history round-trip/cap/unreadable file; in `main.rs`: the `clap` definition is valid, global/`run` flag parsing, auto-prune report wording |
 | CLI presentation | `eclipse-cli/src/status.rs` (13) | token and duration shortening, the bar (clamping and the sub-cell sliver), a fresh status admitting it knows nothing, context/speed/cache on the line, a silent server showing `--`, session totals appearing on the second request, the panel's rows, and empty sections omitted |
-| CLI binary | `eclipse-cli/tests/cli.rs` (51) | `config init` (token, `0600`, never printed, `--force`), `run` without provider, incremental streaming output, piped output has no ANSI, `sessions` list/show/rename/delete/export/prune (`--force` boundary), `show` memory section, REPL without a TTY and on EOF (no history file), auto-prune cases, a second process refused while one holds the session (naming the holder pid) and the lock freed by killing it, SIGINT cancelling a run in-flight (exit 130, `[cancelled]`, prompt kept), `plugins list` (enabled/off/broken visibility), a broken plugin warning without stopping a run, profile overlay + per-profile sessions + `profiles list`, a `--max-iterations 0` refusal, `run --help` documenting the flag, and the first run: `setup` taking a fresh install to a config that really runs a prompt (against a local server, `0600` files, token in `.env` not the config), a second run keeping the token and the lines it never asked about, bare `eclipse` with no stdin failing fast instead of hanging, and the first-run question setting everything up in one go; the context files reaching the model labelled and in order, `context show` printing them, the memory tool writing the profile file, refusing past its budget, and `memory list`/`prune`, and `context show` printing the skills index with byte counts, the broken skill and the drop note |
+| Opening pane | `eclipse-cli/src/tui/view.rs` (10) | the wordmark only when there is room, no line past the width at any width from 20 to 140, the tool count, skills listed by source without being counted as tools, no skills section when there are none, the session column following the app, and the wrapping and truncation rules the transcript shares |
+| CLI binary | `eclipse-cli/tests/cli.rs` (54) | `config init` (token, `0600`, never printed, `--force`), `run` without provider, incremental streaming output, piped output has no ANSI, `sessions` list/show/rename/delete/export/prune (`--force` boundary), `show` memory section, REPL without a TTY and on EOF (no history file), auto-prune cases, a second process refused while one holds the session (naming the holder pid) and the lock freed by killing it, SIGINT cancelling a run in-flight (exit 130, `[cancelled]`, prompt kept), `plugins list` (enabled/off/broken visibility), a broken plugin warning without stopping a run, profile overlay + per-profile sessions + `profiles list`, a `--max-iterations 0` refusal, `run --help` documenting the flag, and the first run: `setup` taking a fresh install to a config that really runs a prompt (against a local server, `0600` files, token in `.env` not the config), a second run keeping the token and the lines it never asked about, bare `eclipse` with no stdin failing fast instead of hanging, and the first-run question setting everything up in one go; the context files reaching the model labelled and in order, `context show` printing them, the memory tool writing the profile file, refusing past its budget, and `memory list`/`prune`, `context show` printing the skills index with byte counts, the broken skill and the drop note, `skills list` (source, path, the broken reason, which path won and what it shadowed, `--json`), `skills view` on a verbatim Hermes skill with its linked files and an unknown name failing, and `skills validate` exiting 1 naming each broken skill and 0 when there are none |
 | Web | `eclipse-web/src/{app,main}.rs` (33) | login/401/cookie flags, logout, login store cap, Host and Origin checks, hardening headers, `/healthz`, index rendering/escaping, session endpoints and bad ids, chat validation (400/503), 429 concurrency cap, SSE event sequence and per-chunk `delta`, `context_trimmed`, approvals (approve, deny, timeout, disconnect cleanup), `POST /api/runs/:id/cancel` (stops an in-flight run, `cancelled` + `done`, provider future dropped, run then 404s; 400/404 for bad and unknown ids), a closed connection cancelling the run, a per-run `max_iterations` reported in the `session` event and refused when 0, loopback bind rule, token-length rule |
 
 Not covered by any test: markdown on a real terminal, `confine` TOCTOU, proxy/SSRF

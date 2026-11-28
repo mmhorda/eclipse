@@ -191,7 +191,8 @@ pub struct App {
 }
 
 /// What the opening pane says. Every field is something the agent actually knows — a banner
-/// that invents a "skills" section before skills exist is a lie on the first screen.
+/// that lists skills nobody wrote is a lie on the first screen, so an empty `skills` draws
+/// nothing at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Welcome {
     pub version: String,
@@ -203,6 +204,17 @@ pub struct Welcome {
     /// `skill:<name>`. The labels come from `ToolSource::label`, so a new source appears here
     /// without this type changing.
     pub groups: Vec<(String, Vec<String>)>,
+    /// Skills that loaded, grouped by where they were found: `shared`, `profile:<p>`,
+    /// `workspace`, `plugin:<name>`. The same shape as `groups`, but kept apart because a skill
+    /// is not a tool and `tool_count` must not count it.
+    pub skills: Vec<(String, Vec<String>)>,
+}
+
+impl Welcome {
+    /// How many skills the pane lists.
+    pub fn skill_count(&self) -> usize {
+        self.skills.iter().map(|(_, names)| names.len()).sum()
+    }
 }
 
 /// How long ago, in the words a person uses rather than milliseconds.

@@ -102,6 +102,8 @@ pub struct Setup {
     /// Advertised tools grouped by source, for the opening pane. Built where the registry is in
     /// hand rather than reconstructed here, so the pane and `eclipse tools list` cannot disagree.
     pub groups: Vec<(String, Vec<String>)>,
+    /// Skills that loaded, grouped by source, from the same discovery the prompt index uses.
+    pub skills: Vec<(String, Vec<String>)>,
     pub model: String,
     pub workspace: String,
     pub profile: Option<String>,
@@ -119,6 +121,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     let Setup {
         status,
         groups,
+        skills,
         mut model,
         workspace,
         profile,
@@ -153,6 +156,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
             profile: app.profile.clone(),
             workspace: app.workspace.clone(),
             groups,
+            skills,
         })),
     }
     app.session = session;
@@ -902,6 +906,7 @@ mod tests {
             profile: None,
             workspace: "/w".into(),
             groups: Vec::new(),
+            skills: Vec::new(),
         }
     }
 }

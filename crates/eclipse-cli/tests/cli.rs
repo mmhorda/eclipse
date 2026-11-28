@@ -1620,6 +1620,135 @@ fn context_show_prints_the_skills_index_with_byte_counts_and_the_drop_notes() {
     );
 }
 
+/// A home with a config whose workspace is a temp directory of its own, so a `.eclipse/skills`
+/// in the checkout running the tests cannot leak in. Returns the shared skills directory.
+fn skills_home() -> (tempfile::TempDir, std::path::PathBuf) {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = home.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    write_config(
+        home.path(),
+        &format!(
+            "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\
+             [tools]\nworkspace_root = \"{}\"\n",
+            workspace.display()
+        ),
+    );
+    let skills = home.path().join(".config/eclipse/skills");
+    (home, skills)
+}
+
+fn write_skill(dir: &std::path::Path, name: &str, text: &str) {
+    std::fs::create_dir_all(dir.join(name)).unwrap();
+    std::fs::write(dir.join(name).join("SKILL.md"), text).unwrap();
+}
+
+#[test]
+fn skills_list_names_source_and_path_and_says_why_a_skill_is_broken_and_who_won() {
+    let (home, shared) = skills_home();
+    write_skill(
+        &shared,
+        "backup",
+        "---\nname: backup\ndescription: shared copy\n---\nbody\n",
+    );
+    write_skill(&shared, "nameless", "---\ndescription: x\n---\nbody\n");
+    let profile = home.path().join(".config/eclipse/profiles/work/skills");
+    write_skill(
+        &profile,
+        "backup",
+        "---\nname: backup\ndescription: profile copy\n---\nbody\n",
+    );
+    write_skill(
+        &home.path().join("ws/.eclipse/skills"),
+        "deploy",
+        "---\nname: deploy\ndescription: ship\n---\nbody\n",
+    );
+
+    let out = run(home.path(), &["--profile", "work", "skills", "list"]);
+    assert!(out.status.success(), "{out:?}");
+    let text = stdout(&out);
+    assert!(text.contains("3 found, 1 broken"), "{text}");
+    let winner = profile.join("backup/SKILL.md").display().to_string();
+    let loser = shared.join("backup/SKILL.md").display().to_string();
+    assert!(text.contains(&format!("profile:work  {winner}")), "{text}");
+    assert!(
+        text.contains(&format!("shadows: {loser} (shared)")),
+        "{text}"
+    );
+    assert!(text.contains("workspace"), "{text}");
+    assert!(text.contains("BROKEN: missing `name`"), "{text}");
+
+    let out = run(
+        home.path(),
+        &["--profile", "work", "skills", "list", "--json"],
+    );
+    let listed: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    let backup = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "backup")
+        .unwrap();
+    assert_eq!(backup["source"], "profile:work");
+    assert_eq!(backup["description"], "profile copy");
+    assert_eq!(backup["shadows"][0]["source"], "shared");
+}
+
+#[test]
+fn skills_view_prints_a_real_hermes_skill_and_the_files_it_ships() {
+    // A verbatim `latest-news-search` skill from Hermes, with its nested `metadata.hermes`
+    // frontmatter, committed for the core tests and reused here.
+    let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../eclipse-core/tests/fixtures/hermes-skill/SKILL.md");
+    let text = std::fs::read_to_string(&fixture).unwrap_or_else(|e| {
+        panic!(
+            "the Hermes fixture is missing ({}): {e}. It is committed at \
+             crates/eclipse-core/tests/fixtures/hermes-skill/SKILL.md",
+            fixture.display()
+        )
+    });
+    let (home, shared) = skills_home();
+    write_skill(&shared, "latest-news-search", &text);
+    std::fs::create_dir_all(shared.join("latest-news-search/references")).unwrap();
+    std::fs::write(shared.join("latest-news-search/references/sources.md"), "s").unwrap();
+
+    let out = run(home.path(), &["skills", "view", "latest-news-search"]);
+    assert!(out.status.success(), "{out:?}");
+    let shown = stdout(&out);
+    assert!(shown.contains("latest-news-search"), "{shown}");
+    assert!(shown.contains("description:"), "{shown}");
+    assert!(shown.contains("references/sources.md"), "{shown}");
+
+    let out = run(home.path(), &["skills", "view", "nope"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(err.contains("Available: latest-news-search"), "{err}");
+}
+
+#[test]
+fn skills_validate_fails_naming_each_broken_skill_and_passes_when_there_are_none() {
+    let (home, shared) = skills_home();
+    write_skill(&shared, "fine", "---\nname: fine\n---\nbody\n");
+    let out = run(home.path(), &["skills", "validate"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("ok: 1 skill(s)"), "{}", stdout(&out));
+
+    write_skill(
+        &shared,
+        "unclosed",
+        "---\nname: unclosed\nbody never closes\n",
+    );
+    write_skill(&shared, "empty", "---\nname: empty\n---\n\n");
+    let out = run(home.path(), &["skills", "validate"]);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let text = stdout(&out);
+    assert!(text.contains("broken: unclosed"), "{text}");
+    assert!(text.contains("broken: empty"), "{text}");
+    assert!(!text.contains("broken: fine"), "{text}");
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(err.contains("2 problem(s)"), "{err}");
+}
+
 #[test]
 fn the_memory_tool_writes_the_profiles_memory_file() {
     let home = tempfile::tempdir().unwrap();

@@ -351,22 +351,24 @@ fn welcome_lines(welcome: &Welcome, session: Option<&str>, width: usize) -> Vec<
         width,
     ));
     for (source, names) in &welcome.groups {
-        // Wrapped by hand: a tool list can be long, and one line running off the right edge is
-        // the only way this pane can look broken.
-        let mut line = truncate(&format!("  {source}: "), width.saturating_sub(1));
-        for (i, name) in names.iter().enumerate() {
-            let piece = if i == 0 {
-                name.clone()
-            } else {
-                format!(", {name}")
-            };
-            if line.chars().count() + piece.chars().count() > width.saturating_sub(1) {
-                out.push(Line::from(Span::styled(line, Style::default().fg(DIM))));
-                line = "    ".to_string();
-            }
-            line.push_str(&piece);
+        wrapped_group(&mut out, source, names, width);
+    }
+
+    if welcome.skill_count() > 0 {
+        out.push(fitting(
+            vec![
+                ("skills".to_string(), Style::default().fg(FAINT)),
+                (
+                    format!("  {}", welcome.skill_count()),
+                    Style::default().fg(OK),
+                ),
+                (" available".to_string(), Style::default().fg(FAINT)),
+            ],
+            width,
+        ));
+        for (source, names) in &welcome.skills {
+            wrapped_group(&mut out, source, names, width);
         }
-        out.push(Line::from(Span::styled(line, Style::default().fg(DIM))));
     }
 
     out.push(Line::from(""));
@@ -385,6 +387,25 @@ fn welcome_lines(welcome: &Welcome, session: Option<&str>, width: usize) -> Vec<
     ));
     out.push(Line::from(""));
     out
+}
+
+/// One `source: a, b, c` line of the pane, wrapped by hand: a tool or skill list can be long,
+/// and one line running off the right edge is the only way this pane can look broken.
+fn wrapped_group(out: &mut Vec<Line<'static>>, source: &str, names: &[String], width: usize) {
+    let mut line = truncate(&format!("  {source}: "), width.saturating_sub(1));
+    for (i, name) in names.iter().enumerate() {
+        let piece = if i == 0 {
+            name.clone()
+        } else {
+            format!(", {name}")
+        };
+        if line.chars().count() + piece.chars().count() > width.saturating_sub(1) {
+            out.push(Line::from(Span::styled(line, Style::default().fg(DIM))));
+            line = "    ".to_string();
+        }
+        line.push_str(&piece);
+    }
+    out.push(Line::from(Span::styled(line, Style::default().fg(DIM))));
 }
 
 /// Session ids are long; the tail is the part that differs between two sessions started in the
@@ -816,6 +837,13 @@ mod tests {
                 ),
                 ("plugin:notes".to_string(), vec!["note_write".to_string()]),
             ],
+            skills: vec![
+                ("shared".to_string(), vec!["backup".to_string()]),
+                (
+                    "workspace".to_string(),
+                    vec!["deploy".to_string(), "release-notes".to_string()],
+                ),
+            ],
         }
     }
 
@@ -864,6 +892,32 @@ mod tests {
         assert_eq!(sample_welcome().tool_count(), 3);
         let shown = text_of(&welcome_lines(&sample_welcome(), None, 100));
         assert!(shown.contains("3 offered"), "{shown}");
+    }
+
+    #[test]
+    fn the_pane_lists_skills_by_source_without_counting_them_as_tools() {
+        let shown = text_of(&welcome_lines(&sample_welcome(), None, 100));
+        assert!(shown.contains("skills  3 available"), "{shown}");
+        assert!(shown.contains("shared: backup"), "{shown}");
+        assert!(
+            shown.contains("workspace: deploy, release-notes"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("3 offered"),
+            "tools are counted apart: {shown}"
+        );
+        assert_eq!(sample_welcome().skill_count(), 3);
+    }
+
+    #[test]
+    fn the_pane_has_no_skills_section_when_there_are_no_skills() {
+        let bare = Welcome {
+            skills: Vec::new(),
+            ..sample_welcome()
+        };
+        let shown = text_of(&welcome_lines(&bare, None, 100));
+        assert!(!shown.contains("skills"), "{shown}");
     }
 
     #[test]
