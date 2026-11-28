@@ -347,7 +347,7 @@ impl ToolRegistry {
         );
         r.register(
             Arc::new(Shell {
-                root,
+                root: root.clone(),
                 skill_roots,
                 scripts_dir: scripts_dir.clone(),
                 timeout: Duration::from_secs(cfg.shell_timeout_secs),
@@ -358,13 +358,25 @@ impl ToolRegistry {
             cfg.shell,
         );
         if let Some(dir) = scripts_dir {
+            // `script` and `execute_code` share a directory and a runner: one is a program that
+            // keeps its name, the other is code that does not.
             r.register(
                 Arc::new(crate::tools_script::ScriptTool::new(
-                    dir,
+                    dir.clone(),
                     Duration::from_secs(cfg.shell_timeout_secs),
                     cfg.max_output_bytes,
                 )),
                 cfg.script,
+            );
+            r.register(
+                Arc::new(crate::tools_exec::ExecuteCode::new(
+                    dir,
+                    root.clone(),
+                    Duration::from_secs(cfg.shell_timeout_secs),
+                    cfg.max_output_bytes,
+                    SHELL_KILL_GRACE,
+                )),
+                cfg.execute_code,
             );
         }
         r.register(
@@ -1158,11 +1170,37 @@ and named in `ECLIPSE_SCRIPTS_DIR`, so a script there runs as a bare command."
 /// is read up to `max_bytes` per stream and a flooding child is cut off, and dropping the
 /// future kills the group.
 pub(crate) async fn run_to_completion(
-    mut cmd: tokio::process::Command,
+    cmd: tokio::process::Command,
     timeout: Duration,
     max_bytes: usize,
     kill_grace: Duration,
 ) -> Result<String, ToolError> {
+    let mut running = spawn(cmd, max_bytes)?;
+    let status = match tokio::time::timeout(timeout, running.wait()).await {
+        Ok(done) => done?,
+        Err(_) => return Err(running.timed_out(timeout, kill_grace).await),
+    };
+    Ok(running.finish(status).await)
+}
+
+/// A child that has been started, with its output being drained.
+///
+/// Split out of [`run_to_completion`] so that the one place which decides what a child process
+/// gets — no stdin, piped output, its own process group, killed when the future is dropped — is
+/// also the one place the bridge in [`crate::tools_bridge`] starts from. It waits differently
+/// (it also answers the child's tool calls), but it must not spawn differently.
+pub(crate) struct Running {
+    pub(crate) child: tokio::process::Child,
+    pgid: Option<u32>,
+    guard: pgroup::Guard,
+    out: tokio::task::JoinHandle<(String, bool)>,
+    err: tokio::task::JoinHandle<(String, bool)>,
+}
+
+pub(crate) fn spawn(
+    mut cmd: tokio::process::Command,
+    max_bytes: usize,
+) -> Result<Running, ToolError> {
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -1173,37 +1211,51 @@ pub(crate) async fn run_to_completion(
         .spawn()
         .map_err(|e| ToolError::Failed(crate::tools_script::start_error(&e)))?;
     let pgid = child.id();
-    let mut guard = pgroup::Guard::new(pgid);
+    let guard = pgroup::Guard::new(pgid);
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
-    let run = async {
-        let (out, err) = tokio::join!(
-            read_capped(stdout, max_bytes),
-            read_capped(stderr, max_bytes)
-        );
-        (out, err, child.wait().await)
-    };
-    let finished = tokio::time::timeout(timeout, run).await;
-    guard.disarm();
-    let ((out, out_cut), (err, err_cut), status) = match finished {
-        Ok(done) => done,
-        Err(_) => {
-            if let Some(pgid) = pgid {
-                pgroup::terminate(&mut child, pgid, kill_grace).await;
-            }
-            return Err(ToolError::Failed(format!(
-                "timed out after {}s",
-                timeout.as_secs()
-            )));
+    // Readers are their own tasks so that a child filling one pipe cannot block on the other,
+    // and so that a caller which waits some other way still drains both.
+    let out = tokio::spawn(async move { read_capped(stdout, max_bytes).await });
+    let err = tokio::spawn(async move { read_capped(stderr, max_bytes).await });
+    Ok(Running {
+        child,
+        pgid,
+        guard,
+        out,
+        err,
+    })
+}
+
+impl Running {
+    pub(crate) async fn wait(&mut self) -> Result<std::process::ExitStatus, ToolError> {
+        self.child
+            .wait()
+            .await
+            .map_err(|e| ToolError::Failed(format!("failed to wait: {e}")))
+    }
+
+    /// The timeout message, after stopping the whole group. `kill_grace` is honoured for the
+    /// same reason as in a normal run: a child that ignores SIGTERM must not hold the turn.
+    pub(crate) async fn timed_out(&mut self, timeout: Duration, kill_grace: Duration) -> ToolError {
+        if let Some(pgid) = self.pgid {
+            pgroup::terminate(&mut self.child, pgid, kill_grace).await;
         }
-    };
-    let status = status.map_err(|e| ToolError::Failed(format!("failed to wait: {e}")))?;
-    let note = |cut| if cut { "\n[truncated]" } else { "" };
-    Ok(format!(
-        "exit code: {}\nstdout:\n{out}{}\nstderr:\n{err}{}",
-        status.code().map_or("signal".into(), |c| c.to_string()),
-        note(out_cut),
-        note(err_cut)
-    ))
+        ToolError::Failed(format!("timed out after {}s", timeout.as_secs()))
+    }
+
+    /// The result text every process tool returns, in one spelling.
+    pub(crate) async fn finish(mut self, status: std::process::ExitStatus) -> String {
+        self.guard.disarm();
+        let (out, out_cut) = self.out.await.unwrap_or_default();
+        let (err, err_cut) = self.err.await.unwrap_or_default();
+        let note = |cut| if cut { "\n[truncated]" } else { "" };
+        format!(
+            "exit code: {}\nstdout:\n{out}{}\nstderr:\n{err}{}",
+            status.code().map_or("signal".into(), |c| c.to_string()),
+            note(out_cut),
+            note(err_cut)
+        )
+    }
 }
 
 /// When converting HTML to text, read up to this many times `max_bytes` of markup so

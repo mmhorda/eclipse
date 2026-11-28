@@ -8,6 +8,18 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Added
 
+- **`execute_code`, and a bridge that lets a program call tools.** `execute_code` runs a short
+  program the model writes for one job — `sh`, `bash` or `python` by name — from a temporary file
+  in the scripts directory, in the **workspace**, deleted afterwards. Same limits as `script`:
+  one timeout, a process-group kill, capped output. The new part is what a program can *reach*:
+  every process Eclipse starts gets `ECLIPSE_TOOL_SOCKET`, and `eclipse tool patch '{"path": …}'`
+  speaks to it, so a hundred edits can be a shell loop rather than a hundred round trips that
+  each re-send the conversation. A call through the bridge is a call — same policy, same
+  `[tools] disabled`, same hooks, same approval prompt, same output cap — because it is dispatched
+  through `dispatch_scoped` like any other; the bridge is a transport, not a privilege. `script`
+  gets the same bridge, and the child's `PATH` now carries the directory of the `eclipse` that
+  started it, so `eclipse tool` means *this* eclipse even when it was started from `target/debug`.
+
 - **Deferred tools: `tool_search`, `tool_describe`, `tool_call`.** `[tools] deferred` keeps a
   tool registered and callable but out of the request, so its description costs nothing on a turn
   the model does not use it — the difference between four tools and a plugin's forty. The model

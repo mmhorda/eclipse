@@ -1900,28 +1900,36 @@ fn tools_list_shows_policy_provenance_and_whether_the_model_is_offered_a_tool() 
     assert!(out.status.success(), "{out:?}");
     let listed = stdout(&out);
 
-    // Every built-in is there, with the policy the defaults give it.
+    // Every built-in is there, with the policy the defaults give it. Spacing is collapsed before
+    // comparing: the columns are padding, and the fact under test is name, policy, source.
+    let flat = |text: &str| {
+        text.lines()
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     for row in [
-        "read_file     allow   builtin",
-        "write_file    ask     builtin",
-        "patch         ask     builtin",
-        "fetch         ask     builtin",
-        "script        ask     builtin",
-        "memory        allow   builtin",
-        "skill_view    allow   builtin",
-        "skill_manage  ask     builtin",
-        "delegate      ask     builtin",
+        "read_file allow builtin yes",
+        "write_file ask builtin yes",
+        "patch ask builtin yes",
+        "execute_code ask builtin yes",
+        "fetch ask builtin yes",
+        "script ask builtin yes",
+        "memory allow builtin yes",
+        "skill_view allow builtin yes",
+        "skill_manage ask builtin yes",
+        "delegate ask builtin yes",
     ] {
-        assert!(listed.contains(row), "{row} missing from:\n{listed}");
+        assert!(flat(&listed).contains(row), "{row} missing from:\n{listed}");
     }
     // A plugin's tool says which plugin.
     assert!(
-        listed.contains("greet         allow   plugin:greeter"),
+        flat(&listed).contains("greet allow plugin:greeter yes"),
         "{listed}"
     );
     // Disabled is not the same as denied, and the listing says which.
     assert!(listed.contains("no (disabled)"), "{listed}");
-    assert!(listed.contains("10 offered to the model"), "{listed}");
+    assert!(listed.contains("11 offered to the model"), "{listed}");
 
     // --json is the same facts, machine-readable.
     let out = run(home.path(), &["tools", "list", "--json"]);
@@ -1968,15 +1976,20 @@ fn a_deferred_tool_is_listed_as_deferred_and_adds_exactly_three_offered_tools() 
         warned.contains("matches no registered tool: note_*"),
         "{warned}"
     );
-    assert!(listed.contains("deferred  Run a command"), "{listed}");
+    let flat = |text: &str| {
+        text.lines()
+            .map(|l| l.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
     // Deferred, not disabled: the policy is untouched and the tool is still there.
     assert!(
-        listed.contains("shell          ask     builtin  deferred"),
+        flat(&listed).contains("shell ask builtin deferred Run a command"),
         "{listed}"
     );
-    // Ten built-ins, of which one is deferred, plus the three that reach it.
+    // Eleven built-ins, of which one is deferred, plus the three that reach it.
     assert!(
-        listed.contains("13 tools, 12 offered to the model"),
+        listed.contains("14 tools, 13 offered to the model"),
         "{listed}"
     );
     assert!(listed.contains("tool_search"), "{listed}");
@@ -1991,7 +2004,7 @@ fn a_deferred_tool_is_listed_as_deferred_and_adds_exactly_three_offered_tools() 
     );
     let listed = stdout(&run(plain.path(), &["tools", "list"]));
     assert!(!listed.contains("tool_search"), "{listed}");
-    assert!(listed.contains("10 offered to the model"), "{listed}");
+    assert!(listed.contains("11 offered to the model"), "{listed}");
 
     // A deferred tool is in the schema's `$defs` and not in its `oneOf`, like a disabled one:
     // the document says what may be called and still describes what may not.

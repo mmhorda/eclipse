@@ -274,7 +274,17 @@ fn locate(dir: &Path, name: &str) -> Result<(PathBuf, std::fs::Metadata), String
 /// naming only the scripts directory would replace, so leaving it alone is the safe answer.
 pub fn path_with(dir: &Path) -> Option<OsString> {
     let current = std::env::var_os("PATH")?;
-    let paths = std::iter::once(dir.to_path_buf()).chain(std::env::split_paths(&current));
+    // The scripts directory first — a script calling a script — then the directory holding *this*
+    // `eclipse`, so a program can reach the tool bridge with `eclipse tool <name> '{json}'` even
+    // when it was started from `target/debug` or a path the user's shell does not have. A
+    // program that calls `eclipse` must mean the one running it, not whichever came first on an
+    // inherited PATH.
+    let exe = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let paths = std::iter::once(dir.to_path_buf())
+        .chain(exe)
+        .chain(std::env::split_paths(&current));
     std::env::join_paths(paths).ok()
 }
 
@@ -288,6 +298,14 @@ pub fn command(dir: &Path, script: &Path, args: &[String]) -> std::process::Comm
         cmd.env("PATH", path);
     }
     cmd
+}
+
+/// The command for a named script, after every refusal that can be decided without running it.
+/// Both the plain and the bridged path start here, so a name is vetted once.
+fn prepare(dir: &Path, name: &str, args: &[String]) -> Result<tokio::process::Command, ToolError> {
+    let script = resolve(dir, name)
+        .map_err(|why| ToolError::Failed(format!("script {name:?} refused: {why}")))?;
+    Ok(tokio::process::Command::from(command(dir, &script, args)))
 }
 
 /// Why a script could not be started, for the one failure that has a fix the agent can make.
@@ -514,10 +532,31 @@ impl Tool for ScriptTool {
             Action::List => return self.render_list(),
             Action::Run { name, args } => (name, args),
         };
-        let script = resolve(&self.dir, &name)
-            .map_err(|why| ToolError::Failed(format!("script {name:?} refused: {why}")))?;
-        let cmd = tokio::process::Command::from(command(&self.dir, &script, &script_args));
+        let cmd = prepare(&self.dir, &name, &script_args)?;
         run_to_completion(cmd, self.timeout, self.max_bytes, self.kill_grace).await
+    }
+
+    /// A run inside a run's scope gets a tool bridge: the script can call tools with
+    /// `eclipse tool <name> '{json}'`, through the same policy and approvals as a direct call.
+    /// Same process, same limits — only what it can reach is different.
+    async fn call_scoped(
+        &self,
+        args: Value,
+        scope: &crate::tools::CallScope<'_>,
+    ) -> Result<String, ToolError> {
+        let (name, script_args) = match parse(&args)? {
+            Action::List => return self.render_list(),
+            Action::Run { name, args } => (name, args),
+        };
+        let cmd = prepare(&self.dir, &name, &script_args)?;
+        crate::tools_bridge::run_with_bridge(
+            cmd,
+            self.max_bytes,
+            self.timeout,
+            self.kill_grace,
+            scope,
+        )
+        .await
     }
 }
 

@@ -127,6 +127,18 @@ enum Cmd {
         #[command(subcommand)]
         action: ToolsCmd,
     },
+    /// Call a tool through the bridge of the run that started this program
+    ///
+    /// This is what a script or `execute_code` program uses: `eclipse tool patch '{"path": …}'`.
+    /// Outside a run there is no bridge and the command exits 2.
+    #[command(name = "tool")]
+    ToolCall {
+        /// The tool to call
+        name: String,
+        /// Its arguments as JSON. Reads stdin when omitted.
+        #[arg(default_value = "")]
+        arguments: String,
+    },
     /// Update a source install from its checkout and reinstall it. Config and sessions are
     /// not touched
     Upgrade {
@@ -1186,6 +1198,33 @@ async fn real_main() -> Result<()> {
                 SkillsCmd::List { json } => skills_cli::list(&cfg, &style, *json)?,
                 SkillsCmd::View { name } => skills_cli::view(&cfg, &style, name)?,
                 SkillsCmd::Validate => skills_cli::validate(&cfg, &style)?,
+            }
+        }
+        Some(Cmd::ToolCall { name, arguments }) => {
+            // Deliberately before the config is loaded: this command runs inside a child process
+            // whose only job is to hand one call to the run that started it, and it must work
+            // even when the child's HOME or config differs from the parent's.
+            let arguments = if arguments.is_empty() {
+                use std::io::Read;
+                let mut buf = String::new();
+                let _ = std::io::stdin().read_to_string(&mut buf);
+                // `{"path": …}` on stdin, or nothing at all.
+                if buf.trim().is_empty() {
+                    String::new()
+                } else {
+                    buf
+                }
+            } else {
+                arguments.clone()
+            };
+            let (text, code) = eclipse_core::tools_bridge::call_over_bridge(name, &arguments).await;
+            if code == 0 {
+                println!("{text}");
+            } else {
+                eprintln!("{text}");
+            }
+            if code != 0 {
+                std::process::exit(code);
             }
         }
         Some(Cmd::Scripts { action }) => {

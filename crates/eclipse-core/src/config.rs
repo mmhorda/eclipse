@@ -483,6 +483,11 @@ pub struct ToolsConfig {
     /// script is arbitrary code, and one the agent wrote itself is no more trustworthy for it.
     /// A bare `{"list": true}` is a read of a directory the user owns and is not asked about.
     pub script: Policy,
+    /// The `execute_code` tool: a short program written for one job, run from a temporary file
+    /// that is deleted afterwards, with a bridge back to the registry so the program can call
+    /// tools. `ask` by default: it is arbitrary code, and a bridge makes it more useful, not
+    /// more trustworthy.
+    pub execute_code: Policy,
     /// The `delegate` tool, which hands a job to a child agent. `ask` by default: a child
     /// spends tokens, possibly on a bigger model than the one you are talking to, and may run
     /// tools of its own.
@@ -533,6 +538,7 @@ impl Default for ToolsConfig {
             shell: Policy::Ask,
             fetch: Policy::Ask,
             script: Policy::Ask,
+            execute_code: Policy::Ask,
             delegate: Policy::Ask,
             shell_timeout_secs: 30,
             shell_allowlist: Vec::new(),
@@ -1425,6 +1431,10 @@ fetch = "ask"
 # Runs a file from `<config dir>/scripts/` (the profile's own `scripts/` under a profile);
 # `write_file` may write there too. Listing the scripts is never asked about.
 script = "ask"
+# Runs a short program the model writes for one job, from a temporary file it deletes afterwards.
+# The program can call tools with `eclipse tool <name> '{json}'`, through the same policy and
+# approvals; that is the reason to use it over a dozen separate tool calls.
+execute_code = "ask"
 # Hands a job to a child agent on a route (`[provider] delegate`, or the call's own `route`).
 # The child spends tokens and may run tools, so it is asked about like `shell`.
 delegate = "ask"

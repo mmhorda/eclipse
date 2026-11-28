@@ -1073,7 +1073,8 @@ The model can call:
 | `write_file` | `ask` | Create or overwrite a file inside the workspace, or inside the scripts directory (creates parent directories; no size limit on the content). |
 | `patch` | `ask` | Edit part of a file that already exists: the text to replace and the text to put there instead. The old text must occur exactly once, or `replace_all` says it meant every one. Returns a small diff. Indentation and trailing spaces are forgiven when nothing matches verbatim, and it says so. |
 | `shell` | `ask` | Run a command in the workspace root with a timeout and output cap. An optional `cwd` runs it in another directory inside the workspace, in the scripts directory or inside a skill's own directory; any other directory is refused. The scripts directory is first on `PATH`. |
-| `script` | `ask` | List the scripts in your scripts directory, or run one by name (see [Scripts](#scripts)). |
+| `script` | `ask` | List the scripts in your scripts directory, or run one by name (see [Scripts](#scripts)). A script can call back into the run's tools — see [Reaching tools from a script](#reaching-tools-from-a-script). |
+| `execute_code` | `ask` | Run a short program written for one job, from a temporary file that is deleted afterwards. Same sandbox and limits as `script`, and `sh`/`bash`/`python` by name. |
 | `fetch` | `ask` | HTTP(S) GET with SSRF checks; HTML is converted to approximate plain text unless raw is requested. |
 | `skill_view` | `allow` | Load a skill by name, or one file it links (see [Skills](#skills)). |
 | `skill_manage` | `ask` | Create a skill, patch one, or write a file under its `references/`, `scripts/` or `templates/`. |
@@ -1088,6 +1089,32 @@ and whether the model is currently offered it. `eclipse tools list --json` is th
 facts for a script, and `eclipse tools schema` prints one JSON Schema document
 describing every tool call the configuration allows, which is what an external client
 should validate its arguments against.
+
+### Reaching tools from a script
+
+A program the agent writes can call the agent's tools. Every process Eclipse starts gets
+`ECLIPSE_TOOL_SOCKET`, and `eclipse tool` speaks to it:
+
+```sh
+#!/bin/sh
+# every markdown file, one patch call each instead of one round trip each
+for f in *.md; do
+  eclipse tool patch "{\"path\": \"$f\", \"old_string\": \"TODO\", \"new_string\": \"DONE\"}"
+done
+```
+
+That is the difference between a script and a shell command: the loop lives where a loop belongs,
+and the model sees one tool result instead of twenty. The call is dispatched through exactly the
+same path as one the model made — the same policy, the same `[tools] disabled` list, the same
+hooks, the same approval prompt, the same output cap — so a script is a *transport*, not a
+privilege. A tool that would ask still asks, and the prompt appears mid-script.
+
+`eclipse tool` exits 0 when the tool ran, 1 when it refused or failed, and 2 when there is no
+bridge (you ran it outside a run) — so `&&` chains behave.
+
+`execute_code` is the same machinery without a file that keeps its name: the model writes code for
+one job, it runs in the **workspace**, and the file is deleted afterwards. Use `script` for a
+program worth keeping and `execute_code` for a one-off.
 
 ### Deferring tools
 

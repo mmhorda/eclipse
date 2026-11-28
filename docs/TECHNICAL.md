@@ -1371,6 +1371,44 @@ model. `allow`: runs directly. Defaults: `read_file = allow`; the rest `ask`. Th
 dashboard approver and the CLI approver both decline on anything but an explicit
 approval (see below).
 
+### The tool bridge (`script`, `execute_code`)
+
+`tools_bridge.rs` listens on a Unix socket in a per-run 0700 directory under the temp directory,
+exports the path as `ECLIPSE_TOOL_SOCKET`, and answers one JSON line per connection:
+`{"name": …, "arguments": {…}}` in, `{"ok": true, "output": …}` or `{"ok": false, "error": …}` out.
+`eclipse tool <name> '{json}'` is the client, so a program in any language reaches it — `curl
+--unix-socket` would do in a pinch.
+
+The point is that **a call through the bridge is a call**: it goes to `dispatch_scoped`, so the
+named tool faces `disabled`, its policy, the hooks, the approval prompt on its own `describe_call`,
+and the output cap. The bridge is a transport; the only thing it adds is that the caller is a
+program. `call_id` is `None`, because call ids belong to model-issued calls and a hook matching
+on them must not confuse a script's call with the model's.
+
+Waiting is a `select!`, not a spawn: `Bridge::wait_serving` awaits both `listener.accept()` and
+`child.wait()`, serving each request inline. That keeps the registry and the run scope *borrowed*
+for the duration — no `Arc` back into the registry, no reference cycle. The stdout/stderr readers
+are their own tasks (`tools::spawn`), so a child that fills one pipe cannot stop serving its own
+requests.
+
+`tools::spawn` is the split of `run_to_completion` into "start it" and "wait for it": one place
+decides that a child gets no stdin, piped output, its own process group and `kill_on_drop`, and
+both the plain wait and the bridged wait start there. Timeout, group kill and output formatting
+are shared the same way, because `script`, `execute_code` and `shell` must not drift apart in what
+limits they promise.
+
+`path_with` puts *this* `eclipse`'s directory on the child's `PATH` after the scripts directory.
+Without it, a program can only call the bridge if `eclipse` happens to be installed where the
+running binary is — true for an `install.sh` install and false for `target/debug`, which is how
+this was found: a real model tried `eclipse tool patch`, got "command not found", and fell back to
+one tool call per file.
+
+`execute_code` runs the program from the **workspace**, unlike `script`, which runs from its own
+directory. A script addresses its neighbours; inline code addresses the user's project, and a
+program that quietly wrote `notes.txt` into a config directory would be a surprise. The file
+itself is created `0700` with `O_CREAT|O_EXCL` so nobody else can read it while it exists, and it
+is removed whether the run succeeded or not.
+
 ### Deferral: `tool_search`, `tool_describe`, `tool_call`
 
 `[tools] deferred` marks an entry `deferred`; the descriptor keeps reporting it, `advertised`

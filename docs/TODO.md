@@ -36,7 +36,7 @@ Commit messages and `CHANGELOG.md` say what changed and when; this file says why
 
 `Order of work` · `Now` · M1 · M2 · M17 · M18 · M3 · M3b · M4 (+ state) · M5 (+ state) · M5.4 ·
 M5.5 · M6 · M16 · M7 · M8 · M9 (+ M9b state) · M10 · M11 · M12 (+ 3 state slices) · M13 · M14 ·
-M15 · M19 (+ state) · M20 · Later · Decisions · If this session is dead
+M15 · M19 (+ state) · M20 · M21 · Later · Decisions · If this session is dead
 
 ## Order of work
 
@@ -59,6 +59,7 @@ surface (`975318d`). Details in `CHANGELOG.md`.
 | **M18** | Update check and `eclipse upgrade` | **done** — source installs upgrade with one command and `--check` for cron; the release channel waits for M6's tags | S–M |
 | **M19** | Slash-command completion | **done** — one command table behind both front ends and `/help`; Tab in the REPL, a `/` menu in the TUI; `## M19 state` lists what it did not deliver | S |
 | **M20** | Deferred tools (`tool_search`/`tool_describe`/`tool_call`) | **done** — `[tools] deferred`; the three are registered only when something is deferred, and `tool_call` routes through the same funnel as a direct call | M |
+| **M21** | `execute_code` + the tool bridge | **done** — a program the agent writes can call its tools through a Unix socket; `script` gets it too | M |
 | M7 | MCP plugin kind | the cheapest way to jump capability | M |
 | M8 | Hardening leftovers | known gaps, none blocking daily use | M–XL |
 | — | M5.4 leftovers (picker, dashboard search) | small, and the store already answers the queries | S |
@@ -1461,6 +1462,42 @@ empty value.
 Done when: a typed prompt round-trips a struct against llama.cpp; a backend that ignores the
 schema still yields a parsed value or a clear error; one retry with the serde error happens
 exactly once and is visible in the readout.
+
+## M21 — `execute_code` and the tool bridge — DONE
+
+**The gap.** A script the agent writes could read files and run programs, and that was all. Every
+*decision* it wanted to make with a tool — patch this, search that — had to come back to the model
+as a round trip that re-sent the conversation. Twenty files meant twenty turns and twenty full
+prompts.
+
+**The shape.** `tools_bridge.rs` listens on a Unix socket in a per-run 0700 directory, exports
+`ECLIPSE_TOOL_SOCKET`, and answers one JSON line per connection. `eclipse tool <name> '{json}'` is
+the client, so any language can reach it. `execute_code` is the tool that writes the program: a
+temporary file in the scripts directory, run from the **workspace**, deleted afterwards — `script`
+is for a program that earns a name, and this is for the other half.
+
+**The rule that keeps it honest.** A call through the bridge calls `dispatch_scoped`, so the tool
+named faces `disabled`, its policy, the hooks, the approval prompt on its own `describe_call`, and
+the output cap. The bridge is a transport; the only thing it adds is that the caller is a program.
+That is also why there is no separate "trusted script" mode to get wrong later.
+
+**Why the wait is a `select!`.** `wait_serving` awaits `accept()` and `child.wait()` together and
+serves requests inline, so the registry and the run scope stay *borrowed* — no `Arc` back into the
+registry, no cycle. `tools::spawn` is the split of `run_to_completion` into start-and-wait, so the
+one place that decides a child gets no stdin, its own process group and `kill_on_drop` still does,
+whichever way it is waited for.
+
+**Two things a real model found that a test would not have.** First, `eclipse` was not on the
+child's `PATH` — the binary was being run from `target/debug`, so `eclipse tool` was "command not
+found" and the model fell back to one call per file, exactly the thing this was built to avoid.
+`path_with` now puts the running binary's own directory on `PATH`. Second, `execute_code` ran in
+the scripts directory, so a program that wrote `notes.txt` put it somewhere no user would look.
+It runs in the workspace now.
+
+**Deliberately not done:** `shell` has no bridge (a shell command is a shell command; giving it
+one would make `shell` the way around `script`'s approval). No streaming of a program's stdout
+to the user mid-run. No bridge for plugin tool processes — a plugin's subprocess could have one,
+but nothing has asked for it.
 
 ## M20 — Deferred tools — DONE
 
