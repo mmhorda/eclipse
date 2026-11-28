@@ -184,6 +184,7 @@ dir = ...                     # default: <state>/sessions
 retention_keep_days = 0       # 0 = no age limit
 retention_keep_count = 0      # 0 = no count limit
 auto_prune = false            # opt in to pruning at CLI startup
+lock_wait_secs = 30           # how long to wait for another process using the same session
 
 [web]
 host = "127.0.0.1"
@@ -204,6 +205,12 @@ rust-agent -y run "list the TODOs in src/" # -y approves every ask-tool (see bel
 ```
 
 - An empty or whitespace-only prompt fails with `error: empty prompt`.
+- **Ctrl-C stops the run** instead of killing the process: the open model request or tool
+  is abandoned (a running `shell` command is killed), `[cancelled]` goes to stderr and the
+  exit code is `130`. What you typed stays in the session, so asking again continues the
+  conversation; the interrupted tool call is answered with a placeholder on the next run
+  so the history stays valid. A **second** Ctrl-C exits immediately, in case something
+  refuses to stop.
 - By default the model's reply is **streamed**: text appears as tokens arrive
   (`provider.stream = true`). With `stream = false` the reply is printed when complete.
 - Output routing: the assistant's text goes to **stdout**. Everything else (tool calls
@@ -268,6 +275,9 @@ Any other `/word` prints `unknown command; try /help`. Blank lines are ignored.
   file.
 - The session id is chosen when the REPL starts (or when you `/new`), so if the first
   turn fails (e.g. the endpoint was down) you can retry in the same session.
+- Ctrl-C *while a reply is being generated* cancels that run (same rules as `run`: the
+  prompt is kept, `[cancelled]` is printed, the REPL stays where it was). Ctrl-C at the
+  prompt itself just clears the line.
 - Colour and markdown rendering follow the same rules as `run` (`NO_COLOR`, TTY).
 
 ## Tools and approvals
@@ -306,7 +316,7 @@ directory directly and do not need a provider configured.
 rust-agent sessions list                       # newest first
 rust-agent sessions show <id>                  # print the transcript
 rust-agent sessions rename <id> "My title"     # shown by list and the dashboard
-rust-agent sessions delete <id>                # transcript + title + memory
+rust-agent sessions delete <id>                # transcript + title + memory + lock file
 rust-agent sessions export <id> out.json       # --format json (default) | markdown
 rust-agent sessions export <id> --format markdown --force out.md
 rust-agent sessions prune --keep-days 30
@@ -360,18 +370,29 @@ dashboard.
 
 ### Storage and privacy
 
-Each session is up to three files in the sessions directory, all created with mode
+Each session is up to four files in the sessions directory, all created with mode
 `0600` (the directory itself is created with default permissions; the files are
 owner-only):
 
 - `<id>.jsonl`: the transcript, one `{ts, message}` JSON object per line;
 - `<id>.meta.json`: the title, if you set one;
-- `<id>.memory.json`: the per-session memory summary, if one was written.
+- `<id>.memory.json`: the per-session memory summary, if one was written;
+- `<id>.lock`: present while a run holds the session (it contains that process's pid).
+  It is a kernel lock, not data: the lock is released when the process exits or dies,
+  and the file is removed with the session.
 
 Transcripts contain everything the model and tools said, including file contents and
 command output. There is no encryption at rest. If the process dies mid-write, a
 truncated final line is tolerated (with a warning) rather than failing the session;
 corruption anywhere else is reported as an error.
+
+Only one thing may run a session at a time. Within one process that is an internal
+lock; across processes (the CLI and the dashboard, or two shells) it is a lock file,
+`<id>.lock`, held for the duration of the run. A second run waits `sessions.lock_wait_secs`
+(default 30, `0` = fail at once) and then reports `session <id> is in use by pid <n>;
+waited <n>s`. The lock is a kernel `flock`, so a crashed or killed process releases it
+immediately — a stale lock file never blocks you. The reading commands (`sessions list`,
+`show`, `export`) do not take the lock.
 
 ## Context trimming and per-session memory
 
@@ -462,6 +483,7 @@ redirects to `/`; a wrong token returns the form with HTTP 401. `POST /logout` c
   | `context_trimmed` | `{turns, messages, summarized, summary_error, memory, memory_error}`; `memory` is `not_used`, `reused`, `saved` or `save_failed` |
   | `approval_request` | `{id, tool, summary, timeout_secs}` |
   | `approval_resolved` | `{id, outcome}`; outcome is `approved`, `denied`, `timeout` or `cancelled` |
+  | `cancelled` | `{}`; the run was stopped, followed by `done` |
   | `message` | `{text}`: the complete final reply (always sent) |
   | `error` | `{message}` |
   | `done` | `{}`: last event |
@@ -472,11 +494,18 @@ redirects to `/`; a wrong token returns the form with HTTP 401. `POST /logout` c
   declined (`timeout`). Anything other than an explicit approve declines. If you close
   or reload the page while a prompt is pending, the pending approval is cancelled and
   the tool is declined.
-- **Closing the page does not stop everything.** The agent run itself is a background
-  task with no cancel handle: only a *pending approval* is cancelled on disconnect. A
-  run that is in the middle of a model call or a tool keeps going to completion and
-  saves its result to the session. This is inferred from reading the code; only the
-  approval-cancel case is covered by a test.
+- **Stop.** While a reply is being generated the Send button is disabled and a **Stop**
+  button appears; it sends `POST /api/runs/<run_id>/cancel` (the id arrives in the first
+  stream event) and the run stops at its next boundary, printing `[cancelled]`. The
+  prompt stays in the session and no reply is written, exactly like Ctrl-C in the CLI.
+- **Closing the page stops the run.** If the browser goes away (tab closed, reloaded,
+  navigated off) the connection closes and the server cancels that run — it does not keep
+  working on an answer nobody will read. That is newer than the old behaviour and is
+  covered by a test.
+- **One run per session at a time.** Runs on the same session are serialised inside the
+  server, and the session is locked across processes: if the CLI is running a turn on a
+  session, a dashboard message on that session waits up to `sessions.lock_wait_secs`
+  (default 30s) and then fails with `session ... is in use by pid <n>`.
 - **Concurrency cap.** At most **4** chat runs at once; a fifth request gets HTTP 429
   (`too many chats in progress; try again shortly`). Runs on the *same* session are
   serialised within the process.

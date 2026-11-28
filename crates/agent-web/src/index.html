@@ -33,6 +33,7 @@
   #form { display:flex; gap:8px; padding:14px 20px; border-top:1px solid var(--line); max-width:840px; width:100%; margin:0 auto; }
   textarea { flex:1; resize:none; background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:10px; font:inherit; }
   button.send { background:var(--accent); color:#04101f; border:0; border-radius:8px; padding:0 18px; font-weight:600; cursor:pointer; }
+  button.stop { background:transparent; color:var(--dim); border:1px solid var(--line); border-radius:8px; padding:0 12px; cursor:pointer; }
   button:disabled { opacity:.5; cursor:default; }
   #status { color:var(--dim); font-size:12px; text-align:center; padding-bottom:8px; }
 </style>
@@ -50,6 +51,7 @@
   <form id="form">
     <textarea id="input" rows="2" placeholder="Message (Enter to send, Shift+Enter for newline)" autofocus></textarea>
     <button class="send" id="send" type="submit">Send</button>
+    <button class="stop" id="stop" type="button" disabled>Stop</button>
   </form>
 </main>
 <script>
@@ -59,7 +61,9 @@
   const send = document.getElementById('send');
   const status = document.getElementById('status');
   const list = document.getElementById('sessions');
+  const stop = document.getElementById('stop');
   let sessionId = null;
+  let runId = null;   // id of the chat run in flight; Stop cancels it
   let busy = false;
   let live = null; // assistant bubble currently being filled by `delta` events
 
@@ -150,6 +154,7 @@
     switch (event) {
       case 'session':
         sessionId = data.session_id;
+        runId = data.run_id || null;
         if (!list.querySelector('[data-id="' + CSS.escape(sessionId) + '"]')) {
           const li = document.createElement('li');
           li.dataset.id = sessionId;
@@ -180,6 +185,7 @@
         break;
       case 'approval_request': showApproval(data); break;
       case 'approval_resolved': resolveApproval(data); break;
+      case 'cancelled': live = null; add('tool', '[cancelled]'); break;
       case 'error': live = null; add('error', data.message); break;
     }
   }
@@ -192,7 +198,7 @@
     input.value = '';
     input.dataset.last = text.slice(0, 50);
     add('user', text);
-    send.disabled = true; status.textContent = 'thinking…';
+    send.disabled = true; stop.disabled = false; status.textContent = 'thinking…';
     try {
       const resp = await fetch('/api/chat', {
         method: 'POST',
@@ -229,10 +235,21 @@
     } catch (e) {
       add('error', String(e));
     } finally {
-      busy = false; send.disabled = false; status.textContent = ''; input.focus();
+      busy = false; send.disabled = false; stop.disabled = true; runId = null;
+      status.textContent = ''; input.focus();
     }
   }
 
+  stop.addEventListener('click', async () => {
+    if (!runId) return;
+    stop.disabled = true;
+    status.textContent = 'cancelling…';
+    try {
+      await fetch('/api/runs/' + encodeURIComponent(runId) + '/cancel', { method: 'POST' });
+    } catch (e) {
+      add('error', String(e));
+    }
+  });
   document.getElementById('form').addEventListener('submit', e => { e.preventDefault(); submit(); });
   input.addEventListener('keydown', e => {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); }

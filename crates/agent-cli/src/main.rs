@@ -2,11 +2,13 @@ mod markdown;
 mod repl;
 mod ui;
 
+use agent_core::cancel::Cancel;
 use agent_core::config::{self, process_env, Config};
 use agent_core::message::Role;
 use agent_core::runtime::{Agent, AgentEvent};
 use agent_core::session::{now_ms, AutoPrune, ExportFormat, SessionStore, PRUNE_CONFIRM_ABOVE};
 use agent_core::tools::{AllowAll, Approver};
+use agent_core::Error;
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use clap::{Parser, Subcommand};
@@ -221,23 +223,56 @@ fn startup_auto_prune(cfg: &Config, protect: Option<&str>) {
     }
 }
 
+/// What one prompt produced.
+enum PromptOutcome {
+    Replied(String),
+    /// Ctrl-C stopped the run before it finished. The prompt stays in the session, so
+    /// asking again (or a follow-up) continues the same conversation.
+    Cancelled,
+}
+
+/// Cancel the current run on Ctrl-C; a second Ctrl-C exits immediately (a run whose tool
+/// ignores cancellation must never trap the terminal).
+fn watch_for_interrupt(cancel: Cancel) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_err() {
+            return;
+        }
+        cancel.cancel();
+        if tokio::signal::ctrl_c().await.is_ok() {
+            std::process::exit(130);
+        }
+    })
+}
+
 async fn run_prompt(
     agent: &Agent,
     session: Option<&str>,
     prompt: &str,
     yes: bool,
-) -> Result<String> {
+) -> Result<PromptOutcome> {
     let err_style = Style::for_stderr();
     let printer = EventPrinter::new(err_style).with_markdown(Style::for_stdout().color);
     let sink = |e: AgentEvent| printer.handle(&e);
+    let cancel = Cancel::new();
+    let watcher = watch_for_interrupt(cancel.clone());
     let result = if yes {
-        agent.run(session, prompt, &AllowAll, &sink).await
+        agent
+            .run_cancellable(session, prompt, &AllowAll, &sink, &cancel)
+            .await
     } else {
         let approver = TtyApprover { style: err_style };
-        agent.run(session, prompt, &approver, &sink).await
+        agent
+            .run_cancellable(session, prompt, &approver, &sink, &cancel)
+            .await
     };
+    watcher.abort();
     printer.finish();
-    Ok(result?.session_id)
+    match result {
+        Ok(run) => Ok(PromptOutcome::Replied(run.session_id)),
+        Err(Error::Cancelled) => Ok(PromptOutcome::Cancelled),
+        Err(e) => Err(e.into()),
+    }
 }
 
 async fn repl(agent: Agent, mut session: Option<String>, yes: bool) -> Result<()> {
@@ -289,7 +324,12 @@ async fn repl(agent: Agent, mut session: Option<String>, yes: bool) -> Result<()
             .get_or_insert_with(|| agent.store().new_id())
             .clone();
         match run_prompt(&agent, Some(&id), line, yes).await {
-            Ok(id) => session = Some(id),
+            Ok(PromptOutcome::Replied(id)) => session = Some(id),
+            // Ctrl-C: the prompt stays in the session (it is not deleted), so the next
+            // thing typed continues the same conversation.
+            Ok(PromptOutcome::Cancelled) => {
+                println!("{}", out.dim("[cancelled]"));
+            }
             Err(e) => eprintln!("{} {e:#}", out.red("error:")),
         }
     }
@@ -452,7 +492,12 @@ async fn real_main() -> Result<()> {
             let cfg = Config::load(cli.config.as_deref())?;
             let agent = Agent::from_config(&cfg)?;
             startup_auto_prune(&cfg, session.as_deref());
-            run_prompt(&agent, session.as_deref(), &text, cli.yes).await?;
+            if let PromptOutcome::Cancelled =
+                run_prompt(&agent, session.as_deref(), &text, cli.yes).await?
+            {
+                eprintln!("{}", style.dim("[cancelled]"));
+                std::process::exit(130);
+            }
         }
         None => {
             let cfg = Config::load(cli.config.as_deref())?;

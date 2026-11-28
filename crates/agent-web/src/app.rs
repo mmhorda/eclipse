@@ -1,5 +1,6 @@
 //! HTTP routes for the local dashboard.
 
+use agent_core::cancel::Cancel;
 use agent_core::message::Message;
 use agent_core::runtime::{Agent, AgentEvent};
 use agent_core::tools::Approver;
@@ -72,15 +73,34 @@ impl Approvals {
     }
 }
 
-/// Drops every approval still pending for a run when the run's task ends.
+/// Drops every approval still pending for a run, and the run's cancel handle, when the
+/// run's task ends.
 struct RunScope {
     state: Shared,
     run: u64,
+    token: String,
 }
 
 impl Drop for RunScope {
     fn drop(&mut self) {
         self.state.approvals.lock().retain(|_, p| p.run != self.run);
+        self.state
+            .cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.token);
+    }
+}
+
+/// Cancels a run when the browser connection that started it goes away. Only a cancel
+/// token is held: if the run already finished, setting it does nothing.
+struct DisconnectGuard {
+    cancel: Cancel,
+}
+
+impl Drop for DisconnectGuard {
+    fn drop(&mut self) {
+        self.cancel.cancel();
     }
 }
 
@@ -205,6 +225,9 @@ pub struct AppState {
     pub config_error: Option<String>,
     chat_slots: Arc<Semaphore>,
     approvals: Approvals,
+    /// Running chats by run id, so `POST /api/runs/:id/cancel` (or a closed browser
+    /// connection) can stop one. Removed when the run ends.
+    cancels: Mutex<HashMap<String, Cancel>>,
     approval_timeout: Duration,
     auth_token: String,
     logins: Logins,
@@ -225,6 +248,7 @@ impl AppState {
             config_error,
             chat_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_CHATS)),
             approvals: Approvals::default(),
+            cancels: Mutex::default(),
             approval_timeout: APPROVAL_TIMEOUT,
             auth_token,
             logins: Logins::default(),
@@ -259,6 +283,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/sessions/:id", get(get_session))
         .route("/api/chat", post(chat))
         .route("/api/approvals/:id", post(decide_approval))
+        .route("/api/runs/:id/cancel", post(cancel_run))
         .layer(middleware::from_fn_with_state(state.clone(), require_login))
         .layer(middleware::from_fn(guard_local_origin))
         .with_state(state)
@@ -497,6 +522,9 @@ enum Out {
         id: String,
         verdict: Verdict,
     },
+    /// The run stopped because it was cancelled (the browser's Stop button, or the
+    /// connection closing).
+    Cancelled,
     Failed(String),
     Done,
 }
@@ -504,6 +532,27 @@ enum Out {
 #[derive(Deserialize)]
 struct Decision {
     approved: bool,
+}
+
+/// `POST /api/runs/:id/cancel` stops a chat run. The id is the `run_id` from the `session`
+/// SSE event. Answers `{"cancelled": true}`; an unknown or already-finished run is 404.
+async fn cancel_run(State(st): State<Shared>, Path(id): Path<String>) -> Response {
+    if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return error(StatusCode::BAD_REQUEST, "invalid run id").into_response();
+    }
+    let cancel = st
+        .cancels
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&id)
+        .cloned();
+    match cancel {
+        Some(cancel) => {
+            cancel.cancel();
+            Json(json!({"cancelled": true})).into_response()
+        }
+        None => error(StatusCode::NOT_FOUND, "no such run").into_response(),
+    }
 }
 
 /// `POST /api/approvals/:id` `{"approved": bool}` answers a pending `approval_request`.
@@ -569,11 +618,23 @@ async fn chat(
     let (tx, rx) = mpsc::unbounded_channel::<Out>();
     let sid = session_id.clone();
     let run = st.approvals.next_run.fetch_add(1, Ordering::Relaxed);
+    // The browser gets this id in the first SSE event and stops the run with
+    // `POST /api/runs/<run_id>/cancel`.
+    let run_id = agent_core::token::random_hex(16)
+        .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let cancel = Cancel::new();
+    st.cancels
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(run_id.clone(), cancel.clone());
+    let run_token = run_id.clone();
+    let guard_cancel = cancel.clone();
     tokio::spawn(async move {
         let _permit = permit;
         let _scope = RunScope {
             state: st.clone(),
             run,
+            token: run_token,
         };
         let events = tx.clone();
         let sink = move |e: AgentEvent| {
@@ -584,16 +645,34 @@ async fn chat(
             run,
             events: tx.clone(),
         };
-        if let Err(e) = agent.run(Some(&sid), &req.message, &approver, &sink).await {
-            let _ = tx.send(Out::Failed(e.to_string()));
+        match agent
+            .run_cancellable(Some(&sid), &req.message, &approver, &sink, &cancel)
+            .await
+        {
+            Ok(_) => {}
+            Err(agent_core::Error::Cancelled) => {
+                let _ = tx.send(Out::Cancelled);
+            }
+            Err(e) => {
+                let _ = tx.send(Out::Failed(e.to_string()));
+            }
         }
         let _ = tx.send(Out::Done);
     });
 
     let first = stream::once(async move {
-        Ok::<_, Infallible>(sse("session", json!({"session_id": session_id})))
+        Ok::<_, Infallible>(sse(
+            "session",
+            json!({"session_id": session_id, "run_id": run_id}),
+        ))
     });
-    let rest = stream::unfold(rx, |mut rx| async move {
+    // Dropping the response (the browser closed the tab, reloaded or navigated away) drops
+    // this stream and with it the guard, which cancels the run instead of leaving it to
+    // finish in the background.
+    let guard = DisconnectGuard {
+        cancel: guard_cancel,
+    };
+    let rest = stream::unfold((rx, guard), |(mut rx, guard)| async move {
         let item = rx.recv().await?;
         let ev = match item {
             Out::Event(AgentEvent::ToolCall { name, arguments }) => {
@@ -647,10 +726,11 @@ async fn chat(
                 "approval_resolved",
                 json!({"id": id, "outcome": verdict.as_str()}),
             ),
+            Out::Cancelled => sse("cancelled", json!({})),
             Out::Failed(message) => sse("error", json!({"message": message})),
             Out::Done => sse("done", json!({})),
         };
-        Some((Ok::<_, Infallible>(ev), rx))
+        Some((Ok::<_, Infallible>(ev), (rx, guard)))
     });
     Ok(Sse::new(first.chain(rest)).keep_alive(KeepAlive::default()))
 }
@@ -710,6 +790,84 @@ mod tests {
             on_delta("ens");
             Ok(Message::assistant("tokens"))
         }
+    }
+
+    /// Never answers: a run against it stays in flight until something cancels it.
+    /// `entered` is set when the model call starts, `dropped` when that call's future is
+    /// dropped — which is exactly what cancellation does to it.
+    struct Hangs {
+        entered: Arc<std::sync::atomic::AtomicBool>,
+        dropped: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    struct MarkDropped(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for MarkDropped {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl ChatProvider for Hangs {
+        async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> CoreResult<Message> {
+            unreachable!()
+        }
+        async fn chat_stream(
+            &self,
+            _: &[Message],
+            _: &[ToolSpec],
+            _: agent_core::stream::DeltaFn<'_>,
+        ) -> CoreResult<Message> {
+            self.entered.store(true, Ordering::SeqCst);
+            let _dropped = MarkDropped(self.dropped.clone());
+            tokio::time::sleep(Duration::from_secs(600)).await;
+            Ok(Message::assistant("too late"))
+        }
+    }
+
+    /// A dashboard whose provider never answers, plus the two flags to watch it with.
+    fn hanging_state(
+        dir: &std::path::Path,
+    ) -> (
+        Shared,
+        Arc<std::sync::atomic::AtomicBool>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let store = SessionStore::new(dir.join("sessions"));
+        let entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let agent = Agent::new(
+            Arc::new(Hangs {
+                entered: entered.clone(),
+                dropped: dropped.clone(),
+            }),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            "sys".into(),
+            3,
+        );
+        let st = Arc::new(authed(Some(Arc::new(agent)), store, "m", None));
+        (st, entered, dropped)
+    }
+
+    /// Poll a flag for up to `ms`, so a test never depends on a fixed sleep being enough.
+    async fn wait_for(flag: &Arc<std::sync::atomic::AtomicBool>, ms: u64) -> bool {
+        for _ in 0..(ms / 20) {
+            if flag.load(Ordering::SeqCst) {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        flag.load(Ordering::SeqCst)
+    }
+
+    fn cancel_req(run_id: &str) -> HttpRequest<Body> {
+        HttpRequest::post(format!("/api/runs/{run_id}/cancel"))
+            .header("host", "127.0.0.1:8787")
+            .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+            .body(Body::empty())
+            .unwrap()
     }
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
@@ -792,6 +950,7 @@ mod tests {
             ("GET", "/api/sessions/s1"),
             ("POST", "/api/chat"),
             ("POST", "/api/approvals/deadbeef"),
+            ("POST", "/api/runs/deadbeef/cancel"),
             ("GET", "/nonexistent"),
         ] {
             let r = app
@@ -1448,5 +1607,114 @@ mod tests {
         assert!(is_loopback_host("[::1]:8787"));
         assert!(!is_loopback_host("127.0.0.1.evil.com"));
         assert!(!is_loopback_host("example.com:80"));
+    }
+
+    #[tokio::test]
+    async fn stop_cancels_a_run_in_flight_and_ends_the_stream() {
+        use futures_util::StreamExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (st, entered, dropped) = hanging_state(dir.path());
+
+        let resp = router(st.clone())
+            .oneshot(chat_req(json!({"message": "hang"})))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut body = resp.into_body().into_data_stream();
+        let first = String::from_utf8(body.next().await.unwrap().unwrap().to_vec()).unwrap();
+        let run_id = first
+            .split("run_id\":\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .unwrap_or_else(|| panic!("no run_id in {first}"))
+            .to_string();
+        // Only stop once the model call is really in flight, otherwise this tests the
+        // wrong path (a run cancelled before it starts).
+        assert!(
+            wait_for(&entered, 2000).await,
+            "the model call never started"
+        );
+
+        let r = router(st.clone())
+            .oneshot(cancel_req(&run_id))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(text(r).await.contains("\"cancelled\":true"));
+
+        let mut all = String::new();
+        while let Ok(Some(Ok(chunk))) =
+            tokio::time::timeout(Duration::from_secs(5), body.next()).await
+        {
+            all.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        assert!(all.contains("event: cancelled"), "{all}");
+        assert!(all.contains("event: done"), "{all}");
+        assert!(
+            !all.contains("event: error"),
+            "cancelling is not a failure: {all}"
+        );
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "the provider request must be dropped, not waited out"
+        );
+        // The prompt stays in the session; no reply was invented for it.
+        assert_eq!(st.store.list().unwrap()[0].messages, 1);
+
+        // The finished run is no longer cancellable.
+        assert!(wait_for(&dropped, 1000).await);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let again = router(st).oneshot(cancel_req(&run_id)).await.unwrap();
+        assert_eq!(again.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn closing_the_connection_cancels_the_run() {
+        use futures_util::StreamExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (st, entered, dropped) = hanging_state(dir.path());
+        let resp = router(st.clone())
+            .oneshot(chat_req(json!({"message": "hang"})))
+            .await
+            .unwrap();
+        let mut body = resp.into_body().into_data_stream();
+        body.next().await.unwrap().unwrap();
+        assert!(
+            wait_for(&entered, 2000).await,
+            "the model call never started"
+        );
+        assert!(
+            !dropped.load(Ordering::SeqCst),
+            "the run must still be in flight"
+        );
+        // The browser closes the tab: the response body goes away.
+        drop(body);
+        assert!(
+            wait_for(&dropped, 3000).await,
+            "a closed connection must cancel the run, not leave it running"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(st.store.list().unwrap()[0].messages, 1);
+    }
+
+    #[tokio::test]
+    async fn cancel_rejects_malformed_and_unknown_run_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        for (uri, want) in [
+            ("/api/runs/not-hex/cancel", StatusCode::BAD_REQUEST),
+            ("/api/runs/deadbeef/cancel", StatusCode::NOT_FOUND),
+        ] {
+            let r = router(st.clone())
+                .oneshot(
+                    anon("POST", uri)
+                        .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), want, "{uri}");
+        }
     }
 }

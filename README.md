@@ -13,6 +13,8 @@ or keys.
 - **Sovereign:** you choose the model endpoint; state lives under XDG directories you own.
 - **Safe by default:** file reads are confined to a workspace; writes, shell and network
   fetches require approval unless you set their policy to `allow`.
+- **Stoppable:** Ctrl-C (CLI) or Stop (dashboard) ends a run at its next boundary and
+  keeps your prompt; one session is never run by two processes at once.
 - **Small and auditable:** three crates (`agent-core` library, `rust-agent` CLI,
   `rust-agent-web` loopback-only dashboard), few dependencies, no external binaries, no
   JS build step.
@@ -109,6 +111,12 @@ Done (see the documentation above):
       the dropped turns, and removed with the session. It is approximate, never shared
       across sessions, and not a substitute for the transcript.
 - [x] Approximate markdown rendering in the CLI on a terminal (plain text otherwise).
+- [x] Cancelling a run: Ctrl-C in the CLI (a second Ctrl-C exits at once) and a Stop
+      button / closed connection in the dashboard (`POST /api/runs/<id>/cancel`). The run
+      stops at its next boundary, the prompt is kept and no reply is written for it.
+- [x] One run per session across processes: an advisory `flock` on `<id>.lock`, waiting up
+      to `sessions.lock_wait_secs` (default 30) before failing with the holder's pid. The
+      kernel releases it when a process dies.
 - [x] Release packaging prep: fabricated repository URL removed, `agent-core` version
       requirement added, packaging verified locally where it can be: `agent-core`
       verifies green; binary crates package via `--no-verify` but cannot be verified
@@ -125,6 +133,9 @@ Honest list of what is **not** implemented:
 - [ ] Real sandboxing for `shell` (timeout + output cap + process-group kill + optional
       allowlist only; no filesystem or network isolation, and a child that leaves its
       process group escapes the kill).
+- [ ] A cancellation that reaches further than the run: a `shell` child that escapes its
+      process group, or a provider that ignores a dropped connection, keeps working after
+      the run has stopped.
 - [ ] TLS / multi-user auth, which binding the dashboard beyond loopback would need
       (it stays loopback-only).
 

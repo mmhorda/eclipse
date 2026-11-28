@@ -680,3 +680,146 @@ fn auto_prune_keeps_the_session_being_resumed() {
     assert!(dir.join("resume-me.jsonl").exists());
     assert!(!dir.join("stale.jsonl").exists());
 }
+
+/// Spawn the CLI with a mock provider that accepts the request and then never answers, so
+/// the run stays in the model call. Returns the base URL, a receiver that fires once the
+/// request arrived, and the server thread.
+fn hanging_provider() -> (
+    String,
+    mpsc::Receiver<()>,
+    std::thread::JoinHandle<()>,
+    std::net::TcpListener,
+) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let spare = listener.try_clone().unwrap();
+    let (tx, rx) = mpsc::channel::<()>();
+    let server = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 4096];
+        let _ = s.read(&mut buf);
+        let _ = tx.send(());
+        // Hold the connection open until the client gives up on it.
+        while let Ok(n) = s.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+        }
+    });
+    (base, rx, server, spare)
+}
+
+fn run_with(home: &std::path::Path, args: &[&str], base: &str) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_rust-agent"))
+        .args(args)
+        .env_clear()
+        .env("HOME", home)
+        .env("NO_COLOR", "1")
+        .env("RUST_AGENT_BASE_URL", base)
+        .env("RUST_AGENT_MODEL", "m")
+        .output()
+        .unwrap()
+}
+
+/// `sessions.lock_wait_secs = 0` so a refusal is immediate instead of a 30s wait.
+fn config_with_lock_wait(home: &std::path::Path, secs: u64) {
+    let dir = home.join(".config/rust-agent");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        format!("[sessions]\nlock_wait_secs = {secs}\n"),
+    )
+    .unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn a_session_running_in_another_process_is_refused_not_interleaved() {
+    let (base, arrived, server, _listener) = hanging_provider();
+    let home = tempfile::tempdir().unwrap();
+    config_with_lock_wait(home.path(), 0);
+
+    let mut holder = Command::new(env!("CARGO_BIN_EXE_rust-agent"))
+        .args(["run", "--session", "held", "hi"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .env("RUST_AGENT_BASE_URL", &base)
+        .env("RUST_AGENT_MODEL", "m")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    arrived
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the first run never reached the provider");
+
+    let lock = home
+        .path()
+        .join(".local/state/rust-agent/sessions/held.lock");
+    let holder_pid = holder.id().to_string();
+    let recorded = std::fs::read_to_string(&lock).unwrap_or_default();
+    assert!(
+        recorded.contains(&holder_pid),
+        "the lock file should name the holder: {recorded:?}"
+    );
+
+    // A second process on the same session is refused, and the message says who has it.
+    let out = run_with(home.path(), &["run", "--session", "held", "hi"], &base);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "the second run must not start");
+    assert!(err.contains("in use by pid"), "{err}");
+    assert!(
+        err.contains(&holder_pid),
+        "it must name the holder pid: {err}"
+    );
+
+    // Killing the holder (a crash, or `kill -9`) releases the lock: nothing is stuck.
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+    let freed = std::fs::read_to_string(&lock).unwrap_or_default();
+    assert!(freed.starts_with("pid "), "{freed:?}");
+    let _ = server.join();
+}
+
+#[cfg(unix)]
+#[test]
+fn ctrl_c_cancels_the_run_and_keeps_the_prompt() {
+    let (base, arrived, server, _listener) = hanging_provider();
+    let home = tempfile::tempdir().unwrap();
+    let child = Command::new(env!("CARGO_BIN_EXE_rust-agent"))
+        .args(["run", "--session", "interrupted", "hi"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .env("RUST_AGENT_BASE_URL", &base)
+        .env("RUST_AGENT_MODEL", "m")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    arrived
+        .recv_timeout(Duration::from_secs(10))
+        .expect("the run never reached the provider");
+
+    let started = std::time::Instant::now();
+    // SAFETY: the pid is this test's own child and is still alive.
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGINT) }, 0);
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "Ctrl-C must not wait for the model call to finish"
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(130), "{out:?}");
+    assert!(err.contains("[cancelled]"), "{err}");
+
+    // The prompt is kept, so the conversation can be continued.
+    let path = home
+        .path()
+        .join(".local/state/rust-agent/sessions/interrupted.jsonl");
+    let text = std::fs::read_to_string(&path).expect("the prompt should stay in the session");
+    assert_eq!(text.lines().count(), 1, "{text}");
+    assert!(text.contains("hi"), "{text}");
+    let _ = server.join();
+}

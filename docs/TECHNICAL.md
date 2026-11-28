@@ -50,16 +50,17 @@ checked in CI), licence `Apache-2.0 OR MIT`.
 |--------|---------|
 | `config` | `Config` and its sections (`ProviderConfig`, `AgentConfig`, `ToolsConfig`, `SessionsConfig`, `WebConfig`), `Policy` (`deny`/`ask`/`allow`), `FetchHtml` (`text`/`raw`), XDG path resolution, env overrides, starter-file writer, redacted TOML output. |
 | `message` | OpenAI-compatible chat types: `Role`, `Message` (`content` optional, `tool_calls`, `tool_call_id`), `ToolCall`, `FunctionCall` (arguments kept as the model's raw JSON string). |
-| `runtime` | `Agent`: the model ⇄ tool loop, persistence as it goes, per-session locks, events (`AgentEvent`), memory status (`MemoryStatus`). |
+| `runtime` | `Agent`: the model ⇄ tool loop, persistence as it goes, the in-process session mutex plus the cross-process `flock`, cancellation check points, events (`AgentEvent`), memory status (`MemoryStatus`). |
+| `cancel` | `Cancel`: a cloneable cancellation token (`AtomicBool` + `Notify`) with `cancel`, `is_cancelled` and an awaitable `cancelled`. |
 | `provider` | `ChatProvider` trait (`chat`, `chat_stream`; the default `chat_stream` just calls `chat`) and `OpenAiProvider` (`reqwest`): request building, retry/backoff, SSE streaming. |
 | `stream` | Pure, I/O-free streaming helpers: `SseParser` (bytes → SSE events) and `StreamAccumulator` (chunks → a complete `Message`). |
 | `tools` | `Tool` and `Approver` traits, `ToolRegistry` (policy gating, dispatch, output cap), `ReadFile`, `WriteFile`, `Shell`, `Fetch`, workspace confinement. |
 | `netguard` | SSRF classification: which hosts and IP addresses `fetch` may contact; DNS resolution with a timeout. |
 | `html` | Dependency-free approximate HTML → plain-text converter used by `fetch`. |
 | `context` | Token estimation, trimming plan, trim/summary notes, the summarisation request and its input caps. |
-| `session` | `SessionStore`: JSONL transcripts, title and memory sidecars, listing, delete, export, retention/prune/auto-prune, crash repair. |
+| `session` | `SessionStore`: JSONL transcripts, title/memory/lock sidecars, the `SessionLock` guard, listing, delete, export, retention/prune/auto-prune, crash repair. |
 | `token` | `random_hex` / `generate` (OS CSPRNG via `getrandom`) and `constant_time_eq`; used for the dashboard token, login ids and approval ids. |
-| `error` | The single `Error` enum (`Config`, `Io`, `Parse`, `Provider`, `Session`, `MaxIterations`) and `Result` alias (`thiserror`). |
+| `error` | The single `Error` enum (`Config`, `Io`, `Parse`, `Provider`, `Session`, `MaxIterations`, `Cancelled`) and `Result` alias (`thiserror`). |
 
 ### `agent-cli` modules
 
@@ -154,7 +155,7 @@ Defaults: `provider.timeout_secs = 120`, `stream = true`, `max_retries = 3`,
 `agent.max_iterations = 10`; tools `read_file = allow`, `write_file/shell/fetch = ask`,
 `shell_timeout_secs = 30`, `fetch_timeout_secs = 20`, `fetch_html = text`,
 `max_output_bytes = 32768`, `shell_allowlist = []`; `sessions.retention_keep_days = 0`,
-`retention_keep_count = 0`, `auto_prune = false`; `web.host = 127.0.0.1`,
+`retention_keep_count = 0`, `auto_prune = false`, `lock_wait_secs = 30`; `web.host = 127.0.0.1`,
 `web.port = 8787`.
 
 Secrets: `Config`'s `Debug` and `to_toml_redacted` (used by `config show`) replace
@@ -208,6 +209,32 @@ one is generated (`<unix-ms>-<pid>-<counter>`). The CLI `run` does not print the
 generated id; the REPL fixes the id before the first message so a failed turn can be
 retried in the same session.
 
+Two locks are held for the whole run:
+
+1. an in-process `tokio` mutex per session id, and
+2. an exclusive `flock` on `<id>.lock` (see [Storage layout](#storage-layout)), which
+   also excludes **other processes** sharing the state directory. Acquisition retries
+   every 50 ms for up to `sessions.lock_wait_secs` (default 30, `0` = one attempt) and
+   then fails with `session <id> is in use by pid <n>; waited <n>s`. The holder writes
+   its pid into the lock file; the kernel releases the lock when the process dies, so a
+   crashed run never leaves a session locked. On non-Unix targets the `flock` is skipped.
+
+`Agent::run_cancellable(…, &Cancel)` is the same run with a cancellation token
+(`agent-core/src/cancel.rs`: a cloneable `AtomicBool` + `Notify`). The flag is checked
+before the run starts, after both locks, at the top of every iteration, and it races the
+provider request and every tool call via `tokio::select!` with `biased` (cancel first).
+A cancelled run returns `Error::Cancelled` and:
+
+- stops at the check point — the in-flight HTTP request or tool future is **dropped**
+  (a `shell` child dies with its future, `kill_on_drop`);
+- writes nothing for the step it abandoned: the prompt (and any completed tool results)
+  stay, no assistant message is invented;
+- so a tool call interrupted mid-flight is answered by `repair_dangling_tool_calls` on
+  the next run, exactly like a crash.
+
+Front-ends: the CLI cancels on SIGINT (a second SIGINT exits 130 at once), the dashboard
+on `POST /api/runs/:id/cancel` or when the response body is dropped.
+
 ## Context management
 
 Disabled unless `provider.context_budget_tokens > 0`.
@@ -257,6 +284,7 @@ State directory `<state>` = `$XDG_STATE_HOME/rust-agent` (default
     <id>.meta.json         {"title": "..."}                                        0600
     <id>.memory.json       {summary, covered_turns, covered_messages,
                             generated_at_ms, input_cut}                            0600
+    <id>.lock              cross-process run lock: the holder's `pid <n>`, flocked    0600
 ```
 
 - **IDs**: 1–64 characters of `[A-Za-z0-9_-]`; everything else (path separators, dots)
@@ -279,8 +307,12 @@ State directory `<state>` = `$XDG_STATE_HOME/rust-agent` (default
   is a hard error. `list` skips unreadable sessions.
 - **Listing**: label = title, else the first user message (one line, 60 characters),
   else the id.
-- **Delete** removes the transcript, meta and memory; it errors if the session does not
-  exist.
+- **Lock file**: `<id>.lock` is created (with its pid) when a run takes it and is never
+  read as a session (`list` only looks at `.jsonl`). The lock is advisory `flock` state,
+  released by the kernel on drop or process death; the *file* stays behind until the
+  session is deleted, which removes it along with the transcript and sidecars.
+- **Delete** removes the transcript, meta, memory and lock file; it errors if the
+  session does not exist.
 - **Export**: JSON `{"format":"rust-agent-session/1","id","title","messages":[{ts,message}]}`
   or Markdown (one section per turn; tool calls with no recorded result are flagged;
   results are fenced). The system prompt is not stored in transcripts and memory is not
@@ -431,6 +463,7 @@ config does not stop startup: the agent is absent, `/healthz` reports
 | `GET /api/sessions/:id` | login | Message array; 400 invalid id, 404 missing |
 | `POST /api/chat` | login | SSE stream (below) |
 | `POST /api/approvals/:id` | login | `{"approved": bool}` → `{"ok":true}`; 400 non-hex/over-64-char id, 404 unknown or already answered |
+| `POST /api/runs/:id/cancel` | login | Cancels that chat run → `{"cancelled":true}`; 400 non-hex/over-64-char id, 404 unknown or already finished |
 
 **Middleware order** (outermost first):
 
@@ -468,7 +501,7 @@ that emits events over a channel, streamed as SSE. Event names and payloads:
 
 | Event | Payload |
 |-------|---------|
-| `session` | `{session_id}` (first) |
+| `session` | `{session_id, run_id}` (first; `run_id` is what `POST /api/runs/:id/cancel` takes) |
 | `delta` | `{text}` |
 | `tool_call` | `{name, arguments}` |
 | `tool_result` | `{name, output, is_error}` |
@@ -476,6 +509,7 @@ that emits events over a channel, streamed as SSE. Event names and payloads:
 | `approval_request` | `{id, tool, summary, timeout_secs}` |
 | `approval_resolved` | `{id, outcome}` (`approved`/`denied`/`timeout`/`cancelled`) |
 | `message` | `{text}` (final text; always sent) |
+| `cancelled` | `{}` (the run was cancelled; followed by `done`, never by `error`) |
 | `error` | `{message}` |
 | `done` | `{}` |
 
@@ -488,11 +522,13 @@ cannot race the registration), and waits for the first of: a decision from
 `POST /api/approvals/:id`, the 120-second `APPROVAL_TIMEOUT` (→ `timeout`), or the
 event stream closing (`events.closed()`, i.e. the browser went away → `cancelled`).
 Only an explicit `approved: true` approves; every other outcome declines the tool. A
-`RunScope` guard removes all of a run's pending approvals when the run task ends, so
-nothing is left behind. The run is a plain `tokio::spawn` with no abort handle: a
-disconnect cancels a *pending approval*, but a run that is mid-model-call or mid-tool
-keeps running to completion and persists to the session (code reading; only the
-pending-approval disconnect is tested).
+`RunScope` guard removes all of a run's pending approvals and its cancel handle when the
+run task ends, so nothing is left behind. There is no abort handle: the task runs
+`Agent::run_cancellable` with a token that is reachable two ways — `POST
+/api/runs/:id/cancel`, and a `DisconnectGuard` dropped when the SSE body is dropped (tab
+closed, reloaded, navigated away). Either way the run stops at its next boundary, the
+stream emits `cancelled` then `done`, and the session keeps the prompt without a reply.
+Both are covered by tests.
 
 ## Limitations
 
@@ -515,9 +551,17 @@ Other honest limits found while documenting:
 - Provider retry is HTTP-status-only (429/5xx); network errors and interrupted streams
   are not retried or resumed.
 - `write_file` has no content-size cap; `confine` has a TOCTOU window.
-- Session locks are per process; the CLI and dashboard can race on the same session.
+- The session lock is advisory and Unix-only (`flock`); on non-Unix targets, and for
+  anything that does not take the lock (e.g. `sessions show`/`export`), two processes can
+  still read the same transcript. The lock also does not protect against `sessions
+  delete`/`prune` run against a session that is mid-run.
 - The web dashboard cannot rename/delete/export sessions and renders plain text.
-- A web run is not cancelled by a browser disconnect (apart from a pending approval).
+- A cancelled run keeps the prompt but the turn is unfinished: the next run continues the
+  conversation and answers the interrupted tool call with a placeholder, but the model
+  never sees how that call would have ended.
+- Cancellation is cooperative and boundary-checked; a provider that ignores the dropped
+  connection (or a `shell` child that escapes its process group) can keep working in the
+  background for a while after the run has already stopped.
 - Whether `fetch` SSRF pinning holds behind `HTTP(S)_PROXY` is **unverified**.
 - Non-Unix behaviour is untested; Unix-only protections (`0600`, process-group kill)
   are compiled out or weaker there.
@@ -538,23 +582,24 @@ actually exercise:
 
 | Area | Where | Covered |
 |------|-------|---------|
-| Config | `agent-core/src/config.rs` (14) | defaults, TOML parse, unknown-policy rejection, env overrides and `api_key_env` precedence, XDG/`HOME` path derivation, explicit-vs-default missing file, starter config parses and matches defaults, refuses to overwrite, `auto_prune` default, `~` expansion, redaction of `api_key` and `web.auth_token` (the starter token itself is checked by the CLI integration tests) |
-| Session store | `session.rs` (28) | JSONL round-trip, truncated tail (load and repair), rename/delete/export (JSON, Markdown), id and title validation, prune candidates (age/count), `auto_prune` outcomes incl. the 10 boundary and protected session, memory sidecar validation, size limit, per-session scoping, `0600` modes |
+| Config | `agent-core/src/config.rs` (14) | defaults (including `lock_wait_secs = 30`), TOML parse, unknown-policy rejection, env overrides and `api_key_env` precedence, XDG/`HOME` path derivation, explicit-vs-default missing file, starter config parses and matches defaults, refuses to overwrite, `auto_prune` default, `~` expansion, redaction of `api_key` and `web.auth_token` (the starter token itself is checked by the CLI integration tests) |
+| Session store | `session.rs` (31) | JSONL round-trip, truncated tail (load and repair), rename/delete/export (JSON, Markdown), id and title validation, prune candidates (age/count), `auto_prune` outcomes incl. the 10 boundary and protected session, memory sidecar validation, size limit, per-session scoping, `0600` modes, lock exclusion (second holder refused, holder pid named, released on drop, per-session), the wait deadline, and the lock file going with the session |
 | Tools | `tools.rs` (22), `netguard.rs` (5), `html.rs` (5) | dispatch/policy (deny, ask, unknown, bad JSON), confinement (`..`, absolute, symlink, dangling symlink), `read_file` bounds, shell output cap, timeout, grandchild kill, SIGKILL escalation, allowlist; fetch scheme checks, SSRF rejection, no-redirect, HTML conversion, raw, non-HTML; pure IP classification; HTML-to-text |
 | Streaming | `stream.rs` (7) | SSE parser edge cases, accumulator (tool-call assembly, usage-only chunks, errors) |
 | Provider | `provider.rs` (18) | local mock HTTP and SSE servers: bearer header, error mapping, incremental delivery (gated by a `Notify`), tool-call assembly, cut stream, JSON fallback, retry/backoff/`Retry-After`, no retry on 4xx or network error |
 | Context | `context.rs` (12) | token estimate, trimming plan (oldest whole turns, latest turn and tool-call pairing kept, tool specs counted), summary request building and caps, summary cleaning (the exact note wording is asserted in the runtime tests) |
-| Runtime | `runtime.rs` (22) | scripted provider: tool loop, policy gating, trimming, summarisation (one request per run, failure fallback), memory reuse/save/invalid/corrupt/save-failed/per-session, per-session serialisation, dangling-call repair, max iterations, invalid id |
+| Runtime | `runtime.rs` (25) | scripted provider: tool loop, policy gating, trimming, summarisation (one request per run, failure fallback), memory reuse/save/invalid/corrupt/save-failed/per-session, per-session serialisation, dangling-call repair, max iterations, invalid id; cancellation: mid-request stop with the prompt kept and no reply written, an already-cancelled token writing nothing, and a cancelled tool call repaired on the next run |
+| Cancel | `cancel.rs` (4) | starts unset and latches, clones share one flag, `cancelled()` wakes a waiter and returns at once when already set |
 | Token | `token.rs` (2) | random hex and constant-time compare |
 | CLI units | `markdown.rs` (10), `ui.rs` (13), `repl.rs` (4), `main.rs` (3) | markdown rendering rules, event printing and `sanitize`, history round-trip/cap/unreadable file; in `main.rs`: the `clap` definition is valid, global/`run` flag parsing, auto-prune report wording |
-| CLI binary | `agent-cli/tests/cli.rs` (18) | `config init` (token, `0600`, never printed, `--force`), `run` without provider, incremental streaming output, piped output has no ANSI, `sessions` list/show/rename/delete/export/prune (`--force` boundary), `show` memory section, REPL without a TTY and on EOF (no history file), auto-prune cases |
-| Web | `agent-web/src/{app,main}.rs` (25) | login/401/cookie flags, logout, login store cap, Host and Origin checks, hardening headers, `/healthz`, index rendering/escaping, session endpoints and bad ids, chat validation (400/503), 429 concurrency cap, SSE event sequence and per-chunk `delta`, `context_trimmed`, approvals (approve, deny, timeout, disconnect cleanup), loopback bind rule, token-length rule |
+| CLI binary | `agent-cli/tests/cli.rs` (20) | `config init` (token, `0600`, never printed, `--force`), `run` without provider, incremental streaming output, piped output has no ANSI, `sessions` list/show/rename/delete/export/prune (`--force` boundary), `show` memory section, REPL without a TTY and on EOF (no history file), auto-prune cases, a second process refused while one holds the session (naming the holder pid) and the lock freed by killing it, SIGINT cancelling a run in-flight (exit 130, `[cancelled]`, prompt kept) |
+| Web | `agent-web/src/{app,main}.rs` (28) | login/401/cookie flags, logout, login store cap, Host and Origin checks, hardening headers, `/healthz`, index rendering/escaping, session endpoints and bad ids, chat validation (400/503), 429 concurrency cap, SSE event sequence and per-chunk `delta`, `context_trimmed`, approvals (approve, deny, timeout, disconnect cleanup), `POST /api/runs/:id/cancel` (stops an in-flight run, `cancelled` + `done`, provider future dropped, run then 404s; 400/404 for bad and unknown ids), a closed connection cancelling the run, loopback bind rule, token-length rule |
 
 Not covered by any test: markdown on a real terminal, `confine` TOCTOU, proxy/SSRF
-interplay, non-Unix targets, login brute-force, a web run continuing after a client
-disconnect (other than during a pending approval), the interactive `rustyline` path
-(only its history file handling), and a real provider (all provider tests use local mock
-servers).
+interplay, non-Unix targets, login brute-force, the interactive `rustyline` path (only
+its history file handling), a provider that ignores the dropped connection, and a real
+provider (all provider tests use local mock servers). The browser side of the Stop button
+and the lock's behaviour across *unrelated* hosts are checked by hand, not by CI.
 
 ## Dependencies
 
