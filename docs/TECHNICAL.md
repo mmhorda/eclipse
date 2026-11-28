@@ -17,6 +17,7 @@ not be verified are marked **(unverified)** and collected under
 - [Usage, timing and what the CLI shows](#usage-timing-and-what-the-cli-shows)
 - [Plugins](#plugins)
 - [Profiles](#profiles)
+- [Skills: parsing, discovery and the index](#skills-parsing-discovery-and-the-index)
 - [Security model](#security-model)
 - [Web dashboard internals](#web-dashboard-internals)
 - [Limitations](#limitations)
@@ -66,6 +67,7 @@ checked in CI), licence `Apache-2.0`.
 | `context_files` | The layered context: discovery of `AGENT.md` (workspace up to the repository root, never above `$HOME`), reading `USER.md` / `MEMORY.md`, per-file truncation and the total budget's drop order, and assembly into the labelled system prompt. Pure apart from reading. |
 | `memory` | `MEMORY.md` itself: `§`-separated entries, the character budget, an advisory `flock` and an atomic replace, and the `Outcome` a mutation reports. |
 | `tools_memory` | The `memory` tool over that file: `add` / `patch` / `remove` / `list`, `allow` by default because it writes the agent's own file. |
+| `skills` | Skills as files: the hand-written `SKILL.md` frontmatter parser, discovery across the four roots with shadowing by name, the prompt index under its budget, linked-file listing and `resolve_inside` (the one path-confinement rule for a skill's directory). Read-only; it knows nothing about tools or the prompt. |
 | `session` | `SessionStore`: JSONL transcripts, title/memory/lock sidecars, the `SessionLock` guard, listing, delete, export, retention/prune/auto-prune, crash repair. |
 | `token` | `random_hex` / `generate` (OS CSPRNG via `getrandom`) and `constant_time_eq`; used for the dashboard token, login ids and approval ids. |
 | `error` | The single `Error` enum (`Config`, `Io`, `Parse`, `Provider`, `Session`, `MaxIterations`, `Cancelled`, `Stopped`) and `Result` alias (`thiserror`), plus the provider failure taxonomy: `ProviderFailure`, its `kind()` / `is_retryable()` / `status()` / `body()` / `request_id()` and `HttpFailure` with the body, request id, `Retry-After` and a hint worth acting on. |
@@ -335,6 +337,63 @@ sees half a file, two writers serialise, and a crash leaves either the old file 
 Refusing past the budget returns the current entries, so the caller can prune instead of
 guessing. `memory` is registered `allow`: it writes the agent's state, not the user's data, and
 every change is reported in the transcript.
+
+## Skills: parsing, discovery and the index
+
+`skills.rs` is read-only and has three jobs: turn a `SKILL.md` into a `Skill`, turn a list of
+directories into a `Report`, and turn a report into the text the prompt carries.
+
+**The parser is hand-written.** The workspace has no YAML crate in its offline registry cache
+and takes no new dependencies for roughly a dozen keys. It reads the subset real skills use —
+plain and quoted scalars (`"…"` with escapes, `'…'` with `''`), flow sequences (`[a, "b, c"]`),
+block sequences (`- a` lines), block scalars (`|`, `>`, with chomping markers), trailing
+` # comments`, empty values, CRLF and a byte-order mark — and **skips everything else**. A key
+Eclipse does not read is never parsed, so a nested block such as Hermes' `metadata.hermes`
+(whose `tags` are *not* the skill's own `tags`) cannot fail a skill, and neither can a
+malformed value under a key nobody asked about. A malformed value under a key it *does* read
+(an unclosed quote on `description`) is an error naming the line.
+
+**Errors are values.** `parse` returns the reason as a sentence, and `discover` keeps a skill
+that fails in the `Report` with that reason: missing `name` (including a file with no
+frontmatter), an unterminated fence, an empty body, bytes that are not UTF-8, a `SKILL.md` that
+is a directory or not a regular file, an unreadable file. A broken skill is listed by
+`skills list`, named by `skills validate` (exit status 1), and left out of the prompt index with
+a note. A missing `description` is *not* an error: Hermes skills have been written without
+one, and the index then shows the name alone.
+
+**Discovery** searches four roots in this order, and a later skill shadows an earlier one of the
+same `name`:
+
+1. `<config dir>/skills` (`shared`)
+2. `<config dir>/profiles/<p>/skills` (`profile:<p>`)
+3. `<workspace>/.eclipse/skills` (`workspace`)
+4. `skills/` inside each *loaded* plugin's directory (`plugin:<name>`), in plugin load order
+
+A root is walked for directories that hold a `SKILL.md`; a directory without one is treated as
+a category folder and searched up to `MAX_DEPTH = 3` levels, because Hermes groups skills as
+`skills/<category>/<skill>/SKILL.md`. Hidden directories are skipped and symlinks to directories
+are followed, so a library kept elsewhere can be linked in. A missing root is normal; one that
+exists and cannot be read is reported in `Report::problems`. The winner of a clash carries the
+path and source of every skill it beat (`Found::shadows`), which is how the report "says which
+path won". **A broken skill never shadows**: a profile copy with an open quote leaves the shared
+copy in use and is reported beside it, because losing a working procedure to a typo is the worse
+failure.
+
+**The index** is `- name: description`, plus ` (needs tools: shell, fetch)` when `requires` is
+set, under a one-paragraph preamble that says how to load one. The budget
+(`[skills] index_budget_chars`, 0 = no cap) covers the **whole injected text, preamble
+included**. Entries are ordered by how deliberately they were put there — workspace, profile,
+plugin, shared — then by name, and what does not fit is dropped *from the end of that order*:
+the dropped set is always a suffix of a list the user can reproduce, and the note names every
+entry in it. There is no usage tracking, so "least recently used" is not an available rule; this
+one is the closest that is honest. A dropped skill still loads by name through `skill_view`.
+Nothing truncates a description or a body to make room.
+
+**`resolve_inside(dir, rel)`** is the one rule for "a path inside this skill". It refuses an
+empty path, an absolute path and any `..` by text, then canonicalises the deepest ancestor that
+exists and refuses a result outside the skill's canonical directory — so
+`references/notes -> /etc` fails even though the text looks innocent. The target need not exist,
+so the same function guards a write.
 
 ## Provider: requests, retry/backoff, SSE streaming
 
@@ -1132,6 +1191,7 @@ script CI runs. Numbers move; the shape does not. What the tests actually exerci
 | Tools | `tools.rs` (22), `netguard.rs` (5), `html.rs` (5) | dispatch/policy (deny, ask, unknown, bad JSON), confinement (`..`, absolute, symlink, dangling symlink), `read_file` bounds, shell output cap, timeout, grandchild kill, SIGKILL escalation, allowlist; fetch scheme checks, SSRF rejection, no-redirect, HTML conversion, raw, non-HTML; pure IP classification; HTML-to-text |
 | Context files | `context_files.rs` (10) | discovery from a nested directory to the repo root, the `$HOME` boundary, `.eclipse/AGENT.md`, plain-file precedence, per-layer placement and injection order, head+tail truncation with its marker, multi-byte safety, the total budget's drop order, a missing config directory |
 | Memory | `memory.rs` (9) | parse/render round trip, add/patch/remove/list outcomes, the budget refusing and handing back entries, atomic replace with no temp files left, `0600`, two writers in sequence losing nothing, a missing file, removing the last entry, multi-line entries |
+| Skills | `skills.rs` (23) | every frontmatter shape the parser accepts (plain, quoted, flow, block, comments, empty, CRLF, BOM), nested and unknown keys ignored, each reported error (missing `name`, unterminated fence, empty body, unclosed quote or bracket, a directory, invalid UTF-8) and its reason, a broken skill kept out of the index and not shadowing a working one, precedence across the four roots with the winner's path named, category folders, the index's contents and its budget (drop order, the note, no index when nothing fits), the Hermes fixture loading unmodified, linked files, and path confinement including a symlink that leaves the directory |
 | Memory tool | `tools_memory.rs` (4) | the four actions end to end, a full memory refusing with the current entries, a bad action naming the valid ones, the advertised schema |
 | Errors | `error.rs` (4) | the retry policy's status set, every variant answering `kind`/`is_retryable`/`status`/`body`/`request_id`, and the rendering worth quoting (status, body, request id, hint) |
 | Streaming | `stream.rs` (7) | SSE parser edge cases, accumulator (tool-call assembly, usage-only chunks, errors) |
@@ -1178,5 +1238,6 @@ From the workspace and crate manifests (`Cargo.lock` is committed; CI builds wit
 | dev: `tower` 0.5 (`util`) | web | `oneshot` to exercise the router in tests |
 
 Not used: no OpenSSL, no HTML-parsing crate (`html` is hand-written, std-only), no
-markdown crate (the renderer is hand-written), no JS
-build step.
+markdown crate (the renderer is hand-written), no YAML crate (the `SKILL.md` frontmatter
+parser is hand-written: the offline registry has none, and a dozen keys do not justify a new
+dependency), no JS build step.

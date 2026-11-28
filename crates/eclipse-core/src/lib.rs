@@ -16,6 +16,7 @@ pub mod plugins;
 pub mod provider;
 pub mod runtime;
 pub mod session;
+pub mod skills;
 pub mod stream;
 pub mod token;
 pub mod tools;
