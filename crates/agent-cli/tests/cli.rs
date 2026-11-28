@@ -171,3 +171,158 @@ fn run_prints_streamed_reply_incrementally() {
     assert!(status.success());
     assert_eq!(String::from_utf8_lossy(&seen), "Hello world\n");
 }
+
+fn seed_session(home: &std::path::Path, id: &str) -> std::path::PathBuf {
+    let dir = home.join(".local/state/rust-agent/sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let lines = [
+        r#"{"ts":1709210096000,"message":{"role":"user","content":"what is in a.txt?"}}"#,
+        r#"{"ts":1709210097000,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}}]}}"#,
+        r#"{"ts":1709210098000,"message":{"role":"tool","content":"hello from a.txt","tool_call_id":"c1"}}"#,
+        r#"{"ts":1709210099000,"message":{"role":"assistant","content":"It says hello."}}"#,
+    ];
+    std::fs::write(dir.join(format!("{id}.jsonl")), lines.join("\n") + "\n").unwrap();
+    dir
+}
+
+#[test]
+fn sessions_rename_changes_the_listing_and_delete_removes_it() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = seed_session(home.path(), "abc");
+    seed_session(home.path(), "keep");
+
+    let out = run(home.path(), &["sessions", "rename", "abc", "Reading files"]);
+    assert!(out.status.success(), "{out:?}");
+    let list = stdout(&run(home.path(), &["sessions", "list"]));
+    assert!(list.contains("Reading files"), "{list}");
+    assert!(
+        list.contains("what is in a.txt?"),
+        "the other session keeps its preview"
+    );
+
+    for bad in [
+        &["sessions", "rename", "abc", "   "][..],
+        &["sessions", "rename", "nope", "t"][..],
+        &["sessions", "rename", "../abc", "t"][..],
+    ] {
+        let o = run(home.path(), bad);
+        assert!(!o.status.success(), "{bad:?}");
+    }
+
+    let out = run(home.path(), &["sessions", "delete", "abc"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(!dir.join("abc.jsonl").exists() && !dir.join("abc.meta.json").exists());
+    assert!(dir.join("keep.jsonl").exists());
+    let again = run(home.path(), &["sessions", "delete", "abc"]);
+    assert!(!again.status.success());
+    assert!(String::from_utf8_lossy(&again.stderr).contains("no such session"));
+    assert!(!run(home.path(), &["sessions", "delete", "../keep"])
+        .status
+        .success());
+    assert!(dir.join("keep.jsonl").exists());
+}
+
+#[test]
+fn sessions_export_writes_full_json_and_markdown_transcripts() {
+    let home = tempfile::tempdir().unwrap();
+    seed_session(home.path(), "abc");
+    run(home.path(), &["sessions", "rename", "abc", "Reading files"]);
+    let out_dir = tempfile::tempdir().unwrap();
+
+    let json_path = out_dir.path().join("t.json");
+    let out = run(
+        home.path(),
+        &["sessions", "export", "abc", json_path.to_str().unwrap()],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&json_path).unwrap()).unwrap();
+    assert_eq!(v["title"], "Reading files");
+    let msgs = v["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 4);
+    assert_eq!(
+        msgs[1]["message"]["tool_calls"][0]["function"]["name"],
+        "read_file"
+    );
+    assert_eq!(msgs[2]["message"]["content"], "hello from a.txt");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            json_path.metadata().unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
+    let md_path = out_dir.path().join("t.md");
+    let out = run(
+        home.path(),
+        &[
+            "sessions",
+            "export",
+            "abc",
+            "--format",
+            "markdown",
+            md_path.to_str().unwrap(),
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let md = std::fs::read_to_string(&md_path).unwrap();
+    for needle in [
+        "# Reading files",
+        "what is in a.txt?",
+        "**Tool call** `read_file` (id `c1`)",
+        "\"path\": \"a.txt\"",
+        "Tool result: read_file",
+        "hello from a.txt",
+        "It says hello.",
+        "2024-02-29 12:34 UTC",
+    ] {
+        assert!(md.contains(needle), "missing {needle:?} in\n{md}");
+    }
+
+    // No silent overwrite; --force replaces; unknown ids and formats fail.
+    let args = ["sessions", "export", "abc", md_path.to_str().unwrap()];
+    let again = run(home.path(), &args);
+    assert!(!again.status.success());
+    assert!(String::from_utf8_lossy(&again.stderr).contains("--force"));
+    assert!(std::fs::read_to_string(&md_path)
+        .unwrap()
+        .contains("# Reading files"));
+    let forced = run(
+        home.path(),
+        &[
+            "sessions",
+            "export",
+            "abc",
+            "--force",
+            md_path.to_str().unwrap(),
+        ],
+    );
+    assert!(forced.status.success());
+    assert!(std::fs::read_to_string(&md_path)
+        .unwrap()
+        .trim_start()
+        .starts_with('{'));
+    let missing = out_dir.path().join("m.json");
+    assert!(!run(
+        home.path(),
+        &["sessions", "export", "nope", missing.to_str().unwrap()]
+    )
+    .status
+    .success());
+    assert!(!missing.exists(), "a failed export leaves no file");
+    assert!(!run(
+        home.path(),
+        &[
+            "sessions",
+            "export",
+            "abc",
+            "--format",
+            "xml",
+            missing.to_str().unwrap()
+        ]
+    )
+    .status
+    .success());
+}

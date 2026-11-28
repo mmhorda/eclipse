@@ -416,11 +416,7 @@ async fn index(State(st): State<Shared>) -> Html<String> {
         .unwrap_or_default()
         .into_iter()
         .map(|s| {
-            let label = if s.preview.is_empty() {
-                &s.id
-            } else {
-                &s.preview
-            };
+            let label = s.label();
             format!(
                 "<li data-id=\"{}\">{}</li>",
                 escape_html(&s.id),
@@ -455,7 +451,7 @@ async fn list_sessions(State(st): State<Shared>) -> Response {
         Ok(list) => Json(
             list.into_iter()
                 .map(|s| {
-                    json!({"id": s.id, "messages": s.messages, "updated_ms": s.updated_ms, "preview": s.preview})
+                    json!({"id": s.id, "messages": s.messages, "updated_ms": s.updated_ms, "preview": s.preview, "title": s.title})
                 })
                 .collect::<Vec<_>>(),
         )
@@ -1319,6 +1315,35 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(text(r).await.contains("base_url"));
+    }
+
+    #[tokio::test]
+    async fn renamed_sessions_show_their_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        st.store
+            .append("s1", &Message::user("first words"))
+            .unwrap();
+        st.store.rename("s1", "Trip <plan>").unwrap();
+        let app = router(st);
+        let html = text(
+            app.clone()
+                .oneshot(get_req("/", "127.0.0.1:1"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            html.contains("data-id=\"s1\">Trip &lt;plan&gt;</li>"),
+            "{html}"
+        );
+        let r = app
+            .oneshot(get_req("/api/sessions", "127.0.0.1:1"))
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
+        assert_eq!(v[0]["title"], "Trip <plan>");
+        assert_eq!(v[0]["preview"], "first words");
     }
 
     #[tokio::test]

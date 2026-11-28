@@ -23,6 +23,34 @@ pub struct SessionInfo {
     pub updated_ms: u64,
     /// First user message, truncated.
     pub preview: String,
+    /// Name set with `rename`, if any.
+    pub title: Option<String>,
+}
+
+impl SessionInfo {
+    /// What to call the session in listings: its title, else the preview, else the id.
+    pub fn label(&self) -> &str {
+        match (&self.title, self.preview.is_empty()) {
+            (Some(t), _) => t,
+            (None, false) => &self.preview,
+            (None, true) => &self.id,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportFormat {
+    Json,
+    Markdown,
+}
+
+const MAX_TITLE_CHARS: usize = 200;
+
+/// Sidecar file next to `<id>.jsonl`. Ids cannot contain '.', so it never collides with
+/// another session, and `list` only reads `.jsonl` files.
+#[derive(Serialize, Deserialize)]
+struct Meta {
+    title: String,
 }
 
 #[derive(Debug, Clone)]
@@ -71,6 +99,11 @@ impl SessionStore {
     fn path(&self, id: &str) -> Result<PathBuf> {
         validate_id(id)?;
         Ok(self.dir.join(format!("{id}.jsonl")))
+    }
+
+    fn meta_path(&self, id: &str) -> Result<PathBuf> {
+        validate_id(id)?;
+        Ok(self.dir.join(format!("{id}.meta.json")))
     }
 
     pub fn exists(&self, id: &str) -> bool {
@@ -189,6 +222,88 @@ impl SessionStore {
             .collect())
     }
 
+    /// The name set with `rename`, if any.
+    pub fn title(&self, id: &str) -> Result<Option<String>> {
+        let path = self.meta_path(id)?;
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Error::io(&path, e)),
+        };
+        let meta: Meta = serde_json::from_str(&text)
+            .map_err(|e| Error::Session(format!("{}: {e}", path.display())))?;
+        Ok(Some(meta.title))
+    }
+
+    /// Give an existing session a title (trimmed; 1-200 characters, no control
+    /// characters). The transcript file itself is left untouched.
+    pub fn rename(&self, id: &str, title: &str) -> Result<()> {
+        let path = self.path(id)?;
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(Error::Session("title is empty".into()));
+        }
+        if title.chars().count() > MAX_TITLE_CHARS {
+            return Err(Error::Session(format!(
+                "title is longer than {MAX_TITLE_CHARS} characters"
+            )));
+        }
+        if title.chars().any(char::is_control) {
+            return Err(Error::Session("title contains control characters".into()));
+        }
+        if !path.exists() {
+            return Err(Error::Session(format!("no such session {id:?}")));
+        }
+        let meta_path = self.meta_path(id)?;
+        let tmp = self.dir.join(format!("{id}.meta.json.tmp"));
+        let body = serde_json::to_string(&Meta {
+            title: title.to_string(),
+        })
+        .map_err(|e| Error::Session(e.to_string()))?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp).map_err(|e| Error::io(&tmp, e))?;
+        f.write_all(body.as_bytes())
+            .map_err(|e| Error::io(&tmp, e))?;
+        drop(f);
+        std::fs::rename(&tmp, &meta_path).map_err(|e| Error::io(&meta_path, e))
+    }
+
+    /// Remove a session's transcript and title. Errors if it does not exist.
+    pub fn delete(&self, id: &str) -> Result<()> {
+        let path = self.path(id)?;
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(Error::Session(format!("no such session {id:?}")))
+            }
+            Err(e) => return Err(Error::io(&path, e)),
+        }
+        let meta = self.meta_path(id)?;
+        match std::fs::remove_file(&meta) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(Error::io(&meta, e)),
+        }
+    }
+
+    /// The full stored transcript: every request/response turn and tool call, in order.
+    /// The system prompt is not stored in sessions, so it is not included. A truncated
+    /// trailing line is skipped with a warning on stderr, as when loading.
+    pub fn export(&self, id: &str, format: ExportFormat) -> Result<String> {
+        let records = self.load_records(id)?;
+        let title = self.title(id).ok().flatten();
+        match format {
+            ExportFormat::Json => export_json(id, title, &records),
+            ExportFormat::Markdown => Ok(export_markdown(id, title.as_deref(), &records)),
+        }
+    }
+
     /// Sessions sorted newest first. Unreadable files are skipped.
     pub fn list(&self) -> Result<Vec<SessionInfo>> {
         let rd = match std::fs::read_dir(&self.dir) {
@@ -218,6 +333,7 @@ impl SessionStore {
                 })
                 .unwrap_or_default();
             out.push(SessionInfo {
+                title: self.title(id).ok().flatten(),
                 id: id.to_string(),
                 messages: records.len(),
                 updated_ms: records.last().map(|r| r.ts).unwrap_or(0),
@@ -227,6 +343,131 @@ impl SessionStore {
         out.sort_by(|a, b| b.updated_ms.cmp(&a.updated_ms).then(b.id.cmp(&a.id)));
         Ok(out)
     }
+}
+
+fn export_json(id: &str, title: Option<String>, records: &[Record]) -> Result<String> {
+    let doc = serde_json::json!({
+        "format": "rust-agent-session/1",
+        "id": id,
+        "title": title,
+        "messages": records,
+    });
+    let mut out = serde_json::to_string_pretty(&doc).map_err(|e| Error::Session(e.to_string()))?;
+    out.push('\n');
+    Ok(out)
+}
+
+/// Fence long enough that nothing inside `text` can close it early.
+fn fenced(info: &str, text: &str) -> String {
+    let (mut run, mut longest) = (0usize, 0usize);
+    for c in text.chars() {
+        run = if c == '`' { run + 1 } else { 0 };
+        longest = longest.max(run);
+    }
+    let fence = "`".repeat((longest + 1).max(3));
+    let nl = if text.ends_with('\n') { "" } else { "\n" };
+    format!("{fence}{info}\n{text}{nl}{fence}\n")
+}
+
+fn export_markdown(id: &str, title: Option<&str>, records: &[Record]) -> String {
+    use std::collections::HashMap;
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let _ = writeln!(out, "# {}\n", title.unwrap_or(id).replace('\n', " "));
+    let _ = writeln!(out, "- Session: `{id}`");
+    let _ = writeln!(out, "- Messages: {}", records.len());
+    if let Some(first) = records.first() {
+        let _ = writeln!(out, "- Started: {} UTC", format_utc(first.ts));
+    }
+    out.push_str(
+        "\n_The system prompt is not stored in sessions, so it is not part of this transcript._\n",
+    );
+
+    let mut tool_names: HashMap<&str, &str> = HashMap::new();
+    for r in records {
+        for c in &r.message.tool_calls {
+            tool_names.insert(&c.id, &c.function.name);
+        }
+    }
+    let mut answered: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    for r in records {
+        if let Some(id) = r.message.tool_call_id.as_deref() {
+            answered.insert(id);
+        }
+    }
+
+    for (i, r) in records.iter().enumerate() {
+        let m = &r.message;
+        let who = match m.role {
+            Role::System => "System".to_string(),
+            Role::User => "User".to_string(),
+            Role::Assistant => "Assistant".to_string(),
+            Role::Tool => {
+                let name = m
+                    .tool_call_id
+                    .as_deref()
+                    .and_then(|c| tool_names.get(c).copied())
+                    .unwrap_or("unknown tool");
+                format!("Tool result: {name}")
+            }
+        };
+        let _ = writeln!(out, "\n## {}. {who} ({} UTC)\n", i + 1, format_utc(r.ts));
+        match (m.role, m.content.as_deref()) {
+            (Role::Tool, content) => {
+                out.push_str(&fenced("", content.unwrap_or("")));
+            }
+            (_, Some(text)) if !text.is_empty() => {
+                out.push_str(text);
+                out.push('\n');
+            }
+            _ => {}
+        }
+        for c in &m.tool_calls {
+            let args = &c.function.arguments;
+            let _ = writeln!(
+                out,
+                "\n**Tool call** `{}` (id `{}`){}\n",
+                c.function.name.replace('`', "'"),
+                c.id.replace('`', "'"),
+                if answered.contains(c.id.as_str()) {
+                    ""
+                } else {
+                    " - no result recorded"
+                }
+            );
+            match serde_json::from_str::<serde_json::Value>(args) {
+                Ok(v) => out.push_str(&fenced(
+                    "json",
+                    &serde_json::to_string_pretty(&v).unwrap_or_else(|_| args.clone()),
+                )),
+                Err(_) => out.push_str(&fenced("", args)),
+            }
+        }
+    }
+    out
+}
+
+/// Format unix milliseconds as `YYYY-MM-DD HH:MM` (UTC).
+pub fn format_utc(ms: u64) -> String {
+    let secs = ms / 1000;
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    // Howard Hinnant's civil-from-days algorithm.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!(
+        "{y:04}-{m:02}-{d:02} {:02}:{:02}",
+        rem / 3600,
+        rem % 3600 / 60
+    )
 }
 
 #[cfg(test)]
@@ -381,5 +622,167 @@ mod tests {
     fn new_ids_are_unique() {
         let store = SessionStore::new("/nonexistent");
         assert_ne!(store.new_id(), store.new_id());
+    }
+
+    fn call(id: &str, name: &str, args: &str) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: name.into(),
+                arguments: args.into(),
+            },
+        }
+    }
+
+    fn transcript(store: &SessionStore, id: &str) {
+        for m in [
+            Message::user("list the files"),
+            Message::assistant_tool_calls(
+                Some("looking".into()),
+                vec![
+                    call("c1", "shell", "{\"cmd\":\"ls\"}"),
+                    call("c2", "never_ran", "not json"),
+                ],
+            ),
+            Message::tool_result("c1", "a.txt\n```\nb.txt"),
+            Message::assistant("two files"),
+        ] {
+            store.append(id, &m).unwrap();
+        }
+    }
+
+    #[test]
+    fn utc_formatting() {
+        assert_eq!(format_utc(0), "1970-01-01 00:00");
+        assert_eq!(format_utc(1_709_210_096_000), "2024-02-29 12:34");
+    }
+
+    #[test]
+    fn rename_sets_title_without_touching_the_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        store.append("s1", &Message::user("hello")).unwrap();
+        let before = std::fs::read(dir.path().join("s1.jsonl")).unwrap();
+        assert_eq!(store.title("s1").unwrap(), None);
+        store.rename("s1", "  Trip planning  ").unwrap();
+        store.rename("s1", "Trip planning 2").unwrap();
+        assert_eq!(
+            store.title("s1").unwrap().as_deref(),
+            Some("Trip planning 2")
+        );
+        assert_eq!(std::fs::read(dir.path().join("s1.jsonl")).unwrap(), before);
+        let info = &store.list().unwrap()[0];
+        assert_eq!(info.title.as_deref(), Some("Trip planning 2"));
+        assert_eq!(info.label(), "Trip planning 2");
+        assert_eq!(info.preview, "hello");
+        // Appending keeps the title.
+        store.append("s1", &Message::assistant("hi")).unwrap();
+        assert_eq!(
+            store.list().unwrap()[0].title.as_deref(),
+            Some("Trip planning 2")
+        );
+        assert_eq!(store.list().unwrap().len(), 1, "sidecar is not a session");
+    }
+
+    #[test]
+    fn rename_rejects_bad_titles_and_unknown_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        store.append("s1", &Message::user("x")).unwrap();
+        for bad in ["", "   ", "a\nb", "a\u{1b}[31m", &"x".repeat(201)] {
+            assert!(store.rename("s1", bad).is_err(), "{bad:?}");
+        }
+        assert!(store.rename("missing", "t").is_err());
+        assert!(!dir.path().join("missing.meta.json").exists());
+        assert!(store.rename("../s1", "t").is_err());
+        assert_eq!(store.title("s1").unwrap(), None);
+    }
+
+    #[test]
+    fn delete_removes_transcript_and_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        store.append("s1", &Message::user("x")).unwrap();
+        store.append("s2", &Message::user("y")).unwrap();
+        store.rename("s1", "t").unwrap();
+        store.delete("s1").unwrap();
+        assert!(!store.exists("s1"));
+        assert!(!dir.path().join("s1.meta.json").exists());
+        assert_eq!(store.list().unwrap().len(), 1);
+        assert!(store.exists("s2"));
+        assert!(store.delete("s1").is_err(), "already gone");
+        assert!(store.delete("../s2").is_err());
+        assert!(store.exists("s2"));
+        // A new session reusing the id does not inherit the old title.
+        store.append("s1", &Message::user("again")).unwrap();
+        assert_eq!(store.title("s1").unwrap(), None);
+    }
+
+    #[test]
+    fn json_export_is_the_complete_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        transcript(&store, "s1");
+        store.rename("s1", "Files").unwrap();
+        let text = store.export("s1", ExportFormat::Json).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["format"], "rust-agent-session/1");
+        assert_eq!(v["id"], "s1");
+        assert_eq!(v["title"], "Files");
+        let msgs = v["messages"].as_array().unwrap();
+        assert_eq!(msgs.len(), 4);
+        assert!(msgs.iter().all(|m| m["ts"].as_u64().is_some()));
+        assert_eq!(msgs[0]["message"]["role"], "user");
+        assert_eq!(
+            msgs[1]["message"]["tool_calls"][0]["function"]["name"],
+            "shell"
+        );
+        assert_eq!(msgs[1]["message"]["tool_calls"][1]["id"], "c2");
+        assert_eq!(msgs[2]["message"]["tool_call_id"], "c1");
+        assert_eq!(msgs[2]["message"]["content"], "a.txt\n```\nb.txt");
+        let parsed: Vec<Message> = msgs
+            .iter()
+            .map(|m| serde_json::from_value(m["message"].clone()).unwrap())
+            .collect();
+        assert_eq!(parsed, store.load("s1").unwrap());
+    }
+
+    #[test]
+    fn markdown_export_shows_turns_calls_and_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        transcript(&store, "s1");
+        let md = store.export("s1", ExportFormat::Markdown).unwrap();
+        assert!(md.starts_with("# s1\n"), "{md}");
+        assert!(md.contains("- Messages: 4"));
+        assert!(md.contains("## 1. User (") && md.contains("list the files"));
+        assert!(md.contains("## 2. Assistant (") && md.contains("looking"));
+        assert!(md.contains("**Tool call** `shell` (id `c1`)\n"));
+        assert!(md.contains("\"cmd\": \"ls\""));
+        assert!(md.contains("## 3. Tool result: shell ("));
+        assert!(md.contains("**Tool call** `never_ran` (id `c2`) - no result recorded"));
+        assert!(md.contains("not json"));
+        assert!(md.contains("## 4. Assistant (") && md.contains("two files"));
+        // The result contains a ``` line, so its fence must be longer.
+        assert!(md.contains("````\na.txt\n```\nb.txt\n````"), "{md}");
+        assert!(md.contains("system prompt is not stored"));
+    }
+
+    #[test]
+    fn markdown_export_uses_the_title_and_survives_a_truncated_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        store.append("s1", &Message::user("kept")).unwrap();
+        store.rename("s1", "My chat").unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(dir.path().join("s1.jsonl"))
+            .unwrap();
+        f.write_all(b"{\"ts\":1,\"mess").unwrap();
+        let md = store.export("s1", ExportFormat::Markdown).unwrap();
+        assert!(md.starts_with("# My chat\n") && md.contains("kept"));
+        assert!(md.contains("- Messages: 1"));
+        assert!(store.export("nope", ExportFormat::Json).is_err());
     }
 }

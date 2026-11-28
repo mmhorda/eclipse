@@ -3,7 +3,7 @@ mod ui;
 use agent_core::config::{self, process_env, Config};
 use agent_core::message::Role;
 use agent_core::runtime::{Agent, AgentEvent};
-use agent_core::session::SessionStore;
+use agent_core::session::{ExportFormat, SessionStore};
 use agent_core::tools::{AllowAll, Approver};
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
@@ -72,6 +72,55 @@ enum SessionsCmd {
     List,
     /// Print a session transcript
     Show { id: String },
+    /// Delete a session (its transcript and title)
+    Delete { id: String },
+    /// Give a session a title, shown by `sessions list` and the dashboard
+    Rename { id: String, title: String },
+    /// Write the full transcript (turns and tool calls) to a file
+    Export {
+        id: String,
+        /// Output format
+        #[arg(long, value_enum, default_value_t = ExportKind::Json)]
+        format: ExportKind,
+        /// Overwrite the file if it exists
+        #[arg(long)]
+        force: bool,
+        /// Destination file
+        path: PathBuf,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum ExportKind {
+    Json,
+    Markdown,
+}
+
+/// Write an export owner-only (it may contain tool output and file contents).
+fn write_export(path: &std::path::Path, text: &str, force: bool) -> Result<()> {
+    let mut opts = std::fs::OpenOptions::new();
+    if force {
+        opts.write(true).create(true).truncate(true);
+    } else {
+        opts.write(true).create_new(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::AlreadyExists {
+            anyhow::anyhow!(
+                "{} already exists (use --force to overwrite)",
+                path.display()
+            )
+        } else {
+            anyhow::Error::new(e).context(format!("cannot write {}", path.display()))
+        }
+    })?;
+    f.write_all(text.as_bytes())
+        .with_context(|| format!("cannot write {}", path.display()))
 }
 
 /// Asks on the terminal before running a gated tool.
@@ -216,9 +265,31 @@ async fn real_main() -> Result<()> {
                             style.cyan(&s.id),
                             style.dim(&format_utc(s.updated_ms)),
                             s.messages,
-                            s.preview
+                            sanitize(s.label(), false)
                         );
                     }
+                }
+                SessionsCmd::Delete { id } => {
+                    store.delete(id)?;
+                    println!("{} session {id}", style.green("deleted"));
+                }
+                SessionsCmd::Rename { id, title } => {
+                    store.rename(id, title)?;
+                    println!("{} session {id}", style.green("renamed"));
+                }
+                SessionsCmd::Export {
+                    id,
+                    format,
+                    force,
+                    path,
+                } => {
+                    let kind = match format {
+                        ExportKind::Json => ExportFormat::Json,
+                        ExportKind::Markdown => ExportFormat::Markdown,
+                    };
+                    let text = store.export(id, kind)?;
+                    write_export(path, &text, *force)?;
+                    println!("{} {}", style.green("exported to"), path.display());
                 }
                 SessionsCmd::Show { id } => {
                     for m in store.load(id)? {
