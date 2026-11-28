@@ -118,6 +118,19 @@ impl EventPrinter {
                     style.dim(&format!("→ {name}({})", clip(arguments, 100)))
                 );
             }
+            AgentEvent::ContextTrimmed { turns, messages } => {
+                if state.line_open {
+                    let _ = writeln!(out);
+                }
+                *state = PrintState::default();
+                let _ = writeln!(
+                    err,
+                    "{}",
+                    style.dim(&format!(
+                        "[context: {turns} older turn(s), {messages} message(s) not sent to fit provider.context_budget_tokens]"
+                    ))
+                );
+            }
             AgentEvent::ToolResult {
                 output, is_error, ..
             } => {
@@ -223,6 +236,19 @@ mod tests {
         ]);
         assert_eq!(out, "let me look\ndone\n");
         assert!(err.contains("→ read_file({})"));
+    }
+
+    #[test]
+    fn context_trimming_is_reported_on_stderr() {
+        let (out, err) = render(&[AgentEvent::ContextTrimmed {
+            turns: 3,
+            messages: 12,
+        }]);
+        assert_eq!(out, "");
+        assert!(
+            err.contains("3 older turn(s)") && err.contains("12 message(s)"),
+            "{err}"
+        );
     }
 
     #[test]

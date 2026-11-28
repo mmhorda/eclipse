@@ -26,6 +26,12 @@ pub enum AgentEvent {
     Delta(String),
     /// Complete assistant text for this turn (always sent, streamed or not).
     Message(String),
+    /// Older turns were left out of the request to respect
+    /// `provider.context_budget_tokens`. Sent when the amount changes, not on every call.
+    ContextTrimmed {
+        turns: usize,
+        messages: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -40,6 +46,7 @@ pub struct Agent {
     store: SessionStore,
     system_prompt: String,
     max_iterations: usize,
+    context_budget_tokens: usize,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -57,8 +64,16 @@ impl Agent {
             store,
             system_prompt,
             max_iterations: max_iterations.max(1),
+            context_budget_tokens: 0,
             locks: Mutex::default(),
         }
+    }
+
+    /// Bound each request to roughly this many estimated tokens (0 = no limit); see
+    /// [`crate::context`].
+    pub fn with_context_budget(mut self, tokens: usize) -> Self {
+        self.context_budget_tokens = tokens;
+        self
     }
 
     pub fn from_config(cfg: &Config) -> Result<Self> {
@@ -76,7 +91,8 @@ impl Agent {
             store,
             cfg.agent.system_prompt.clone(),
             cfg.agent.max_iterations,
-        ))
+        )
+        .with_context_budget(cfg.provider.context_budget_tokens))
     }
 
     pub fn store(&self) -> &SessionStore {
@@ -146,10 +162,27 @@ impl Agent {
         history.push(user);
 
         let specs = self.tools.specs();
+        let spec_tokens = if self.context_budget_tokens == 0 {
+            0
+        } else {
+            crate::context::estimate_text_tokens(&serde_json::to_string(&specs).unwrap_or_default())
+        };
+        let system = Message::system(&self.system_prompt);
+        let mut last_trimmed = crate::context::Trimmed::default();
         for _ in 0..self.max_iterations {
-            let mut messages = Vec::with_capacity(history.len() + 1);
-            messages.push(Message::system(&self.system_prompt));
-            messages.extend(history.iter().cloned());
+            let (messages, trimmed) = crate::context::trim_to_budget(
+                &system,
+                &history,
+                self.context_budget_tokens,
+                spec_tokens,
+            );
+            if trimmed != last_trimmed && trimmed.turns > 0 {
+                on_event(AgentEvent::ContextTrimmed {
+                    turns: trimmed.turns,
+                    messages: trimmed.messages,
+                });
+            }
+            last_trimmed = trimmed;
 
             let on_delta = |text: &str| on_event(AgentEvent::Delta(text.to_string()));
             let reply = self
@@ -388,6 +421,69 @@ mod tests {
         let second = &p.seen.lock().unwrap()[1];
         assert_eq!(second.len(), 4); // system, q1, a1, q2
         assert_eq!(a.store().load(&r1.session_id).unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn context_budget_trims_old_turns_but_not_the_stored_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let pad = "y".repeat(400);
+        let replies = (0..4)
+            .map(|i| Message::assistant(format!("a{i}")))
+            .collect();
+        let p = Scripted::new(replies);
+        let a = agent(p.clone(), dir.path(), 5).with_context_budget(250);
+        let events = Mutex::new(Vec::new());
+        let mut sid = None;
+        for i in 0..4 {
+            let r = a
+                .run(sid.as_deref(), &format!("q{i} {pad}"), &DenyAll, &|e| {
+                    events.lock().unwrap().push(e)
+                })
+                .await
+                .unwrap();
+            sid = Some(r.session_id);
+        }
+        let seen = p.seen.lock().unwrap();
+        let last = seen.last().unwrap();
+        assert_eq!(last[0].role, Role::System);
+        let sys = last[0].content.as_deref().unwrap();
+        assert!(sys.starts_with("sys") && sys.contains("[trimmed "), "{sys}");
+        assert_eq!(last.last().unwrap().role, Role::User);
+        assert!(last
+            .last()
+            .unwrap()
+            .content
+            .as_deref()
+            .unwrap()
+            .starts_with("q3"));
+        assert!(
+            last.len() < 1 + 7,
+            "older turns were dropped: {}",
+            last.len()
+        );
+        // The first request had nothing to trim.
+        assert!(!seen[0][0].content.as_deref().unwrap().contains("[trimmed"));
+        assert!(events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|e| matches!(e, AgentEvent::ContextTrimmed { turns, .. } if *turns > 0)));
+        assert_eq!(a.store().load(sid.as_deref().unwrap()).unwrap().len(), 8);
+    }
+
+    #[tokio::test]
+    async fn no_budget_means_the_whole_history_is_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let pad = "y".repeat(400);
+        let p = Scripted::new(vec![Message::assistant("a"), Message::assistant("b")]);
+        let a = agent(p.clone(), dir.path(), 5);
+        let r = a.run(None, &pad, &DenyAll, &|_| {}).await.unwrap();
+        a.run(Some(&r.session_id), "again", &DenyAll, &|_| {})
+            .await
+            .unwrap();
+        let seen = p.seen.lock().unwrap();
+        assert_eq!(seen[1].len(), 4);
+        assert!(!seen[1][0].content.as_deref().unwrap().contains("[trimmed"));
     }
 
     #[tokio::test]

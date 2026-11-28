@@ -164,6 +164,7 @@
         log.scrollTop = log.scrollHeight;
         break;
       case 'tool_call': live = null; add('tool', '→ ' + data.name + '(' + data.arguments + ')'); break;
+      case 'context_trimmed': add('tool', '[context: ' + data.turns + ' older turn(s) not sent to fit the context budget]'); break;
       case 'tool_result': add(data.is_error ? 'error' : 'tool', '  ' + data.output); break;
       case 'message':
         // The final text is authoritative; it replaces whatever was streamed.

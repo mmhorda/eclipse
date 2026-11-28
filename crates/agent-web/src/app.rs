@@ -609,6 +609,10 @@ async fn chat(
             ),
             Out::Event(AgentEvent::Delta(text)) => sse("delta", json!({"text": text})),
             Out::Event(AgentEvent::Message(text)) => sse("message", json!({"text": text})),
+            Out::Event(AgentEvent::ContextTrimmed { turns, messages }) => sse(
+                "context_trimmed",
+                json!({"turns": turns, "messages": messages}),
+            ),
             Out::ApprovalRequest {
                 id,
                 tool,
