@@ -8,7 +8,7 @@ milestone below carries the design decisions already made so they are not re-lit
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
 - **Status:** 0.1.0, alpha. Core loop, CLI, dashboard, sessions, streaming, cancellation,
   approvals, plugins, profiles, provider wire profiles all work and are tested.
-  338 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
+  364 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (public, Apache-2.0).
 - **Read next:** [docs/USER.md](USER.md) for how it behaves today,
   [docs/TECHNICAL.md](TECHNICAL.md) for how it is built, [docs/RIG-STUDY.md](RIG-STUDY.md)
@@ -18,12 +18,12 @@ milestone below carries the design decisions already made so they are not re-lit
 
 **Shipped recently** (so nobody re-opens it): the startup panel and per-request readout
 (`7011ca5`), the full-screen TUI (`a8eae92`), sessions in SQLite with search (`bf8691a`),
-and M1's first slice — `.env`, `${VAR}`, precedence, redaction (`601c048`). Details in
-`CHANGELOG.md`.
+M1 in full — `.env`, `${VAR}`, precedence, redaction, `[cli]`, `[web]` — and M9's hook
+surface (`975318d`). Details in `CHANGELOG.md`.
 
 | # | Milestone | Why it is here | Size |
 |---|---|---|---|
-| **M1** | `.env` + per-surface, per-profile config | **in progress — see "Now" below** | M |
+| **M1** | `.env` + per-surface, per-profile config | **done**, except `[user]` — that lands with M2, whose file it points at | M |
 | M2 | Context files: `AGENT.md`, `USER.md`, `MEMORY.md` | the agent needs a persona, a user model and a memory before skills make sense | L |
 | M3 | Tools schema, one source of truth | plugins, skills and docs all describe tools; needs one schema | M |
 | M4 | Skills (`SKILL.md`) | the big capability multiplier, and the reason for M2's memory | L |
@@ -38,7 +38,7 @@ product around it). Order matters: M9 is the extension point every later milesto
 
 | # | Milestone | Why it is here | Size |
 |---|---|---|---|
-| **M9** | Hook surface + per-turn request patch | one in-process event enum replaces hardcoded policy in `runtime.rs`; everything below becomes a hook | L |
+| **M9** | Hook surface + per-turn request patch | **done** (`975318d`) — surface in, no hooks shipped on purpose; M9b leftovers are listed under the section | L |
 | **M11** | Per-run budget + tool concurrency | `max_iterations` is set once for every run in `[agent]`; tools dispatch one at a time | S–M |
 | **M10** | Provider options + error taxonomy | a dropped connection or a cut stream loses the turn; options are three fields and a JSON escape hatch | M |
 | **M12** | Model routes, fallback, subagents | local-first/degrade-on-failure cannot be written down today; this is Max's real runtime shape | M |
@@ -51,9 +51,28 @@ Recommended order is the table order. M10 can swap with M11 if a provider is fla
 M1 → M2 → M4 is the spine: config decides where the files live, M2 defines what goes into
 the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved.
 
-## Now — M1 in progress
+## Now — M9 landed, M11 next
 
-Being built in slices, so a dead session loses minutes rather than a milestone:
+**State at `975318d`:** M1 and M9 are done. `.env`, precedence and redaction, `[cli]`,
+`[web]` and the hook surface are all in, and every one of them drives something real; 364
+tests, `fmt` + `clippy -D warnings` clean. M1's only open item is `[user]`, which waits for
+the file M2 delivers.
+
+Next, in this order:
+
+1. **M9b — make the hooks reachable.** A `[hooks]` table naming shipped hooks
+   (`redact-secrets` first). It needs a settings story before it needs code. The other two
+   M9b items are blocked, not skipped: `documents` / `history` in `RequestPatch` wait for
+   M14's trace/cassette shape, and `repair(name, args)` waits for M13's per-run hook state.
+2. **M11 — per-run budget + tool concurrency.** `max_iterations` per run
+   (`--max-iterations`, `Agent::run_with`, the dashboard POST body) and `[tools] concurrency`
+   through a `tokio::Semaphore`, with results committed in the model's order. Nothing blocks
+   it, so it is the default pick; M10 may swap forward only if a provider is flaking.
+
+### M1 slice record (closed)
+
+M1 was built in slices, so a dead session lost minutes rather than a milestone. Kept as the
+record of what each slice cost and what was reviewed — nothing in it is open:
 
 | slice | who | state |
 |---|---|---|
@@ -618,7 +637,7 @@ exactly once and is visible in the readout.
 ```sh
 cd /mnt/sandbox/projects/rust-agent
 git pull                              # repo: github.com/mmhorda/eclipse
-cargo test --workspace --offline      # 338 tests, must be green before anything else
+cargo test --workspace --offline      # 364 tests, must be green before anything else
 ./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why
 ```
 
