@@ -1232,6 +1232,7 @@ mod tests {
                 ToolOutcome {
                     output: "the secret is here".into(),
                     is_error: false,
+                    malformed: false,
                 },
             )
             .await;
@@ -1254,6 +1255,7 @@ mod tests {
                 ToolOutcome {
                     output: "unchanged".into(),
                     is_error: true,
+                    malformed: false,
                 },
             )
             .await;

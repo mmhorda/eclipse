@@ -234,6 +234,10 @@ impl fmt::Debug for ProviderConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentConfig {
+    /// Stop the run after this many consecutive tool calls that could not be used (an unknown
+    /// tool, or arguments that are not JSON). 0 disables it, which is the default: a model that
+    /// slips once should get another chance, and only a repeat is a pattern.
+    pub max_consecutive_malformed_tool_calls: usize,
     pub system_prompt: String,
     pub max_iterations: usize,
 }
@@ -246,6 +250,7 @@ impl Default for AgentConfig {
 Use tools only when they are needed, and explain briefly what you did."
                     .into(),
             max_iterations: 10,
+            max_consecutive_malformed_tool_calls: 0,
         }
     }
 }
@@ -714,6 +719,9 @@ timeout_secs = 120
 
 [agent]
 max_iterations = 10
+# Stop after this many tool calls in a row that could not be used at all (an unknown tool, or
+# arguments that are not JSON). 0 is off: one slip deserves another try, a repeat is a pattern.
+# max_consecutive_malformed_tool_calls = 3
 # system_prompt = "You are a helpful personal assistant."
 
 # Tool policies: "deny" (never), "ask" (needs approval), "allow" (no prompt).

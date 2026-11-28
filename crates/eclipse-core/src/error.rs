@@ -22,6 +22,10 @@ pub enum Error {
     MaxIterations(usize),
     #[error("cancelled")]
     Cancelled,
+    /// A hook ended the run. Distinct from cancellation because nobody pressed anything: the
+    /// reason is the point, and a caller that retries a cancelled run should not retry this.
+    #[error("stopped by a hook: {0}")]
+    Stopped(String),
 }
 
 /// A database failure is a failure to store a session — the one thing the caller was

@@ -8,6 +8,28 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Added
 
+- **A hook surface for the loop** (`eclipse-core/src/hooks.rs`): six intervention points —
+  run start, the turn's request, the model's answer, a tool about to run, a tool's result, and
+  the settled run — as one in-process `LoopHook` trait with an action enum per point, so a
+  hook that only observes implements one method and changes nothing. An agent with no hooks
+  behaves exactly as before.
+- `RequestPatch` per turn: preamble, temperature, max_tokens, `tool_choice`, an active-tools
+  allow-list and arbitrary provider params. Not sticky by design — the event fires every turn —
+  and two allow-lists intersect rather than union, so a later hook cannot re-enable what an
+  earlier one forbade.
+- A turn can be repeated or retried with feedback (`RetryWithFeedback`), and a discarded answer
+  is never stored, so a retried session reads as if the retry were the first attempt.
+- A tool result can be rewritten before the model reads it — redaction and repair are the same
+  mechanism.
+- Stops are their own error (`Error::Stopped(reason)`), not cancellations: nobody pressed
+  anything, and a caller that retries a cancelled run should not retry a stop.
+- `[agent] max_consecutive_malformed_tool_calls` (default off) fails a run whose model keeps
+  emitting calls that cannot be used at all, instead of spinning to the iteration cap.
+- `ChatProvider::chat_stream_patched` applies a patch to the request body; a provider that
+  cannot express one refuses it rather than silently dropping it.
+
+### Added
+
 - **`.env` for secrets, `${VAR}` in the config.** `config init` now writes a `.env` beside
   the config (`0600`) holding a generated dashboard token, and the config refers to it as
   `auth_token = "${ECLIPSE_WEB_AUTH_TOKEN}"`; `provider.api_key = "${OPENAI_API_KEY}"` works

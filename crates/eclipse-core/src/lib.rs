@@ -5,6 +5,7 @@ pub mod config;
 pub mod context;
 pub mod dotenv;
 pub mod error;
+pub mod hooks;
 pub mod html;
 pub mod interpolate;
 pub mod message;

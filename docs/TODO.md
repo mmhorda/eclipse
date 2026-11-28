@@ -412,6 +412,30 @@ Done when: a hook can rewrite a tool result before the model sees it, patch the 
 covered by a test named as a sentence, and `runtime.rs`'s own policy code reduced to the
 hooks it ships with.
 
+**State.** The surface is in: `hooks.rs` (trait, six points, action enums, `RequestPatch`,
+ordered composition) and the loop wired to all six, with `Error::Stopped` for a hook's stop
+and `chat_stream_patched` on the provider trait. The four done-when behaviours each have a
+test named as the sentence they prove, plus one for ordering-and-chaining, one proving an
+agent with no hooks is unchanged, one for the malformed-call guard, and one proving a
+provider without patch support refuses rather than drops.
+
+On "policy reduced to the hooks it ships with": the loop **ships no hooks**, on purpose.
+What is left in `runtime.rs` — cancellation, the iteration cap, dangling-call repair, the
+malformed-call guard — is guarantee, not policy, and a hook must not be able to break it.
+Everything the study listed as extensible is now reachable from outside; nothing that keeps
+the loop honest is.
+
+Left for M9b, and deliberately not faked:
+- **Reachability.** No `[hooks]` config and no CLI surface yet, so the only users are
+  embedders (the dashboard, tests). A `[hooks]` table naming shipped hooks — redact-secrets
+  is the obvious first one — is the next step, and it needs a settings story first.
+- **`documents` / `history` in `RequestPatch`.** Both interact with context trimming and
+  summarisation; designing them before M14's trace/cassette work would guess at the wrong
+  shape.
+- **`repair(name, args)` on a malformed call.** `max_consecutive_malformed_tool_calls` fails
+  loudly, which was the safety half. Letting a hook rewrite a broken call needs per-run hook
+  state, which arrives with M13's durable runs rather than as a bolt-on.
+
 ## M10 — Provider options and an error taxonomy
 
 **Today:** `Error::Provider(String)` — the status, the body and the request id are formatted

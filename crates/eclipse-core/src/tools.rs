@@ -77,6 +77,10 @@ pub struct ToolSpecFunction {
 pub struct ToolOutcome {
     pub output: String,
     pub is_error: bool,
+    /// The call could not even be attempted: an unknown tool, or arguments that are not JSON.
+    /// The model still reads `output`, and the loop counts these to spot a model that is
+    /// looping rather than working.
+    pub malformed: bool,
 }
 
 impl ToolOutcome {
@@ -84,12 +88,22 @@ impl ToolOutcome {
         Self {
             output,
             is_error: false,
+            malformed: false,
         }
     }
     fn err(output: impl Into<String>) -> Self {
         Self {
             output: output.into(),
             is_error: true,
+            malformed: false,
+        }
+    }
+    /// A call that could not be attempted at all, as opposed to one that ran and failed.
+    fn unusable(output: impl Into<String>) -> Self {
+        Self {
+            output: output.into(),
+            is_error: true,
+            malformed: true,
         }
     }
 }
@@ -200,14 +214,16 @@ impl ToolRegistry {
         approver: &dyn Approver,
     ) -> ToolOutcome {
         let Some(entry) = self.tools.get(name) else {
-            return ToolOutcome::err(format!("unknown tool `{name}`"));
+            return ToolOutcome::unusable(format!("unknown tool `{name}`"));
         };
         let args: Value = if raw_args.trim().is_empty() {
             json!({})
         } else {
             match serde_json::from_str(raw_args) {
                 Ok(v) => v,
-                Err(e) => return ToolOutcome::err(format!("arguments are not valid JSON: {e}")),
+                Err(e) => {
+                    return ToolOutcome::unusable(format!("arguments are not valid JSON: {e}"))
+                }
             }
         };
         if entry.policy == Policy::Deny {

@@ -29,6 +29,28 @@ pub trait ChatProvider: Send + Sync {
         self.chat(messages, tools).await
     }
 
+    /// One streaming turn with a request patch applied.
+    ///
+    /// The default refuses a non-empty patch instead of dropping it: a hook that set
+    /// `tool_choice` and a provider that ignored it would make the model look irrational for a
+    /// reason nothing in the transcript records.
+    async fn chat_stream_patched(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        on_delta: DeltaFn<'_>,
+        patch: &crate::hooks::RequestPatch,
+    ) -> Result<Message> {
+        if !patch.is_empty() {
+            return Err(Error::Provider(format!(
+                "this provider cannot apply a request patch ({} set); use an \
+                 OpenAI-compatible provider, or a hook that only observes",
+                patch.describe()
+            )));
+        }
+        self.chat_stream(messages, tools, on_delta).await
+    }
+
     /// What the most recent call cost, if the server said. Taken rather than borrowed so a
     /// caller cannot show the same turn twice; providers that do not measure return `None`.
     fn take_usage(&self) -> Option<TurnUsage> {
@@ -192,6 +214,18 @@ impl OpenAiProvider {
     }
 
     pub fn request_body(&self, messages: &[Message], tools: &[ToolSpec]) -> Value {
+        self.request_body_with(messages, tools, &crate::hooks::RequestPatch::default())
+    }
+
+    /// The request body with a turn's patch applied. Order matters: profile fields first, the
+    /// turn's patch last, because a patch is a decision made for this turn and the profile is a
+    /// standing one.
+    pub fn request_body_with(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        patch: &crate::hooks::RequestPatch,
+    ) -> Value {
         let mut body = json!({"model": self.model, "messages": messages});
         if self.profile.supports_tools && !tools.is_empty() {
             body["tools"] = json!(tools);
@@ -207,6 +241,24 @@ impl OpenAiProvider {
         }
         // Last, so a profile's explicit fields win over the defaults above.
         merge_json(&mut body, self.profile.body.clone());
+        // After the profile: a per-turn patch is the more specific decision.
+        if let Some(t) = patch.temperature {
+            body["temperature"] = json!(t);
+        }
+        if let (Some(max), Some(field)) = (patch.max_tokens, &self.profile.max_tokens_field) {
+            body[field] = json!(max);
+        }
+        if let Some(choice) = &patch.tool_choice {
+            // A choice needs tools to choose from; sending one without them is a 400 from most
+            // servers, so say what happened instead of shipping an invalid request.
+            if body.get("tools").is_none() {
+                body["tools"] = json!([]);
+            }
+            body["tool_choice"] = choice.to_json();
+        }
+        for (key, value) in &patch.extra_params {
+            body[key.as_str()] = value.clone();
+        }
         body
     }
 }
@@ -334,6 +386,26 @@ impl ChatProvider for OpenAiProvider {
         self.last_usage.lock().ok().and_then(|mut slot| slot.take())
     }
 
+    async fn chat_stream_patched(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        on_delta: DeltaFn<'_>,
+        patch: &crate::hooks::RequestPatch,
+    ) -> Result<Message> {
+        if !self.stream {
+            let started = std::time::Instant::now();
+            let resp = self
+                .send(&self.request_body_with(messages, tools, patch))
+                .await?;
+            let (msg, usage) =
+                Self::read_json_reply_timed(resp, started.elapsed().as_millis() as u64).await?;
+            self.record_usage(usage);
+            return Ok(msg);
+        }
+        self.stream_with(messages, tools, on_delta, patch).await
+    }
+
     async fn chat_stream(
         &self,
         messages: &[Message],
@@ -343,7 +415,26 @@ impl ChatProvider for OpenAiProvider {
         if !self.stream {
             return self.chat(messages, tools).await;
         }
-        let mut body = self.request_body(messages, tools);
+        self.stream_with(
+            messages,
+            tools,
+            on_delta,
+            &crate::hooks::RequestPatch::default(),
+        )
+        .await
+    }
+}
+
+impl OpenAiProvider {
+    /// The streaming turn with a patch applied, shared by both trait methods.
+    async fn stream_with(
+        &self,
+        messages: &[Message],
+        tools: &[ToolSpec],
+        on_delta: DeltaFn<'_>,
+        patch: &crate::hooks::RequestPatch,
+    ) -> Result<Message> {
+        let mut body = self.request_body_with(messages, tools, patch);
         body["stream"] = json!(true);
         if self.profile.stream_usage {
             body["stream_options"] = json!({"include_usage": true});
@@ -409,6 +500,40 @@ mod tests {
             retry_base_delay_ms: 20,
             ..ProviderConfig::default()
         }
+    }
+
+    /// A provider without patch support must refuse a non-empty patch: silently dropping it
+    /// makes the model look irrational for a reason nothing records.
+    #[tokio::test]
+    async fn a_provider_that_cannot_patch_says_so_instead_of_dropping_it() {
+        struct Plain;
+        #[async_trait]
+        impl ChatProvider for Plain {
+            async fn chat(&self, _m: &[Message], _t: &[ToolSpec]) -> Result<Message> {
+                Ok(Message::assistant("ok"))
+            }
+        }
+        let patch = crate::hooks::RequestPatch {
+            tool_choice: Some(crate::hooks::ToolChoice::Required),
+            ..Default::default()
+        };
+        let err = Plain
+            .chat_stream_patched(&[], &[], &|_| {}, &patch)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot apply a request patch"), "{err}");
+        assert!(
+            err.contains("tool_choice"),
+            "the error names what was set: {err}"
+        );
+
+        // An empty patch is no patch: the plain path still works.
+        let ok = Plain
+            .chat_stream_patched(&[], &[], &|_| {}, &crate::hooks::RequestPatch::default())
+            .await
+            .unwrap();
+        assert_eq!(ok.content.as_deref(), Some("ok"));
     }
 
     #[test]

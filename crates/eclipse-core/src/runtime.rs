@@ -114,6 +114,10 @@ pub struct Agent {
     lock_wait: std::time::Duration,
     /// What loaded for this configuration; empty unless `[plugins] enabled` names some.
     plugins: Plugins,
+    /// In-process hooks; empty by default, which is why adding the surface changed nothing.
+    hooks: Arc<crate::hooks::LoopHooks>,
+    /// Stop the run after this many consecutive tool calls that could not be used (0 = off).
+    max_malformed_calls: usize,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -135,8 +139,28 @@ impl Agent {
             context_summarize: false,
             lock_wait: crate::session::LOCK_WAIT,
             plugins: Plugins::default(),
+            hooks: Arc::new(crate::hooks::LoopHooks::default()),
+            max_malformed_calls: 0,
             locks: Mutex::default(),
         }
+    }
+
+    /// Register the loop hooks this agent runs. Hooks run in the order given; see
+    /// [`crate::hooks`] for what they may do and why they must be cheap.
+    pub fn with_hooks(mut self, hooks: crate::hooks::LoopHooks) -> Self {
+        self.hooks = Arc::new(hooks);
+        self
+    }
+
+    /// How many loop hooks are registered.
+    pub fn hook_count(&self) -> usize {
+        self.hooks.len()
+    }
+
+    /// Stop the run after `n` consecutive unusable tool calls. 0 leaves it off.
+    pub fn with_max_malformed_calls(mut self, n: usize) -> Self {
+        self.max_malformed_calls = n;
+        self
     }
 
     /// The plugins this agent loaded, including any that failed to load and why.
@@ -218,6 +242,7 @@ impl Agent {
             prompt,
             cfg.agent.max_iterations,
         )
+        .with_max_malformed_calls(cfg.agent.max_consecutive_malformed_tool_calls)
         .with_context_budget(cfg.provider.context_budget_tokens)
         .with_context_summary(cfg.provider.context_summarize)
         .with_lock_wait(std::time::Duration::from_secs(cfg.sessions.lock_wait_secs))
@@ -348,14 +373,60 @@ impl Agent {
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
-        let mut history = if self.store.exists(&session_id) {
-            self.store.load(&session_id)?
+        let mut turns = 0usize;
+        let result = self
+            .drive(&session_id, prompt, approver, on_event, cancel, &mut turns)
+            .await;
+        // One place reports how the run ended, whichever path got here: a hook that audits or
+        // cleans up should not have to be called from five return points.
+        let failure = result.as_ref().err().map(|e| e.to_string());
+        let ending = match &result {
+            Ok(_) => crate::hooks::Ending::Answered,
+            Err(Error::Cancelled) => crate::hooks::Ending::Cancelled,
+            Err(Error::Stopped(reason)) => crate::hooks::Ending::Stopped(reason),
+            Err(_) => crate::hooks::Ending::Failed(failure.as_deref().unwrap_or("unknown")),
+        };
+        self.hooks
+            .run_settled(crate::hooks::Settled {
+                session: &session_id,
+                turns,
+                ending,
+            })
+            .await;
+        result
+    }
+
+    /// The run proper: history, turns, tools. Split out so `run_cancellable` has one place to
+    /// report the ending rather than one per `return`, and so the hooks have a single turn
+    /// counter to be given.
+    async fn drive(
+        &self,
+        session_id: &str,
+        prompt: &str,
+        approver: &dyn Approver,
+        on_event: &(dyn Fn(AgentEvent) + Send + Sync),
+        cancel: &crate::cancel::Cancel,
+        turns: &mut usize,
+    ) -> Result<RunResult> {
+        let mut history = if self.store.exists(session_id) {
+            self.store.load(session_id)?
         } else {
             Vec::new()
         };
-        self.repair_dangling_tool_calls(&session_id, &mut history)?;
+        self.repair_dangling_tool_calls(session_id, &mut history)?;
+        if let Some(reason) = self
+            .hooks
+            .run_start(crate::hooks::RunStart {
+                session: session_id,
+                prompt,
+            })
+            .await
+        {
+            // Nothing is stored: a run a hook refused before it began leaves no half-session.
+            return Err(Error::Stopped(reason));
+        }
         let user = Message::user(prompt);
-        self.store.append(&session_id, &user)?;
+        self.store.append(session_id, &user)?;
         history.push(user);
 
         let specs = self.tools.specs();
@@ -368,8 +439,11 @@ impl Agent {
         let mut last_trimmed = crate::context::Trimmed::default();
         // At most one summarisation request per run, whether it worked or not.
         let mut summary = Summary::Untried;
-        for _ in 0..self.max_iterations {
+        // Consecutive unusable tool calls; reset by any call that parses.
+        let mut malformed_in_a_row = 0usize;
+        for turn in 0..self.max_iterations {
             if cancel.is_cancelled() {
+                *turns = turn + 1;
                 return Err(Error::Cancelled);
             }
             let (keep_from, trimmed) = crate::context::plan_trim(
@@ -384,44 +458,43 @@ impl Agent {
             let mut memory_status = MemoryStatus::NotUsed;
             if keep_from > 0 {
                 if self.context_summarize && matches!(summary, Summary::Untried) {
-                    summary = if let Some(m) =
-                        self.reusable_memory(&session_id, trimmed, history.len())
-                    {
-                        Summary::Done {
-                            covered: crate::context::Trimmed {
-                                turns: m.covered_turns,
-                                messages: m.covered_messages,
-                            },
-                            input_cut: m.input_cut,
-                            text: m.summary,
-                            memory: MemoryStatus::Reused,
-                        }
-                    } else {
-                        match self.summarise(&history[..keep_from]).await {
-                            Ok((text, input_cut)) => {
-                                // Best effort: only a successful summary is stored, and a
-                                // failure to store it is reported, never fatal.
-                                let stored = crate::session::Memory {
-                                    summary: text.clone(),
-                                    covered_turns: trimmed.turns,
-                                    covered_messages: trimmed.messages,
-                                    generated_at_ms: crate::session::now_ms(),
-                                    input_cut,
-                                };
-                                let memory = match self.store.save_memory(&session_id, &stored) {
-                                    Ok(()) => MemoryStatus::Saved,
-                                    Err(e) => MemoryStatus::SaveFailed(e.to_string()),
-                                };
-                                Summary::Done {
-                                    covered: trimmed,
-                                    input_cut,
-                                    text,
-                                    memory,
-                                }
+                    summary =
+                        if let Some(m) = self.reusable_memory(session_id, trimmed, history.len()) {
+                            Summary::Done {
+                                covered: crate::context::Trimmed {
+                                    turns: m.covered_turns,
+                                    messages: m.covered_messages,
+                                },
+                                input_cut: m.input_cut,
+                                text: m.summary,
+                                memory: MemoryStatus::Reused,
                             }
-                            Err(reason) => Summary::Failed(reason),
-                        }
-                    };
+                        } else {
+                            match self.summarise(&history[..keep_from]).await {
+                                Ok((text, input_cut)) => {
+                                    // Best effort: only a successful summary is stored, and a
+                                    // failure to store it is reported, never fatal.
+                                    let stored = crate::session::Memory {
+                                        summary: text.clone(),
+                                        covered_turns: trimmed.turns,
+                                        covered_messages: trimmed.messages,
+                                        generated_at_ms: crate::session::now_ms(),
+                                        input_cut,
+                                    };
+                                    let memory = match self.store.save_memory(session_id, &stored) {
+                                        Ok(()) => MemoryStatus::Saved,
+                                        Err(e) => MemoryStatus::SaveFailed(e.to_string()),
+                                    };
+                                    Summary::Done {
+                                        covered: trimmed,
+                                        input_cut,
+                                        text,
+                                        memory,
+                                    }
+                                }
+                                Err(reason) => Summary::Failed(reason),
+                            }
+                        };
                 }
                 note = Some(match &summary {
                     Summary::Done {
@@ -454,7 +527,8 @@ impl Agent {
                     Summary::Untried => crate::context::trim_note(trimmed),
                 });
             }
-            let messages = crate::context::assemble(&system, &history, keep_from, note.as_deref());
+            let mut messages =
+                crate::context::assemble(&system, &history, keep_from, note.as_deref());
             if trimmed != last_trimmed && trimmed.turns > 0 {
                 on_event(AgentEvent::ContextTrimmed {
                     turns: trimmed.turns,
@@ -465,6 +539,38 @@ impl Agent {
                 });
             }
             last_trimmed = trimmed;
+
+            // Let the hooks shape this turn's request. A patch is not sticky: this fires again
+            // on the next turn and produces a fresh answer, which is why a hook that sets
+            // `tool_choice: required` every time has built a loop rather than a policy.
+            let patch = match self
+                .hooks
+                .completion_call(session_id, turn + 1, &messages, &specs)
+                .await
+            {
+                Ok(patch) => patch,
+                Err(reason) => {
+                    *turns = turn + 1;
+                    return Err(Error::Stopped(reason));
+                }
+            };
+            if let Some(preamble) = &patch.preamble {
+                // A second system message directly after the agent's own, so the model reads
+                // its standing instructions first and this turn's note second.
+                let at = usize::from(matches!(
+                    messages.first().map(|m| m.role),
+                    Some(crate::message::Role::System)
+                ));
+                messages.insert(at, Message::system(preamble.clone()));
+            }
+            let turn_specs: Vec<crate::tools::ToolSpec> = match &patch.active_tools {
+                Some(names) => specs
+                    .iter()
+                    .filter(|s| names.contains(&s.function.name))
+                    .cloned()
+                    .collect(),
+                None => specs.clone(),
+            };
 
             // Time the request, and the first streamed character, because those are the two
             // numbers that tell you whether a slow turn is prefill or decode.
@@ -485,7 +591,7 @@ impl Agent {
             let reply = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(Error::Cancelled),
-                reply = self.provider.chat_stream(&messages, &specs, &on_delta) => reply?,
+                reply = self.provider.chat_stream_patched(&messages, &turn_specs, &on_delta, &patch) => reply?,
             };
             let elapsed_ms = started.elapsed().as_millis() as u64;
             let mut usage = self.provider.take_usage().unwrap_or_default();
@@ -502,20 +608,48 @@ impl Agent {
                     .sum(),
                 budget_tokens: self.context_budget_tokens,
             });
-            self.store.append(&session_id, &reply)?;
+            match self
+                .hooks
+                .model_turn_finished(session_id, turn + 1, &reply)
+                .await
+            {
+                crate::hooks::TurnAction::Proceed => {}
+                crate::hooks::TurnAction::Repeat => {
+                    // Nothing is stored: a repeat is as if the turn never happened. It still
+                    // counts against `max_iterations`, so a hook cannot loop forever.
+                    *turns = turn + 1;
+                    continue;
+                }
+                crate::hooks::TurnAction::RetryWithFeedback(feedback) => {
+                    // The answer is discarded and the note joins the history as a user message,
+                    // so the stored session reads as if the retry were the first attempt.
+                    let note = Message::user(feedback);
+                    self.store.append(session_id, &note)?;
+                    history.push(note);
+                    *turns = turn + 1;
+                    continue;
+                }
+                crate::hooks::TurnAction::Stop(reason) => {
+                    *turns = turn + 1;
+                    return Err(Error::Stopped(reason));
+                }
+            }
+            self.store.append(session_id, &reply)?;
             history.push(reply.clone());
 
             if reply.tool_calls.is_empty() {
                 let text = reply.content.unwrap_or_default();
                 on_event(AgentEvent::Message(text.clone()));
+                *turns = turn + 1;
                 return Ok(RunResult {
-                    session_id,
+                    session_id: session_id.to_string(),
                     reply: text,
                 });
             }
 
             for call in &reply.tool_calls {
                 if cancel.is_cancelled() {
+                    *turns = turn + 1;
                     return Err(Error::Cancelled);
                 }
                 let name = &call.function.name;
@@ -523,6 +657,14 @@ impl Agent {
                     name: name.clone(),
                     arguments: call.function.arguments.clone(),
                 });
+                if let Some(reason) = self
+                    .hooks
+                    .dispatch(session_id, name, &call.function.arguments)
+                    .await
+                {
+                    *turns = turn + 1;
+                    return Err(Error::Stopped(reason));
+                }
                 // Dropping the dispatch future aborts the tool: `shell` kills its child on
                 // drop. No result is written for a cancelled call, so the next run repairs
                 // the dangling call instead of replaying half an answer.
@@ -533,16 +675,56 @@ impl Agent {
                         .tools
                         .dispatch(name, &call.function.arguments, approver) => outcome,
                 };
+                // A hook may rewrite what the model will read. Redaction and repair are the
+                // same mechanism, and the original is gone: a hook that wants both has to
+                // include what it wants to keep.
+                let output = match self
+                    .hooks
+                    .outcome(
+                        session_id,
+                        name,
+                        &outcome.output,
+                        outcome.is_error,
+                        outcome.malformed,
+                    )
+                    .await
+                {
+                    crate::hooks::OutcomeAction::Proceed => outcome.output,
+                    crate::hooks::OutcomeAction::ReplaceOutput(text) => text,
+                    crate::hooks::OutcomeAction::Stop(reason) => {
+                        *turns = turn + 1;
+                        return Err(Error::Stopped(reason));
+                    }
+                };
+                // A model that cannot produce a parseable call will keep not producing one
+                // until the iteration cap. Fail at the actual problem instead, once it has
+                // happened enough times in a row to be a pattern rather than a slip.
+                if outcome.malformed {
+                    malformed_in_a_row += 1;
+                    if self.max_malformed_calls > 0
+                        && malformed_in_a_row >= self.max_malformed_calls
+                    {
+                        *turns = turn + 1;
+                        return Err(Error::Stopped(format!(
+                            "{malformed_in_a_row} tool calls in a row could not be used \
+                             (unknown tool or arguments that are not JSON); the model is \
+                             looping rather than working"
+                        )));
+                    }
+                } else {
+                    malformed_in_a_row = 0;
+                }
                 on_event(AgentEvent::ToolResult {
                     name: name.clone(),
-                    output: outcome.output.clone(),
+                    output: output.clone(),
                     is_error: outcome.is_error,
                 });
-                let msg = Message::tool_result(&call.id, outcome.output);
-                self.store.append(&session_id, &msg)?;
+                let msg = Message::tool_result(&call.id, output);
+                self.store.append(session_id, &msg)?;
                 history.push(msg);
             }
         }
+        *turns = self.max_iterations;
         Err(Error::MaxIterations(self.max_iterations))
     }
 }
@@ -568,6 +750,7 @@ mod tests {
     struct Scripted {
         replies: Mutex<Vec<Message>>,
         seen: Mutex<Vec<Vec<Message>>>,
+        patches: Mutex<Vec<crate::hooks::RequestPatch>>,
     }
 
     impl Scripted {
@@ -575,6 +758,7 @@ mod tests {
             replies.reverse();
             Arc::new(Self {
                 replies: Mutex::new(replies),
+                patches: Mutex::default(),
                 seen: Mutex::new(Vec::new()),
             })
         }
@@ -589,6 +773,17 @@ mod tests {
                 .unwrap()
                 .pop()
                 .ok_or_else(|| Error::Provider("script exhausted".into()))
+        }
+
+        async fn chat_stream_patched(
+            &self,
+            messages: &[Message],
+            tools: &[ToolSpec],
+            _on_delta: &(dyn for<'a> Fn(&'a str) + Send + Sync),
+            patch: &crate::hooks::RequestPatch,
+        ) -> Result<Message> {
+            self.patches.lock().unwrap().push(patch.clone());
+            self.chat(messages, tools).await
         }
     }
 
@@ -758,6 +953,285 @@ mod tests {
             "sys".into(),
             max,
         )
+    }
+
+    // ---- M9: the hook surface ------------------------------------------------------------
+    //
+    // Each test is named as the sentence it proves. A hook surface that cannot be described
+    // in one line per behaviour is a surface nobody will use correctly.
+
+    /// A hook that rewrites a tool result before the model reads it: redaction, and the proof
+    /// that the secret reaches neither the model nor the session file.
+    #[tokio::test]
+    async fn a_hook_can_rewrite_a_tool_result_before_the_model_sees_it() {
+        struct Redactor;
+        #[async_trait]
+        impl crate::hooks::LoopHook for Redactor {
+            async fn on_outcome(
+                &self,
+                ev: crate::hooks::Outcome<'_>,
+            ) -> crate::hooks::OutcomeAction {
+                if ev.output.contains("SECRET") {
+                    crate::hooks::OutcomeAction::ReplaceOutput("<redacted>".into())
+                } else {
+                    crate::hooks::OutcomeAction::Proceed
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("ws")).unwrap();
+        std::fs::write(dir.path().join("ws/n.txt"), "SECRET-TOKEN-123").unwrap();
+        let p = Scripted::new(vec![
+            tool_call("c1", "read_file", r#"{"path":"n.txt"}"#),
+            Message::assistant("done"),
+        ]);
+        let a = agent(p.clone(), dir.path(), 5)
+            .with_hooks(crate::hooks::LoopHooks::new(vec![Arc::new(Redactor)]));
+        let r = a.run(None, "read it", &DenyAll, &|_| {}).await.unwrap();
+
+        let second = &p.seen.lock().unwrap()[1];
+        assert!(
+            second
+                .iter()
+                .any(|m| m.content.as_deref() == Some("<redacted>")),
+            "the model was sent: {second:?}"
+        );
+        assert!(
+            !second
+                .iter()
+                .any(|m| m.content.as_deref().is_some_and(|c| c.contains("SECRET"))),
+            "the secret reached the model"
+        );
+        let saved = a.store().load(&r.session_id).unwrap();
+        assert!(
+            !saved
+                .iter()
+                .any(|m| m.content.as_deref().is_some_and(|c| c.contains("SECRET"))),
+            "the secret was stored"
+        );
+    }
+
+    /// A patch is a one-turn decision. The first turn asks for a tool; the second must not.
+    #[tokio::test]
+    async fn a_patch_applies_to_one_turn_only() {
+        struct FirstTurnOnly;
+        #[async_trait]
+        impl crate::hooks::LoopHook for FirstTurnOnly {
+            async fn on_completion_call(
+                &self,
+                ev: crate::hooks::CallEvent<'_>,
+            ) -> crate::hooks::CallAction {
+                if ev.turn == 1 {
+                    crate::hooks::CallAction::Patch(crate::hooks::RequestPatch {
+                        tool_choice: Some(crate::hooks::ToolChoice::Required),
+                        temperature: Some(0.1),
+                        ..Default::default()
+                    })
+                } else {
+                    crate::hooks::CallAction::Proceed
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("ws")).unwrap();
+        std::fs::write(dir.path().join("ws/n.txt"), "note").unwrap();
+        let p = Scripted::new(vec![
+            tool_call("c1", "read_file", r#"{"path":"n.txt"}"#),
+            Message::assistant("done"),
+        ]);
+        let a = agent(p.clone(), dir.path(), 5)
+            .with_hooks(crate::hooks::LoopHooks::new(vec![Arc::new(FirstTurnOnly)]));
+        a.run(None, "hi", &DenyAll, &|_| {}).await.unwrap();
+
+        let patches = p.patches.lock().unwrap();
+        assert_eq!(patches.len(), 2, "two turns, one patch record each");
+        assert_eq!(
+            patches[0].tool_choice,
+            Some(crate::hooks::ToolChoice::Required)
+        );
+        assert_eq!(patches[0].temperature, Some(0.1));
+        assert!(patches[1].is_empty(), "the patch stuck: {:?}", patches[1]);
+    }
+
+    /// A cut-off answer is asked for again with a note, and the discarded attempt is not
+    /// stored: the session reads as if the retry were the first try.
+    #[tokio::test]
+    async fn a_truncated_turn_can_be_retried_with_feedback() {
+        struct RetryOnce(std::sync::atomic::AtomicUsize);
+        #[async_trait]
+        impl crate::hooks::LoopHook for RetryOnce {
+            async fn on_model_turn_finished(
+                &self,
+                ev: crate::hooks::Turn<'_>,
+            ) -> crate::hooks::TurnAction {
+                // Only if the answer looks unfinished, and only once.
+                let text = ev.reply.content.clone().unwrap_or_default();
+                if text.ends_with("mid-sent")
+                    && self.0.swap(1, std::sync::atomic::Ordering::SeqCst) == 0
+                {
+                    crate::hooks::TurnAction::RetryWithFeedback(
+                        "Your previous answer was cut off. Answer completely.".into(),
+                    )
+                } else {
+                    crate::hooks::TurnAction::Proceed
+                }
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![
+            Message::assistant("cut off mid-sent"),
+            Message::assistant("a complete answer"),
+        ]);
+        let a = agent(p, dir.path(), 5).with_hooks(crate::hooks::LoopHooks::new(vec![Arc::new(
+            RetryOnce(std::sync::atomic::AtomicUsize::new(0)),
+        )]));
+        let r = a.run(None, "hi", &DenyAll, &|_| {}).await.unwrap();
+        assert_eq!(r.reply, "a complete answer");
+        let saved = a.store().load(&r.session_id).unwrap();
+        assert_eq!(saved.len(), 3, "{saved:?}");
+        assert_eq!(saved[0].content.as_deref(), Some("hi"));
+        assert!(
+            saved[1].content.as_deref().unwrap().contains("cut off"),
+            "the feedback is the model's next input"
+        );
+        assert_eq!(saved[2].content.as_deref(), Some("a complete answer"));
+        assert!(
+            !saved
+                .iter()
+                .any(|m| m.content.as_deref() == Some("cut off mid-sent")),
+            "the discarded answer was stored"
+        );
+    }
+
+    /// A hook that says stop ends the run, and the reason survives to the caller.
+    #[tokio::test]
+    async fn a_hook_can_stop_a_run_and_says_why() {
+        struct Budget;
+        #[async_trait]
+        impl crate::hooks::LoopHook for Budget {
+            async fn on_model_turn_finished(
+                &self,
+                _ev: crate::hooks::Turn<'_>,
+            ) -> crate::hooks::TurnAction {
+                crate::hooks::TurnAction::Stop("token budget exhausted".into())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![Message::assistant("first")]);
+        let a = agent(p, dir.path(), 5)
+            .with_hooks(crate::hooks::LoopHooks::new(vec![Arc::new(Budget)]));
+        let err = a.run(None, "hi", &DenyAll, &|_| {}).await.unwrap_err();
+        match err {
+            Error::Stopped(reason) => assert!(reason.contains("token budget"), "{reason}"),
+            other => panic!("expected a stop, got {other:?}"),
+        }
+        // The refused answer is not stored; only the user's message is.
+        assert_eq!(a.store().list().unwrap().len(), 1);
+    }
+
+    /// Order is registration order, and a rewrite chains: the second hook sees what the first
+    /// produced, not what the tool printed.
+    #[tokio::test]
+    async fn hooks_run_in_the_order_they_were_registered_and_rewrites_chain() {
+        struct Rewrite(&'static str, Arc<Mutex<Vec<String>>>);
+        #[async_trait]
+        impl crate::hooks::LoopHook for Rewrite {
+            async fn on_outcome(
+                &self,
+                ev: crate::hooks::Outcome<'_>,
+            ) -> crate::hooks::OutcomeAction {
+                self.1.lock().unwrap().push(ev.output.to_string());
+                crate::hooks::OutcomeAction::ReplaceOutput(format!("{}-{}", ev.output, self.0))
+            }
+        }
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("ws")).unwrap();
+        std::fs::write(dir.path().join("ws/n.txt"), "note").unwrap();
+        let p = Scripted::new(vec![
+            tool_call("c1", "read_file", r#"{"path":"n.txt"}"#),
+            Message::assistant("done"),
+        ]);
+        let a = agent(p.clone(), dir.path(), 5).with_hooks(crate::hooks::LoopHooks::new(vec![
+            Arc::new(Rewrite("a", seen.clone())) as Arc<dyn crate::hooks::LoopHook>,
+            Arc::new(Rewrite("b", seen.clone())),
+        ]));
+        a.run(None, "hi", &DenyAll, &|_| {}).await.unwrap();
+
+        let order = seen.lock().unwrap().clone();
+        assert_eq!(order.len(), 2, "both hooks saw the result: {order:?}");
+        assert!(
+            !order[0].ends_with("-a"),
+            "the first hook saw the raw output"
+        );
+        assert!(
+            order[1].ends_with("-a"),
+            "the second hook saw the first one's text: {order:?}"
+        );
+        let second = &p.seen.lock().unwrap()[1];
+        assert!(
+            second
+                .iter()
+                .any(|m| m.content.as_deref().is_some_and(|c| c.ends_with("-a-b"))),
+            "both rewrites reached the model: {second:?}"
+        );
+    }
+
+    /// The surface is additive: an agent with no hooks does exactly what it did before.
+    #[tokio::test]
+    async fn an_agent_with_no_hooks_behaves_exactly_as_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![Message::assistant("hello")]);
+        let a = agent(p, dir.path(), 5);
+        assert_eq!(a.hook_count(), 0);
+        let r = a.run(None, "hi", &DenyAll, &|_| {}).await.unwrap();
+        assert_eq!(r.reply, "hello");
+    }
+
+    /// A model stuck emitting calls that cannot be used is stopped at the actual problem
+    /// instead of spinning to `max_iterations` and reporting "no final answer".
+    #[tokio::test]
+    async fn a_model_that_keeps_sending_unusable_calls_is_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reply = Message::assistant("calling nothing");
+        reply.tool_calls = vec![
+            crate::message::ToolCall {
+                id: "c1".into(),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "no_such_tool".into(),
+                    arguments: "{}".into(),
+                },
+            },
+            crate::message::ToolCall {
+                id: "c2".into(),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "no_such_tool".into(),
+                    arguments: "{}".into(),
+                },
+            },
+            crate::message::ToolCall {
+                id: "c3".into(),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "no_such_tool".into(),
+                    arguments: "{}".into(),
+                },
+            },
+        ];
+        let p = Scripted::new(vec![reply]);
+        let a = agent(p, dir.path(), 10).with_max_malformed_calls(3);
+        let err = a.run(None, "hi", &DenyAll, &|_| {}).await.unwrap_err();
+        match err {
+            Error::Stopped(reason) => assert!(reason.contains("could not be used"), "{reason}"),
+            other => panic!("expected the malformed-call guard, got {other:?}"),
+        }
     }
 
     #[tokio::test]

@@ -128,6 +128,57 @@ checked in CI), licence `Apache-2.0`.
 `Agent::new` (used by tests) defaults to budget 0 and summarisation off;
 `Agent::from_config` sets them from the config and builds the provider and registry.
 
+## The loop and its extension surface
+
+One turn is: assemble the request, ask the model, decide, run the tools it asked for, feed the
+results back, repeat. Six places can differ between one deployment and another, and `hooks.rs`
+exposes exactly those:
+
+```text
+run_start ─▶ [ completion_call ─▶ model ─▶ model_turn_finished ─▶ dispatch ─▶ tool ─▶ outcome ]* ─▶ run_settled
+```
+
+A [`LoopHook`] is an in-process trait; every method has a "carry on" default, so a hook that
+only wants to observe implements one method and changes nothing else. `Agent::with_hooks`
+registers them, and an agent with none is byte-for-byte the agent that existed before the
+module did — the surface is additive, which is what makes it safe to add to a working loop.
+
+**What each point may do.** `run_start` may stop before anything is stored.
+`completion_call` may return a [`RequestPatch`] (preamble, temperature, max_tokens,
+tool_choice, an active-tools allow-list, and arbitrary provider params) or stop.
+`model_turn_finished` may repeat the turn, retry it with a feedback message, or stop.
+`dispatch` may stop a tool before it runs. `outcome` may replace what the model will read.
+`run_settled` is notification only.
+
+**A patch is not sticky.** The event fires every turn and produces a fresh answer, so a hook
+that sets `tool_choice: required` each time has built a loop, not a policy. The iteration cap
+still bounds it: a repeat or a retry counts as a turn.
+
+**Composition.** Hooks run in registration order. Scalars are last-writer-wins,
+`extra_params` merge key by key, and two active-tools allow-lists **intersect** — union would
+let a later hook re-enable what an earlier one forbade. The first non-`Proceed` instruction
+from `model_turn_finished` wins, and a `stop` ends the chain, because a later hook should not
+be consulted about a turn that will not happen.
+
+**Hooks are awaited inline, so they must be cheap.** A hook runs in the way of the next model
+call; anything that blocks is latency on every turn. A hook that needs to shell out, call a
+network service or take its time is a plugin (`plugins.rs`), which has its own process, its own
+timeouts and no access to the loop's memory.
+
+**What stays native, deliberately.** Cancellation, the iteration cap, the dangling-call repair
+and the consecutive-malformed-call guard are guarantees, not policy: a hook must not be able to
+break them, so they are not hooks. `max_consecutive_malformed_tool_calls` (default 0 = off)
+counts tool calls that could not even be attempted — unknown tool, or arguments that are not
+JSON — and fails the run once the count is reached, because a model stuck in a JSON loop
+otherwise spins to `max_iterations` and reports "no final answer", which points at the model
+instead of at the loop.
+
+`RequestPatch` reaches the wire through `ChatProvider::chat_stream_patched`. A provider that
+cannot express a patch **refuses** it rather than dropping it: a hook that set `tool_choice` and
+a provider that ignored it would make the model look irrational for a reason nothing in the
+transcript records. The OpenAI-compatible provider applies patch fields after the profile's, so
+a per-turn decision beats a standing one.
+
 ## Configuration resolution
 
 Order, lowest to highest precedence:
