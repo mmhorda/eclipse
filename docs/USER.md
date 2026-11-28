@@ -999,6 +999,16 @@ eclipse run --max-iterations 3 "what changed today?"  # this run gets 3 turns, n
   refuses to stop.
 - By default the model's reply is **streamed**: text appears as tokens arrive
   (`provider.stream = true`). With `stream = false` the reply is printed when complete.
+- Reasoning-capable backends stream `reasoning_content`: the TUI shows it as a dim block above
+  the reply, and the dashboard emits it as a `reasoning` event. It is carried structurally and
+  is skipped from the request body unless the wire profile says the backend wants it.
+- **Cassettes.** `eclipse run --cassette <name>` records the run's provider traffic to
+  `<state>/cassettes/<name>.json` and saves on a completed run (a half-recorded cassette
+  would read as a real one, so a failed run records nothing). `eclipse run --replay-cassette
+  <name>` replays from that file instead of the network and fails at the first request that
+  does not match the recording, naming the turn — a changed preamble, a different tool
+  surface or a different history is a loud error, not a quiet difference. Cassettes cover
+  provider traffic only: the transcript and hooks own tool side effects.
 - Output routing: the assistant's text goes to **stdout**. Everything else (tool calls
   as `→ name({...})`, indented tool results, context-trim notices, approval prompts,
   warnings) goes to **stderr**, so `eclipse run ... > answer.md` captures only the

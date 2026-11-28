@@ -19,9 +19,12 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   reason, tokens, cache hits, latency) and `execute_tool` (name, id, outcome, duration), with
   OpenTelemetry GenAI-style attribute names. Content is off by default; `[agent]
   trace_content = true` opts in (500-char caps). `RUST_LOG` drives the CLI's subscriber.
-- **A cassette module.** `cassette.rs` — `RecordingProvider` wraps any provider and records
-  every request and reply; `ReplayProvider` answers from the recording and fails at the first
-  divergence naming the turn. Covers provider traffic only; the CLI flag is not wired yet.
+- **A cassette module, wired into `eclipse run`.** `cassette.rs` — `RecordingProvider` wraps
+  any provider and records every request and reply; `ReplayProvider` answers from the
+  recording and fails at the first divergence naming the turn. `eclipse run --cassette <name>`
+  records to `<state>/cassettes/<name>.json` (saved on a completed run only); `eclipse run
+  --replay-cassette <name>` replays instead of the network, with the cassette loaded at build
+  time. Covers provider traffic only; the aux and delegate provider paths are not covered.
 
 - **Scheduled prompts: `eclipse cron`.** `add`, `list`, `run`, `logs`, `remove`, and a systemd
   user timer (`install-timer`, or `install.sh --with-timer`) that ticks once a minute. Schedules

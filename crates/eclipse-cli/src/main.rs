@@ -80,6 +80,12 @@ enum Cmd {
         /// 1 is the minimum: a run allowed no request is not a run.
         #[arg(long, value_name = "N")]
         max_iterations: Option<usize>,
+        /// Record this run's provider traffic to a cassette file under <state>/cassettes/
+        #[arg(long, value_name = "NAME", conflicts_with = "replay_cassette")]
+        cassette: Option<String>,
+        /// Replay this run from a cassette file instead of the network
+        #[arg(long, value_name = "NAME")]
+        replay_cassette: Option<String>,
     },
     /// Move an install from the old XDG layout into `~/.eclipse`
     ///
@@ -1828,6 +1834,8 @@ async fn real_main() -> Result<()> {
             prompt,
             session,
             max_iterations,
+            cassette,
+            replay_cassette,
         }) => {
             let text = if prompt.len() == 1 && prompt[0] == "-" {
                 let mut s = String::new();
@@ -1844,7 +1852,19 @@ async fn real_main() -> Result<()> {
             }
             let cfg = load_config(&cli)?;
             let update_check = start_update_notice(&cfg, true);
+            let state = cfg.state_dir(&process_env)?;
             let agent = Agent::from_config(&cfg)?;
+            let agent = match (cassette.as_deref(), replay_cassette.as_deref()) {
+                (Some(name), _) => {
+                    let path = state.join("cassettes").join(format!("{name}.json"));
+                    agent.with_cassette_recording(name, path)
+                }
+                (None, Some(name)) => {
+                    let path = state.join("cassettes").join(format!("{name}.json"));
+                    agent.with_cassette_replay(path)?
+                }
+                (None, None) => agent,
+            };
             // The flag is applied to the agent, not passed around beside it, so the panel and
             // `/status` report the budget the run actually used.
             let agent = match *max_iterations {
@@ -1904,6 +1924,15 @@ async fn real_main() -> Result<()> {
                         eprintln!("{}", st.line(&Style::for_stderr()));
                     }
                 }
+            };
+            // Save the cassette only on a completed run: a half-recorded cassette would read
+            // as a real one, which is worse than no cassette.
+            if let Some((recorder, name, path)) = agent.take_cassette_recording() {
+                recorder.save(&path, &name)?;
+                eprintln!(
+                    "{}",
+                    style.dim(&format!("cassette saved: {}", path.display()))
+                );
             }
             update_check.finish().await;
         }

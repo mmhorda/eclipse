@@ -171,6 +171,10 @@ pub struct Agent {
     delegate_name: Option<String>,
     /// Include prompts/arguments/results in spans. Off by default.
     trace_content: bool,
+    /// A cassette to record or replay, per run. None = a live run.
+    cassette: Option<crate::cassette::CassetteTarget>,
+    /// The recorder built for the run in flight; read after the run to save.
+    last_recorder: Mutex<Option<Arc<crate::cassette::RecordingProvider>>>,
     tools: Arc<ToolRegistry>,
     store: SessionStore,
     system_prompt: String,
@@ -450,6 +454,8 @@ impl Agent {
             tool_concurrency: 1,
             context: crate::context_files::Context::default(),
             trace_content: false,
+            cassette: None,
+            last_recorder: Mutex::default(),
             locks: Mutex::default(),
         }
     }
@@ -483,6 +489,43 @@ impl Agent {
 
     pub fn trace_content(&self) -> bool {
         self.trace_content
+    }
+
+    /// Record every request and reply of this agent's next run to a cassette file.
+    /// The cassette is taken as `<state>/cassettes/<name>.json`.
+    pub fn with_cassette_recording(mut self, name: &str, path: std::path::PathBuf) -> Self {
+        self.cassette = Some(crate::cassette::CassetteTarget::Recording {
+            name: name.to_string(),
+            path,
+        });
+        self
+    }
+
+    /// Replay every request of this agent's next run from a cassette file, failing at the
+    /// first divergence. The cassette is loaded here, so an unreadable one is a build error,
+    /// not a runtime surprise.
+    pub fn with_cassette_replay(mut self, path: std::path::PathBuf) -> Result<Self> {
+        let cassette = crate::cassette::Cassette::load(&path)?;
+        self.cassette = Some(crate::cassette::CassetteTarget::Replay(cassette));
+        Ok(self)
+    }
+
+    /// The recorder for the run just finished, if this agent recorded one — with its name
+    /// and path, for the caller to save. Consumed.
+    pub fn take_cassette_recording(
+        &self,
+    ) -> Option<(
+        Arc<crate::cassette::RecordingProvider>,
+        String,
+        std::path::PathBuf,
+    )> {
+        let recorder = self.last_recorder.lock().ok()?.take()?;
+        match self.cassette.as_ref()? {
+            crate::cassette::CassetteTarget::Recording { name, path } => {
+                Some((recorder, name.clone(), path.clone()))
+            }
+            _ => None,
+        }
     }
 
     /// The tool gate this agent runs with.
@@ -816,10 +859,11 @@ impl Agent {
             },
         };
         if self.routes.is_empty() {
-            return Ok(RunProvider {
+            let run_provider = RunProvider {
                 provider: first,
                 router: None,
-            });
+            };
+            return self.wrap_with_cassette(run_provider);
         }
         // The chosen route first, the rest of the chain behind it in configured order: a chain
         // is a list of places to try, and choosing one says where to try first, not that the
@@ -839,10 +883,36 @@ impl Agent {
             })
             .collect();
         let router = Arc::new(crate::router::Router::new(entries)?);
-        Ok(RunProvider {
+        let run_provider = RunProvider {
             provider: router.clone(),
             router: Some(router),
-        })
+        };
+        self.wrap_with_cassette(run_provider)
+    }
+
+    /// Wrap the run's provider in the cassette target, if one is set. The recorder is kept on
+    /// the agent so the caller can save it after the run; the replay provider is built fresh
+    /// per run because a cassette answers from its own state.
+    fn wrap_with_cassette(&self, run_provider: RunProvider) -> Result<RunProvider> {
+        let Some(target) = &self.cassette else {
+            return Ok(run_provider);
+        };
+        match target {
+            crate::cassette::CassetteTarget::Recording { .. } => {
+                let recorder = Arc::new(crate::cassette::RecordingProvider::new(Arc::clone(
+                    &run_provider.provider,
+                )));
+                *self.last_recorder.lock().unwrap() = Some(Arc::clone(&recorder));
+                Ok(RunProvider {
+                    provider: recorder,
+                    router: run_provider.router.clone(),
+                })
+            }
+            crate::cassette::CassetteTarget::Replay(cassette) => Ok(RunProvider {
+                provider: Arc::new(crate::cassette::ReplayProvider::new(cassette.clone())),
+                router: None,
+            }),
+        }
     }
 
     /// Say which route a construction error belongs to, once there is more than one to confuse.
@@ -1848,6 +1918,51 @@ mod tests {
                 AgentEvent::Message("one two".into()),
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn a_cassette_record_and_replay_through_the_agent() {
+        use crate::message::Message;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cassette").join("r.json");
+        let recorded = agent_with(
+            Scripted::new(vec![Message::assistant("recorded reply")]),
+            dir.path(),
+            3,
+        )
+        .with_cassette_recording("r", path.clone());
+        let events = Mutex::new(Vec::<crate::runtime::AgentEvent>::new());
+        let r = recorded
+            .run(None, "go", &DenyAll, &|e| events.lock().unwrap().push(e))
+            .await
+            .unwrap();
+        assert_eq!(r.reply, "recorded reply");
+        let (recorder, name, path) = recorded.take_cassette_recording().unwrap();
+        recorder.save(&path, &name).unwrap();
+        assert!(path.exists(), "the cassette was saved");
+
+        let replayed = agent_with(Scripted::new(vec![]), dir.path(), 3)
+            .with_cassette_replay(path.clone())
+            .unwrap();
+        let events = Mutex::new(Vec::<crate::runtime::AgentEvent>::new());
+        let r = replayed
+            .run(None, "go", &DenyAll, &|e| events.lock().unwrap().push(e))
+            .await
+            .unwrap();
+        assert_eq!(
+            r.reply, "recorded reply",
+            "replay served the recorded reply"
+        );
+
+        let diverged = agent_with(Scripted::new(vec![]), dir.path(), 3)
+            .with_cassette_replay(path)
+            .unwrap();
+        let err = diverged
+            .run(None, "something else", &DenyAll, &|_| {})
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("diverged at turn 0"), "{err}");
     }
 
     fn tool_call(id: &str, name: &str, args: &str) -> Message {

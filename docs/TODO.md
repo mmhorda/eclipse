@@ -1516,16 +1516,21 @@ OpenTelemetry GenAI-style attribute names (`gen_ai.system`, `gen_ai.request.mode
 trace_content = true` opts in, and tool args/results are then recorded at 500-char caps.
 `RUST_LOG` drives the CLI's subscriber; the dashboard installs none.
 
-**Done — cassette, narrowly.** `cassette.rs`: `RecordingProvider` (wraps any provider, records
-requests and replies in order, saves to `<state>/cassettes/<name>.json`), `ReplayProvider`
-(answers from the recording, fails at the first divergence naming the turn), with unit tests.
-It covers provider traffic only — the transcript and hooks own tool side effects — and the
-CLI flag is not wired yet: `--cassette`/`--replay-cassette` are the natural next step, and the
-full "recorded llama.cpp run replays with no server" check needs a live server.
+**Done — cassette.** `cassette.rs`: `RecordingProvider` (wraps any provider, records requests
+and replies in order), `ReplayProvider` (answers from the recording, fails at the first
+divergence naming the turn, and speaks deltas as the recorded reply did), both behind the
+CLI: `eclipse run --cassette <name>` records to `<state>/cassettes/<name>.json` and saves on a
+completed run — a half-recorded cassette would read as a real one, which is worse than none —
+and `eclipse run --replay-cassette <name>` replays from it instead of the network, with the
+cassette loaded at build time so an unreadable one is a build error. An end-to-end test
+through the agent (record → save → replay → divergence fails the run) is in
+`runtime::tests`. Narrow scope as designed: provider traffic only — the transcript and hooks
+own tool side effects, and the dashboard has no reasoning panel.
 
-**Not done:** the recording run → CI check (needs a real recorded run), the dashboard's
-reasoning rendering (it receives the events; a `<reasoning>` panel is a follow-up), and the
-CLI cassette flags.
+**Not done:** the "recorded llama.cpp run replays with no server running" end-to-end check
+(needs a live server + a real recorded run; unit tests cover the shape), the dashboard's
+reasoning rendering, and the aux/delegate provider paths are not covered by the cassette
+(by design).
 
 ## M15 — Structured output
 

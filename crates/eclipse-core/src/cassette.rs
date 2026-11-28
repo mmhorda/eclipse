@@ -49,6 +49,15 @@ pub struct Cassette {
     pub requests: Vec<RecordedRequest>,
 }
 
+/// What a cassette target is: record to a file, or replay from one.
+pub enum CassetteTarget {
+    Recording {
+        name: String,
+        path: std::path::PathBuf,
+    },
+    Replay(Cassette),
+}
+
 impl Cassette {
     /// Serialize for writing; the name is kept separate from the file so the file name and
     /// the cassette name cannot disagree.
@@ -112,7 +121,7 @@ impl RecordingProvider {
     }
 
     /// Save the recorded effects to a cassette file.
-    pub fn save(self, path: &std::path::Path, name: &str) -> Result<()> {
+    pub fn save(&self, path: &std::path::Path, name: &str) -> Result<()> {
         let effects = self.effect.lock().unwrap().clone();
         let cassette = Cassette {
             version: 1,
