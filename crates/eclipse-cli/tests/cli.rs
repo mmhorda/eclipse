@@ -2596,3 +2596,161 @@ fn a_run_writes_a_script_and_a_later_run_calls_it_by_name() {
     );
     assert!(stdout(&second).contains("greeted again"), "{second:?}");
 }
+
+// ---- M12: routes --------------------------------------------------------------------------
+
+fn dead_base() -> String {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    drop(listener);
+    base
+}
+
+/// A chain of a dead `local` route and a live `big` one, written to `home/routes.toml`.
+fn routes_config(home: &std::path::Path, live: &str) -> std::path::PathBuf {
+    let path = home.join("routes.toml");
+    std::fs::write(
+        &path,
+        format!(
+            "[provider]\nfallback = [\"local\", \"big\"]\n\
+             [[provider.route]]\nname = \"local\"\nbase_url = \"{}\"\nmodel = \"small\"\n\
+             stream = false\nmax_retries = 0\napi_key = \"sk-local-secret\"\n\
+             [[provider.route]]\nname = \"big\"\nbase_url = \"{live}\"\nmodel = \"large\"\n\
+             stream = false\nmax_retries = 0\n",
+            dead_base()
+        ),
+    )
+    .unwrap();
+    path
+}
+
+fn err_text(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+fn eclipse_with(
+    home: &std::path::Path,
+    cfg: &std::path::Path,
+    env: &[(&str, &str)],
+    args: &[&str],
+) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .args(["--config", cfg.to_str().unwrap()])
+        .args(args)
+        .env_clear()
+        .env("HOME", home)
+        .env("NO_COLOR", "1")
+        .envs(env.iter().copied())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn run_prints_the_route_line_when_it_hopped_and_nothing_when_the_first_route_answered() {
+    let home = tempfile::tempdir().unwrap();
+    let (live, server) = serve_one_reply("from the big one");
+    let cfg = routes_config(home.path(), &live);
+    let out = eclipse_with(home.path(), &cfg, &[], &["run", "hi"]);
+    server.join().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(stdout(&out), "from the big one\n");
+    assert!(
+        err_text(&out).contains("route: local \u{2192} big (unreachable)"),
+        "{}",
+        err_text(&out)
+    );
+
+    // Pinned to the live route: it answers first time, so there is nothing to say.
+    let (live, server) = serve_one_reply("straight answer");
+    let cfg = routes_config(home.path(), &live);
+    let out = eclipse_with(home.path(), &cfg, &[], &["run", "--route", "big", "hi"]);
+    server.join().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(!err_text(&out).contains("route:"), "{}", err_text(&out));
+}
+
+#[test]
+fn a_pinned_cli_run_fails_naming_the_route_and_eclipse_route_does_the_same() {
+    let home = tempfile::tempdir().unwrap();
+    let (live, server) = serve_one_reply("never asked");
+    let cfg = routes_config(home.path(), &live);
+    let by_flag = eclipse_with(home.path(), &cfg, &[], &["run", "--route", "local", "hi"]);
+    assert!(!by_flag.status.success());
+    assert!(
+        err_text(&by_flag).contains("route `local` failed"),
+        "{}",
+        err_text(&by_flag)
+    );
+
+    let by_env = eclipse_with(
+        home.path(),
+        &cfg,
+        &[("ECLIPSE_ROUTE", "local")],
+        &["run", "hi"],
+    );
+    assert!(!by_env.status.success());
+    assert!(
+        err_text(&by_env).contains("route `local` failed"),
+        "{}",
+        err_text(&by_env)
+    );
+    // Nothing reached the live server, so release its accept().
+    let _ =
+        std::net::TcpStream::connect(live.trim_start_matches("http://").trim_end_matches("/v1"));
+    server.join().unwrap();
+}
+
+#[test]
+fn an_unknown_route_flag_lists_the_routes_that_exist() {
+    let home = tempfile::tempdir().unwrap();
+    let cfg = routes_config(home.path(), "http://127.0.0.1:9/v1");
+    let out = eclipse_with(home.path(), &cfg, &[], &["run", "--route", "nope", "hi"]);
+    assert!(!out.status.success());
+    let err = err_text(&out);
+    assert!(err.contains("nope"), "{err}");
+    assert!(err.contains("local") && err.contains("big"), "{err}");
+}
+
+#[test]
+fn config_show_prints_the_route_table_with_keys_redacted() {
+    let home = tempfile::tempdir().unwrap();
+    let cfg = routes_config(home.path(), "http://127.0.0.1:9/v1");
+    let out = eclipse_with(home.path(), &cfg, &[], &["config", "show"]);
+    assert!(out.status.success(), "{out:?}");
+    let shown = stdout(&out);
+    assert!(
+        shown.contains("# routes: local \u{2192} big (fallback chain)"),
+        "{shown}"
+    );
+    assert!(shown.contains("[[provider.route]]"), "{shown}");
+    assert!(shown.contains("name = \"local\""), "{shown}");
+    assert!(!shown.contains("sk-local-secret"), "{shown}");
+}
+
+#[test]
+fn slash_status_in_the_repl_lists_the_chain_and_the_model_each_route_serves() {
+    let home = tempfile::tempdir().unwrap();
+    let cfg = routes_config(home.path(), "http://127.0.0.1:9/v1");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .args(["--config", cfg.to_str().unwrap()])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"/status\n/exit\n")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = stdout(&out);
+    assert!(text.contains("local \u{2192} big"), "{text}");
+    assert!(text.contains("local: small @"), "{text}");
+    assert!(text.contains("big: large @"), "{text}");
+}
