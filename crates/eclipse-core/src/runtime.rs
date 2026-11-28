@@ -421,6 +421,11 @@ impl Agent {
         self
     }
 
+    /// The settings of the selected route: `[provider]` unless a pin or a chain says otherwise.
+    pub fn selected_config(&self) -> Option<&crate::config::ProviderConfig> {
+        self.provider_cfg.as_ref()
+    }
+
     /// Where the route chain came from.
     pub fn chain_source(&self) -> crate::config::ChainSource {
         self.chain_source

@@ -13,6 +13,12 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   `--route` / `ECLIPSE_ROUTE` pin one; unknown names, duplicates, empty names, routes without
   `base_url`/`model`, and empty or unknown `fallback` entries are refused at load, naming the
   route or key.
+- **Fallback.** A `Router` provider tries the chain in order, one attempt per route, and hops
+  only on a transient failure (no answer, timeout, 408/429/5xx, a stream cut before any text).
+  A wrong key or a 400 fails the run and names the route. After text has been shown, a failure
+  does not hop. `eclipse run` prints `route: local → big (timeout)` when it hopped, and says
+  nothing otherwise; `/status`, the panel, `config show` and `models` are route-aware, and
+  `run --route NAME` / `ECLIPSE_ROUTE` pin a run with no fallback.
 - **Skills (`SKILL.md`).** A directory with a `SKILL.md` is a skill; the format is Hermes's,
   and a real Hermes skill loads unmodified (nested `metadata` blocks are tolerated and
   ignored). Discovered under `<config dir>/skills/`, the profile's `skills/`,

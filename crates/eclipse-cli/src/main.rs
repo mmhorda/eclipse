@@ -17,6 +17,7 @@ use eclipse_core::config::{self, process_env, Config, Policy};
 use eclipse_core::context_files;
 use eclipse_core::message::Role;
 use eclipse_core::plugins;
+use eclipse_core::router::describe_hops;
 use eclipse_core::runtime::{Agent, AgentEvent};
 use eclipse_core::session::{now_ms, AutoPrune, ExportFormat, SessionStore, PRUNE_CONFIRM_ABOVE};
 use eclipse_core::tools::{AllowAll, ToolRegistry};
@@ -49,6 +50,10 @@ struct Cli {
     /// The configuration file is not changed.
     #[arg(long, global = true)]
     model: Option<String>,
+    /// Use only this named route (`[[provider.route]]`, or `default`) and never fall back from
+    /// it. Without it, `ECLIPSE_ROUTE` is read; without that, `[provider] fallback` applies.
+    #[arg(long, global = true, value_name = "NAME")]
+    route: Option<String>,
     /// Use a profile: its config overlay, its own sessions, its own plugins
     /// (default: `default`, or $ECLIPSE_PROFILE)
     #[arg(long, global = true, env = "ECLIPSE_PROFILE")]
@@ -357,6 +362,8 @@ enum PromptOutcome {
     Replied {
         session: String,
         samples: Vec<TurnSample>,
+        /// Route hops made during the run; empty when the first route answered.
+        hops: Vec<eclipse_core::router::Hop>,
     },
     /// Ctrl-C stopped the run before it finished. The prompt stays in the session, so
     /// asking again (or a follow-up) continues the same conversation.
@@ -434,6 +441,7 @@ async fn run_prompt(
         Ok(run) => Ok(PromptOutcome::Replied {
             session: run.session_id,
             samples,
+            hops: run.hops,
         }),
         Err(Error::Cancelled) => Ok(PromptOutcome::Cancelled),
         Err(e) => Err(e.into()),
@@ -521,7 +529,12 @@ async fn repl(
             Ok(PromptOutcome::Replied {
                 session: id,
                 samples,
+                hops,
             }) => {
+                if let Some(line) = describe_hops(&hops) {
+                    eprintln!("{}", out.dim(&line));
+                }
+                status.last_hops = hops;
                 session = Some(id);
                 for s in samples {
                     status.record_with_context(s.usage, s.context_tokens, s.budget_tokens);
@@ -541,24 +554,33 @@ async fn repl(
 
 /// Load the config for the profile this invocation selected.
 fn load_config(cli: &Cli) -> Result<Config> {
-    Ok(Config::load_with_profile(
-        cli.config.as_deref(),
-        cli.profile.as_deref(),
-        &process_env,
-    )?)
+    let mut cfg =
+        Config::load_with_profile(cli.config.as_deref(), cli.profile.as_deref(), &process_env)?;
+    // `--route`, else `ECLIPSE_ROUTE`: an unknown name stops here and lists the real ones.
+    cfg.pin_route(cli.route.as_deref(), &process_env)?;
+    Ok(cfg)
 }
 
 /// What the banner and the status line need, read from the config this run loaded.
 fn build_status(agent: &Agent, cfg: &Config) -> status::Status {
+    let routes = agent.route_infos();
+    // The selected route, which is `[provider]` unless `--route` or a fallback chain says
+    // otherwise; `[provider]` itself may be empty.
+    let (model, endpoint) = match routes.first() {
+        Some(r) => (r.model.clone(), r.endpoint.clone()),
+        None => (cfg.provider.model.clone(), cfg.provider.base_url.clone()),
+    };
     let mut s = status::Status::new(
-        &cfg.provider.model,
-        &endpoint_short(&cfg.provider.base_url),
+        &model,
+        &endpoint_short(&endpoint),
         agent.context_budget(),
         cfg.workspace_root(&process_env).display().to_string(),
     );
     s.profile = cfg.profile.clone();
     s.max_iterations = agent.max_iterations();
     s.concurrency = agent.tool_concurrency();
+    s.pinned = agent.chain_source() == eclipse_core::config::ChainSource::Pinned;
+    s.routes = routes;
     s
 }
 
@@ -575,17 +597,26 @@ fn endpoint_short(url: &str) -> String {
 
 fn build_panel(agent: &Agent, cfg: &Config) -> status::Panel {
     let plugins = agent.plugins();
+    let routes = agent.route_infos();
+    let (model, endpoint) = match routes.first() {
+        Some(r) => (r.model.clone(), r.endpoint.clone()),
+        None => (cfg.provider.model.clone(), cfg.provider.base_url.clone()),
+    };
     status::Panel {
         version: env!("CARGO_PKG_VERSION").to_string(),
-        model: cfg.provider.model.clone(),
-        endpoint: cfg.provider.base_url.clone(),
+        model,
+        endpoint,
+        pinned: agent.chain_source() == eclipse_core::config::ChainSource::Pinned,
+        routes,
         profile: cfg.profile.clone(),
         workspace: cfg.workspace_root(&process_env).display().to_string(),
         session: None,
         budget: agent.context_budget(),
         max_iterations: agent.max_iterations(),
         concurrency: agent.tool_concurrency(),
-        stream: cfg.provider.stream,
+        stream: agent
+            .selected_config()
+            .map_or(cfg.provider.stream, |c| c.stream),
         tools: agent.tool_names(),
         plugins: plugins
             .plugins
@@ -941,23 +972,31 @@ async fn real_main() -> Result<()> {
             let cfg = load_config(&cli)?;
             let agent = Agent::from_config(&cfg)?;
             let style = Style::for_stdout().with_color_pref(cfg.cli.color);
-            let current = cli
-                .model
-                .clone()
-                .unwrap_or_else(|| cfg.provider.model.clone());
+            // The selected route, so the list is of the server a run would talk to: the pinned
+            // route, else the first of the chain, else `[provider]`.
+            let selected = agent.route_infos().into_iter().next();
+            let base_url = selected
+                .as_ref()
+                .map(|r| r.endpoint.clone())
+                .unwrap_or_else(|| cfg.provider.base_url.clone());
+            let current = cli.model.clone().unwrap_or_else(|| {
+                selected
+                    .as_ref()
+                    .map(|r| r.model.clone())
+                    .unwrap_or_else(|| cfg.provider.model.clone())
+            });
+            if let Some(r) = selected.as_ref().filter(|r| r.name != "default") {
+                println!("{} {}", style.dim("route:"), style.cyan(&r.name));
+            }
             match agent.list_models().await {
                 Ok(models) if models.is_empty() => {
                     println!(
-                        "{} answered, but named no models. Set `[provider] model` by hand.",
-                        style.dim(&cfg.provider.base_url)
+                        "{} answered, but named no models. Set the route's `model` by hand.",
+                        style.dim(&base_url)
                     );
                 }
                 Ok(models) => {
-                    println!(
-                        "{} {}",
-                        style.dim("endpoint:"),
-                        style.cyan(&cfg.provider.base_url)
-                    );
+                    println!("{} {}", style.dim("endpoint:"), style.cyan(&base_url));
                     for (i, m) in models.iter().enumerate() {
                         let mark = if *m == current {
                             style.green("*")
@@ -978,7 +1017,7 @@ async fn real_main() -> Result<()> {
                     eprintln!(
                         "{} could not list models at {}: {e}",
                         style.red("error:"),
-                        cfg.provider.base_url
+                        base_url
                     );
                     return Err(e.into());
                 }
@@ -1083,6 +1122,20 @@ async fn real_main() -> Result<()> {
                 } else {
                     for f in &cfg.dotenv.files {
                         println!("# .env: {}", f.display());
+                    }
+                }
+                // A config with no usable provider still shows; the chain is extra, not required.
+                if let Ok(chain) = cfg.chain() {
+                    use eclipse_core::config::ChainSource;
+                    let how = match chain.source {
+                        ChainSource::Default => "default route only",
+                        ChainSource::Fallback => "fallback chain",
+                        ChainSource::Pinned => "pinned, no fallback",
+                    };
+                    let names: Vec<&str> = chain.routes.iter().map(|r| r.name.as_str()).collect();
+                    println!("# routes: {} ({how})", names.join(" \u{2192} "));
+                    for r in &chain.routes {
+                        println!("#   {}: {} @ {}", r.name, r.config.model, r.config.base_url);
                     }
                 }
                 print!("{}", cfg.to_toml_redacted()?);
@@ -1430,7 +1483,13 @@ async fn real_main() -> Result<()> {
                     eprintln!("{}", style.dim("[cancelled]"));
                     std::process::exit(130);
                 }
-                PromptOutcome::Replied { samples, .. } => {
+                PromptOutcome::Replied { samples, hops, .. } => {
+                    // Not TTY-gated: it is a fact about where the answer came from, and it
+                    // goes to stderr so the reply on stdout stays pipeable. Silent when
+                    // nothing hopped.
+                    if let Some(line) = describe_hops(&hops) {
+                        eprintln!("{}", style.dim(&line));
+                    }
                     // One-shot stays pipeable: the readout is stderr, and only on a TTY.
                     if !samples.is_empty() && Style::for_stderr().color {
                         let mut st = build_status(&agent, &cfg);
@@ -1497,12 +1556,13 @@ async fn real_main() -> Result<()> {
                     }
                     _ => None,
                 };
+                let model = status.model.clone();
                 let setup = tui::Setup {
                     status,
                     groups: by_source.into_iter().collect(),
                     skills: skills_found.by_source(),
                     history,
-                    model: cfg.provider.model.clone(),
+                    model,
                     workspace: cfg.workspace_root(&process_env).display().to_string(),
                     profile: cfg.profile.clone(),
                     session: cli.session.clone(),
@@ -1593,6 +1653,22 @@ mod tests {
         assert!(cli.yes);
         assert!(
             matches!(cli.command, Some(Cmd::Run { prompt, .. }) if prompt == ["hello", "world"])
+        );
+    }
+
+    #[test]
+    fn route_is_a_global_flag_that_works_before_or_after_the_subcommand() {
+        for argv in [
+            ["eclipse", "--route", "local", "models"],
+            ["eclipse", "models", "--route", "local"],
+        ] {
+            let cli = Cli::try_parse_from(argv).unwrap();
+            assert_eq!(cli.route.as_deref(), Some("local"));
+        }
+        let cli = Cli::try_parse_from(["eclipse", "run", "hi"]).unwrap();
+        assert_eq!(
+            cli.route, None,
+            "no flag means no pin from the command line"
         );
     }
 }

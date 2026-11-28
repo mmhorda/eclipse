@@ -582,6 +582,17 @@ change the first route's model only (`route_infos()` reports it). A pinned route
 one, so its failures are named too. The error path needs no event: a failed run carries the
 trail inside `ProviderFailure::Routed`.
 
+**The CLI side.** `--route` is a global clap argument; `load_config` calls
+`Config::pin_route(flag, &process_env)` so an unknown name fails before anything else and the
+`.env` chain is honoured for `ECLIPSE_ROUTE`. `build_status` and `build_panel` read the model
+and endpoint from `Agent::route_infos()` (the selected route), not `cfg.provider`, which may be
+empty. `run` prints `describe_hops(&run.hops)` to stderr when non-empty and not otherwise (not
+TTY-gated: it is a fact about the answer, and stderr keeps stdout pipeable); the REPL does the
+same and stores the hops in `Status::last_hops`; the full-screen interface receives
+`UiEvent::Routed` before `Done`. `eclipse models` asks `Agent::list_models`, which goes to the
+selected route's `base_url`. `config show` prints `# routes:` comment lines from `chain()`
+above the redacted TOML. The dashboard shows the first route's model name only.
+
 ## One description per tool
 
 `ToolRegistry::descriptors()` returns a `ToolDescriptor` per registered tool — name,

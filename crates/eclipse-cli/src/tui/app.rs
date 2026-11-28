@@ -617,6 +617,14 @@ impl App {
     }
 
     /// The run finished (or failed). Unlocks the composer.
+    /// Say where the answer came from when it did not come from the first route.
+    pub fn on_routed(&mut self, hops: Vec<eclipse_core::router::Hop>) {
+        if let Some(line) = eclipse_core::router::describe_hops(&hops) {
+            self.note(NoteKind::Info, line);
+        }
+        self.status.last_hops = hops;
+    }
+
     pub fn on_done(&mut self, outcome: Result<String, String>) {
         self.running = false;
         self.activity = Activity::Idle;

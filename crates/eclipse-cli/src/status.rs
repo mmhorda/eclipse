@@ -7,6 +7,7 @@
 //! What is shown is what is actually known. A server that reports no usage gets `--`, never a
 //! made-up number: the whole point of this line is to be trusted at a glance.
 
+use eclipse_core::router::{describe_hops, Hop, RouteInfo};
 use eclipse_core::usage::{TurnUsage, UsageTotals};
 use std::time::Instant;
 
@@ -32,6 +33,24 @@ pub struct Status {
     /// not known, and then the row is left out rather than guessed).
     pub max_iterations: usize,
     pub concurrency: usize,
+    /// The chain a run tries, in order. Shown only when there is something to say: more than
+    /// one route, or a pin. A lone `default` route is the ordinary case and stays unmentioned.
+    pub routes: Vec<RouteInfo>,
+    /// Whether `routes` is a pin (`--route`) rather than a fallback chain.
+    pub pinned: bool,
+    /// What hopped during the last run; empty when nothing did.
+    pub last_hops: Vec<Hop>,
+}
+
+/// `local → big → cloud`, or `local (pinned)`: the chain on one line.
+pub fn chain_line(routes: &[RouteInfo], pinned: bool) -> String {
+    let names: Vec<&str> = routes.iter().map(|r| r.name.as_str()).collect();
+    let line = names.join(" \u{2192} ");
+    if pinned {
+        format!("{line} (pinned, no fallback)")
+    } else {
+        line
+    }
 }
 
 impl Status {
@@ -49,7 +68,15 @@ impl Status {
             started: Instant::now(),
             max_iterations: 0,
             concurrency: 1,
+            routes: Vec::new(),
+            pinned: false,
+            last_hops: Vec::new(),
         }
+    }
+
+    /// Whether the chain is worth a row: a pin, or more than one route.
+    fn shows_routes(&self) -> bool {
+        self.pinned || self.routes.len() > 1
     }
 
     /// Fold in one request's cost.
@@ -237,6 +264,18 @@ impl Status {
         };
         row("model", style.bold(&self.model));
         row("endpoint", self.endpoint.clone());
+        if self.shows_routes() {
+            row("routes", chain_line(&self.routes, self.pinned));
+            for r in &self.routes {
+                row(
+                    "",
+                    format!("{}: {} @ {}", r.name, r.model, endpoint_host(&r.endpoint)),
+                );
+            }
+        }
+        if let Some(hops) = describe_hops(&self.last_hops) {
+            row("last hop", hops.trim_start_matches("route: ").to_string());
+        }
         row(
             "profile",
             self.profile.clone().unwrap_or_else(|| "default".into()),
@@ -300,6 +339,17 @@ impl Status {
     }
 }
 
+/// `https://host:port/v1` → `host:port`.
+fn endpoint_host(url: &str) -> String {
+    url.split("://")
+        .last()
+        .unwrap_or(url)
+        .split('/')
+        .next()
+        .unwrap_or(url)
+        .to_string()
+}
+
 /// Break `text` on commas into lines of at most `width` characters, so a long tool list
 /// stays readable instead of running off the edge of the terminal.
 /// One row of the panel: a label column plus a value.
@@ -348,6 +398,9 @@ pub struct Panel {
     pub max_iterations: usize,
     pub concurrency: usize,
     pub stream: bool,
+    /// The route chain, as [`Status::routes`].
+    pub routes: Vec<RouteInfo>,
+    pub pinned: bool,
     pub tools: Vec<String>,
     pub plugins: Vec<String>,
     pub plugin_problems: Vec<String>,
@@ -377,6 +430,17 @@ impl Panel {
         ));
         out.push_str(&format!("{rule}\n"));
 
+        if self.pinned || self.routes.len() > 1 {
+            emit(
+                &mut out,
+                style,
+                "routes",
+                &chain_line(&self.routes, self.pinned),
+            );
+            for r in &self.routes {
+                out.push_str(&format!("  {}{}: {}\n", " ".repeat(11), r.name, r.model));
+            }
+        }
         if !self.tools.is_empty() {
             let body = format!("({}) {}", self.tools.len(), self.tools.join(", "));
             let mut lines = wrap(&body, 76);
@@ -446,6 +510,92 @@ mod tests {
     /// of spaces first rather than hard-coding the padding.
     fn flat(s: &str) -> String {
         s.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    fn chain() -> Vec<RouteInfo> {
+        ["local", "big", "cloud"]
+            .iter()
+            .map(|n| RouteInfo {
+                name: (*n).to_string(),
+                model: format!("{n}-model"),
+                endpoint: format!("http://{n}:8080/v1"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn status_shows_the_chain_with_the_model_each_route_serves() {
+        let mut s = Status::new("local-model", "local:8080", 1000, "/w".into());
+        s.routes = chain();
+        let detail = flat(&s.detail(&plain()));
+        assert!(
+            detail.contains("routes local \u{2192} big \u{2192} cloud"),
+            "{detail}"
+        );
+        assert!(detail.contains("big: big-model @ big:8080"), "{detail}");
+    }
+
+    #[test]
+    fn status_says_what_hopped_after_a_run_and_nothing_before_one() {
+        let mut s = Status::new("m", "h:1", 1000, "/w".into());
+        s.routes = chain();
+        assert!(!s.detail(&plain()).contains("last hop"));
+        s.last_hops = vec![Hop {
+            from: "local".into(),
+            to: "big".into(),
+            reason: "timeout".into(),
+        }];
+        let detail = flat(&s.detail(&plain()));
+        assert!(
+            detail.contains("last hop local \u{2192} big (timeout)"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn a_lone_default_route_is_not_worth_a_row() {
+        let mut s = Status::new("m", "h:1", 1000, "/w".into());
+        s.routes = chain().into_iter().take(1).collect();
+        assert!(!s.detail(&plain()).contains("routes"));
+    }
+
+    #[test]
+    fn a_pinned_route_is_shown_as_pinned_with_no_fallback() {
+        let mut s = Status::new("m", "h:1", 1000, "/w".into());
+        s.routes = chain().into_iter().take(1).collect();
+        s.pinned = true;
+        let detail = flat(&s.detail(&plain()));
+        assert!(
+            detail.contains("routes local (pinned, no fallback)"),
+            "{detail}"
+        );
+    }
+
+    #[test]
+    fn the_startup_panel_shows_the_chain_when_there_is_one() {
+        let panel = Panel {
+            version: "0".into(),
+            model: "local-model".into(),
+            endpoint: "http://local:8080/v1".into(),
+            profile: None,
+            workspace: "/w".into(),
+            session: None,
+            budget: 0,
+            max_iterations: 10,
+            concurrency: 1,
+            stream: true,
+            routes: chain(),
+            pinned: false,
+            tools: Vec::new(),
+            plugins: Vec::new(),
+            plugin_problems: Vec::new(),
+        };
+        let shown = flat(&panel.render(&plain()));
+        assert!(
+            shown.contains("routes local \u{2192} big \u{2192} cloud"),
+            "{shown}"
+        );
+        assert!(shown.contains("cloud: cloud-model"), "{shown}");
     }
 
     #[test]
@@ -562,6 +712,8 @@ mod tests {
             max_iterations: 10,
             concurrency: 3,
             stream: true,
+            routes: vec![],
+            pinned: false,
             tools: vec!["read_file".into(), "shell".into()],
             plugins: vec!["git-tools 0.1.0".into()],
             plugin_problems: vec!["plugin `broken`: api 99".into()],
@@ -592,6 +744,8 @@ mod tests {
             max_iterations: 0,
             concurrency: 1,
             stream: false,
+            routes: vec![],
+            pinned: false,
             tools: vec![],
             plugins: vec![],
             plugin_problems: vec![],

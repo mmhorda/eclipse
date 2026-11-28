@@ -106,10 +106,15 @@ async fn main() -> Result<()> {
     )?;
 
     let store = SessionStore::new(cfg.sessions_dir(&process_env)?);
+    let mut model_name = cfg.provider.model.clone();
     let (agent, config_error) = match Agent::from_config(&cfg) {
         Ok(a) => {
             for problem in &a.plugins().problems {
                 eprintln!("plugin: {problem}");
+            }
+            // `[provider]` may be absent when `fallback` names routes: show the first route's model.
+            if let Some(first) = a.route_infos().into_iter().next() {
+                model_name = first.model;
             }
             (Some(Arc::new(a)), None)
         }
@@ -121,7 +126,7 @@ async fn main() -> Result<()> {
     let state = Arc::new(AppState::new(
         agent,
         store,
-        cfg.provider.model.clone(),
+        model_name,
         config_error,
         token,
         login_ttl,

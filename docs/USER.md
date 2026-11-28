@@ -407,6 +407,45 @@ fails, the run fails and says which route did. An unknown name lists the routes 
 `eclipse models` and the `--route` flag go to the same route, so the list is always the one
 the run would talk to.
 
+**What a hop is, and what it is not.** A run moves on to the next route only for a failure
+that says the *server* was the problem and the request was fine: no answer at all
+(unreachable, timeout), 408, 429, 5xx, or a reply that broke off before any text was shown.
+A wrong key (401/403), a refused option or unknown model (400/404/422) and an unreadable
+reply do **not** hop: they fail the run and name the route, because moving on would hide a
+config error behind a slower success. Each route is tried once per run, in `fallback` order,
+and a route that already failed is never tried again in that run; the route that answered
+keeps serving the rest of the run.
+
+A route retries first, by its own `max_retries` (default 3, with backoff, so about fourteen
+seconds on a dead server) and only then hops. Set `max_retries = 0` on the routes you want to
+give up on quickly, which is what a local server you expect to be down sometimes should have.
+
+**Streaming.** If a route fails after some of the answer has already been printed, the run
+does **not** continue on the next route: replaying the turn would print the beginning twice,
+in different words. It fails and says so. A reply cut off before any text appeared is
+retried once on the same route (M10), and then hops if the cut repeats.
+
+**What it says.** Nothing, when the first route answered. When it did not, `eclipse run`
+prints one line on stderr, after the reply:
+
+```text
+route: local → big (timeout)
+route: local → big → cloud (timeout; HTTP 503)
+```
+
+A failed run names the route it stopped on, and every route when the whole chain failed:
+`every route failed (local: timeout; big: HTTP 503); the last said: ...`. `/status` and the
+startup panel list the chain with the model each route serves (`routes: local → big → cloud`)
+and, after a run, what hopped; a pinned run shows `routes: local (pinned, no fallback)`. The
+REPL and the full-screen interface print the same `route:` line when a turn hopped.
+`eclipse config show` prints the route table, with keys masked exactly as `[provider]`'s are.
+
+`--model` and `/model` change the model of the first route of the chain (or of the pinned
+route) only. The context budget and the summary setting come from the first route; a hop to a
+route with a smaller context window will be refused by that server with a 400, which fails
+the run and names the route. The web dashboard uses the configured chain but does not show
+hops yet; that is deliberately left for later.
+
 ### Provider failures
 
 What you are told, and what gets retried:

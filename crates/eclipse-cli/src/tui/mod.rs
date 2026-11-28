@@ -30,6 +30,8 @@ pub enum UiEvent {
     Agent(AgentEvent),
     /// A run ended: the session id, or a message for the transcript.
     Done(Result<String, String>),
+    /// The run answered after hopping between routes; sent just before `Done`.
+    Routed(Vec<eclipse_core::router::Hop>),
     Approval {
         tool: String,
         summary: String,
@@ -191,6 +193,10 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
             }
             Ok(UiEvent::Agent(e)) => {
                 app.on_event(e);
+                redraw = true;
+            }
+            Ok(UiEvent::Routed(hops)) => {
+                app.on_routed(hops);
                 redraw = true;
             }
             Ok(UiEvent::Done(outcome)) => {
@@ -625,6 +631,7 @@ fn submit(l: &Loop, app: &mut App, running_cancel: &mut Option<Cancel>, text: St
         .get_or_insert_with(|| l.agent.store().new_id())
         .clone();
     app.status.session = Some(id.clone());
+    app.status.last_hops.clear();
 
     let cancel = Cancel::new();
     *running_cancel = Some(cancel.clone());
@@ -651,7 +658,12 @@ fn submit(l: &Loop, app: &mut App, running_cancel: &mut Option<Cancel>, text: St
             .run_cancellable(Some(&id), &text, approver, &sink, &cancel)
             .await;
         let outcome = match result {
-            Ok(run) => Ok(run.session_id),
+            Ok(run) => {
+                if !run.hops.is_empty() {
+                    let _ = tx.send(UiEvent::Routed(run.hops));
+                }
+                Ok(run.session_id)
+            }
             Err(Error::Cancelled) => Err("cancelled".to_string()),
             Err(e) => Err(format!("{e:#}")),
         };
