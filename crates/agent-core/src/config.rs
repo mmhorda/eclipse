@@ -168,6 +168,12 @@ impl Default for ToolsConfig {
 pub struct SessionsConfig {
     /// Defaults to `<state_dir>/sessions`.
     pub dir: Option<PathBuf>,
+    /// Default for `sessions prune --keep-days`: delete sessions whose last activity is
+    /// older than this many days. 0 = disabled. Never applied automatically.
+    pub retention_keep_days: u64,
+    /// Default for `sessions prune --keep-count`: keep only the newest N sessions.
+    /// 0 = disabled. Never applied automatically.
+    pub retention_keep_count: usize,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -348,6 +354,10 @@ max_output_bytes = 32768
 
 [sessions]
 # dir = "~/.local/state/rust-agent/sessions"
+# Defaults for `rust-agent sessions prune` (0 = off). Nothing is ever pruned
+# automatically; these only apply when you run that command.
+# retention_keep_days = 0
+# retention_keep_count = 0
 
 [web]
 host = "127.0.0.1"

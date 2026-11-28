@@ -60,7 +60,7 @@ pub struct SessionStore {
 
 static COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn now_ms() -> u64 {
+pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -290,6 +290,62 @@ impl SessionStore {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(Error::io(&meta, e)),
         }
+    }
+
+    /// Ids of sessions a retention policy would delete: those whose last activity is older than `keep_days` days, plus all but the newest
+    /// `keep_count`. A limit of 0 is disabled; both 0 selects nothing. Last activity is
+    /// the final record's timestamp, or the file's mtime if the file has no readable
+    /// record (so corrupt transcripts can still be pruned). Nothing is deleted here.
+    pub fn prune_candidates(
+        &self,
+        keep_days: u64,
+        keep_count: usize,
+        now_ms: u64,
+    ) -> Result<Vec<String>> {
+        if keep_days == 0 && keep_count == 0 {
+            return Ok(Vec::new());
+        }
+        let rd = match std::fs::read_dir(&self.dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(e) => return Err(Error::io(&self.dir, e)),
+        };
+        let mut sessions: Vec<(u64, String)> = Vec::new();
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Some(id) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if validate_id(id).is_err() {
+                continue;
+            }
+            let from_records = self
+                .read_records(id)
+                .ok()
+                .and_then(|(r, _)| r.last().map(|r| r.ts));
+            let last = from_records.unwrap_or_else(|| {
+                entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                    .map_or(0, |d| d.as_millis() as u64)
+            });
+            sessions.push((last, id.to_string()));
+        }
+        sessions.sort_by(|a, b| b.cmp(a));
+        let cutoff = now_ms.saturating_sub(keep_days.saturating_mul(86_400_000));
+        Ok(sessions
+            .into_iter()
+            .enumerate()
+            .filter(|(i, (last, _))| {
+                (keep_count > 0 && *i >= keep_count) || (keep_days > 0 && *last < cutoff)
+            })
+            .map(|(_, (_, id))| id)
+            .collect())
     }
 
     /// The full stored transcript: every request/response turn and tool call, in order.
@@ -535,6 +591,75 @@ mod tests {
         assert_eq!(list[0].id, "new");
         assert_eq!(list[0].messages, 2);
         assert_eq!(list[1].preview, "first question");
+    }
+
+    fn write_session(dir: &Path, id: &str, ts: u64) {
+        let line = format!(r#"{{"ts":{ts},"message":{{"role":"user","content":"x"}}}}"#);
+        std::fs::write(dir.join(format!("{id}.jsonl")), line + "\n").unwrap();
+    }
+
+    #[test]
+    fn prune_candidates_by_age_and_count() {
+        const DAY: u64 = 86_400_000;
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        let now = 100 * DAY;
+        write_session(dir.path(), "fresh", now - DAY);
+        write_session(dir.path(), "mid", now - 10 * DAY);
+        write_session(dir.path(), "ancient", now - 60 * DAY);
+        std::fs::write(dir.path().join("notes.txt"), "x").unwrap();
+
+        assert!(store.prune_candidates(0, 0, now).unwrap().is_empty());
+        assert_eq!(store.prune_candidates(30, 0, now).unwrap(), ["ancient"]);
+        assert_eq!(
+            store.prune_candidates(5, 0, now).unwrap(),
+            ["mid", "ancient"]
+        );
+        assert_eq!(
+            store.prune_candidates(0, 1, now).unwrap(),
+            ["mid", "ancient"]
+        );
+        // Both limits: a session is removed if either one says so.
+        assert_eq!(
+            store.prune_candidates(30, 2, now).unwrap(),
+            ["ancient"],
+            "age and count overlap on the same session"
+        );
+        assert_eq!(
+            store.prune_candidates(5, 3, now).unwrap(),
+            ["mid", "ancient"]
+        );
+        assert!(SessionStore::new(dir.path().join("none"))
+            .prune_candidates(1, 1, now)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn prune_candidates_fall_back_to_mtime_for_unreadable_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        std::fs::write(dir.path().join("bad.jsonl"), "not json\n").unwrap();
+        let far_future = now_ms() + 365 * 86_400_000;
+        assert_eq!(store.prune_candidates(1, 0, far_future).unwrap(), ["bad"]);
+        assert!(store.prune_candidates(1, 0, now_ms()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn deleting_pruned_sessions_removes_sidecars_and_spares_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        write_session(dir.path(), "old", 1_000);
+        write_session(dir.path(), "new", now_ms());
+        store.rename("old", "Old one").unwrap();
+        store.rename("new", "New one").unwrap();
+        for id in store.prune_candidates(1, 0, now_ms()).unwrap() {
+            store.delete(&id).unwrap();
+        }
+        assert!(!dir.path().join("old.jsonl").exists());
+        assert!(!dir.path().join("old.meta.json").exists());
+        assert!(dir.path().join("new.jsonl").exists());
+        assert_eq!(store.title("new").unwrap().as_deref(), Some("New one"));
     }
 
     #[test]

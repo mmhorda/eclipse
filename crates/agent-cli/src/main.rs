@@ -3,7 +3,7 @@ mod ui;
 use agent_core::config::{self, process_env, Config};
 use agent_core::message::Role;
 use agent_core::runtime::{Agent, AgentEvent};
-use agent_core::session::{ExportFormat, SessionStore};
+use agent_core::session::{now_ms, ExportFormat, SessionStore};
 use agent_core::tools::{AllowAll, Approver};
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
@@ -76,6 +76,19 @@ enum SessionsCmd {
     Delete { id: String },
     /// Give a session a title, shown by `sessions list` and the dashboard
     Rename { id: String, title: String },
+    /// Delete old sessions (and their titles) by age and/or count. Limits default to
+    /// `sessions.retention_keep_days` / `retention_keep_count`; 0 disables a limit.
+    Prune {
+        /// Delete sessions whose last activity is older than N days
+        #[arg(long)]
+        keep_days: Option<u64>,
+        /// Keep only the newest N sessions
+        #[arg(long)]
+        keep_count: Option<usize>,
+        /// Required when more than 10 sessions would be deleted
+        #[arg(long)]
+        force: bool,
+    },
     /// Write the full transcript (turns and tool calls) to a file
     Export {
         id: String,
@@ -89,6 +102,9 @@ enum SessionsCmd {
         path: PathBuf,
     },
 }
+
+/// `sessions prune` refuses to delete more than this many sessions without `--force`.
+const PRUNE_CONFIRM_ABOVE: usize = 10;
 
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum ExportKind {
@@ -272,6 +288,36 @@ async fn real_main() -> Result<()> {
                 SessionsCmd::Delete { id } => {
                     store.delete(id)?;
                     println!("{} session {id}", style.green("deleted"));
+                }
+                SessionsCmd::Prune {
+                    keep_days,
+                    keep_count,
+                    force,
+                } => {
+                    let days = keep_days.unwrap_or(cfg.sessions.retention_keep_days);
+                    let count = keep_count.unwrap_or(cfg.sessions.retention_keep_count);
+                    if days == 0 && count == 0 {
+                        bail!(
+                            "nothing to prune: pass --keep-days and/or --keep-count, or set \
+                             sessions.retention_keep_days / retention_keep_count in the config"
+                        );
+                    }
+                    let doomed = store.prune_candidates(days, count, now_ms())?;
+                    if doomed.len() > PRUNE_CONFIRM_ABOVE && !*force {
+                        bail!(
+                            "{} sessions would be deleted; nothing was removed \
+                             (re-run with --force to confirm)",
+                            doomed.len()
+                        );
+                    }
+                    let mut removed = 0;
+                    for id in &doomed {
+                        match store.delete(id) {
+                            Ok(()) => removed += 1,
+                            Err(e) => eprintln!("{} {id}: {e}", style.yellow("skipped")),
+                        }
+                    }
+                    println!("{} {removed} session(s)", style.green("pruned"));
                 }
                 SessionsCmd::Rename { id, title } => {
                     store.rename(id, title)?;

@@ -326,3 +326,85 @@ fn sessions_export_writes_full_json_and_markdown_transcripts() {
     .status
     .success());
 }
+
+fn seed_aged_session(dir: &std::path::Path, id: &str, ts: u64) {
+    let line = format!(r#"{{"ts":{ts},"message":{{"role":"user","content":"q {id}"}}}}"#);
+    std::fs::write(dir.join(format!("{id}.jsonl")), line + "\n").unwrap();
+}
+
+#[test]
+fn sessions_prune_by_age_count_and_config_defaults() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".local/state/rust-agent/sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    seed_aged_session(&dir, "recent", now);
+    seed_aged_session(&dir, "recent2", now - 1000);
+    seed_aged_session(&dir, "old", 1_000);
+    run(home.path(), &["sessions", "rename", "old", "Old title"]);
+    assert!(dir.join("old.meta.json").exists());
+
+    // No limits anywhere: refuses instead of deleting anything.
+    let none = run(home.path(), &["sessions", "prune"]);
+    assert!(!none.status.success());
+    assert!(String::from_utf8_lossy(&none.stderr).contains("nothing to prune"));
+    assert!(dir.join("old.jsonl").exists());
+
+    let out = run(home.path(), &["sessions", "prune", "--keep-days", "30"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        stdout(&out).contains("pruned 1 session"),
+        "{}",
+        stdout(&out)
+    );
+    assert!(!dir.join("old.jsonl").exists() && !dir.join("old.meta.json").exists());
+    assert!(dir.join("recent.jsonl").exists());
+
+    // Limits can come from the config file.
+    let cfg = home.path().join("c.toml");
+    std::fs::write(&cfg, "[sessions]\nretention_keep_count = 1\n").unwrap();
+    let out = run(
+        home.path(),
+        &["--config", cfg.to_str().unwrap(), "sessions", "prune"],
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("pruned 1 session"));
+    assert!(dir.join("recent.jsonl").exists() && !dir.join("recent2.jsonl").exists());
+}
+
+#[test]
+fn sessions_prune_needs_force_above_ten_sessions() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".local/state/rust-agent/sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..12 {
+        seed_aged_session(&dir, &format!("s{i}"), 1_000 + i);
+    }
+    let refused = run(home.path(), &["sessions", "prune", "--keep-count", "1"]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("--force"));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 12);
+
+    // Exactly ten is allowed without --force.
+    let ten = run(home.path(), &["sessions", "prune", "--keep-count", "2"]);
+    assert!(ten.status.success(), "{ten:?}");
+    assert!(stdout(&ten).contains("pruned 10 session"));
+
+    for i in 12..24 {
+        seed_aged_session(&dir, &format!("s{i}"), 1_000 + i);
+    }
+    let forced = run(
+        home.path(),
+        &["sessions", "prune", "--keep-count", "1", "--force"],
+    );
+    assert!(forced.status.success(), "{forced:?}");
+    assert!(
+        stdout(&forced).contains("pruned 13 session"),
+        "{}",
+        stdout(&forced)
+    );
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+}
