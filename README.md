@@ -48,12 +48,20 @@ Built-in tools: `read_file`, `write_file`, `shell`, `fetch`. Each has a policy i
 approver says yes) or `allow`. Defaults: `read_file = allow`, everything else `ask`.
 
 - File tools are confined to `tools.workspace_root` (default: current directory);
-  `..` and symlink escapes are rejected.
-- `shell` runs with a timeout in the workspace; set `shell_allowlist` to restrict it to
-  named programs executed directly (no shell syntax).
-- `fetch` allows only `http(s)` and caps the body size.
+  `..` and symlink escapes (including dangling symlinks) are rejected. `read_file`
+  reads regular files only and at most `max_output_bytes`.
+- `shell` runs with a timeout in the workspace and captures at most `max_output_bytes`
+  per stream; set `shell_allowlist` to restrict it to named programs executed directly
+  (no shell syntax). Without an allowlist it is **not** confined to the workspace
+  beyond its working directory.
+- `fetch` allows only `http(s)`, caps the body size and does **not** follow redirects
+  (the `Location` is reported, so the model must ask again for the new URL).
 - Tool output is truncated before it goes back to the model.
-- The CLI asks on the terminal (`-y/--yes` auto-approves). The web dashboard has no
+- Runs on the same session are serialised within one process (not across the CLI and
+  dashboard at once), and tool calls left unanswered by an
+  interrupted run are closed with an "interrupted" result when the session resumes.
+- The CLI asks on the terminal (`-y/--yes` auto-approves); control characters in
+  model/tool text are escaped before display. The web dashboard has no
   approval UI yet, so `ask` tools are **declined** there.
 
 ### Storage
@@ -105,9 +113,11 @@ explanatory error and the dashboard starts with chat disabled.
 | `GET /api/sessions`, `GET /api/sessions/:id` | List / read sessions |
 | `POST /api/chat` `{message, session_id?}` | Server-sent events: `session`, `tool_call`, `tool_result`, `message` or `error`, `done` |
 
-The dashboard refuses to bind to non-loopback addresses and rejects requests whose
-`Host` or `Origin` is not loopback (DNS-rebinding / cross-site protection). There is
-**no authentication**; do not expose it through a proxy.
+The dashboard refuses to bind to non-loopback addresses, rejects requests whose `Host`
+is not loopback or whose `Origin` is not its own origin (DNS-rebinding / cross-site
+protection), sends a restrictive CSP and related headers, and allows at most 4 agent
+runs at once (HTTP 429 beyond that). There is **no authentication**; do not expose it
+through a proxy.
 
 ## Testing
 
@@ -126,9 +136,11 @@ Honest list of what is **not** implemented:
 - [ ] Dashboard authentication, so it could safely bind beyond loopback.
 - [ ] Multi-channel gateways (chat bots, email, messaging apps) — currently only CLI and web.
 - [ ] Long-term memory, context-window management / summarisation of long sessions.
-- [ ] Concurrency control for two simultaneous requests on the same session.
-- [ ] SSRF protection for `fetch` (private-address blocking), redirects policy, HTML-to-text.
-- [ ] Real sandboxing for `shell` (currently timeout + optional allowlist only).
+- [ ] SSRF protection for `fetch` (private/loopback address blocking; with `fetch = "allow"`
+      the model can reach local services), HTML-to-text.
+- [ ] Real sandboxing for `shell` (currently timeout + output cap + optional allowlist
+      only; on timeout only the direct child is killed, not background grandchildren).
+- [ ] Tolerate a truncated trailing line in a session file (currently the session fails to load).
 - [ ] Line editing / history in the REPL; markdown rendering.
 - [ ] Session deletion/rename/export; retention policy.
 - [ ] Native (non-OpenAI-compatible) provider APIs; retries and rate-limit backoff.
