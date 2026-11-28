@@ -67,7 +67,9 @@ jobs:
           cp LICENSE README.md CHANGELOG.md install.sh "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           cd dist
-          sha256sum -- * > SHA256SUMS
+          # Only the tarball: `*` would also match the staging directory it was built from, and
+          # sha256sum refuses a directory — which is how this step failed the first time it ran.
+          sha256sum -- *.tar.gz > SHA256SUMS
           cat SHA256SUMS
 
       # release notes = the CHANGELOG section for this version, verbatim. Writing them by hand in

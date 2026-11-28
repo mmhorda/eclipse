@@ -771,15 +771,22 @@ belongs where it is edited.
 notes, no release automation. The cron timer from M21's `cronjob_manage` belongs here too —
 `install.sh` is what would install the systemd user timer.
 
-- `install.sh` — `./install.sh` (build release, install `eclipse` + `eclipse-web` into
-  `--prefix`, default `~/.local`, write config if absent, print the PATH line),
-  `--uninstall` (remove binaries, keep config/state unless `--purge`), `--dry-run`,
-  `--force`. Must work as a non-root user and never touch a config that already exists.
-- `CHANGELOG.md` in keep-a-changelog form; version bumps in `Cargo.toml` (workspace) and a
-  `vX.Y.Z` tag per release.
-- Release automation: a workflow on tag that builds Linux x86_64 (and later macOS/Windows)
-  binaries, attaches them to a GitHub release with `SHA256SUMS`.
-- Deferred: crates.io (needs a registry decision), distro packaging.
+**Landed:** `install.sh` (build release, install into `--prefix`, default `$ECLIPSE_HOME` or
+`~/.eclipse`, write config if absent, print the PATH line; `--uninstall` keeps config/state,
+`--purge` removes them, `--dry-run`, `--force`, `--no-build`, `--upgrade`), verified by hand on
+a clean `$HOME`: install → `eclipse --version`, a second install leaving an edited
+`config.toml` byte-identical, `--uninstall` removing the binaries and the symlinks while the
+sessions survive, `--uninstall --purge --force` removing the directory. It refuses before
+building when `cargo` is missing or has no toolchain to run, rather than forwarding rustup's
+error. `.github/workflows/release.yml` builds on a `v*` tag and refuses a tag that disagrees
+with `Cargo.toml`, runs the suite first, and attaches the tarball, `SHA256SUMS` and the
+CHANGELOG section as the notes. `CHANGELOG.md` carries one `0.1.0` section (nothing in it was
+ever released) and `v0.1.0` is tagged.
+
+**Still to do:** the systemd user timer for the cron tool — `install.sh` is what would install
+it, and it lands with the scheduling milestone rather than before it. macOS and Windows
+binaries, and `[update]`'s release-channel check, follow the repository going public. Deferred:
+crates.io (needs a registry decision), distro packaging.
 
 Done when: a clean machine can `git clone` → `./install.sh` → `eclipse --version`; uninstall
 leaves nothing behind but config; a tag produces a release with binaries.
