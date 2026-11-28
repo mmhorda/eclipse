@@ -266,6 +266,12 @@ pub struct AgentConfig {
     pub max_consecutive_malformed_tool_calls: usize,
     pub system_prompt: String,
     pub max_iterations: usize,
+    /// Truncate a single context file past this many characters (head and tail kept, with a
+    /// visible marker). 0 = no per-file cap.
+    pub context_file_max_chars: usize,
+    /// Ceiling across every context file; whole files are dropped past it, broadest first,
+    /// and `eclipse context show` says which. 0 = no cap.
+    pub context_files_budget_chars: usize,
 }
 
 impl Default for AgentConfig {
@@ -277,6 +283,8 @@ Use tools only when they are needed, and explain briefly what you did."
                     .into(),
             max_iterations: 10,
             max_consecutive_malformed_tool_calls: 0,
+            context_file_max_chars: crate::context_files::DEFAULT_MAX_FILE_CHARS,
+            context_files_budget_chars: crate::context_files::DEFAULT_BUDGET_CHARS,
         }
     }
 }
@@ -448,6 +456,7 @@ pub struct Config {
     pub plugins: PluginsConfig,
     pub web: WebConfig,
     pub cli: CliConfig,
+    pub user: UserConfig,
     /// Which profile this was loaded as. Not part of the file: it comes from `--profile` /
     /// `ECLIPSE_PROFILE`, and only decides which overlay and which directories apply.
     #[serde(skip)]
@@ -456,6 +465,29 @@ pub struct Config {
     /// serialised: values are exactly what must not be printed.
     #[serde(skip)]
     pub dotenv: Dotenv,
+}
+
+/// `[user]`: the user model and the agent's memory file.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UserConfig {
+    /// The user model, relative to this profile's config directory unless absolute.
+    pub file: String,
+    /// The agent's memory file, same resolution.
+    pub memory_file: String,
+    /// Ceiling for `MEMORY.md` in characters. The `memory` tool refuses past this rather than
+    /// silently overwriting what is already there.
+    pub memory_budget_chars: usize,
+}
+
+impl Default for UserConfig {
+    fn default() -> Self {
+        Self {
+            file: "USER.md".into(),
+            memory_file: "MEMORY.md".into(),
+            memory_budget_chars: crate::memory::DEFAULT_BUDGET_CHARS,
+        }
+    }
 }
 
 /// `[plugins]`: where plugins live and which ones may load.
@@ -642,6 +674,28 @@ impl Config {
         Ok(self.state_dir(env)?.join("sessions"))
     }
 
+    /// The directory this profile's own files live in: `<config>/profiles/<name>` for a named
+    /// profile, the config directory itself for the default one.
+    pub fn context_dir(&self, env: EnvFn) -> Option<PathBuf> {
+        match &self.profile {
+            Some(name) => profile_dir(env, name),
+            None => config_path(env)
+                .and_then(|p| p.parent().map(Path::to_path_buf))
+                .or_else(|| config_dir(env)),
+        }
+    }
+
+    /// Where the global `AGENT.md` lives (the config directory, whatever `--config` says).
+    pub fn global_context_dir(&self, env: EnvFn) -> Option<PathBuf> {
+        config_path(env)
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .or_else(|| config_dir(env))
+    }
+
+    pub fn home(&self, env: EnvFn) -> Option<PathBuf> {
+        home_dir(env)
+    }
+
     pub fn workspace_root(&self, env: EnvFn) -> PathBuf {
         match &self.tools.workspace_root {
             Some(p) => expand_tilde(p, env),
@@ -767,6 +821,21 @@ max_iterations = 10
 # arguments that are not JSON). 0 is off: one slip deserves another try, a repeat is a pattern.
 # max_consecutive_malformed_tool_calls = 3
 # system_prompt = "You are a helpful personal assistant."
+# Context files are layered onto the system prompt: AGENT.md (this directory, plus every one
+# between the workspace and its repository root), then USER.md, then MEMORY.md. Their paths
+# are labelled in the prompt, and `eclipse context show` prints exactly what goes in.
+# Truncate a single file past this many characters (head and tail kept, with a marker).
+# context_file_max_chars = 6000
+# Ceiling across all of them; whole files are dropped past it, broadest first, and said so.
+# context_files_budget_chars = 12000
+
+# Who you are, and what the agent remembers about you between sessions.
+[user]
+# Both are relative to this profile's directory (this one, or profiles/<name>/).
+# file = "USER.md"
+# memory_file = "MEMORY.md"
+# Ceiling for MEMORY.md; the `memory` tool refuses past it rather than overwriting.
+# memory_budget_chars = 3000
 
 # Tool policies: "deny" (never), "ask" (needs approval), "allow" (no prompt).
 # The CLI asks on the terminal; the web dashboard shows Approve/Deny buttons. An
@@ -1563,5 +1632,64 @@ mod tests {
                 assert_eq!(mode, 0o600, "{}", f.display());
             }
         }
+    }
+
+    #[test]
+    fn the_user_section_has_the_defaults_the_docs_promise() {
+        let cfg = Config::default();
+        assert_eq!(cfg.user.file, "USER.md");
+        assert_eq!(cfg.user.memory_file, "MEMORY.md");
+        assert_eq!(cfg.user.memory_budget_chars, 3000);
+        assert_eq!(
+            cfg.agent.context_file_max_chars,
+            crate::context_files::DEFAULT_MAX_FILE_CHARS
+        );
+        assert_eq!(
+            cfg.agent.context_files_budget_chars,
+            crate::context_files::DEFAULT_BUDGET_CHARS
+        );
+    }
+
+    #[test]
+    fn the_context_and_memory_budgets_can_be_set_in_the_file() {
+        let cfg = Config::from_toml_str(
+            "[agent]\ncontext_file_max_chars = 100\ncontext_files_budget_chars = 200\n\
+             [user]\nfile = \"WHO.md\"\nmemory_file = \"FACTS.md\"\nmemory_budget_chars = 50\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.agent.context_file_max_chars, 100);
+        assert_eq!(cfg.agent.context_files_budget_chars, 200);
+        assert_eq!(cfg.user.file, "WHO.md");
+        assert_eq!(cfg.user.memory_file, "FACTS.md");
+        assert_eq!(cfg.user.memory_budget_chars, 50);
+    }
+
+    #[test]
+    fn the_default_profile_keeps_its_files_in_the_config_directory() {
+        let env = |k: &str| match k {
+            "HOME" => Some("/home/m".to_string()),
+            _ => None,
+        };
+        let mut cfg = Config::default();
+        assert_eq!(
+            cfg.context_dir(&env),
+            Some(PathBuf::from("/home/m/.config/eclipse"))
+        );
+        cfg.profile = Some("work".into());
+        assert_eq!(
+            cfg.context_dir(&env),
+            Some(PathBuf::from("/home/m/.config/eclipse/profiles/work"))
+        );
+    }
+
+    #[test]
+    fn the_starter_documents_the_context_files_without_sending_them() {
+        // Commented keys are documentation: the starter must still parse, and must not start
+        // sending a field a backend might reject.
+        let cfg = Config::from_toml_str(STARTER_CONFIG).unwrap();
+        assert_eq!(cfg.user.memory_file, "MEMORY.md");
+        assert!(STARTER_CONFIG.contains("context_files_budget_chars"));
+        assert!(STARTER_CONFIG.contains("[user]"));
+        assert!(STARTER_CONFIG.contains("USER.md"));
     }
 }

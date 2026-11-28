@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use clap::{Parser, Subcommand};
 use eclipse_core::cancel::Cancel;
 use eclipse_core::config::{self, process_env, Config};
+use eclipse_core::context_files;
 use eclipse_core::message::Role;
 use eclipse_core::plugins;
 use eclipse_core::runtime::{Agent, AgentEvent};
@@ -79,6 +80,32 @@ enum Cmd {
         #[command(subcommand)]
         action: ProfilesCmd,
     },
+    /// Show exactly what goes into the system prompt, and from where
+    Context {
+        #[command(subcommand)]
+        action: ContextCmd,
+    },
+    /// Read and edit what the agent remembers between sessions
+    Memory {
+        #[command(subcommand)]
+        action: MemoryCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ContextCmd {
+    /// Every context file layer, with character counts and anything truncated or dropped
+    Show,
+}
+
+#[derive(Subcommand)]
+enum MemoryCmd {
+    /// List the entries in MEMORY.md
+    List,
+    /// Open MEMORY.md in $EDITOR
+    Edit,
+    /// Drop the oldest entries until the file fits its budget
+    Prune,
 }
 
 #[derive(Subcommand)]
@@ -768,6 +795,137 @@ async fn real_main() -> Result<()> {
                 print!("{}", cfg.to_toml_redacted()?);
             }
         },
+        Some(Cmd::Context { action }) => match action {
+            ContextCmd::Show => {
+                let cfg = load_config(&cli)?;
+                let ctx = context_files::for_config(&cfg, &process_env);
+                println!("# profile: {}", cfg.profile_name());
+                println!(
+                    "# budget: {} chars across files, {} per file",
+                    cfg.agent.context_files_budget_chars, cfg.agent.context_file_max_chars
+                );
+                if ctx.is_empty() {
+                    println!("  (no context files: nothing to inject)");
+                }
+                let mut seen = 0usize;
+                for layer in ctx.layers() {
+                    seen += 1;
+                    let cut = if layer.truncated() {
+                        format!(", truncated from {}", layer.original_chars)
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "{seen}. {} — {} chars{cut} — {}",
+                        layer.name,
+                        layer.chars,
+                        layer.path.display()
+                    );
+                }
+                println!("# total: {} chars in {} file(s)", ctx.total_chars(), seen);
+                for note in &ctx.notes {
+                    println!("# {note}");
+                }
+                println!();
+                println!(
+                    "{}",
+                    context_files::assemble(&cfg.agent.system_prompt, &ctx, &[])
+                );
+            }
+        },
+        Some(Cmd::Memory { action }) => {
+            let cfg = load_config(&cli)?;
+            let dir = cfg.context_dir(&process_env).ok_or_else(|| {
+                anyhow::anyhow!("cannot determine the config directory: HOME is not set")
+            })?;
+            let path = dir.join(&cfg.user.memory_file);
+            let memory = eclipse_core::memory::Memory::new(&path, cfg.user.memory_budget_chars);
+            match action {
+                MemoryCmd::List => {
+                    let entries = memory.read()?;
+                    let shown = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                    if entries.is_empty() {
+                        println!(
+                            "{}: empty (budget {} chars)",
+                            shown.display(),
+                            memory.budget()
+                        );
+                    } else {
+                        println!(
+                            "{}: {} entries, {} of {} chars",
+                            shown.display(),
+                            entries.len(),
+                            memory.size()?,
+                            memory.budget()
+                        );
+                        for (i, entry) in entries.iter().enumerate() {
+                            println!("{}. {entry}", i + 1);
+                        }
+                    }
+                }
+                MemoryCmd::Edit => {
+                    let editor = std::env::var("EDITOR")
+                        .or_else(|_| std::env::var("VISUAL"))
+                        .unwrap_or_else(|_| "vi".into());
+                    if !path.exists() {
+                        std::fs::write(&path, "")
+                            .with_context(|| format!("creating {}", path.display()))?;
+                    }
+                    let status = std::process::Command::new(&editor).arg(&path).status();
+                    match status {
+                        Ok(s) if s.success() => {}
+                        Ok(s) => bail!("{editor} exited with {s}"),
+                        Err(e) => bail!("could not run {editor}: {e}"),
+                    }
+                    let size = memory.size()?;
+                    if memory.budget() > 0 && size > memory.budget() {
+                        eprintln!(
+                            "note: {} is {size} chars, over its {} char budget; the agent sees \
+                             it anyway, but the memory tool will refuse to add more",
+                            path.display(),
+                            memory.budget()
+                        );
+                    }
+                }
+                MemoryCmd::Prune => {
+                    let entries = memory.read()?;
+                    let budget = memory.budget();
+                    if budget == 0 {
+                        println!("no budget set (user.memory_budget_chars = 0): nothing to prune");
+                    } else {
+                        // Newest last: keep from the end until the budget is spent, so what
+                        // goes is the oldest — a memory written last is the one in use.
+                        let mut kept: Vec<String> = Vec::new();
+                        let mut used = 0usize;
+                        for entry in entries.iter().rev() {
+                            let cost = entry.chars().count() + 2;
+                            if used + cost > budget && !kept.is_empty() {
+                                break;
+                            }
+                            used += cost;
+                            kept.push(entry.clone());
+                        }
+                        kept.reverse();
+                        let dropped = entries.len() - kept.len();
+                        if dropped == 0 {
+                            println!(
+                                "{} fits its {budget} char budget: nothing to prune",
+                                path.display()
+                            );
+                        } else {
+                            memory.replace(kept.clone())?;
+                            println!(
+                                "pruned {dropped} entr(y/ies); {} left, {used} of {budget} chars",
+                                kept.len()
+                            );
+                            for entry in &entries[..dropped] {
+                                println!("  - {}", entry.lines().next().unwrap_or(""));
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Some(Cmd::Sessions { action }) => {
             let cfg = load_config(&cli)?;
             let store = SessionStore::new(cfg.sessions_dir(&process_env)?);

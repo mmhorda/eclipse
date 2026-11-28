@@ -8,6 +8,25 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Added
 
+- **Context files, layered onto the system prompt.** `AGENT.md` (the config directory, plus
+  every one from the workspace up to its repository root), `USER.md` and `MEMORY.md` are read
+  per run and injected in a documented order, each labelled `## <file> (<path>)` so a bad rule
+  is traceable to the file that carried it. A project `AGENT.md` changes behaviour on a live
+  run without a restart. `eclipse context show` prints every layer with its path and character
+  count, plus the prompt it produces.
+- **`MEMORY.md`, and the `memory` tool that writes it.** Entries are `§`-separated free text;
+  the tool takes `add` / `patch` / `remove` / `list`, refuses past `user.memory_budget_chars`
+  (default 3000) by handing back the current entries instead of overwriting, and every change
+  is reported in the transcript. Writes take an advisory `flock` and replace the file
+  atomically, so a CLI and a dashboard cannot interleave or leave half a file.
+- `eclipse memory list | edit | prune` to read, edit and shrink the file by hand; `prune`
+  drops the oldest entries until it fits.
+- Budgets that never truncate silently, and never overshoot: `agent.context_file_max_chars`
+  (default 6000, head and tail kept with a `[… truncated: N chars …]` marker counted inside the
+  cap), `agent.context_files_budget_chars` (default 12000; past it files are dropped
+  broadest-first, and the last survivor is clipped rather than lost), and `[user]` for the file
+  names.
+
 - **A provider failure you can act on.** `Error::Provider` now carries a `ProviderFailure`
   instead of a formatted string: `kind()`, `is_retryable()`, `status()`, `body()`,
   `request_id()`, `retry_after_secs()` and `hint()`, over `Transport`, `Unauthorized`,

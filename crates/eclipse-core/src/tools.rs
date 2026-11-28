@@ -282,7 +282,7 @@ pub fn truncate(mut s: String, max: usize) -> String {
     s
 }
 
-fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolError> {
+pub(crate) fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolError> {
     args.get(key)
         .and_then(Value::as_str)
         .ok_or_else(|| ToolError::InvalidArgs(format!("missing string field `{key}`")))

@@ -105,21 +105,6 @@ impl RunOptions {
 
 /// The configured system prompt followed by each plugin's prompt fragments, separated by a
 /// blank line. Fragments are additive only: a plugin cannot rewrite or drop the prompt.
-fn join_prompt(base: &str, fragments: &[String]) -> String {
-    let mut out = base.trim_end().to_string();
-    for fragment in fragments {
-        let fragment = fragment.trim();
-        if fragment.is_empty() {
-            continue;
-        }
-        if !out.is_empty() {
-            out.push_str("\n\n");
-        }
-        out.push_str(fragment);
-    }
-    out
-}
-
 pub struct Agent {
     provider: Arc<dyn ChatProvider>,
     tools: Arc<ToolRegistry>,
@@ -137,6 +122,9 @@ pub struct Agent {
     max_malformed_calls: usize,
     /// How many of one turn's tool calls may be in flight at once (1 = one at a time).
     tool_concurrency: usize,
+    /// The context files this agent was built with: kept so `eclipse context show` can print
+    /// exactly what went into the prompt, paths and byte counts included.
+    context: crate::context_files::Context,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -188,6 +176,7 @@ impl Agent {
             hooks: Arc::new(crate::hooks::LoopHooks::default()),
             max_malformed_calls: 0,
             tool_concurrency: 1,
+            context: crate::context_files::Context::default(),
             locks: Mutex::default(),
         }
     }
@@ -281,6 +270,17 @@ impl Agent {
         self
     }
 
+    /// The context files gathered for this agent (`AGENT.md`, `USER.md`, `MEMORY.md`), in
+    /// injection order, with what was truncated or dropped.
+    pub fn context(&self) -> &crate::context_files::Context {
+        &self.context
+    }
+
+    pub fn with_context(mut self, ctx: crate::context_files::Context) -> Self {
+        self.context = ctx;
+        self
+    }
+
     pub fn from_config(cfg: &Config) -> Result<Self> {
         Self::from_config_with_env(cfg, &process_env)
     }
@@ -303,10 +303,28 @@ impl Agent {
             registry.register(tool, policy);
         }
         let hooks = Hooks::new(loaded.hooks(), workspace, cfg.profile_name());
-        let registry = registry.with_hooks(hooks);
+        let mut registry = registry.with_hooks(hooks);
+
+        // The memory tool writes MEMORY.md, which is the agent's own file rather than the
+        // user's data: it is registered as `allow` so remembering a fact does not turn every
+        // turn into an approval prompt. Every change is reported in the transcript anyway.
+        if let Some(dir) = cfg.context_dir(env) {
+            let memory = crate::memory::Memory::new(
+                dir.join(&cfg.user.memory_file),
+                cfg.user.memory_budget_chars,
+            );
+            registry.register(
+                Arc::new(crate::tools_memory::MemoryTool::new(memory)),
+                crate::config::Policy::Allow,
+            );
+        }
 
         let store = SessionStore::new(cfg.sessions_dir(env)?);
-        let prompt = join_prompt(&cfg.agent.system_prompt, &loaded.prompts());
+        // The layered context: the configured prompt, the AGENT.md files found from the
+        // workspace, plugin fragments, then USER.md and MEMORY.md.
+        let ctx = crate::context_files::for_config(cfg, env);
+        let prompt =
+            crate::context_files::assemble(&cfg.agent.system_prompt, &ctx, &loaded.prompts());
         Ok(Self::new(
             Arc::new(provider),
             Arc::new(registry),
@@ -314,6 +332,7 @@ impl Agent {
             prompt,
             cfg.agent.max_iterations,
         )
+        .with_context(ctx)
         .with_max_malformed_calls(cfg.agent.max_consecutive_malformed_tool_calls)
         .with_tool_concurrency(cfg.tools.concurrency)
         .with_context_budget(cfg.provider.context_budget_tokens)
@@ -2398,14 +2417,23 @@ mod tests {
 
     #[test]
     fn plugin_prompt_fragments_are_appended_not_substituted() {
-        assert_eq!(join_prompt("base", &[]), "base");
+        // Assembly moved to `context_files::assemble` when the context files landed; this
+        // keeps the promise the plugins made to their authors: a fragment is added to the
+        // prompt, never instead of it, and a blank one adds nothing.
+        let none = crate::context_files::Context::default();
+        assert_eq!(crate::context_files::assemble("base", &none, &[]), "base");
         assert_eq!(
-            join_prompt("base", &["one".into(), "two".into()]),
+            crate::context_files::assemble("base", &none, &["one".into(), "two".into()]),
             "base\n\none\n\ntwo"
         );
-        // Blank fragments are skipped, and a missing base leaves no leading blank lines.
-        assert_eq!(join_prompt("", &["  only  ".into()]), "only");
-        assert_eq!(join_prompt("base", &["   ".into()]), "base");
+        assert_eq!(
+            crate::context_files::assemble("", &none, &["  only  ".into()]),
+            "only"
+        );
+        assert_eq!(
+            crate::context_files::assemble("base", &none, &["   ".into()]),
+            "base"
+        );
     }
 
     #[tokio::test]

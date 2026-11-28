@@ -8,7 +8,7 @@ milestone below carries the design decisions already made so they are not re-lit
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
 - **Status:** 0.1.0, alpha. Core loop, CLI, dashboard, sessions, streaming, cancellation,
   approvals, plugins, profiles, provider wire profiles all work and are tested.
-  410 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
+  444 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (public, Apache-2.0).
 - **Read next:** [docs/USER.md](USER.md) for how it behaves today,
   [docs/TECHNICAL.md](TECHNICAL.md) for how it is built, [docs/RIG-STUDY.md](RIG-STUDY.md)
@@ -23,8 +23,8 @@ surface (`975318d`). Details in `CHANGELOG.md`.
 
 | # | Milestone | Why it is here | Size |
 |---|---|---|---|
-| **M1** | `.env` + per-surface, per-profile config | **done**, except `[user]` — that lands with M2, whose file it points at | M |
-| M2 | Context files: `AGENT.md`, `USER.md`, `MEMORY.md` | the agent needs a persona, a user model and a memory before skills make sense | L |
+| **M1** | `.env` + per-surface, per-profile config | **done** — `[user]` landed with M2 | M |
+| **M2** | Context files: `AGENT.md`, `USER.md`, `MEMORY.md` | **done** — the agent knows who it is talking to, and a repo can tell it how to work | L |
 | M3 | Tools schema, one source of truth | plugins, skills and docs all describe tools; needs one schema | M |
 | M4 | Skills (`SKILL.md`) | the big capability multiplier, and the reason for M2's memory | L |
 | M5 | `scripts/` the agent writes | small, high value: a workflow becomes a file | S |
@@ -53,16 +53,19 @@ Recommended order is the table order. M10 can swap with M11 if a provider is fla
 M1 → M2 → M4 is the spine: config decides where the files live, M2 defines what goes into
 the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved.
 
-## Now — M9, M10, M11 and M16 landed; next is M9b's `[hooks]` table
+## Now — M1, M2, M9, M10, M11 and M16 landed; next is M3 → M4
 
-**State:** M1, M9, M10, M11 and M16 are done. `.env`, precedence and redaction, `[cli]`,
-`[web]` and the hook surface are all in, and every one of them drives something real; 410
-tests, `fmt` + `clippy -D warnings` clean. M1's only open item is `[user]`, which waits for
-the file M2 delivers.
+**State:** M1, M2, M9, M10, M11 and M16 are done. `.env`, precedence and redaction, `[cli]`,
+`[web]`, the hook surface and the context files are all in, and every one of them drives
+something real; 444 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
+with M2, which is what it was waiting for.
 
 Next, in this order:
 
-1. **M9b — make the hooks reachable.** A `[hooks]` table naming shipped hooks
+1. **M3 — one tool schema, then M4 (skills).** The spine the plan was built around: M2 gave the
+   agent a persona, a user model and a memory; M4 turns a workflow into a file, and it needs M3
+   so that plugins, skills and docs all describe tools the same way.
+2. **M9b — make the hooks reachable.** A `[hooks]` table naming shipped hooks
    (`redact-secrets` first). It needs a settings story before it needs code. The other two
    M9b items are blocked, not skipped: `documents` / `history` in `RequestPatch` wait for
    M14's trace/cassette shape, and `repair(name, args)` waits for M13's per-run hook state.
@@ -187,6 +190,51 @@ Design:
 Done when: a repo `AGENT.md` changes behaviour on a live run; `USER.md`/`MEMORY.md` are
 injected and traceable in `eclipse context show`; the `memory` tool refuses at the budget and
 survives two concurrent writers; truncation is visible, never silent; docs + tests.
+
+**State: done.** Three modules, all pure or narrowly scoped:
+
+- `context_files.rs` — discovery and assembly, no I/O beyond reading. The project walk starts at
+  the workspace and goes *up*, collecting `AGENT.md` or `.eclipse/AGENT.md`, stopping after the
+  directory that holds `.git` and never above `$HOME`; the list is reversed so the nearest file
+  is injected last and gets the last word. Paths are canonicalised before they go in a label.
+- `memory.rs` — `MEMORY.md` as `§`-separated entries, with the budget, the `flock` and the
+  atomic replace.
+- `tools_memory.rs` — the `memory` tool over that file, `add` / `patch` / `remove` / `list`.
+  Registered as `allow`: it writes the agent's own file, not the user's data, and every change
+  is reported in the transcript. A `deny` in `[tools]` is not needed to keep it quiet — the
+  budget is what keeps it honest.
+
+Decisions worth keeping:
+
+- **What a model sees is not what the file stores.** `MEMORY.md` is injected as a bullet list:
+  `§` on its own line is a storage detail, and a model reading separators is a model reading
+  noise. `USER.md` and `AGENT.md` go in verbatim — they are the user's own prose.
+- **Drop cheapest-first, clip the survivor.** Past the total budget, the broadest `AGENT.md` goes
+  first, then narrower ones, then `MEMORY.md`, then `USER.md` — and the last file left is clipped
+  to fit rather than dropped, because a `USER.md` missing its tail is recoverable and an agent
+  that no longer knows who it is talking to is not. Both caps are hard: the truncation marker is
+  counted inside them. Every drop and every clip is named in the notes `eclipse context show`
+  prints.
+- **A missing directory is not an error.** No config directory, no profile directory, no files:
+  an empty `Context`, and the prompt is just the configured string.
+- **The profile decides where the files live.** The default profile keeps them in the config
+  directory; a named profile in `profiles/<name>`. `[user] file` / `memory_file` are resolved
+  there unless absolute, which is what M1's `[user]` section was waiting for.
+- **Memory has no timestamps.** The file is meant to be read and edited by hand; a memory that
+  needs a date carries it in the text.
+- **`prune` keeps the newest.** With no timestamps, "oldest" means "earlier in the file", so
+  pruning drops from the top until the budget is met — the entry written last is the one in use.
+
+Verified by hand as well as by test: a mock provider recorded the request a real `eclipse run`
+sent from a repository with a root and a nested `AGENT.md`, and the system message carried the
+global rule, the repo rule, the leaf rule, the user model and the memory, in that order and
+labelled; the model then called `memory add`, the file grew, and the tool result came back in
+the next request.
+
+Left for later, deliberately: skills (`SKILL.md`, M4) on top of this; a `[user]` overlay that
+differs per profile *surface* (CLI vs dashboard) — the section is one file today; and a
+`MEMORY.md` conflict strategy beyond "last writer wins inside the lock" (no merging, no
+provenance).
 
 ## M3 — Tools schema
 
@@ -757,7 +805,7 @@ exactly once and is visible in the readout.
 ```sh
 cd /mnt/sandbox/projects/rust-agent
 git pull                              # repo: github.com/mmhorda/eclipse
-cargo test --workspace --offline      # 410 tests, must be green before anything else
+cargo test --workspace --offline      # 444 tests, must be green before anything else
 ./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why
 ```
 

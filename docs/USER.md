@@ -11,6 +11,7 @@ repository; where something is approximate or missing, it says so.
 - [Quickstart](#quickstart)
 - [First run](#first-run)
 - [Configuration](#configuration)
+- [Context files and memory](#context-files-and-memory)
 - [`eclipse run`](#eclipse-run)
 - [The REPL](#the-repl)
 - [Tools and approvals](#tools-and-approvals)
@@ -288,6 +289,8 @@ stream = true                 # token streaming
 max_retries = 3               # what is worth repeating (see Provider failures below)
 retry_base_delay_ms = 2000    # backoff base: 2 s, 4 s, 8 s ...
 context_budget_tokens = 0     # 0 = never trim (see Context trimming)
+context_file_max_chars = 6000 # truncate a single AGENT/USER/MEMORY file past this
+context_files_budget_chars = 12000  # drop whole files past this total
 context_summarize = true      # summarise trimmed turns (needs context_budget_tokens > 0)
 # Optional, and each sent only when set:
 # top_p = 0.95
@@ -314,6 +317,11 @@ fetch_html = "text"           # "text" (convert HTML) | "raw"
 max_output_bytes = 32768      # cap on what any tool returns to the model
 concurrency = 1               # tool calls from one turn that may run at once (0 = 1)
 shell_allowlist = []          # empty = unrestricted `sh -c`
+
+[user]
+file = "USER.md"              # relative to this profile's directory
+memory_file = "MEMORY.md"
+memory_budget_chars = 3000    # the memory tool refuses past this
 
 [sessions]
 dir = ...                     # default: <state>/sessions
@@ -375,6 +383,69 @@ always reported as they came.
 
 Unknown values for a policy (anything other than `deny`/`ask`/`allow`) are rejected
 when the config loads.
+
+## Context files and memory
+
+Three files, on disk, that the agent reads before it answers:
+
+| File | Who writes it | Where | What it is for |
+|---|---|---|---|
+| `AGENT.md` | you | the config directory, and every directory from the workspace up to its repository root | how to work here: conventions, commands, gotchas |
+| `USER.md` | you | this profile's directory | who you are: preferences, environment, standing rules |
+| `MEMORY.md` | the agent (and you) | this profile's directory | durable facts it learned, between sessions |
+
+The profile directory is the config directory for the default profile and
+`<config>/profiles/<name>/` for a named one. All three are optional: no files, no layers.
+
+**Discovery.** `AGENT.md` is looked for in the workspace and then in each directory above it,
+stopping after the one holding `.git` and never above `$HOME`. Both `AGENT.md` and
+`.eclipse/AGENT.md` count (`AGENT.md` wins if both exist), so a repo that does not want the
+file in its root can hide it. The order is outermost first: a nested project rule overrides
+the repo's, which overrides the global one.
+
+**What gets injected.** The configured `[agent] system_prompt` first, then the `AGENT.md`
+files, then any plugin prompt fragments, then `USER.md`, then `MEMORY.md`. Each file layer is
+labelled with its own path:
+
+```
+## AGENT.md (/home/you/repo/AGENT.md)
+
+Never touch the vendored tree.
+```
+
+So a rule that turns out to be wrong is traceable to the file that carried it. `MEMORY.md` is
+injected as a bullet list — the `§` separators are how the file is stored, not how the model
+should read it.
+
+**Budgets, and never a silent cut.** `agent.context_file_max_chars` (default 6000) truncates a
+single file, keeping its head and its tail with a `[… truncated: N chars …]` marker in the
+middle; the marker counts towards the cap, so 6000 means 6000. `agent.context_files_budget_chars`
+(default 12000) caps the total: past it, files are dropped cheapest first — the broadest
+`AGENT.md`, then narrower ones, then `MEMORY.md`, then `USER.md`. The last one left is **clipped
+to fit rather than thrown away**: an oversized `USER.md` loses its tail, and the agent still
+knows who it is talking to. Every drop and clip is named in `eclipse context show`.
+
+`eclipse context show` prints all of it: each layer with its path and character count, the
+notes, and the exact prompt they produce. It is a read-only command — nothing is sent anywhere.
+
+**Memory.** The agent has a `memory` tool (`add`, `patch`, `remove`, `list`) that writes
+`MEMORY.md`. It refuses past `[user] memory_budget_chars` (default 3000) and hands back the
+current entries instead of overwriting anything, so the next attempt can prune rather than
+guess. Writes take a lock and replace the file atomically: the CLI and the dashboard cannot
+interleave, and a crash cannot leave half a file. Every change shows up in the transcript as
+`memory: …`, so nothing is remembered behind your back.
+
+By hand:
+
+```sh
+eclipse memory list      # entries, sizes, budget
+eclipse memory edit      # $EDITOR on the file
+eclipse memory prune     # drop the oldest entries until it fits
+```
+
+`prune` treats "oldest" as "earlier in the file" — entries carry no timestamps, because the
+file is meant to be readable and editable by hand. A memory that needs a date says so in its
+text.
 
 ## `eclipse run`
 

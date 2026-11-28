@@ -22,6 +22,9 @@ or keys.
 - **Extensible without a fork:** a plugin is a directory with a `plugin.toml` — it can add
   tools, append prompt fragments, declare a provider wire profile, or guard tool calls with
   hooks. No ABI, no interpreter, no rebuild (`examples/plugins/`).
+- **Profilable and told who it is talking to:** a repo's `AGENT.md`, your `USER.md` and the
+  agent's own `MEMORY.md` are layered onto the system prompt, each labelled with the path it
+  came from; `eclipse context show` prints exactly what goes in and what was cut.
 - **Profiles:** one install, several setups — each with its own config overlay, sessions,
   history and plugins (`--profile work`).
 - **A real full-screen interface:** transcript, composer and a live readout (context fill,

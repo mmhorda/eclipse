@@ -62,7 +62,10 @@ checked in CI), licence `Apache-2.0`.
 | `tools` | `Tool` and `Approver` traits, `ToolRegistry` (policy gating, dispatch, output cap), `ReadFile`, `WriteFile`, `Shell`, `Fetch`, workspace confinement. |
 | `netguard` | SSRF classification: which hosts and IP addresses `fetch` may contact; DNS resolution with a timeout. |
 | `html` | Dependency-free approximate HTML → plain-text converter used by `fetch`. |
-| `context` | Token estimation, trimming plan, trim/summary notes, the summarisation request and its input caps. |
+| `context` | Token estimation, trimming plan, trim/summary notes, the summarisation request and its input caps. (Per-session, for trimmed turns — a different mechanism from the files below.) |
+| `context_files` | The layered context: discovery of `AGENT.md` (workspace up to the repository root, never above `$HOME`), reading `USER.md` / `MEMORY.md`, per-file truncation and the total budget's drop order, and assembly into the labelled system prompt. Pure apart from reading. |
+| `memory` | `MEMORY.md` itself: `§`-separated entries, the character budget, an advisory `flock` and an atomic replace, and the `Outcome` a mutation reports. |
+| `tools_memory` | The `memory` tool over that file: `add` / `patch` / `remove` / `list`, `allow` by default because it writes the agent's own file. |
 | `session` | `SessionStore`: JSONL transcripts, title/memory/lock sidecars, the `SessionLock` guard, listing, delete, export, retention/prune/auto-prune, crash repair. |
 | `token` | `random_hex` / `generate` (OS CSPRNG via `getrandom`) and `constant_time_eq`; used for the dashboard token, login ids and approval ids. |
 | `error` | The single `Error` enum (`Config`, `Io`, `Parse`, `Provider`, `Session`, `MaxIterations`, `Cancelled`, `Stopped`) and `Result` alias (`thiserror`), plus the provider failure taxonomy: `ProviderFailure`, its `kind()` / `is_retryable()` / `status()` / `body()` / `request_id()` and `HttpFailure` with the body, request id, `Retry-After` and a hint worth acting on. |
@@ -284,6 +287,54 @@ Defaults: `provider.timeout_secs = 120`, `stream = true`, `max_retries = 3`,
 `retention_keep_count = 0`, `auto_prune = false`, `lock_wait_secs = 30`; `web.host =
 127.0.0.1`, `web.port = 8787`, `web.session_ttl_hours = 12`; `cli.color = None`,
 `cli.markdown = None`, `cli.approval = ask`, `cli.history_size = 1000`.
+
+## Context files: discovery, budgets and assembly
+
+The system prompt is assembled per agent, not stored: `agent.system_prompt` is only the base.
+
+```
+[agent] system_prompt
+<config>/AGENT.md                       global
+<workspace>…/AGENT.md                   nearest last, walking up to the repo root
+  (plugin prompt fragments)
+<profile>/USER.md
+<profile>/MEMORY.md
+```
+
+Every file layer is labelled `## <file> (<canonical path>)`. Paths are canonicalised: a label
+reading `repo/sub/../../home/...` helps nobody, and the label exists precisely so a bad rule
+can be traced to the file that carried it.
+
+**Discovery.** The walk starts at `tools.workspace_root` (the current directory by default) and
+goes up, taking `AGENT.md`, or `.eclipse/AGENT.md` when there is no plain one. It stops *after*
+the directory holding `.git` — that directory is the project root and its file belongs to the
+project — and never above `$HOME`. The list is reversed before injection so the innermost file
+is applied last. `MAX_WALK = 64` bounds a pathological tree.
+
+**Truncation** is per file: past `agent.context_file_max_chars` (6000) the head and the tail
+are kept with `[… truncated: N chars …]` between them, cut on character boundaries.
+**The total budget** is `agent.context_files_budget_chars` (12000). Past it, whole layers are
+dropped cheapest-first: the broadest `AGENT.md`, then the narrower ones, then `MEMORY.md`, then
+`USER.md`. The **last survivor is clipped rather than dropped** (below `MIN_CLIP = 120` chars of
+room it goes too) — a 9000-character `USER.md` losing its tail is recoverable, an agent that no
+longer knows who it is talking to is not. Every drop and clip lands in `Context::notes`, which
+`eclipse context show` prints; nothing is cut silently. Both caps are **hard**: `clip` counts the
+`[… truncated: N chars …]` marker inside the budget, so a 6000-character cap yields at most 6000
+characters, and below the marker's own size it falls back to a compact `[…Nc…]`.
+
+**Memory is injected as a list.** `MEMORY.md` stores entries separated by a line holding `§`,
+but the model is given `- entry` lines: the separator is storage, and a model reading `§`
+between facts is reading noise. `USER.md` and `AGENT.md` go in verbatim — they are prose the
+user wrote for a model to read.
+
+**Writes.** `memory` is the only built-in tool that writes outside the workspace, and it exists
+to write exactly one configured file. Every mutation goes through one path: take
+`<file>.lock` with `flock` (5 s wait, then a config error naming the file), read, decide, check
+the budget, write `<file>.tmp<pid>` at `0600`, `rename` over the file. A reader therefore never
+sees half a file, two writers serialise, and a crash leaves either the old file or the new one.
+Refusing past the budget returns the current entries, so the caller can prune instead of
+guessing. `memory` is registered `allow`: it writes the agent's state, not the user's data, and
+every change is reported in the transcript.
 
 ## Provider: requests, retry/backoff, SSE streaming
 
@@ -985,6 +1036,9 @@ actually exercise:
 | Config | `eclipse-core/src/config.rs` (31) | defaults (including `lock_wait_secs = 30`), TOML parse, unknown-policy rejection, env overrides and `api_key_env` precedence, XDG/`HOME` path derivation, explicit-vs-default missing file, starter config parses and matches defaults, refuses to overwrite, `auto_prune` default, `~` expansion, redaction of `api_key` and `web.auth_token` (the starter token itself is checked by the CLI integration tests); profile overlay merge, profile name validation, the environment/argument precedence, the default profile keeping the plain state dir, and plugin directory order; plus the in-place editor `setup` uses: filling a blank line, un-commenting a template key, not reaching into another section with the same key name, appending a missing section, and `0600` on the files it writes |
 | Session store | `session.rs` (35) | message round trip (content, tool calls, tool call ids), dense `seq` ordering, persistence across handles, listing order/preview/title, corrupt row naming its `seq`, export (JSON shape, Markdown turns/calls/results/title), id and title validation, prune candidates (age/count/fallback), `auto_prune` outcomes incl. the 10 boundary and the protected session, memory round trip and validation and corruption, per-session scoping, `0600` database, lock exclusion (second holder refused, holder pid named, released on drop, per-session), the wait deadline, legacy import (once, idempotent, files kept, truncated tail dropped, mid-file corruption refused, sidecars imported verbatim, deleted sessions staying deleted), and search (text, tool arguments, hostile query syntax, hit position) |
 | Tools | `tools.rs` (22), `netguard.rs` (5), `html.rs` (5) | dispatch/policy (deny, ask, unknown, bad JSON), confinement (`..`, absolute, symlink, dangling symlink), `read_file` bounds, shell output cap, timeout, grandchild kill, SIGKILL escalation, allowlist; fetch scheme checks, SSRF rejection, no-redirect, HTML conversion, raw, non-HTML; pure IP classification; HTML-to-text |
+| Context files | `context_files.rs` (10) | discovery from a nested directory to the repo root, the `$HOME` boundary, `.eclipse/AGENT.md`, plain-file precedence, per-layer placement and injection order, head+tail truncation with its marker, multi-byte safety, the total budget's drop order, a missing config directory |
+| Memory | `memory.rs` (9) | parse/render round trip, add/patch/remove/list outcomes, the budget refusing and handing back entries, atomic replace with no temp files left, `0600`, two writers in sequence losing nothing, a missing file, removing the last entry, multi-line entries |
+| Memory tool | `tools_memory.rs` (4) | the four actions end to end, a full memory refusing with the current entries, a bad action naming the valid ones, the advertised schema |
 | Errors | `error.rs` (4) | the retry policy's status set, every variant answering `kind`/`is_retryable`/`status`/`body`/`request_id`, and the rendering worth quoting (status, body, request id, hint) |
 | Streaming | `stream.rs` (7) | SSE parser edge cases, accumulator (tool-call assembly, usage-only chunks, errors) |
 | Provider | `provider.rs` (41) | local mock HTTP and SSE servers: bearer header, error mapping, incremental delivery (gated by a `Notify`), tool-call assembly, cut stream, JSON fallback, retry/backoff/`Retry-After`; the failure taxonomy (status/body/request id kept, unauthorized and invalid-request classified, a dropped connection retried and then succeeding, a dead server giving up with the attempt count, an unreadable reply not retried, the option-naming hint, word-boundary field matching); the typed options (absent until set, on the wire when set, an out-of-range `top_p`, `tool_choice` overriding the profile, `extra_body` and a patch winning over it); and a cut stream retried once only when nothing was shown |
@@ -996,7 +1050,7 @@ actually exercise:
 | Token | `token.rs` (2) | random hex and constant-time compare |
 | CLI units | `markdown.rs` (10), `ui.rs` (14), `repl.rs` (5), `main.rs` (4) | markdown rendering rules, event printing and `sanitize`, history round-trip/cap/unreadable file; in `main.rs`: the `clap` definition is valid, global/`run` flag parsing, auto-prune report wording |
 | CLI presentation | `eclipse-cli/src/status.rs` (13) | token and duration shortening, the bar (clamping and the sub-cell sliver), a fresh status admitting it knows nothing, context/speed/cache on the line, a silent server showing `--`, session totals appearing on the second request, the panel's rows, and empty sections omitted |
-| CLI binary | `eclipse-cli/tests/cli.rs` (33) | `config init` (token, `0600`, never printed, `--force`), `run` without provider, incremental streaming output, piped output has no ANSI, `sessions` list/show/rename/delete/export/prune (`--force` boundary), `show` memory section, REPL without a TTY and on EOF (no history file), auto-prune cases, a second process refused while one holds the session (naming the holder pid) and the lock freed by killing it, SIGINT cancelling a run in-flight (exit 130, `[cancelled]`, prompt kept), `plugins list` (enabled/off/broken visibility), a broken plugin warning without stopping a run, profile overlay + per-profile sessions + `profiles list`, a `--max-iterations 0` refusal, `run --help` documenting the flag, and the first run: `setup` taking a fresh install to a config that really runs a prompt (against a local server, `0600` files, token in `.env` not the config), a second run keeping the token and the lines it never asked about, bare `eclipse` with no stdin failing fast instead of hanging, and the first-run question setting everything up in one go |
+| CLI binary | `eclipse-cli/tests/cli.rs` (39) | `config init` (token, `0600`, never printed, `--force`), `run` without provider, incremental streaming output, piped output has no ANSI, `sessions` list/show/rename/delete/export/prune (`--force` boundary), `show` memory section, REPL without a TTY and on EOF (no history file), auto-prune cases, a second process refused while one holds the session (naming the holder pid) and the lock freed by killing it, SIGINT cancelling a run in-flight (exit 130, `[cancelled]`, prompt kept), `plugins list` (enabled/off/broken visibility), a broken plugin warning without stopping a run, profile overlay + per-profile sessions + `profiles list`, a `--max-iterations 0` refusal, `run --help` documenting the flag, and the first run: `setup` taking a fresh install to a config that really runs a prompt (against a local server, `0600` files, token in `.env` not the config), a second run keeping the token and the lines it never asked about, bare `eclipse` with no stdin failing fast instead of hanging, and the first-run question setting everything up in one go; the context files reaching the model labelled and in order, `context show` printing them, the memory tool writing the profile file, refusing past its budget, and `memory list`/`prune` |
 | Web | `eclipse-web/src/{app,main}.rs` (33) | login/401/cookie flags, logout, login store cap, Host and Origin checks, hardening headers, `/healthz`, index rendering/escaping, session endpoints and bad ids, chat validation (400/503), 429 concurrency cap, SSE event sequence and per-chunk `delta`, `context_trimmed`, approvals (approve, deny, timeout, disconnect cleanup), `POST /api/runs/:id/cancel` (stops an in-flight run, `cancelled` + `done`, provider future dropped, run then 404s; 400/404 for bad and unknown ids), a closed connection cancelling the run, a per-run `max_iterations` reported in the `session` event and refused when 0, loopback bind rule, token-length rule |
 
 Not covered by any test: markdown on a real terminal, `confine` TOCTOU, proxy/SSRF

@@ -1389,3 +1389,296 @@ fn the_first_run_question_can_set_everything_up_in_one_go() {
     let show = run_with_stdin(home.path(), &["config", "show"], "");
     assert!(show.status.success(), "{show:?}");
 }
+
+// ---- M2: the layered context files ------------------------------------------------------
+//
+// The claim under test is the whole point of the milestone: a file on disk reaches the model's
+// system prompt, in a documented order, labelled with where it came from — and the agent can
+// write one back.
+
+/// A repository with a root and a nested directory, and every context file a profile can have.
+fn context_fixture() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathBuf) {
+    let home = tempfile::tempdir().unwrap();
+    let repo = home.path().join("repo");
+    let leaf = repo.join("crates/app");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    std::fs::create_dir_all(&leaf).unwrap();
+    std::fs::write(repo.join(".git/HEAD"), "ref: refs/heads/main").unwrap();
+    std::fs::write(repo.join("AGENT.md"), "REPO RULE: use the Makefile").unwrap();
+    std::fs::write(leaf.join("AGENT.md"), "LEAF RULE: this crate is no_std").unwrap();
+
+    let cfgdir = home.path().join(".config/eclipse");
+    std::fs::create_dir_all(&cfgdir).unwrap();
+    std::fs::write(cfgdir.join("AGENT.md"), "GLOBAL RULE: answer in English").unwrap();
+    std::fs::write(cfgdir.join("USER.md"), "USER FACT: Max runs two NUCs").unwrap();
+    std::fs::write(
+        cfgdir.join("MEMORY.md"),
+        "MEMORY FACT: prefers local inference",
+    )
+    .unwrap();
+    std::fs::write(
+        cfgdir.join("config.toml"),
+        format!(
+            "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\
+             [tools]\nworkspace_root = \"{}\"\n",
+            leaf.display()
+        ),
+    )
+    .unwrap();
+    (home, repo, leaf)
+}
+
+/// One reply, with the request body handed back for inspection.
+fn serve_capturing(content: &str) -> (String, std::thread::JoinHandle<String>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let body = serde_json::json!({
+        "choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}]
+    })
+    .to_string();
+    let handle = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut req = Vec::new();
+        let mut chunk = [0u8; 4096];
+        while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = s.read(&mut chunk).unwrap();
+            if n == 0 {
+                break;
+            }
+            req.extend_from_slice(&chunk[..n]);
+        }
+        let split = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+        let head = String::from_utf8_lossy(&req[..split]).to_ascii_lowercase();
+        let want: usize = head
+            .lines()
+            .find_map(|l| l.strip_prefix("content-length:"))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0);
+        let mut body_bytes = req[split..].to_vec();
+        while body_bytes.len() < want {
+            let n = s.read(&mut chunk).unwrap();
+            if n == 0 {
+                break;
+            }
+            body_bytes.extend_from_slice(&chunk[..n]);
+        }
+        write!(
+            s,
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        String::from_utf8_lossy(&body_bytes).into_owned()
+    });
+    (base, handle)
+}
+
+#[test]
+fn every_context_file_reaches_the_model_labelled_and_in_order() {
+    let (home, repo, _leaf) = context_fixture();
+    let cfg = home.path().join(".config/eclipse/config.toml");
+    let (base, server) = serve_capturing("ok");
+    let text = std::fs::read_to_string(&cfg)
+        .unwrap()
+        .replace("http://127.0.0.1:9/v1", &base);
+    std::fs::write(&cfg, text).unwrap();
+
+    let out = run(home.path(), &["run", "hi"]);
+    let sent = server.join().unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    let body: serde_json::Value = serde_json::from_str(&sent).unwrap();
+    let system = body["messages"][0]["content"].as_str().unwrap();
+    assert_eq!(body["messages"][0]["role"], "system");
+
+    // Every layer is there...
+    for needle in [
+        "GLOBAL RULE: answer in English",
+        "REPO RULE: use the Makefile",
+        "LEAF RULE: this crate is no_std",
+        "USER FACT: Max runs two NUCs",
+        "MEMORY FACT: prefers local inference",
+    ] {
+        assert!(system.contains(needle), "{needle} missing from:\n{system}");
+    }
+    // ...in the documented order: global, repo, leaf, user, memory.
+    let at = |needle: &str| system.find(needle).unwrap_or_else(|| panic!("{needle}"));
+    assert!(at("GLOBAL RULE") < at("REPO RULE"), "global before project");
+    assert!(
+        at("REPO RULE") < at("LEAF RULE"),
+        "outermost project file first"
+    );
+    assert!(
+        at("LEAF RULE") < at("USER FACT"),
+        "instructions before the user model"
+    );
+    assert!(at("USER FACT") < at("MEMORY FACT"), "memory last");
+    // ...and each file layer is labelled with its own path, so a bad rule is traceable.
+    assert!(system.contains(&format!(
+        "## AGENT.md ({})",
+        repo.join("AGENT.md").display()
+    )));
+    assert!(system.contains(&format!(
+        "## USER.md ({})",
+        home.path().join(".config/eclipse/USER.md").display()
+    )));
+    // The storage format is not what the model reads.
+    assert!(
+        !system.contains('§'),
+        "MEMORY.md is injected as a list, not as the file"
+    );
+    assert!(
+        system.contains("- MEMORY FACT: prefers local inference"),
+        "{system}"
+    );
+}
+
+#[test]
+fn context_show_prints_what_would_be_injected() {
+    let (home, repo, _leaf) = context_fixture();
+    let out = run(home.path(), &["context", "show"]);
+    assert!(out.status.success(), "{out:?}");
+    let text = stdout(&out);
+    // One line per layer, with a path and a character count.
+    assert!(text.contains("AGENT.md"), "{text}");
+    assert!(
+        text.contains(&repo.join("AGENT.md").display().to_string()),
+        "{text}"
+    );
+    assert!(text.contains("chars"), "{text}");
+    assert!(text.contains("USER.md"), "{text}");
+    assert!(text.contains("MEMORY.md"), "{text}");
+    assert!(text.contains("# total:"), "{text}");
+    // ...and then the prompt itself, which is the thing being explained.
+    assert!(text.contains("REPO RULE: use the Makefile"), "{text}");
+    assert!(text.contains("## USER.md"), "{text}");
+}
+
+#[test]
+fn the_memory_tool_writes_the_profiles_memory_file() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = home.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let (base, bodies, server) = serve_tool_then_reply(
+        "memory",
+        r#"{"action":"add","text":"Max prefers to be told when a command changes state"}"#,
+        "noted",
+    );
+    write_config(
+        home.path(),
+        &format!(
+            "[provider]\nbase_url = \"{base}\"\nmodel = \"m\"\n[tools]\nworkspace_root = \"{}\"\n",
+            workspace.display()
+        ),
+    );
+
+    let out = run(home.path(), &["run", "remember this"]);
+    server.join().unwrap();
+    assert!(out.status.success(), "{out:?}");
+
+    let memory = home.path().join(".config/eclipse/MEMORY.md");
+    let stored = std::fs::read_to_string(&memory).unwrap();
+    assert!(
+        stored.contains("Max prefers to be told when a command changes state"),
+        "{stored}"
+    );
+    // The model is told what happened: turn 1 is the first request, turn 2 carries the result.
+    let _first = bodies.recv().unwrap();
+    let second = bodies.recv().unwrap();
+    assert!(second.contains("memory:"), "{second}");
+    // ...and so is the person watching (tool output goes to stderr, like every other tool).
+    let shown = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(shown.contains("memory:"), "{shown}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&memory).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "the memory file is private");
+    }
+}
+
+#[test]
+fn the_memory_tool_refuses_past_the_budget_and_says_what_is_stored() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = home.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let cfgdir = home.path().join(".config/eclipse");
+    std::fs::create_dir_all(&cfgdir).unwrap();
+    // Two thirds of a tiny budget is already gone.
+    std::fs::write(cfgdir.join("MEMORY.md"), "a".repeat(30)).unwrap();
+
+    let (base, _bodies, server) = serve_tool_then_reply(
+        "memory",
+        r#"{"action":"add","text":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}"#,
+        "ok",
+    );
+    write_config(
+        home.path(),
+        &format!(
+            "[provider]\nbase_url = \"{base}\"\nmodel = \"m\"\n\
+             [tools]\nworkspace_root = \"{}\"\n\
+             [user]\nmemory_budget_chars = 40\n",
+            workspace.display()
+        ),
+    );
+
+    let out = run(home.path(), &["run", "remember more"]);
+    server.join().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let stored = std::fs::read_to_string(cfgdir.join("MEMORY.md")).unwrap();
+    assert_eq!(stored.trim(), "a".repeat(30), "the refusal wrote nothing");
+    let shown = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(shown.contains("memory is full"), "{shown}");
+}
+
+#[test]
+fn memory_list_and_prune_work_on_the_profile_file() {
+    let home = tempfile::tempdir().unwrap();
+    let cfgdir = home.path().join(".config/eclipse");
+    std::fs::create_dir_all(&cfgdir).unwrap();
+    write_config(home.path(), "[user]\nmemory_budget_chars = 40\n");
+    let memory = cfgdir.join("MEMORY.md");
+    std::fs::write(
+        &memory,
+        "oldest entry here\n§\nmiddle entry here\n§\nnewest one\n",
+    )
+    .unwrap();
+
+    let listed = run(home.path(), &["memory", "list"]);
+    assert!(listed.status.success(), "{listed:?}");
+    let text = stdout(&listed);
+    assert!(text.contains("3 entries"), "{text}");
+    assert!(text.contains("1. oldest entry here"), "{text}");
+
+    let pruned = run(home.path(), &["memory", "prune"]);
+    assert!(pruned.status.success(), "{pruned:?}");
+    let after = std::fs::read_to_string(&memory).unwrap();
+    assert!(after.contains("newest one"), "the newest survives: {after}");
+    assert!(
+        !after.contains("oldest entry here"),
+        "the oldest goes first: {after}"
+    );
+    assert!(stdout(&pruned).contains("pruned"), "{pruned:?}");
+}
+
+#[test]
+fn a_context_file_over_the_total_budget_is_dropped_and_said_so() {
+    let (home, _repo, _leaf) = context_fixture();
+    let cfg = home.path().join(".config/eclipse/config.toml");
+    let text = format!(
+        "{}\n[agent]\ncontext_files_budget_chars = 60\n",
+        std::fs::read_to_string(&cfg).unwrap()
+    );
+    // `[agent]` has to come before other table headers to stay in the root table.
+    let text = text.replace("[agent]", "");
+    let text = format!("[agent]\ncontext_files_budget_chars = 60\n{text}");
+    std::fs::write(&cfg, text).unwrap();
+
+    let out = run(home.path(), &["context", "show"]);
+    assert!(out.status.success(), "{out:?}");
+    let shown = stdout(&out);
+    assert!(
+        shown.contains("dropped") && shown.contains("budget"),
+        "the drop is never silent: {shown}"
+    );
+}
