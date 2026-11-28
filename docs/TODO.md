@@ -760,7 +760,7 @@ directory, `$ECLIPSE_HOME` (default `~/.eclipse`): `bin/`, `config.toml`, `.env`
 symlinks `~/.local/bin/eclipse` there. This had to land before the first tag: after a release it
 is a breaking change with a migration burden for every install, and before one it is a `mv`.
 `migrate.rs` does the `mv` — automatically on the first command, with `--dry-run` to preview —
-so the one existing install (PC1) is the only one that will ever need it.
+so the one existing install is the only one that will ever need it.
 
 Two decisions worth keeping: XDG is not consulted at all (two roots is the thing this fixes, and
 honouring it "sometimes" would be worse), and the checkout stays where the user put it, recorded
@@ -1652,7 +1652,7 @@ Nothing is waiting here right now.
 ## If this session is dead
 
 ```sh
-cd /mnt/sandbox/projects/rust-agent
+cd ~/src/eclipse
 git pull                              # repo: github.com/mmhorda/eclipse
 CARGO_NET_OFFLINE=1 ./verify.sh      # 836 tests, fmt + clippy, must be green
 ./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why

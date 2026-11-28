@@ -3,7 +3,9 @@
 //! The file is a flat list of entries separated by a line holding `§`:
 //!
 //! ```text
-//! the fleet is two NUCs; mmNUC runs the models
+//! the model server is on the LAN
+//! §
+//! Max prefers local inference over cloud
 //! §
 //! Max prefers local inference over cloud
 //! ```
@@ -389,24 +391,30 @@ mod tests {
     fn add_read_patch_remove_round_trip() {
         let tmp = tempfile::tempdir().unwrap();
         let m = memory(tmp.path(), 1000);
-        assert!(m.add("the fleet is two NUCs").unwrap().changed());
+        assert!(m.add("the fleet is two servers").unwrap().changed());
         assert!(m.add("Max prefers local inference").unwrap().changed());
         assert_eq!(m.read().unwrap().len(), 2);
 
         // Adding the same thing twice is not a change.
         assert_eq!(
-            m.add("  the fleet is two NUCs ").unwrap(),
-            Outcome::Unchanged("the fleet is two NUCs".into())
+            m.add("  the fleet is two servers ").unwrap(),
+            Outcome::Unchanged("the fleet is two servers".into())
         );
 
         assert!(m
-            .patch("two NUCs", "the fleet is two NUCs and a PC pair")
+            .patch("two servers", "the fleet is a server and two desktops")
             .unwrap()
             .changed());
-        assert_eq!(m.read().unwrap()[0], "the fleet is two NUCs and a PC pair");
+        assert_eq!(
+            m.read().unwrap()[0],
+            "the fleet is a server and two desktops"
+        );
 
         assert!(m.remove("prefers local").unwrap().changed());
-        assert_eq!(m.read().unwrap(), ["the fleet is two NUCs and a PC pair"]);
+        assert_eq!(
+            m.read().unwrap(),
+            ["the fleet is a server and two desktops"]
+        );
 
         assert_eq!(
             m.remove("nothing like this").unwrap(),

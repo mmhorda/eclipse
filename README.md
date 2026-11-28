@@ -16,7 +16,8 @@ or keys. The one request it makes that is not a model call or yours is a daily u
 > **Status: early / alpha.** The core loop, CLI and local web dashboard work end to
 > end. Many planned features (see [TODO](#todo)) do not exist yet.
 
-- **Sovereign:** you choose the model endpoint; state lives under XDG directories you own.
+- **Sovereign:** you choose the model endpoint; everything — config, sessions, memory, skills,
+  plugins, workspace — lives in one directory you own (`~/.eclipse`).
 - **Asking is a menu, not a quiz:** an `ask` tool raises an arrow-key menu — allow once, allow
   this tool for the session, deny — with the cursor resting on deny; a pipe gets the `[y/s/N]`
   line so scripts keep working.
@@ -56,23 +57,30 @@ or keys. The one request it makes that is not a model call or yours is a daily u
   `eclipse-web` loopback-only dashboard), few dependencies, no external binaries, no
   JS build step.
 
+<p align="center">
+  <img src="docs/img/tui-splash.png" alt="The Eclipse full-screen interface" width="900">
+</p>
+
 ## Install
 
-The repository is private until the first public release, so the clone below needs an account
-with access to it. Nothing else in the install path depends on the repository being public.
+Needs Rust 1.75 or newer (`curl https://sh.rustup.rs -sSf | sh`).
 
 ```sh
 git clone https://github.com/mmhorda/eclipse && cd eclipse
-./install.sh                 # builds release, installs into ~/.local/bin, writes a starter config
+./install.sh                 # builds release, installs into ~/.eclipse, writes a starter config
 eclipse --version
 ```
+
+Everything goes in `~/.eclipse`: `bin/`, `config.toml`, `.env`, `memory/`, `skills/`,
+`plugins/`, `profiles/`, `workspace/`, `state/`. The binaries are symlinked into
+`~/.local/bin`, and that is the only thing outside the directory.
 
 `./install.sh --prefix /usr/local`, `--debug`, `--no-build`, `--dry-run`,
 `./install.sh --uninstall` (keeps config and sessions) and `--uninstall --purge` (removes
 them). Nothing needs root unless the prefix does. `--upgrade` is what `eclipse upgrade` calls:
 build, then install, and never touch `config.toml` or the sessions.
 
-`install.sh` records the install in `~/.local/state/eclipse/install.json`, which is what makes
+`install.sh` records the install in `~/.eclipse/state/install.json`, which is what makes
 `eclipse upgrade` (pull, rebuild, reinstall; `--check` for cron) work without cloning again.
 Config and sessions are never touched by it. See [Upgrading](docs/USER.md#upgrading).
 

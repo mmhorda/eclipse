@@ -501,7 +501,7 @@ mod tests {
         write(&config.join("AGENT.md"), "global rules");
         write(&repo.join("AGENT.md"), "repo rules");
         write(&profile.join("USER.md"), "I am Max, be direct");
-        write(&profile.join("MEMORY.md"), "the fleet is two NUCs");
+        write(&profile.join("MEMORY.md"), "the fleet is two servers");
         let workspace = repo.join("crates");
 
         let ctx = gather(&sources(&config, &profile, &workspace), Budget::default());
@@ -514,7 +514,10 @@ mod tests {
         assert_eq!(ctx.user.as_ref().unwrap().body, "I am Max, be direct");
         // Memory is injected as a list: `§` is how the file stores entries, not how a model
         // should have to read them.
-        assert_eq!(ctx.memory.as_ref().unwrap().body, "- the fleet is two NUCs");
+        assert_eq!(
+            ctx.memory.as_ref().unwrap().body,
+            "- the fleet is two servers"
+        );
 
         let prompt = assemble("You are Eclipse.", &ctx, &["plugin says hi".into()]);
         let order: Vec<&str> = [
@@ -523,7 +526,7 @@ mod tests {
             "repo rules",
             "plugin says hi",
             "I am Max, be direct",
-            "the fleet is two NUCs",
+            "the fleet is two servers",
         ]
         .to_vec();
         let mut at = 0;

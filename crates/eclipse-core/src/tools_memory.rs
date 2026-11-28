@@ -128,24 +128,24 @@ mod tests {
         let t = tool(tmp.path(), 1000);
 
         let out = t
-            .call(json!({"action": "add", "text": "Max runs two NUCs"}))
+            .call(json!({"action": "add", "text": "Max runs two servers"}))
             .await
             .unwrap();
         assert!(out.contains("memory:"), "{out}");
-        assert!(out.contains("Max runs two NUCs"), "{out}");
+        assert!(out.contains("Max runs two servers"), "{out}");
 
         let out = t.call(json!({"action": "list"})).await.unwrap();
         assert!(out.contains("1 entries"), "{out}");
-        assert!(out.contains("Max runs two NUCs"), "{out}");
+        assert!(out.contains("Max runs two servers"), "{out}");
 
         let out = t
-            .call(json!({"action": "patch", "old": "two NUCs", "text": "Max runs two NUCs and two PCs"}))
+            .call(json!({"action": "patch", "old": "two servers", "text": "Max runs two servers and two desktops"}))
             .await
             .unwrap();
         assert!(out.contains("memory:"), "{out}");
 
         let out = t
-            .call(json!({"action": "remove", "text": "two PCs"}))
+            .call(json!({"action": "remove", "text": "two desktops"}))
             .await
             .unwrap();
         assert!(out.contains("memory:"), "{out}");

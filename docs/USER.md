@@ -1732,7 +1732,7 @@ composer, and a readout that stays put while the answer streams in.
     profile       default
     context       budget 328K
     session       1795859523909-402458-0
-    workspace     /home/mmhorda/projects/x
+    workspace     /home/max/projects/x
     this process  2 request(s) · ↑1.5K prompt · ↓132 generated · cache 97%
     last request  prompt 768 (727 cached) · 103 generated · 0.1s prefill · 0.9s decode · 1.1s wall
 ────────────────────────────────────────────────────────────────────────────────
@@ -1854,7 +1854,7 @@ and the session's overall cache ratio:
   profile       default
   context       budget 328K
   session       1795858919133-373968-0
-  workspace     /home/mmhorda/projects/x
+  workspace     /home/max/projects/x
   this process  2 request(s) · ↑1.5K prompt · ↓110 generated · cache 97%
   last request  prompt 765 (724 cached) · 62 generated · 0.1s prefill · 0.5s decode · 0.6s wall · 131.1 t/s · first token 0.4s
 ```

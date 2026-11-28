@@ -1424,7 +1424,7 @@ fn context_fixture() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathB
     let memdir = cfgdir.join("memory");
     std::fs::create_dir_all(&memdir).unwrap();
     std::fs::write(memdir.join("AGENT.md"), "GLOBAL RULE: answer in English").unwrap();
-    std::fs::write(memdir.join("USER.md"), "USER FACT: Max runs two NUCs").unwrap();
+    std::fs::write(memdir.join("USER.md"), "USER FACT: Max runs two servers").unwrap();
     std::fs::write(
         memdir.join("MEMORY.md"),
         "MEMORY FACT: prefers local inference",
@@ -1510,7 +1510,7 @@ fn every_context_file_reaches_the_model_labelled_and_in_order() {
         "GLOBAL RULE: answer in English",
         "REPO RULE: use the Makefile",
         "LEAF RULE: this crate is no_std",
-        "USER FACT: Max runs two NUCs",
+        "USER FACT: Max runs two servers",
         "MEMORY FACT: prefers local inference",
     ] {
         assert!(system.contains(needle), "{needle} missing from:\n{system}");
