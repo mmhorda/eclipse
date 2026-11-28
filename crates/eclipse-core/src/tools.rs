@@ -99,7 +99,7 @@ impl ToolOutcome {
         }
     }
     /// A call that could not be attempted at all, as opposed to one that ran and failed.
-    fn unusable(output: impl Into<String>) -> Self {
+    pub(crate) fn unusable(output: impl Into<String>) -> Self {
         Self {
             output: output.into(),
             is_error: true,
@@ -207,11 +207,28 @@ impl ToolRegistry {
 
     /// Run a tool call as produced by a model. Never panics or errors: every failure
     /// becomes an `is_error` outcome so it can be fed back to the model.
+    ///
+    /// Plugin hooks see `call_id: null` here: this form is for a caller that is not the
+    /// loop and has no model-issued call to name. The loop uses [`dispatch_call`].
     pub async fn dispatch(
         &self,
         name: &str,
         raw_args: &str,
         approver: &dyn Approver,
+    ) -> ToolOutcome {
+        self.dispatch_call(name, raw_args, approver, None).await
+    }
+
+    /// [`dispatch`](Self::dispatch), telling the plugin hooks which tool call this is. With
+    /// `[tools] concurrency` above 1 several calls are in flight at once and their
+    /// `before_tool` / `after_tool` payloads interleave, so the id is how a hook tells them
+    /// apart — and how an `after_tool` rewrite is matched to the call it belongs to.
+    pub async fn dispatch_call(
+        &self,
+        name: &str,
+        raw_args: &str,
+        approver: &dyn Approver,
+        call_id: Option<&str>,
     ) -> ToolOutcome {
         let Some(entry) = self.tools.get(name) else {
             return ToolOutcome::unusable(format!("unknown tool `{name}`"));
@@ -231,10 +248,10 @@ impl ToolRegistry {
         }
         // Guards run before the approval prompt: a plugin that forbids the call must not
         // first send the user a prompt for it, and a refusal is final.
-        if let Verdict::Deny(reason) = self.hooks.before(name, &args).await {
+        if let Verdict::Deny(reason) = self.hooks.before(name, &args, call_id).await {
             return self
                 .hooks
-                .after(name, &args, ToolOutcome::err(reason))
+                .after(name, &args, ToolOutcome::err(reason), call_id)
                 .await;
         }
         if entry.policy == Policy::Ask {
@@ -247,7 +264,7 @@ impl ToolRegistry {
             Ok(out) => ToolOutcome::ok(truncate(out, self.max_output_bytes)),
             Err(e) => ToolOutcome::err(truncate(e.to_string(), self.max_output_bytes)),
         };
-        self.hooks.after(name, &args, outcome).await
+        self.hooks.after(name, &args, outcome, call_id).await
     }
 }
 

@@ -694,7 +694,11 @@ impl Hooks {
     /// Every `before_tool` hook runs in load order; the first refusal wins. A hook that
     /// cannot run (missing file, timeout, crash) refuses too: a guard that silently stops
     /// guarding is worse than a stopped tool.
-    pub async fn before(&self, tool: &str, arguments: &Value) -> Verdict {
+    ///
+    /// `call_id` names the model-issued tool call this is (`None` when the caller is not
+    /// the loop). With concurrency above 1 the payloads of several calls interleave, so a
+    /// hook that keeps per-call state keys on it.
+    pub async fn before(&self, tool: &str, arguments: &Value, call_id: Option<&str>) -> Verdict {
         for hook in self.hooks.iter().filter(|h| h.event == Event::BeforeTool) {
             if !hook.matches(tool) {
                 continue;
@@ -703,6 +707,7 @@ impl Hooks {
                 "event": "before_tool",
                 "tool": tool,
                 "arguments": arguments,
+                "call_id": call_id,
                 "plugin": hook.plugin,
                 "workspace": self.workspace.display().to_string(),
                 "profile": self.profile,
@@ -734,7 +739,13 @@ impl Hooks {
     /// Every matching `after_tool` hook sees the outcome; a hook that prints something and
     /// exits 0 replaces the output, so one hook can redact what another added. A failing
     /// hook leaves the output alone.
-    pub async fn after(&self, tool: &str, arguments: &Value, outcome: ToolOutcome) -> ToolOutcome {
+    pub async fn after(
+        &self,
+        tool: &str,
+        arguments: &Value,
+        outcome: ToolOutcome,
+        call_id: Option<&str>,
+    ) -> ToolOutcome {
         let mut outcome = outcome;
         for hook in self.hooks.iter().filter(|h| h.event == Event::AfterTool) {
             if !hook.matches(tool) {
@@ -746,6 +757,7 @@ impl Hooks {
                 "arguments": arguments,
                 "output": outcome.output.clone(),
                 "is_error": outcome.is_error,
+                "call_id": call_id,
                 "plugin": hook.plugin,
                 "workspace": self.workspace.display().to_string(),
                 "profile": self.profile,
@@ -1180,12 +1192,12 @@ mod tests {
         let loaded = load(&[dir], &["guard".into()]);
         assert_eq!(loaded.hooks().len(), 1);
         let hooks = Hooks::new(loaded.hooks(), PathBuf::from("/tmp"), "default");
-        match hooks.before("shell", &json!({"command": "ls"})).await {
+        match hooks.before("shell", &json!({"command": "ls"}), None).await {
             Verdict::Deny(why) => assert_eq!(why, "no shell in this repo"),
             Verdict::Allow => panic!("the hook should have refused"),
         }
         assert!(matches!(
-            hooks.before("read_file", &json!({})).await,
+            hooks.before("read_file", &json!({}), None).await,
             Verdict::Allow
         ));
     }
@@ -1203,7 +1215,7 @@ mod tests {
         );
         let loaded = load(&[dir], &["broken-guard".into()]);
         let hooks = Hooks::new(loaded.hooks(), PathBuf::from("/tmp"), "default");
-        match hooks.before("anything", &json!({})).await {
+        match hooks.before("anything", &json!({}), None).await {
             Verdict::Deny(why) => assert!(why.contains("could not run"), "{why}"),
             Verdict::Allow => panic!("a guard that cannot run must not silently allow"),
         }
@@ -1234,6 +1246,7 @@ mod tests {
                     is_error: false,
                     malformed: false,
                 },
+                None,
             )
             .await;
         assert_eq!(out.output, "the [redacted] is here");
@@ -1257,6 +1270,7 @@ mod tests {
                     is_error: true,
                     malformed: false,
                 },
+                None,
             )
             .await;
         assert_eq!(out.output, "unchanged");
@@ -1298,5 +1312,42 @@ mod tests {
         std::fs::create_dir_all(dir.join("not-a-plugin")).unwrap();
         let found = discover_all(&[dir]);
         assert_eq!(found.len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hook_payload_names_the_tool_call_it_is_about() {
+        // The hook prints its own payload back, so the assertion is about what a plugin
+        // really receives, not about what we think we send.
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        write(
+            &dir.join("echo-payload"),
+            "plugin.toml",
+            "name = \"echo-payload\"\n\
+             [[hook]]\nevent = \"after_tool\"\ncommand = [\"sh\", \"-c\", \"cat\"]\n",
+        );
+        let loaded = load(&[dir], &["echo-payload".into()]);
+        let hooks = Hooks::new(loaded.hooks(), PathBuf::from("/tmp"), "default");
+        let outcome = || ToolOutcome {
+            output: "x".into(),
+            is_error: false,
+            malformed: false,
+        };
+        let named = hooks
+            .after("read_file", &json!({}), outcome(), Some("c7"))
+            .await;
+        assert!(
+            named.output.contains("\"call_id\":\"c7\""),
+            "a hook must be able to tell concurrent calls apart: {}",
+            named.output
+        );
+        // A caller that is not the loop has no call to name, and says so rather than lying.
+        let unnamed = hooks.after("read_file", &json!({}), outcome(), None).await;
+        assert!(
+            unnamed.output.contains("\"call_id\":null"),
+            "{}",
+            unnamed.output
+        );
     }
 }

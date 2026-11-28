@@ -8,7 +8,7 @@ milestone below carries the design decisions already made so they are not re-lit
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
 - **Status:** 0.1.0, alpha. Core loop, CLI, dashboard, sessions, streaming, cancellation,
   approvals, plugins, profiles, provider wire profiles all work and are tested.
-  364 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
+  379 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (public, Apache-2.0).
 - **Read next:** [docs/USER.md](USER.md) for how it behaves today,
   [docs/TECHNICAL.md](TECHNICAL.md) for how it is built, [docs/RIG-STUDY.md](RIG-STUDY.md)
@@ -39,8 +39,8 @@ product around it). Order matters: M9 is the extension point every later milesto
 | # | Milestone | Why it is here | Size |
 |---|---|---|---|
 | **M9** | Hook surface + per-turn request patch | **done** (`975318d`) — surface in, no hooks shipped on purpose; M9b leftovers are listed under the section | L |
-| **M11** | Per-run budget + tool concurrency | `max_iterations` is set once for every run in `[agent]`; tools dispatch one at a time | S–M |
-| **M10** | Provider options + error taxonomy | a dropped connection or a cut stream loses the turn; options are three fields and a JSON escape hatch | M |
+| **M11** | Per-run budget + tool concurrency | **done** — `run --max-iterations`, the web body field, and `[tools] concurrency`; see the section | S–M |
+| **M10** | Provider options + error taxonomy | a dropped connection or a cut stream loses the turn; options are three fields and a JSON escape hatch — next, unless M9b's `[hooks]` table comes first | M |
 | **M12** | Model routes, fallback, subagents | local-first/degrade-on-failure cannot be written down today; this is Max's real runtime shape | M |
 | **M14** | Streaming + tracing + cassette | reasoning and tool-argument deltas, spans you can ship, record/replay for the loop | M |
 | **M13** | Durable runs, out-of-process approvals | approval that survives a restart; scoped to pending calls, not a second state machine | L |
@@ -51,10 +51,10 @@ Recommended order is the table order. M10 can swap with M11 if a provider is fla
 M1 → M2 → M4 is the spine: config decides where the files live, M2 defines what goes into
 the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved.
 
-## Now — M9 landed, M11 next
+## Now — M9 and M11 landed, next is M9b's `[hooks]` table or M10
 
-**State at `975318d`:** M1 and M9 are done. `.env`, precedence and redaction, `[cli]`,
-`[web]` and the hook surface are all in, and every one of them drives something real; 364
+**State:** M1, M9 and M11 are done. `.env`, precedence and redaction, `[cli]`,
+`[web]` and the hook surface are all in, and every one of them drives something real; 379
 tests, `fmt` + `clippy -D warnings` clean. M1's only open item is `[user]`, which waits for
 the file M2 delivers.
 
@@ -64,10 +64,9 @@ Next, in this order:
    (`redact-secrets` first). It needs a settings story before it needs code. The other two
    M9b items are blocked, not skipped: `documents` / `history` in `RequestPatch` wait for
    M14's trace/cassette shape, and `repair(name, args)` waits for M13's per-run hook state.
-2. **M11 — per-run budget + tool concurrency.** `max_iterations` per run
-   (`--max-iterations`, `Agent::run_with`, the dashboard POST body) and `[tools] concurrency`
-   through a `tokio::Semaphore`, with results committed in the model's order. Nothing blocks
-   it, so it is the default pick; M10 may swap forward only if a provider is flaking.
+2. **M10 — provider options and an error taxonomy.** The one that costs a real turn: a
+   reset connection or a stream cut mid-reply fails the run today. M10 may swap forward
+   with M9b whenever a provider starts flaking.
 
 ### M1 slice record (closed)
 
@@ -513,6 +512,34 @@ Done when: three tool calls in one turn finish in roughly the time of the slowes
 transcript order matches the model's order, approvals are still one at a time, and a
 cancelled concurrent run writes no partial results.
 
+**State: done.** All four done-when lines are tests named as sentences
+(`three_tool_calls_in_one_turn_finish_in_roughly_the_time_of_the_slowest`,
+`a_concurrent_turn_commits_its_results_in_the_order_the_model_asked`,
+`concurrent_tool_calls_still_ask_for_approval_one_at_a_time`,
+`a_cancelled_concurrent_run_writes_no_partial_results`).
+
+- **Budget:** `RunOptions { max_iterations }` with `Agent::run_with` /
+  `run_cancellable_with`; `Agent::with_max_iterations` / `max_iterations()`; `eclipse run
+  --max-iterations N`; `max_iterations` in the dashboard's POST body; reported in the
+  startup panel, `/status`, and the `session` SSE event. `0` is refused at both front-ends
+  (CLI error / HTTP 400) instead of being silently read as `1`. `Error::MaxIterations`
+  carries the number that applied, not the config's.
+- **Gate:** `[tools] concurrency` (default 1, `0` read as 1) through a `tokio::Semaphore`,
+  three phases — guards for the whole turn, then the calls, then the results committed in
+  the model's order. `Approver` calls serialise on a `tokio::sync::Mutex` inside the batch,
+  which is what the plan asked for and is a no-op at a gate of 1.
+- **Two behaviour changes worth knowing** (both in `CHANGELOG.md`): the guards for a turn
+  now all run before any of its calls, so a refusal means nothing in that turn ran; and a
+  cancelled turn stores no results at all, where it used to store the ones that had
+  finished. Both are what "no partial results" costs, and both are independent of the gate.
+- **Plugin payload** carries `call_id` (null from a caller that is not the loop), so a
+  hook can tell interleaved calls apart.
+
+Left for later, deliberately: a per-turn timeout (the gate bounds concurrency, not time);
+streaming the budget to the TUI as a live number (`/status` and the panel have it); and
+`RunOptions` for anything other than the budget — temperature and the rest belong to M10's
+typed provider options and M9's `RequestPatch`, not here.
+
 ## M12 — Model routes, fallback, and subagents
 
 **Today:** one `[provider]` per process. The chain Max actually runs — local model first,
@@ -637,7 +664,7 @@ exactly once and is visible in the readout.
 ```sh
 cd /mnt/sandbox/projects/rust-agent
 git pull                              # repo: github.com/mmhorda/eclipse
-cargo test --workspace --offline      # 364 tests, must be green before anything else
+cargo test --workspace --offline      # 379 tests, must be green before anything else
 ./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why
 ```
 

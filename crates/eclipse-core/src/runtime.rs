@@ -86,6 +86,23 @@ pub struct RunResult {
     pub reply: String,
 }
 
+/// What one run may differ in from the agent and the config. `Default` means "nothing
+/// differs" — the agent's own budget and gate.
+#[derive(Debug, Clone, Default)]
+pub struct RunOptions {
+    /// Stop after this many model <-> tool round-trips. `None` uses the agent's own budget
+    /// (which comes from `[agent] max_iterations`). 0 is read as 1: a run allowed no request
+    /// is not a run, and a silent no-op is the worst way to say that.
+    pub max_iterations: Option<usize>,
+}
+
+impl RunOptions {
+    /// The budget a run actually gets.
+    fn budget(&self, configured: usize) -> usize {
+        self.max_iterations.unwrap_or(configured).max(1)
+    }
+}
+
 /// The configured system prompt followed by each plugin's prompt fragments, separated by a
 /// blank line. Fragments are additive only: a plugin cannot rewrite or drop the prompt.
 fn join_prompt(base: &str, fragments: &[String]) -> String {
@@ -118,7 +135,36 @@ pub struct Agent {
     hooks: Arc<crate::hooks::LoopHooks>,
     /// Stop the run after this many consecutive tool calls that could not be used (0 = off).
     max_malformed_calls: usize,
+    /// How many of one turn's tool calls may be in flight at once (1 = one at a time).
+    tool_concurrency: usize,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+}
+
+/// Wraps the run's approver so that concurrent tool calls still ask one at a time, in the
+/// order they reached the prompt. Without it, two `ask` tools in one turn would race for the
+/// terminal or the dashboard dialog — and the second answer would resolve the first prompt.
+struct SerialApprover<'a> {
+    inner: &'a dyn Approver,
+    gate: tokio::sync::Mutex<()>,
+}
+
+/// What one run is, apart from what it has already done. Bundled because `drive` taking
+/// nine loose arguments would be a signature nobody reads.
+struct RunCtx<'a> {
+    session: &'a str,
+    prompt: &'a str,
+    approver: &'a dyn Approver,
+    on_event: &'a (dyn Fn(AgentEvent) + Send + Sync),
+    cancel: &'a crate::cancel::Cancel,
+    opts: &'a RunOptions,
+}
+
+#[async_trait::async_trait]
+impl Approver for SerialApprover<'_> {
+    async fn approve(&self, tool: &str, summary: &str) -> bool {
+        let _held = self.gate.lock().await;
+        self.inner.approve(tool, summary).await
+    }
 }
 
 impl Agent {
@@ -141,8 +187,34 @@ impl Agent {
             plugins: Plugins::default(),
             hooks: Arc::new(crate::hooks::LoopHooks::default()),
             max_malformed_calls: 0,
+            tool_concurrency: 1,
             locks: Mutex::default(),
         }
+    }
+
+    /// Stop a run after `iterations` model <-> tool round-trips. This is the agent's own
+    /// budget (`[agent] max_iterations`); a single run overrides it with
+    /// [`RunOptions::max_iterations`]. 0 is read as 1.
+    pub fn with_max_iterations(mut self, iterations: usize) -> Self {
+        self.max_iterations = iterations.max(1);
+        self
+    }
+
+    /// The budget this agent gives a run that asks for none.
+    pub fn max_iterations(&self) -> usize {
+        self.max_iterations
+    }
+
+    /// How many of one turn's tool calls may be in flight at once. 0 is read as 1; results
+    /// are committed in the order the model emitted the calls either way.
+    pub fn with_tool_concurrency(mut self, n: usize) -> Self {
+        self.tool_concurrency = n.max(1);
+        self
+    }
+
+    /// The tool gate this agent runs with.
+    pub fn tool_concurrency(&self) -> usize {
+        self.tool_concurrency
     }
 
     /// Register the loop hooks this agent runs. Hooks run in the order given; see
@@ -243,6 +315,7 @@ impl Agent {
             cfg.agent.max_iterations,
         )
         .with_max_malformed_calls(cfg.agent.max_consecutive_malformed_tool_calls)
+        .with_tool_concurrency(cfg.tools.concurrency)
         .with_context_budget(cfg.provider.context_budget_tokens)
         .with_context_summary(cfg.provider.context_summarize)
         .with_lock_wait(std::time::Duration::from_secs(cfg.sessions.lock_wait_secs))
@@ -327,12 +400,34 @@ impl Agent {
         approver: &dyn Approver,
         on_event: &(dyn Fn(AgentEvent) + Send + Sync),
     ) -> Result<RunResult> {
-        self.run_cancellable(
+        self.run_with(
+            session_id,
+            prompt,
+            approver,
+            on_event,
+            &RunOptions::default(),
+        )
+        .await
+    }
+
+    /// [`run`](Self::run) with per-run options: today that is the iteration budget, so one
+    /// prompt can be given more or fewer turns than the agent's default without rebuilding
+    /// the agent or editing the config.
+    pub async fn run_with(
+        &self,
+        session_id: Option<&str>,
+        prompt: &str,
+        approver: &dyn Approver,
+        on_event: &(dyn Fn(AgentEvent) + Send + Sync),
+        opts: &RunOptions,
+    ) -> Result<RunResult> {
+        self.run_cancellable_with(
             session_id,
             prompt,
             approver,
             on_event,
             &crate::cancel::Cancel::new(),
+            opts,
         )
         .await
     }
@@ -358,6 +453,27 @@ impl Agent {
         on_event: &(dyn Fn(AgentEvent) + Send + Sync),
         cancel: &crate::cancel::Cancel,
     ) -> Result<RunResult> {
+        self.run_cancellable_with(
+            session_id,
+            prompt,
+            approver,
+            on_event,
+            cancel,
+            &RunOptions::default(),
+        )
+        .await
+    }
+
+    /// [`run_cancellable`](Self::run_cancellable) with per-run options.
+    pub async fn run_cancellable_with(
+        &self,
+        session_id: Option<&str>,
+        prompt: &str,
+        approver: &dyn Approver,
+        on_event: &(dyn Fn(AgentEvent) + Send + Sync),
+        cancel: &crate::cancel::Cancel,
+        opts: &RunOptions,
+    ) -> Result<RunResult> {
         let session_id = match session_id {
             Some(id) => {
                 crate::session::validate_id(id)?;
@@ -374,9 +490,15 @@ impl Agent {
             return Err(Error::Cancelled);
         }
         let mut turns = 0usize;
-        let result = self
-            .drive(&session_id, prompt, approver, on_event, cancel, &mut turns)
-            .await;
+        let ctx = RunCtx {
+            session: &session_id,
+            prompt,
+            approver,
+            on_event,
+            cancel,
+            opts,
+        };
+        let result = self.drive(&ctx, &mut turns).await;
         // One place reports how the run ended, whichever path got here: a hook that audits or
         // cleans up should not have to be called from five return points.
         let failure = result.as_ref().err().map(|e| e.to_string());
@@ -399,15 +521,17 @@ impl Agent {
     /// The run proper: history, turns, tools. Split out so `run_cancellable` has one place to
     /// report the ending rather than one per `return`, and so the hooks have a single turn
     /// counter to be given.
-    async fn drive(
-        &self,
-        session_id: &str,
-        prompt: &str,
-        approver: &dyn Approver,
-        on_event: &(dyn Fn(AgentEvent) + Send + Sync),
-        cancel: &crate::cancel::Cancel,
-        turns: &mut usize,
-    ) -> Result<RunResult> {
+    async fn drive(&self, ctx: &RunCtx<'_>, turns: &mut usize) -> Result<RunResult> {
+        // Copied out of the context (all `&`-shared and `Copy`), so the body below reads
+        // exactly as it did before the arguments were bundled.
+        let RunCtx {
+            session: session_id,
+            prompt,
+            approver,
+            on_event,
+            cancel,
+            opts,
+        } = *ctx;
         let mut history = if self.store.exists(session_id) {
             self.store.load(session_id)?
         } else {
@@ -441,7 +565,11 @@ impl Agent {
         let mut summary = Summary::Untried;
         // Consecutive unusable tool calls; reset by any call that parses.
         let mut malformed_in_a_row = 0usize;
-        for turn in 0..self.max_iterations {
+        // The budget this run was given, not the agent's default: `run --max-iterations 3`
+        // and the dashboard's POST body are per run, and the error has to name the number
+        // that actually applied.
+        let budget = opts.budget(self.max_iterations);
+        for turn in 0..budget {
             if cancel.is_cancelled() {
                 *turns = turn + 1;
                 return Err(Error::Cancelled);
@@ -647,7 +775,17 @@ impl Agent {
                 });
             }
 
-            for call in &reply.tool_calls {
+            // A turn's tool calls run in three phases so that concurrency cannot change what
+            // the model reads back: every guard, then the calls (at most `tool_concurrency`
+            // at a time), then the results — committed in the order the model emitted them,
+            // never in completion order. A strict backend pairs each `tool_call` with its
+            // result by position in the transcript, so completion order would corrupt it.
+            //
+            // The guards all run first on purpose. A guard is policy about the turn, not
+            // about one call, and checking them one call at a time would make "did anything
+            // run?" depend on how many tools run at once.
+            let calls = &reply.tool_calls;
+            for call in calls {
                 if cancel.is_cancelled() {
                     *turns = turn + 1;
                     return Err(Error::Cancelled);
@@ -665,16 +803,48 @@ impl Agent {
                     *turns = turn + 1;
                     return Err(Error::Stopped(reason));
                 }
-                // Dropping the dispatch future aborts the tool: `shell` kills its child on
-                // drop. No result is written for a cancelled call, so the next run repairs
-                // the dangling call instead of replaying half an answer.
-                let outcome = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => return Err(Error::Cancelled),
-                    outcome = self
-                        .tools
-                        .dispatch(name, &call.function.arguments, approver) => outcome,
-                };
+            }
+            // Approvals are asked one at a time whatever the gate is: two prompts on screen
+            // at once is a UI bug, and the second answer would resolve the first prompt.
+            let serial = SerialApprover {
+                inner: approver,
+                gate: tokio::sync::Mutex::new(()),
+            };
+            let gate = Arc::new(tokio::sync::Semaphore::new(self.tool_concurrency));
+            let pending = futures_util::future::join_all(calls.iter().map(|call| {
+                let gate = Arc::clone(&gate);
+                let serial = &serial;
+                async move {
+                    // The semaphore is never closed, so this cannot fail; if it somehow did,
+                    // the call has to come back unusable rather than run unthrottled.
+                    let Ok(_permit) = gate.acquire().await else {
+                        return crate::tools::ToolOutcome::unusable(
+                            "the tool gate closed before this call could run",
+                        );
+                    };
+                    self.tools
+                        .dispatch_call(
+                            &call.function.name,
+                            &call.function.arguments,
+                            serial,
+                            Some(&call.id),
+                        )
+                        .await
+                }
+            }));
+            // Dropping the batch aborts every call still in flight — `shell` kills its child
+            // on drop — and nothing is committed, so the next run answers the dangling calls
+            // instead of replaying half an answer.
+            let outcomes = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    *turns = turn + 1;
+                    return Err(Error::Cancelled);
+                }
+                outcomes = pending => outcomes,
+            };
+            for (call, outcome) in calls.iter().zip(outcomes) {
+                let name = &call.function.name;
                 // A hook may rewrite what the model will read. Redaction and repair are the
                 // same mechanism, and the original is gone: a hook that wants both has to
                 // include what it wants to keep.
@@ -724,8 +894,8 @@ impl Agent {
                 history.push(msg);
             }
         }
-        *turns = self.max_iterations;
-        Err(Error::MaxIterations(self.max_iterations))
+        *turns = budget;
+        Err(Error::MaxIterations(budget))
     }
 }
 
@@ -2364,5 +2534,327 @@ mod tests {
             "{:?}",
             loaded.problems
         );
+    }
+
+    // ---- M11: the per-run budget and the tool gate ----------------------------------------
+    //
+    // Named as the sentence each one proves, like the M9 tests above.
+
+    /// Sleeps for the `ms` it is given, then reports its `label` — a tool whose duration the
+    /// test controls, so "did they overlap?" is a measurement rather than an opinion.
+    struct Sleepy;
+
+    #[async_trait]
+    impl crate::tools::Tool for Sleepy {
+        fn name(&self) -> &str {
+            "sleepy"
+        }
+        fn description(&self) -> &str {
+            "sleep for a moment"
+        }
+        fn parameters(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object"})
+        }
+        async fn call(
+            &self,
+            args: serde_json::Value,
+        ) -> std::result::Result<String, crate::tools::ToolError> {
+            let ms = args
+                .get("ms")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            let label = args
+                .get("label")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("?")
+                .to_string();
+            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+            Ok(label)
+        }
+    }
+
+    fn sleepy_agent(
+        provider: Arc<Scripted>,
+        dir: &std::path::Path,
+        policy: Policy,
+        concurrency: usize,
+    ) -> Agent {
+        let mut registry = ToolRegistry::new(4096);
+        registry.register(Arc::new(Sleepy), policy);
+        Agent::new(
+            provider,
+            Arc::new(registry),
+            SessionStore::new(dir.join("sessions")),
+            "sys".into(),
+            3,
+        )
+        .with_tool_concurrency(concurrency)
+    }
+
+    /// One assistant turn asking for `(id, args)` calls of `sleepy`, in that order.
+    fn sleepy_turn(calls: &[(&str, u64, &str)]) -> Message {
+        Message::assistant_tool_calls(
+            None,
+            calls
+                .iter()
+                .map(|(id, ms, label)| ToolCall {
+                    id: (*id).into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "sleepy".into(),
+                        arguments: serde_json::json!({"ms": ms, "label": label}).to_string(),
+                    },
+                })
+                .collect(),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_run_can_be_given_a_smaller_budget_than_the_agent_has() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("ws")).unwrap();
+        std::fs::write(dir.path().join("ws/n.txt"), "note").unwrap();
+        let p = Scripted::new(vec![
+            tool_call("c1", "read_file", r#"{"path":"n.txt"}"#),
+            tool_call("c2", "read_file", r#"{"path":"n.txt"}"#),
+            Message::assistant("never reached"),
+        ]);
+        // The agent would allow 5; this run is allowed 1.
+        let a = agent(p, dir.path(), 5);
+        let err = a
+            .run_with(
+                None,
+                "go",
+                &DenyAll,
+                &|_| {},
+                &RunOptions {
+                    max_iterations: Some(1),
+                },
+            )
+            .await
+            .expect_err("one turn cannot finish a tool loop");
+        assert!(
+            matches!(err, Error::MaxIterations(1)),
+            "the error must name the run's budget, not the agent's: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_budget_of_zero_is_read_as_one_turn_rather_than_a_silent_no_op() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("ws")).unwrap();
+        std::fs::write(dir.path().join("ws/n.txt"), "note").unwrap();
+        let p = Scripted::new(vec![
+            tool_call("c1", "read_file", r#"{"path":"n.txt"}"#),
+            Message::assistant("never reached"),
+        ]);
+        let a = agent(p, dir.path(), 5);
+        let err = a
+            .run_with(
+                None,
+                "go",
+                &DenyAll,
+                &|_| {},
+                &RunOptions {
+                    max_iterations: Some(0),
+                },
+            )
+            .await
+            .expect_err("0 is not a run");
+        assert!(matches!(err, Error::MaxIterations(1)), "{err}");
+    }
+
+    #[test]
+    fn an_agent_gate_of_zero_is_one_at_a_time() {
+        let provider: Arc<dyn ChatProvider> = Scripted::new(vec![]);
+        assert_eq!(
+            Agent::new(
+                provider,
+                Arc::new(ToolRegistry::default()),
+                SessionStore::new(std::env::temp_dir().join("eclipse-gate-test")),
+                "sys".into(),
+                1,
+            )
+            .with_tool_concurrency(0)
+            .tool_concurrency(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn three_tool_calls_in_one_turn_finish_in_roughly_the_time_of_the_slowest() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![
+            sleepy_turn(&[("c1", 250, "one"), ("c2", 250, "two"), ("c3", 250, "three")]),
+            Message::assistant("done"),
+        ]);
+        let a = sleepy_agent(p, dir.path(), Policy::Allow, 3);
+        let started = std::time::Instant::now();
+        a.run(None, "go", &DenyAll, &|_| {}).await.unwrap();
+        let elapsed = started.elapsed();
+        // Serial would be at least 750ms; overlapped it is about one call.
+        assert!(
+            elapsed < std::time::Duration::from_millis(600),
+            "three 250ms calls at concurrency 3 must overlap, took {elapsed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_concurrent_turn_commits_its_results_in_the_order_the_model_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        // c1 is slow and c2 is fast, so completion order is the opposite of the model's.
+        let p = Scripted::new(vec![
+            sleepy_turn(&[("c1", 200, "slow"), ("c2", 1, "fast")]),
+            Message::assistant("done"),
+        ]);
+        let a = sleepy_agent(p, dir.path(), Policy::Allow, 2);
+        let r = a.run(None, "go", &AllowAll, &|_| {}).await.unwrap();
+        let history = a.store().load(&r.session_id).unwrap();
+        assert_eq!(history.len(), 5, "{history:?}");
+        assert_eq!(history[2].tool_call_id.as_deref(), Some("c1"));
+        assert_eq!(history[2].content.as_deref(), Some("slow"));
+        assert_eq!(history[3].tool_call_id.as_deref(), Some("c2"));
+        assert_eq!(history[3].content.as_deref(), Some("fast"));
+    }
+
+    /// Remembers the most approvals it ever had in flight at once.
+    struct Overlap {
+        inside: std::sync::atomic::AtomicUsize,
+        most: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl Approver for Overlap {
+        async fn approve(&self, _: &str, _: &str) -> bool {
+            use std::sync::atomic::Ordering::SeqCst;
+            let now = self.inside.fetch_add(1, SeqCst) + 1;
+            self.most.fetch_max(now, SeqCst);
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            self.inside.fetch_sub(1, SeqCst);
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_tool_calls_still_ask_for_approval_one_at_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![
+            sleepy_turn(&[("c1", 20, "one"), ("c2", 20, "two")]),
+            Message::assistant("done"),
+        ]);
+        let a = sleepy_agent(p, dir.path(), Policy::Ask, 2);
+        let approver = Overlap {
+            inside: std::sync::atomic::AtomicUsize::new(0),
+            most: std::sync::atomic::AtomicUsize::new(0),
+        };
+        let r = a.run(None, "go", &approver, &|_| {}).await.unwrap();
+        assert_eq!(
+            approver.most.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "two prompts at once is a UI bug"
+        );
+        // user, the model's turn, both results, the final answer.
+        assert_eq!(a.store().load(&r.session_id).unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_concurrent_run_writes_no_partial_results() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![
+            sleepy_turn(&[("c1", 300, "one"), ("c2", 300, "two")]),
+            Message::assistant("done"),
+        ]);
+        let a = sleepy_agent(p, dir.path(), Policy::Allow, 2);
+        let cancel = crate::cancel::Cancel::new();
+        let canceller = cancel.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            canceller.cancel();
+        });
+        let err = a
+            .run_cancellable(Some("s1"), "go", &AllowAll, &|_| {}, &cancel)
+            .await
+            .expect_err("cancel while both calls run");
+        assert!(matches!(err, Error::Cancelled), "{err}");
+        // The prompt and the model's turn are stored; no result is, so nothing half-done is
+        // replayed — the next run answers both dangling calls instead.
+        let history = a.store().load("s1").unwrap();
+        assert_eq!(history.len(), 2, "{history:?}");
+        assert!(history.iter().all(|m| m.role != Role::Tool));
+
+        let r = a
+            .run(Some("s1"), "go on", &AllowAll, &|_| {})
+            .await
+            .unwrap();
+        assert_eq!(r.reply, "done");
+        let repaired = a
+            .store()
+            .load("s1")
+            .unwrap()
+            .iter()
+            .filter(|m| m.content.as_deref() == Some("interrupted before the tool finished"))
+            .count();
+        assert_eq!(repaired, 2, "every dangling call must be answered");
+    }
+
+    #[tokio::test]
+    async fn a_turn_with_one_call_behaves_as_it_always_did() {
+        // The default gate is 1, and the three phases must still produce call-then-result
+        // events and one result per call.
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![
+            sleepy_turn(&[("c1", 1, "only")]),
+            Message::assistant("done"),
+        ]);
+        let a = sleepy_agent(p, dir.path(), Policy::Allow, 1);
+        let events = Mutex::new(Vec::new());
+        a.run(None, "go", &DenyAll, &|e| events.lock().unwrap().push(e))
+            .await
+            .unwrap();
+        let events = without_stats(events.into_inner().unwrap());
+        assert_eq!(
+            events,
+            vec![
+                AgentEvent::ToolCall {
+                    name: "sleepy".into(),
+                    arguments: serde_json::json!({"ms": 1, "label": "only"}).to_string(),
+                },
+                AgentEvent::ToolResult {
+                    name: "sleepy".into(),
+                    output: "only".into(),
+                    is_error: false,
+                },
+                AgentEvent::Message("done".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_loop_knobs_come_from_the_config_file() {
+        // `[agent] max_iterations` and `[tools] concurrency` are the only two places these
+        // numbers are written down, and both must reach the agent unchanged.
+        let home = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(home.path().join(".config/eclipse")).unwrap();
+        std::fs::write(
+            home.path().join(".config/eclipse/config.toml"),
+            "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\
+             [agent]\nmax_iterations = 7\n\
+             [tools]\nconcurrency = 3\n",
+        )
+        .unwrap();
+        let env: Vec<(String, String)> = vec![
+            ("HOME".into(), home.path().display().to_string()),
+            ("ECLIPSE_PROFILE".into(), String::new()),
+        ];
+        let env_fn = |k: &str| {
+            env.iter()
+                .find(|(name, _)| name == k)
+                .map(|(_, v)| v.clone())
+                .filter(|v| !v.is_empty())
+        };
+        let cfg = Config::load_with_profile(None, None, &env_fn).expect("config should load");
+        let agent = Agent::from_config_with_env(&cfg, &env_fn).expect("agent should build");
+        assert_eq!(agent.max_iterations(), 7);
+        assert_eq!(agent.tool_concurrency(), 3);
     }
 }

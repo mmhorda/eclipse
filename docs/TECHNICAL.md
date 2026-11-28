@@ -92,15 +92,19 @@ checked in CI), licence `Apache-2.0`.
  web POST /api/chat ┘        │
                              ├─ lock session id (in-process), load transcript, repair dangling tool calls
                              ├─ append user message (persisted immediately)
-                             └─ loop (≤ agent.max_iterations):
+                             └─ loop (≤ the run's budget: --max-iterations /
+                                the web body, else agent.max_iterations):
                                   ├─ context: plan_trim → (reuse memory | one summary request) → request messages
                                   ├─ provider.chat_stream(messages, tool specs) ── events: Delta
                                   ├─ append + persist assistant message ── event: Message
                                   ├─ no tool calls?  → done
-                                  └─ for each tool call: ToolRegistry::dispatch
-                                       ├─ unknown / bad JSON / deny  → error outcome
-                                       ├─ ask → Approver (TTY prompt or browser) → declined → error outcome
-                                       └─ run tool → capped output → persist tool message ── events: ToolCall, ToolResult
+                                  └─ a turn's tool calls, in three phases ── events: ToolCall, ToolResult
+                                       ├─ 1. every call, in order: emit ToolCall, run the guards, check cancel
+                                       ├─ 2. ToolRegistry::dispatch_call, ≤ tools.concurrency at a time
+                                       │     ├─ unknown / bad JSON / deny  → error outcome
+                                       │     ├─ ask → Approver (TTY / browser), one at a time
+                                       │     └─ run tool → capped output
+                                       └─ 3. results, committed in the model's order → persist tool messages
 ```
 
 - The front-end supplies an `Approver` and an event callback; the core never touches a
@@ -115,8 +119,22 @@ checked in CI), licence `Apache-2.0`.
   override `Deny`.
 - Tool output is truncated to `tools.max_output_bytes` on a character boundary with an
   `[output truncated]` marker.
-- Exceeding `agent.max_iterations` (minimum 1) raises `Error::MaxIterations`. Messages
-  are persisted as they happen, so a failed run leaves the transcript up to that point.
+- **A turn's calls are gated, not raced.** At most `tools.concurrency` of them (default
+  `1`, `0` read as `1`) run at once through a `tokio::Semaphore`, but the results are
+  committed strictly in the order the model emitted the calls — completion order would
+  break the `tool_call`/`tool_result` pairing a strict backend relies on. Guards run for
+  the whole turn *before* any of its calls (a guard is policy about the turn, and checking
+  them call by call would make "did anything run?" depend on the gate), and `Approver`
+  calls are serialised behind a mutex whatever the gate is: two prompts on screen at once
+  is a UI bug, and the second answer would resolve the first prompt.
+- **Cancelling a turn aborts its whole batch**: the dispatch futures are dropped (a running
+  `shell` child is killed on drop) and *nothing* from that turn is persisted, so the next
+  run answers every dangling call instead of replaying half an answer. At concurrency `1`
+  this means a call that completed just before the cancel is not stored either.
+- Exceeding the run's budget (minimum 1; `agent.max_iterations` unless the run overrides it)
+  raises `Error::MaxIterations(budget)`, carrying the number that actually applied.
+  Messages are persisted as they happen, so a failed run leaves the transcript up to that
+  point.
 - Per-session locks are in-process only: two runs on the same id in one process are
   serialised; two **processes** (e.g. the CLI and the dashboard) writing the same
   session are not coordinated.
@@ -261,7 +279,7 @@ Defaults: `provider.timeout_secs = 120`, `stream = true`, `max_retries = 3`,
 `retry_base_delay_ms = 2000`, `context_budget_tokens = 0`, `context_summarize = true`;
 `agent.max_iterations = 10`; tools `read_file = allow`, `write_file/shell/fetch = ask`,
 `shell_timeout_secs = 30`, `fetch_timeout_secs = 20`, `fetch_html = text`,
-`max_output_bytes = 32768`, `shell_allowlist = []`; `sessions.retention_keep_days = 0`,
+`max_output_bytes = 32768`, `concurrency = 1`, `shell_allowlist = []`; `sessions.retention_keep_days = 0`,
 `retention_keep_count = 0`, `auto_prune = false`, `lock_wait_secs = 30`; `web.host =
 127.0.0.1`, `web.port = 8787`, `web.session_ttl_hours = 12`; `cli.color = None`,
 `cli.markdown = None`, `cli.approval = ask`, `cli.history_size = 1000`.
@@ -506,7 +524,7 @@ they never stop the agent, because a broken plugin must not lock you out of your
 |---|---|
 | argv | from the manifest, never through a shell |
 | cwd | the workspace, or the plugin directory (`cwd = "plugin"`) |
-| stdin | one JSON object (tool: `{tool, arguments, plugin, workspace}`; hooks add `event`, `output`, `is_error`) |
+| stdin | one JSON object (tool: `{tool, arguments, plugin, workspace}`; hooks add `event`, `output`, `is_error`, `call_id` — the model-issued call id, `null` when the caller is not the loop) |
 | stdout | the tool result / the hook's new output, capped at `max_output_bytes` (`read_capped`, same as `shell`) |
 | stderr | carried back to the model on failure; the refusal reason for `before_tool` |
 | exit | `0` = success; anything else = failure (or refusal, for `before_tool`) |
@@ -913,21 +931,21 @@ actually exercise:
 
 | Area | Where | Covered |
 |------|-------|---------|
-| Config | `eclipse-core/src/config.rs` (20) | defaults (including `lock_wait_secs = 30`), TOML parse, unknown-policy rejection, env overrides and `api_key_env` precedence, XDG/`HOME` path derivation, explicit-vs-default missing file, starter config parses and matches defaults, refuses to overwrite, `auto_prune` default, `~` expansion, redaction of `api_key` and `web.auth_token` (the starter token itself is checked by the CLI integration tests); profile overlay merge, profile name validation, the environment/argument precedence, the default profile keeping the plain state dir, and plugin directory order |
+| Config | `eclipse-core/src/config.rs` (25) | defaults (including `lock_wait_secs = 30`), TOML parse, unknown-policy rejection, env overrides and `api_key_env` precedence, XDG/`HOME` path derivation, explicit-vs-default missing file, starter config parses and matches defaults, refuses to overwrite, `auto_prune` default, `~` expansion, redaction of `api_key` and `web.auth_token` (the starter token itself is checked by the CLI integration tests); profile overlay merge, profile name validation, the environment/argument precedence, the default profile keeping the plain state dir, and plugin directory order |
 | Session store | `session.rs` (35) | message round trip (content, tool calls, tool call ids), dense `seq` ordering, persistence across handles, listing order/preview/title, corrupt row naming its `seq`, export (JSON shape, Markdown turns/calls/results/title), id and title validation, prune candidates (age/count/fallback), `auto_prune` outcomes incl. the 10 boundary and the protected session, memory round trip and validation and corruption, per-session scoping, `0600` database, lock exclusion (second holder refused, holder pid named, released on drop, per-session), the wait deadline, legacy import (once, idempotent, files kept, truncated tail dropped, mid-file corruption refused, sidecars imported verbatim, deleted sessions staying deleted), and search (text, tool arguments, hostile query syntax, hit position) |
 | Tools | `tools.rs` (22), `netguard.rs` (5), `html.rs` (5) | dispatch/policy (deny, ask, unknown, bad JSON), confinement (`..`, absolute, symlink, dangling symlink), `read_file` bounds, shell output cap, timeout, grandchild kill, SIGKILL escalation, allowlist; fetch scheme checks, SSRF rejection, no-redirect, HTML conversion, raw, non-HTML; pure IP classification; HTML-to-text |
 | Streaming | `stream.rs` (7) | SSE parser edge cases, accumulator (tool-call assembly, usage-only chunks, errors) |
-| Provider | `provider.rs` (24) | local mock HTTP and SSE servers: bearer header, error mapping, incremental delivery (gated by a `Notify`), tool-call assembly, cut stream, JSON fallback, retry/backoff/`Retry-After`, no retry on 4xx or network error; wire profiles (openai vs llamacpp, plugin override, tools disabled, reply-cap field name, unknown profile) |
+| Provider | `provider.rs` (25) | local mock HTTP and SSE servers: bearer header, error mapping, incremental delivery (gated by a `Notify`), tool-call assembly, cut stream, JSON fallback, retry/backoff/`Retry-After`, no retry on 4xx or network error; wire profiles (openai vs llamacpp, plugin override, tools disabled, reply-cap field name, unknown profile) |
 | Context | `context.rs` (12) | token estimate, trimming plan (oldest whole turns, latest turn and tool-call pairing kept, tool specs counted), summary request building and caps, summary cleaning (the exact note wording is asserted in the runtime tests) |
-| Usage | `usage.rs` (9) | the OpenAI shape, cached-token details, llama.cpp `timings` with `prompt_n + cache_n`, `usage` winning over `timings`, a silent server, decode speed falling back to wall time, totals and cache ratio, garbage fields |
-| Runtime | `runtime.rs` (30) | scripted provider: tool loop, policy gating, trimming, summarisation (one request per run, failure fallback), memory reuse/save/invalid/corrupt/save-failed/per-session, per-session serialisation, dangling-call repair, max iterations, invalid id; cancellation: mid-request stop with the prompt kept and no reply written, an already-cancelled token writing nothing, and a cancelled tool call repaired on the next run; plugins: a plugin tool running through the loop, a guard refusing `shell` from a manifest, a guard pre-empting the approval prompt, prompt fragments appended, and `from_config_with_env` loading only enabled plugins while reporting a broken one; a run reporting one `TurnStats` per request with the measured prompt size, budget, and time-to-first-delta |
-| Plugins | `plugins.rs` (21) | manifest parsing (every section, `deny_unknown_fields`), name/directory match, newer `api`, allowlist gating, profile shadowing, the explicit `override` rule and its refusal, missing command, `kind = "mcp"`, inline vs file schemas and a missing schema file, prompt fragments (order, missing file, both/neither), provider-profile ordering, a command tool's stdin JSON and exit-code error, workspace cwd plus the reduced environment, timeout, `before_tool` refusal and fail-closed spawning, `after_tool` rewrite and no-op, and the shipped `examples/plugins/` loading cleanly |
+| Usage | `usage.rs` (8) | the OpenAI shape, cached-token details, llama.cpp `timings` with `prompt_n + cache_n`, `usage` winning over `timings`, a silent server, decode speed falling back to wall time, totals and cache ratio, garbage fields |
+| Runtime | `runtime.rs` (46) | scripted provider: tool loop, policy gating, trimming, summarisation (one request per run, failure fallback), memory reuse/save/invalid/corrupt/save-failed/per-session, per-session serialisation, dangling-call repair, max iterations, invalid id; cancellation: mid-request stop with the prompt kept and no reply written, an already-cancelled token writing nothing, and a cancelled tool call repaired on the next run; plugins: a plugin tool running through the loop, a guard refusing `shell` from a manifest, a guard pre-empting the approval prompt, prompt fragments appended, and `from_config_with_env` loading only enabled plugins while reporting a broken one; a run reporting one `TurnStats` per request with the measured prompt size, budget, and time-to-first-delta; the loop knobs: a per-run budget below the agent's (and the error naming it), a budget of 0 read as 1 turn, an agent gate of 0 read as 1, `[agent]`/`[tools]` values reaching the agent from the config, three 250 ms calls finishing in about one call's time at gate 3, results committed in the model's order when completion order is the reverse, approvals never overlapping, a cancelled concurrent turn writing no partial results (and both dangling calls repaired next run), and a one-call turn still emitting call-then-result |
+| Plugins | `plugins.rs` (22) | manifest parsing (every section, `deny_unknown_fields`), name/directory match, newer `api`, allowlist gating, profile shadowing, the explicit `override` rule and its refusal, missing command, `kind = "mcp"`, inline vs file schemas and a missing schema file, prompt fragments (order, missing file, both/neither), provider-profile ordering, a command tool's stdin JSON and exit-code error, workspace cwd plus the reduced environment, timeout, `before_tool` refusal and fail-closed spawning, `after_tool` rewrite and no-op, the payload naming the `call_id` (and `null` when there is none), and the shipped `examples/plugins/` loading cleanly |
 | Cancel | `cancel.rs` (4) | starts unset and latches, clones share one flag, `cancelled()` wakes a waiter and returns at once when already set |
 | Token | `token.rs` (2) | random hex and constant-time compare |
-| CLI units | `markdown.rs` (10), `ui.rs` (13), `repl.rs` (4), `main.rs` (3) | markdown rendering rules, event printing and `sanitize`, history round-trip/cap/unreadable file; in `main.rs`: the `clap` definition is valid, global/`run` flag parsing, auto-prune report wording |
-| CLI presentation | `eclipse-cli/src/status.rs` (12) | token and duration shortening, the bar (clamping and the sub-cell sliver), a fresh status admitting it knows nothing, context/speed/cache on the line, a silent server showing `--`, session totals appearing on the second request, the panel's rows, and empty sections omitted |
-| CLI binary | `eclipse-cli/tests/cli.rs` (24) | `config init` (token, `0600`, never printed, `--force`), `run` without provider, incremental streaming output, piped output has no ANSI, `sessions` list/show/rename/delete/export/prune (`--force` boundary), `show` memory section, REPL without a TTY and on EOF (no history file), auto-prune cases, a second process refused while one holds the session (naming the holder pid) and the lock freed by killing it, SIGINT cancelling a run in-flight (exit 130, `[cancelled]`, prompt kept), `plugins list` (enabled/off/broken visibility), a broken plugin warning without stopping a run, and profile overlay + per-profile sessions + `profiles list` |
-| Web | `eclipse-web/src/{app,main}.rs` (28) | login/401/cookie flags, logout, login store cap, Host and Origin checks, hardening headers, `/healthz`, index rendering/escaping, session endpoints and bad ids, chat validation (400/503), 429 concurrency cap, SSE event sequence and per-chunk `delta`, `context_trimmed`, approvals (approve, deny, timeout, disconnect cleanup), `POST /api/runs/:id/cancel` (stops an in-flight run, `cancelled` + `done`, provider future dropped, run then 404s; 400/404 for bad and unknown ids), a closed connection cancelling the run, loopback bind rule, token-length rule |
+| CLI units | `markdown.rs` (10), `ui.rs` (14), `repl.rs` (5), `main.rs` (4) | markdown rendering rules, event printing and `sanitize`, history round-trip/cap/unreadable file; in `main.rs`: the `clap` definition is valid, global/`run` flag parsing, auto-prune report wording |
+| CLI presentation | `eclipse-cli/src/status.rs` (13) | token and duration shortening, the bar (clamping and the sub-cell sliver), a fresh status admitting it knows nothing, context/speed/cache on the line, a silent server showing `--`, session totals appearing on the second request, the panel's rows, and empty sections omitted |
+| CLI binary | `eclipse-cli/tests/cli.rs` (29) | `config init` (token, `0600`, never printed, `--force`), `run` without provider, incremental streaming output, piped output has no ANSI, `sessions` list/show/rename/delete/export/prune (`--force` boundary), `show` memory section, REPL without a TTY and on EOF (no history file), auto-prune cases, a second process refused while one holds the session (naming the holder pid) and the lock freed by killing it, SIGINT cancelling a run in-flight (exit 130, `[cancelled]`, prompt kept), `plugins list` (enabled/off/broken visibility), a broken plugin warning without stopping a run, profile overlay + per-profile sessions + `profiles list`, a `--max-iterations 0` refusal, and `run --help` documenting the flag |
+| Web | `eclipse-web/src/{app,main}.rs` (33) | login/401/cookie flags, logout, login store cap, Host and Origin checks, hardening headers, `/healthz`, index rendering/escaping, session endpoints and bad ids, chat validation (400/503), 429 concurrency cap, SSE event sequence and per-chunk `delta`, `context_trimmed`, approvals (approve, deny, timeout, disconnect cleanup), `POST /api/runs/:id/cancel` (stops an in-flight run, `cancelled` + `done`, provider future dropped, run then 404s; 400/404 for bad and unknown ids), a closed connection cancelling the run, a per-run `max_iterations` reported in the `session` event and refused when 0, loopback bind rule, token-length rule |
 
 Not covered by any test: markdown on a real terminal, `confine` TOCTOU, proxy/SSRF
 interplay, non-Unix targets, login brute-force, the interactive `rustyline` path (only

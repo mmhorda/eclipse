@@ -28,6 +28,10 @@ pub struct Status {
     pub context_tokens: Option<usize>,
     pub totals: UsageTotals,
     pub started: Instant,
+    /// The run budget in turns and the tool gate, as the loop will actually use them (0 =
+    /// not known, and then the row is left out rather than guessed).
+    pub max_iterations: usize,
+    pub concurrency: usize,
 }
 
 impl Status {
@@ -43,6 +47,8 @@ impl Status {
             context_tokens: None,
             totals: UsageTotals::default(),
             started: Instant::now(),
+            max_iterations: 0,
+            concurrency: 1,
         }
     }
 
@@ -77,6 +83,19 @@ impl Status {
         }
         self.record(usage);
     }
+}
+
+/// `10 turns · tools one at a time`: the loop's two numbers, in the same words everywhere
+/// they are shown (the panel, `/status`), so the CLI never says two things about one run.
+pub fn loop_line(turns: usize, concurrency: usize) -> String {
+    format!(
+        "{turns} turn{} · tools {}",
+        if turns == 1 { "" } else { "s" },
+        match concurrency {
+            0 | 1 => "one at a time".to_string(),
+            n => format!("{n} at a time"),
+        }
+    )
 }
 
 /// `1234` → `1.2K`, `1234567` → `1.2M`. One decimal below 100 units, none above, so the
@@ -230,6 +249,9 @@ impl Status {
                 "no budget set".to_string()
             },
         );
+        if self.max_iterations > 0 {
+            row("loop", loop_line(self.max_iterations, self.concurrency));
+        }
         row(
             "session",
             self.session.clone().unwrap_or_else(|| "new".into()),
@@ -321,6 +343,10 @@ pub struct Panel {
     pub workspace: String,
     pub session: Option<String>,
     pub budget: usize,
+    /// The loop's own two numbers: how many turns a run gets and how many tool calls may
+    /// run at once (0 turns = not known, and the row is omitted).
+    pub max_iterations: usize,
+    pub concurrency: usize,
     pub stream: bool,
     pub tools: Vec<String>,
     pub plugins: Vec<String>,
@@ -375,6 +401,14 @@ impl Panel {
                 b => format!("budget {}", short_tokens(b as u64)),
             },
         );
+        if self.max_iterations > 0 {
+            emit(
+                &mut out,
+                style,
+                "loop",
+                &loop_line(self.max_iterations, self.concurrency),
+            );
+        }
         emit(&mut out, style, "workspace", &self.workspace);
         emit(
             &mut out,
@@ -525,6 +559,8 @@ mod tests {
             workspace: "/w".into(),
             session: None,
             budget: 327_680,
+            max_iterations: 10,
+            concurrency: 3,
             stream: true,
             tools: vec!["read_file".into(), "shell".into()],
             plugins: vec!["git-tools 0.1.0".into()],
@@ -553,6 +589,8 @@ mod tests {
             workspace: "/w".into(),
             session: Some("s1".into()),
             budget: 0,
+            max_iterations: 0,
+            concurrency: 1,
             stream: false,
             tools: vec![],
             plugins: vec![],
@@ -562,6 +600,10 @@ mod tests {
         assert!(!text.contains("plugins"), "{text}");
         assert!(text.contains("no stream"), "{text}");
         assert!(text.contains("no budget set"), "{text}");
+        assert!(
+            !text.contains("loop"),
+            "an unknown budget is left out, never invented: {text}"
+        );
         assert!(flat(&text).contains("session s1"), "{text}");
     }
 
@@ -597,5 +639,13 @@ mod tests {
                 s.line(&plain())
             );
         }
+    }
+
+    #[test]
+    fn the_loop_line_names_the_budget_and_the_gate() {
+        // One wording, used by the panel and `/status`, so the two can never disagree.
+        assert_eq!(loop_line(10, 1), "10 turns · tools one at a time");
+        assert_eq!(loop_line(1, 4), "1 turn · tools 4 at a time");
+        assert_eq!(loop_line(3, 0), "3 turns · tools one at a time");
     }
 }

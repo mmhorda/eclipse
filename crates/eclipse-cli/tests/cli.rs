@@ -1143,3 +1143,26 @@ fn markdown_can_be_forced_on_even_when_stdout_is_a_pipe() {
         "markers should be rendered: {text:?}"
     );
 }
+
+#[test]
+fn a_run_budget_of_zero_is_refused_rather_than_silently_read_as_one() {
+    // No config file is needed: the flag is checked before the config is loaded, so the
+    // refusal is about the number the user typed, not about the setup.
+    let home = tempfile::tempdir().unwrap();
+    let out = run(home.path(), &["run", "--max-iterations", "0", "hi"]);
+    assert!(!out.status.success(), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(err.contains("at least 1"), "{err}");
+}
+
+#[test]
+fn the_run_command_documents_its_budget_flag() {
+    let home = tempfile::tempdir().unwrap();
+    let out = run(home.path(), &["run", "--help"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        stdout(&out).contains("--max-iterations"),
+        "{}",
+        stdout(&out)
+    );
+}

@@ -8,6 +8,16 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Added
 
+- **A per-run turn budget.** `RunOptions { max_iterations }` with `Agent::run_with` /
+  `run_cancellable_with`, `Agent::with_max_iterations`, `eclipse run --max-iterations N`, and
+  an optional `max_iterations` in the dashboard's `POST /api/chat` body. The number that will
+  actually apply is reported in the startup panel, in `/status` and in the `session` SSE
+  event, and `Error::MaxIterations` names it rather than the config's.
+- **Concurrent tool calls.** `[tools] concurrency` (default `1`, `0` read as `1`) runs up to
+  N of one turn's calls at once through a semaphore. Results are still committed in the order
+  the model emitted them, and approvals are still asked one at a time, in that order.
+- `call_id` in the `before_tool` / `after_tool` plugin payload, so a hook can tell
+  interleaved concurrent calls apart (`null` when the caller is not the loop).
 - **A hook surface for the loop** (`eclipse-core/src/hooks.rs`): six intervention points —
   run start, the turn's request, the model's answer, a tool about to run, a tool's result, and
   the settled run — as one in-process `LoopHook` trait with an action enum per point, so a
@@ -27,6 +37,18 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   emitting calls that cannot be used at all, instead of spinning to the iteration cap.
 - `ChatProvider::chat_stream_patched` applies a patch to the request body; a provider that
   cannot express one refuses it rather than silently dropping it.
+
+### Changed
+
+- The guards for a turn — in-process `dispatch` hooks and plugin `before_tool` — now all run
+  *before* any of that turn's tool calls, so a guard that refuses or stops means nothing in
+  that turn ran. A later call's guard used to be able to stop a run after an earlier call had
+  already executed and been stored.
+- Cancelling a run aborts the whole tool batch and stores nothing for that turn; results of
+  calls that had already finished used to be written. The next run answers every dangling
+  call instead, which is the same repair path a cancelled single call always used.
+- `--max-iterations 0` is refused (a CLI error, HTTP 400 on the dashboard) rather than
+  silently read as `1`.
 
 ### Added
 

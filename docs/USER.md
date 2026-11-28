@@ -258,7 +258,7 @@ context_budget_tokens = 0     # 0 = never trim (see Context trimming)
 context_summarize = true      # summarise trimmed turns (needs context_budget_tokens > 0)
 
 [agent]
-max_iterations = 10           # model <-> tool round-trips per run
+max_iterations = 10           # model <-> tool round-trips per run (see --max-iterations)
 system_prompt = "..."         # built-in default
 
 [tools]
@@ -271,6 +271,7 @@ shell_timeout_secs = 30
 fetch_timeout_secs = 20
 fetch_html = "text"           # "text" (convert HTML) | "raw"
 max_output_bytes = 32768      # cap on what any tool returns to the model
+concurrency = 1               # tool calls from one turn that may run at once (0 = 1)
 shell_allowlist = []          # empty = unrestricted `sh -c`
 
 [sessions]
@@ -303,9 +304,15 @@ eclipse run "explain what main.rs does"
 eclipse run explain what main.rs does     # words are joined with spaces
 echo "long prompt..." | eclipse run -     # a single "-" reads the prompt from stdin
 eclipse -y run "list the TODOs in src/" # -y approves every ask-tool (see below)
+eclipse run --max-iterations 3 "what changed today?"  # this run gets 3 turns, not 10
 ```
 
 - An empty or whitespace-only prompt fails with `error: empty prompt`.
+- `--max-iterations N` gives **this run** a different turn budget than
+  `[agent] max_iterations`: the loop stops after `N` model <-> tool round-trips and the
+  error names `N`. `1` is the minimum — `--max-iterations 0` is refused, because a run
+  allowed no request is not a run. The startup panel and `/status` show the budget the
+  process will actually use.
 - **Ctrl-C stops the run** instead of killing the process: the open model request or tool
   is abandoned (a running `shell` command is killed), `[cancelled]` goes to stderr and the
   exit code is `130`. What you typed stays in the session, so asking again continues the
@@ -400,6 +407,16 @@ a line from stdin. Only `y` or `yes` approves; anything else, including end of
 input, declines, and the model is told the user declined. `-y/--yes` approves every
 `ask` tool automatically: use it only for prompts and workspaces you trust, because
 that includes arbitrary `shell` commands. `-y` does not turn `deny` into `allow`.
+
+**Parallel tool calls.** When the model asks for several tools in one turn, `[tools]
+concurrency` decides how many may run at once: `1` (the default) runs them one after
+another, `3` lets three overlap. What does **not** change is the transcript: results are
+always stored in the order the model asked for them, so the history stays valid. Approval
+prompts are still shown one at a time, in that same order. Raising it helps when a turn
+asks for several slow, independent things (`fetch` two URLs, read three files); it does
+nothing for a turn with one call. Note that a cancelled turn stores **no** result at all:
+if you stop a run while its tools are running, the next run asks the model to try again
+rather than replaying a half-finished turn.
 
 Be clear about the limits: file tools are confined to the workspace by path checks
 (`..`, absolute paths outside it, symlink escapes and dangling symlinks are rejected),
@@ -855,13 +872,16 @@ redirects to `/`; a wrong token returns the form with HTTP 401. `POST /logout` c
 - The page lists your sessions, lets you open one, and starts new chats. It shows plain
   text (no markdown rendering). It cannot rename, delete or export sessions; use the
   CLI for that.
+- **Request body.** `POST /api/chat` takes `{"message": "...", "session_id": "..."}`; an
+  optional `"max_iterations": N` gives that one run its own turn budget (the same rule as
+  `run --max-iterations`, and `0` is refused with a 400 rather than corrected).
 - **Streaming.** `POST /api/chat` answers with a Server-Sent-Events stream. The page
   reads it with `fetch` and a streaming reader (not `EventSource`). Events, in the
   order they can occur:
 
   | Event | Payload |
   |-------|---------|
-  | `session` | `{session_id}`: first event; a new id is generated if none was sent |
+  | `session` | `{session_id, run_id, max_iterations}`: first event; a new id is generated if none was sent, and `max_iterations` is the budget this run got |
   | `delta` | `{text}`: a fragment of the reply |
   | `tool_call` | `{name, arguments}` |
   | `tool_result` | `{name, output, is_error}` |

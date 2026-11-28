@@ -273,6 +273,10 @@ pub struct ToolsConfig {
     pub fetch_html: FetchHtml,
     /// Tool output is truncated to this many bytes before reaching the model.
     pub max_output_bytes: usize,
+    /// How many of one turn's tool calls may run at the same time. 1 (the default) runs them
+    /// one after another; 0 is treated as 1. Results are committed in the order the model
+    /// emitted the calls, whatever this is set to.
+    pub concurrency: usize,
 }
 
 impl Default for ToolsConfig {
@@ -288,6 +292,7 @@ impl Default for ToolsConfig {
             fetch_timeout_secs: 20,
             fetch_html: FetchHtml::Text,
             max_output_bytes: 32 * 1024,
+            concurrency: 1,
         }
     }
 }
@@ -741,6 +746,10 @@ fetch_timeout_secs = 20
 # HTML responses from `fetch`: "text" (approximate plain text) or "raw" (the source).
 # fetch_html = "text"
 max_output_bytes = 32768
+# How many of one turn's tool calls may run at once. 1 (the default) runs them one after
+# another; 0 is treated as 1. Results are always committed in the order the model asked for
+# them, and approvals are still asked one at a time.
+# concurrency = 1
 
 [sessions]
 # dir = "~/.local/state/eclipse/sessions"

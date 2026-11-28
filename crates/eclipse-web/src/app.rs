@@ -10,7 +10,7 @@ use axum::routing::{get, post};
 use axum::{Form, Json, Router};
 use eclipse_core::cancel::Cancel;
 use eclipse_core::message::Message;
-use eclipse_core::runtime::{Agent, AgentEvent};
+use eclipse_core::runtime::{Agent, AgentEvent, RunOptions};
 use eclipse_core::tools::Approver;
 use futures_util::stream::{self, Stream};
 use futures_util::StreamExt;
@@ -522,6 +522,9 @@ fn error(status: StatusCode, msg: impl Into<String>) -> ApiError {
 struct ChatRequest {
     message: String,
     session_id: Option<String>,
+    /// Stop after this many model <-> tool round-trips. Unset means the agent's own budget
+    /// (`[agent] max_iterations`); 0 is refused rather than silently read as 1.
+    max_iterations: Option<usize>,
 }
 
 enum Out {
@@ -613,6 +616,12 @@ async fn chat(
     if req.message.trim().is_empty() {
         return Err(error(StatusCode::BAD_REQUEST, "message is empty"));
     }
+    if req.max_iterations == Some(0) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            "max_iterations must be at least 1: a run allowed no request is not a run",
+        ));
+    }
     let session_id = match req.session_id.filter(|s| !s.is_empty()) {
         Some(id) => {
             eclipse_core::session::validate_id(&id)
@@ -643,6 +652,12 @@ async fn chat(
         .insert(run_id.clone(), cancel.clone());
     let run_token = run_id.clone();
     let guard_cancel = cancel.clone();
+    // The budget this run gets, decided once: the body's override, else the agent's own.
+    // It is reported in the `session` event so the dashboard never has to guess.
+    let budget = req.max_iterations.unwrap_or_else(|| agent.max_iterations());
+    let opts = RunOptions {
+        max_iterations: req.max_iterations,
+    };
     tokio::spawn(async move {
         let _permit = permit;
         let _scope = RunScope {
@@ -660,7 +675,7 @@ async fn chat(
             events: tx.clone(),
         };
         match agent
-            .run_cancellable(Some(&sid), &req.message, &approver, &sink, &cancel)
+            .run_cancellable_with(Some(&sid), &req.message, &approver, &sink, &cancel, &opts)
             .await
         {
             Ok(_) => {}
@@ -677,7 +692,7 @@ async fn chat(
     let first = stream::once(async move {
         Ok::<_, Infallible>(sse(
             "session",
-            json!({"session_id": session_id, "run_id": run_id}),
+            json!({"session_id": session_id, "run_id": run_id, "max_iterations": budget}),
         ))
     });
     // Dropping the response (the browser closed the tab, reloaded or navigated away) drops
@@ -1790,5 +1805,32 @@ mod tests {
                 .unwrap();
             assert_eq!(r.status(), want, "{uri}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_chat_can_ask_for_its_own_turn_budget_and_hears_what_it_got() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let resp = router(st)
+            .oneshot(chat_req(json!({"message": "hello", "max_iterations": 7})))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = text(resp).await;
+        assert!(
+            body.contains("\"max_iterations\":7"),
+            "the session event must report the budget that will apply: {body}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_chat_asks_for_zero_turns_is_refused_rather_than_silently_corrected() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let resp = router(st)
+            .oneshot(chat_req(json!({"message": "hello", "max_iterations": 0})))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 }

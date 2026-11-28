@@ -51,6 +51,10 @@ enum Cmd {
         /// Continue an existing session
         #[arg(long, short = 's')]
         session: Option<String>,
+        /// Stop after this many model <-> tool round-trips (default: [agent] max_iterations).
+        /// 1 is the minimum: a run allowed no request is not a run.
+        #[arg(long, value_name = "N")]
+        max_iterations: Option<usize>,
     },
     /// Manage configuration
     Config {
@@ -468,6 +472,8 @@ fn build_status(agent: &Agent, cfg: &Config) -> status::Status {
         cfg.workspace_root(&process_env).display().to_string(),
     );
     s.profile = cfg.profile.clone();
+    s.max_iterations = agent.max_iterations();
+    s.concurrency = agent.tool_concurrency();
     s
 }
 
@@ -492,6 +498,8 @@ fn build_panel(agent: &Agent, cfg: &Config) -> status::Panel {
         workspace: cfg.workspace_root(&process_env).display().to_string(),
         session: None,
         budget: agent.context_budget(),
+        max_iterations: agent.max_iterations(),
+        concurrency: agent.tool_concurrency(),
         stream: cfg.provider.stream,
         tools: agent.tool_names(),
         plugins: plugins
@@ -867,7 +875,11 @@ async fn real_main() -> Result<()> {
                 }
             }
         }
-        Some(Cmd::Run { prompt, session }) => {
+        Some(Cmd::Run {
+            prompt,
+            session,
+            max_iterations,
+        }) => {
             let text = if prompt.len() == 1 && prompt[0] == "-" {
                 let mut s = String::new();
                 std::io::stdin().read_to_string(&mut s)?;
@@ -878,8 +890,17 @@ async fn real_main() -> Result<()> {
             if text.trim().is_empty() {
                 bail!("empty prompt");
             }
+            if *max_iterations == Some(0) {
+                bail!("--max-iterations must be at least 1: a run allowed no request is not a run");
+            }
             let cfg = load_config(&cli)?;
             let agent = Agent::from_config(&cfg)?;
+            // The flag is applied to the agent, not passed around beside it, so the panel and
+            // `/status` report the budget the run actually used.
+            let agent = match *max_iterations {
+                Some(n) => agent.with_max_iterations(n),
+                None => agent,
+            };
             warn_about_plugins(&agent);
             startup_auto_prune(&cfg, session.as_deref());
             let started = std::time::Instant::now();
