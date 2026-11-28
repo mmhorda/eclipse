@@ -1152,43 +1152,52 @@ async fn real_main() -> Result<()> {
             let root = eclipse_core::config::home_root(&env)
                 .unwrap_or_else(|| std::path::PathBuf::from("~/.eclipse"));
             let plan = eclipse_core::migrate::plan(&env);
+            let header = |head: &str| println!("{} {head}", style.cyan("eclipse:"));
             if plan.absent {
-                println!(
-                    "{} nothing to migrate: no older install at {} or {}",
-                    style.cyan("eclipse:"),
-                    eclipse_core::migrate::legacy(&env)
+                let old = eclipse_core::migrate::legacy(&env);
+                header(&format!(
+                    "nothing to migrate: no older install at {} or {}",
+                    old.as_ref()
                         .map(|l| l.config.display().to_string())
                         .unwrap_or_default(),
-                    eclipse_core::migrate::legacy(&env)
+                    old.as_ref()
                         .map(|l| l.state.display().to_string())
                         .unwrap_or_default()
-                );
+                ));
                 return Ok(());
             }
-            if plan.is_empty() {
-                println!(
-                    "{} already in one directory: {}",
-                    style.cyan("eclipse:"),
-                    root.display()
-                );
+            if plan.steps.is_empty() {
+                header(&format!("already in one directory: {}", root.display()));
                 return Ok(());
             }
+            // A plan whose every step is skipped is still worth printing: "kept, because the
+            // destination exists" is the answer to "what happened to my old config".
+            let moving = !plan.is_empty();
             if *dry_run {
-                println!("{} would move:", style.cyan("eclipse:"));
+                header(if moving {
+                    "would move:"
+                } else {
+                    "nothing to move; these are already in place:"
+                });
                 for line in plan.report(&root) {
                     println!("{line}");
                 }
                 println!(
                     "{}",
-                    style.dim("  nothing has been changed; run `eclipse migrate` to do it")
+                    style.dim(if moving {
+                        "  nothing has been changed; run `eclipse migrate` to do it"
+                    } else {
+                        "  nothing has been changed, and nothing needs to be"
+                    })
                 );
                 return Ok(());
             }
-            println!("{} moving into {}:", style.cyan("eclipse:"), root.display());
+            header(&format!("moving into {}:", root.display()));
             for line in eclipse_core::migrate::run(&env) {
                 println!("{line}");
             }
         }
+
         Some(Cmd::Plugins { action }) => match action {
             PluginsCmd::List => {
                 let cfg = load_config(&cli)?;

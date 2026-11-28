@@ -205,11 +205,12 @@ pub fn apply(plan: &Plan) -> Vec<String> {
 /// Plan, apply and tidy in one call: what the automatic pass and `eclipse migrate` both run, so
 /// there is one implementation of "what migrating means" and the two cannot drift.
 ///
-/// Returns the lines to print. Empty when there was nothing to do — a fresh install, or one that
-/// has already moved — which is what keeps this silent on every ordinary run.
+/// Returns the lines to print. Empty only when there is nothing at all to say — a fresh install,
+/// or one already moved. A plan whose every step is skipped still reports: "kept, because the
+/// destination exists" is the line a person needs, and it is the one an early return used to eat.
 pub fn run(env: EnvFn) -> Vec<String> {
     let plan = plan(env);
-    if plan.is_empty() {
+    if plan.steps.is_empty() {
         return Vec::new();
     }
     let mut out = apply(&plan);
