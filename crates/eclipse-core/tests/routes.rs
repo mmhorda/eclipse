@@ -476,7 +476,7 @@ async fn with_no_aux_the_summary_goes_to_the_route_the_run_is_on() {
 }
 
 #[tokio::test]
-async fn a_pinned_runs_aux_defaults_to_the_pinned_route_and_an_aux_that_is_set_still_applies() {
+async fn a_pinned_run_sends_aux_to_the_pinned_route_even_when_the_config_names_another() {
     let (local, local_seen) = serve_recording(OK_BODY).await;
     let (big, big_seen) = serve_recording(SUMMARY_BODY).await;
     let (cheap, cheap_seen) = serve_recording(SUMMARY_BODY).await;
@@ -497,6 +497,8 @@ async fn a_pinned_runs_aux_defaults_to_the_pinned_route_and_an_aux_that_is_set_s
     );
     assert_eq!(local_seen.lock().unwrap().len(), 0);
 
+    // `aux = "cheap"`, and the pin still wins: a pin says where this run's text may go, so a
+    // summary must not leave for a server the caller ruled out.
     let mut fx = Fixture::new(
         &format!("[provider]\nfallback = [\"local\", \"big\"]\naux = \"cheap\"\n{routes}"),
         &[],
@@ -504,8 +506,13 @@ async fn a_pinned_runs_aux_defaults_to_the_pinned_route_and_an_aux_that_is_set_s
     fx.pin(Some("big"));
     four_long_turns(&fx.agent()).await;
     assert!(
-        summary_requests(&cheap_seen) >= 1,
-        "pinning is about the user's work; aux still goes where the config says"
+        summary_requests(&big_seen) >= 1,
+        "the pinned route summarised, not `cheap`"
+    );
+    assert_eq!(
+        cheap_seen.lock().unwrap().len(),
+        0,
+        "a pinned run must not summarise on a route the pin ruled out"
     );
 }
 
@@ -629,6 +636,73 @@ async fn a_delegated_job_runs_on_the_delegate_route_with_no_delegate_tool_of_its
     assert_eq!(run.children.len(), 1);
     assert_eq!(run.children[0].route, "big");
     assert_eq!(run.children[0].prompt_tokens, Some(11));
+}
+
+#[tokio::test]
+async fn a_pinned_run_sends_its_child_to_the_pinned_route_whatever_delegate_names() {
+    // `delegate = "big"`, pinned to `local`: the pin wins, so the child runs on `local` — the
+    // config's role route would otherwise send a subagent's text to a server the pin ruled out.
+    let (big, big_seen) = serve_recording(CHILD_BODY).await;
+    let (local, local_seen) = delegating_parent(r#"{"prompt":"find the thing"}"#).await;
+    let toml = format!(
+        "[provider]\nfallback = [\"local\", \"big\"]\ndelegate = \"big\"\n{}{}",
+        route("local", &local),
+        route("big", &big)
+    );
+    let mut fx = Fixture::new(&toml, &[]);
+    fx.pin(Some("local"));
+    let agent = fx.agent();
+    let run = agent.run(None, "go", &AllowAll, &|_| {}).await.unwrap();
+
+    assert_eq!(
+        big_seen.lock().unwrap().len(),
+        0,
+        "the pinned route does the child's work, not `[provider] delegate`"
+    );
+    assert_eq!(run.children.len(), 1);
+    assert_eq!(run.children[0].route, "local");
+    let local_requests = local_seen.lock().unwrap();
+    assert!(
+        local_requests[1].contains("find the thing"),
+        "the child's job went to the pinned route"
+    );
+    let roles: Vec<String> = agent.roles().iter().map(|r| r.to_string()).collect();
+    assert!(
+        roles
+            .iter()
+            .any(|r| r.contains("delegate") && r.contains("(pinned)")),
+        "the role table says the pin decided it: {roles:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_pinned_call_that_names_another_route_is_refused_rather_than_obeyed() {
+    // The pin bounds where the text may go, so a call that asks for `big` gets a reason, not a
+    // child on `big`: otherwise the model could route around the pin from inside the loop.
+    let (big, big_seen) = serve_recording(CHILD_BODY).await;
+    let (local, local_seen) = delegating_parent(r#"{"prompt":"find it","route":"big"}"#).await;
+    let toml = format!(
+        "[provider]\nfallback = [\"local\", \"big\"]\n{}{}",
+        route("local", &local),
+        route("big", &big)
+    );
+    let mut fx = Fixture::new(&toml, &[]);
+    fx.pin(Some("local"));
+    let agent = fx.agent();
+    let run = agent.run(None, "go", &AllowAll, &|_| {}).await.unwrap();
+
+    assert_eq!(
+        big_seen.lock().unwrap().len(),
+        0,
+        "nothing went to the route the pin ruled out"
+    );
+    assert!(run.children.is_empty(), "no child was started");
+    let local_requests = local_seen.lock().unwrap();
+    assert!(
+        local_requests[1].contains("this run is pinned to `local`"),
+        "the model reads why: {}",
+        local_requests[1]
+    );
 }
 
 #[tokio::test]

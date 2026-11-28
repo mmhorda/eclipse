@@ -245,19 +245,39 @@ fn registry_sharing_model(
         Hooks::new(loaded.hooks(), workspace.to_path_buf(), cfg.profile_name()),
     );
     let delegate = cfg.sessions_dir(env).ok().map(|dir| {
-        let (routes, selected) = match cfg.chain() {
-            Ok(chain) => (
+        // `chain.delegate`, not `cfg.provider.delegate`: the chain applies the rule that a pin
+        // wins, so a child asked for no route goes where the run itself is allowed to go. The
+        // pin is passed too, so a call cannot name a route the pin ruled out.
+        let pinned_route = |source: crate::config::ChainSource, selected: &Option<String>| {
+            (source == crate::config::ChainSource::Pinned)
+                .then(|| selected.clone())
+                .flatten()
+        };
+        let (routes, selected, delegate, pinned) = match cfg.chain() {
+            Ok(chain) => {
+                let selected = chain.routes.first().map(|r| r.name.clone());
+                let pinned = pinned_route(chain.source, &selected);
+                (
+                    cfg.declared_routes(),
+                    selected,
+                    chain.delegate.as_ref().map(|r| r.name.clone()),
+                    pinned,
+                )
+            }
+            Err(_) => (
                 cfg.declared_routes(),
-                chain.routes.first().map(|r| r.name.clone()),
+                None,
+                cfg.provider.delegate.clone(),
+                None,
             ),
-            Err(_) => (cfg.declared_routes(), None),
         };
         crate::tools_delegate::DelegateTool::new(
             Arc::new(crate::tools_delegate::ConfigRoutes::new(
                 routes,
                 loaded.provider_profiles(),
-                cfg.provider.delegate.clone(),
+                delegate,
                 selected.unwrap_or_else(|| crate::config::DEFAULT_ROUTE.to_string()),
+                pinned,
                 model,
             )),
             Arc::new(child_tools),
@@ -566,6 +586,7 @@ impl Agent {
             self.aux_name.as_deref(),
             self.delegate_name.as_deref(),
             selected,
+            self.chain_source == crate::config::ChainSource::Pinned,
         )
     }
 

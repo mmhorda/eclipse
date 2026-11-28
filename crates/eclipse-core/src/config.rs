@@ -365,6 +365,7 @@ impl Chain {
             self.aux.as_ref().map(|r| r.name.as_str()),
             self.delegate.as_ref().map(|r| r.name.as_str()),
             self.routes.first().map_or("", |r| r.name.as_str()),
+            self.source == ChainSource::Pinned,
         )
     }
 }
@@ -1088,12 +1089,23 @@ impl Config {
         for route in &routes {
             route.require_endpoint(source)?;
         }
-        // validate_routes proved the name is declared.
-        let aux = self.provider.aux.as_deref().and_then(find);
+        // A pin wins over the role routes. `--route local` is what you say when the text must
+        // not leave that server; a `[provider] aux = "cheap"` or `delegate = "big"` that ignored
+        // it would be exactly the leak the pin was meant to close. Recorded as the role routes
+        // being unset, with `ChainSource::Pinned` saying why.
+        let pinned = source == ChainSource::Pinned;
+        let only = routes.first().cloned();
+        let (aux, delegate) = if pinned {
+            (only.clone(), only)
+        } else {
+            (
+                self.provider.aux.as_deref().and_then(find),
+                self.provider.delegate.as_deref().and_then(find),
+            )
+        };
         if let Some(aux) = &aux {
             aux.require_endpoint(source)?;
         }
-        let delegate = self.provider.delegate.as_deref().and_then(find);
         if let Some(delegate) = &delegate {
             delegate.require_endpoint(source)?;
         }
@@ -2437,6 +2449,38 @@ model = \"cm\"
             "summary \u{2192} default (no aux route set)"
         );
         assert_eq!(roles[1].to_string(), "delegate \u{2192} cheap");
+    }
+
+    #[test]
+    fn a_pin_overrules_the_aux_and_delegate_routes_and_the_role_table_says_pinned() {
+        // Both keys set, and `--route cheap`: every role is on `cheap`, because a pin bounds
+        // where this run's text may go.
+        let mut c =
+            parse(&WITH_AUX.replace("aux = \"cheap\"", "aux = \"cheap\"\ndelegate = \"cheap\""));
+        c.pin_route(Some("cheap"), &|_| None).unwrap();
+        let chain = c.chain().unwrap();
+        assert_eq!(chain.source, ChainSource::Pinned);
+        assert_eq!(
+            chain.aux.as_ref().map(|r| r.name.as_str()),
+            Some("cheap"),
+            "the pinned route, not the key's own value"
+        );
+        assert_eq!(
+            chain.delegate.as_ref().map(|r| r.name.as_str()),
+            Some("cheap")
+        );
+        for role in chain.roles() {
+            assert!(role.pinned, "{role} should be pinned");
+            assert!(!role.set, "{role} should not claim the key decided it");
+            assert_eq!(role.route, "cheap");
+            assert!(role.to_string().ends_with("(pinned)"), "{role}");
+        }
+
+        // The same config without a pin keeps both keys.
+        let c =
+            parse(&WITH_AUX.replace("aux = \"cheap\"", "aux = \"cheap\"\ndelegate = \"cheap\""));
+        let chain = c.chain().unwrap();
+        assert!(chain.roles().iter().all(|r| r.set && !r.pinned));
     }
 
     #[test]

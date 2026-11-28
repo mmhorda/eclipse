@@ -617,9 +617,14 @@ resolves it into `Chain.aux` and checks it has a `base_url` and `model`, and
 `Agent::from_config_with_env` builds an `OpenAiProvider` from that route's own settings and
 passes it through `with_aux_route`. It is built separately from the turn's provider even when
 both are the same route, so an aux request never shares a usage slot with a turn. Unset, `Chain.aux`
-is `None` and the slot is what it always was. A pin does not move an explicit `aux`: pinning is
-about where the user's work goes. A pinned run with `aux` unset summarises on the pinned route,
-because that is the selected one.
+is `None` and the slot is what it always was. **A pin moves the roles.** `Chain.aux` and
+`Chain.delegate` are the pinned route whenever `ChainSource::Pinned`, whatever `[provider] aux`
+and `delegate` say: `--route` / `ECLIPSE_ROUTE` bounds where the run's text may go, and a summary
+or a child that ignored it would send text to a server the caller ruled out. `Chain::roles()`
+passes the pin to `router::role_table`, which reports the roles as `pinned` rather than `set`, so
+`config show` and `/status` print `summary → local (pinned)` instead of the key that was
+overruled. `DelegateTool` reads `Chain.delegate` for the same reason — one answer about which
+route a role uses.
 
 **No router, no chain.** The aux slot has no `Router`. A dead aux route spends its own
 `max_retries` (default 3 with backoff, about fourteen seconds) once, then `summarise` returns

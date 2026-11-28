@@ -221,6 +221,15 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 - `ChatProvider::chat_stream_patched` applies a patch to the request body; a provider that
   cannot express one refuses it rather than silently dropping it.
 
+### Changed
+
+- **A `--route` pin now moves the aux and delegate routes too.** `--route` / `ECLIPSE_ROUTE` is
+  what you say when a run's text must not leave one server, so the summary route and the
+  subagent route follow the pin even when `[provider] aux` or `delegate` name another: a role
+  route that ignored the pin would be the leak the pin exists to prevent. `config show`,
+  `/status` and the panel print `summary → local (pinned)` instead of the overruled key, and a
+  `delegate` call that names another route is refused with that reason rather than obeyed.
+
 ### Added
 
 - **`eclipse tools list` / `eclipse tools list --json` / `eclipse tools schema`.** Every

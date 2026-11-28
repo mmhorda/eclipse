@@ -65,6 +65,12 @@ pub trait ChildProviders: Send + Sync {
     /// A provider for `route`, fresh for this child: a provider holds the usage of its last
     /// request, so two children sharing one would read each other's cost.
     fn provider(&self, route: &str) -> Result<ChildRoute, String>;
+    /// Why `route` cannot be used here even though it exists. Only a pin has something to say:
+    /// answering "unknown route" about a route the user did configure would send the model
+    /// hunting for a name it already knows.
+    fn refusal(&self, _route: &str) -> Option<String> {
+        None
+    }
 }
 
 /// [`ChildProviders`] over the configuration's routes.
@@ -76,6 +82,11 @@ pub struct ConfigRoutes {
     /// The route the parent's run is on, which a call with no `route` goes to when the config
     /// names none.
     selected: String,
+    /// `--route` / `ECLIPSE_ROUTE`, when the run is pinned: the one route text may go to. A pin
+    /// bounds where the run's text may go, so under it only this route is offered to the model
+    /// and naming another is refused — the pin would mean nothing if the model could ask for a
+    /// subagent elsewhere.
+    pinned: Option<String>,
     /// `--model` / `/model`, shared with the agent: it changes the selected route's model.
     model: Arc<Mutex<Option<String>>>,
 }
@@ -86,6 +97,7 @@ impl ConfigRoutes {
         profiles: Vec<ProviderProfile>,
         delegate: Option<String>,
         selected: String,
+        pinned: Option<String>,
         model: Arc<Mutex<Option<String>>>,
     ) -> Self {
         Self {
@@ -93,6 +105,7 @@ impl ConfigRoutes {
             profiles,
             delegate,
             selected,
+            pinned,
             model,
         }
     }
@@ -102,6 +115,10 @@ impl ChildProviders for ConfigRoutes {
     fn routes(&self) -> Vec<RouteInfo> {
         self.routes
             .iter()
+            .filter(|r| match &self.pinned {
+                Some(pinned) => &r.name == pinned,
+                None => true,
+            })
             .map(|r| RouteInfo {
                 name: r.name.clone(),
                 model: r.config.model.clone(),
@@ -116,7 +133,21 @@ impl ChildProviders for ConfigRoutes {
             .unwrap_or_else(|| self.selected.clone())
     }
 
+    fn refusal(&self, route: &str) -> Option<String> {
+        let pinned = self.pinned.as_deref()?;
+        if route == pinned || !self.routes.iter().any(|r| r.name == route) {
+            return None;
+        }
+        Some(format!(
+            "this run is pinned to `{pinned}` with --route, so a subagent cannot be sent to \
+             `{route}`. Drop `route`, or drop the pin."
+        ))
+    }
+
     fn provider(&self, route: &str) -> Result<ChildRoute, String> {
+        if let Some(why) = self.refusal(route) {
+            return Err(why);
+        }
         let named = self
             .routes
             .iter()
@@ -327,6 +358,9 @@ impl DelegateTool {
         match args.get("route") {
             None | Some(Value::Null) => Ok(self.providers.default_route()),
             Some(Value::String(name)) => {
+                if let Some(why) = self.providers.refusal(name) {
+                    return Err(ToolError::Failed(why));
+                }
                 let known = self.providers.routes();
                 if known.iter().any(|r| &r.name == name) {
                     Ok(name.clone())

@@ -8,7 +8,7 @@ milestone below carries the design decisions already made so they are not re-lit
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
 - **Status:** 0.1.0, alpha. Core loop, CLI, dashboard, sessions, streaming, cancellation,
   approvals, plugins, profiles, provider wire profiles all work and are tested.
-  681 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
+  685 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (public, Apache-2.0).
 - **Read next:** [docs/USER.md](USER.md) for how it behaves today,
   [docs/TECHNICAL.md](TECHNICAL.md) for how it is built, [docs/RIG-STUDY.md](RIG-STUDY.md)
@@ -60,7 +60,7 @@ the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved
 
 **State:** M1, M2, M3, M4, M5, M9, M10, M11, M12 and M16 are done. `.env`, precedence and redaction, `[cli]`,
 `[web]`, the hook surface and the context files are all in, and every one of them drives
-something real; 681 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
+something real; 685 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
 with M2, which is what it was waiting for.
 
 Next, in this order:
@@ -1191,7 +1191,7 @@ model-selection hook from slice 1's "not built" list did not, and is listed as n
 
 **M12 is closed.** Slice 3 is the `delegate` tool: a child `Agent` on a named route whose answer
 comes back as a tool result with its own usage. Three code commits: `feat(session)` (the origin
-tag), `feat(delegate)` (the tool, the cap, the role), `feat(cli)` (the readout and USER.md). 681
+tag), `feat(delegate)` (the tool, the cap, the role), `feat(cli)` (the readout and USER.md). 685
 tests, up from 651. The design is in `docs/TECHNICAL.md` → "Subagents (the `delegate` tool)"; the
 behaviour in `docs/USER.md` → "Subagents: `delegate`".
 
@@ -1219,9 +1219,16 @@ behaviour in `docs/USER.md` → "Subagents: `delegate`".
 **Decisions (do not re-litigate).**
 
 - **`[provider] delegate`, the obvious spelling.** Route precedence: the call's `route` >
-  `[provider] delegate` > the selected route (first of the chain, or the pin). An explicit
-  `delegate` or `route` may differ from a pin, as `aux` does: a pin moves the user's turns.
-  An unset role uses the selected route, exactly as `summary` does, and says so in the role table.
+  `[provider] delegate` > the selected route. An unset role uses the selected route, exactly as
+  `summary` does, and says so in the role table.
+- **A pin wins over every role route, including the call's own `route`.** Changed after review,
+  and it overrides the note that used to sit here (a pin moves the user's turns; `aux` still went
+  where the config said). `--route` / `ECLIPSE_ROUTE` is what a caller says when the text must
+  not leave that server, so `Chain.aux` and `Chain.delegate` become the pinned route, the role
+  table prints `(pinned)` rather than the key that was overruled, and `delegate` offers only the
+  pinned route — a call naming another gets a reason, not a child, because a model that could ask
+  for a subagent elsewhere would make the pin decorative. `ChildProviders::refusal` carries that
+  reason so the model is not told "unknown route" about a route it can see in its own config.
 - **Cap: 4 children per run; default budget 6 iterations; ceiling 20.** A spend bound, not a
   scheduler. Each iteration is a request to a possibly big model, so a delegated job is small by
   default, and a bigger one should be split by the parent. The slot is reserved atomically
@@ -1368,7 +1375,7 @@ exactly once and is visible in the readout.
 ```sh
 cd /mnt/sandbox/projects/rust-agent
 git pull                              # repo: github.com/mmhorda/eclipse
-CARGO_NET_OFFLINE=1 ./verify.sh      # 681 tests, fmt + clippy, must be green
+CARGO_NET_OFFLINE=1 ./verify.sh      # 685 tests, fmt + clippy, must be green
 ./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why
 ```
 

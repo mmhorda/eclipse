@@ -45,13 +45,14 @@ pub struct Status {
     pub last_hops: Vec<Hop>,
 }
 
-/// `summary → cheap, delegate → big`: the roles that have a route of their own, on one line;
-/// `None` when none does.
+/// `summary → cheap, delegate → big`: the roles that have a route in effect, on one line;
+/// `None` when none does. A pinned run shows its roles because the pin, not the config, is
+/// what decided them.
 pub fn roles_line(roles: &[RoleRoute]) -> Option<String> {
     let set: Vec<String> = roles
         .iter()
-        .filter(|r| r.set)
-        .map(|r| format!("{} \u{2192} {}", r.role, r.route))
+        .filter(|r| r.set || r.pinned)
+        .map(|r| r.to_string())
         .collect();
     (!set.is_empty()).then(|| set.join(", "))
 }
@@ -613,7 +614,7 @@ mod tests {
     }
 
     fn roles(aux: Option<&str>) -> Vec<RoleRoute> {
-        eclipse_core::router::role_table(aux, None, "local")
+        eclipse_core::router::role_table(aux, None, "local", false)
     }
 
     #[test]
@@ -658,14 +659,26 @@ mod tests {
 
     #[test]
     fn the_roles_row_lists_only_the_roles_with_a_route_of_their_own() {
-        let both = eclipse_core::router::role_table(Some("cheap"), Some("big"), "local");
+        let both = eclipse_core::router::role_table(Some("cheap"), Some("big"), "local", false);
         assert_eq!(
             roles_line(&both).unwrap(),
             "summary \u{2192} cheap, delegate \u{2192} big"
         );
-        let delegate_only = eclipse_core::router::role_table(None, Some("big"), "local");
+        let delegate_only = eclipse_core::router::role_table(None, Some("big"), "local", false);
         assert_eq!(roles_line(&delegate_only).unwrap(), "delegate \u{2192} big");
         assert_eq!(roles_line(&roles(None)), None);
+    }
+
+    #[test]
+    fn a_pinned_run_says_its_roles_are_pinned_rather_than_configured() {
+        // The config asks for `cheap` and `big`; `--route local` wins, and the line must say so
+        // rather than quietly reporting the routes that were overruled.
+        let pinned = eclipse_core::router::role_table(Some("cheap"), Some("big"), "local", true);
+        assert_eq!(
+            roles_line(&pinned).unwrap(),
+            "summary \u{2192} local (pinned), delegate \u{2192} local (pinned)"
+        );
+        assert!(pinned.iter().all(|r| !r.set && r.pinned));
     }
 
     #[test]

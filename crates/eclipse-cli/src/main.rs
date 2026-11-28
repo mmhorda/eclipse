@@ -1151,14 +1151,17 @@ async fn real_main() -> Result<()> {
                     for r in &chain.routes {
                         println!("#   {}: {} @ {}", r.name, r.config.model, r.config.base_url);
                     }
-                    println!(
-                        "# aux: {}",
-                        cfg.provider.aux.as_deref().unwrap_or("(not set)")
-                    );
-                    println!(
-                        "# delegate: {}",
-                        cfg.provider.delegate.as_deref().unwrap_or("(not set)")
-                    );
+                    // The routes in effect, not the keys as written: under a pin the config's
+                    // `aux` is not what runs, and a header that repeated it would be a lie.
+                    let effective = |role: Option<&eclipse_core::config::NamedRoute>| match role {
+                        Some(r) if chain.source == ChainSource::Pinned => {
+                            format!("{} (pinned)", r.name)
+                        }
+                        Some(r) => r.name.clone(),
+                        None => "(not set)".to_string(),
+                    };
+                    println!("# aux: {}", effective(chain.aux.as_ref()));
+                    println!("# delegate: {}", effective(chain.delegate.as_ref()));
                     println!("# roles:");
                     for role in chain.roles() {
                         println!("#   {role}");

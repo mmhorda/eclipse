@@ -473,8 +473,8 @@ use a context budget and your main model is large, slow or metered.
 **What it costs.** One extra request per run in which trimming happens and no stored summary
 covers the dropped turns, sent to the `aux` route. It carries no tools and no session, takes no
 approval, and never appears in the transcript. The turn itself is unchanged. Note that the text
-of the older turns is sent to the aux route: if you pinned a run to a local route for privacy,
-do not point `aux` at a cloud one.
+of the older turns is sent to the aux route, so do not point `aux` at a cloud route if your turns
+must stay on your own box.
 
 **With none.** Without `aux` the summary goes to the route the run is on (the first route of
 the chain, or the pinned one), exactly as before, and nothing new is printed. A config without
@@ -486,8 +486,12 @@ route is not part of the `fallback` chain, so it is not walked for a summary. It
 own `max_retries` first (about fourteen seconds by default), so set `max_retries = 0` on a
 route you expect to be down.
 
-A `--route` pin moves the turns, not `aux`: with `aux` set it still goes where the config says;
-without it, it follows the pinned route. Mistakes are refused when the config loads: an `aux`
+**A pin wins over `aux` and `delegate`.** `--route local` (or `ECLIPSE_ROUTE`) is what you say
+when this run's text must not go anywhere else, so it moves the summaries and the subagents too,
+even when `aux` or `delegate` name another route: a pin is a statement about where the text may
+go, and a role route that ignored it would be exactly the leak it was meant to close. The role
+table says so — `summary → local (pinned)` — and `config show` prints the effective route next
+to the key you wrote. Without a pin, a role you set goes where you set it. Mistakes are refused when the config loads: an `aux`
 naming a route that does not exist (the message lists the ones that do), an empty `aux`, or an
 `aux` written inside a `[[provider.route]]` (it belongs directly under `[provider]`).
 

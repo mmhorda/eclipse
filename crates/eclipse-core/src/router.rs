@@ -96,8 +96,12 @@ pub const ROLES: &[&str] = &["summary", "delegate"];
 pub struct RoleRoute {
     pub role: &'static str,
     pub route: String,
-    /// `false` when the role's own key is unset and it uses the route the run is on.
+    /// `false` when the role's own key is unset, or when a pin has overruled it, and the role
+    /// uses the route the run is on.
     pub set: bool,
+    /// `true` when `--route` / `ECLIPSE_ROUTE` sent this role to the pinned route whatever the
+    /// config says: a pin is a statement about where the text may go, so it wins.
+    pub pinned: bool,
 }
 
 impl RoleRoute {
@@ -113,7 +117,9 @@ impl RoleRoute {
 impl fmt::Display for RoleRoute {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{} \u{2192} {}", self.role, self.route)?;
-        if !self.set {
+        if self.pinned {
+            write!(f, " (pinned)")?;
+        } else if !self.set {
             write!(f, " (no {} route set)", self.key())?;
         }
         Ok(())
@@ -124,7 +130,16 @@ impl fmt::Display for RoleRoute {
 /// and the startup panel all print this, so they cannot disagree. `aux` is `[provider] aux` and
 /// `delegate` is `[provider] delegate`; `selected` is the first route of the chain, which is
 /// where a role with no route of its own goes.
-pub fn role_table(aux: Option<&str>, delegate: Option<&str>, selected: &str) -> Vec<RoleRoute> {
+///
+/// `pinned` collapses every role onto `selected`: `--route` / `ECLIPSE_ROUTE` says where this
+/// run's text may go, and a role route that ignored it would quietly send a summary or a child
+/// somewhere the caller ruled out.
+pub fn role_table(
+    aux: Option<&str>,
+    delegate: Option<&str>,
+    selected: &str,
+    pinned: bool,
+) -> Vec<RoleRoute> {
     ROLES
         .iter()
         .map(|role| {
@@ -134,8 +149,13 @@ pub fn role_table(aux: Option<&str>, delegate: Option<&str>, selected: &str) -> 
             };
             RoleRoute {
                 role,
-                route: own.unwrap_or(selected).to_string(),
-                set: own.is_some(),
+                route: if pinned {
+                    selected.to_string()
+                } else {
+                    own.unwrap_or(selected).to_string()
+                },
+                set: !pinned && own.is_some(),
+                pinned,
             }
         })
         .collect()
