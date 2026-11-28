@@ -8,7 +8,7 @@ milestone below carries the design decisions already made so they are not re-lit
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
 - **Status:** 0.1.0, alpha. Core loop, CLI, dashboard, sessions, streaming, cancellation,
   approvals, plugins, profiles, provider wire profiles all work and are tested.
-  637 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
+  638 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (public, Apache-2.0).
 - **Read next:** [docs/USER.md](USER.md) for how it behaves today,
   [docs/TECHNICAL.md](TECHNICAL.md) for how it is built, [docs/RIG-STUDY.md](RIG-STUDY.md)
@@ -60,7 +60,7 @@ the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved
 
 **State:** M1, M2, M3, M4, M5, M9, M10, M11 and M16 are done. `.env`, precedence and redaction, `[cli]`,
 `[web]`, the hook surface and the context files are all in, and every one of them drives
-something real; 637 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
+something real; 638 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
 with M2, which is what it was waiting for.
 
 Next, in this order:
@@ -1076,7 +1076,7 @@ nothing when it did not), the chain and per-route models in `/status` and the TU
 last hop after a run, `config show` with the route table (keys redacted as `[provider]` is),
 and `eclipse models` asking the selected route. The done-when tests are
 `the_run_falls_back_to_the_next_route_when_the_first_server_is_down` and
-`a_pinned_route_fails_instead_of_falling_back` (`tests/routes.rs`). 637 tests now, up from 577.
+`a_pinned_route_fails_instead_of_falling_back` (`tests/routes.rs`). 638 tests now, up from 577.
 
 **Decisions (do not re-litigate).**
 
@@ -1223,7 +1223,7 @@ exactly once and is visible in the readout.
 ```sh
 cd /mnt/sandbox/projects/rust-agent
 git pull                              # repo: github.com/mmhorda/eclipse
-CARGO_NET_OFFLINE=1 ./verify.sh      # 637 tests, fmt + clippy, must be green
+CARGO_NET_OFFLINE=1 ./verify.sh      # 638 tests, fmt + clippy, must be green
 ./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why
 ```
 
