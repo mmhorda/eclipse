@@ -6,14 +6,13 @@ milestone below carries the design decisions already made so they are not re-lit
 
 - **Name:** Eclipse (repo, binaries, config/state directories, `ECLIPSE_*` env vars).
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
-- **Status:** 0.1.0, alpha. Core loop, CLI, dashboard, sessions, streaming, cancellation,
-  approvals, plugins, profiles, provider wire profiles all work and are tested.
-  836 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
-- **Repo:** https://github.com/mmhorda/eclipse (Apache-2.0). **Private until the first public
-  release.** The repository is the only remote copy, so a push is the backup; the update notice
-  needs a repository readable without a token and therefore stays silent until it goes public
-  (`docs/USER.md` → the update notice, `docs/TECHNICAL.md` → the notice). Flipping it public is
-  M6's job, with the tags.
+- **Status:** 0.1.0, alpha, **public**. Core loop, CLI, dashboard, sessions, streaming,
+  cancellation, approvals, plugins, profiles, provider wire profiles, scheduled prompts all work
+  and are tested. 932 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
+- **Repo:** https://github.com/mmhorda/eclipse (Apache-2.0), **public since 2026-11-28**, with
+  `v0.1.0` tagged and released (binaries for x86_64 Linux, both a static-ish glibc 2.34 floor and
+  the packaging guard that keeps it there). The repository is the only remote copy, so a push is
+  the backup. The update notice now works, because the URL answers without a token.
 - **Read next:** [docs/USER.md](USER.md) for how it behaves today,
   [docs/TECHNICAL.md](TECHNICAL.md) for how it is built, [docs/RIG-STUDY.md](RIG-STUDY.md)
   for the gap analysis against rig.rs that M9–M15 come from.
@@ -52,7 +51,7 @@ surface (`975318d`). Details in `CHANGELOG.md`.
 | **M3** | Tools schema, one source of truth | **done** — `tools list`, `tools schema`, `[tools] disabled`; plugins, skills and docs all describe the one descriptor | M |
 | **M4** | Skills (`SKILL.md`) | **done** — the big capability multiplier, and the reason for M2's memory; the `script` tool followed in M5 | L |
 | **M5** | `scripts/` the agent writes | **done** — a workflow becomes a file: `script` tool, `eclipse scripts`, `write_file` into the directory, scripts on `shell`'s `PATH` | S |
-| M6 | `install.sh`, versions, releases | so it can be installed and versioned by anyone, incl. Max | S |
+| **M6** | `install.sh`, versions, releases | **done** — one directory, one install script, a version that `--version` and the tag agree on, `v0.1.0` published with binaries, repo public | S |
 | **M16** | First run: `eclipse setup` | **done** — the door: no install should need a hand-edited TOML to start | M |
 | **M3b** | Approvals and model selection | **done** — the two things felt within an hour of installing: a y/N prompt for everything, and one model with no way to see what the server serves | S |
 | ~~M17~~ | ~~Resume and switch sessions~~ | **done** — `-c`, `/resume`, `/new`, `--last`; workspace scoping deliberately left out | S |
@@ -82,11 +81,11 @@ Recommended order is the table order. M10 can swap with M11 if a provider is fla
 M1 → M2 → M4 is the spine: config decides where the files live, M2 defines what goes into
 the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved.
 
-## Now — M1, M2, M3, M4, M5, M9, M9b, M10, M11, M12, M16, M18, M19 and M20 landed
+## Now — M1, M2, M3, M4, M5, M6, M9, M9b, M10, M11, M12, M16, M18, M19, M20 and M21 landed
 
-**State:** M1, M2, M3, M4, M5, M9, M9b, M10, M11, M12, M16, M18, M19 and M20 are done. `.env`, precedence and redaction, `[cli]`,
+**State:** M1, M2, M3, M4, M5, M6, M9, M9b, M10, M11, M12, M16, M18, M19, M20 and M21 are done. `.env`, precedence and redaction, `[cli]`,
 `[web]`, the hook surface and the context files are all in, and every one of them drives
-something real; 836 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
+something real; 932 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
 with M2, which is what it was waiting for.
 
 Next, in this order:

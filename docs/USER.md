@@ -162,12 +162,12 @@ tarball), because there is nothing to compare. `[update] remote = "https://…"`
 check at another URL that answers with a commit id (a bare 40-hex body, or JSON with a `sha`)
 — a mirror or a fork. Because you named it, it may be a host on your network.
 
-**It needs a repository that answers without a token, which today means a public one.** Until the
-first public release this repository is private, so the GitHub URL answers `404`, the check fails
-quietly, and nothing is printed — by design, and it is cached for the period, so it does not retry
-on every run. Upgrading is unaffected: `eclipse upgrade` and `eclipse upgrade --check` go through
-your own git credentials from the checkout, not through this URL. If you want the notice back
-before then, point `[update] remote` at something readable.
+**It needs a repository that answers without a token, which today means a public one.** This
+repository is public, so the check works out of the box. If you point `[update] remote` at a
+private mirror, the URL answers `404`, the check fails quietly, and nothing is printed — by
+design, and it is cached for the period, so it does not retry on every run. Upgrading is
+unaffected either way: `eclipse upgrade` and `eclipse upgrade --check` go through your own git
+credentials from the checkout, not through this URL.
 
 ## Prerequisites and building
 
