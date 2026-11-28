@@ -71,6 +71,51 @@ struct Meta {
     title: String,
 }
 
+/// Longest memory summary accepted: [`crate::context::SUMMARY_MAX_CHARS`] plus the single
+/// ellipsis `clean_summary` appends when it cuts.
+pub const MEMORY_SUMMARY_MAX_CHARS: usize = crate::context::SUMMARY_MAX_CHARS + 1;
+/// A memory file larger than this is ignored without being read.
+const MAX_MEMORY_FILE_BYTES: u64 = 64 * 1024;
+
+/// Per-session long-term memory, stored in `<id>.memory.json` beside the transcript: the
+/// last model-written (approximate) summary of the turns that had to be trimmed, and how
+/// much of the transcript's start it covers. It never replaces the transcript.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Memory {
+    pub summary: String,
+    /// Leading turns of the session the summary covers.
+    pub covered_turns: usize,
+    /// Leading messages of the session the summary covers.
+    pub covered_messages: usize,
+    /// Unix milliseconds when the summary was generated.
+    pub generated_at_ms: u64,
+    /// The summariser only saw a length-capped excerpt of the covered turns.
+    #[serde(default)]
+    pub input_cut: bool,
+}
+
+impl Memory {
+    /// Why this memory must not be used, if so: empty or untrimmed-looking summary, over
+    /// the length cap, or counts that make no sense.
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if self.summary.trim().is_empty() {
+            return Err("empty summary".into());
+        }
+        if self.summary.trim() != self.summary {
+            return Err("summary is not trimmed".into());
+        }
+        if self.summary.chars().count() > MEMORY_SUMMARY_MAX_CHARS {
+            return Err(format!(
+                "summary is longer than {MEMORY_SUMMARY_MAX_CHARS} characters"
+            ));
+        }
+        if self.covered_turns == 0 || self.covered_messages < self.covered_turns {
+            return Err("inconsistent covered counts".into());
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct SessionStore {
     dir: PathBuf,
@@ -122,6 +167,11 @@ impl SessionStore {
     fn meta_path(&self, id: &str) -> Result<PathBuf> {
         validate_id(id)?;
         Ok(self.dir.join(format!("{id}.meta.json")))
+    }
+
+    fn memory_path(&self, id: &str) -> Result<PathBuf> {
+        validate_id(id)?;
+        Ok(self.dir.join(format!("{id}.memory.json")))
     }
 
     pub fn exists(&self, id: &str) -> bool {
@@ -273,11 +323,17 @@ impl SessionStore {
             return Err(Error::Session(format!("no such session {id:?}")));
         }
         let meta_path = self.meta_path(id)?;
-        let tmp = self.dir.join(format!("{id}.meta.json.tmp"));
         let body = serde_json::to_string(&Meta {
             title: title.to_string(),
         })
         .map_err(|e| Error::Session(e.to_string()))?;
+        self.write_private(&meta_path, &format!("{id}.meta.json.tmp"), &body)
+    }
+
+    /// Write `body` to `path` through a `0600` temp file in the session directory.
+    fn write_private(&self, path: &Path, tmp_name: &str, body: &str) -> Result<()> {
+        std::fs::create_dir_all(&self.dir).map_err(|e| Error::io(&self.dir, e))?;
+        let tmp = self.dir.join(tmp_name);
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create(true).truncate(true);
         #[cfg(unix)]
@@ -285,14 +341,67 @@ impl SessionStore {
             use std::os::unix::fs::OpenOptionsExt;
             opts.mode(0o600);
         }
-        let mut f = opts.open(&tmp).map_err(|e| Error::io(&tmp, e))?;
-        f.write_all(body.as_bytes())
-            .map_err(|e| Error::io(&tmp, e))?;
-        drop(f);
-        std::fs::rename(&tmp, &meta_path).map_err(|e| Error::io(&meta_path, e))
+        let written = opts
+            .open(&tmp)
+            .and_then(|mut f| f.write_all(body.as_bytes()));
+        if let Err(e) = written {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(Error::io(&tmp, e));
+        }
+        std::fs::rename(&tmp, path).map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            Error::io(path, e)
+        })
     }
 
-    /// Remove a session's transcript and title. Errors if it does not exist.
+    /// The session's stored memory. `Ok(None)` if there is none; an error if the file is
+    /// unreadable, too large or not valid JSON of the expected shape. The content is not
+    /// validated here: see [`Memory::validate`] and [`usable_memory`](Self::usable_memory).
+    pub fn memory(&self, id: &str) -> Result<Option<Memory>> {
+        let path = self.memory_path(id)?;
+        let mut f = match std::fs::File::open(&path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(Error::io(&path, e)),
+        };
+        let len = f.metadata().map_err(|e| Error::io(&path, e))?.len();
+        if len > MAX_MEMORY_FILE_BYTES {
+            return Err(Error::Session(format!(
+                "{}: larger than {MAX_MEMORY_FILE_BYTES} bytes",
+                path.display()
+            )));
+        }
+        let mut text = String::new();
+        f.read_to_string(&mut text)
+            .map_err(|e| Error::io(&path, e))?;
+        serde_json::from_str(&text)
+            .map(Some)
+            .map_err(|e| Error::Session(format!("{}: {e}", path.display())))
+    }
+
+    /// The stored memory if it exists and passes [`Memory::validate`]; a missing,
+    /// unreadable, corrupt or invalid file is treated as no memory.
+    pub fn usable_memory(&self, id: &str) -> Option<Memory> {
+        self.memory(id)
+            .ok()
+            .flatten()
+            .filter(|m| m.validate().is_ok())
+    }
+
+    /// Store `memory` for an existing session, replacing any earlier one (`0600`, written
+    /// through a temp file and renamed). The transcript is never touched. Invalid memory
+    /// is refused.
+    pub fn save_memory(&self, id: &str, memory: &Memory) -> Result<()> {
+        let path = self.memory_path(id)?;
+        memory.validate().map_err(Error::Session)?;
+        if !self.exists(id) {
+            return Err(Error::Session(format!("no such session {id:?}")));
+        }
+        let body = serde_json::to_string(memory).map_err(|e| Error::Session(e.to_string()))?;
+        self.write_private(&path, &format!("{id}.memory.json.tmp"), &body)
+    }
+
+    /// Remove a session's transcript, title and memory. Errors if it does not exist.
     pub fn delete(&self, id: &str) -> Result<()> {
         let path = self.path(id)?;
         match std::fs::remove_file(&path) {
@@ -302,12 +411,14 @@ impl SessionStore {
             }
             Err(e) => return Err(Error::io(&path, e)),
         }
-        let meta = self.meta_path(id)?;
-        match std::fs::remove_file(&meta) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(Error::io(&meta, e)),
+        for sidecar in [self.meta_path(id)?, self.memory_path(id)?] {
+            match std::fs::remove_file(&sidecar) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(Error::io(&sidecar, e)),
+            }
         }
+        Ok(())
     }
 
     /// Ids of sessions a retention policy would delete: those whose last activity is older than `keep_days` days, plus all but the newest
@@ -1030,5 +1141,131 @@ mod tests {
         assert!(md.starts_with("# My chat\n") && md.contains("kept"));
         assert!(md.contains("- Messages: 1"));
         assert!(store.export("nope", ExportFormat::Json).is_err());
+    }
+
+    fn memory(summary: &str, turns: usize, messages: usize) -> Memory {
+        Memory {
+            summary: summary.into(),
+            covered_turns: turns,
+            covered_messages: messages,
+            generated_at_ms: 42,
+            input_cut: false,
+        }
+    }
+
+    #[test]
+    fn memory_round_trips_in_its_documented_shape_and_is_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        assert_eq!(store.memory("s1").unwrap(), None);
+        store.append("s1", &Message::user("x")).unwrap();
+        let m = memory("they like tea", 2, 5);
+        store.save_memory("s1", &m).unwrap();
+        assert_eq!(store.memory("s1").unwrap(), Some(m.clone()));
+        assert_eq!(store.usable_memory("s1"), Some(m));
+        let raw: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.path().join("s1.memory.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(raw["summary"], "they like tea");
+        assert_eq!(raw["covered_turns"], 2);
+        assert_eq!(raw["covered_messages"], 5);
+        assert_eq!(raw["generated_at_ms"], 42);
+        assert_eq!(store.list().unwrap().len(), 1, "sidecar is not a session");
+        assert!(!dir.path().join("s1.memory.json.tmp").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = dir.path().join("s1.memory.json").metadata().unwrap();
+            assert_eq!(mode.permissions().mode() & 0o777, 0o600);
+        }
+        store.save_memory("s1", &memory("newer", 3, 7)).unwrap();
+        assert_eq!(store.usable_memory("s1").unwrap().summary, "newer");
+    }
+
+    #[test]
+    fn memory_validation_caps_and_rejects_nonsense() {
+        let long_ok = "a".repeat(MEMORY_SUMMARY_MAX_CHARS);
+        assert!(memory(&long_ok, 1, 2).validate().is_ok());
+        let too_long = "a".repeat(MEMORY_SUMMARY_MAX_CHARS + 1);
+        assert!(memory(&too_long, 1, 2).validate().is_err());
+        for bad in [
+            memory("", 1, 2),
+            memory("  \n", 1, 2),
+            memory(" padded ", 1, 2),
+            memory("ok", 0, 0),
+            memory("ok", 3, 2),
+        ] {
+            assert!(bad.validate().is_err(), "{bad:?}");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        store.append("s1", &Message::user("x")).unwrap();
+        assert!(store.save_memory("s1", &memory("", 1, 2)).is_err());
+        assert!(store.save_memory("nope", &memory("ok", 1, 2)).is_err());
+        assert!(store.save_memory("../s1", &memory("ok", 1, 2)).is_err());
+        assert!(!dir.path().join("s1.memory.json").exists());
+        assert!(!dir.path().join("nope.memory.json").exists());
+    }
+
+    #[test]
+    fn invalid_or_corrupt_memory_files_are_not_usable() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        let path = dir.path().join("s1.memory.json");
+        let cases = [
+            "not json".to_string(),
+            r#"{"summary":"x"}"#.to_string(),
+            r#"{"summary":"  ","covered_turns":1,"covered_messages":2,"generated_at_ms":1}"#
+                .to_string(),
+            format!(
+                r#"{{"summary":"{}","covered_turns":1,"covered_messages":2,"generated_at_ms":1}}"#,
+                "a".repeat(MEMORY_SUMMARY_MAX_CHARS + 1)
+            ),
+            " ".repeat(70 * 1024),
+        ];
+        for body in cases {
+            std::fs::write(&path, body).unwrap();
+            assert_eq!(store.usable_memory("s1"), None);
+        }
+        assert!(store.memory("../s1").is_err());
+        assert_eq!(store.usable_memory("../s1"), None);
+    }
+
+    #[test]
+    fn memory_is_per_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        store.append("a", &Message::user("x")).unwrap();
+        store.append("b", &Message::user("y")).unwrap();
+        store.save_memory("a", &memory("only a", 1, 2)).unwrap();
+        assert!(store.usable_memory("a").is_some());
+        assert_eq!(store.usable_memory("b"), None);
+    }
+
+    #[test]
+    fn delete_and_prune_remove_the_memory_sidecar_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        write_session(dir.path(), "old", 1_000);
+        write_session(dir.path(), "new", now_ms());
+        write_session(dir.path(), "gone", now_ms());
+        for id in ["old", "new", "gone"] {
+            store.save_memory(id, &memory("m", 1, 2)).unwrap();
+        }
+        store.delete("gone").unwrap();
+        assert!(!dir.path().join("gone.memory.json").exists());
+        for id in store.prune_candidates(1, 0, now_ms()).unwrap() {
+            store.delete(&id).unwrap();
+        }
+        assert!(!dir.path().join("old.jsonl").exists());
+        assert!(!dir.path().join("old.memory.json").exists());
+        assert!(dir.path().join("new.memory.json").exists());
+
+        write_session(dir.path(), "auto", 1_000);
+        store.save_memory("auto", &memory("m", 1, 2)).unwrap();
+        store.auto_prune(1, 0, now_ms(), Some("new")).unwrap();
+        assert!(!dir.path().join("auto.memory.json").exists());
+        assert!(dir.path().join("new.memory.json").exists());
     }
 }
