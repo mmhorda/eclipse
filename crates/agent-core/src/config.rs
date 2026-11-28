@@ -76,7 +76,7 @@ pub struct ProviderConfig {
     /// Name of an environment variable holding the key.
     pub api_key_env: Option<String>,
     pub model: String,
-    pub temperature: Option<f32>,
+    pub temperature: Option<f64>,
     pub timeout_secs: u64,
 }
 

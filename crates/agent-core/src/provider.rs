@@ -20,7 +20,7 @@ pub struct OpenAiProvider {
     url: String,
     api_key: Option<String>,
     model: String,
-    temperature: Option<f32>,
+    temperature: Option<f64>,
 }
 
 impl fmt::Debug for OpenAiProvider {
@@ -145,6 +145,15 @@ mod tests {
         assert_eq!(b["model"], "m");
         assert_eq!(b["messages"][0]["role"], "user");
         assert!(b.get("tools").is_none());
+    }
+
+    #[test]
+    fn temperature_is_sent_without_float_noise() {
+        let mut c = cfg("http://h/v1");
+        c.temperature = Some(0.7);
+        let p = OpenAiProvider::new(&c).unwrap();
+        let b = p.request_body(&[Message::user("hi")], &[]);
+        assert_eq!(b["temperature"].to_string(), "0.7");
     }
 
     #[test]
