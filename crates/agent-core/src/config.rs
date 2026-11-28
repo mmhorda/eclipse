@@ -239,6 +239,15 @@ impl Config {
         }
     }
 
+    /// Serialise to TOML with the API key replaced, safe to print.
+    pub fn to_toml_redacted(&self) -> Result<String> {
+        let mut c = self.clone();
+        if c.provider.api_key.is_some() {
+            c.provider.api_key = Some("<redacted>".into());
+        }
+        toml::to_string_pretty(&c).map_err(|e| Error::Config(e.to_string()))
+    }
+
     /// Fail early, with an actionable message, if the provider is not configured.
     pub fn require_provider(&self) -> Result<()> {
         if self.provider.base_url.trim().is_empty() {
@@ -421,6 +430,16 @@ mod tests {
         let mut c = Config::default();
         c.provider.api_key = Some("hunter2".into());
         assert!(!format!("{c:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn redacted_toml_hides_key_and_round_trips() {
+        let mut c = Config::default();
+        c.provider.api_key = Some("hunter2".into());
+        c.provider.model = "m".into();
+        let t = c.to_toml_redacted().unwrap();
+        assert!(!t.contains("hunter2"));
+        assert_eq!(Config::from_toml_str(&t).unwrap().provider.model, "m");
     }
 
     #[test]
