@@ -1,14 +1,23 @@
 #!/usr/bin/env bash
-# Eclipse installer: build from source and put the binaries on your PATH, or remove them.
+# Eclipse installer: build from source and put it in one directory, or remove it.
 #
-#   ./install.sh                        # install into ~/.local
-#   ./install.sh --prefix /usr/local    # install elsewhere (needs write access)
-#   ./install.sh --uninstall            # remove the binaries, keep config and sessions
-#   ./install.sh --uninstall --purge    # remove those too
+#   ./install.sh                        # install into ~/.eclipse
+#   ./install.sh --prefix /opt/eclipse  # install elsewhere (needs write access)
+#   ./install.sh --uninstall            # remove the binaries and the symlinks
+#   ./install.sh --uninstall --purge    # remove the whole directory
 #
-# Every install records itself in $XDG_STATE_HOME/eclipse/install.json (which checkout it was
-# built from, where the binaries went, at which commit); `eclipse upgrade` reads that file to
-# know what to rebuild and where. --uninstall removes it with the binaries.
+# One directory, everything in it:
+#
+#   ~/.eclipse/bin/       eclipse, eclipse-web   (symlinked from ~/.local/bin)
+#   ~/.eclipse/config.toml, .env
+#   ~/.eclipse/memory/    AGENT.md, USER.md, MEMORY.md
+#   ~/.eclipse/{skills,plugins,profiles,workspace}/
+#   ~/.eclipse/state/     sessions, history, install.json
+#
+# Every install records itself in <root>/state/install.json (which checkout it was built from,
+# at which commit); `eclipse upgrade` reads that file to know what to rebuild and where. The
+# checkout may live anywhere — it is recorded, not copied, so a working tree stays where you
+# edit it.
 #
 # Nothing runs as root unless you point --prefix somewhere only root can write.
 # Re-exec under bash if someone ran `sh install.sh`: the script uses arrays and process
@@ -21,7 +30,7 @@ set -euo pipefail
 
 NAME="eclipse"
 WEB="eclipse-web"
-PREFIX="${ECLIPSE_PREFIX:-$HOME/.local}"
+PREFIX="${ECLIPSE_PREFIX:-${ECLIPSE_HOME:-$HOME/.eclipse}}"
 ACTION="install"
 PURGE=0
 DRY_RUN=0
@@ -34,7 +43,7 @@ usage() {
     cat <<'EOF'
 Usage: ./install.sh [options]
 
-  --prefix DIR     install into DIR/bin (default: $ECLIPSE_PREFIX or ~/.local)
+  --prefix DIR     install into DIR (default: $ECLIPSE_PREFIX, $ECLIPSE_HOME or ~/.eclipse)
   --uninstall      remove the installed binaries
   --purge          with --uninstall: also delete the config and state directories
   --debug          install the debug build instead of release
@@ -47,8 +56,9 @@ Usage: ./install.sh [options]
   --force          do not ask before deleting (for --purge)
   -h, --help       this text
 
-Config lives in  $XDG_CONFIG_HOME/eclipse   (default ~/.config/eclipse)
-State lives in   $XDG_STATE_HOME/eclipse    (default ~/.local/state/eclipse)
+Everything lives in DIR: DIR/bin holds the binaries, DIR/config.toml and DIR/.env the config,
+DIR/memory the context files, DIR/state the sessions and the install marker. DIR/bin/eclipse is
+symlinked from ~/.local/bin so it is on your PATH without a second location to remember.
 EOF
 }
 
@@ -88,10 +98,11 @@ esac
 PREFIX="${PREFIX%/}"
 BIN_DIR="$PREFIX/bin"
 
-CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
-STATE_HOME="${XDG_STATE_HOME:-$HOME/.local/state}"
-CONFIG_DIR="$CONFIG_HOME/$NAME"
-STATE_DIR="$STATE_HOME/$NAME"
+# The root *is* the config directory; `state/` inside it is what the old layout called the state
+# directory. Named separately so the rest of this script reads the way the layout does.
+CONFIG_DIR="$PREFIX"
+STATE_DIR="$PREFIX/state"
+LINK_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
 
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$here"
@@ -155,6 +166,27 @@ installed_paths() {
     printf '%s\n%s\n' "$BIN_DIR/$NAME" "$BIN_DIR/$WEB"
 }
 
+# What is on PATH: a symlink in ~/.local/bin pointing into the root. One directory to keep, and
+# `eclipse` still on PATH without anyone adding a new entry to it. A file that is already there
+# and is not ours is left alone and named — this script does not overwrite things it did not make.
+link_binary() {
+    local name="$1" from="$2" to="$3"
+    if [ "$from" = "$to" ]; then
+        return 0
+    fi
+    if [ -e "$to" ] && [ ! -L "$to" ]; then
+        say "  not linked: $to exists and is not a symlink"
+        return 0
+    fi
+    run mkdir -p "$(dirname -- "$to")"
+    run ln -sfn "$from" "$to"
+    if [ "$DRY_RUN" = 1 ]; then
+        say "  would link $to → $from"
+    else
+        say "  linked $to → $from"
+    fi
+}
+
 do_uninstall() {
     step "uninstalling from $BIN_DIR"
     local removed=0 p
@@ -172,6 +204,23 @@ do_uninstall() {
     done < <(installed_paths)
     [ "$removed" -gt 0 ] || say "  nothing to remove"
 
+    # The symlinks are ours to take back: a dangling link on PATH is the worst of both worlds.
+    for p in "$LINK_DIR/$NAME" "$LINK_DIR/$WEB"; do
+        [ -L "$p" ] || continue
+        local target
+        target="$(readlink -- "$p")"
+        case "$target" in
+            "$BIN_DIR"/*)
+                if [ "$DRY_RUN" = 1 ]; then
+                    printf '  would unlink %s\n' "$p"
+                else
+                    rm -f "$p" && printf '  unlinked %s\n' "$p"
+                fi
+                ;;
+            *) say "  left $p — it points at $target, not into $BIN_DIR" ;;
+        esac
+    done
+
     # The marker describes the binaries just removed; leaving it would send `eclipse upgrade`
     # looking for an install that is gone. The cache beside it is derived and disposable.
     for p in "$STATE_DIR/install.json" "$STATE_DIR/update.json"; do
@@ -184,8 +233,9 @@ do_uninstall() {
     done
 
     if [ "$PURGE" = 1 ]; then
-        step "purging config and state"
-        for d in "$CONFIG_DIR" "$STATE_DIR"; do
+        step "purging the whole directory"
+        # One directory now, so this is one deletion: config, memory, skills, plugins, sessions.
+        for d in "$PREFIX"; do
             if [ ! -e "$d" ]; then
                 printf '  not present: %s\n' "$d"
                 continue
@@ -209,9 +259,8 @@ do_uninstall() {
         done
     else
         say ""
-        say "Kept: $CONFIG_DIR (config, plugins, profiles)"
-        say "      $STATE_DIR (sessions, history)"
-        say "Re-run with --purge to delete those too."
+        say "Kept: $PREFIX (config, memory, skills, plugins, profiles, sessions, workspace)"
+        say "Re-run with --purge to delete it too."
     fi
     say ""
     say "Done. Binaries removed from $BIN_DIR."
@@ -252,6 +301,9 @@ do_install() {
     run mkdir -p "$BIN_DIR"
     run install -m 0755 "$src/$NAME" "$BIN_DIR/$NAME"
     run install -m 0755 "$src/$WEB" "$BIN_DIR/$WEB"
+    step "linking into $LINK_DIR"
+    link_binary "$NAME" "$BIN_DIR/$NAME" "$LINK_DIR/$NAME"
+    link_binary "$WEB" "$BIN_DIR/$WEB" "$LINK_DIR/$WEB"
 
     step "config"
     if [ "$UPGRADE" = 1 ]; then
@@ -265,8 +317,7 @@ do_install() {
         if [ "$DRY_RUN" = 1 ]; then
             say "  would run: $BIN_DIR/$NAME config init"
         else
-            XDG_CONFIG_HOME="$CONFIG_HOME" XDG_STATE_HOME="$STATE_HOME" \
-                "$BIN_DIR/$NAME" config init
+            ECLIPSE_HOME="$PREFIX" "$BIN_DIR/$NAME" config init
         fi
     fi
 
@@ -282,16 +333,19 @@ do_install() {
     # An upgrade is not a first run: no PATH lecture, no "next steps".
     [ "$UPGRADE" = 0 ] || return 0
     case ":$PATH:" in
-        *":$BIN_DIR:"*) ;;
+        *":$LINK_DIR:"*) ;;
         *) say ""
-           say "  $BIN_DIR is not on your PATH. Add it:"
-           say "    echo 'export PATH=\"$BIN_DIR:\$PATH\"' >> ~/.profile" ;;
+           say "  $LINK_DIR is not on your PATH. Add it:"
+           say "    echo 'export PATH=\"$LINK_DIR:\$PATH\"' >> ~/.profile" ;;
     esac
     say ""
     say "Next:"
     say "  1. $NAME setup     # server, model, key, tools, dashboard (asks; or just run $NAME)"
     say "  2. $NAME           # full-screen interface"
     say "  3. $NAME-web       # dashboard on http://127.0.0.1:8787"
+    say ""
+    say "  Everything lives in $PREFIX — config.toml, .env, memory/, skills/, plugins/,"
+    say "  profiles/, workspace/ and state/ (sessions). Move or back up that one directory."
 }
 
 if [ "$ACTION" = "uninstall" ]; then

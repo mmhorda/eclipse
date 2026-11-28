@@ -343,8 +343,10 @@ pub fn for_config(
     plugins: &crate::plugins::Plugins,
 ) -> Context {
     let workspace = cfg.workspace_root(env);
-    let config_root = cfg.global_context_dir(env);
-    let profile_dir = cfg.context_dir(env);
+    // AGENT.md, USER.md and MEMORY.md are one folder: `memory/`. The global one is the profile's
+    // own, which for the default profile is the root's — one rule instead of two.
+    let config_root = cfg.memory_dir(env);
+    let profile_dir = config_root.clone();
     let home = cfg.home(env);
     let sources = Sources {
         config_dir: config_root.as_deref(),
@@ -747,7 +749,7 @@ mod tests {
     fn the_config_reaches_the_shared_profile_and_workspace_skills_and_the_budget() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path();
-        let config = home.join(".config/eclipse");
+        let config = home.join(".eclipse");
         let workspace = home.join("ws");
         skill(&config.join("skills"), "backup", "the shared one");
         skill(&config.join("skills"), "other", "shared only");

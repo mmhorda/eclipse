@@ -352,7 +352,7 @@ mod tests {
     /// A state directory holding a marker for an install built from `OLD`.
     fn installed(remote: &str, check: UpdateCheck) -> (tempfile::TempDir, UpdateConfig) {
         let home = tempfile::tempdir().unwrap();
-        let state = home.path().join(".local/state/eclipse");
+        let state = home.path().join(".eclipse/state");
         std::fs::create_dir_all(&state).unwrap();
         std::fs::write(
             state.join(MARKER_FILE),
@@ -415,7 +415,7 @@ mod tests {
     async fn a_server_that_is_down_is_silent_and_is_not_asked_again_within_the_period() {
         let (home, cfg) = installed(&dead_url(), UpdateCheck::Daily);
         assert_eq!(one_run(home.path(), &cfg).await, None);
-        let cache = UpdateCache::load(&home.path().join(".local/state/eclipse").join(CACHE_FILE));
+        let cache = UpdateCache::load(&home.path().join(".eclipse/state").join(CACHE_FILE));
         assert!(cache.checked_at > 0, "the attempt is recorded");
         assert_eq!(cache.latest, None);
         assert!(!cache.is_due(UpdateCheck::Daily, cache.checked_at + 60));
@@ -428,7 +428,7 @@ mod tests {
         let (home, cfg) = installed(&url, UpdateCheck::Daily);
         assert_eq!(one_run(home.path(), &cfg).await, None);
         assert_eq!(hits.load(Ordering::SeqCst), 1);
-        let cache = UpdateCache::load(&home.path().join(".local/state/eclipse").join(CACHE_FILE));
+        let cache = UpdateCache::load(&home.path().join(".eclipse/state").join(CACHE_FILE));
         assert_eq!(cache.latest, None);
     }
 
@@ -438,11 +438,7 @@ mod tests {
         let (home, cfg) = installed(&url, UpdateCheck::Off);
         assert_eq!(one_run(home.path(), &cfg).await, None);
         assert_eq!(hits.load(Ordering::SeqCst), 0);
-        assert!(!home
-            .path()
-            .join(".local/state/eclipse")
-            .join(CACHE_FILE)
-            .exists());
+        assert!(!home.path().join(".eclipse/state").join(CACHE_FILE).exists());
     }
 
     #[tokio::test]

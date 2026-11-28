@@ -341,7 +341,7 @@ fn base_registry(
     // The memory tool writes MEMORY.md, which is the agent's own file rather than the user's
     // data: it is registered as `allow` so remembering a fact does not turn every turn into an
     // approval prompt. Every change is reported in the transcript anyway.
-    if let Some(dir) = cfg.context_dir(env) {
+    if let Some(dir) = cfg.memory_dir(env) {
         let memory = crate::memory::Memory::new(
             dir.join(&cfg.user.memory_file),
             cfg.user.memory_budget_chars,
@@ -3284,7 +3284,7 @@ mod tests {
     fn from_config_loads_only_enabled_plugins_and_reports_broken_ones() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
-        let plugins = home.join(".config/eclipse/plugins");
+        let plugins = home.join(".eclipse/plugins");
         for name in ["good", "broken", "unlisted"] {
             std::fs::create_dir_all(plugins.join(name)).unwrap();
         }
@@ -3303,9 +3303,9 @@ mod tests {
             "name = \"unlisted\"\n",
         )
         .unwrap();
-        std::fs::create_dir_all(home.join(".config/eclipse")).unwrap();
+        std::fs::create_dir_all(home.join(".eclipse")).unwrap();
         std::fs::write(
-            home.join(".config/eclipse/config.toml"),
+            home.join(".eclipse/config.toml"),
             "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\
              [tools]\nworkspace_root = \".\"\n\
              [plugins]\nenabled = [\"good\", \"broken\"]\n",
@@ -3364,7 +3364,7 @@ mod tests {
     fn an_agent_built_from_config_carries_the_skills_index_in_its_system_prompt() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
-        let skill = home.join(".config/eclipse/skills/backup/SKILL.md");
+        let skill = home.join(".eclipse/skills/backup/SKILL.md");
         std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
         std::fs::write(
             &skill,
@@ -3372,7 +3372,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(
-            home.join(".config/eclipse/config.toml"),
+            home.join(".eclipse/config.toml"),
             "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\
              [tools]\nworkspace_root = \".\"\n",
         )
@@ -3688,9 +3688,9 @@ mod tests {
         // `[agent] max_iterations` and `[tools] concurrency` are the only two places these
         // numbers are written down, and both must reach the agent unchanged.
         let home = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(home.path().join(".config/eclipse")).unwrap();
+        std::fs::create_dir_all(home.path().join(".eclipse")).unwrap();
         std::fs::write(
-            home.path().join(".config/eclipse/config.toml"),
+            home.path().join(".eclipse/config.toml"),
             "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\
              [agent]\nmax_iterations = 7\n\
              [tools]\nconcurrency = 3\n",

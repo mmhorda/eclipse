@@ -80,6 +80,15 @@ enum Cmd {
         #[arg(long, value_name = "N")]
         max_iterations: Option<usize>,
     },
+    /// Move an install from the old XDG layout into `~/.eclipse`
+    ///
+    /// Runs automatically on the first command after an upgrade, printing what it moves. This is
+    /// the same code with the moving turned off, for looking first.
+    Migrate {
+        /// Print the moves without making them
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Manage configuration
     Config {
         #[command(subcommand)]
@@ -1091,6 +1100,30 @@ fn start_update_notice(cfg: &Config, print: bool) -> eclipse_core::update::Check
 async fn real_main() -> Result<()> {
     let mut cli = Cli::parse();
     let style = Style::for_stdout();
+    // Before anything reads a path: an install from before `~/.eclipse` has its config somewhere
+    // this binary will not look. Silent when there is nothing to move, which is every ordinary
+    // run — and skipped for `migrate`, which prints its own plan.
+    if !matches!(cli.command, Some(Cmd::Migrate { .. })) {
+        let moved = eclipse_core::migrate::run(&|k: &str| std::env::var(k).ok());
+        if !moved.is_empty() {
+            eprintln!(
+                "{} moved an older install into {}",
+                style.cyan("eclipse:"),
+                eclipse_core::config::home_root(&|k: &str| std::env::var(k).ok())
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "~/.eclipse".into())
+            );
+            for line in moved {
+                eprintln!("{line}");
+            }
+            eprintln!(
+                "{}",
+                style.dim(
+                    "  nothing was changed beyond that; `eclipse migrate --dry-run` shows the list"
+                )
+            );
+        }
+    }
     // Resolved once, here, so `run`, the REPL and the interface all see the same id and none of
     // them has to know what "most recent" means.
     if cli.continue_session && cli.session.is_none() {
@@ -1112,6 +1145,48 @@ async fn real_main() -> Result<()> {
                     std::process::exit(2);
                 }
                 Err(e) => return Err(e),
+            }
+        }
+        Some(Cmd::Migrate { dry_run }) => {
+            let env = |k: &str| std::env::var(k).ok();
+            let root = eclipse_core::config::home_root(&env)
+                .unwrap_or_else(|| std::path::PathBuf::from("~/.eclipse"));
+            let plan = eclipse_core::migrate::plan(&env);
+            if plan.absent {
+                println!(
+                    "{} nothing to migrate: no older install at {} or {}",
+                    style.cyan("eclipse:"),
+                    eclipse_core::migrate::legacy(&env)
+                        .map(|l| l.config.display().to_string())
+                        .unwrap_or_default(),
+                    eclipse_core::migrate::legacy(&env)
+                        .map(|l| l.state.display().to_string())
+                        .unwrap_or_default()
+                );
+                return Ok(());
+            }
+            if plan.is_empty() {
+                println!(
+                    "{} already in one directory: {}",
+                    style.cyan("eclipse:"),
+                    root.display()
+                );
+                return Ok(());
+            }
+            if *dry_run {
+                println!("{} would move:", style.cyan("eclipse:"));
+                for line in plan.report(&root) {
+                    println!("{line}");
+                }
+                println!(
+                    "{}",
+                    style.dim("  nothing has been changed; run `eclipse migrate` to do it")
+                );
+                return Ok(());
+            }
+            println!("{} moving into {}:", style.cyan("eclipse:"), root.display());
+            for line in eclipse_core::migrate::run(&env) {
+                println!("{line}");
             }
         }
         Some(Cmd::Plugins { action }) => match action {
@@ -1268,6 +1343,12 @@ async fn real_main() -> Result<()> {
         Some(Cmd::Config { action }) => match action {
             ConfigCmd::Init { force } => {
                 let path = config_target(&cli)?;
+                // The whole directory first, so that the layout is what you see rather than
+                // something described in a document. Best effort: a config that cannot create a
+                // sibling directory still writes the config.
+                if let Some(root) = path.parent() {
+                    let _ = config::ensure_layout(root);
+                }
                 let report = config::write_starter_config(&path, *force)?;
                 println!("{} {}", style.green("wrote"), report.config.display());
                 if report.dotenv_written {
@@ -1393,8 +1474,8 @@ async fn real_main() -> Result<()> {
         },
         Some(Cmd::Memory { action }) => {
             let cfg = load_config(&cli)?;
-            let dir = cfg.context_dir(&process_env).ok_or_else(|| {
-                anyhow::anyhow!("cannot determine the config directory: HOME is not set")
+            let dir = cfg.memory_dir(&process_env).ok_or_else(|| {
+                anyhow::anyhow!("cannot determine the memory directory: HOME is not set")
             })?;
             let path = dir.join(&cfg.user.memory_file);
             let memory = eclipse_core::memory::Memory::new(&path, cfg.user.memory_budget_chars);

@@ -25,27 +25,74 @@ pub fn process_env(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.is_empty())
 }
 
-fn home_dir(env: EnvFn) -> Option<PathBuf> {
+pub(crate) fn home_dir(env: EnvFn) -> Option<PathBuf> {
     env("HOME").map(PathBuf::from)
 }
 
-/// `$XDG_CONFIG_HOME/eclipse` or `~/.config/eclipse`.
+/// The one directory everything lives in: `$ECLIPSE_HOME`, or `~/.eclipse`.
+///
+/// Deliberately not XDG. The XDG split is right for a desktop application whose data belongs to
+/// the machine's other applications; an agent is one thing a person owns, moves between hosts,
+/// backs up and deletes, and "one directory you can `tar` up" is the property that matters more.
+/// It is also the shape `~/.hermes` already has, which is what most people using this will have
+/// seen first.
+///
+/// Everything below is derived from this and nothing else: `config.toml`, `.env` and `memory/`
+/// sit at the top, machine-written files go in `state/`, a profile gets its own subtree, and the
+/// checkout `eclipse upgrade` rebuilds from is recorded in `state/install.json` because it may
+/// live anywhere.
+pub fn home_root(env: EnvFn) -> Option<PathBuf> {
+    if let Some(p) = env("ECLIPSE_HOME") {
+        if !p.is_empty() {
+            return Some(expand_tilde(Path::new(&p), env));
+        }
+    }
+    home_dir(env).map(|h| h.join(".eclipse"))
+}
+
+/// Where `config.toml`, `.env` and the shared `plugins/`, `skills/` and `scripts/` live: the root
+/// itself. A `--config` elsewhere moves the file without moving the directory it is read from,
+/// which is what [`config_path`] is for.
 pub fn config_dir(env: EnvFn) -> Option<PathBuf> {
-    if let Some(x) = env("XDG_CONFIG_HOME") {
-        return Some(PathBuf::from(x).join(APP_DIR));
-    }
-    home_dir(env).map(|h| h.join(".config").join(APP_DIR))
+    home_root(env)
 }
 
-/// `$XDG_STATE_HOME/eclipse` or `~/.local/state/eclipse`.
+/// Machine-written files: sessions, REPL history, locks, `install.json`, `update.json`. Inside the
+/// root so that a backup, a move or a delete is one operation, and named for what it is rather
+/// than for who wrote it.
 pub fn state_dir(env: EnvFn) -> Option<PathBuf> {
-    if let Some(x) = env("XDG_STATE_HOME") {
-        return Some(PathBuf::from(x).join(APP_DIR));
-    }
-    home_dir(env).map(|h| h.join(".local").join("state").join(APP_DIR))
+    home_root(env).map(|r| r.join("state"))
 }
 
-/// Config file location: `$ECLIPSE_CONFIG` or `<config_dir>/config.toml`.
+/// Create the directories the layout names, so that `ls ~/.eclipse` answers "where does the
+/// agent's stuff go?" without reading a document. Idempotent, and it never touches a file.
+///
+/// Nothing is created that Eclipse does not use: `memory/` is where the context files go,
+/// `skills/` and `plugins/` are the user's own, `profiles/` holds named subtrees, `workspace/` is
+/// the default place to point `[tools] workspace_root` when you do not want the current
+/// directory, and `state/` is written from the first run.
+pub fn ensure_layout(root: &Path) -> std::io::Result<()> {
+    for dir in [
+        "",
+        "bin",
+        "memory",
+        "skills",
+        "plugins",
+        "profiles",
+        "workspace",
+        "state",
+    ] {
+        let p = if dir.is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(dir)
+        };
+        std::fs::create_dir_all(&p)?;
+    }
+    Ok(())
+}
+
+/// `$ECLIPSE_CONFIG` or `<config_dir>/config.toml`.
 pub fn config_path(env: EnvFn) -> Option<PathBuf> {
     if let Some(p) = env("ECLIPSE_CONFIG") {
         return Some(PathBuf::from(p));
@@ -68,18 +115,19 @@ pub fn validate_profile_name(name: &str) -> Result<()> {
     }
 }
 
-/// `<config_dir>/profiles/<name>`: a profile's own config overlay and plugins.
+/// `<root>/profiles/<name>`: a profile's own config overlay, `memory/`, `skills/`, `plugins/` and
+/// `state/`.
 pub fn profile_dir(env: EnvFn, name: &str) -> Option<PathBuf> {
-    config_dir(env).map(|d| d.join("profiles").join(name))
+    home_root(env).map(|d| d.join("profiles").join(name))
 }
 
-/// State directory for a profile: the plain state dir for the default profile, otherwise
-/// `<state_dir>/profiles/<name>` (its own sessions and REPL history).
+/// State directory for a profile: the root's own `state/` for the default profile, otherwise
+/// `profiles/<name>/state` — beside that profile's config, not inside the root's state, so a
+/// profile is a subtree you can move or delete in one piece.
 pub fn state_dir_for(env: EnvFn, profile: Option<&str>) -> Option<PathBuf> {
-    let base = state_dir(env)?;
     match profile {
-        None | Some("default") => Some(base),
-        Some(name) => Some(base.join("profiles").join(name)),
+        None | Some("default") => state_dir(env),
+        Some(name) => profile_dir(env, name).map(|d| d.join("state")),
     }
 }
 
@@ -1254,6 +1302,17 @@ impl Config {
         std::env::current_dir().ok().map(|cwd| cwd.join(dir))
     }
 
+    /// Where the agent's memory lives: `memory/` under this profile's directory. `AGENT.md`,
+    /// `USER.md` and `MEMORY.md` all sit here, because "what the agent has been told" is one
+    /// thing and answering "where is it?" with three directories is how you end up with a
+    /// `SOUL.md` nobody remembers writing.
+    ///
+    /// `[user] file` and `[user] memory_file` may still be absolute, and an absolute path wins —
+    /// `Path::join` refuses to descend into one.
+    pub fn memory_dir(&self, env: EnvFn) -> Option<PathBuf> {
+        self.context_dir(env).map(|d| d.join("memory"))
+    }
+
     /// Where the global `AGENT.md` lives (the config directory, whatever `--config` says).
     pub fn global_context_dir(&self, env: EnvFn) -> Option<PathBuf> {
         config_path(env)
@@ -1419,8 +1478,10 @@ max_iterations = 10
 # The CLI asks on the terminal; the web dashboard shows Approve/Deny buttons. An
 # unanswered request is declined.
 [tools]
-# File tools are confined to this directory (default: current directory).
-# workspace_root = "~/notes"
+# File tools are confined to this directory, and it is where a run starts (default: the
+# directory you ran `eclipse` in). `~/.eclipse/workspace` exists for when you want one place for
+# everything the agent works on rather than "whatever I was standing in".
+# workspace_root = "~/.eclipse/workspace"
 read_file = "allow"
 write_file = "ask"
 # Edits a file that already exists: gives the text to replace and what to put there instead,
@@ -1465,7 +1526,7 @@ deferred = []
 # tool_call = "allow"
 
 [sessions]
-# dir = "~/.local/state/eclipse/sessions"
+# dir = "~/.eclipse/state/sessions"
 # Defaults for `eclipse sessions prune` (0 = off).
 # retention_keep_days = 0
 # retention_keep_count = 0
@@ -1480,7 +1541,7 @@ deferred = []
 [plugins]
 # Where shared plugins live (default: <config dir>/plugins). A profile's own
 # profiles/<name>/plugins directory is always searched first and wins on a name clash.
-# dir = "~/.config/eclipse/plugins"
+# dir = "~/.eclipse/plugins"
 # Plugins are code execution: nothing loads unless it is named here.
 # enabled = ["git-tools"]
 
@@ -1871,7 +1932,7 @@ mod tests {
     fn a_profile_overlay_that_breaks_the_hooks_section_is_blamed_on_the_overlay() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
-        let dir = home.join(".config/eclipse");
+        let dir = home.join(".eclipse");
         std::fs::create_dir_all(dir.join("profiles/work")).unwrap();
         std::fs::write(
             dir.join("config.toml"),
@@ -2058,16 +2119,23 @@ mod tests {
     }
 
     #[test]
-    fn xdg_layout() {
+    fn one_root_layout() {
+        // One directory, everything in it. Deliberately not XDG: the reason is in `home_root`.
         let env = env_of(&[("HOME", "/home/u")]);
         assert_eq!(
             config_path(&env).unwrap(),
-            PathBuf::from("/home/u/.config/eclipse/config.toml")
+            PathBuf::from("/home/u/.eclipse/config.toml")
         );
         assert_eq!(
             Config::default().sessions_dir(&env).unwrap(),
-            PathBuf::from("/home/u/.local/state/eclipse/sessions")
+            PathBuf::from("/home/u/.eclipse/state/sessions")
         );
+        assert_eq!(
+            Config::default().memory_dir(&env).unwrap(),
+            PathBuf::from("/home/u/.eclipse/memory")
+        );
+        // XDG is not consulted, even when it is set: two roots is the thing this layout exists
+        // to prevent, and honouring XDG "sometimes" would be the worst of both.
         let env = env_of(&[
             ("HOME", "/home/u"),
             ("XDG_CONFIG_HOME", "/x/cfg"),
@@ -2075,11 +2143,13 @@ mod tests {
         ]);
         assert_eq!(
             config_path(&env).unwrap(),
-            PathBuf::from("/x/cfg/eclipse/config.toml")
+            PathBuf::from("/home/u/.eclipse/config.toml")
         );
+        // ECLIPSE_HOME is the one way to move it.
+        let env = env_of(&[("HOME", "/home/u"), ("ECLIPSE_HOME", "/opt/ecl")]);
         assert_eq!(
-            Config::default().sessions_dir(&env).unwrap(),
-            PathBuf::from("/x/state/eclipse/sessions")
+            config_path(&env).unwrap(),
+            PathBuf::from("/opt/ecl/config.toml")
         );
     }
 
@@ -2138,13 +2208,13 @@ mod tests {
 
         // End to end: the value is resolvable through the chain the loader uses. The config
         // has to sit where the loader looks, or its `.env` is a different file's.
-        let xdg = dir.path().join("xdg");
-        let cfg_dir = xdg.join(APP_DIR);
+        let root = dir.path().join("root");
+        let cfg_dir = root.clone();
         std::fs::create_dir_all(&cfg_dir).unwrap();
         let real = cfg_dir.join("config.toml");
         let written = write_starter_config(&real, false).unwrap();
         let env = env_of(&[
-            ("XDG_CONFIG_HOME", xdg.to_str().unwrap()),
+            ("ECLIPSE_HOME", root.to_str().unwrap()),
             ("HOME", dir.path().to_str().unwrap()),
         ]);
         let cfg = Config::load_with_profile(Some(&real), None, &env).unwrap();
@@ -2185,7 +2255,7 @@ mod tests {
     fn a_profile_overlay_merges_over_the_base_config() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
-        let cfg_dir = home.join(".config/eclipse");
+        let cfg_dir = home.join(".eclipse");
         std::fs::create_dir_all(cfg_dir.join("profiles/work")).unwrap();
         std::fs::write(
             cfg_dir.join("config.toml"),
@@ -2214,15 +2284,15 @@ mod tests {
         // Same config file, different state.
         assert_eq!(
             work.sessions_dir(&env).unwrap(),
-            home.join(".local/state/eclipse/profiles/work/sessions")
+            home.join(".eclipse/profiles/work/state/sessions")
         );
         assert_eq!(
             base.sessions_dir(&env).unwrap(),
-            home.join(".local/state/eclipse/sessions")
+            home.join(".eclipse/state/sessions")
         );
         assert_eq!(
             work.state_dir(&env).unwrap(),
-            home.join(".local/state/eclipse/profiles/work")
+            home.join(".eclipse/profiles/work/state")
         );
     }
 
@@ -2230,9 +2300,9 @@ mod tests {
     fn the_profile_comes_from_the_environment_and_the_argument_wins() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
-        std::fs::create_dir_all(home.join(".config/eclipse/profiles/env")).unwrap();
+        std::fs::create_dir_all(home.join(".eclipse/profiles/env")).unwrap();
         std::fs::write(
-            home.join(".config/eclipse/profiles/env/config.toml"),
+            home.join(".eclipse/profiles/env/config.toml"),
             "[agent]\nmax_iterations = 3\n",
         )
         .unwrap();
@@ -2252,15 +2322,15 @@ mod tests {
         let env = env_of(&[("HOME", "/home/u")]);
         assert_eq!(
             state_dir_for(&env, Some("default")).unwrap(),
-            PathBuf::from("/home/u/.local/state/eclipse")
+            PathBuf::from("/home/u/.eclipse/state")
         );
         assert_eq!(
             state_dir_for(&env, None).unwrap(),
-            PathBuf::from("/home/u/.local/state/eclipse")
+            PathBuf::from("/home/u/.eclipse/state")
         );
         assert_eq!(
             state_dir_for(&env, Some("work")).unwrap(),
-            PathBuf::from("/home/u/.local/state/eclipse/profiles/work")
+            PathBuf::from("/home/u/.eclipse/profiles/work/state")
         );
     }
 
@@ -2281,21 +2351,21 @@ mod tests {
     fn plugin_directories_put_the_profile_first() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
-        std::fs::create_dir_all(home.join(".config/eclipse")).unwrap();
+        std::fs::create_dir_all(home.join(".eclipse")).unwrap();
         let env = env_of(&[("HOME", home.to_str().unwrap())]);
         let mut cfg = Config::default();
         let default_dirs = cfg.plugins_dirs(&env);
         assert_eq!(
             default_dirs,
-            vec![home.join(".config/eclipse/plugins")],
+            vec![home.join(".eclipse/plugins")],
             "the default profile has no profile plugin dir"
         );
 
         cfg.profile = Some("work".into());
         let dirs = cfg.plugins_dirs(&env);
         assert_eq!(dirs.len(), 2);
-        assert_eq!(dirs[0], home.join(".config/eclipse/profiles/work/plugins"));
-        assert_eq!(dirs[1], home.join(".config/eclipse/plugins"));
+        assert_eq!(dirs[0], home.join(".eclipse/profiles/work/plugins"));
+        assert_eq!(dirs[1], home.join(".eclipse/plugins"));
 
         cfg.plugins.dir = Some("~/elsewhere/plugins".into());
         assert_eq!(cfg.plugins_dirs(&env)[1], home.join("elsewhere/plugins"));
@@ -2447,12 +2517,12 @@ mod tests {
         let mut cfg = Config::default();
         assert_eq!(
             cfg.context_dir(&env),
-            Some(PathBuf::from("/home/m/.config/eclipse"))
+            Some(PathBuf::from("/home/m/.eclipse"))
         );
         cfg.profile = Some("work".into());
         assert_eq!(
             cfg.context_dir(&env),
-            Some(PathBuf::from("/home/m/.config/eclipse/profiles/work"))
+            Some(PathBuf::from("/home/m/.eclipse/profiles/work"))
         );
     }
 
@@ -2465,14 +2535,12 @@ mod tests {
         let mut cfg = Config::default();
         assert_eq!(
             cfg.scripts_dir(&env),
-            Some(PathBuf::from("/home/m/.config/eclipse/scripts"))
+            Some(PathBuf::from("/home/m/.eclipse/scripts"))
         );
         cfg.profile = Some("work".into());
         assert_eq!(
             cfg.scripts_dir(&env),
-            Some(PathBuf::from(
-                "/home/m/.config/eclipse/profiles/work/scripts"
-            ))
+            Some(PathBuf::from("/home/m/.eclipse/profiles/work/scripts"))
         );
         let no_home = |_: &str| None;
         assert_eq!(Config::default().scripts_dir(&no_home), None);

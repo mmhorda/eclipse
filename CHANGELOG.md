@@ -6,6 +6,20 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Changed
+
+- **One directory: `~/.eclipse`.** Config lived in `~/.config/eclipse`, sessions and
+  `install.json` in `~/.local/state/eclipse`, the binaries wherever `--prefix` pointed, and the
+  workspace was not recorded anywhere at all — four places to look for one program. Everything is
+  now under `$ECLIPSE_HOME` (default `~/.eclipse`): `bin/`, `config.toml`, `.env`, `memory/`
+  (`AGENT.md`, `USER.md`, `MEMORY.md`), `skills/`, `plugins/`, `profiles/<name>/`, `workspace/`
+  and `state/` (sessions, history, the install marker). XDG variables are no longer consulted,
+  deliberately: two roots for one agent is the thing this fixes. `install.sh` installs into
+  `<root>/bin` and symlinks `~/.local/bin/eclipse` there, so PATH keeps working. An existing
+  install is moved on the first command after upgrading, printing exactly what moved;
+  `eclipse migrate --dry-run` previews it, nothing is overwritten, and anything the layout does
+  not know about is left where it is and named.
+
 ### Added
 
 - **`execute_code`, and a bridge that lets a program call tools.** `execute_code` runs a short

@@ -101,7 +101,7 @@ async fn run(hooks_toml: &str, through_delegate: bool) -> Run {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
     let ws = dir.path().join("ws");
-    std::fs::create_dir_all(home.join(".config/eclipse")).unwrap();
+    std::fs::create_dir_all(home.join(".eclipse")).unwrap();
     std::fs::create_dir_all(&ws).unwrap();
     std::fs::write(
         ws.join("env.txt"),
@@ -109,7 +109,7 @@ async fn run(hooks_toml: &str, through_delegate: bool) -> Run {
     )
     .unwrap();
     std::fs::write(
-        home.join(".config/eclipse/config.toml"),
+        home.join(".eclipse/config.toml"),
         format!(
             "[provider]\nbase_url = \"{base}\"\nmodel = \"m\"\nstream = false\nmax_retries = 0\n\
              [tools]\nworkspace_root = \"{}\"\n{hooks_toml}",

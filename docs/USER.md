@@ -1063,6 +1063,45 @@ completion.
   prompt itself just clears the line.
 - Colour and markdown rendering follow the same rules as `run` (`NO_COLOR`, TTY).
 
+## Where everything lives
+
+One directory. `$ECLIPSE_HOME`, or `~/.eclipse`:
+
+```
+~/.eclipse/
+├── bin/              eclipse, eclipse-web      (symlinked from ~/.local/bin)
+├── config.toml       the settings              (see [Configuration](#configuration))
+├── .env              secrets, mode 0600
+├── memory/           AGENT.md, USER.md, MEMORY.md
+├── skills/           your SKILL.md files, shared by every profile
+├── plugins/
+├── profiles/<name>/  a profile's own config, memory, skills, plugins and state
+├── workspace/        a place for runs, if you do not want the current directory
+└── state/            sessions, history, install.json, locks
+```
+
+The point is that "move my agent to the other machine" and "delete it" are each one command
+against one path. Nothing is hidden in four XDG directories, and the workspace is not a
+mystery — `[tools] workspace_root` says where runs happen, and `~/.eclipse/workspace` is there
+for when you want it to be somewhere permanent.
+
+`memory/` is where everything said *to* the model lives: `AGENT.md` (how to work in this
+project — Eclipse also reads one from the workspace and every directory up to its repository
+root), `USER.md` (who you are), and `MEMORY.md` (what the agent has decided to remember). Three
+files, three jobs; there is no separate personality file.
+
+**Upgrading from an older install.** Before this layout, config lived in
+`~/.config/eclipse`, state in `~/.local/state/eclipse`, and the binaries wherever `--prefix`
+pointed. The first command run after upgrading moves those into `~/.eclipse` and prints exactly
+what it moved. To look before it happens:
+
+```sh
+eclipse migrate --dry-run
+```
+
+Nothing is overwritten: an entry that already exists in the new place is kept as it is and
+named in the report. Anything the new layout does not know about is left where it is.
+
 ## Tools and approvals
 
 The model can call:

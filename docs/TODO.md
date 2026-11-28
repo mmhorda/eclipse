@@ -753,7 +753,23 @@ shows `--` in both.
 
 ## M6 — Install, versioning, releases
 
-**Today:** `install.sh` builds and installs (see below); no tags, no CHANGELOG, no releases.
+**Done so far: the layout, which had to come first.** An install now puts everything in one
+directory, `$ECLIPSE_HOME` (default `~/.eclipse`): `bin/`, `config.toml`, `.env`, `memory/`
+(`AGENT.md`, `USER.md`, `MEMORY.md`), `skills/`, `plugins/`, `profiles/<name>/`, `workspace/`,
+`state/` (sessions, history, `install.json`). `install.sh` installs into `<root>/bin` and
+symlinks `~/.local/bin/eclipse` there. This had to land before the first tag: after a release it
+is a breaking change with a migration burden for every install, and before one it is a `mv`.
+`migrate.rs` does the `mv` — automatically on the first command, with `--dry-run` to preview —
+so the one existing install (PC1) is the only one that will ever need it.
+
+Two decisions worth keeping: XDG is not consulted at all (two roots is the thing this fixes, and
+honouring it "sometimes" would be worse), and the checkout stays where the user put it, recorded
+in `install.json` rather than copied into the root — a working tree with `target/` is 2GB and
+belongs where it is edited.
+
+**Still to do:** `install.sh` builds and installs (see below); no tags, no CHANGELOG release
+notes, no release automation. The cron timer from M21's `cronjob_manage` belongs here too —
+`install.sh` is what would install the systemd user timer.
 
 - `install.sh` — `./install.sh` (build release, install `eclipse` + `eclipse-web` into
   `--prefix`, default `~/.local`, write config if absent, print the PATH line),

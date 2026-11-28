@@ -1371,6 +1371,36 @@ model. `allow`: runs directly. Defaults: `read_file = allow`; the rest `ask`. Th
 dashboard approver and the CLI approver both decline on anything but an explicit
 approval (see below).
 
+### One root, and why not XDG
+
+`config.rs::home_root` is `$ECLIPSE_HOME` or `~/.eclipse`, and *everything* derives from it:
+`config_dir` returns the root itself, `state_dir` returns `<root>/state`, `profile_dir` returns
+`<root>/profiles/<name>`, `state_dir_for` returns a profile's own `state/` (beside its config, not
+inside the root's), and `memory_dir` returns `<root>/memory`. `--config` still moves the file
+without moving what it is read from, which is why `config_path` is separate from `config_dir`.
+
+XDG is deliberately not consulted, not even as a fallback. The XDG split is right for a desktop
+application sharing a machine with other applications; an agent is one thing a person owns,
+moves, backs up and deletes, and the property that matters is `tar`-the-directory. Honouring XDG
+"when it is set" would be the worst of both: two roots, chosen by an environment variable nobody
+remembers exporting. `ECLIPSE_HOME` is the one way to move it.
+
+The memory files are the only semantic change: `AGENT.md`, `USER.md` and `MEMORY.md` used to sit
+beside `config.toml` and are now in `memory/`. `context_files::Sources` takes one directory for
+all three, so "where the agent's memory lives" has one answer instead of two.
+
+`migrate.rs` moves an older install. Two properties make it safe to run automatically on the
+first command after an upgrade: `plan()` is pure — `eclipse migrate --dry-run` prints exactly what
+the automatic pass will do, because it is the same plan — and every step is a `rename` that skips
+when the destination exists. It moves a fixed list of known entries and leaves anything else
+where it is, naming it; a directory still holding something unknown is kept and said so, because
+an empty leftover `~/.config/eclipse` is the confusion this exists to end while a non-empty one
+is somebody's file.
+
+`install.sh` installs into `<root>/bin` and symlinks `~/.local/bin/eclipse` there. The symlink
+exists so PATH keeps working without a second location to remember; it is only overwritten if it
+is already a symlink, and `--uninstall` takes it back only when it points into the root.
+
 ### The tool bridge (`script`, `execute_code`)
 
 `tools_bridge.rs` listens on a Unix socket in a per-run 0700 directory under the temp directory,

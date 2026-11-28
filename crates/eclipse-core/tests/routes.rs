@@ -126,9 +126,9 @@ impl Fixture {
     fn new(toml: &str, extra_env: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
-        std::fs::create_dir_all(home.join(".config/eclipse")).unwrap();
+        std::fs::create_dir_all(home.join(".eclipse")).unwrap();
         std::fs::write(
-            home.join(".config/eclipse/config.toml"),
+            home.join(".eclipse/config.toml"),
             format!("{toml}\n[tools]\nworkspace_root = \".\"\n"),
         )
         .unwrap();

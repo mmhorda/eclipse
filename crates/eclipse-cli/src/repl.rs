@@ -8,7 +8,7 @@
 //! and lists the candidates when several match; anywhere else Tab edits as the editor always
 //! did.
 //!
-//! History lives in `<state_dir>/history` (default `~/.local/state/eclipse/history`),
+//! History lives in `<state_dir>/history` (default `~/.eclipse/state/history`),
 //! owner-only (`0600`) because prompts can contain sensitive text. It keeps the most
 //! recent [`MAX_HISTORY`] entries and skips consecutive duplicates.
 
@@ -240,8 +240,8 @@ mod tests {
     #[test]
     fn history_path_is_under_the_given_state_dir() {
         assert_eq!(
-            history_path(Some(PathBuf::from("/home/u/.local/state/eclipse"))).unwrap(),
-            PathBuf::from("/home/u/.local/state/eclipse/history")
+            history_path(Some(PathBuf::from("/home/u/.eclipse/state"))).unwrap(),
+            PathBuf::from("/home/u/.eclipse/state/history")
         );
         assert!(history_path(None).is_none());
     }

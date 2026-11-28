@@ -161,7 +161,7 @@ mod tests {
     /// profile carries. Returns the config path and the env closure's input.
     fn home_with_default_profile() -> (tempfile::TempDir, std::path::PathBuf) {
         let home = tempfile::tempdir().unwrap();
-        let dir = home.path().join(".config/eclipse");
+        let dir = home.path().join(".eclipse");
         std::fs::create_dir_all(dir.join("profiles/work")).unwrap();
         let cfg = dir.join("config.toml");
         std::fs::write(

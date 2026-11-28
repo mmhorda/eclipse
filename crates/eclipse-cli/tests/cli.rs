@@ -22,7 +22,7 @@ fn config_init_then_sessions_list_in_fresh_home() {
     let home = tempfile::tempdir().unwrap();
     let out = run(home.path(), &["config", "init"]);
     assert!(out.status.success(), "{out:?}");
-    let cfg = home.path().join(".config/eclipse/config.toml");
+    let cfg = home.path().join(".eclipse/config.toml");
     assert!(cfg.exists());
 
     let again = run(home.path(), &["config", "init"]);
@@ -39,8 +39,8 @@ fn config_init_then_sessions_list_in_fresh_home() {
 #[test]
 fn config_init_stores_a_random_dashboard_token_and_never_prints_it() {
     let home = tempfile::tempdir().unwrap();
-    let cfg = home.path().join(".config/eclipse/config.toml");
-    let dotenv = home.path().join(".config/eclipse/.env");
+    let cfg = home.path().join(".eclipse/config.toml");
+    let dotenv = home.path().join(".eclipse/.env");
     // The token is a secret, so it lives in .env; the config only refers to it.
     let token_of = || {
         std::fs::read_to_string(&dotenv)
@@ -94,7 +94,7 @@ fn config_init_stores_a_random_dashboard_token_and_never_prints_it() {
 #[test]
 fn sessions_list_shows_stored_sessions() {
     let home = tempfile::tempdir().unwrap();
-    let dir = home.path().join(".local/state/eclipse/sessions");
+    let dir = home.path().join(".eclipse/state/sessions");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("abc.jsonl"),
@@ -201,7 +201,7 @@ fn run_prints_streamed_reply_incrementally() {
 }
 
 fn seed_session(home: &std::path::Path, id: &str) -> std::path::PathBuf {
-    let dir = home.join(".local/state/eclipse/sessions");
+    let dir = home.join(".eclipse/state/sessions");
     std::fs::create_dir_all(&dir).unwrap();
     let lines = [
         r#"{"ts":1709210096000,"message":{"role":"user","content":"what is in a.txt?"}}"#,
@@ -394,7 +394,7 @@ fn sessions_show_labels_memory_and_delete_and_prune_remove_it() {
 #[test]
 fn sessions_prune_by_age_count_and_config_defaults() {
     let home = tempfile::tempdir().unwrap();
-    let dir = home.path().join(".local/state/eclipse/sessions");
+    let dir = home.path().join(".eclipse/state/sessions");
     std::fs::create_dir_all(&dir).unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -454,7 +454,7 @@ fn sessions_prune_by_age_count_and_config_defaults() {
 #[test]
 fn sessions_prune_needs_force_above_ten_sessions() {
     let home = tempfile::tempdir().unwrap();
-    let dir = home.path().join(".local/state/eclipse/sessions");
+    let dir = home.path().join(".eclipse/state/sessions");
     std::fs::create_dir_all(&dir).unwrap();
     for i in 0..12 {
         seed_aged_session(&dir, &format!("s{i}"), 1_000 + i);
@@ -521,7 +521,7 @@ fn repl_without_a_tty_reads_plain_lines_and_writes_no_history() {
             "help should mention {expected}: {text}"
         );
     }
-    assert!(!home.path().join(".local/state/eclipse/history").exists());
+    assert!(!home.path().join(".eclipse/state/history").exists());
 }
 
 #[test]
@@ -621,7 +621,7 @@ fn run_with_config(home: &std::path::Path, config_toml: &str, extra: &[&str]) ->
 }
 
 fn sessions_dir(home: &std::path::Path) -> std::path::PathBuf {
-    let dir = home.join(".local/state/eclipse/sessions");
+    let dir = home.join(".eclipse/state/sessions");
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -769,7 +769,7 @@ fn run_with(home: &std::path::Path, args: &[&str], base: &str) -> Output {
 
 /// `sessions.lock_wait_secs = 0` so a refusal is immediate instead of a 30s wait.
 fn config_with_lock_wait(home: &std::path::Path, secs: u64) {
-    let dir = home.join(".config/eclipse");
+    let dir = home.join(".eclipse");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("config.toml"),
@@ -800,7 +800,7 @@ fn a_session_running_in_another_process_is_refused_not_interleaved() {
         .recv_timeout(Duration::from_secs(10))
         .expect("the first run never reached the provider");
 
-    let lock = home.path().join(".local/state/eclipse/sessions/held.lock");
+    let lock = home.path().join(".eclipse/state/sessions/held.lock");
     let holder_pid = holder.id().to_string();
     let recorded = std::fs::read_to_string(&lock).unwrap_or_default();
     assert!(
@@ -868,13 +868,13 @@ fn ctrl_c_cancels_the_run_and_keeps_the_prompt() {
 }
 
 fn write_plugin(home: &std::path::Path, name: &str, manifest: &str) {
-    let dir = home.join(".config/eclipse/plugins").join(name);
+    let dir = home.join(".eclipse/plugins").join(name);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("plugin.toml"), manifest).unwrap();
 }
 
 fn write_config(home: &std::path::Path, text: &str) {
-    let dir = home.join(".config/eclipse");
+    let dir = home.join(".eclipse");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("config.toml"), text).unwrap();
 }
@@ -938,15 +938,15 @@ fn a_profile_overlays_config_and_keeps_its_own_sessions() {
         home.path(),
         "[agent]\nmax_iterations = 4\n[sessions]\nretention_keep_days = 0\n",
     );
-    let profile = home.path().join(".config/eclipse/profiles/work");
+    let profile = home.path().join(".eclipse/profiles/work");
     std::fs::create_dir_all(&profile).unwrap();
     std::fs::write(profile.join("config.toml"), "[agent]\nmax_iterations = 9\n").unwrap();
 
     // The profile's session directory is separate from the default one.
-    let state = home.path().join(".local/state/eclipse");
-    std::fs::create_dir_all(state.join("profiles/work/sessions")).unwrap();
+    let state = home.path().join(".eclipse/state");
+    std::fs::create_dir_all(profile.join("state/sessions")).unwrap();
     std::fs::write(
-        state.join("profiles/work/sessions/pw.jsonl"),
+        profile.join("state/sessions/pw.jsonl"),
         "{\"ts\":0,\"message\":{\"role\":\"user\",\"content\":\"profile-only\"}}\n",
     )
     .unwrap();
@@ -991,12 +991,10 @@ fn a_profile_overlays_config_and_keeps_its_own_sessions() {
 fn profiles_list_marks_the_current_one_and_counts_sessions() {
     let home = tempfile::tempdir().unwrap();
     write_config(home.path(), "");
-    let dir = home.path().join(".config/eclipse/profiles/lab");
+    let dir = home.path().join(".eclipse/profiles/lab");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("config.toml"), "").unwrap();
-    let state = home
-        .path()
-        .join(".local/state/eclipse/profiles/lab/sessions");
+    let state = home.path().join(".eclipse/profiles/lab/state/sessions");
     std::fs::create_dir_all(&state).unwrap();
     std::fs::write(state.join("s1.jsonl"), "").unwrap();
 
@@ -1275,7 +1273,7 @@ fn setup_turns_a_fresh_install_into_a_working_one() {
     let out = run_with_stdin(home.path(), &["setup"], &answers);
     assert!(out.status.success(), "{out:?}");
 
-    let cfg = home.path().join(".config/eclipse/config.toml");
+    let cfg = home.path().join(".eclipse/config.toml");
     let text = std::fs::read_to_string(&cfg).unwrap();
     assert!(text.contains(&format!("base_url = \"{base}\"")), "{text}");
     assert!(text.contains("model = \"big\""), "picked by number: {text}");
@@ -1287,7 +1285,7 @@ fn setup_turns_a_fresh_install_into_a_working_one() {
     // The commentary survives: this is the file the user reads.
     assert!(text.contains("# Any OpenAI-compatible chat-completions server works"));
     // The dashboard token is a secret in .env, never in the config.
-    let dotenv = home.path().join(".config/eclipse/.env");
+    let dotenv = home.path().join(".eclipse/.env");
     let secrets = std::fs::read_to_string(&dotenv).unwrap();
     assert!(secrets.contains("ECLIPSE_WEB_AUTH_TOKEN="), "{secrets}");
     assert!(!text.contains("ECLIPSE_WEB_AUTH_TOKEN="), "{text}");
@@ -1317,8 +1315,8 @@ fn setup_keeps_the_token_and_everything_it_was_not_asked_about() {
         .success());
     server.join().unwrap();
 
-    let cfg = home.path().join(".config/eclipse/config.toml");
-    let dotenv = home.path().join(".config/eclipse/.env");
+    let cfg = home.path().join(".eclipse/config.toml");
+    let dotenv = home.path().join(".eclipse/.env");
     let token = |p: &std::path::Path| {
         std::fs::read_to_string(p)
             .unwrap()
@@ -1381,7 +1379,7 @@ fn bare_eclipse_with_nothing_configured_says_what_to_do_and_does_not_hang() {
         !out_text.contains("nothing was written") || true,
         "no config may be invented"
     );
-    assert!(!home.path().join(".config/eclipse/config.toml").exists());
+    assert!(!home.path().join(".eclipse/config.toml").exists());
 }
 
 #[test]
@@ -1393,7 +1391,7 @@ fn the_first_run_question_can_set_everything_up_in_one_go() {
     let out = run_with_stdin(home.path(), &[], &answers);
     server.join().unwrap();
     assert!(out.status.success(), "{out:?}");
-    let text = std::fs::read_to_string(home.path().join(".config/eclipse/config.toml")).unwrap();
+    let text = std::fs::read_to_string(home.path().join(".eclipse/config.toml")).unwrap();
     assert!(text.contains(&format!("base_url = \"{base}\"")), "{text}");
     assert!(text.contains("model = \"only-model\""), "{text}");
     // Dashboard declined: the config must still load. The starter refers to
@@ -1421,12 +1419,14 @@ fn context_fixture() -> (tempfile::TempDir, std::path::PathBuf, std::path::PathB
     std::fs::write(repo.join("AGENT.md"), "REPO RULE: use the Makefile").unwrap();
     std::fs::write(leaf.join("AGENT.md"), "LEAF RULE: this crate is no_std").unwrap();
 
-    let cfgdir = home.path().join(".config/eclipse");
-    std::fs::create_dir_all(&cfgdir).unwrap();
-    std::fs::write(cfgdir.join("AGENT.md"), "GLOBAL RULE: answer in English").unwrap();
-    std::fs::write(cfgdir.join("USER.md"), "USER FACT: Max runs two NUCs").unwrap();
+    // The context files live in `memory/`, one folder, while the config sits at the root.
+    let cfgdir = home.path().join(".eclipse");
+    let memdir = cfgdir.join("memory");
+    std::fs::create_dir_all(&memdir).unwrap();
+    std::fs::write(memdir.join("AGENT.md"), "GLOBAL RULE: answer in English").unwrap();
+    std::fs::write(memdir.join("USER.md"), "USER FACT: Max runs two NUCs").unwrap();
     std::fs::write(
-        cfgdir.join("MEMORY.md"),
+        memdir.join("MEMORY.md"),
         "MEMORY FACT: prefers local inference",
     )
     .unwrap();
@@ -1490,7 +1490,7 @@ fn serve_capturing(content: &str) -> (String, std::thread::JoinHandle<String>) {
 #[test]
 fn every_context_file_reaches_the_model_labelled_and_in_order() {
     let (home, repo, _leaf) = context_fixture();
-    let cfg = home.path().join(".config/eclipse/config.toml");
+    let cfg = home.path().join(".eclipse/config.toml");
     let (base, server) = serve_capturing("ok");
     let text = std::fs::read_to_string(&cfg)
         .unwrap()
@@ -1534,7 +1534,7 @@ fn every_context_file_reaches_the_model_labelled_and_in_order() {
     )));
     assert!(system.contains(&format!(
         "## USER.md ({})",
-        home.path().join(".config/eclipse/USER.md").display()
+        home.path().join(".eclipse/memory/USER.md").display()
     )));
     // The storage format is not what the model reads.
     assert!(
@@ -1571,7 +1571,7 @@ fn context_show_prints_what_would_be_injected() {
 #[test]
 fn context_show_prints_the_skills_index_with_byte_counts_and_the_drop_notes() {
     let (home, _repo, _leaf) = context_fixture();
-    let skills = home.path().join(".config/eclipse/skills");
+    let skills = home.path().join(".eclipse/skills");
     for (name, desc) in [("backup", "back up the notes"), ("deploy", "ship it")] {
         std::fs::create_dir_all(skills.join(name)).unwrap();
         std::fs::write(
@@ -1604,7 +1604,7 @@ fn context_show_prints_the_skills_index_with_byte_counts_and_the_drop_notes() {
     );
     assert!(text.contains("# skill `nameless` is broken"), "{text}");
 
-    let cfg = home.path().join(".config/eclipse/config.toml");
+    let cfg = home.path().join(".eclipse/config.toml");
     let tight = format!(
         "{}\n[skills]\nindex_budget_chars = 225\n",
         std::fs::read_to_string(&cfg).unwrap()
@@ -1634,7 +1634,7 @@ fn skills_home() -> (tempfile::TempDir, std::path::PathBuf) {
             workspace.display()
         ),
     );
-    let skills = home.path().join(".config/eclipse/skills");
+    let skills = home.path().join(".eclipse/skills");
     (home, skills)
 }
 
@@ -1652,7 +1652,7 @@ fn skills_list_names_source_and_path_and_says_why_a_skill_is_broken_and_who_won(
         "---\nname: backup\ndescription: shared copy\n---\nbody\n",
     );
     write_skill(&shared, "nameless", "---\ndescription: x\n---\nbody\n");
-    let profile = home.path().join(".config/eclipse/profiles/work/skills");
+    let profile = home.path().join(".eclipse/profiles/work/skills");
     write_skill(
         &profile,
         "backup",
@@ -1771,7 +1771,7 @@ fn the_memory_tool_writes_the_profiles_memory_file() {
     server.join().unwrap();
     assert!(out.status.success(), "{out:?}");
 
-    let memory = home.path().join(".config/eclipse/MEMORY.md");
+    let memory = home.path().join(".eclipse/memory/MEMORY.md");
     let stored = std::fs::read_to_string(&memory).unwrap();
     assert!(
         stored.contains("Max prefers to be told when a command changes state"),
@@ -1797,10 +1797,11 @@ fn the_memory_tool_refuses_past_the_budget_and_says_what_is_stored() {
     let home = tempfile::tempdir().unwrap();
     let workspace = home.path().join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
-    let cfgdir = home.path().join(".config/eclipse");
-    std::fs::create_dir_all(&cfgdir).unwrap();
+    let cfgdir = home.path().join(".eclipse");
+    let memdir = cfgdir.join("memory");
+    std::fs::create_dir_all(&memdir).unwrap();
     // Two thirds of a tiny budget is already gone.
-    std::fs::write(cfgdir.join("MEMORY.md"), "a".repeat(30)).unwrap();
+    std::fs::write(memdir.join("MEMORY.md"), "a".repeat(30)).unwrap();
 
     let (base, _bodies, server) = serve_tool_then_reply(
         "memory",
@@ -1820,7 +1821,7 @@ fn the_memory_tool_refuses_past_the_budget_and_says_what_is_stored() {
     let out = run(home.path(), &["run", "remember more"]);
     server.join().unwrap();
     assert!(out.status.success(), "{out:?}");
-    let stored = std::fs::read_to_string(cfgdir.join("MEMORY.md")).unwrap();
+    let stored = std::fs::read_to_string(memdir.join("MEMORY.md")).unwrap();
     assert_eq!(stored.trim(), "a".repeat(30), "the refusal wrote nothing");
     let shown = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(shown.contains("memory is full"), "{shown}");
@@ -1829,10 +1830,11 @@ fn the_memory_tool_refuses_past_the_budget_and_says_what_is_stored() {
 #[test]
 fn memory_list_and_prune_work_on_the_profile_file() {
     let home = tempfile::tempdir().unwrap();
-    let cfgdir = home.path().join(".config/eclipse");
-    std::fs::create_dir_all(&cfgdir).unwrap();
+    let cfgdir = home.path().join(".eclipse");
+    let memdir = cfgdir.join("memory");
+    std::fs::create_dir_all(&memdir).unwrap();
     write_config(home.path(), "[user]\nmemory_budget_chars = 40\n");
-    let memory = cfgdir.join("MEMORY.md");
+    let memory = memdir.join("MEMORY.md");
     std::fs::write(
         &memory,
         "oldest entry here\n§\nmiddle entry here\n§\nnewest one\n",
@@ -1859,7 +1861,7 @@ fn memory_list_and_prune_work_on_the_profile_file() {
 #[test]
 fn a_context_file_over_the_total_budget_is_dropped_and_said_so() {
     let (home, _repo, _leaf) = context_fixture();
-    let cfg = home.path().join(".config/eclipse/config.toml");
+    let cfg = home.path().join(".eclipse/config.toml");
     let text = format!(
         "{}\n[agent]\ncontext_files_budget_chars = 60\n",
         std::fs::read_to_string(&cfg).unwrap()
@@ -2213,7 +2215,7 @@ fn a_run_with_model_sends_that_model_and_leaves_the_config_alone() {
     assert_eq!(body["model"], "chosen-for-this-run", "{body}");
 
     // The file is not the switch: `--model` is per run.
-    let after = std::fs::read_to_string(home.path().join(".config/eclipse/config.toml")).unwrap();
+    let after = std::fs::read_to_string(home.path().join(".eclipse/config.toml")).unwrap();
     assert_eq!(after, cfg, "the config must be untouched");
 }
 
@@ -2379,7 +2381,7 @@ fn scripts_home() -> (tempfile::TempDir, std::path::PathBuf) {
         home.path(),
         "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n",
     );
-    let scripts = home.path().join(".config/eclipse/scripts");
+    let scripts = home.path().join(".eclipse/scripts");
     (home, scripts)
 }
 
@@ -2606,7 +2608,7 @@ fn text_reply(content: &str) -> serde_json::Value {
 fn a_run_writes_a_script_and_a_later_run_calls_it_by_name() {
     use std::os::unix::fs::PermissionsExt;
     let home = tempfile::tempdir().unwrap();
-    let scripts = home.path().join(".config/eclipse/scripts");
+    let scripts = home.path().join(".eclipse/scripts");
     let target = scripts.join("greet.sh");
     let config = "[cli]\napproval = \"auto\"\n";
 
@@ -2964,8 +2966,7 @@ fn config_show_and_slash_status_say_where_delegate_goes_when_it_has_a_route() {
 
 /// A child session made the way `delegate` makes one, newer than everything else in the store.
 fn seed_subagent(home: &std::path::Path, id: &str, parent: &str, route: &str) {
-    let store =
-        eclipse_core::session::SessionStore::new(home.join(".local/state/eclipse/sessions"));
+    let store = eclipse_core::session::SessionStore::new(home.join(".eclipse/state/sessions"));
     store.begin_subagent(id, parent, route).unwrap();
     store
         .append(id, &eclipse_core::message::Message::user("CHILD-JOB"))

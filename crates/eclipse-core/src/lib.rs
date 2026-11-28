@@ -12,6 +12,7 @@ pub mod http;
 pub mod interpolate;
 pub mod memory;
 pub mod message;
+pub mod migrate;
 pub mod netguard;
 pub mod plugins;
 pub mod provider;

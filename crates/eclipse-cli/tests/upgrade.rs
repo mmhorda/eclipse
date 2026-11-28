@@ -105,7 +105,7 @@ impl Install {
     }
 
     fn marker_path(&self) -> PathBuf {
-        self.home.join(".local/state/eclipse/install.json")
+        self.home.join(".eclipse/state/install.json")
     }
 
     fn write_marker(&self, channel: &str, commit: Option<&str>) {
@@ -149,7 +149,7 @@ fn upgrade_without_a_marker_is_refused_naming_the_path_it_looked_for() {
     let out = eclipse(home.path(), &["upgrade"]);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     let err = text(&out.stderr);
-    let looked = home.path().join(".local/state/eclipse/install.json");
+    let looked = home.path().join(".eclipse/state/install.json");
     assert!(err.contains(looked.to_str().unwrap()), "{err}");
     assert!(err.contains("install.sh"), "{err}");
     assert!(err.contains("--prefix"), "{err}");
@@ -292,8 +292,8 @@ fn dry_run_prints_every_command_and_changes_nothing() {
 #[test]
 fn an_upgrade_pulls_reinstalls_and_leaves_the_config_and_sessions_alone() {
     let i = Install::new();
-    let config = i.home.join(".config/eclipse/config.toml");
-    let session = i.home.join(".local/state/eclipse/sessions/s1.jsonl");
+    let config = i.home.join(".eclipse/config.toml");
+    let session = i.home.join(".eclipse/state/sessions/s1.jsonl");
     std::fs::create_dir_all(config.parent().unwrap()).unwrap();
     std::fs::create_dir_all(session.parent().unwrap()).unwrap();
     std::fs::write(&config, "model = \"mine\"\n").unwrap();
@@ -389,8 +389,10 @@ impl Script {
             .unwrap()
     }
 
+    /// The marker lives inside the root, and this test installs into its own `--prefix`, so that
+    /// is where to look — the same rule the installer follows.
     fn marker(&self) -> serde_json::Value {
-        let path = self.home.join(".local/state/eclipse/install.json");
+        let path = self.prefix.join("state/install.json");
         serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
     }
 }
@@ -424,7 +426,7 @@ fn install_sh_records_the_commit_of_the_checkout_and_uninstall_removes_the_marke
 
     let out = s.install(&["--uninstall"]);
     assert!(out.status.success(), "{out:?}");
-    assert!(!s.home.join(".local/state/eclipse/install.json").exists());
+    assert!(!s.home.join(".eclipse/state/install.json").exists());
     assert!(!s.prefix.join("bin/eclipse").exists());
 }
 
@@ -580,6 +582,6 @@ fn config_show_prints_the_update_section_and_config_init_writes_it() {
     assert!(shown.contains("[update]"), "{shown}");
     assert!(shown.contains("check = \"daily\""), "{shown}");
     assert!(eclipse(home.path(), &["config", "init"]).status.success());
-    let written = std::fs::read_to_string(home.path().join(".config/eclipse/config.toml")).unwrap();
+    let written = std::fs::read_to_string(home.path().join(".eclipse/config.toml")).unwrap();
     assert!(written.contains("[update]"), "{written}");
 }
