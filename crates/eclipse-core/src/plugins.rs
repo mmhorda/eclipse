@@ -491,7 +491,7 @@ fn read_manifest(dir: &Path, dir_name: &str) -> Result<Plugin, String> {
 }
 
 /// Environment a plugin process gets: never the agent's whole environment (which can hold
-/// the API key), only these, plus the `RUST_AGENT_*` context and any name the manifest
+/// the API key), only these, plus the `ECLIPSE_*` context and any name the manifest
 /// lists.
 const INHERITED_ENV: [&str; 4] = ["PATH", "HOME", "LANG", "TZ"];
 
@@ -538,11 +538,11 @@ async fn run_command(
             cmd.env(key, v);
         }
     }
-    cmd.env("RUST_AGENT_PLUGIN_DIR", ctx.plugin_dir)
-        .env("RUST_AGENT_WORKSPACE", ctx.workspace)
-        .env("RUST_AGENT_ARGS", stdin_json.to_string());
+    cmd.env("ECLIPSE_PLUGIN_DIR", ctx.plugin_dir)
+        .env("ECLIPSE_WORKSPACE", ctx.workspace)
+        .env("ECLIPSE_ARGS", stdin_json.to_string());
     if let Some(tool) = stdin_json.get("tool").and_then(|t| t.as_str()) {
-        cmd.env("RUST_AGENT_TOOL", tool);
+        cmd.env("ECLIPSE_TOOL", tool);
     }
     #[cfg(unix)]
     cmd.process_group(0);
@@ -781,7 +781,7 @@ impl Hooks {
 }
 
 /// Every directory that has a manifest, whether or not it is enabled, in search order. Used
-/// by `rust-agent plugins list` so a plugin you forgot to enable is still visible.
+/// by `eclipse plugins list` so a plugin you forgot to enable is still visible.
 pub fn discover_all(dirs: &[PathBuf]) -> Vec<(String, PathBuf)> {
     let mut out: Vec<(String, PathBuf)> = Vec::new();
     for dir in dirs {
@@ -822,7 +822,7 @@ mod tests {
             &format!(
                 "name = \"{name}\"\nversion = \"0.1.0\"\ndescription = \"test\"\n\
                  [[tool]]\nname = \"greet\"\ndescription = \"Say hello\"\n\
-                 command = [\"sh\", \"-c\", \"echo hello $RUST_AGENT_ARGS\"]\n\
+                 command = [\"sh\", \"-c\", \"echo hello $ECLIPSE_ARGS\"]\n\
                  policy = \"allow\"\n"
             ),
         );

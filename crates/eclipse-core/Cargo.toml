@@ -1,6 +1,6 @@
 [package]
-name = "agent-core"
-description = "Core library for rust-agent: providers, tools, sessions, config, runtime"
+name = "eclipse-core"
+description = "Core library for eclipse: providers, tools, sessions, config, runtime"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

@@ -2,30 +2,26 @@ mod markdown;
 mod repl;
 mod ui;
 
-use agent_core::cancel::Cancel;
-use agent_core::config::{self, process_env, Config};
-use agent_core::message::Role;
-use agent_core::plugins;
-use agent_core::runtime::{Agent, AgentEvent};
-use agent_core::session::{now_ms, AutoPrune, ExportFormat, SessionStore, PRUNE_CONFIRM_ABOVE};
-use agent_core::tools::{AllowAll, Approver, ToolRegistry};
-use agent_core::Error;
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use clap::{Parser, Subcommand};
+use eclipse_core::cancel::Cancel;
+use eclipse_core::config::{self, process_env, Config};
+use eclipse_core::message::Role;
+use eclipse_core::plugins;
+use eclipse_core::runtime::{Agent, AgentEvent};
+use eclipse_core::session::{now_ms, AutoPrune, ExportFormat, SessionStore, PRUNE_CONFIRM_ABOVE};
+use eclipse_core::tools::{AllowAll, Approver, ToolRegistry};
+use eclipse_core::Error;
 use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
 use ui::{format_utc, sanitize, EventPrinter, Style};
 
 #[derive(Parser)]
-#[command(
-    name = "rust-agent",
-    version,
-    about = "Self-hosted personal AI assistant"
-)]
+#[command(name = "eclipse", version, about = "Self-hosted personal AI assistant")]
 struct Cli {
-    /// Path to config file (default: $XDG_CONFIG_HOME/rust-agent/config.toml)
-    #[arg(long, global = true, env = "RUST_AGENT_CONFIG")]
+    /// Path to config file (default: $XDG_CONFIG_HOME/eclipse/config.toml)
+    #[arg(long, global = true, env = "ECLIPSE_CONFIG")]
     config: Option<PathBuf>,
     /// Resume this session in the interactive REPL
     #[arg(long, short = 's')]
@@ -34,8 +30,8 @@ struct Cli {
     #[arg(long, short = 'y', global = true)]
     yes: bool,
     /// Use a profile: its config overlay, its own sessions, its own plugins
-    /// (default: `default`, or $RUST_AGENT_PROFILE)
-    #[arg(long, global = true, env = "RUST_AGENT_PROFILE")]
+    /// (default: `default`, or $ECLIPSE_PROFILE)
+    #[arg(long, global = true, env = "ECLIPSE_PROFILE")]
     profile: Option<String>,
     #[command(subcommand)]
     command: Option<Cmd>,
@@ -311,7 +307,7 @@ async fn repl(
     let out = Style::for_stdout();
     eprintln!(
         "{} {}",
-        out.bold("rust-agent"),
+        out.bold("eclipse"),
         out.dim("— /help for commands, /exit to quit")
     );
     let mut reader = repl::LineReader::detect(repl::history_path(history));
@@ -378,7 +374,7 @@ fn load_config(cli: &Cli) -> Result<Config> {
 }
 
 /// A plugin that failed to load is a warning on stderr, never a reason to stop: the agent
-/// keeps working without it, and `rust-agent plugins list` shows what happened.
+/// keeps working without it, and `eclipse plugins list` shows what happened.
 fn warn_about_plugins(agent: &Agent) {
     let style = Style::for_stderr();
     for problem in &agent.plugins().problems {
@@ -519,7 +515,7 @@ fn print_profiles(cfg: &Config, style: &Style) {
         );
     }
     println!(
-        "{} the profile is chosen with --profile or RUST_AGENT_PROFILE; `default` uses the \
+        "{} the profile is chosen with --profile or ECLIPSE_PROFILE; `default` uses the \
          plain state directory",
         style.dim("note:")
     );
@@ -756,7 +752,7 @@ mod tests {
 
     #[test]
     fn parses_run_and_global_flags() {
-        let cli = Cli::try_parse_from(["rust-agent", "run", "hello", "world", "-y"]).unwrap();
+        let cli = Cli::try_parse_from(["eclipse", "run", "hello", "world", "-y"]).unwrap();
         assert!(cli.yes);
         assert!(
             matches!(cli.command, Some(Cmd::Run { prompt, .. }) if prompt == ["hello", "world"])

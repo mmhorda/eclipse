@@ -1,31 +1,32 @@
-# rust-agent user guide
+# eclipse user guide
 
-This guide is for the person who runs rust-agent on their own machine. For how it is
+This guide is for the person who runs eclipse on their own machine. For how it is
 built and what each safety mechanism does and does not do, see
 [TECHNICAL.md](TECHNICAL.md). Everything below was checked against the source of this
 repository; where something is approximate or missing, it says so.
 
-- [What rust-agent is (and is not)](#what-rust-agent-is-and-is-not)
+- [What eclipse is (and is not)](#what-eclipse-is-and-is-not)
+- [Installing](#installing)
 - [Prerequisites and building](#prerequisites-and-building)
 - [Quickstart](#quickstart)
 - [Configuration](#configuration)
-- [`rust-agent run`](#rust-agent-run)
+- [`eclipse run`](#eclipse-run)
 - [The REPL](#the-repl)
 - [Tools and approvals](#tools-and-approvals)
 - [Sessions](#sessions)
 - [Context trimming and per-session memory](#context-trimming-and-per-session-memory)
 - [Plugins](#plugins)
 - [Profiles](#profiles)
-- [The web dashboard (`rust-agent-web`)](#the-web-dashboard-rust-agent-web)
+- [The web dashboard (`eclipse-web`)](#the-web-dashboard-eclipse-web)
 - [Honest caveats](#honest-caveats)
 - [Honest state of the project](#honest-state-of-the-project)
 
-## What rust-agent is (and is not)
+## What eclipse is (and is not)
 
 **It is** a small, self-hosted AI assistant for one person on one machine:
 
-- a library (`agent-core`) plus two front-ends: the `rust-agent` command line
-  (single-shot `run` and an interactive REPL) and the `rust-agent-web` local dashboard;
+- a library (`eclipse-core`) plus two front-ends: the `eclipse` command line
+  (single-shot `run` and an interactive REPL) and the `eclipse-web` local dashboard;
 - a client for **any OpenAI-compatible `/chat/completions` endpoint that you
   configure**: a local server or a hosted one. Nothing is baked in: there is no default
   endpoint, model or key;
@@ -47,6 +48,36 @@ repository; where something is approximate or missing, it says so.
 - published. Nothing is on crates.io and no release binaries are built: you build it
   yourself.
 
+## Installing
+
+`install.sh` builds the release binaries and puts them where your shell will find them,
+without needing root and without touching a config that already exists.
+
+```sh
+./install.sh                       # into ~/.local/bin (or $ECLIPSE_PREFIX/bin)
+./install.sh --prefix /usr/local   # somewhere else, if you can write there
+./install.sh --dry-run             # print every step, change nothing
+./install.sh --debug               # install the debug build instead of release
+./install.sh --no-build            # install whatever is already in target/
+```
+
+Then the config: a first install writes a starter `config.toml` under
+`$XDG_CONFIG_HOME/eclipse` (default `~/.config/eclipse`) with a generated dashboard token.
+It never overwrites an existing one — if you want a fresh starter file, move the old one
+aside first.
+
+To remove it:
+
+```sh
+./install.sh --uninstall           # remove the two binaries, keep config and sessions
+./install.sh --uninstall --purge   # also delete the config and state directories, asking first
+```
+
+`--purge` prints the size of each directory before it asks; `--force` skips the question, so
+it can be scripted. Paths it manages:
+`<prefix>/bin/eclipse`, `<prefix>/bin/eclipse-web`, `$XDG_CONFIG_HOME/eclipse`,
+`$XDG_STATE_HOME/eclipse`.
+
 ## Prerequisites and building
 
 - A Rust toolchain with `cargo`. The workspace declares `rust-version = 1.75` and
@@ -64,24 +95,24 @@ cargo build --workspace            # debug build
 cargo build --workspace --release  # optional optimised build
 ```
 
-The binaries are `target/<profile>/rust-agent` and `target/<profile>/rust-agent-web`.
+The binaries are `target/<profile>/eclipse` and `target/<profile>/eclipse-web`.
 Put them on your `PATH` or call them by path; the examples below use the bare names.
 
 ## Quickstart
 
 ```sh
 # 1. Create a starter config (mode 0600) and print where it went
-rust-agent config init
-rust-agent config path
+eclipse config init
+eclipse config path
 
 # 2. Edit the file: set provider.base_url and provider.model (see below)
-$EDITOR "$(rust-agent config path)"
+$EDITOR "$(eclipse config path)"
 
 # 3. Check what will actually be used (secrets are redacted)
-rust-agent config show
+eclipse config show
 
 # 4. Ask something
-rust-agent run "Summarise the files in this directory"
+eclipse run "Summarise the files in this directory"
 ```
 
 `config init` writes the starter file, prints `wrote <path>` and a reminder to set
@@ -100,14 +131,14 @@ model = "my-model"
 api_key_env = "MY_PROVIDER_KEY"   # name of an environment variable, not the key itself
 ```
 
-and then `export MY_PROVIDER_KEY=...` in the shell you run `rust-agent` from. The
+and then `export MY_PROVIDER_KEY=...` in the shell you run `eclipse` from. The
 request goes to `<base_url>/chat/completions` (a trailing `/` on `base_url` is
 trimmed). A bearer `Authorization` header is sent only if a key is set; a local server
 that needs none works without one.
 
 If `base_url` or `model` is missing, commands that talk to the model fail with
-`provider.base_url is not set (config file or RUST_AGENT_BASE_URL); run
-`rust-agent config init``. Session-management commands (`sessions ...`) and
+`provider.base_url is not set (config file or ECLIPSE_BASE_URL); run
+`eclipse config init``. Session-management commands (`sessions ...`) and
 `config ...` do not need a provider.
 
 ## Configuration
@@ -116,15 +147,15 @@ If `base_url` or `model` is missing, commands that talk to the model fail with
 
 | What | Default path | Overridden by |
 |------|--------------|---------------|
-| Config file | `$XDG_CONFIG_HOME/rust-agent/config.toml`, else `~/.config/rust-agent/config.toml` | `--config <path>` or `RUST_AGENT_CONFIG` |
-| State directory | `$XDG_STATE_HOME/rust-agent`, else `~/.local/state/rust-agent` | `XDG_STATE_HOME` |
+| Config file | `$XDG_CONFIG_HOME/eclipse/config.toml`, else `~/.config/eclipse/config.toml` | `--config <path>` or `ECLIPSE_CONFIG` |
+| State directory | `$XDG_STATE_HOME/eclipse`, else `~/.local/state/eclipse` | `XDG_STATE_HOME` |
 | Sessions | `<state>/sessions/` | `sessions.dir` in the config (`~` is expanded) |
 | REPL history | `<state>/history` | – |
 | Tool workspace | the current directory | `tools.workspace_root` |
 
-`rust-agent config path` prints the config path that will be read (explicit
-`--config`/`RUST_AGENT_CONFIG` first, else the XDG default). If you pass an explicit
-path (`--config` or `RUST_AGENT_CONFIG`), the file must exist; if you rely on the
+`eclipse config path` prints the config path that will be read (explicit
+`--config`/`ECLIPSE_CONFIG` first, else the XDG default). If you pass an explicit
+path (`--config` or `ECLIPSE_CONFIG`), the file must exist; if you rely on the
 default path and the file is absent, the built-in defaults are used.
 
 ### Precedence
@@ -133,11 +164,11 @@ Built-in defaults < config file < environment variables.
 
 | Environment variable | Effect |
 |----------------------|--------|
-| `RUST_AGENT_BASE_URL` | overrides `provider.base_url` |
-| `RUST_AGENT_MODEL` | overrides `provider.model` |
-| `RUST_AGENT_API_KEY` | the API key; wins over everything else |
-| *(the variable named by `provider.api_key_env`)* | used only if `RUST_AGENT_API_KEY` is unset; wins over a literal `provider.api_key` in the file |
-| `RUST_AGENT_CONFIG` | config file path (same as `--config`) |
+| `ECLIPSE_BASE_URL` | overrides `provider.base_url` |
+| `ECLIPSE_MODEL` | overrides `provider.model` |
+| `ECLIPSE_API_KEY` | the API key; wins over everything else |
+| *(the variable named by `provider.api_key_env`)* | used only if `ECLIPSE_API_KEY` is unset; wins over a literal `provider.api_key` in the file |
+| `ECLIPSE_CONFIG` | config file path (same as `--config`) |
 | `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `HOME` | base directories |
 | `NO_COLOR` | disables colour and markdown rendering in the CLI |
 
@@ -147,7 +178,7 @@ config; `config show` always prints `api_key` and `auth_token` as `"<redacted>"`
 
 ### Keys and defaults
 
-`rust-agent config show` prints the effective configuration as TOML (unset optional
+`eclipse config show` prints the effective configuration as TOML (unset optional
 fields such as `workspace_root`, `sessions.dir`, `temperature`, `api_key` and
 `api_key_env` are simply omitted). The keys and their built-in defaults:
 
@@ -204,13 +235,13 @@ Under `[provider]` there are also `profile` (wire dialect: `openai` or `llamacpp
 Unknown values for a policy (anything other than `deny`/`ask`/`allow`) are rejected
 when the config loads.
 
-## `rust-agent run`
+## `eclipse run`
 
 ```sh
-rust-agent run "explain what main.rs does"
-rust-agent run explain what main.rs does     # words are joined with spaces
-echo "long prompt..." | rust-agent run -     # a single "-" reads the prompt from stdin
-rust-agent -y run "list the TODOs in src/" # -y approves every ask-tool (see below)
+eclipse run "explain what main.rs does"
+eclipse run explain what main.rs does     # words are joined with spaces
+echo "long prompt..." | eclipse run -     # a single "-" reads the prompt from stdin
+eclipse -y run "list the TODOs in src/" # -y approves every ask-tool (see below)
 ```
 
 - An empty or whitespace-only prompt fails with `error: empty prompt`.
@@ -224,7 +255,7 @@ rust-agent -y run "list the TODOs in src/" # -y approves every ask-tool (see bel
   (`provider.stream = true`). With `stream = false` the reply is printed when complete.
 - Output routing: the assistant's text goes to **stdout**. Everything else (tool calls
   as `→ name({...})`, indented tool results, context-trim notices, approval prompts,
-  warnings) goes to **stderr**, so `rust-agent run ... > answer.md` captures only the
+  warnings) goes to **stderr**, so `eclipse run ... > answer.md` captures only the
   answer. Tool arguments and results shown on stderr are clipped to 100 characters
   for display (the model still sees the full, `max_output_bytes`-capped result), and
   control characters are escaped.
@@ -245,22 +276,22 @@ rust-agent -y run "list the TODOs in src/" # -y approves every ask-tool (see bel
 Each `run` is a new session unless you name one:
 
 ```sh
-rust-agent run -s notes "remember that I prefer tabs"
-rust-agent run -s notes "what do I prefer?"      # same session: it sees the history
+eclipse run -s notes "remember that I prefer tabs"
+eclipse run -s notes "what do I prefer?"      # same session: it sees the history
 ```
 
 `-s <id>` creates the session if it does not exist and resumes it if it does. IDs are
 1–64 characters of `[A-Za-z0-9_-]`; anything else is rejected with `session error:
 invalid session id`. `run` does **not** print the id of an auto-created session; find
-it afterwards with `rust-agent sessions list`, or pick your own id with `-s` up front.
+it afterwards with `eclipse sessions list`, or pick your own id with `-s` up front.
 
 ## The REPL
 
-Run `rust-agent` with no subcommand (optionally `rust-agent -s <id>` to resume or name
+Run `eclipse` with no subcommand (optionally `eclipse -s <id>` to resume or name
 the session):
 
 ```text
-rust-agent — /help for commands, /exit to quit
+eclipse — /help for commands, /exit to quit
 you> ...
 ```
 
@@ -275,7 +306,7 @@ Any other `/word` prints `unknown command; try /help`. Blank lines are ignored.
 
 - **On a terminal** (stdin *and* stdout are TTYs) the REPL uses `rustyline`: line
   editing, and persistent history in `<state>/history` (default
-  `~/.local/state/rust-agent/history`, mode `0600`, at most the last 1000 entries,
+  `~/.local/state/eclipse/history`, mode `0600`, at most the last 1000 entries,
   consecutive duplicates collapsed, each line saved as soon as you enter it, slash
   commands included). Ctrl-C clears the current line; Ctrl-D exits. A history file
   that cannot be read or written only produces a warning.
@@ -322,14 +353,14 @@ A session is a transcript on disk. The `sessions` subcommands work on the sessio
 directory directly and do not need a provider configured.
 
 ```sh
-rust-agent sessions list                       # newest first
-rust-agent sessions show <id>                  # print the transcript
-rust-agent sessions rename <id> "My title"     # shown by list and the dashboard
-rust-agent sessions delete <id>                # transcript + title + memory + lock file
-rust-agent sessions export <id> out.json       # --format json (default) | markdown
-rust-agent sessions export <id> --format markdown --force out.md
-rust-agent sessions prune --keep-days 30
-rust-agent sessions prune --keep-count 20 --force
+eclipse sessions list                       # newest first
+eclipse sessions show <id>                  # print the transcript
+eclipse sessions rename <id> "My title"     # shown by list and the dashboard
+eclipse sessions delete <id>                # transcript + title + memory + lock file
+eclipse sessions export <id> out.json       # --format json (default) | markdown
+eclipse sessions export <id> --format markdown --force out.md
+eclipse sessions prune --keep-days 30
+eclipse sessions prune --keep-count 20 --force
 ```
 
 - **list** prints `id  <UTC time of last message>  <n> msgs  <label>`; the label is
@@ -348,7 +379,7 @@ rust-agent sessions prune --keep-count 20 --force
 - **export** writes the full transcript (turns and tool calls and results) to the path
   you give, created with mode `0600` because it may contain file contents and command
   output. It refuses to overwrite an existing file unless you pass `--force`. The JSON
-  form is `{"format":"rust-agent-session/1","id","title","messages":[{ts,message}]}`;
+  form is `{"format":"eclipse-session/1","id","title","messages":[{ts,message}]}`;
   the Markdown form has one section per turn. The system prompt is not stored in the
   session, so it is not exported, and the memory sidecar is not exported either.
 - **prune** deletes sessions older than `--keep-days N` **or** beyond the newest
@@ -369,7 +400,7 @@ retention_keep_count = 100
 auto_prune = true
 ```
 
-With `auto_prune = true` (default `false`), `rust-agent run` and the REPL prune at
+With `auto_prune = true` (default `false`), `eclipse run` and the REPL prune at
 startup using the same limits, with two safeguards: the session named by `-s` is
 **never** deleted, and if more than 10 sessions match, **nothing** is deleted and a
 message on stderr tells you to review with `sessions list` and run `sessions prune
@@ -414,7 +445,7 @@ prompt are always kept, and the transcript on disk is never changed. The model i
 in its system prompt, that earlier conversation is missing.
 
 When `provider.context_summarize = true` (the default, effective only with a non-zero
-budget), rust-agent first asks the model for a short summary of the dropped turns. That
+budget), eclipse first asks the model for a short summary of the dropped turns. That
 costs **one extra, non-streamed provider request per run**, made at most once per run;
 if it fails or comes back empty the run continues with the plain "trimmed" note and
 you see the reason on stderr. The summary is explicitly labelled to the model as
@@ -450,7 +481,7 @@ Nothing loads unless the plugin's directory name is listed:
 enabled = ["git-tools", "shell-guard"]
 ```
 
-`rust-agent plugins list` shows what is installed, what is enabled, which tools each one
+`eclipse plugins list` shows what is installed, what is enabled, which tools each one
 offers, and — crucially — **why one failed to load**. A broken plugin never stops the
 agent; it prints a `plugin:` warning and is skipped. Copy-ready examples ship in
 `examples/plugins/`.
@@ -504,8 +535,8 @@ ignored.
   `{"tool": "...", "arguments": {...}, "plugin": "...", "workspace": "/abs/path"}`.
   The model's arguments are passed through as it wrote them.
 - **environment**: a fixed minimum (`PATH`, `HOME`, `LANG`, `TZ`), plus the names in the
-  tool's `env`, plus `RUST_AGENT_TOOL`, `RUST_AGENT_ARGS` (the same JSON as stdin),
-  `RUST_AGENT_WORKSPACE` and `RUST_AGENT_PLUGIN_DIR`. **The rest of the agent's environment
+  tool's `env`, plus `ECLIPSE_TOOL`, `ECLIPSE_ARGS` (the same JSON as stdin),
+  `ECLIPSE_WORKSPACE` and `ECLIPSE_PLUGIN_DIR`. **The rest of the agent's environment
   is not passed**, so an API key in your shell is not exposed to plugin code by accident.
 - **stdout** becomes the tool result (capped by `tools.max_output_bytes`); a non-zero exit
   is a tool error that carries stdout *and* stderr back to the model.
@@ -538,10 +569,10 @@ A profile is a second (third, …) self-contained setup: its own config overlay,
 sessions, its own REPL history, its own plugins.
 
 ```sh
-rust-agent --profile work run "summarise the standup"
-rust-agent --profile work            # REPL with that profile's sessions
-RUST_AGENT_PROFILE=work rust-agent   # same thing from the environment
-rust-agent profiles list             # what exists, which is current, session counts
+eclipse --profile work run "summarise the standup"
+eclipse --profile work            # REPL with that profile's sessions
+ECLIPSE_PROFILE=work eclipse   # same thing from the environment
+eclipse profiles list             # what exists, which is current, session counts
 ```
 
 ```
@@ -565,7 +596,7 @@ model = "qwen3-coder"
 
 Rules worth knowing:
 
-- `--profile` beats `RUST_AGENT_PROFILE`; both beat nothing.
+- `--profile` beats `ECLIPSE_PROFILE`; both beat nothing.
 - The profile named `default` is the default profile: it may have an overlay and plugins of
   its own, but its state lives in the plain state directory, so an existing install keeps
   working untouched.
@@ -574,27 +605,27 @@ Rules worth knowing:
 - The dashboard takes `--profile` too, and a profile with its own `web.auth_token` is a
   separate login.
 
-## The web dashboard (`rust-agent-web`)
+## The web dashboard (`eclipse-web`)
 
-`rust-agent-web` serves a single-page dashboard (server-rendered page, vanilla
+`eclipse-web` serves a single-page dashboard (server-rendered page, vanilla
 JavaScript, no external assets) for chatting with the same agent and viewing stored
 sessions.
 
 ```sh
-rust-agent config init                  # once; generates web.auth_token
-rust-agent-web                          # http://127.0.0.1:8787
-rust-agent-web --port 9000              # --host / --port override [web] host / port
-rust-agent-web --config /path/to/config.toml
+eclipse config init                  # once; generates web.auth_token
+eclipse-web                          # http://127.0.0.1:8787
+eclipse-web --port 9000              # --host / --port override [web] host / port
+eclipse-web --config /path/to/config.toml
 ```
 
-On start it prints `rust-agent dashboard on http://127.0.0.1:8787 (sign in with
+On start it prints `eclipse dashboard on http://127.0.0.1:8787 (sign in with
 web.auth_token from your config)`; open that address in a browser on the same machine.
 Ctrl-C shuts it down gracefully.
 
 ### Startup rules
 
 - **Auth token required.** It refuses to start unless `web.auth_token` is set and at
-  least 16 characters long (after trimming). `rust-agent config init` generates a
+  least 16 characters long (after trimming). `eclipse config init` generates a
   random 256-bit (64 hex characters) token. Nothing prints the token; read it from the
   config file (`config show` redacts it).
 - **Loopback only.** `--host`/`web.host` must be `localhost` or a loopback IP
@@ -608,7 +639,7 @@ Ctrl-C shuts it down gracefully.
 
 Open the dashboard; without a login you see a form asking for the token. Submitting the
 right token (compared in constant time) sets a cookie
-`rust_agent_session=<random id>; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200` and
+`eclipse_session=<random id>; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200` and
 redirects to `/`; a wrong token returns the form with HTTP 401. `POST /logout` clears it.
 
 - The cookie is an opaque random id, not the token. Logins are kept **in memory** for
@@ -714,7 +745,7 @@ redirects to `/`; a wrong token returns the form with HTTP 401. `POST /logout` c
 
 ## Honest state of the project
 
-rust-agent is **early / alpha**: the core loop, the CLI and the local dashboard work
+eclipse is **early / alpha**: the core loop, the CLI and the local dashboard work
 end to end and are covered by the tests described in
 [TECHNICAL.md](TECHNICAL.md#test-coverage-map), but many things are deliberately not
 there yet (multi-channel gateways, non-OpenAI providers, extension/MCP support, real

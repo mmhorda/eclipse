@@ -1709,7 +1709,7 @@ mod tests {
     fn from_config_loads_only_enabled_plugins_and_reports_broken_ones() {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
-        let plugins = home.join(".config/rust-agent/plugins");
+        let plugins = home.join(".config/eclipse/plugins");
         for name in ["good", "broken", "unlisted"] {
             std::fs::create_dir_all(plugins.join(name)).unwrap();
         }
@@ -1728,9 +1728,9 @@ mod tests {
             "name = \"unlisted\"\n",
         )
         .unwrap();
-        std::fs::create_dir_all(home.join(".config/rust-agent")).unwrap();
+        std::fs::create_dir_all(home.join(".config/eclipse")).unwrap();
         std::fs::write(
-            home.join(".config/rust-agent/config.toml"),
+            home.join(".config/eclipse/config.toml"),
             "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\
              [tools]\nworkspace_root = \".\"\n\
              [plugins]\nenabled = [\"good\", \"broken\"]\n",
@@ -1738,7 +1738,7 @@ mod tests {
         .unwrap();
         let env: Vec<(String, String)> = vec![
             ("HOME".into(), home.display().to_string()),
-            ("RUST_AGENT_PROFILE".into(), String::new()),
+            ("ECLIPSE_PROFILE".into(), String::new()),
         ];
         let env_fn = |k: &str| {
             env.iter()

@@ -1,9 +1,5 @@
 //! HTTP routes for the local dashboard.
 
-use agent_core::cancel::Cancel;
-use agent_core::message::Message;
-use agent_core::runtime::{Agent, AgentEvent};
-use agent_core::tools::Approver;
 use async_trait::async_trait;
 use axum::extract::{Path, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -12,6 +8,10 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Form, Json, Router};
+use eclipse_core::cancel::Cancel;
+use eclipse_core::message::Message;
+use eclipse_core::runtime::{Agent, AgentEvent};
+use eclipse_core::tools::Approver;
 use futures_util::stream::{self, Stream};
 use futures_util::StreamExt;
 use serde::Deserialize;
@@ -26,7 +26,7 @@ use tokio::sync::{mpsc, oneshot, Semaphore};
 const INDEX_HTML: &str = include_str!("index.html");
 const LOGIN_HTML: &str = include_str!("login.html");
 
-const SESSION_COOKIE: &str = "rust_agent_session";
+const SESSION_COOKIE: &str = "eclipse_session";
 
 /// How long a login lasts, and how many logins are remembered at once.
 const LOGIN_TTL: Duration = Duration::from_secs(12 * 60 * 60);
@@ -134,7 +134,7 @@ struct WebApprover {
 #[async_trait]
 impl Approver for WebApprover {
     async fn approve(&self, tool: &str, summary: &str) -> bool {
-        let Ok(id) = agent_core::token::random_hex(16) else {
+        let Ok(id) = eclipse_core::token::random_hex(16) else {
             return false;
         };
         let (decide, answer) = oneshot::channel();
@@ -185,7 +185,7 @@ impl Logins {
     }
 
     fn create(&self) -> Option<String> {
-        let id = agent_core::token::random_hex(32).ok()?;
+        let id = eclipse_core::token::random_hex(32).ok()?;
         let now = Instant::now();
         let mut map = self.lock();
         map.retain(|_, expires| *expires > now);
@@ -220,7 +220,7 @@ impl Logins {
 pub struct AppState {
     /// `None` when the provider is not configured; the dashboard still starts.
     pub agent: Option<Arc<Agent>>,
-    pub store: agent_core::session::SessionStore,
+    pub store: eclipse_core::session::SessionStore,
     pub model: String,
     pub config_error: Option<String>,
     chat_slots: Arc<Semaphore>,
@@ -236,7 +236,7 @@ pub struct AppState {
 impl AppState {
     pub fn new(
         agent: Option<Arc<Agent>>,
-        store: agent_core::session::SessionStore,
+        store: eclipse_core::session::SessionStore,
         model: String,
         config_error: Option<String>,
         auth_token: String,
@@ -354,7 +354,7 @@ struct LoginForm {
 /// `POST /login` (form field `token`): on success sets the session cookie and redirects
 /// to `/`; otherwise 401 with the form again.
 async fn login(State(st): State<Shared>, Form(form): Form<LoginForm>) -> Response {
-    if !agent_core::token::constant_time_eq(form.token.trim(), &st.auth_token) {
+    if !eclipse_core::token::constant_time_eq(form.token.trim(), &st.auth_token) {
         return (StatusCode::UNAUTHORIZED, login_html("Wrong token.")).into_response();
     }
     match st.logins.create() {
@@ -486,7 +486,7 @@ async fn list_sessions(State(st): State<Shared>) -> Response {
 }
 
 async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Response {
-    if agent_core::session::validate_id(&id).is_err() {
+    if eclipse_core::session::validate_id(&id).is_err() {
         return error(StatusCode::BAD_REQUEST, "invalid session id").into_response();
     }
     if !st.store.exists(&id) {
@@ -601,7 +601,7 @@ async fn chat(
     }
     let session_id = match req.session_id.filter(|s| !s.is_empty()) {
         Some(id) => {
-            agent_core::session::validate_id(&id)
+            eclipse_core::session::validate_id(&id)
                 .map_err(|e| error(StatusCode::BAD_REQUEST, e.to_string()))?;
             id
         }
@@ -620,7 +620,7 @@ async fn chat(
     let run = st.approvals.next_run.fetch_add(1, Ordering::Relaxed);
     // The browser gets this id in the first SSE event and stops the run with
     // `POST /api/runs/<run_id>/cancel`.
-    let run_id = agent_core::token::random_hex(16)
+    let run_id = eclipse_core::token::random_hex(16)
         .map_err(|e| error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let cancel = Cancel::new();
     st.cancels
@@ -650,7 +650,7 @@ async fn chat(
             .await
         {
             Ok(_) => {}
-            Err(agent_core::Error::Cancelled) => {
+            Err(eclipse_core::Error::Cancelled) => {
                 let _ = tx.send(Out::Cancelled);
             }
             Err(e) => {
@@ -696,10 +696,10 @@ async fn chat(
                 memory,
             }) => {
                 let (memory, memory_error) = match memory {
-                    agent_core::MemoryStatus::NotUsed => ("not_used", None),
-                    agent_core::MemoryStatus::Reused => ("reused", None),
-                    agent_core::MemoryStatus::Saved => ("saved", None),
-                    agent_core::MemoryStatus::SaveFailed(e) => ("save_failed", Some(e)),
+                    eclipse_core::MemoryStatus::NotUsed => ("not_used", None),
+                    eclipse_core::MemoryStatus::Reused => ("reused", None),
+                    eclipse_core::MemoryStatus::Saved => ("saved", None),
+                    eclipse_core::MemoryStatus::SaveFailed(e) => ("save_failed", Some(e)),
                 };
                 sse(
                     "context_trimmed",
@@ -738,13 +738,13 @@ async fn chat(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use agent_core::error::Result as CoreResult;
-    use agent_core::provider::ChatProvider;
-    use agent_core::session::SessionStore;
-    use agent_core::tools::{ToolRegistry, ToolSpec};
     use async_trait::async_trait;
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
+    use eclipse_core::error::Result as CoreResult;
+    use eclipse_core::provider::ChatProvider;
+    use eclipse_core::session::SessionStore;
+    use eclipse_core::tools::{ToolRegistry, ToolSpec};
     use tower::ServiceExt;
 
     struct Canned;
@@ -784,7 +784,7 @@ mod tests {
             &self,
             _: &[Message],
             _: &[ToolSpec],
-            on_delta: agent_core::stream::DeltaFn<'_>,
+            on_delta: eclipse_core::stream::DeltaFn<'_>,
         ) -> CoreResult<Message> {
             on_delta("tok");
             on_delta("ens");
@@ -817,7 +817,7 @@ mod tests {
             &self,
             _: &[Message],
             _: &[ToolSpec],
-            _: agent_core::stream::DeltaFn<'_>,
+            _: eclipse_core::stream::DeltaFn<'_>,
         ) -> CoreResult<Message> {
             self.entered.store(true, Ordering::SeqCst);
             let _dropped = MarkDropped(self.dropped.clone());
@@ -1324,15 +1324,15 @@ mod tests {
 
     /// App whose model asks to write `ws/o.txt` (policy "ask") and then finishes.
     fn approval_app(dir: &std::path::Path, timeout: Duration) -> (Router, Shared) {
-        use agent_core::config::ToolsConfig;
+        use eclipse_core::config::ToolsConfig;
         std::fs::create_dir_all(dir.join("ws")).unwrap();
         let store = SessionStore::new(dir.join("sessions"));
         let call = Message::assistant_tool_calls(
             None,
-            vec![agent_core::message::ToolCall {
+            vec![eclipse_core::message::ToolCall {
                 id: "c1".into(),
                 kind: "function".into(),
-                function: agent_core::message::FunctionCall {
+                function: eclipse_core::message::FunctionCall {
                     name: "write_file".into(),
                     arguments: r#"{"path":"o.txt","content":"x"}"#.into(),
                 },

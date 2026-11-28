@@ -3,7 +3,7 @@
 # Install: copy this directory to <config dir>/plugins/git-tools and add
 #   [plugins]
 #   enabled = ["git-tools"]
-# to config.toml. `rust-agent plugins list` then shows it.
+# to config.toml. `eclipse plugins list` then shows it.
 name = "git-tools"
 version = "0.1.0"
 api = 1

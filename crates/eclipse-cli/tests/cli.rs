@@ -4,7 +4,7 @@ use std::sync::mpsc;
 use std::time::Duration;
 
 fn run(home: &std::path::Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_rust-agent"))
+    Command::new(env!("CARGO_BIN_EXE_eclipse"))
         .args(args)
         .env_clear()
         .env("HOME", home)
@@ -22,7 +22,7 @@ fn config_init_then_sessions_list_in_fresh_home() {
     let home = tempfile::tempdir().unwrap();
     let out = run(home.path(), &["config", "init"]);
     assert!(out.status.success(), "{out:?}");
-    let cfg = home.path().join(".config/rust-agent/config.toml");
+    let cfg = home.path().join(".config/eclipse/config.toml");
     assert!(cfg.exists());
 
     let again = run(home.path(), &["config", "init"]);
@@ -39,7 +39,7 @@ fn config_init_then_sessions_list_in_fresh_home() {
 #[test]
 fn config_init_stores_a_random_dashboard_token_and_never_prints_it() {
     let home = tempfile::tempdir().unwrap();
-    let cfg = home.path().join(".config/rust-agent/config.toml");
+    let cfg = home.path().join(".config/eclipse/config.toml");
     let token_of = || {
         let text = std::fs::read_to_string(&cfg).unwrap();
         let line = text
@@ -80,7 +80,7 @@ fn config_init_stores_a_random_dashboard_token_and_never_prints_it() {
 #[test]
 fn sessions_list_shows_stored_sessions() {
     let home = tempfile::tempdir().unwrap();
-    let dir = home.path().join(".local/state/rust-agent/sessions");
+    let dir = home.path().join(".local/state/eclipse/sessions");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("abc.jsonl"),
@@ -132,13 +132,13 @@ fn run_prints_streamed_reply_incrementally() {
     });
 
     let home = tempfile::tempdir().unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rust-agent"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_eclipse"))
         .args(["run", "hi"])
         .env_clear()
         .env("HOME", home.path())
         .env("NO_COLOR", "1")
-        .env("RUST_AGENT_BASE_URL", &base)
-        .env("RUST_AGENT_MODEL", "m")
+        .env("ECLIPSE_BASE_URL", &base)
+        .env("ECLIPSE_MODEL", "m")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -173,7 +173,7 @@ fn run_prints_streamed_reply_incrementally() {
 }
 
 fn seed_session(home: &std::path::Path, id: &str) -> std::path::PathBuf {
-    let dir = home.join(".local/state/rust-agent/sessions");
+    let dir = home.join(".local/state/eclipse/sessions");
     std::fs::create_dir_all(&dir).unwrap();
     let lines = [
         r#"{"ts":1709210096000,"message":{"role":"user","content":"what is in a.txt?"}}"#,
@@ -366,7 +366,7 @@ fn sessions_show_labels_memory_and_delete_and_prune_remove_it() {
 #[test]
 fn sessions_prune_by_age_count_and_config_defaults() {
     let home = tempfile::tempdir().unwrap();
-    let dir = home.path().join(".local/state/rust-agent/sessions");
+    let dir = home.path().join(".local/state/eclipse/sessions");
     std::fs::create_dir_all(&dir).unwrap();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -415,7 +415,7 @@ fn sessions_prune_by_age_count_and_config_defaults() {
 #[test]
 fn sessions_prune_needs_force_above_ten_sessions() {
     let home = tempfile::tempdir().unwrap();
-    let dir = home.path().join(".local/state/rust-agent/sessions");
+    let dir = home.path().join(".local/state/eclipse/sessions");
     std::fs::create_dir_all(&dir).unwrap();
     for i in 0..12 {
         seed_aged_session(&dir, &format!("s{i}"), 1_000 + i);
@@ -451,12 +451,12 @@ fn sessions_prune_needs_force_above_ten_sessions() {
 #[test]
 fn repl_without_a_tty_reads_plain_lines_and_writes_no_history() {
     let home = tempfile::tempdir().unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_rust-agent"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_eclipse"))
         .env_clear()
         .env("HOME", home.path())
         .env("NO_COLOR", "1")
-        .env("RUST_AGENT_BASE_URL", "http://127.0.0.1:9/v1")
-        .env("RUST_AGENT_MODEL", "m")
+        .env("ECLIPSE_BASE_URL", "http://127.0.0.1:9/v1")
+        .env("ECLIPSE_MODEL", "m")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -477,17 +477,17 @@ fn repl_without_a_tty_reads_plain_lines_and_writes_no_history() {
         "{text}"
     );
     assert!(text.contains("/new   start a new session"), "{text}");
-    assert!(!home.path().join(".local/state/rust-agent/history").exists());
+    assert!(!home.path().join(".local/state/eclipse/history").exists());
 }
 
 #[test]
 fn repl_ends_cleanly_on_eof() {
     let home = tempfile::tempdir().unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_rust-agent"))
+    let out = Command::new(env!("CARGO_BIN_EXE_eclipse"))
         .env_clear()
         .env("HOME", home.path())
-        .env("RUST_AGENT_BASE_URL", "http://127.0.0.1:9/v1")
-        .env("RUST_AGENT_MODEL", "m")
+        .env("ECLIPSE_BASE_URL", "http://127.0.0.1:9/v1")
+        .env("ECLIPSE_MODEL", "m")
         .stdin(Stdio::null())
         .output()
         .unwrap();
@@ -531,12 +531,12 @@ fn serve_one_reply(content: &str) -> (String, std::thread::JoinHandle<()>) {
 fn run_with_piped_stdout_prints_markdown_source_without_ansi() {
     let (base, server) = serve_one_reply("# Title\n**bold** and `code`\n- item\n> quote");
     let home = tempfile::tempdir().unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_rust-agent"))
+    let out = Command::new(env!("CARGO_BIN_EXE_eclipse"))
         .args(["run", "hi"])
         .env_clear()
         .env("HOME", home.path())
-        .env("RUST_AGENT_BASE_URL", &base)
-        .env("RUST_AGENT_MODEL", "m")
+        .env("ECLIPSE_BASE_URL", &base)
+        .env("ECLIPSE_MODEL", "m")
         .env("TERM", "xterm-256color")
         .output()
         .unwrap();
@@ -556,20 +556,20 @@ fn now_ms() -> u64 {
         .as_millis() as u64
 }
 
-/// `rust-agent run hi` against a one-reply mock server, with `config_toml` as the config.
+/// `eclipse run hi` against a one-reply mock server, with `config_toml` as the config.
 fn run_with_config(home: &std::path::Path, config_toml: &str, extra: &[&str]) -> Output {
     let (base, server) = serve_one_reply("ok");
     let cfg = home.join("c.toml");
     std::fs::write(&cfg, config_toml).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_rust-agent"))
+    let out = Command::new(env!("CARGO_BIN_EXE_eclipse"))
         .args(["--config", cfg.to_str().unwrap(), "run"])
         .args(extra)
         .arg("hi")
         .env_clear()
         .env("HOME", home)
         .env("NO_COLOR", "1")
-        .env("RUST_AGENT_BASE_URL", &base)
-        .env("RUST_AGENT_MODEL", "m")
+        .env("ECLIPSE_BASE_URL", &base)
+        .env("ECLIPSE_MODEL", "m")
         .output()
         .unwrap();
     server.join().unwrap();
@@ -577,7 +577,7 @@ fn run_with_config(home: &std::path::Path, config_toml: &str, extra: &[&str]) ->
 }
 
 fn sessions_dir(home: &std::path::Path) -> std::path::PathBuf {
-    let dir = home.join(".local/state/rust-agent/sessions");
+    let dir = home.join(".local/state/eclipse/sessions");
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -710,20 +710,20 @@ fn hanging_provider() -> (
 }
 
 fn run_with(home: &std::path::Path, args: &[&str], base: &str) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_rust-agent"))
+    Command::new(env!("CARGO_BIN_EXE_eclipse"))
         .args(args)
         .env_clear()
         .env("HOME", home)
         .env("NO_COLOR", "1")
-        .env("RUST_AGENT_BASE_URL", base)
-        .env("RUST_AGENT_MODEL", "m")
+        .env("ECLIPSE_BASE_URL", base)
+        .env("ECLIPSE_MODEL", "m")
         .output()
         .unwrap()
 }
 
 /// `sessions.lock_wait_secs = 0` so a refusal is immediate instead of a 30s wait.
 fn config_with_lock_wait(home: &std::path::Path, secs: u64) {
-    let dir = home.join(".config/rust-agent");
+    let dir = home.join(".config/eclipse");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("config.toml"),
@@ -739,13 +739,13 @@ fn a_session_running_in_another_process_is_refused_not_interleaved() {
     let home = tempfile::tempdir().unwrap();
     config_with_lock_wait(home.path(), 0);
 
-    let mut holder = Command::new(env!("CARGO_BIN_EXE_rust-agent"))
+    let mut holder = Command::new(env!("CARGO_BIN_EXE_eclipse"))
         .args(["run", "--session", "held", "hi"])
         .env_clear()
         .env("HOME", home.path())
         .env("NO_COLOR", "1")
-        .env("RUST_AGENT_BASE_URL", &base)
-        .env("RUST_AGENT_MODEL", "m")
+        .env("ECLIPSE_BASE_URL", &base)
+        .env("ECLIPSE_MODEL", "m")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -754,9 +754,7 @@ fn a_session_running_in_another_process_is_refused_not_interleaved() {
         .recv_timeout(Duration::from_secs(10))
         .expect("the first run never reached the provider");
 
-    let lock = home
-        .path()
-        .join(".local/state/rust-agent/sessions/held.lock");
+    let lock = home.path().join(".local/state/eclipse/sessions/held.lock");
     let holder_pid = holder.id().to_string();
     let recorded = std::fs::read_to_string(&lock).unwrap_or_default();
     assert!(
@@ -787,13 +785,13 @@ fn a_session_running_in_another_process_is_refused_not_interleaved() {
 fn ctrl_c_cancels_the_run_and_keeps_the_prompt() {
     let (base, arrived, server, _listener) = hanging_provider();
     let home = tempfile::tempdir().unwrap();
-    let child = Command::new(env!("CARGO_BIN_EXE_rust-agent"))
+    let child = Command::new(env!("CARGO_BIN_EXE_eclipse"))
         .args(["run", "--session", "interrupted", "hi"])
         .env_clear()
         .env("HOME", home.path())
         .env("NO_COLOR", "1")
-        .env("RUST_AGENT_BASE_URL", &base)
-        .env("RUST_AGENT_MODEL", "m")
+        .env("ECLIPSE_BASE_URL", &base)
+        .env("ECLIPSE_MODEL", "m")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -817,7 +815,7 @@ fn ctrl_c_cancels_the_run_and_keeps_the_prompt() {
     // The prompt is kept, so the conversation can be continued.
     let path = home
         .path()
-        .join(".local/state/rust-agent/sessions/interrupted.jsonl");
+        .join(".local/state/eclipse/sessions/interrupted.jsonl");
     let text = std::fs::read_to_string(&path).expect("the prompt should stay in the session");
     assert_eq!(text.lines().count(), 1, "{text}");
     assert!(text.contains("hi"), "{text}");
@@ -825,13 +823,13 @@ fn ctrl_c_cancels_the_run_and_keeps_the_prompt() {
 }
 
 fn write_plugin(home: &std::path::Path, name: &str, manifest: &str) {
-    let dir = home.join(".config/rust-agent/plugins").join(name);
+    let dir = home.join(".config/eclipse/plugins").join(name);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("plugin.toml"), manifest).unwrap();
 }
 
 fn write_config(home: &std::path::Path, text: &str) {
-    let dir = home.join(".config/rust-agent");
+    let dir = home.join(".config/eclipse");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("config.toml"), text).unwrap();
 }
@@ -874,13 +872,13 @@ fn a_broken_plugin_warns_but_does_not_stop_a_run() {
     let home = tempfile::tempdir().unwrap();
     write_plugin(home.path(), "bad", "name = \"bad\"\napi = 7\n");
     write_config(home.path(), "[plugins]\nenabled = [\"bad\"]\n");
-    let out = Command::new(env!("CARGO_BIN_EXE_rust-agent"))
+    let out = Command::new(env!("CARGO_BIN_EXE_eclipse"))
         .args(["run", "hi"])
         .env_clear()
         .env("HOME", home.path())
         .env("NO_COLOR", "1")
-        .env("RUST_AGENT_BASE_URL", "http://127.0.0.1:9/v1")
-        .env("RUST_AGENT_MODEL", "m")
+        .env("ECLIPSE_BASE_URL", "http://127.0.0.1:9/v1")
+        .env("ECLIPSE_MODEL", "m")
         .output()
         .unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
@@ -895,12 +893,12 @@ fn a_profile_overlays_config_and_keeps_its_own_sessions() {
         home.path(),
         "[agent]\nmax_iterations = 4\n[sessions]\nretention_keep_days = 0\n",
     );
-    let profile = home.path().join(".config/rust-agent/profiles/work");
+    let profile = home.path().join(".config/eclipse/profiles/work");
     std::fs::create_dir_all(&profile).unwrap();
     std::fs::write(profile.join("config.toml"), "[agent]\nmax_iterations = 9\n").unwrap();
 
     // The profile's session directory is separate from the default one.
-    let state = home.path().join(".local/state/rust-agent");
+    let state = home.path().join(".local/state/eclipse");
     std::fs::create_dir_all(state.join("profiles/work/sessions")).unwrap();
     std::fs::write(
         state.join("profiles/work/sessions/pw.jsonl"),
@@ -933,12 +931,12 @@ fn a_profile_overlays_config_and_keeps_its_own_sessions() {
     assert!(base.contains("max_iterations = 4"), "{base}");
 
     // The profile comes from the environment too.
-    let via_env = Command::new(env!("CARGO_BIN_EXE_rust-agent"))
+    let via_env = Command::new(env!("CARGO_BIN_EXE_eclipse"))
         .args(["config", "show"])
         .env_clear()
         .env("HOME", home.path())
         .env("NO_COLOR", "1")
-        .env("RUST_AGENT_PROFILE", "work")
+        .env("ECLIPSE_PROFILE", "work")
         .output()
         .unwrap();
     assert!(stdout(&via_env).contains("# profile: work"));
@@ -948,12 +946,12 @@ fn a_profile_overlays_config_and_keeps_its_own_sessions() {
 fn profiles_list_marks_the_current_one_and_counts_sessions() {
     let home = tempfile::tempdir().unwrap();
     write_config(home.path(), "");
-    let dir = home.path().join(".config/rust-agent/profiles/lab");
+    let dir = home.path().join(".config/eclipse/profiles/lab");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("config.toml"), "").unwrap();
     let state = home
         .path()
-        .join(".local/state/rust-agent/profiles/lab/sessions");
+        .join(".local/state/eclipse/profiles/lab/sessions");
     std::fs::create_dir_all(&state).unwrap();
     std::fs::write(state.join("s1.jsonl"), "").unwrap();
 

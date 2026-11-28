@@ -1,4 +1,4 @@
-# rust-agent
+# eclipse
 
 A self-hosted, sovereign personal AI assistant, written in Rust. It talks to **any
 OpenAI-compatible chat-completions endpoint you configure** (a local server or a hosted
@@ -20,24 +20,38 @@ or keys.
   hooks. No ABI, no interpreter, no rebuild (`examples/plugins/`).
 - **Profiles:** one install, several setups — each with its own config overlay, sessions,
   history and plugins (`--profile work`).
-- **Small and auditable:** three crates (`agent-core` library, `rust-agent` CLI,
-  `rust-agent-web` loopback-only dashboard), few dependencies, no external binaries, no
+- **Small and auditable:** three crates (`eclipse-core` library, `eclipse` CLI,
+  `eclipse-web` loopback-only dashboard), few dependencies, no external binaries, no
   JS build step.
+
+## Install
+
+```sh
+git clone https://github.com/mmhorda/eclipse && cd eclipse
+./install.sh                 # builds release, installs into ~/.local/bin, writes a starter config
+eclipse --version
+```
+
+`./install.sh --prefix /usr/local`, `--debug`, `--no-build`, `--dry-run`,
+`./install.sh --uninstall` (keeps config and sessions) and `--uninstall --purge` (removes
+them). Nothing needs root unless the prefix does.
 
 ## Documentation
 
+- **[docs/TODO.md](docs/TODO.md)**: the plan and the handoff — what exists, what is next,
+  the design decisions already made, and how to resume cold.
 - **[docs/USER.md](docs/USER.md)**: user/operator guide: building, quickstart,
   configuration, `run`, the REPL, sessions, the dashboard, and honest caveats.
 - **[docs/TECHNICAL.md](docs/TECHNICAL.md)**: architecture: crate/module layout, data
   flow, config resolution, storage layout, the security model in detail, limitations,
   test coverage map and dependencies.
 
-Quick start (details in the user guide):
+Quick start from a checkout (details in the user guide):
 
 ```sh
 cargo build --workspace
-./target/debug/rust-agent config init      # then set provider.base_url and provider.model
-./target/debug/rust-agent run "summarise README.md"
+./target/debug/eclipse config init      # then set provider.base_url and provider.model
+./target/debug/eclipse run "summarise README.md"
 ```
 
 The documentation describes the code as it is. Where this README and the code ever
@@ -51,29 +65,29 @@ that has been checked to work locally:
 
 - The manifests carry no `repository`/`homepage`/`documentation` URL (an invented one
   was removed; cargo warns about the missing metadata until a real URL is added).
-- `agent-cli` and `agent-web` depend on `agent-core` with both a path and
+- `eclipse-cli` and `eclipse-web` depend on `eclipse-core` with both a path and
   `version = "0.1.0"`, which is what a packaged manifest needs. Bump the three versions
   together (`[workspace.package] version`) and that `version` requirement with them.
 - Each crate lists a sensible file set with `cargo package --list -p <crate>`
-  (sources, `Cargo.toml`, `Cargo.lock`; `agent-cli` also ships `tests/cli.rs`).
+  (sources, `Cargo.toml`, `Cargo.lock`; `eclipse-cli` also ships `tests/cli.rs`).
 - `cargo package --workspace --allow-dirty` was run offline earlier and succeeded for
   all three crates, including cargo's verification build of each unpacked tarball
   (`--no-verify` skips that build). **Re-check (confirmed):** re-running it on the current
-  tree packages all three crates fine and `agent-core`'s verification build passes, but
-  the verification build of `agent-cli` (and, in the same way, `agent-web`) fails. The
-  cause: a packaged binary crate verifies against the `agent-core` from a **registry**,
-  not the sibling in the workspace — and no `agent-core` is published, so cargo falls
-  back to a stale extract of an old `agent-core 0.1.0` in the cargo registry cache
+  tree packages all three crates fine and `eclipse-core`'s verification build passes, but
+  the verification build of `eclipse-cli` (and, in the same way, `eclipse-web`) fails. The
+  cause: a packaged binary crate verifies against the `eclipse-core` from a **registry**,
+  not the sibling in the workspace — and no `eclipse-core` is published, so cargo falls
+  back to a stale extract of an old `eclipse-core 0.1.0` in the cargo registry cache
   (which predates the per-session memory API). This is inherent to packaging
-  unpublished workspace members on a machine with no `agent-core` in a registry;
+  unpublished workspace members on a machine with no `eclipse-core` in a registry;
   deleting the stale cache would only turn it into a hard "not found" failure.
   `cargo package --workspace --allow-dirty --no-verify` (tarball creation only) works;
-  `cargo package -p agent-core` verifies green. Packaging the binary crates can only be
-  verified once `agent-core` is published to a registry (or with an `--offline` local
+  `cargo package -p eclipse-core` verifies green. Packaging the binary crates can only be
+  verified once `eclipse-core` is published to a registry (or with an `--offline` local
   registry of the workspace tarballs).
 
 ```sh
-cargo package --list -p agent-core            # also agent-cli, agent-web
+cargo package --list -p eclipse-core            # also eclipse-cli, eclipse-web
 cargo package --workspace --allow-dirty        # drop --allow-dirty on a clean tree
 ```
 
@@ -91,6 +105,9 @@ they cover (and what they do not) is mapped in
 (`.github/workflows/ci.yml`) runs `fmt`, `clippy -D warnings` and `build`/`test --locked`.
 
 ## TODO
+
+The plan for what comes next, milestone by milestone with acceptance criteria, is
+[docs/TODO.md](docs/TODO.md). This section is the summary.
 
 Done (see the documentation above):
 
@@ -126,10 +143,10 @@ Done (see the documentation above):
       prompt fragments, provider wire profiles and `before_tool`/`after_tool` hooks.
       Allowlist-gated, reduced environment, explicit `override = true` to replace a
       built-in, problems reported instead of fatal. Examples in `examples/plugins/`.
-- [x] Profiles: `--profile` / `RUST_AGENT_PROFILE` selecting a config overlay, its own
-      sessions, history and plugins; `rust-agent profiles list`, `plugins list`.
-- [x] Release packaging prep: fabricated repository URL removed, `agent-core` version
-      requirement added, packaging verified locally where it can be: `agent-core`
+- [x] Profiles: `--profile` / `ECLIPSE_PROFILE` selecting a config overlay, its own
+      sessions, history and plugins; `eclipse profiles list`, `plugins list`.
+- [x] Release packaging prep: fabricated repository URL removed, `eclipse-core` version
+      requirement added, packaging verified locally where it can be: `eclipse-core`
       verifies green; binary crates package via `--no-verify` but cannot be verified
       offline (see [Release packaging](#release-packaging)). Nothing published.
 

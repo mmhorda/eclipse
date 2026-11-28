@@ -686,7 +686,7 @@ impl SessionStore {
 
 fn export_json(id: &str, title: Option<String>, records: &[Record]) -> Result<String> {
     let doc = serde_json::json!({
-        "format": "rust-agent-session/1",
+        "format": "eclipse-session/1",
         "id": id,
         "title": title,
         "messages": records,
@@ -1199,7 +1199,7 @@ mod tests {
         store.rename("s1", "Files").unwrap();
         let text = store.export("s1", ExportFormat::Json).unwrap();
         let v: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(v["format"], "rust-agent-session/1");
+        assert_eq!(v["format"], "eclipse-session/1");
         assert_eq!(v["id"], "s1");
         assert_eq!(v["title"], "Files");
         let msgs = v["messages"].as_array().unwrap();

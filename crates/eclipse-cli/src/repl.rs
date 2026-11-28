@@ -4,7 +4,7 @@
 //! history, Ctrl-R search). Without a TTY (a pipe, a file, CI) it falls back to plain
 //! line reading, exactly as before, and touches no history file.
 //!
-//! History lives in `<state_dir>/history` (default `~/.local/state/rust-agent/history`),
+//! History lives in `<state_dir>/history` (default `~/.local/state/eclipse/history`),
 //! owner-only (`0600`) because prompts can contain sensitive text. It keeps the most
 //! recent [`MAX_HISTORY`] entries and skips consecutive duplicates.
 
@@ -173,8 +173,8 @@ mod tests {
     #[test]
     fn history_path_is_under_the_given_state_dir() {
         assert_eq!(
-            history_path(Some(PathBuf::from("/home/u/.local/state/rust-agent"))).unwrap(),
-            PathBuf::from("/home/u/.local/state/rust-agent/history")
+            history_path(Some(PathBuf::from("/home/u/.local/state/eclipse"))).unwrap(),
+            PathBuf::from("/home/u/.local/state/eclipse/history")
         );
         assert!(history_path(None).is_none());
     }
@@ -183,7 +183,7 @@ mod tests {
     fn history_round_trips_through_the_file() {
         let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("state/rust-agent/history");
+        let path = dir.path().join("state/eclipse/history");
         let mut first = Editing::new(Some(path.clone())).unwrap();
         assert!(
             first.entries().is_empty(),

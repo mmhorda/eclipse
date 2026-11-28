@@ -1,7 +1,7 @@
 //! Minimal terminal styling: ANSI colors, disabled when not a TTY or `NO_COLOR` is set.
 
 use crate::markdown;
-use agent_core::runtime::{AgentEvent, MemoryStatus};
+use eclipse_core::runtime::{AgentEvent, MemoryStatus};
 use std::io::{IsTerminal, Write};
 use std::sync::Mutex;
 
@@ -238,7 +238,7 @@ pub fn clip(s: &str, max: usize) -> String {
     }
 }
 
-pub use agent_core::session::format_utc;
+pub use eclipse_core::session::format_utc;
 
 #[cfg(test)]
 mod tests {

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/agent-core", "crates/agent-cli", "crates/agent-web"]
+members = ["crates/eclipse-core", "crates/eclipse-cli", "crates/eclipse-web"]
 
 [workspace.package]
 version = "0.1.0"

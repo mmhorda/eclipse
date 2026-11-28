@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-pub const APP_DIR: &str = "rust-agent";
+pub const APP_DIR: &str = "eclipse";
 
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
@@ -21,7 +21,7 @@ fn home_dir(env: EnvFn) -> Option<PathBuf> {
     env("HOME").map(PathBuf::from)
 }
 
-/// `$XDG_CONFIG_HOME/rust-agent` or `~/.config/rust-agent`.
+/// `$XDG_CONFIG_HOME/eclipse` or `~/.config/eclipse`.
 pub fn config_dir(env: EnvFn) -> Option<PathBuf> {
     if let Some(x) = env("XDG_CONFIG_HOME") {
         return Some(PathBuf::from(x).join(APP_DIR));
@@ -29,7 +29,7 @@ pub fn config_dir(env: EnvFn) -> Option<PathBuf> {
     home_dir(env).map(|h| h.join(".config").join(APP_DIR))
 }
 
-/// `$XDG_STATE_HOME/rust-agent` or `~/.local/state/rust-agent`.
+/// `$XDG_STATE_HOME/eclipse` or `~/.local/state/eclipse`.
 pub fn state_dir(env: EnvFn) -> Option<PathBuf> {
     if let Some(x) = env("XDG_STATE_HOME") {
         return Some(PathBuf::from(x).join(APP_DIR));
@@ -37,9 +37,9 @@ pub fn state_dir(env: EnvFn) -> Option<PathBuf> {
     home_dir(env).map(|h| h.join(".local").join("state").join(APP_DIR))
 }
 
-/// Config file location: `$RUST_AGENT_CONFIG` or `<config_dir>/config.toml`.
+/// Config file location: `$ECLIPSE_CONFIG` or `<config_dir>/config.toml`.
 pub fn config_path(env: EnvFn) -> Option<PathBuf> {
-    if let Some(p) = env("RUST_AGENT_CONFIG") {
+    if let Some(p) = env("ECLIPSE_CONFIG") {
         return Some(PathBuf::from(p));
     }
     config_dir(env).map(|d| d.join("config.toml"))
@@ -89,7 +89,7 @@ fn expand_tilde(p: &Path, env: EnvFn) -> PathBuf {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum FetchHtml {
-    /// Convert to approximate plain text (see `agent_core::html`).
+    /// Convert to approximate plain text (see `eclipse_core::html`).
     Text,
     /// Return the HTML source unchanged.
     Raw,
@@ -111,7 +111,7 @@ pub enum Policy {
 pub struct ProviderConfig {
     /// Base URL of an OpenAI-compatible API, e.g. a local server. No default.
     pub base_url: String,
-    /// Prefer `api_key_env` or `RUST_AGENT_API_KEY` over storing a key here.
+    /// Prefer `api_key_env` or `ECLIPSE_API_KEY` over storing a key here.
     pub api_key: Option<String>,
     /// Name of an environment variable holding the key.
     pub api_key_env: Option<String>,
@@ -312,7 +312,7 @@ pub struct Config {
     pub plugins: PluginsConfig,
     pub web: WebConfig,
     /// Which profile this was loaded as. Not part of the file: it comes from `--profile` /
-    /// `RUST_AGENT_PROFILE`, and only decides which overlay and which directories apply.
+    /// `ECLIPSE_PROFILE`, and only decides which overlay and which directories apply.
     #[serde(skip)]
     pub profile: Option<String>,
 }
@@ -344,7 +344,7 @@ impl Config {
     /// keep the base value; a key it does mention replaces it (tables are merged, so a
     /// profile can change one provider field without restating the rest).
     ///
-    /// The profile also comes from `RUST_AGENT_PROFILE`; an explicit argument wins. The name
+    /// The profile also comes from `ECLIPSE_PROFILE`; an explicit argument wins. The name
     /// `default` is the default profile: it may still have an overlay and its own plugins,
     /// but its state lives in the plain state directory.
     pub fn load_with_profile(
@@ -354,7 +354,7 @@ impl Config {
     ) -> Result<Config> {
         let profile = profile
             .map(str::to_string)
-            .or_else(|| env("RUST_AGENT_PROFILE"))
+            .or_else(|| env("ECLIPSE_PROFILE"))
             .filter(|p| !p.trim().is_empty());
         if let Some(name) = &profile {
             validate_profile_name(name)?;
@@ -446,15 +446,15 @@ impl Config {
         toml::from_str(text).map_err(|e| e.to_string())
     }
 
-    /// `RUST_AGENT_BASE_URL`, `RUST_AGENT_API_KEY`, `RUST_AGENT_MODEL`.
+    /// `ECLIPSE_BASE_URL`, `ECLIPSE_API_KEY`, `ECLIPSE_MODEL`.
     pub fn apply_env(&mut self, env: EnvFn) {
-        if let Some(v) = env("RUST_AGENT_BASE_URL") {
+        if let Some(v) = env("ECLIPSE_BASE_URL") {
             self.provider.base_url = v;
         }
-        if let Some(v) = env("RUST_AGENT_MODEL") {
+        if let Some(v) = env("ECLIPSE_MODEL") {
             self.provider.model = v;
         }
-        if let Some(v) = env("RUST_AGENT_API_KEY") {
+        if let Some(v) = env("ECLIPSE_API_KEY") {
             self.provider.api_key = Some(v);
         } else if let Some(name) = self.provider.api_key_env.clone() {
             if let Some(v) = env(&name) {
@@ -479,14 +479,14 @@ impl Config {
     pub fn require_provider(&self) -> Result<()> {
         if self.provider.base_url.trim().is_empty() {
             return Err(Error::Config(
-                "provider.base_url is not set (config file or RUST_AGENT_BASE_URL); \
-                 run `rust-agent config init`"
+                "provider.base_url is not set (config file or ECLIPSE_BASE_URL); \
+                 run `eclipse config init`"
                     .into(),
             ));
         }
         if self.provider.model.trim().is_empty() {
             return Err(Error::Config(
-                "provider.model is not set (config file or RUST_AGENT_MODEL)".into(),
+                "provider.model is not set (config file or ECLIPSE_MODEL)".into(),
             ));
         }
         Ok(())
@@ -507,7 +507,7 @@ impl Config {
     }
 }
 
-/// Starter config written by `rust-agent config init`.
+/// Starter config written by `eclipse config init`.
 /// Deep-merge `over` into `base`: tables merge key by key, anything else replaces.
 fn merge_toml(base: &mut toml::Value, over: toml::Value) {
     match (base, over) {
@@ -525,11 +525,11 @@ fn merge_toml(base: &mut toml::Value, over: toml::Value) {
     }
 }
 
-pub const STARTER_CONFIG: &str = r#"# rust-agent configuration
+pub const STARTER_CONFIG: &str = r#"# eclipse configuration
 #
 # Any OpenAI-compatible chat-completions server works (a local server such as
 # Ollama/llama.cpp/vLLM, or a hosted one). Nothing is configured by default.
-# Environment overrides: RUST_AGENT_BASE_URL, RUST_AGENT_MODEL, RUST_AGENT_API_KEY.
+# Environment overrides: ECLIPSE_BASE_URL, ECLIPSE_MODEL, ECLIPSE_API_KEY.
 
 [provider]
 # Base URL up to and including the version prefix, e.g. "http://localhost:11434/v1"
@@ -583,8 +583,8 @@ fetch_timeout_secs = 20
 max_output_bytes = 32768
 
 [sessions]
-# dir = "~/.local/state/rust-agent/sessions"
-# Defaults for `rust-agent sessions prune` (0 = off).
+# dir = "~/.local/state/eclipse/sessions"
+# Defaults for `eclipse sessions prune` (0 = off).
 # retention_keep_days = 0
 # retention_keep_count = 0
 # Off by default. When true, the CLI (`run` and the REPL, not the dashboard) applies the
@@ -598,7 +598,7 @@ max_output_bytes = 32768
 [plugins]
 # Where shared plugins live (default: <config dir>/plugins). A profile's own
 # profiles/<name>/plugins directory is always searched first and wins on a name clash.
-# dir = "~/.config/rust-agent/plugins"
+# dir = "~/.config/eclipse/plugins"
 # Plugins are code execution: nothing loads unless it is named here.
 # enabled = ["git-tools"]
 
@@ -705,8 +705,8 @@ mod tests {
         )
         .unwrap();
         let env = env_of(&[
-            ("RUST_AGENT_BASE_URL", "http://env/v1"),
-            ("RUST_AGENT_API_KEY", "env-key"),
+            ("ECLIPSE_BASE_URL", "http://env/v1"),
+            ("ECLIPSE_API_KEY", "env-key"),
         ]);
         let c = Config::load_with(Some(&p), &env).unwrap();
         assert_eq!(c.provider.base_url, "http://env/v1");
@@ -752,11 +752,11 @@ mod tests {
         let env = env_of(&[("HOME", "/home/u")]);
         assert_eq!(
             config_path(&env).unwrap(),
-            PathBuf::from("/home/u/.config/rust-agent/config.toml")
+            PathBuf::from("/home/u/.config/eclipse/config.toml")
         );
         assert_eq!(
             Config::default().sessions_dir(&env).unwrap(),
-            PathBuf::from("/home/u/.local/state/rust-agent/sessions")
+            PathBuf::from("/home/u/.local/state/eclipse/sessions")
         );
         let env = env_of(&[
             ("HOME", "/home/u"),
@@ -765,11 +765,11 @@ mod tests {
         ]);
         assert_eq!(
             config_path(&env).unwrap(),
-            PathBuf::from("/x/cfg/rust-agent/config.toml")
+            PathBuf::from("/x/cfg/eclipse/config.toml")
         );
         assert_eq!(
             Config::default().sessions_dir(&env).unwrap(),
-            PathBuf::from("/x/state/rust-agent/sessions")
+            PathBuf::from("/x/state/eclipse/sessions")
         );
     }
 
@@ -821,7 +821,7 @@ mod tests {
     fn a_profile_overlay_merges_over_the_base_config() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
-        let cfg_dir = home.join(".config/rust-agent");
+        let cfg_dir = home.join(".config/eclipse");
         std::fs::create_dir_all(cfg_dir.join("profiles/work")).unwrap();
         std::fs::write(
             cfg_dir.join("config.toml"),
@@ -850,15 +850,15 @@ mod tests {
         // Same config file, different state.
         assert_eq!(
             work.sessions_dir(&env).unwrap(),
-            home.join(".local/state/rust-agent/profiles/work/sessions")
+            home.join(".local/state/eclipse/profiles/work/sessions")
         );
         assert_eq!(
             base.sessions_dir(&env).unwrap(),
-            home.join(".local/state/rust-agent/sessions")
+            home.join(".local/state/eclipse/sessions")
         );
         assert_eq!(
             work.state_dir(&env).unwrap(),
-            home.join(".local/state/rust-agent/profiles/work")
+            home.join(".local/state/eclipse/profiles/work")
         );
     }
 
@@ -866,16 +866,13 @@ mod tests {
     fn the_profile_comes_from_the_environment_and_the_argument_wins() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
-        std::fs::create_dir_all(home.join(".config/rust-agent/profiles/env")).unwrap();
+        std::fs::create_dir_all(home.join(".config/eclipse/profiles/env")).unwrap();
         std::fs::write(
-            home.join(".config/rust-agent/profiles/env/config.toml"),
+            home.join(".config/eclipse/profiles/env/config.toml"),
             "[agent]\nmax_iterations = 3\n",
         )
         .unwrap();
-        let env = env_of(&[
-            ("HOME", home.to_str().unwrap()),
-            ("RUST_AGENT_PROFILE", "env"),
-        ]);
+        let env = env_of(&[("HOME", home.to_str().unwrap()), ("ECLIPSE_PROFILE", "env")]);
         let from_env = Config::load_with(None, &env).unwrap();
         assert_eq!(from_env.profile_name(), "env");
         assert_eq!(from_env.agent.max_iterations, 3);
@@ -891,15 +888,15 @@ mod tests {
         let env = env_of(&[("HOME", "/home/u")]);
         assert_eq!(
             state_dir_for(&env, Some("default")).unwrap(),
-            PathBuf::from("/home/u/.local/state/rust-agent")
+            PathBuf::from("/home/u/.local/state/eclipse")
         );
         assert_eq!(
             state_dir_for(&env, None).unwrap(),
-            PathBuf::from("/home/u/.local/state/rust-agent")
+            PathBuf::from("/home/u/.local/state/eclipse")
         );
         assert_eq!(
             state_dir_for(&env, Some("work")).unwrap(),
-            PathBuf::from("/home/u/.local/state/rust-agent/profiles/work")
+            PathBuf::from("/home/u/.local/state/eclipse/profiles/work")
         );
     }
 
@@ -920,24 +917,21 @@ mod tests {
     fn plugin_directories_put_the_profile_first() {
         let tmp = tempfile::tempdir().unwrap();
         let home = tmp.path().join("home");
-        std::fs::create_dir_all(home.join(".config/rust-agent")).unwrap();
+        std::fs::create_dir_all(home.join(".config/eclipse")).unwrap();
         let env = env_of(&[("HOME", home.to_str().unwrap())]);
         let mut cfg = Config::default();
         let default_dirs = cfg.plugins_dirs(&env);
         assert_eq!(
             default_dirs,
-            vec![home.join(".config/rust-agent/plugins")],
+            vec![home.join(".config/eclipse/plugins")],
             "the default profile has no profile plugin dir"
         );
 
         cfg.profile = Some("work".into());
         let dirs = cfg.plugins_dirs(&env);
         assert_eq!(dirs.len(), 2);
-        assert_eq!(
-            dirs[0],
-            home.join(".config/rust-agent/profiles/work/plugins")
-        );
-        assert_eq!(dirs[1], home.join(".config/rust-agent/plugins"));
+        assert_eq!(dirs[0], home.join(".config/eclipse/profiles/work/plugins"));
+        assert_eq!(dirs[1], home.join(".config/eclipse/plugins"));
 
         cfg.plugins.dir = Some("~/elsewhere/plugins".into());
         assert_eq!(cfg.plugins_dirs(&env)[1], home.join("elsewhere/plugins"));

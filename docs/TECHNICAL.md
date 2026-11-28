@@ -1,4 +1,4 @@
-# rust-agent technical documentation
+# eclipse technical documentation
 
 How the workspace is organised, how a request flows through it, where state lives, and
 exactly what each safety mechanism does **and does not** do. For operating it, see
@@ -28,22 +28,22 @@ checked in CI), licence `Apache-2.0 OR MIT`.
 
 ```
             ┌────────────┐   ┌─────────────────┐
-            │ agent-cli  │   │    agent-web    │
+            │ eclipse-cli  │   │    eclipse-web    │
             │ REPL / run │   │ axum, 127.0.0.1 │
             └─────┬──────┘   └────────┬────────┘
                   └────────┬──────────┘
                      ┌─────▼──────┐
-                     │ agent-core │
+                     │ eclipse-core │
                      └────────────┘
 ```
 
 | Crate | Kind | Responsibility |
 |-------|------|----------------|
-| `agent-core` | library | Everything that is not UI: config, wire types, provider client, tool registry and built-in tools, SSRF classification, HTML conversion, context management, the agent loop, the session store. |
-| `agent-cli` | binary `rust-agent` | `clap` front-end: `run`, the REPL, `config`, `sessions`. Terminal approval prompt, ANSI styling, markdown rendering, line editing/history. |
-| `agent-web` | binary `rust-agent-web` | `axum` loopback-only dashboard: login, session API, SSE chat, browser approvals. |
+| `eclipse-core` | library | Everything that is not UI: config, wire types, provider client, tool registry and built-in tools, SSRF classification, HTML conversion, context management, the agent loop, the session store. |
+| `eclipse-cli` | binary `eclipse` | `clap` front-end: `run`, the REPL, `config`, `sessions`. Terminal approval prompt, ANSI styling, markdown rendering, line editing/history. |
+| `eclipse-web` | binary `eclipse-web` | `axum` loopback-only dashboard: login, session API, SSE chat, browser approvals. |
 
-### `agent-core` modules
+### `eclipse-core` modules
 
 `lib.rs` declares the modules below and re-exports `Error`, `Result`, `Agent`,
 `AgentEvent`, `MemoryStatus` and `RunResult`.
@@ -65,20 +65,20 @@ checked in CI), licence `Apache-2.0 OR MIT`.
 | `token` | `random_hex` / `generate` (OS CSPRNG via `getrandom`) and `constant_time_eq`; used for the dashboard token, login ids and approval ids. |
 | `error` | The single `Error` enum (`Config`, `Io`, `Parse`, `Provider`, `Session`, `MaxIterations`, `Cancelled`) and `Result` alias (`thiserror`). |
 
-### `agent-cli` modules
+### `eclipse-cli` modules
 
 | Module | Purpose |
 |--------|---------|
-| `main` | `clap` definitions (global `--config`/`RUST_AGENT_CONFIG`, `-y/--yes`; top-level `-s/--session`), subcommand handlers, `TtyApprover`, `startup_auto_prune`, export writer (`0600`, no overwrite without `--force`). |
+| `main` | `clap` definitions (global `--config`/`ECLIPSE_CONFIG`, `-y/--yes`; top-level `-s/--session`), subcommand handlers, `TtyApprover`, `startup_auto_prune`, export writer (`0600`, no overwrite without `--force`). |
 | `repl` | Interactive loop, slash commands, `rustyline` history (`MAX_HISTORY = 1000`, `0600`, duplicate suppression), plain-stdin fallback. |
 | `markdown` | Line-based approximate markdown → ANSI renderer (only used when stdout is a colour TTY). |
 | `ui` | `Style` (ANSI, disabled when not a TTY or `NO_COLOR` is set), `EventPrinter` (turns `AgentEvent`s into stdout/stderr output), `sanitize` (escapes control characters). |
 
-### `agent-web` modules
+### `eclipse-web` modules
 
 | Module | Purpose |
 |--------|---------|
-| `main` | Args (`--config`/`RUST_AGENT_CONFIG`, `--host`, `--port`), token-length check, `bind_addr` loopback enforcement, graceful Ctrl-C shutdown. |
+| `main` | Args (`--config`/`ECLIPSE_CONFIG`, `--host`, `--port`), token-length check, `bind_addr` loopback enforcement, graceful Ctrl-C shutdown. |
 | `app` | Router, middleware (`guard_local_origin`, `require_login`), login store, SSE chat, approvals, concurrency semaphore. |
 | `index.html`, `login.html` | The two pages, embedded with `include_str!`; vanilla JS, no external assets. |
 
@@ -132,22 +132,22 @@ Order, lowest to highest precedence: **built-in defaults < config file < environ
 overrides**.
 
 1. Defaults (`Config::default`).
-2. The TOML file: path from `--config`/`RUST_AGENT_CONFIG` (must exist), else
-   `$XDG_CONFIG_HOME/rust-agent/config.toml`, else `$HOME/.config/rust-agent/config.toml`
+2. The TOML file: path from `--config`/`ECLIPSE_CONFIG` (must exist), else
+   `$XDG_CONFIG_HOME/eclipse/config.toml`, else `$HOME/.config/eclipse/config.toml`
    (may be absent: then defaults). Unknown policy/`fetch_html` values are a parse error.
 3. `Config::apply_env`:
-   - `RUST_AGENT_BASE_URL` → `provider.base_url`
-   - `RUST_AGENT_MODEL` → `provider.model`
-   - `RUST_AGENT_API_KEY` → `provider.api_key`
+   - `ECLIPSE_BASE_URL` → `provider.base_url`
+   - `ECLIPSE_MODEL` → `provider.model`
+   - `ECLIPSE_API_KEY` → `provider.api_key`
    - otherwise, if `provider.api_key_env` names a variable, that variable's value →
      `provider.api_key` (it overrides a literal key in the file).
 
-Other environment inputs: `RUST_AGENT_CONFIG` (path), `HOME`, `XDG_CONFIG_HOME`,
+Other environment inputs: `ECLIPSE_CONFIG` (path), `HOME`, `XDG_CONFIG_HOME`,
 `XDG_STATE_HOME` (directories), `NO_COLOR` (CLI styling). `process_env` treats empty
 values as unset. CLI flags `--host`/`--port` (web) override `web.host`/`web.port`
 afterwards.
 
-Derived paths: state dir `$XDG_STATE_HOME/rust-agent` or `~/.local/state/rust-agent`;
+Derived paths: state dir `$XDG_STATE_HOME/eclipse` or `~/.local/state/eclipse`;
 sessions dir = `sessions.dir` (with `~` expanded) or `<state>/sessions`; workspace root
 = `tools.workspace_root` or the current directory. `Config::require_provider` demands a
 non-empty `base_url` and `model` and is called when building an `Agent`; the
@@ -223,7 +223,7 @@ Two locks are held for the whole run:
    crashed run never leaves a session locked. On non-Unix targets the `flock` is skipped.
 
 `Agent::run_cancellable(…, &Cancel)` is the same run with a cancellation token
-(`agent-core/src/cancel.rs`: a cloneable `AtomicBool` + `Notify`). The flag is checked
+(`eclipse-core/src/cancel.rs`: a cloneable `AtomicBool` + `Notify`). The flag is checked
 before the run starts, after both locks, at the top of every iteration, and it races the
 provider request and every tool call via `tokio::select!` with `biased` (cancel first).
 A cancelled run returns `Error::Cancelled` and:
@@ -276,8 +276,8 @@ memory store.
 
 ## Storage layout
 
-State directory `<state>` = `$XDG_STATE_HOME/rust-agent` (default
-`~/.local/state/rust-agent`).
+State directory `<state>` = `$XDG_STATE_HOME/eclipse` (default
+`~/.local/state/eclipse`).
 
 ```
 <state>/
@@ -316,7 +316,7 @@ State directory `<state>` = `$XDG_STATE_HOME/rust-agent` (default
   session is deleted, which removes it along with the transcript and sidecars.
 - **Delete** removes the transcript, meta, memory and lock file; it errors if the
   session does not exist.
-- **Export**: JSON `{"format":"rust-agent-session/1","id","title","messages":[{ts,message}]}`
+- **Export**: JSON `{"format":"eclipse-session/1","id","title","messages":[{ts,message}]}`
   or Markdown (one section per turn; tool calls with no recorded result are flagged;
   results are fenced). The system prompt is not stored in transcripts and memory is not
   exported.
@@ -331,7 +331,7 @@ State directory `<state>` = `$XDG_STATE_HOME/rust-agent` (default
 
 ## Plugins
 
-A plugin is a directory with a `plugin.toml`; `agent-core/src/plugins.rs` is the whole
+A plugin is a directory with a `plugin.toml`; `eclipse-core/src/plugins.rs` is the whole
 implementation. There is no dynamic linking, no embedded interpreter and no in-process
 plugin code — the plugin's manifest is data, and the only thing that executes is a process
 the manifest names. A plugin therefore cannot corrupt the agent's memory, and the formats
@@ -349,7 +349,7 @@ with a `plugin.toml` whose name is in the allowlist is loaded. The **first** plu
 given name wins, so a profile's copy shadows the shared copy. Rejections — TOML error, name
 not matching the directory, `api` newer than [`API`], a tool name outside `[A-Za-z0-9_-]`,
 a missing prompt/schema file, an enabled name that was not found — become entries in
-`Plugins::problems`. They are warnings on stderr and rows in `rust-agent plugins list`;
+`Plugins::problems`. They are warnings on stderr and rows in `eclipse plugins list`;
 they never stop the agent, because a broken plugin must not lock you out of your own tool.
 
 ### What gets registered
@@ -379,7 +379,7 @@ they never stop the agent, because a broken plugin must not lock you out of your
 | stdout | the tool result / the hook's new output, capped at `max_output_bytes` (`read_capped`, same as `shell`) |
 | stderr | carried back to the model on failure; the refusal reason for `before_tool` |
 | exit | `0` = success; anything else = failure (or refusal, for `before_tool`) |
-| env | `env_clear()` then `PATH`, `HOME`, `LANG`, `TZ`, the manifest's `env` names, `RUST_AGENT_TOOL`, `RUST_AGENT_ARGS`, `RUST_AGENT_WORKSPACE`, `RUST_AGENT_PLUGIN_DIR` — never the agent's whole environment, which can hold the API key |
+| env | `env_clear()` then `PATH`, `HOME`, `LANG`, `TZ`, the manifest's `env` names, `ECLIPSE_TOOL`, `ECLIPSE_ARGS`, `ECLIPSE_WORKSPACE`, `ECLIPSE_PLUGIN_DIR` — never the agent's whole environment, which can hold the API key |
 | lifetime | `kill_on_drop(true)`, own process group on Unix, timeout default 30 s clamped to 1–600 s |
 
 Hooks: a `before_tool` hook that cannot run (spawn failure, timeout, no such file) yields
@@ -399,7 +399,7 @@ not a sandbox.
 A profile is a named overlay plus its own state. `Config::load_with_profile(explicit,
 profile, env)`:
 
-1. resolves the name: argument, else `RUST_AGENT_PROFILE`, and validates it
+1. resolves the name: argument, else `ECLIPSE_PROFILE`, and validates it
    (`[A-Za-z0-9_-]{1,64}`, since it becomes a directory name);
 2. reads the base config file (explicit path, default path, or built-in defaults) as a
    `toml::Value`;
@@ -458,7 +458,7 @@ mitigated and not tested.
 ### `shell`
 
 - Runs in the workspace root with stdin closed (null). The child inherits the
-  environment of the rust-agent process (no `env_clear`).
+  environment of the eclipse process (no `env_clear`).
 - **No allowlist** (default): `sh -c <command>`; anything the user can do.
 - **Allowlist** (`tools.shell_allowlist`): the command is rejected if it contains any of
   `` ; & | < > $ ` \n ( ) \ " ' * ? ``; otherwise the first whitespace-separated token
@@ -539,7 +539,7 @@ inject terminal escape sequences.
 
 ## Web dashboard internals
 
-Binary `rust-agent-web`, router in `agent-web/src/app.rs`.
+Binary `eclipse-web`, router in `eclipse-web/src/app.rs`.
 
 **Startup**: loads config; refuses to start without `web.auth_token` of at least 16
 characters (trimmed); `bind_addr` accepts `localhost` or any loopback IP and otherwise
@@ -586,7 +586,7 @@ server-rendered with escaping.
 **Authentication**: the shared `web.auth_token` is the only credential. A successful
 login creates a random 256-bit id (OS CSPRNG), stored in memory with a 12-hour TTL (at
 most 32 at a time; inserting beyond that evicts the oldest). The cookie is
-`rust_agent_session=<id>; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200`. There is no
+`eclipse_session=<id>; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200`. There is no
 `Secure` attribute (plain HTTP), and **no login rate limiting or lockout** in the code.
 A restart invalidates all logins.
 
@@ -673,10 +673,10 @@ Other honest limits found while documenting:
   are compiled out or weaker there.
 - The MSRV (`rust-version = 1.75`) is declared but not checked in CI.
 - Release packaging: see the README. `cargo package --workspace --allow-dirty --offline`
-  was re-run while writing these docs: `agent-core` verifies green; `agent-cli` and
-  `agent-web` package but their verification builds fail offline, because a packaged
-  binary crate verifies against a registry `agent-core`, which is neither published nor
-  available offline (cargo falls back to a stale cached extract of an old `agent-core
+  was re-run while writing these docs: `eclipse-core` verifies green; `eclipse-cli` and
+  `eclipse-web` package but their verification builds fail offline, because a packaged
+  binary crate verifies against a registry `eclipse-core`, which is neither published nor
+  available offline (cargo falls back to a stale cached extract of an old `eclipse-core
   0.1.0`). Tarball creation works via `--no-verify`. This is inherent to packaging
   unpublished workspace members, not a defect in the manifests.
 
@@ -688,7 +688,7 @@ actually exercise:
 
 | Area | Where | Covered |
 |------|-------|---------|
-| Config | `agent-core/src/config.rs` (20) | defaults (including `lock_wait_secs = 30`), TOML parse, unknown-policy rejection, env overrides and `api_key_env` precedence, XDG/`HOME` path derivation, explicit-vs-default missing file, starter config parses and matches defaults, refuses to overwrite, `auto_prune` default, `~` expansion, redaction of `api_key` and `web.auth_token` (the starter token itself is checked by the CLI integration tests); profile overlay merge, profile name validation, the environment/argument precedence, the default profile keeping the plain state dir, and plugin directory order |
+| Config | `eclipse-core/src/config.rs` (20) | defaults (including `lock_wait_secs = 30`), TOML parse, unknown-policy rejection, env overrides and `api_key_env` precedence, XDG/`HOME` path derivation, explicit-vs-default missing file, starter config parses and matches defaults, refuses to overwrite, `auto_prune` default, `~` expansion, redaction of `api_key` and `web.auth_token` (the starter token itself is checked by the CLI integration tests); profile overlay merge, profile name validation, the environment/argument precedence, the default profile keeping the plain state dir, and plugin directory order |
 | Session store | `session.rs` (31) | JSONL round-trip, truncated tail (load and repair), rename/delete/export (JSON, Markdown), id and title validation, prune candidates (age/count), `auto_prune` outcomes incl. the 10 boundary and protected session, memory sidecar validation, size limit, per-session scoping, `0600` modes, lock exclusion (second holder refused, holder pid named, released on drop, per-session), the wait deadline, and the lock file going with the session |
 | Tools | `tools.rs` (22), `netguard.rs` (5), `html.rs` (5) | dispatch/policy (deny, ask, unknown, bad JSON), confinement (`..`, absolute, symlink, dangling symlink), `read_file` bounds, shell output cap, timeout, grandchild kill, SIGKILL escalation, allowlist; fetch scheme checks, SSRF rejection, no-redirect, HTML conversion, raw, non-HTML; pure IP classification; HTML-to-text |
 | Streaming | `stream.rs` (7) | SSE parser edge cases, accumulator (tool-call assembly, usage-only chunks, errors) |
@@ -699,8 +699,8 @@ actually exercise:
 | Cancel | `cancel.rs` (4) | starts unset and latches, clones share one flag, `cancelled()` wakes a waiter and returns at once when already set |
 | Token | `token.rs` (2) | random hex and constant-time compare |
 | CLI units | `markdown.rs` (10), `ui.rs` (13), `repl.rs` (4), `main.rs` (3) | markdown rendering rules, event printing and `sanitize`, history round-trip/cap/unreadable file; in `main.rs`: the `clap` definition is valid, global/`run` flag parsing, auto-prune report wording |
-| CLI binary | `agent-cli/tests/cli.rs` (24) | `config init` (token, `0600`, never printed, `--force`), `run` without provider, incremental streaming output, piped output has no ANSI, `sessions` list/show/rename/delete/export/prune (`--force` boundary), `show` memory section, REPL without a TTY and on EOF (no history file), auto-prune cases, a second process refused while one holds the session (naming the holder pid) and the lock freed by killing it, SIGINT cancelling a run in-flight (exit 130, `[cancelled]`, prompt kept), `plugins list` (enabled/off/broken visibility), a broken plugin warning without stopping a run, and profile overlay + per-profile sessions + `profiles list` |
-| Web | `agent-web/src/{app,main}.rs` (28) | login/401/cookie flags, logout, login store cap, Host and Origin checks, hardening headers, `/healthz`, index rendering/escaping, session endpoints and bad ids, chat validation (400/503), 429 concurrency cap, SSE event sequence and per-chunk `delta`, `context_trimmed`, approvals (approve, deny, timeout, disconnect cleanup), `POST /api/runs/:id/cancel` (stops an in-flight run, `cancelled` + `done`, provider future dropped, run then 404s; 400/404 for bad and unknown ids), a closed connection cancelling the run, loopback bind rule, token-length rule |
+| CLI binary | `eclipse-cli/tests/cli.rs` (24) | `config init` (token, `0600`, never printed, `--force`), `run` without provider, incremental streaming output, piped output has no ANSI, `sessions` list/show/rename/delete/export/prune (`--force` boundary), `show` memory section, REPL without a TTY and on EOF (no history file), auto-prune cases, a second process refused while one holds the session (naming the holder pid) and the lock freed by killing it, SIGINT cancelling a run in-flight (exit 130, `[cancelled]`, prompt kept), `plugins list` (enabled/off/broken visibility), a broken plugin warning without stopping a run, and profile overlay + per-profile sessions + `profiles list` |
+| Web | `eclipse-web/src/{app,main}.rs` (28) | login/401/cookie flags, logout, login store cap, Host and Origin checks, hardening headers, `/healthz`, index rendering/escaping, session endpoints and bad ids, chat validation (400/503), 429 concurrency cap, SSE event sequence and per-chunk `delta`, `context_trimmed`, approvals (approve, deny, timeout, disconnect cleanup), `POST /api/runs/:id/cancel` (stops an in-flight run, `cancelled` + `done`, provider future dropped, run then 404s; 400/404 for bad and unknown ids), a closed connection cancelling the run, loopback bind rule, token-length rule |
 
 Not covered by any test: markdown on a real terminal, `confine` TOCTOU, proxy/SSRF
 interplay, non-Unix targets, login brute-force, the interactive `rustyline` path (only
@@ -724,7 +724,7 @@ From the workspace and crate manifests (`Cargo.lock` is committed; CI builds wit
 | `async-trait` | core, cli, web | async `ChatProvider`/`Tool`/`Approver` traits |
 | `getrandom` | core | OS CSPRNG for tokens and ids |
 | `libc` (unix only) | core | process-group signalling for `shell` |
-| `clap` 4 (`derive`, `env`) | cli, web | argument parsing, `RUST_AGENT_CONFIG` env binding |
+| `clap` 4 (`derive`, `env`) | cli, web | argument parsing, `ECLIPSE_CONFIG` env binding |
 | `anyhow` | cli, web | application-level error context |
 | `rustyline` 19 (default features off, `with-file-history`) | cli | REPL line editing and history |
 | `axum` 0.7 | web | HTTP server, routing, SSE |

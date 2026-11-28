@@ -1,4 +1,4 @@
-//! Core library for rust-agent: configuration, sessions, LLM provider, tools and runtime.
+//! Core library for eclipse: configuration, sessions, LLM provider, tools and runtime.
 
 pub mod cancel;
 pub mod config;

@@ -1,24 +1,24 @@
 mod app;
 
-use agent_core::config::{process_env, Config};
-use agent_core::runtime::Agent;
-use agent_core::session::SessionStore;
 use anyhow::{bail, Context, Result};
 use app::{router, AppState};
 use clap::Parser;
+use eclipse_core::config::{process_env, Config};
+use eclipse_core::runtime::Agent;
+use eclipse_core::session::SessionStore;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 #[derive(Parser)]
 #[command(
-    name = "rust-agent-web",
+    name = "eclipse-web",
     version,
-    about = "Local web dashboard for rust-agent"
+    about = "Local web dashboard for eclipse"
 )]
 struct Args {
-    /// Path to config file (default: $XDG_CONFIG_HOME/rust-agent/config.toml)
-    #[arg(long, env = "RUST_AGENT_CONFIG")]
+    /// Path to config file (default: $XDG_CONFIG_HOME/eclipse/config.toml)
+    #[arg(long, env = "ECLIPSE_CONFIG")]
     config: Option<PathBuf>,
     /// Override web.host (must be a loopback address)
     #[arg(long)]
@@ -27,7 +27,7 @@ struct Args {
     #[arg(long)]
     port: Option<u16>,
     /// Use a profile: its config overlay, its own sessions, its own plugins
-    #[arg(long, env = "RUST_AGENT_PROFILE")]
+    #[arg(long, env = "ECLIPSE_PROFILE")]
     profile: Option<String>,
 }
 
@@ -54,11 +54,11 @@ fn auth_token(cfg: &Config) -> Result<String> {
         Some(t) if t.len() >= MIN_TOKEN_LEN => Ok(t.to_string()),
         Some(_) => bail!(
             "web.auth_token is too short (need at least {MIN_TOKEN_LEN} characters); \
-             run `rust-agent config init --force` to generate a new config with a random token"
+             run `eclipse config init --force` to generate a new config with a random token"
         ),
         None => bail!(
             "web.auth_token is not set, and the dashboard will not start without a login \
-             token; run `rust-agent config init` (add --force to replace an existing config) \
+             token; run `eclipse config init` (add --force to replace an existing config) \
              or set auth_token under [web]"
         ),
     }
@@ -103,7 +103,7 @@ async fn main() -> Result<()> {
         .await
         .with_context(|| format!("cannot bind {addr}"))?;
     println!(
-        "rust-agent dashboard on http://{} (sign in with web.auth_token from your config)",
+        "eclipse dashboard on http://{} (sign in with web.auth_token from your config)",
         listener.local_addr()?
     );
     axum::serve(listener, router(state))

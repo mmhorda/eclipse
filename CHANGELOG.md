@@ -1,0 +1,55 @@
+# Changelog
+
+All notable changes to Eclipse. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic
+versioning once it reaches 1.0; before that, minor versions may break things.
+
+## [Unreleased]
+
+Planned work lives in [docs/TODO.md](docs/TODO.md): `.env` and per-surface/per-profile
+config, context files (`AGENT.md`, `USER.md`, `MEMORY.md`), a tools schema, skills
+(`SKILL.md`), a `scripts/` directory the agent writes, MCP as a plugin kind.
+
+## [0.1.0] - 2026-11-28
+
+First working version. Renamed from the working title `rust-agent` to **Eclipse**:
+binaries `eclipse` and `eclipse-web`, config under `$XDG_CONFIG_HOME/eclipse`, state under
+`$XDG_STATE_HOME/eclipse`, environment variables `ECLIPSE_*`, dashboard cookie
+`eclipse_session`.
+
+### Added
+
+- Agent loop against any OpenAI-compatible chat-completions endpoint, with tool calling and
+  a configurable iteration cap.
+- Tools: `read_file`, `write_file`, `list_dir`, `shell`, `fetch`, each with a
+  `deny`/`ask`/`allow` policy; workspace-confined paths; SSRF-checked `fetch` with
+  HTML-to-text; shell timeout, output cap and process-group kill.
+- Sessions as plain JSONL under the state directory: list, show, delete, rename, export,
+  retention (`sessions prune`, opt-in `auto_prune`), one-run-per-session advisory lock.
+- Token-level streaming to the CLI and to the dashboard (`delta` events).
+- Cancellation: Ctrl-C in the CLI, a Stop button and `POST /api/runs/<id>/cancel` in the
+  dashboard; the run stops at its next boundary and the prompt is kept.
+- Context-window trimming with an optional summarising pass, and per-session memory of
+  dropped turns.
+- Retries with exponential backoff for provider 429/5xx, honouring `Retry-After`.
+- CLI: `run`, REPL with history, `config init|show|path`, `sessions`, `plugins`, `profiles`.
+- `eclipse-web`: loopback dashboard with token login, session list, streaming chat,
+  interactive approvals, profiles.
+- **Plugins**: a directory with `plugin.toml` adds tools (JSON Schema + command), prompt
+  fragments, provider wire profiles and `before_tool`/`after_tool` hooks. Allowlisted, run
+  as separate processes with a reduced environment, `override = true` required to replace a
+  built-in. Examples in `examples/plugins/`.
+- **Profiles**: `--profile` / `ECLIPSE_PROFILE` selects a config overlay plus its own
+  sessions, history and plugins; the `default` profile keeps the plain state directory.
+- **Provider wire profiles**: `openai` and `llamacpp` built in, pluggable and overridable by
+  name, plus `provider.max_tokens`.
+- `install.sh`: build, install, uninstall (with `--purge`), `--dry-run`.
+- Documentation: `docs/USER.md` (operator guide), `docs/TECHNICAL.md` (architecture, security
+  model, limitations, test map), `docs/TODO.md` (plan and handoff).
+- CI on GitHub Actions: `fmt`, `clippy -D warnings`, build and test with `--locked`.
+
+### Known gaps
+
+No MCP, no skills, no `AGENT.md`/`USER.md`/`MEMORY.md` context files, no `.env`, no
+sandboxing for `shell`, loopback-only dashboard without TLS or multi-user, OpenAI-compatible
+providers only. See the honest lists in `README.md` and `docs/TODO.md`.
