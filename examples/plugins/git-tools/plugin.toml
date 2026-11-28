@@ -1,0 +1,35 @@
+# A plugin that gives the model read-only git tools.
+#
+# Install: copy this directory to <config dir>/plugins/git-tools and add
+#   [plugins]
+#   enabled = ["git-tools"]
+# to config.toml. `rust-agent plugins list` then shows it.
+name = "git-tools"
+version = "0.1.0"
+api = 1
+description = "Read-only git tools for the workspace repository"
+
+[[tool]]
+name = "git_status"
+description = "Show the short working-tree status of the workspace repository."
+parameters = "tools/git_status.json"
+command = ["git", "status", "--short"]
+timeout_secs = 10
+policy = "allow"
+
+[[tool]]
+name = "git_diff"
+description = "Show the staged and unstaged diff of the workspace repository (truncated by the agent anyway)."
+command = ["git", "--no-pager", "diff", "HEAD"]
+timeout_secs = 20
+policy = "allow"
+
+[[tool]]
+name = "git_log"
+description = "Show the last ten commits, one line each."
+command = ["git", "--no-pager", "log", "--oneline", "-10"]
+timeout_secs = 10
+policy = "allow"
+
+[[prompt]]
+text = "The workspace is a git repository. Prefer git_status / git_diff / git_log over guessing about its state."

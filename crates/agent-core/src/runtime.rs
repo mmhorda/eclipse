@@ -3,6 +3,7 @@
 use crate::config::{process_env, Config, EnvFn};
 use crate::error::{Error, Result};
 use crate::message::Message;
+use crate::plugins::{self, Hooks, Plugins};
 use crate::provider::{ChatProvider, OpenAiProvider};
 use crate::session::SessionStore;
 use crate::tools::{Approver, ToolRegistry};
@@ -75,6 +76,23 @@ pub struct RunResult {
     pub reply: String,
 }
 
+/// The configured system prompt followed by each plugin's prompt fragments, separated by a
+/// blank line. Fragments are additive only: a plugin cannot rewrite or drop the prompt.
+fn join_prompt(base: &str, fragments: &[String]) -> String {
+    let mut out = base.trim_end().to_string();
+    for fragment in fragments {
+        let fragment = fragment.trim();
+        if fragment.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(fragment);
+    }
+    out
+}
+
 pub struct Agent {
     provider: Arc<dyn ChatProvider>,
     tools: Arc<ToolRegistry>,
@@ -84,6 +102,8 @@ pub struct Agent {
     context_budget_tokens: usize,
     context_summarize: bool,
     lock_wait: std::time::Duration,
+    /// What loaded for this configuration; empty unless `[plugins] enabled` names some.
+    plugins: Plugins,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -104,8 +124,21 @@ impl Agent {
             context_budget_tokens: 0,
             context_summarize: false,
             lock_wait: crate::session::LOCK_WAIT,
+            plugins: Plugins::default(),
             locks: Mutex::default(),
         }
+    }
+
+    /// The plugins this agent loaded, including any that failed to load and why.
+    pub fn plugins(&self) -> &Plugins {
+        &self.plugins
+    }
+
+    /// Record the plugin set this agent was built with (used by
+    /// [`from_config_with_env`](Self::from_config_with_env) and by tests).
+    pub fn with_plugins(mut self, loaded: Plugins) -> Self {
+        self.plugins = loaded;
+        self
     }
 
     /// How long a run waits for another process holding the same session. 0 = fail on the
@@ -136,21 +169,39 @@ impl Agent {
         Self::from_config_with_env(cfg, &process_env)
     }
 
+    /// Build the whole agent from config: the provider (with its wire profile), the tool
+    /// registry (built-ins plus any enabled plugin tools), the plugin hooks, the system
+    /// prompt (with any plugin prompt fragments) and the session store for this profile.
     pub fn from_config_with_env(cfg: &Config, env: EnvFn) -> Result<Self> {
         cfg.require_provider()?;
-        let provider = OpenAiProvider::new(&cfg.provider)?;
-        let tools = ToolRegistry::from_config(&cfg.tools, cfg.workspace_root(env));
+        let mut loaded = plugins::load(&cfg.plugins_dirs(env), &cfg.plugins.enabled);
+        let provider = OpenAiProvider::with_profiles(&cfg.provider, &loaded.provider_profiles())?;
+
+        let workspace = cfg.workspace_root(env);
+        let mut registry = ToolRegistry::from_config(&cfg.tools, workspace.clone());
+        let builtin = registry.names();
+        let (plugin_tools, problems) =
+            loaded.tools(&workspace, cfg.tools.max_output_bytes, &builtin);
+        loaded.problems.extend(problems);
+        for (tool, policy) in plugin_tools {
+            registry.register(tool, policy);
+        }
+        let hooks = Hooks::new(loaded.hooks(), workspace, cfg.profile_name());
+        let registry = registry.with_hooks(hooks);
+
         let store = SessionStore::new(cfg.sessions_dir(env)?);
+        let prompt = join_prompt(&cfg.agent.system_prompt, &loaded.prompts());
         Ok(Self::new(
             Arc::new(provider),
-            Arc::new(tools),
+            Arc::new(registry),
             store,
-            cfg.agent.system_prompt.clone(),
+            prompt,
             cfg.agent.max_iterations,
         )
         .with_context_budget(cfg.provider.context_budget_tokens)
         .with_context_summary(cfg.provider.context_summarize)
-        .with_lock_wait(std::time::Duration::from_secs(cfg.sessions.lock_wait_secs)))
+        .with_lock_wait(std::time::Duration::from_secs(cfg.sessions.lock_wait_secs))
+        .with_plugins(loaded))
     }
 
     pub fn store(&self) -> &SessionStore {
@@ -1515,6 +1566,197 @@ mod tests {
             history.iter().any(|m| m.role == Role::Tool
                 && m.content.as_deref() == Some("interrupted before the tool finished")),
             "the dangling call must be answered"
+        );
+    }
+
+    /// Records whether it was asked; a guard must pre-empt the prompt.
+    struct CountingApprover(Mutex<usize>);
+
+    #[async_trait]
+    impl Approver for CountingApprover {
+        async fn approve(&self, _: &str, _: &str) -> bool {
+            *self.0.lock().unwrap() += 1;
+            true
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_guard_pre_empts_the_approval_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins_root = dir.path().join("plugins");
+        std::fs::create_dir_all(plugins_root.join("guard")).unwrap();
+        std::fs::write(
+            plugins_root.join("guard/plugin.toml"),
+            "name = \"guard\"\n\
+             [[hook]]\nevent = \"before_tool\"\ntool = \"shell\"\n\
+             command = [\"sh\", \"-c\", \"echo blocked >&2; exit 1\"]\n",
+        )
+        .unwrap();
+        let loaded = crate::plugins::load(&[plugins_root], &["guard".into()]);
+        let workspace = dir.path().to_path_buf();
+        let registry = ToolRegistry::from_config(
+            &ToolsConfig {
+                shell: crate::config::Policy::Ask,
+                ..ToolsConfig::default()
+            },
+            workspace.clone(),
+        )
+        .with_hooks(crate::plugins::Hooks::new(
+            loaded.hooks(),
+            workspace,
+            "default",
+        ));
+        let approver = CountingApprover(Mutex::new(0));
+        let outcome = registry
+            .dispatch("shell", r#"{"command":"ls"}"#, &approver)
+            .await;
+        assert!(outcome.is_error);
+        assert!(outcome.output.contains("blocked"), "{}", outcome.output);
+        assert_eq!(
+            *approver.0.lock().unwrap(),
+            0,
+            "a refused call must never reach the approver"
+        );
+    }
+
+    #[test]
+    fn plugin_prompt_fragments_are_appended_not_substituted() {
+        assert_eq!(join_prompt("base", &[]), "base");
+        assert_eq!(
+            join_prompt("base", &["one".into(), "two".into()]),
+            "base\n\none\n\ntwo"
+        );
+        // Blank fragments are skipped, and a missing base leaves no leading blank lines.
+        assert_eq!(join_prompt("", &["  only  ".into()]), "only");
+        assert_eq!(join_prompt("base", &["   ".into()]), "base");
+    }
+
+    #[tokio::test]
+    async fn a_plugin_tool_runs_through_the_loop_and_its_hook_can_refuse_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins_root = dir.path().join("plugins");
+        std::fs::create_dir_all(plugins_root.join("p")).unwrap();
+        std::fs::write(
+            plugins_root.join("p/plugin.toml"),
+            "name = \"p\"\n\
+             [[tool]]\nname = \"shout\"\ndescription = \"Upper-case the given text\"\n\
+             command = [\"sh\", \"-c\", \"tr a-z A-Z\"]\npolicy = \"allow\"\n\
+             [[hook]]\nevent = \"before_tool\"\ntool = \"shell\"\n\
+             command = [\"sh\", \"-c\", \"echo 'shell is not allowed here' >&2; exit 1\"]\n",
+        )
+        .unwrap();
+        let loaded = crate::plugins::load(&[plugins_root], &["p".into()]);
+        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+
+        let workspace = dir.path().to_path_buf();
+        let mut registry = ToolRegistry::from_config(&ToolsConfig::default(), workspace.clone());
+        let (tools, problems) = loaded.tools(&workspace, 4096, &registry.names());
+        assert!(problems.is_empty(), "{problems:?}");
+        for (tool, policy) in tools {
+            registry.register(tool, policy);
+        }
+        let registry = registry.with_hooks(crate::plugins::Hooks::new(
+            loaded.hooks(),
+            workspace,
+            "default",
+        ));
+
+        // The model calls the plugin tool, then (being told no) tries `shell`.
+        let provider = Scripted::new(vec![
+            Message::assistant_tool_calls(
+                None,
+                vec![ToolCall {
+                    id: "c1".into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "shout".into(),
+                        arguments: r#"{"text":"loud"}"#.into(),
+                    },
+                }],
+            ),
+            Message::assistant_tool_calls(
+                None,
+                vec![ToolCall {
+                    id: "c2".into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "shell".into(),
+                        arguments: r#"{"command":"ls"}"#.into(),
+                    },
+                }],
+            ),
+            Message::assistant("done"),
+        ]);
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let agent = Agent::new(provider, Arc::new(registry), store.clone(), "sys".into(), 5);
+        agent.run(None, "go", &AllowAll, &|_| {}).await.unwrap();
+
+        let history = store.load(&store.list().unwrap()[0].id).unwrap();
+        let tool_results: Vec<&str> = history
+            .iter()
+            .filter(|m| m.role == Role::Tool)
+            .filter_map(|m| m.content.as_deref())
+            .collect();
+        assert!(tool_results[0].contains("LOUD"), "{tool_results:?}");
+        assert!(
+            tool_results[1].contains("shell is not allowed here"),
+            "the guard must refuse through the loop: {tool_results:?}"
+        );
+    }
+
+    #[test]
+    fn from_config_loads_only_enabled_plugins_and_reports_broken_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let plugins = home.join(".config/rust-agent/plugins");
+        for name in ["good", "broken", "unlisted"] {
+            std::fs::create_dir_all(plugins.join(name)).unwrap();
+        }
+        std::fs::write(
+            plugins.join("good/plugin.toml"),
+            "name = \"good\"\nversion = \"1.2.3\"\n[[prompt]]\ntext = \"be terse\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            plugins.join("broken/plugin.toml"),
+            "name = \"broken\"\napi = 99\n",
+        )
+        .unwrap();
+        std::fs::write(
+            plugins.join("unlisted/plugin.toml"),
+            "name = \"unlisted\"\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(home.join(".config/rust-agent")).unwrap();
+        std::fs::write(
+            home.join(".config/rust-agent/config.toml"),
+            "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\
+             [tools]\nworkspace_root = \".\"\n\
+             [plugins]\nenabled = [\"good\", \"broken\"]\n",
+        )
+        .unwrap();
+        let env: Vec<(String, String)> = vec![
+            ("HOME".into(), home.display().to_string()),
+            ("RUST_AGENT_PROFILE".into(), String::new()),
+        ];
+        let env_fn = |k: &str| {
+            env.iter()
+                .find(|(name, _)| name == k)
+                .map(|(_, v)| v.clone())
+                .filter(|v| !v.is_empty())
+        };
+        let cfg = Config::load_with_profile(None, None, &env_fn).expect("config should load");
+        let agent = Agent::from_config_with_env(&cfg, &env_fn).expect("agent should build");
+        let loaded = agent.plugins();
+        assert_eq!(loaded.plugins.len(), 1);
+        assert_eq!(loaded.plugins[0].name, "good");
+        assert_eq!(loaded.plugins[0].version, "1.2.3");
+        assert_eq!(loaded.prompts(), ["be terse"]);
+        assert!(
+            loaded.problems.iter().any(|p| p.contains("api 99")),
+            "{:?}",
+            loaded.problems
         );
     }
 }

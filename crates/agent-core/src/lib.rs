@@ -7,6 +7,7 @@ pub mod error;
 pub mod html;
 pub mod message;
 pub mod netguard;
+pub mod plugins;
 pub mod provider;
 pub mod runtime;
 pub mod session;

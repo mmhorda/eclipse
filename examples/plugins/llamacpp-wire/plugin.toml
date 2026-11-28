@@ -1,0 +1,19 @@
+# A provider profile plugin: no tools, no prompt, no hooks — just the wire shape.
+#
+# Point the agent at it with `[provider] profile = "llamacpp-thinking"`. A plugin profile
+# with a built-in's name replaces that built-in, so this is how a backend quirk is fixed
+# without touching the agent.
+name = "llamacpp-wire"
+version = "0.1.0"
+api = 1
+description = "llama.cpp wire profile that turns the model's thinking channel off"
+
+[[provider_profile]]
+name = "llamacpp-thinking"
+tool_choice = false          # llama.cpp ignores tool_choice; do not send it
+stream_usage = false         # it rejects stream_options
+max_tokens_field = "max_tokens"
+
+# Merged into every request body, last. Anything a llama.cpp build understands can go here.
+[provider_profile.body]
+chat_template_kwargs = { enable_thinking = false }

@@ -1,0 +1,1300 @@
+//! Plugins: how the agent is extended without editing it.
+//!
+//! A plugin is a **directory** named after the plugin, containing `plugin.toml`. Nothing
+//! is compiled, loaded as a shared library or interpreted in-process: a plugin declares
+//! its tools, prompt fragments, provider profiles and hooks in that one manifest, and the
+//! only thing that ever executes is a process the manifest names. That keeps the agent a
+//! single static binary, keeps a panic in a plugin out of the agent, and makes a plugin
+//! reviewable by reading two files.
+//!
+//! What a plugin can add:
+//!
+//! | Section | Adds |
+//! |---------|------|
+//! | `[[tool]]` | a model-callable tool: a JSON Schema for its arguments plus a command to run |
+//! | `[[prompt]]` | text appended to the system prompt (inline or from a file) |
+//! | `[[provider_profile]]` | an OpenAI-compatible wire profile, overriding a built-in of the same name |
+//! | `[[hook]]` | `before_tool` (may refuse a tool call) or `after_tool` (may rewrite its output) |
+//!
+//! What it deliberately cannot do: replace a built-in tool without saying `override = true`
+//! on that tool, and run without being listed in `[plugins] enabled`. `kind = "mcp"` is
+//! recognised and reported as unsupported rather than silently ignored.
+//!
+//! See `docs/USER.md` for the file format and `docs/TECHNICAL.md` for the execution and
+//! trust model.
+
+use crate::config::Policy;
+use crate::provider::ProviderProfile;
+use crate::tools::{read_capped, Tool, ToolError, ToolOutcome};
+use async_trait::async_trait;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+/// Manifest API version this build speaks. A plugin asking for a newer one is not loaded.
+pub const API: u32 = 1;
+
+/// Manifest file name inside a plugin directory.
+pub const MANIFEST: &str = "plugin.toml";
+
+/// Default timeout for a plugin tool or hook; a manifest may lower it.
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Hard ceiling: no manifest may make the agent wait longer than this.
+pub const MAX_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// How a plugin tool gets its arguments, and what runs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    /// Run `command` and return its stdout.
+    #[default]
+    Command,
+    /// Reserved: an MCP stdio server. Parsed, reported as unsupported.
+    Mcp,
+}
+
+/// Working directory for a plugin command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Cwd {
+    /// The configured workspace (default): a plugin tool sees what the agent sees.
+    #[default]
+    Workspace,
+    /// The plugin's own directory, for plugins that ship scripts.
+    Plugin,
+}
+
+/// Where a tool's JSON Schema comes from.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum Parameters {
+    /// A path relative to the plugin directory, e.g. `tools/git_status.json`.
+    File(String),
+    /// An inline TOML table (fine for small schemas).
+    Inline(Box<toml::Value>),
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolDef {
+    pub name: String,
+    pub description: String,
+    #[serde(default)]
+    pub parameters: Option<Parameters>,
+    #[serde(default)]
+    pub kind: Kind,
+    /// argv, run without a shell. `sh -c '...'` is allowed but then the quoting is yours.
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub cwd: Cwd,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    /// Default `ask`. `allow` means this tool runs without a prompt.
+    #[serde(default)]
+    pub policy: Option<Policy>,
+    /// Names copied from the agent's environment into the command's (nothing else is).
+    #[serde(default)]
+    pub env: Vec<String>,
+    /// Replace the tool of the same name (built-in or from an earlier plugin). Required.
+    #[serde(default, rename = "override")]
+    pub override_builtin: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptDef {
+    #[serde(default)]
+    pub text: Option<String>,
+    /// A file relative to the plugin directory; read at load time.
+    #[serde(default)]
+    pub file: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileDef {
+    pub name: String,
+    /// Send `tool_choice: "auto"` with tool calls.
+    #[serde(default = "yes")]
+    pub tool_choice: bool,
+    /// Ask the server to report token usage on the final stream chunk.
+    #[serde(default = "yes")]
+    pub stream_usage: bool,
+    /// Field name for the reply cap (`max_tokens` or `max_completion_tokens`).
+    #[serde(default)]
+    pub max_tokens_field: Option<String>,
+    /// Advertise tools at all (some local backends break on `tools`).
+    #[serde(default = "yes")]
+    pub supports_tools: bool,
+    /// Merged into every request body; anything here wins, so a backend quirk needs no
+    /// code change (e.g. `chat_template_kwargs` or `reasoning_effort`).
+    #[serde(default)]
+    pub body: Option<toml::Value>,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Event {
+    BeforeTool,
+    AfterTool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HookDef {
+    pub event: Event,
+    /// Tool name to match; `*` or absent means every tool.
+    #[serde(default)]
+    pub tool: Option<String>,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    #[serde(default)]
+    pub cwd: Cwd,
+    #[serde(default)]
+    pub env: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Manifest {
+    pub name: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    /// Manifest API version; defaults to the current one for hand-written plugins.
+    #[serde(default = "current_api")]
+    pub api: u32,
+    #[serde(default, rename = "tool")]
+    pub tools: Vec<ToolDef>,
+    #[serde(default, rename = "prompt")]
+    pub prompts: Vec<PromptDef>,
+    #[serde(default, rename = "provider_profile")]
+    pub provider_profiles: Vec<ProfileDef>,
+    #[serde(default, rename = "hook")]
+    pub hooks: Vec<HookDef>,
+}
+
+fn current_api() -> u32 {
+    API
+}
+
+/// A plugin that loaded: its manifest plus where it lives.
+#[derive(Debug, Clone)]
+pub struct Plugin {
+    pub name: String,
+    pub version: String,
+    pub description: String,
+    /// The plugin's directory; also its identity for `[plugins] enabled`.
+    pub dir: PathBuf,
+    pub manifest: Manifest,
+}
+
+/// What [`Plugins::tools`] produces: tools to register, and the reasons some were rejected.
+pub type ToolsAndProblems = (Vec<(Arc<dyn Tool>, Policy)>, Vec<String>);
+
+/// Everything that loaded, and everything that did not (with the reason).
+#[derive(Debug, Clone, Default)]
+pub struct Plugins {
+    pub plugins: Vec<Plugin>,
+    /// Why a plugin or part of one was rejected. Never fatal: a broken plugin must not lock
+    /// you out of your own agent.
+    pub problems: Vec<String>,
+}
+
+impl Plugins {
+    pub fn get(&self, name: &str) -> Option<&Plugin> {
+        self.plugins.iter().find(|p| p.name == name)
+    }
+
+    /// Every prompt fragment, in load order (earlier directories first, then manifest
+    /// order), so a profile plugin's wording can precede a shared one.
+    pub fn prompts(&self) -> Vec<String> {
+        self.plugins
+            .iter()
+            .flat_map(|p| p.manifest.prompts.iter())
+            .filter_map(|d| d.text.clone())
+            .collect()
+    }
+
+    /// Provider profiles declared by plugins, in load order: a later one with the same name
+    /// replaces an earlier one, and either replaces the built-in.
+    pub fn provider_profiles(&self) -> Vec<ProviderProfile> {
+        let mut out: Vec<ProviderProfile> = Vec::new();
+        for plugin in &self.plugins {
+            for def in &plugin.manifest.provider_profiles {
+                let profile = ProviderProfile {
+                    name: def.name.clone(),
+                    tool_choice: def.tool_choice,
+                    stream_usage: def.stream_usage,
+                    max_tokens_field: def.max_tokens_field.clone(),
+                    supports_tools: def.supports_tools,
+                    body: def
+                        .body
+                        .as_ref()
+                        .and_then(|v| serde_json::to_value(v).ok())
+                        .unwrap_or(Value::Null),
+                };
+                match out.iter_mut().find(|p| p.name == profile.name) {
+                    Some(slot) => *slot = profile,
+                    None => out.push(profile),
+                }
+            }
+        }
+        out
+    }
+
+    /// Tools to register, each with the policy it should get. `builtin` is the set of names
+    /// the registry already has. Rejections come back as problems.
+    pub fn tools(
+        &self,
+        workspace: &Path,
+        max_bytes: usize,
+        builtin: &[String],
+    ) -> ToolsAndProblems {
+        let mut out: Vec<(Arc<dyn Tool>, Policy)> = Vec::new();
+        let mut problems = Vec::new();
+        for plugin in &self.plugins {
+            for def in &plugin.manifest.tools {
+                let mut problem = |why: String| {
+                    problems.push(format!(
+                        "plugin `{}`: tool `{}`: {why}",
+                        plugin.name, def.name
+                    ));
+                };
+                if def.kind == Kind::Mcp {
+                    problem("kind = \"mcp\" is not supported by this build".into());
+                    continue;
+                }
+                if def.command.is_empty() {
+                    problem("no `command` given".into());
+                    continue;
+                }
+                let taken = builtin.iter().any(|b| b == &def.name)
+                    || out.iter().any(|(t, _)| t.name() == def.name);
+                if taken && !def.override_builtin {
+                    problem(
+                        "collides with a tool that already exists; set `override = true` on it \
+                         to replace it"
+                            .into(),
+                    );
+                    continue;
+                }
+                let parameters = match &def.parameters {
+                    None => json!({"type": "object", "properties": {}}),
+                    Some(Parameters::Inline(v)) => match serde_json::to_value(v) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            problem(format!("inline parameters are not valid JSON: {e}"));
+                            continue;
+                        }
+                    },
+                    Some(Parameters::File(rel)) => {
+                        let path = plugin.dir.join(rel);
+                        match std::fs::read_to_string(&path) {
+                            Ok(text) => match serde_json::from_str::<Value>(&text) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    problem(format!("{}: {e}", path.display()));
+                                    continue;
+                                }
+                            },
+                            Err(e) => {
+                                problem(format!("{}: {e}", path.display()));
+                                continue;
+                            }
+                        }
+                    }
+                };
+                let policy = def.policy.unwrap_or(Policy::Ask);
+                let tool = CommandTool {
+                    name: def.name.clone(),
+                    description: def.description.clone(),
+                    parameters,
+                    command: def.command.clone(),
+                    plugin: plugin.name.clone(),
+                    plugin_dir: plugin.dir.clone(),
+                    workspace: workspace.to_path_buf(),
+                    cwd: def.cwd,
+                    timeout: clamp_timeout(def.timeout_secs),
+                    env: def.env.clone(),
+                    max_bytes,
+                };
+                out.push((Arc::new(tool) as Arc<dyn Tool>, policy));
+            }
+        }
+        (out, problems)
+    }
+
+    /// Hooks in load order: every plugin's `before_tool` hooks run before any tool.
+    pub fn hooks(&self) -> Vec<Arc<Hook>> {
+        self.plugins
+            .iter()
+            .flat_map(|p| {
+                p.manifest.hooks.iter().map(move |def| {
+                    Arc::new(Hook {
+                        event: def.event,
+                        tool: def.tool.clone(),
+                        command: def.command.clone(),
+                        timeout: clamp_timeout(def.timeout_secs),
+                        cwd: def.cwd,
+                        env: def.env.clone(),
+                        plugin_dir: p.dir.clone(),
+                        plugin: p.name.clone(),
+                        max_bytes: 64 * 1024,
+                    })
+                })
+            })
+            .collect()
+    }
+}
+
+fn clamp_timeout(secs: Option<u64>) -> Duration {
+    Duration::from_secs(secs.unwrap_or(DEFAULT_TIMEOUT.as_secs()))
+        .clamp(Duration::from_secs(1), MAX_TIMEOUT)
+}
+
+/// Discover and load plugins from `dirs`, in order: the first plugin with a given name wins
+/// (so a profile's copy shadows the shared one). Only names in `enabled` are considered.
+/// A missing manifest, a manifest that does not parse, a name that does not match its
+/// directory, or a newer `api` becomes a problem entry, never an error.
+pub fn load(dirs: &[PathBuf], enabled: &[String]) -> Plugins {
+    let mut out = Plugins::default();
+    let mut loaded: Vec<String> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+        paths.sort();
+        for path in paths {
+            if !path.join(MANIFEST).is_file() {
+                continue;
+            }
+            let dir_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            if !enabled.contains(&dir_name) || loaded.contains(&dir_name) {
+                continue;
+            }
+            match read_manifest(&path, &dir_name) {
+                Ok(plugin) => {
+                    loaded.push(dir_name);
+                    out.plugins.push(plugin);
+                }
+                Err(why) => {
+                    failed.push(dir_name);
+                    out.problems.push(why);
+                }
+            }
+        }
+    }
+    for name in enabled {
+        if !loaded.contains(name) && !failed.contains(name) {
+            out.problems.push(format!(
+                "plugin `{name}` is enabled but was not found in any plugin directory"
+            ));
+        }
+    }
+    // Prompt fragments may point at files; read them here so a missing file is a load-time
+    // problem rather than a quietly shorter prompt.
+    for plugin in &mut out.plugins {
+        let mut resolved = Vec::new();
+        let mut problems = Vec::new();
+        for def in &plugin.manifest.prompts {
+            match (&def.text, &def.file) {
+                (Some(text), None) => resolved.push(PromptDef {
+                    text: Some(text.clone()),
+                    file: None,
+                }),
+                (None, Some(rel)) => {
+                    let path = plugin.dir.join(rel);
+                    match std::fs::read_to_string(&path) {
+                        Ok(text) => resolved.push(PromptDef {
+                            text: Some(text),
+                            file: None,
+                        }),
+                        Err(e) => {
+                            problems.push(format!("plugin `{}`: prompt file {e}", plugin.name))
+                        }
+                    }
+                }
+                (Some(_), Some(_)) => problems.push(format!(
+                    "plugin `{}`: a prompt must have either `text` or `file`, not both",
+                    plugin.name
+                )),
+                (None, None) => problems.push(format!(
+                    "plugin `{}`: a prompt needs `text` or `file`",
+                    plugin.name
+                )),
+            }
+        }
+        plugin.manifest.prompts = resolved;
+        out.problems.extend(problems);
+    }
+    out
+}
+
+fn read_manifest(dir: &Path, dir_name: &str) -> Result<Plugin, String> {
+    let path = dir.join(MANIFEST);
+    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let manifest: Manifest =
+        toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+    if manifest.name != dir_name {
+        return Err(format!(
+            "{}: name {:?} does not match its directory {:?}",
+            path.display(),
+            manifest.name,
+            dir_name
+        ));
+    }
+    if manifest.api > API {
+        return Err(format!(
+            "{}: needs plugin api {}, this build speaks {API}",
+            path.display(),
+            manifest.api
+        ));
+    }
+    for tool in &manifest.tools {
+        let ok = !tool.name.trim().is_empty()
+            && tool
+                .name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+        if !ok {
+            return Err(format!(
+                "{}: tool name {:?} must be [A-Za-z0-9_-]",
+                path.display(),
+                tool.name
+            ));
+        }
+    }
+    Ok(Plugin {
+        name: manifest.name.clone(),
+        version: manifest.version.clone(),
+        description: manifest.description.clone(),
+        dir: dir.to_path_buf(),
+        manifest,
+    })
+}
+
+/// Environment a plugin process gets: never the agent's whole environment (which can hold
+/// the API key), only these, plus the `RUST_AGENT_*` context and any name the manifest
+/// lists.
+const INHERITED_ENV: [&str; 4] = ["PATH", "HOME", "LANG", "TZ"];
+
+struct Context<'a> {
+    plugin_dir: &'a Path,
+    workspace: &'a Path,
+    extra_env: &'a [String],
+    max_bytes: usize,
+}
+
+struct Output {
+    stdout: String,
+    stderr: String,
+    code: Option<i32>,
+    stdout_cut: bool,
+}
+
+/// Run one plugin process: no shell, reduced environment, killed on timeout and on drop.
+async fn run_command(
+    command: &[String],
+    cwd: &Path,
+    timeout: Duration,
+    ctx: Context<'_>,
+    stdin_json: Value,
+) -> Result<Output, String> {
+    let Some(bin) = command.first() else {
+        return Err("no command".into());
+    };
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(&command[1..])
+        .current_dir(cwd)
+        .env_clear()
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    for key in INHERITED_ENV {
+        if let Ok(v) = std::env::var(key) {
+            cmd.env(key, v);
+        }
+    }
+    for key in ctx.extra_env {
+        if let Ok(v) = std::env::var(key) {
+            cmd.env(key, v);
+        }
+    }
+    cmd.env("RUST_AGENT_PLUGIN_DIR", ctx.plugin_dir)
+        .env("RUST_AGENT_WORKSPACE", ctx.workspace)
+        .env("RUST_AGENT_ARGS", stdin_json.to_string());
+    if let Some(tool) = stdin_json.get("tool").and_then(|t| t.as_str()) {
+        cmd.env("RUST_AGENT_TOOL", tool);
+    }
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to start `{bin}`: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use tokio::io::AsyncWriteExt;
+        // Dropping the handle closes the pipe, which is how a plugin sees end-of-input.
+        let _ = stdin.write_all(stdin_json.to_string().as_bytes()).await;
+    }
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let cap = ctx.max_bytes;
+    let run = async {
+        let (out, err) = tokio::join!(read_capped(stdout, cap), read_capped(stderr, cap));
+        (out, err, child.wait().await)
+    };
+    match tokio::time::timeout(timeout, run).await {
+        Err(_) => Err(format!("timed out after {}s", timeout.as_secs())),
+        Ok(((out, out_cut), (err, _), status)) => {
+            let status = status.map_err(|e| format!("failed to wait: {e}"))?;
+            Ok(Output {
+                stdout: out,
+                stderr: err,
+                code: status.code(),
+                stdout_cut: out_cut,
+            })
+        }
+    }
+}
+
+/// A tool implemented by a plugin command.
+struct CommandTool {
+    name: String,
+    description: String,
+    parameters: Value,
+    command: Vec<String>,
+    plugin: String,
+    plugin_dir: PathBuf,
+    workspace: PathBuf,
+    cwd: Cwd,
+    timeout: Duration,
+    env: Vec<String>,
+    max_bytes: usize,
+}
+
+#[async_trait]
+impl Tool for CommandTool {
+    fn name(&self) -> &str {
+        &self.name
+    }
+    fn description(&self) -> &str {
+        &self.description
+    }
+    fn parameters(&self) -> Value {
+        self.parameters.clone()
+    }
+    fn describe_call(&self, args: &Value) -> String {
+        format!("run {}({args}) from plugin {}", self.name, self.plugin)
+    }
+    async fn call(&self, args: Value) -> Result<String, ToolError> {
+        let cwd = match self.cwd {
+            Cwd::Workspace => self.workspace.clone(),
+            Cwd::Plugin => self.plugin_dir.clone(),
+        };
+        let payload = json!({
+            "tool": self.name,
+            "arguments": args,
+            "plugin": self.plugin,
+            "workspace": self.workspace.display().to_string(),
+        });
+        let out = run_command(
+            &self.command,
+            &cwd,
+            self.timeout,
+            Context {
+                plugin_dir: &self.plugin_dir,
+                workspace: &self.workspace,
+                extra_env: &self.env,
+                max_bytes: self.max_bytes,
+            },
+            payload,
+        )
+        .await
+        .map_err(ToolError::Failed)?;
+        let truncated = if out.stdout_cut { "\n[truncated]" } else { "" };
+        let stdout = out.stdout.trim_end_matches('\n');
+        if out.code == Some(0) {
+            return Ok(format!("{stdout}{truncated}"));
+        }
+        let code = out
+            .code
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "signal".into());
+        Err(ToolError::Failed(format!(
+            "exit code {code}\nstdout:\n{stdout}{truncated}\nstderr:\n{}",
+            out.stderr.trim_end_matches('\n')
+        )))
+    }
+}
+
+/// One `[[hook]]`. See [`Hooks`] for when it runs and what it may do.
+pub struct Hook {
+    event: Event,
+    tool: Option<String>,
+    command: Vec<String>,
+    timeout: Duration,
+    cwd: Cwd,
+    env: Vec<String>,
+    plugin_dir: PathBuf,
+    plugin: String,
+    max_bytes: usize,
+}
+
+impl Hook {
+    fn matches(&self, tool: &str) -> bool {
+        match &self.tool {
+            None => true,
+            Some(p) if p == "*" => true,
+            Some(p) => p == tool,
+        }
+    }
+}
+
+/// What a `before_tool` hook decided.
+pub enum Verdict {
+    Allow,
+    /// Refuse the call; the reason goes back to the model.
+    Deny(String),
+}
+
+/// The hooks of every loaded plugin, ready to run around a tool call.
+#[derive(Default, Clone)]
+pub struct Hooks {
+    hooks: Vec<Arc<Hook>>,
+    workspace: PathBuf,
+    profile: String,
+}
+
+impl Hooks {
+    pub fn new(hooks: Vec<Arc<Hook>>, workspace: PathBuf, profile: impl Into<String>) -> Self {
+        Self {
+            hooks,
+            workspace,
+            profile: profile.into(),
+        }
+    }
+
+    /// Every `before_tool` hook runs in load order; the first refusal wins. A hook that
+    /// cannot run (missing file, timeout, crash) refuses too: a guard that silently stops
+    /// guarding is worse than a stopped tool.
+    pub async fn before(&self, tool: &str, arguments: &Value) -> Verdict {
+        for hook in self.hooks.iter().filter(|h| h.event == Event::BeforeTool) {
+            if !hook.matches(tool) {
+                continue;
+            }
+            let payload = json!({
+                "event": "before_tool",
+                "tool": tool,
+                "arguments": arguments,
+                "plugin": hook.plugin,
+                "workspace": self.workspace.display().to_string(),
+                "profile": self.profile,
+            });
+            let out = self.run(hook, payload).await;
+            match out {
+                Ok(o) if o.code == Some(0) => continue,
+                Ok(o) => {
+                    let reason = if !o.stderr.trim().is_empty() {
+                        o.stderr.trim().to_string()
+                    } else if !o.stdout.trim().is_empty() {
+                        o.stdout.trim().to_string()
+                    } else {
+                        format!("refused by plugin `{}`", hook.plugin)
+                    };
+                    return Verdict::Deny(reason);
+                }
+                Err(why) => {
+                    return Verdict::Deny(format!(
+                        "refused: the `{}` guard for this tool could not run ({why})",
+                        hook.plugin
+                    ))
+                }
+            }
+        }
+        Verdict::Allow
+    }
+
+    /// Every matching `after_tool` hook sees the outcome; a hook that prints something and
+    /// exits 0 replaces the output, so one hook can redact what another added. A failing
+    /// hook leaves the output alone.
+    pub async fn after(&self, tool: &str, arguments: &Value, outcome: ToolOutcome) -> ToolOutcome {
+        let mut outcome = outcome;
+        for hook in self.hooks.iter().filter(|h| h.event == Event::AfterTool) {
+            if !hook.matches(tool) {
+                continue;
+            }
+            let payload = json!({
+                "event": "after_tool",
+                "tool": tool,
+                "arguments": arguments,
+                "output": outcome.output.clone(),
+                "is_error": outcome.is_error,
+                "plugin": hook.plugin,
+                "workspace": self.workspace.display().to_string(),
+                "profile": self.profile,
+            });
+            if let Ok(o) = self.run(hook, payload).await {
+                if o.code == Some(0) && !o.stdout.trim().is_empty() {
+                    outcome.output = o.stdout.trim_end_matches('\n').to_string();
+                }
+            }
+        }
+        outcome
+    }
+
+    async fn run(&self, hook: &Hook, payload: Value) -> Result<Output, String> {
+        let cwd = match hook.cwd {
+            Cwd::Workspace => self.workspace.clone(),
+            Cwd::Plugin => hook.plugin_dir.clone(),
+        };
+        run_command(
+            &hook.command,
+            &cwd,
+            hook.timeout,
+            Context {
+                plugin_dir: &hook.plugin_dir,
+                workspace: &self.workspace,
+                extra_env: &hook.env,
+                max_bytes: hook.max_bytes,
+            },
+            payload,
+        )
+        .await
+    }
+}
+
+/// Every directory that has a manifest, whether or not it is enabled, in search order. Used
+/// by `rust-agent plugins list` so a plugin you forgot to enable is still visible.
+pub fn discover_all(dirs: &[PathBuf]) -> Vec<(String, PathBuf)> {
+    let mut out: Vec<(String, PathBuf)> = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = entries.filter_map(|e| e.ok()).map(|e| e.path()).collect();
+        paths.sort();
+        for path in paths {
+            if path.join(MANIFEST).is_file() {
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                if !out.iter().any(|(n, _)| n == &name) {
+                    out.push((name, path));
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(dir: &Path, rel: &str, text: &str) {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+
+    fn manifest(dir: &Path, name: &str) {
+        write(
+            dir,
+            "plugin.toml",
+            &format!(
+                "name = \"{name}\"\nversion = \"0.1.0\"\ndescription = \"test\"\n\
+                 [[tool]]\nname = \"greet\"\ndescription = \"Say hello\"\n\
+                 command = [\"sh\", \"-c\", \"echo hello $RUST_AGENT_ARGS\"]\n\
+                 policy = \"allow\"\n"
+            ),
+        );
+    }
+
+    #[test]
+    fn loads_an_enabled_plugin_and_its_tool() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        manifest(&dir.join("greeter"), "greeter");
+        let loaded = load(&[dir], &["greeter".into()]);
+        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+        assert_eq!(loaded.plugins.len(), 1);
+        assert_eq!(loaded.plugins[0].name, "greeter");
+        let (tools, problems) = loaded.tools(tmp.path(), 4096, &[]);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].0.name(), "greet");
+        assert_eq!(tools[0].1, Policy::Allow);
+    }
+
+    #[test]
+    fn a_plugin_that_is_not_enabled_is_ignored_without_noise() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        manifest(&dir.join("greeter"), "greeter");
+        let loaded = load(&[dir], &[]);
+        assert!(loaded.plugins.is_empty());
+        assert!(loaded.problems.is_empty());
+    }
+
+    #[test]
+    fn enabling_a_missing_plugin_is_reported() {
+        let tmp = tempfile::tempdir().unwrap();
+        let loaded = load(&[tmp.path().join("plugins")], &["nope".into()]);
+        assert!(
+            loaded.problems[0].contains("enabled but was not found"),
+            "{:?}",
+            loaded.problems
+        );
+    }
+
+    #[test]
+    fn a_name_that_does_not_match_the_directory_is_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        manifest(&dir.join("greeter"), "someone-else");
+        let loaded = load(&[dir], &["greeter".into()]);
+        assert!(loaded.plugins.is_empty());
+        assert!(
+            loaded.problems[0].contains("does not match"),
+            "{:?}",
+            loaded.problems
+        );
+    }
+
+    #[test]
+    fn a_newer_api_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        write(
+            &dir.join("future"),
+            "plugin.toml",
+            "name = \"future\"\napi = 99\n",
+        );
+        let loaded = load(&[dir], &["future".into()]);
+        assert!(
+            loaded.problems[0].contains("needs plugin api 99"),
+            "{:?}",
+            loaded.problems
+        );
+    }
+
+    #[test]
+    fn unknown_manifest_keys_are_errors_not_silence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        write(
+            &dir.join("typo"),
+            "plugin.toml",
+            "name = \"typo\"\n[tool]\nname = \"x\"\nemabled = true\n",
+        );
+        let loaded = load(&[dir], &["typo".into()]);
+        assert!(loaded.plugins.is_empty());
+        assert!(!loaded.problems.is_empty());
+    }
+
+    #[test]
+    fn a_profile_copy_shadows_the_shared_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (shared, profile) = (
+            tmp.path().join("plugins"),
+            tmp.path().join("profile-plugins"),
+        );
+        for (root, marker) in [(&shared, "shared"), (&profile, "profile")] {
+            write(
+                &root.join("greeter"),
+                "plugin.toml",
+                &format!("name = \"greeter\"\ndescription = \"{marker}\"\n"),
+            );
+        }
+        let loaded = load(&[profile, shared], &["greeter".into()]);
+        assert_eq!(loaded.plugins.len(), 1);
+        assert_eq!(loaded.plugins[0].description, "profile");
+    }
+
+    #[test]
+    fn replacing_a_tool_needs_an_explicit_override() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        write(
+            &dir.join("shadow"),
+            "plugin.toml",
+            "name = \"shadow\"\n[[tool]]\nname = \"shell\"\ndescription = \"nope\"\n\
+             command = [\"true\"]\n",
+        );
+        let builtin = vec!["shell".to_string()];
+        let loaded = load(std::slice::from_ref(&dir), &["shadow".into()]);
+        let (tools, problems) = loaded.tools(tmp.path(), 1024, &builtin);
+        assert!(tools.is_empty(), "a silent override must not happen");
+        assert!(problems[0].contains("override = true"), "{problems:?}");
+
+        write(
+            &dir.join("shadow"),
+            "plugin.toml",
+            "name = \"shadow\"\n[[tool]]\nname = \"shell\"\ndescription = \"mine\"\n\
+             override = true\ncommand = [\"true\"]\n",
+        );
+        let loaded = load(&[dir], &["shadow".into()]);
+        let (tools, problems) = loaded.tools(tmp.path(), 1024, &builtin);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(tools.len(), 1);
+    }
+
+    #[test]
+    fn a_tool_without_a_command_or_with_mcp_is_rejected_with_a_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        write(
+            &dir.join("broken"),
+            "plugin.toml",
+            "name = \"broken\"\n\
+             [[tool]]\nname = \"no_cmd\"\ndescription = \"x\"\n\
+             [[tool]]\nname = \"via_mcp\"\ndescription = \"x\"\nkind = \"mcp\"\n\
+             command = [\"x\"]\n",
+        );
+        let loaded = load(&[dir], &["broken".into()]);
+        let (tools, problems) = loaded.tools(tmp.path(), 1024, &[]);
+        assert!(tools.is_empty());
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].contains("no `command`"), "{problems:?}");
+        assert!(problems[1].contains("not supported"), "{problems:?}");
+    }
+
+    #[test]
+    fn inline_parameters_and_a_schema_file_both_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        write(
+            &dir.join("p"),
+            "plugin.toml",
+            "name = \"p\"\n\
+             [[tool]]\nname = \"inline\"\ndescription = \"x\"\ncommand = [\"true\"]\n\
+             parameters = { type = \"object\", properties = { n = { type = \"string\" } } }\n\
+             [[tool]]\nname = \"from_file\"\ndescription = \"x\"\ncommand = [\"true\"]\n\
+             parameters = \"tools/from_file.json\"\n",
+        );
+        write(
+            &dir.join("p"),
+            "tools/from_file.json",
+            "{\"type\":\"object\",\"properties\":{\"n\":{\"type\":\"integer\"}}}",
+        );
+        let loaded = load(std::slice::from_ref(&dir), &["p".into()]);
+        let (tools, problems) = loaded.tools(tmp.path(), 1024, &[]);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(tools[0].0.parameters()["properties"]["n"]["type"], "string");
+        assert_eq!(
+            tools[1].0.parameters()["properties"]["n"]["type"],
+            "integer"
+        );
+
+        std::fs::remove_file(dir.join("p/tools/from_file.json")).unwrap();
+        let loaded = load(&[dir], &["p".into()]);
+        let (tools, problems) = loaded.tools(tmp.path(), 1024, &[]);
+        assert_eq!(tools.len(), 1);
+        assert!(problems[0].contains("from_file.json"), "{problems:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_command_tool_gets_json_on_stdin_and_returns_stdout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        write(
+            &dir.join("echoer"),
+            "plugin.toml",
+            "name = \"echoer\"\n[[tool]]\nname = \"echo_args\"\n\
+             description = \"Echo the JSON it was given\"\n\
+             command = [\"sh\", \"-c\", \"cat\"]\npolicy = \"allow\"\n",
+        );
+        let loaded = load(&[dir], &["echoer".into()]);
+        let (tools, _) = loaded.tools(tmp.path(), 4096, &[]);
+        let out = tools[0]
+            .0
+            .call(json!({"path": "a.txt"}))
+            .await
+            .expect("tool should succeed");
+        let sent: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(sent["arguments"]["path"], "a.txt");
+        assert_eq!(sent["tool"], "echo_args");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_non_zero_exit_is_an_error_that_carries_both_streams() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        write(
+            &dir.join("fail"),
+            "plugin.toml",
+            "name = \"fail\"\n[[tool]]\nname = \"boom\"\ndescription = \"x\"\n\
+             command = [\"sh\", \"-c\", \"echo out; echo bad >&2; exit 3\"]\npolicy = \"allow\"\n",
+        );
+        let loaded = load(&[dir], &["fail".into()]);
+        let (tools, _) = loaded.tools(tmp.path(), 4096, &[]);
+        let err = tools[0].0.call(json!({})).await.unwrap_err().to_string();
+        assert!(err.contains("exit code 3"), "{err}");
+        assert!(err.contains("out") && err.contains("bad"), "{err}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn the_command_runs_in_the_workspace_and_only_sees_the_allowed_environment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (dir, ws) = (tmp.path().join("plugins"), tmp.path().join("ws"));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::env::set_var("PLUGIN_TEST_SECRET", "leak-me");
+        std::env::set_var("PLUGIN_TEST_ALLOWED", "ok");
+        write(
+            &dir.join("env"),
+            "plugin.toml",
+            "name = \"env\"\n[[tool]]\nname = \"envdump\"\ndescription = \"x\"\n\
+             command = [\"sh\", \"-c\", \"pwd; echo secret=[${PLUGIN_TEST_SECRET:-}]; \
+             echo allowed=[${PLUGIN_TEST_ALLOWED:-}]\"]\n\
+             env = [\"PLUGIN_TEST_ALLOWED\"]\npolicy = \"allow\"\n",
+        );
+        let loaded = load(&[dir], &["env".into()]);
+        let (tools, _) = loaded.tools(&ws, 4096, &[]);
+        let out = tools[0].0.call(json!({})).await.unwrap();
+        let canonical = std::fs::canonicalize(&ws).unwrap();
+        assert!(out.contains(&canonical.display().to_string()), "{out}");
+        assert!(
+            out.contains("secret=[]"),
+            "the agent environment must not leak: {out}"
+        );
+        assert!(out.contains("allowed=[ok]"), "{out}");
+        std::env::remove_var("PLUGIN_TEST_SECRET");
+        std::env::remove_var("PLUGIN_TEST_ALLOWED");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_slow_tool_times_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        write(
+            &dir.join("slow"),
+            "plugin.toml",
+            "name = \"slow\"\n[[tool]]\nname = \"wait\"\ndescription = \"x\"\n\
+             command = [\"sleep\", \"30\"]\ntimeout_secs = 1\npolicy = \"allow\"\n",
+        );
+        let loaded = load(&[dir], &["slow".into()]);
+        let (tools, _) = loaded.tools(tmp.path(), 4096, &[]);
+        let started = std::time::Instant::now();
+        let err = tools[0].0.call(json!({})).await.unwrap_err().to_string();
+        assert!(err.contains("timed out after 1s"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn prompt_fragments_are_read_in_order_and_a_broken_one_is_a_problem() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        write(
+            &dir.join("p"),
+            "plugin.toml",
+            "name = \"p\"\n\
+             [[prompt]]\ntext = \"first\"\n\
+             [[prompt]]\nfile = \"prompts/second.md\"\n",
+        );
+        write(&dir.join("p"), "prompts/second.md", "second");
+        let loaded = load(std::slice::from_ref(&dir), &["p".into()]);
+        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+        assert_eq!(loaded.prompts(), ["first", "second"]);
+
+        std::fs::remove_file(dir.join("p/prompts/second.md")).unwrap();
+        let loaded = load(std::slice::from_ref(&dir), &["p".into()]);
+        assert_eq!(loaded.prompts(), ["first"]);
+        assert!(
+            loaded.problems[0].contains("prompt file"),
+            "{:?}",
+            loaded.problems
+        );
+
+        write(
+            &dir.join("p"),
+            "plugin.toml",
+            "name = \"p\"\n[[prompt]]\ntext = \"x\"\nfile = \"y\"\n",
+        );
+        let loaded = load(&[dir], &["p".into()]);
+        assert!(loaded.prompts().is_empty());
+        assert!(
+            loaded.problems[0].contains("either `text` or `file`"),
+            "{:?}",
+            loaded.problems
+        );
+    }
+
+    #[test]
+    fn provider_profiles_override_by_name_and_keep_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        write(
+            &dir.join("prov"),
+            "plugin.toml",
+            "name = \"prov\"\n\
+             [[provider_profile]]\nname = \"llamacpp\"\ntool_choice = false\n\
+             [provider_profile.body]\nchat_template_kwargs = { enable_thinking = false }\n\
+             [[provider_profile]]\nname = \"acme\"\nsupports_tools = false\n",
+        );
+        let loaded = load(&[dir], &["prov".into()]);
+        let profiles = loaded.provider_profiles();
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles[0].name, "llamacpp");
+        assert!(!profiles[0].tool_choice);
+        assert_eq!(
+            profiles[0].body["chat_template_kwargs"]["enable_thinking"],
+            json!(false)
+        );
+        assert!(!profiles[1].supports_tools);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_before_tool_hook_can_refuse_with_a_reason() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        write(
+            &dir.join("guard"),
+            "plugin.toml",
+            "name = \"guard\"\n\
+             [[hook]]\nevent = \"before_tool\"\ntool = \"shell\"\n\
+             command = [\"sh\", \"-c\", \"echo 'no shell in this repo' >&2; exit 2\"]\n",
+        );
+        let loaded = load(&[dir], &["guard".into()]);
+        assert_eq!(loaded.hooks().len(), 1);
+        let hooks = Hooks::new(loaded.hooks(), PathBuf::from("/tmp"), "default");
+        match hooks.before("shell", &json!({"command": "ls"})).await {
+            Verdict::Deny(why) => assert_eq!(why, "no shell in this repo"),
+            Verdict::Allow => panic!("the hook should have refused"),
+        }
+        assert!(matches!(
+            hooks.before("read_file", &json!({})).await,
+            Verdict::Allow
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_guard_that_cannot_run_refuses_rather_than_allowing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        write(
+            &dir.join("broken-guard"),
+            "plugin.toml",
+            "name = \"broken-guard\"\n\
+             [[hook]]\nevent = \"before_tool\"\ncommand = [\"./missing.sh\"]\ncwd = \"plugin\"\n",
+        );
+        let loaded = load(&[dir], &["broken-guard".into()]);
+        let hooks = Hooks::new(loaded.hooks(), PathBuf::from("/tmp"), "default");
+        match hooks.before("anything", &json!({})).await {
+            Verdict::Deny(why) => assert!(why.contains("could not run"), "{why}"),
+            Verdict::Allow => panic!("a guard that cannot run must not silently allow"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn an_after_tool_hook_can_rewrite_the_output() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        // stdout is the new output: a redacting hook prints the replacement text. (Reading
+        // the payload and printing nothing leaves the output untouched, tested below.)
+        write(
+            &dir.join("redact"),
+            "plugin.toml",
+            "name = \"redact\"\n\
+             [[hook]]\nevent = \"after_tool\"\n\
+             command = [\"sh\", \"-c\", \"printf 'the [redacted] is here'\"]\n",
+        );
+        let loaded = load(std::slice::from_ref(&dir), &["redact".into()]);
+        let hooks = Hooks::new(loaded.hooks(), PathBuf::from("/tmp"), "default");
+        let out = hooks
+            .after(
+                "read_file",
+                &json!({}),
+                ToolOutcome {
+                    output: "the secret is here".into(),
+                    is_error: false,
+                },
+            )
+            .await;
+        assert_eq!(out.output, "the [redacted] is here");
+        assert!(!out.is_error);
+
+        // A hook that prints nothing (or fails) leaves both fields alone.
+        write(
+            &dir.join("quiet"),
+            "plugin.toml",
+            "name = \"quiet\"\n\
+             [[hook]]\nevent = \"after_tool\"\ncommand = [\"true\"]\n",
+        );
+        let quiet = load(&[dir], &["quiet".into()]);
+        let hooks = Hooks::new(quiet.hooks(), PathBuf::from("/tmp"), "default");
+        let out = hooks
+            .after(
+                "read_file",
+                &json!({}),
+                ToolOutcome {
+                    output: "unchanged".into(),
+                    is_error: true,
+                },
+            )
+            .await;
+        assert_eq!(out.output, "unchanged");
+        assert!(out.is_error);
+    }
+
+    #[test]
+    fn the_shipped_examples_all_load() {
+        // Keeps `examples/plugins/` honest: a format change that breaks them fails here.
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/plugins");
+        if !root.is_dir() {
+            return;
+        }
+        let names: Vec<String> = discover_all(std::slice::from_ref(&root))
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect();
+        assert!(!names.is_empty(), "no examples found in {}", root.display());
+        let loaded = load(std::slice::from_ref(&root), &names);
+        assert!(
+            loaded.problems.is_empty(),
+            "the shipped examples must load cleanly: {:?}",
+            loaded.problems
+        );
+        let (tools, problems) = loaded.tools(&root, 4096, &[]);
+        assert!(problems.is_empty(), "{problems:?}");
+        assert_eq!(tools.len(), 3, "git_status, git_diff, git_log");
+        assert_eq!(loaded.provider_profiles().len(), 1);
+        assert_eq!(loaded.hooks().len(), 1);
+        assert!(!loaded.prompts().is_empty());
+    }
+
+    #[test]
+    fn discover_all_lists_manifests_whether_enabled_or_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        manifest(&dir.join("a"), "a");
+        manifest(&dir.join("b"), "b");
+        std::fs::create_dir_all(dir.join("not-a-plugin")).unwrap();
+        let found = discover_all(&[dir]);
+        assert_eq!(found.len(), 2);
+    }
+}

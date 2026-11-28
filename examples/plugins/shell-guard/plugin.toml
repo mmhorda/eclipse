@@ -1,0 +1,14 @@
+# A guard plugin: it adds no tools, it constrains the ones that exist.
+#
+# A failing guard refuses the call (fail closed), so keep it simple and fast.
+name = "shell-guard"
+version = "0.1.0"
+api = 1
+description = "Refuses destructive shell commands"
+
+[[hook]]
+event = "before_tool"
+tool = "shell"
+command = ["./guard.sh"]
+cwd = "plugin"
+timeout_secs = 5

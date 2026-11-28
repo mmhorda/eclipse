@@ -35,9 +35,78 @@ pub struct OpenAiProvider {
     api_key: Option<String>,
     model: String,
     temperature: Option<f64>,
+    max_tokens: Option<u32>,
+    profile: ProviderProfile,
     stream: bool,
     max_retries: u32,
     retry_base_delay: Duration,
+}
+
+/// How a request is shaped for one backend dialect. Everything here is wire detail: the
+/// conversation, the tools and the prompt never depend on it.
+///
+/// Built in: `openai` and `llamacpp`. A plugin may declare more, and a plugin profile with a
+/// built-in's name replaces it, so a backend quirk needs no code change.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderProfile {
+    pub name: String,
+    /// Send `tool_choice: "auto"` alongside `tools`.
+    pub tool_choice: bool,
+    /// Ask for `stream_options: {include_usage: true}` (OpenAI reports token usage that way;
+    /// some local servers reject the field).
+    pub stream_usage: bool,
+    /// Field name for [`ProviderConfig::max_tokens`]: `max_tokens` or
+    /// `max_completion_tokens`.
+    pub max_tokens_field: Option<String>,
+    /// Advertise tools at all. `false` for backends that break on the `tools` array.
+    pub supports_tools: bool,
+    /// Merged into every request body last, so it wins over the fields above. This is the
+    /// escape hatch for `chat_template_kwargs`, `reasoning_effort` and friends.
+    pub body: serde_json::Value,
+}
+
+impl Default for ProviderProfile {
+    fn default() -> Self {
+        Self::builtin("openai").expect("openai is a built-in profile")
+    }
+}
+
+impl ProviderProfile {
+    fn make(name: &str, tool_choice: bool, stream_usage: bool, body: serde_json::Value) -> Self {
+        Self {
+            name: name.into(),
+            tool_choice,
+            stream_usage,
+            max_tokens_field: Some("max_tokens".into()),
+            supports_tools: true,
+            body,
+        }
+    }
+
+    /// One of the profiles compiled in, or `None` if there is no such built-in.
+    pub fn builtin(name: &str) -> Option<Self> {
+        match name {
+            "openai" | "" => Some(Self::make("openai", true, true, json!({}))),
+            // llama.cpp (and most local servers) accept `tools` but choke on
+            // `stream_options`; they have no `tool_choice` knob worth sending.
+            "llamacpp" => Some(Self::make("llamacpp", false, false, json!({}))),
+            _ => None,
+        }
+    }
+
+    /// Resolve `name` against the built-ins and the profiles plugins declared, plugins
+    /// winning on a name collision.
+    pub fn resolve(name: &str, from_plugins: &[ProviderProfile]) -> crate::Result<Self> {
+        if let Some(p) = from_plugins.iter().find(|p| p.name == name) {
+            return Ok(p.clone());
+        }
+        Self::builtin(name).ok_or_else(|| {
+            crate::Error::Config(format!(
+                "unknown provider profile {name:?}; built in: openai, llamacpp, or one a \
+                 plugin declares"
+            ))
+        })
+    }
 }
 
 /// Longest wait honoured from a `Retry-After` header; a server asking for more is
@@ -77,6 +146,12 @@ impl fmt::Debug for OpenAiProvider {
 
 impl OpenAiProvider {
     pub fn new(cfg: &ProviderConfig) -> Result<Self> {
+        Self::with_profiles(cfg, &[])
+    }
+
+    /// Build the provider, resolving `provider.profile` against the built-in profiles and
+    /// the ones plugins declared.
+    pub fn with_profiles(cfg: &ProviderConfig, from_plugins: &[ProviderProfile]) -> Result<Self> {
         let base = cfg.base_url.trim().trim_end_matches('/');
         if base.is_empty() {
             return Err(Error::Config("provider.base_url is not set".into()));
@@ -85,28 +160,61 @@ impl OpenAiProvider {
             .timeout(Duration::from_secs(cfg.timeout_secs))
             .build()
             .map_err(|e| Error::Provider(e.to_string()))?;
+        let profile =
+            ProviderProfile::resolve(cfg.profile.as_deref().unwrap_or("openai"), from_plugins)?;
         Ok(Self {
             client,
             url: format!("{base}/chat/completions"),
             api_key: cfg.api_key.clone().filter(|k| !k.is_empty()),
             model: cfg.model.clone(),
             temperature: cfg.temperature,
+            max_tokens: cfg.max_tokens,
+            profile,
             stream: cfg.stream,
             max_retries: cfg.max_retries,
             retry_base_delay: Duration::from_millis(cfg.retry_base_delay_ms),
         })
     }
 
+    /// The profile in force, for diagnostics.
+    pub fn profile_name(&self) -> &str {
+        &self.profile.name
+    }
+
     pub fn request_body(&self, messages: &[Message], tools: &[ToolSpec]) -> Value {
         let mut body = json!({"model": self.model, "messages": messages});
-        if !tools.is_empty() {
+        if self.profile.supports_tools && !tools.is_empty() {
             body["tools"] = json!(tools);
-            body["tool_choice"] = json!("auto");
+            if self.profile.tool_choice {
+                body["tool_choice"] = json!("auto");
+            }
         }
         if let Some(t) = self.temperature {
             body["temperature"] = json!(t);
         }
+        if let (Some(max), Some(field)) = (self.max_tokens, &self.profile.max_tokens_field) {
+            body[field] = json!(max);
+        }
+        // Last, so a profile's explicit fields win over the defaults above.
+        merge_json(&mut body, self.profile.body.clone());
         body
+    }
+}
+
+/// Merge `over` into `base`: objects merge key by key, anything else replaces.
+fn merge_json(base: &mut Value, over: Value) {
+    match (base, over) {
+        (Value::Object(base), Value::Object(over)) => {
+            for (key, value) in over {
+                match base.get_mut(&key) {
+                    Some(slot) => merge_json(slot, value),
+                    None => {
+                        base.insert(key, value);
+                    }
+                }
+            }
+        }
+        (slot, over) => *slot = over,
     }
 }
 
@@ -206,6 +314,9 @@ impl ChatProvider for OpenAiProvider {
         }
         let mut body = self.request_body(messages, tools);
         body["stream"] = json!(true);
+        if self.profile.stream_usage {
+            body["stream_options"] = json!({"include_usage": true});
+        }
         let mut resp = self.send(&body).await?;
         let is_sse = resp
             .headers()
@@ -237,6 +348,7 @@ impl ChatProvider for OpenAiProvider {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::{ToolSpec, ToolSpecFunction};
     use std::sync::{Arc, Mutex};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::sync::Notify;
@@ -723,5 +835,125 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("failed"), "{err}");
+    }
+
+    #[test]
+    fn the_default_profile_sends_tools_and_usage_the_openai_way() {
+        let p = OpenAiProvider::new(&cfg("http://h/v1")).unwrap();
+        assert_eq!(p.profile_name(), "openai");
+        let tools = vec![ToolSpec {
+            kind: "function",
+            function: ToolSpecFunction {
+                name: "t".into(),
+                description: "d".into(),
+                parameters: json!({"type": "object"}),
+            },
+        }];
+        let body = p.request_body(&[Message::user("hi")], &tools);
+        assert_eq!(body["tool_choice"], "auto");
+        assert!(
+            body.get("stream_options").is_none(),
+            "only sent when streaming"
+        );
+        assert!(body.get("max_tokens").is_none(), "no cap unless configured");
+    }
+
+    #[test]
+    fn the_llamacpp_profile_keeps_tools_but_drops_tool_choice() {
+        let mut c = cfg("http://h/v1");
+        c.profile = Some("llamacpp".into());
+        let p = OpenAiProvider::new(&c).unwrap();
+        let tools = vec![ToolSpec {
+            kind: "function",
+            function: ToolSpecFunction {
+                name: "t".into(),
+                description: "d".into(),
+                parameters: json!({"type": "object"}),
+            },
+        }];
+        let body = p.request_body(&[Message::user("hi")], &tools);
+        assert!(body.get("tools").is_some());
+        assert!(body.get("tool_choice").is_none());
+    }
+
+    #[test]
+    fn a_plugin_profile_can_replace_a_builtin_and_add_body_fields() {
+        let mut c = cfg("http://h/v1");
+        c.profile = Some("llamacpp".into());
+        let plugin = ProviderProfile {
+            name: "llamacpp".into(),
+            tool_choice: true,
+            stream_usage: false,
+            max_tokens_field: Some("max_completion_tokens".into()),
+            supports_tools: true,
+            body: json!({"chat_template_kwargs": {"enable_thinking": false}}),
+        };
+        let p = OpenAiProvider::with_profiles(&c, &[plugin]).unwrap();
+        let tools = vec![ToolSpec {
+            kind: "function",
+            function: ToolSpecFunction {
+                name: "t".into(),
+                description: "d".into(),
+                parameters: json!({"type": "object"}),
+            },
+        }];
+        let body = p.request_body(&[Message::user("hi")], &tools);
+        assert_eq!(body["tool_choice"], "auto", "the plugin profile won");
+        assert_eq!(
+            body["chat_template_kwargs"]["enable_thinking"],
+            json!(false),
+            "profile body fields reach the request"
+        );
+    }
+
+    #[test]
+    fn a_profile_can_disable_tools_entirely() {
+        let mut c = cfg("http://h/v1");
+        c.profile = Some("notools".into());
+        let plugin = ProviderProfile {
+            name: "notools".into(),
+            tool_choice: true,
+            stream_usage: true,
+            max_tokens_field: None,
+            supports_tools: false,
+            body: json!({}),
+        };
+        let p = OpenAiProvider::with_profiles(&c, &[plugin]).unwrap();
+        let tools = vec![ToolSpec {
+            kind: "function",
+            function: ToolSpecFunction {
+                name: "t".into(),
+                description: "d".into(),
+                parameters: json!({"type": "object"}),
+            },
+        }];
+        let body = p.request_body(&[Message::user("hi")], &tools);
+        assert!(body.get("tools").is_none());
+        assert!(body.get("tool_choice").is_none());
+    }
+
+    #[test]
+    fn a_reply_cap_is_sent_under_the_profiles_field_name() {
+        let mut c = cfg("http://h/v1");
+        c.max_tokens = Some(64);
+        let p = OpenAiProvider::new(&c).unwrap();
+        let body = p.request_body(&[Message::user("hi")], &[]);
+        assert_eq!(body["max_tokens"], 64);
+
+        let mut plugin = ProviderProfile::builtin("openai").unwrap();
+        plugin.max_tokens_field = Some("max_completion_tokens".into());
+        let p = OpenAiProvider::with_profiles(&c, &[plugin]).unwrap();
+        let body = p.request_body(&[Message::user("hi")], &[]);
+        assert_eq!(body["max_completion_tokens"], 64);
+        assert!(body.get("max_tokens").is_none());
+    }
+
+    #[test]
+    fn an_unknown_profile_is_a_config_error_that_lists_the_options() {
+        let mut c = cfg("http://h/v1");
+        c.profile = Some("nope".into());
+        let err = OpenAiProvider::new(&c).unwrap_err().to_string();
+        assert!(err.contains("unknown provider profile"), "{err}");
+        assert!(err.contains("llamacpp"), "{err}");
     }
 }

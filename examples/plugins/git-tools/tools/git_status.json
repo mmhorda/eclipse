@@ -1,0 +1,10 @@
+{
+  "type": "object",
+  "properties": {
+    "path": {
+      "type": "string",
+      "description": "Optional pathspec, e.g. src/"
+    }
+  },
+  "required": []
+}

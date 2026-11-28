@@ -4,6 +4,7 @@
 //! model and never run; `Ask` tools run only if the front-end's [`Approver`] agrees.
 
 use crate::config::{FetchHtml, Policy, ToolsConfig};
+use crate::plugins::{Hooks, Verdict};
 use async_trait::async_trait;
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -101,6 +102,8 @@ struct Entry {
 pub struct ToolRegistry {
     tools: BTreeMap<String, Entry>,
     max_output_bytes: usize,
+    /// Plugin hooks run around every dispatch; empty unless plugins are enabled.
+    hooks: Hooks,
 }
 
 impl Default for ToolRegistry {
@@ -114,7 +117,18 @@ impl ToolRegistry {
         Self {
             tools: BTreeMap::new(),
             max_output_bytes,
+            hooks: Hooks::default(),
         }
+    }
+
+    /// Attach plugin hooks to every tool call.
+    pub fn with_hooks(mut self, hooks: Hooks) -> Self {
+        self.hooks = hooks;
+        self
+    }
+
+    pub fn hooks(&self) -> &Hooks {
+        &self.hooks
     }
 
     /// Registry with the built-in tools, gated by `cfg` and confined to `workspace_root`.
@@ -196,22 +210,28 @@ impl ToolRegistry {
                 Err(e) => return ToolOutcome::err(format!("arguments are not valid JSON: {e}")),
             }
         };
-        match entry.policy {
-            Policy::Deny => {
-                return ToolOutcome::err(format!("tool `{name}` is disabled by policy"));
-            }
-            Policy::Ask => {
-                let summary = entry.tool.describe_call(&args);
-                if !approver.approve(name, &summary).await {
-                    return ToolOutcome::err(format!("the user declined to run `{name}`"));
-                }
-            }
-            Policy::Allow => {}
+        if entry.policy == Policy::Deny {
+            return ToolOutcome::err(format!("tool `{name}` is disabled by policy"));
         }
-        match entry.tool.call(args).await {
+        // Guards run before the approval prompt: a plugin that forbids the call must not
+        // first send the user a prompt for it, and a refusal is final.
+        if let Verdict::Deny(reason) = self.hooks.before(name, &args).await {
+            return self
+                .hooks
+                .after(name, &args, ToolOutcome::err(reason))
+                .await;
+        }
+        if entry.policy == Policy::Ask {
+            let summary = entry.tool.describe_call(&args);
+            if !approver.approve(name, &summary).await {
+                return ToolOutcome::err(format!("the user declined to run `{name}`"));
+            }
+        }
+        let outcome = match entry.tool.call(args.clone()).await {
             Ok(out) => ToolOutcome::ok(truncate(out, self.max_output_bytes)),
             Err(e) => ToolOutcome::err(truncate(e.to_string(), self.max_output_bytes)),
-        }
+        };
+        self.hooks.after(name, &args, outcome).await
     }
 }
 
@@ -452,7 +472,10 @@ mod pgroup {
 
 /// Read at most `cap` bytes, then drop the pipe so a flooding child gets SIGPIPE
 /// instead of growing our memory.
-async fn read_capped<R: AsyncRead + Unpin>(pipe: Option<R>, cap: usize) -> (String, bool) {
+pub(crate) async fn read_capped<R: AsyncRead + Unpin>(
+    pipe: Option<R>,
+    cap: usize,
+) -> (String, bool) {
     let mut buf = Vec::new();
     if let Some(pipe) = pipe {
         let _ = pipe.take(cap as u64 + 1).read_to_end(&mut buf).await;

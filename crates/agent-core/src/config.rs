@@ -45,6 +45,36 @@ pub fn config_path(env: EnvFn) -> Option<PathBuf> {
     config_dir(env).map(|d| d.join("config.toml"))
 }
 
+/// Profile names become directory names, so they are held to the same alphabet as session
+/// ids: `[A-Za-z0-9_-]`, 1-64 characters.
+pub fn validate_profile_name(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name.len() <= 64
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::Config(format!("invalid profile name {name:?}")))
+    }
+}
+
+/// `<config_dir>/profiles/<name>`: a profile's own config overlay and plugins.
+pub fn profile_dir(env: EnvFn, name: &str) -> Option<PathBuf> {
+    config_dir(env).map(|d| d.join("profiles").join(name))
+}
+
+/// State directory for a profile: the plain state dir for the default profile, otherwise
+/// `<state_dir>/profiles/<name>` (its own sessions and REPL history).
+pub fn state_dir_for(env: EnvFn, profile: Option<&str>) -> Option<PathBuf> {
+    let base = state_dir(env)?;
+    match profile {
+        None | Some("default") => Some(base),
+        Some(name) => Some(base.join("profiles").join(name)),
+    }
+}
+
 fn expand_tilde(p: &Path, env: EnvFn) -> PathBuf {
     if let Ok(rest) = p.strip_prefix("~") {
         if let Some(h) = home_dir(env) {
@@ -104,6 +134,12 @@ pub struct ProviderConfig {
     /// model-written summary of the dropped turns (approximate; falls back to the plain
     /// marker note if the request fails). Has no effect while `context_budget_tokens` is 0.
     pub context_summarize: bool,
+    /// Cap on the reply, in tokens. Sent under the field name the profile asks for.
+    /// `None` = do not send a cap.
+    pub max_tokens: Option<u32>,
+    /// Wire profile: `openai` (default), `llamacpp`, or one a plugin declares. Profiles
+    /// change how the request is shaped, never what the model is asked.
+    pub profile: Option<String>,
 }
 
 impl Default for ProviderConfig {
@@ -120,6 +156,8 @@ impl Default for ProviderConfig {
             retry_base_delay_ms: 2000,
             context_budget_tokens: 0,
             context_summarize: true,
+            max_tokens: None,
+            profile: None,
         }
     }
 }
@@ -271,7 +309,23 @@ pub struct Config {
     pub agent: AgentConfig,
     pub tools: ToolsConfig,
     pub sessions: SessionsConfig,
+    pub plugins: PluginsConfig,
     pub web: WebConfig,
+    /// Which profile this was loaded as. Not part of the file: it comes from `--profile` /
+    /// `RUST_AGENT_PROFILE`, and only decides which overlay and which directories apply.
+    #[serde(skip)]
+    pub profile: Option<String>,
+}
+
+/// `[plugins]`: where plugins live and which ones may load.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PluginsConfig {
+    /// Root of the shared plugin directory (default `<config_dir>/plugins`). A profile's
+    /// own `plugins/` directory is always searched first.
+    pub dir: Option<PathBuf>,
+    /// Allowlist. A plugin that is not listed is not loaded; an empty list loads none.
+    pub enabled: Vec<String>,
 }
 
 impl Config {
@@ -282,15 +336,102 @@ impl Config {
     }
 
     pub fn load_with(explicit: Option<&Path>, env: EnvFn) -> Result<Config> {
-        let mut cfg = match explicit {
-            Some(p) => Self::from_file(p)?,
-            None => match config_path(env) {
-                Some(p) if p.exists() => Self::from_file(&p)?,
-                _ => Config::default(),
-            },
+        Self::load_with_profile(explicit, None, env)
+    }
+
+    /// Load the base config, then the profile's overlay (`profiles/<name>/config.toml`, if it
+    /// exists) on top of it, then environment overrides. Keys the overlay does not mention
+    /// keep the base value; a key it does mention replaces it (tables are merged, so a
+    /// profile can change one provider field without restating the rest).
+    ///
+    /// The profile also comes from `RUST_AGENT_PROFILE`; an explicit argument wins. The name
+    /// `default` is the default profile: it may still have an overlay and its own plugins,
+    /// but its state lives in the plain state directory.
+    pub fn load_with_profile(
+        explicit: Option<&Path>,
+        profile: Option<&str>,
+        env: EnvFn,
+    ) -> Result<Config> {
+        let profile = profile
+            .map(str::to_string)
+            .or_else(|| env("RUST_AGENT_PROFILE"))
+            .filter(|p| !p.trim().is_empty());
+        if let Some(name) = &profile {
+            validate_profile_name(name)?;
+        }
+        let base_path = match explicit {
+            Some(p) => Some(p.to_path_buf()),
+            None => config_path(env).filter(|p| p.exists()),
         };
+        let mut value = match &base_path {
+            Some(p) => {
+                let text = std::fs::read_to_string(p).map_err(|e| Error::io(p, e))?;
+                toml::from_str::<toml::Value>(&text).map_err(|message| Error::Parse {
+                    path: p.clone(),
+                    message: message.to_string(),
+                })?
+            }
+            None => toml::Value::try_from(Config::default())
+                .map_err(|e| Error::Config(e.to_string()))?,
+        };
+        if let Some(name) = &profile {
+            if let Some(dir) = profile_dir(env, name) {
+                let overlay = dir.join("config.toml");
+                if overlay.exists() {
+                    let text =
+                        std::fs::read_to_string(&overlay).map_err(|e| Error::io(&overlay, e))?;
+                    let over =
+                        toml::from_str::<toml::Value>(&text).map_err(|message| Error::Parse {
+                            path: overlay.clone(),
+                            message: message.to_string(),
+                        })?;
+                    merge_toml(&mut value, over);
+                }
+            }
+        }
+        let mut cfg: Config = value
+            .try_into()
+            .map_err(|e: toml::de::Error| Error::Parse {
+                path: base_path.unwrap_or_else(|| PathBuf::from("<defaults>")),
+                message: e.to_string(),
+            })?;
+        cfg.profile = profile;
         cfg.apply_env(env);
         Ok(cfg)
+    }
+
+    /// The profile name in effect, `default` when none was selected.
+    pub fn profile_name(&self) -> &str {
+        self.profile.as_deref().unwrap_or("default")
+    }
+
+    /// This profile's state directory (sessions, REPL history).
+    pub fn state_dir(&self, env: EnvFn) -> Result<PathBuf> {
+        state_dir_for(env, self.profile.as_deref())
+            .ok_or_else(|| Error::Config("cannot determine state dir: HOME is not set".into()))
+    }
+
+    /// Where plugins are looked for, in order: this profile's own `plugins/` directory
+    /// first, then the shared one (`[plugins] dir`, else `<config_dir>/plugins`). A profile
+    /// copy of a plugin shadows the shared copy.
+    pub fn plugins_dirs(&self, env: EnvFn) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        if let Some(name) = &self.profile {
+            if let Some(dir) = profile_dir(env, name) {
+                out.push(dir.join("plugins"));
+            }
+        }
+        let shared = match &self.plugins.dir {
+            Some(p) => expand_tilde(p, env),
+            None => match config_dir(env) {
+                Some(d) => d.join("plugins"),
+                None => return out,
+            },
+        };
+        if !out.contains(&shared) {
+            out.push(shared);
+        }
+        out
     }
 
     pub fn from_file(path: &Path) -> Result<Config> {
@@ -355,9 +496,7 @@ impl Config {
         if let Some(d) = &self.sessions.dir {
             return Ok(expand_tilde(d, env));
         }
-        state_dir(env)
-            .map(|d| d.join("sessions"))
-            .ok_or_else(|| Error::Config("cannot determine state dir: HOME is not set".into()))
+        Ok(self.state_dir(env)?.join("sessions"))
     }
 
     pub fn workspace_root(&self, env: EnvFn) -> PathBuf {
@@ -369,6 +508,23 @@ impl Config {
 }
 
 /// Starter config written by `rust-agent config init`.
+/// Deep-merge `over` into `base`: tables merge key by key, anything else replaces.
+fn merge_toml(base: &mut toml::Value, over: toml::Value) {
+    match (base, over) {
+        (toml::Value::Table(base), toml::Value::Table(over)) => {
+            for (key, value) in over {
+                match base.get_mut(&key) {
+                    Some(slot) => merge_toml(slot, value),
+                    None => {
+                        base.insert(key, value);
+                    }
+                }
+            }
+        }
+        (slot, over) => *slot = over,
+    }
+}
+
 pub const STARTER_CONFIG: &str = r#"# rust-agent configuration
 #
 # Any OpenAI-compatible chat-completions server works (a local server such as
@@ -397,6 +553,12 @@ timeout_secs = 120
 # turns (approximate, model-written; the first 20000 characters of them). If that fails the
 # plain "[trimmed N older turns]" note is used instead. Set false to never make that request.
 # context_summarize = true
+# How the request is shaped for this backend: "openai" (default), "llamacpp", or a profile
+# a plugin declares. Profiles change wire details (tool_choice, stream usage, extra body
+# fields), never what the model is asked.
+# profile = "openai"
+# Cap on the reply in tokens; unset means no cap.
+# max_tokens = 4096
 
 [agent]
 max_iterations = 10
@@ -432,6 +594,13 @@ max_output_bytes = 32768
 # How long a run waits for another process (the dashboard, another shell) to release the
 # same session before failing. 0 = fail immediately instead of waiting.
 # lock_wait_secs = 30
+
+[plugins]
+# Where shared plugins live (default: <config dir>/plugins). A profile's own
+# profiles/<name>/plugins directory is always searched first and wins on a name clash.
+# dir = "~/.config/rust-agent/plugins"
+# Plugins are code execution: nothing loads unless it is named here.
+# enabled = ["git-tools"]
 
 [web]
 host = "127.0.0.1"
@@ -646,5 +815,140 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(p.metadata().unwrap().permissions().mode() & 0o777, 0o600);
         }
+    }
+
+    #[test]
+    fn a_profile_overlay_merges_over_the_base_config() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let cfg_dir = home.join(".config/rust-agent");
+        std::fs::create_dir_all(cfg_dir.join("profiles/work")).unwrap();
+        std::fs::write(
+            cfg_dir.join("config.toml"),
+            "[provider]\nbase_url = \"http://base/v1\"\nmodel = \"base-model\"\n\
+             temperature = 0.2\n[agent]\nmax_iterations = 7\n",
+        )
+        .unwrap();
+        std::fs::write(
+            cfg_dir.join("profiles/work/config.toml"),
+            "[provider]\nmodel = \"work-model\"\n",
+        )
+        .unwrap();
+        let env = env_of(&[("HOME", home.to_str().unwrap())]);
+
+        let base = Config::load_with(None, &env).unwrap();
+        assert_eq!(base.provider.model, "base-model");
+        assert_eq!(base.profile_name(), "default");
+
+        let work = Config::load_with_profile(None, Some("work"), &env).unwrap();
+        // The overlay replaced one key and left its siblings alone.
+        assert_eq!(work.provider.model, "work-model");
+        assert_eq!(work.provider.base_url, "http://base/v1");
+        assert_eq!(work.provider.temperature, Some(0.2));
+        assert_eq!(work.agent.max_iterations, 7);
+        assert_eq!(work.profile_name(), "work");
+        // Same config file, different state.
+        assert_eq!(
+            work.sessions_dir(&env).unwrap(),
+            home.join(".local/state/rust-agent/profiles/work/sessions")
+        );
+        assert_eq!(
+            base.sessions_dir(&env).unwrap(),
+            home.join(".local/state/rust-agent/sessions")
+        );
+        assert_eq!(
+            work.state_dir(&env).unwrap(),
+            home.join(".local/state/rust-agent/profiles/work")
+        );
+    }
+
+    #[test]
+    fn the_profile_comes_from_the_environment_and_the_argument_wins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(home.join(".config/rust-agent/profiles/env")).unwrap();
+        std::fs::write(
+            home.join(".config/rust-agent/profiles/env/config.toml"),
+            "[agent]\nmax_iterations = 3\n",
+        )
+        .unwrap();
+        let env = env_of(&[
+            ("HOME", home.to_str().unwrap()),
+            ("RUST_AGENT_PROFILE", "env"),
+        ]);
+        let from_env = Config::load_with(None, &env).unwrap();
+        assert_eq!(from_env.profile_name(), "env");
+        assert_eq!(from_env.agent.max_iterations, 3);
+
+        let explicit = Config::load_with_profile(None, Some("other"), &env).unwrap();
+        assert_eq!(explicit.profile_name(), "other");
+        // No overlay for "other": the base defaults apply.
+        assert_eq!(explicit.agent.max_iterations, 10);
+    }
+
+    #[test]
+    fn the_default_profile_keeps_the_plain_state_directory() {
+        let env = env_of(&[("HOME", "/home/u")]);
+        assert_eq!(
+            state_dir_for(&env, Some("default")).unwrap(),
+            PathBuf::from("/home/u/.local/state/rust-agent")
+        );
+        assert_eq!(
+            state_dir_for(&env, None).unwrap(),
+            PathBuf::from("/home/u/.local/state/rust-agent")
+        );
+        assert_eq!(
+            state_dir_for(&env, Some("work")).unwrap(),
+            PathBuf::from("/home/u/.local/state/rust-agent/profiles/work")
+        );
+    }
+
+    #[test]
+    fn a_profile_name_must_be_a_safe_directory_name() {
+        for bad in ["", "../etc", "a/b", "sp ace"] {
+            assert!(
+                validate_profile_name(bad).is_err(),
+                "{bad:?} should be rejected"
+            );
+        }
+        assert!(validate_profile_name("work-2026_x").is_ok());
+        let env = env_of(&[("HOME", "/home/u")]);
+        assert!(Config::load_with_profile(None, Some("../evil"), &env).is_err());
+    }
+
+    #[test]
+    fn plugin_directories_put_the_profile_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(home.join(".config/rust-agent")).unwrap();
+        let env = env_of(&[("HOME", home.to_str().unwrap())]);
+        let mut cfg = Config::default();
+        let default_dirs = cfg.plugins_dirs(&env);
+        assert_eq!(
+            default_dirs,
+            vec![home.join(".config/rust-agent/plugins")],
+            "the default profile has no profile plugin dir"
+        );
+
+        cfg.profile = Some("work".into());
+        let dirs = cfg.plugins_dirs(&env);
+        assert_eq!(dirs.len(), 2);
+        assert_eq!(
+            dirs[0],
+            home.join(".config/rust-agent/profiles/work/plugins")
+        );
+        assert_eq!(dirs[1], home.join(".config/rust-agent/plugins"));
+
+        cfg.plugins.dir = Some("~/elsewhere/plugins".into());
+        assert_eq!(cfg.plugins_dirs(&env)[1], home.join("elsewhere/plugins"));
+    }
+
+    #[test]
+    fn plugins_are_off_until_named() {
+        let cfg = Config::default();
+        assert!(cfg.plugins.enabled.is_empty());
+        assert!(cfg.plugins.dir.is_none());
+        let parsed = Config::from_toml_str("[plugins]\nenabled = [\"a\", \"b\"]\n").unwrap();
+        assert_eq!(parsed.plugins.enabled, ["a", "b"]);
     }
 }
