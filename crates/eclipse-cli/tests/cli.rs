@@ -2291,3 +2291,308 @@ fn show_without_last_still_prints_everything() {
         "{text}"
     );
 }
+
+/// A home with a config and an (empty) scripts directory where `eclipse` looks for one.
+#[cfg(unix)]
+fn scripts_home() -> (tempfile::TempDir, std::path::PathBuf) {
+    let home = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n",
+    );
+    let scripts = home.path().join(".config/eclipse/scripts");
+    (home, scripts)
+}
+
+#[cfg(unix)]
+fn write_script(dir: &std::path::Path, name: &str, text: &str, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::create_dir_all(dir).unwrap();
+    std::fs::write(dir.join(name), text).unwrap();
+    std::fs::set_permissions(dir.join(name), std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[cfg(unix)]
+fn stderr(o: &Output) -> String {
+    String::from_utf8_lossy(&o.stderr).into_owned()
+}
+
+#[cfg(unix)]
+#[test]
+fn scripts_list_with_no_directory_prints_the_path_and_says_there_are_none() {
+    let (home, scripts) = scripts_home();
+    let out = run(home.path(), &["scripts", "list"]);
+    assert!(out.status.success(), "{out:?}");
+    let text = stdout(&out);
+    assert!(text.contains(&scripts.display().to_string()), "{text}");
+    assert!(text.contains("no scripts"), "{text}");
+    assert!(!scripts.exists(), "listing must not create the directory");
+
+    let out = run(home.path(), &["scripts", "list", "--json"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(stdout(&out).trim(), "[]");
+}
+
+#[cfg(unix)]
+#[test]
+fn scripts_list_shows_name_description_and_path_as_text_and_as_json() {
+    let (home, scripts) = scripts_home();
+    write_script(
+        &scripts,
+        "backup-media.sh",
+        "#!/bin/sh\n# Copy new photos to the NAS.\necho ok\n",
+        0o755,
+    );
+    write_script(&scripts, "bare.sh", "#!/bin/sh\necho ok\n", 0o644);
+
+    let text = stdout(&run(home.path(), &["scripts", "list"]));
+    assert!(
+        text.contains("backup-media.sh") && text.contains("Copy new photos to the NAS."),
+        "{text}"
+    );
+    assert!(
+        text.contains(&scripts.join("backup-media.sh").display().to_string()),
+        "{text}"
+    );
+    assert!(text.contains("not executable"), "{text}");
+    assert!(
+        text.find("backup-media.sh").unwrap() < text.find("bare.sh").unwrap(),
+        "sorted by name: {text}"
+    );
+
+    let out = run(home.path(), &["scripts", "list", "--json"]);
+    let listed: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
+    assert_eq!(listed[0]["name"], "backup-media.sh");
+    assert_eq!(listed[0]["description"], "Copy new photos to the NAS.");
+    assert_eq!(listed[0]["executable"], true);
+    assert_eq!(listed[1]["description"], serde_json::Value::Null);
+    assert_eq!(listed[1]["executable"], false);
+}
+
+#[cfg(unix)]
+#[test]
+fn scripts_cat_prints_the_file_with_its_shebang_even_when_it_is_not_executable() {
+    let (home, scripts) = scripts_home();
+    let body = "#!/bin/sh\n# Say hi.\necho hi\n";
+    write_script(&scripts, "hi.sh", body, 0o644);
+    let out = run(home.path(), &["scripts", "cat", "hi.sh"]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(stdout(&out), body);
+
+    for bad in ["../config.toml", "missing.sh"] {
+        let out = run(home.path(), &["scripts", "cat", bad]);
+        assert!(!out.status.success(), "{bad}");
+        assert!(stderr(&out).contains("refused"), "{}", stderr(&out));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn scripts_run_passes_arguments_through_and_exits_with_the_scripts_own_code() {
+    let (home, scripts) = scripts_home();
+    write_script(
+        &scripts,
+        "args.sh",
+        "#!/bin/sh\necho \"n=$# first=$1 second=$2\"\necho \"dir=$PWD\"\necho oops >&2\nexit 7\n",
+        0o755,
+    );
+    let out = run(
+        home.path(),
+        &["scripts", "run", "args.sh", "--dry-run", "two words"],
+    );
+    assert_eq!(out.status.code(), Some(7), "{out:?}");
+    let text = stdout(&out);
+    assert!(
+        text.contains("n=2 first=--dry-run second=two words"),
+        "{text}"
+    );
+    assert!(text.contains("dir="), "{text}");
+    assert!(stderr(&out).contains("oops"), "{}", stderr(&out));
+
+    write_script(&scripts, "fine.sh", "#!/bin/sh\necho fine\n", 0o755);
+    let out = run(home.path(), &["scripts", "run", "fine.sh"]);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert_eq!(stdout(&out).trim(), "fine");
+}
+
+#[cfg(unix)]
+#[test]
+fn scripts_run_refuses_what_the_tool_refuses_with_a_reason_and_its_own_exit_code() {
+    let (home, scripts) = scripts_home();
+    write_script(&scripts, "plain.sh", "#!/bin/sh\necho no\n", 0o644);
+    let absolute = scripts.join("plain.sh").display().to_string();
+    for (name, why) in [
+        ("a..b", "`..`"),
+        ("../config.toml", "path separator"),
+        ("sub/x.sh", "path separator"),
+        (absolute.as_str(), "absolute path"),
+        ("missing.sh", "no such file"),
+        ("plain.sh", "chmod +x"),
+    ] {
+        let out = run(home.path(), &["scripts", "run", name]);
+        assert_eq!(out.status.code(), Some(126), "{name}: {out:?}");
+        assert!(stdout(&out).is_empty(), "{name}: nothing may have run");
+        let err = stderr(&out);
+        assert!(
+            err.contains("refused") && err.contains(why),
+            "{name}: {err}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_script_tool_is_in_tools_list_and_tools_schema() {
+    let (home, _) = scripts_home();
+    let listed = stdout(&run(home.path(), &["tools", "list"]));
+    assert!(listed.contains("script        ask     builtin"), "{listed}");
+
+    let schema = stdout(&run(home.path(), &["tools", "schema"]));
+    let schema: serde_json::Value = serde_json::from_str(&schema).unwrap();
+    assert!(
+        schema.to_string().contains("\"list\"") && schema.to_string().contains("\"script\""),
+        "{schema}"
+    );
+}
+
+/// Serve `replies` one per request, in order, and send each request body down the channel.
+#[cfg(unix)]
+fn serve_replies(
+    replies: Vec<serde_json::Value>,
+) -> (String, mpsc::Receiver<String>, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (tx, rx) = mpsc::channel::<String>();
+    let handle = std::thread::spawn(move || {
+        for reply in replies {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut chunk).unwrap();
+                if n == 0 {
+                    return;
+                }
+                req.extend_from_slice(&chunk[..n]);
+            }
+            let split = req.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+            let head = String::from_utf8_lossy(&req[..split]).to_ascii_lowercase();
+            let want: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0);
+            let mut body = req[split..].to_vec();
+            while body.len() < want {
+                let n = s.read(&mut chunk).unwrap();
+                if n == 0 {
+                    break;
+                }
+                body.extend_from_slice(&chunk[..n]);
+            }
+            let _ = tx.send(String::from_utf8_lossy(&body).into_owned());
+            let reply = reply.to_string();
+            write!(
+                s,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+        }
+    });
+    (base, rx, handle)
+}
+
+#[cfg(unix)]
+fn tool_call_reply(id: &str, tool: &str, args: serde_json::Value) -> serde_json::Value {
+    serde_json::json!({"choices": [{
+        "message": {"role": "assistant", "content": null, "tool_calls": [{
+            "id": id, "type": "function",
+            "function": {"name": tool, "arguments": args.to_string()}
+        }]},
+        "finish_reason": "tool_calls"
+    }]})
+}
+
+#[cfg(unix)]
+fn text_reply(content: &str) -> serde_json::Value {
+    serde_json::json!({"choices": [
+        {"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}
+    ]})
+}
+
+/// M5's done-when: one run writes a script and runs it, a second run calls it by name.
+#[cfg(unix)]
+#[test]
+fn a_run_writes_a_script_and_a_later_run_calls_it_by_name() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let scripts = home.path().join(".config/eclipse/scripts");
+    let target = scripts.join("greet.sh");
+    let config = "[cli]\napproval = \"auto\"\n";
+
+    let (base, bodies, server) = serve_replies(vec![
+        tool_call_reply(
+            "c1",
+            "write_file",
+            serde_json::json!({
+                "path": target.display().to_string(),
+                "content": "#!/bin/sh\n# Greet whoever is named.\necho \"hello $1 from the script\"\n",
+            }),
+        ),
+        tool_call_reply(
+            "c2",
+            "shell",
+            serde_json::json!({"command": format!("chmod +x {}", target.display())}),
+        ),
+        tool_call_reply(
+            "c3",
+            "script",
+            serde_json::json!({"name": "greet.sh", "args": ["world"]}),
+        ),
+        text_reply("greeted"),
+    ]);
+    let first = run_against(home.path(), config, &base);
+    server.join().unwrap();
+    assert!(first.status.success(), "{first:?}");
+    let sent: Vec<String> = bodies.iter().collect();
+    assert_eq!(sent.len(), 4);
+    assert!(
+        sent[0].contains("There are no scripts yet"),
+        "the first run starts with an empty directory"
+    );
+    assert!(sent[1].contains("wrote"), "write_file ran: {}", sent[1]);
+    assert!(
+        sent[3].contains("hello world from the script") && sent[3].contains("exit code: 0"),
+        "the script tool ran what was written: {}",
+        sent[3]
+    );
+    assert!(stdout(&first).contains("greeted"), "{first:?}");
+    let mode = std::fs::metadata(&target).unwrap().permissions().mode();
+    assert_ne!(mode & 0o111, 0, "chmod +x ran");
+
+    let (base, bodies, server) = serve_replies(vec![
+        tool_call_reply(
+            "c1",
+            "script",
+            serde_json::json!({"name": "greet.sh", "args": ["again"]}),
+        ),
+        text_reply("greeted again"),
+    ]);
+    let second = run_against(home.path(), config, &base);
+    server.join().unwrap();
+    assert!(second.status.success(), "{second:?}");
+    let sent: Vec<String> = bodies.iter().collect();
+    assert_eq!(sent.len(), 2);
+    assert!(
+        sent[0].contains("Scripts when this run started: greet.sh"),
+        "the second run is told what exists: {}",
+        sent[0]
+    );
+    assert!(
+        sent[1].contains("hello again from the script") && sent[1].contains("exit code: 0"),
+        "{}",
+        sent[1]
+    );
+    assert!(stdout(&second).contains("greeted again"), "{second:?}");
+}

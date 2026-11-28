@@ -1,5 +1,6 @@
 mod markdown;
 mod repl;
+mod scripts_cli;
 mod setup;
 mod skills_cli;
 mod status;
@@ -106,6 +107,11 @@ enum Cmd {
         #[command(subcommand)]
         action: SkillsCmd,
     },
+    /// The scripts the agent has written: list them, run one, read one
+    Scripts {
+        #[command(subcommand)]
+        action: ScriptsCmd,
+    },
     /// Ask the configured server which models it serves
     Models,
     /// Inspect the tools the model is offered, and the schema that describes them
@@ -143,6 +149,25 @@ enum SkillsCmd {
     View { name: String },
     /// Exit non-zero if any skill is broken, naming each one
     Validate,
+}
+
+#[derive(Subcommand)]
+enum ScriptsCmd {
+    /// Every script: name, description and path
+    List {
+        /// Machine-readable: one JSON object per script
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run a script, with this terminal's stdio, and exit with its exit code
+    Run {
+        name: String,
+        /// Arguments for the script (everything after the name, flags included)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Print a script as it is, shebang included
+    Cat { name: String },
 }
 
 #[derive(Subcommand)]
@@ -982,6 +1007,19 @@ async fn real_main() -> Result<()> {
                 SkillsCmd::List { json } => skills_cli::list(&cfg, &style, *json)?,
                 SkillsCmd::View { name } => skills_cli::view(&cfg, &style, name)?,
                 SkillsCmd::Validate => skills_cli::validate(&cfg, &style)?,
+            }
+        }
+        Some(Cmd::Scripts { action }) => {
+            let cfg = load_config(&cli)?;
+            match action {
+                ScriptsCmd::List { json } => scripts_cli::list(&cfg, &style, *json)?,
+                ScriptsCmd::Run { name, args } => {
+                    let code = scripts_cli::run(&cfg, name, args)?;
+                    if code != 0 {
+                        std::process::exit(code);
+                    }
+                }
+                ScriptsCmd::Cat { name } => scripts_cli::cat(&cfg, name)?,
             }
         }
         Some(Cmd::Profiles { action }) => match action {

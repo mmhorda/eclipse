@@ -81,6 +81,7 @@ checked in CI), licence `Apache-2.0`.
 | `main` | `clap` definitions (global `--config`/`ECLIPSE_CONFIG`, `-y/--yes`; top-level `-s/--session`), subcommand handlers, `TtyApprover`, `startup_auto_prune`, export writer (`0600`, no overwrite without `--force`). |
 | `setup` | `eclipse setup` and the first-run question: asks for the server, model, key, wire profile, tool preset and dashboard, then writes only the config lines it asked about (via `config::toml_set_string`) after proving the result parses. Never starts a server, never prints a secret. |
 | `skills_cli` | `eclipse skills list` / `view` / `validate`, printing what `skills::discover` finds from the same roots the prompt index and the skill tools use. `validate` exits non-zero when anything is broken. Also the discovery the opening pane uses. |
+| `scripts_cli` | `eclipse scripts list` / `run` / `cat` over `tools_script`'s own listing, `resolve` and `command`, so the CLI and the tool cannot disagree. `run` inherits stdio, has no timeout and exits with the script's code (`128+n` for a signal, `126` for a refusal); `cat` reads at most 1 MiB. |
 | `repl` | Interactive loop, slash commands, `rustyline` history (`MAX_HISTORY = 1000`, `0600`, duplicate suppression), plain-stdin fallback. |
 | `markdown` | Line-based approximate markdown → ANSI renderer (only used when stdout is a colour TTY). |
 | `ui` | `Style` (ANSI, disabled when not a TTY or `NO_COLOR` is set), `EventPrinter` (turns `AgentEvent`s into stdout/stderr output), `sanitize` (escapes control characters). |

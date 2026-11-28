@@ -186,6 +186,24 @@ pub fn list_scripts(dir: &Path) -> Result<Listing, String> {
 /// are followed, one that is not a regular file, and one that is not executable. The returned
 /// path is canonical, so what was checked is what runs.
 pub fn resolve(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    let (canonical, meta) = locate(dir, name)?;
+    if !is_executable(&meta) {
+        return Err(format!(
+            "{} is not executable; make it so with `chmod +x {}` and call it again",
+            canonical.display(),
+            canonical.display()
+        ));
+    }
+    Ok(canonical)
+}
+
+/// As [`resolve`], without the executable check: the file `name` names, for reading it
+/// (`eclipse scripts cat`) rather than running it.
+pub fn locate_file(dir: &Path, name: &str) -> Result<PathBuf, String> {
+    locate(dir, name).map(|(path, _)| path)
+}
+
+fn locate(dir: &Path, name: &str) -> Result<(PathBuf, std::fs::Metadata), String> {
     if name.trim().is_empty() {
         return Err(
             "the name is empty; give the file name of a script, or `list` to see them".into(),
@@ -246,14 +264,7 @@ pub fn resolve(dir: &Path, name: &str) -> Result<PathBuf, String> {
     if !meta.is_file() {
         return Err(format!("{} is not a regular file", canonical.display()));
     }
-    if !is_executable(&meta) {
-        return Err(format!(
-            "{} is not executable; make it so with `chmod +x {}` and call it again",
-            canonical.display(),
-            canonical.display()
-        ));
-    }
-    Ok(canonical)
+    Ok((canonical, meta))
 }
 
 /// `dir` placed first on the `PATH` this process has, so a script is a command.
