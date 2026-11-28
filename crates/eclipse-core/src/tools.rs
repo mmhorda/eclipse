@@ -209,6 +209,16 @@ impl ToolRegistry {
 
     /// Registry with the built-in tools, gated by `cfg` and confined to `workspace_root`.
     pub fn from_config(cfg: &ToolsConfig, workspace_root: PathBuf) -> Self {
+        Self::from_config_with(cfg, workspace_root, Vec::new())
+    }
+
+    /// As [`Self::from_config`], and `shell` may also be given a `cwd` inside a skill's
+    /// directory, for the skills found under `skill_roots`.
+    pub fn from_config_with(
+        cfg: &ToolsConfig,
+        workspace_root: PathBuf,
+        skill_roots: Vec<crate::skills::Root>,
+    ) -> Self {
         let root = std::fs::canonicalize(&workspace_root).unwrap_or(workspace_root);
         let mut r = Self::new(cfg.max_output_bytes);
         r.register(
@@ -222,6 +232,7 @@ impl ToolRegistry {
         r.register(
             Arc::new(Shell {
                 root,
+                skill_roots,
                 timeout: Duration::from_secs(cfg.shell_timeout_secs),
                 allowlist: cfg.shell_allowlist.clone(),
                 max_bytes: cfg.max_output_bytes,
@@ -576,6 +587,8 @@ impl Tool for WriteFile {
 
 pub struct Shell {
     root: PathBuf,
+    /// Where skills are looked for when a `cwd` points outside the workspace.
+    skill_roots: Vec<crate::skills::Root>,
     timeout: Duration,
     allowlist: Vec<String>,
     max_bytes: usize,
@@ -710,6 +723,43 @@ impl Shell {
         c.args(parts);
         Ok(c)
     }
+
+    /// The directory a command runs in: the workspace root by default, or the requested `cwd`
+    /// when it resolves — symlinks followed — inside the workspace or inside the directory of
+    /// a skill that loads. Anything else is refused with what it resolved to.
+    ///
+    /// This is what lets a skill's own `bash scripts/backup.sh` work as written. It is not a
+    /// sandbox: a command can still `cd` wherever the shell lets it, which is what the `ask`
+    /// policy and `shell_allowlist` are for. What it keeps honest is the argument itself.
+    fn working_dir(&self, requested: Option<&str>) -> Result<PathBuf, ToolError> {
+        let Some(requested) = requested else {
+            return Ok(self.root.clone());
+        };
+        let refuse = |why: String| ToolError::Failed(format!("cwd `{requested}` refused: {why}"));
+        if requested.trim().is_empty() {
+            return Err(refuse("it is empty".into()));
+        }
+        let resolved = std::fs::canonicalize(self.root.join(requested))
+            .map_err(|e| refuse(format!("it cannot be resolved ({e})")))?;
+        if !resolved.is_dir() {
+            return Err(refuse(format!("{} is not a directory", resolved.display())));
+        }
+        if resolved.starts_with(&self.root) {
+            return Ok(resolved);
+        }
+        let report = crate::skills::discover(&self.skill_roots);
+        let inside_a_skill = report.active().any(|(found, _)| {
+            std::fs::canonicalize(&found.dir).is_ok_and(|dir| resolved.starts_with(dir))
+        });
+        if inside_a_skill {
+            return Ok(resolved);
+        }
+        Err(refuse(format!(
+            "it resolves to {}, which is outside the workspace ({}) and outside every skill's directory",
+            resolved.display(),
+            self.root.display()
+        )))
+    }
 }
 
 #[async_trait]
@@ -718,18 +768,40 @@ impl Tool for Shell {
         "shell"
     }
     fn description(&self) -> &str {
-        "Run a command in the workspace directory and return its exit code, stdout and stderr."
+        "Run a command in the workspace directory and return its exit code, stdout and stderr. \
+Pass `cwd` to run it somewhere else inside the workspace, or inside a skill's own directory \
+(to run that skill's `bash scripts/x.sh` as written); any other directory is refused."
     }
     fn parameters(&self) -> Value {
-        json!({"type":"object","properties":{"command":{"type":"string"}},"required":["command"]})
+        json!({
+            "type": "object",
+            "properties": {
+                "command": {"type": "string"},
+                "cwd": {
+                    "type": "string",
+                    "description": "Directory to run in: relative to the workspace, or absolute. It must resolve inside the workspace or inside a skill's directory."
+                }
+            },
+            "required": ["command"]
+        })
     }
     fn describe_call(&self, args: &Value) -> String {
-        format!("run `{}`", args["command"].as_str().unwrap_or("?"))
+        let command = args["command"].as_str().unwrap_or("?");
+        match args["cwd"].as_str() {
+            Some(cwd) => format!("run `{command}` in {cwd}"),
+            None => format!("run `{command}`"),
+        }
     }
     async fn call(&self, args: Value) -> Result<String, ToolError> {
         let command = str_arg(&args, "command")?;
+        let cwd = match args.get("cwd") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.as_str()),
+            Some(_) => return Err(ToolError::InvalidArgs("`cwd` must be a string".into())),
+        };
+        let dir = self.working_dir(cwd)?;
         let mut cmd = self.build_command(command)?;
-        cmd.current_dir(&self.root)
+        cmd.current_dir(&dir)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -1474,6 +1546,7 @@ mod tests {
         r.register(
             Arc::new(Shell {
                 root: std::fs::canonicalize(dir.path()).unwrap(),
+                skill_roots: Vec::new(),
                 timeout: Duration::from_secs(1),
                 allowlist: Vec::new(),
                 max_bytes: 4096,
@@ -1551,6 +1624,140 @@ mod tests {
                 .await;
             assert!(out.is_error, "{bad}");
         }
+    }
+
+    #[cfg(unix)]
+    fn shell_with_skills(workspace: &Path, skills: &Path) -> ToolRegistry {
+        let cfg = ToolsConfig {
+            shell: Policy::Allow,
+            ..ToolsConfig::default()
+        };
+        let roots = vec![crate::skills::Root {
+            source: crate::skills::Source::Shared,
+            dir: skills.to_path_buf(),
+        }];
+        ToolRegistry::from_config_with(&cfg, workspace.to_path_buf(), roots)
+    }
+
+    #[cfg(unix)]
+    async fn shell_in(r: &ToolRegistry, command: &str, cwd: &str) -> ToolOutcome {
+        r.dispatch(
+            "shell",
+            &json!({"command": command, "cwd": cwd}).to_string(),
+            &DenyAll,
+        )
+        .await
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_cwd_is_accepted_inside_the_workspace_and_refused_elsewhere() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("ws");
+        std::fs::create_dir_all(workspace.join("sub")).unwrap();
+        std::fs::write(workspace.join("file.txt"), "x").unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, workspace.join("link")).unwrap();
+        let r = shell_with_skills(&workspace, &tmp.path().join("skills"));
+
+        let out = shell_in(&r, "pwd", "sub").await;
+        assert!(!out.is_error, "{}", out.output);
+        assert!(out.output.contains("/ws/sub"), "{}", out.output);
+        let absolute = workspace.join("sub").display().to_string();
+        assert!(!shell_in(&r, "pwd", &absolute).await.is_error);
+
+        for (cwd, why) in [
+            ("/etc", "outside the workspace"),
+            ("..", "outside the workspace"),
+            ("link", "outside the workspace"),
+            ("missing", "cannot be resolved"),
+            ("file.txt", "not a directory"),
+            ("  ", "empty"),
+        ] {
+            let out = shell_in(&r, "pwd", cwd).await;
+            assert!(out.is_error, "{cwd:?} should be refused: {}", out.output);
+            assert!(
+                out.output.contains(&format!("cwd `{cwd}` refused")),
+                "names what was refused: {}",
+                out.output
+            );
+            assert!(out.output.contains(why), "{cwd:?}, {why}: {}", out.output);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_skills_own_script_runs_from_its_directory_but_a_broken_skills_does_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let workspace = tmp.path().join("ws");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let skills = tmp.path().join("skills");
+        let good = skills.join("backup");
+        std::fs::create_dir_all(good.join("scripts")).unwrap();
+        std::fs::write(
+            good.join("SKILL.md"),
+            "---\nname: backup\n---\nRun `bash scripts/backup.sh`.\n",
+        )
+        .unwrap();
+        std::fs::write(
+            good.join("scripts/backup.sh"),
+            "echo backed up from $(basename \"$PWD\")\n",
+        )
+        .unwrap();
+        let broken = skills.join("broken");
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(
+            broken.join("SKILL.md"),
+            "---\ndescription: no name\n---\nbody\n",
+        )
+        .unwrap();
+        let r = shell_with_skills(&workspace, &skills);
+
+        let out = shell_in(&r, "bash scripts/backup.sh", &good.display().to_string()).await;
+        assert!(!out.is_error, "{}", out.output);
+        assert!(
+            out.output.contains("backed up from backup"),
+            "{}",
+            out.output
+        );
+        let nested = good.join("scripts").display().to_string();
+        assert!(!shell_in(&r, "pwd", &nested).await.is_error);
+
+        let out = shell_in(&r, "pwd", &skills.display().to_string()).await;
+        assert!(
+            out.is_error,
+            "the skills directory is not a skill's directory"
+        );
+        let out = shell_in(&r, "pwd", &broken.display().to_string()).await;
+        assert!(out.is_error, "{}", out.output);
+        assert!(
+            out.output.contains("outside every skill's directory"),
+            "{}",
+            out.output
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_without_a_cwd_still_runs_in_the_workspace_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = shell_with_skills(tmp.path(), &tmp.path().join("skills"));
+        let out = r.dispatch("shell", r#"{"command":"pwd"}"#, &DenyAll).await;
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        assert!(
+            out.output.contains(&root.display().to_string()),
+            "{}",
+            out.output
+        );
+        let out = r
+            .dispatch("shell", r#"{"command":"pwd","cwd":7}"#, &DenyAll)
+            .await;
+        assert!(
+            out.is_error && out.output.contains("`cwd` must be a string"),
+            "{}",
+            out.output
+        );
     }
 
     #[tokio::test]

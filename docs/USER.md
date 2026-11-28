@@ -531,6 +531,13 @@ startup prints the same reasons on stderr.
   are yours: a plugin's files are refused. A skill created mid-session can be loaded at once;
   it joins the prompt index next session.
 
+**Running a skill's script.** There is no separate script tool yet. A skill that ships
+`scripts/backup.sh` says `bash scripts/backup.sh`, and the agent runs it with the `shell` tool
+and `cwd` set to the skill's directory, so the relative path means what the author meant.
+`cwd` is accepted for the workspace and for a skill's directory and nothing else; the refusal
+names the directory and where it resolved to. `shell` keeps its own policy, so this still asks
+unless you have set `shell = "allow"`, and `cwd` does not make `shell` a sandbox.
+
 Skills provide knowledge, not tools: a skill cannot register a tool of its own, and `requires`
 only describes what the skill expects the agent to have.
 
@@ -633,7 +640,7 @@ The model can call:
 |------|---------|--------------|
 | `read_file` | `allow` | Read a UTF-8 regular file inside the workspace (output capped at `max_output_bytes`). |
 | `write_file` | `ask` | Create or overwrite a file inside the workspace (creates parent directories; no size limit on the content). |
-| `shell` | `ask` | Run a command in the workspace root with a timeout and output cap. |
+| `shell` | `ask` | Run a command in the workspace root with a timeout and output cap. An optional `cwd` runs it in another directory inside the workspace or inside a skill's own directory; any other directory is refused. |
 | `fetch` | `ask` | HTTP(S) GET with SSRF checks; HTML is converted to approximate plain text unless raw is requested. |
 | `skill_view` | `allow` | Load a skill by name, or one file it links (see [Skills](#skills)). |
 | `skill_manage` | `ask` | Create a skill, patch one, or write a file under its `references/`, `scripts/` or `templates/`. |

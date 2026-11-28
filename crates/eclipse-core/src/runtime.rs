@@ -186,7 +186,9 @@ pub fn registry_for(
     env: EnvFn,
     problems: &mut Vec<String>,
 ) -> ToolRegistry {
-    let mut registry = ToolRegistry::from_config(&cfg.tools, workspace.to_path_buf());
+    let roots = crate::skills::roots_for(cfg, env, loaded, workspace);
+    let mut registry =
+        ToolRegistry::from_config_with(&cfg.tools, workspace.to_path_buf(), roots.clone());
     let builtin = registry.names();
     let (plugin_tools, plugin_problems) =
         loaded.tools(workspace, cfg.tools.max_output_bytes, &builtin);
@@ -217,7 +219,6 @@ pub fn registry_for(
     // `allow`. `skill_manage` writes the user's skills directory, which is not the agent's own
     // file the way MEMORY.md is, so it is `ask`. Skills do not contribute tools of their own:
     // `ToolSource::Skill` stays unused until there is an honest way for one to.
-    let roots = crate::skills::roots_for(cfg, env, loaded, workspace);
     registry.register(
         Arc::new(crate::tools_skills::SkillViewTool::new(roots.clone())),
         crate::config::Policy::Allow,
