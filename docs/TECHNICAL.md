@@ -289,8 +289,10 @@ clamped to a year because logins live in memory and cannot outlive the process a
 `route: Vec<RouteConfig>`; a `RouteConfig` is a name plus a flattened `ProviderConfig`, with a
 hand-written `Deserialize` so a wrong-typed value names the route and the key (serde's
 `flatten` would otherwise report only `provider.route`). `[provider]` is the route `default`
-and is "present" when `declares_connection()` is true (anything but `route`/`fallback`
-differs from `ProviderConfig::default()`). `Config::validate_routes` runs at the end of
+and is "present" when `declares_connection()` is true — it names a `base_url`, a `model` or a
+key. Tuning keys alone (`max_retries`, `temperature`, …) do not make one: a block like that
+names no server, and treating it as a route would offer the user a `default` they cannot use.
+`Config::validate_routes` runs at the end of
 `load_with_profile`. `Config::pin_route(flag, env)` records `--route`, else `ECLIPSE_ROUTE`
 (process env, then the `.env` chain); `Config::chain()` returns a `Chain` of `NamedRoute`s
 with a `ChainSource` of `Pinned`, `Fallback` or `Default`, and `require_provider` is now

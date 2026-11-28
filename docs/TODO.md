@@ -1081,8 +1081,10 @@ and `eclipse models` asking the selected route. The done-when tests are
 **Decisions (do not re-litigate).**
 
 - **No inheritance between routes.** A missing `base_url` or `model` is a load error.
-- **`[provider]` counts as present when it differs from the defaults** in anything but
-  `route` / `fallback`. Without it, `fallback` must name at least one route.
+- **`[provider]` counts as present when it names a connection** — a `base_url`, a `model` or a
+  key. A `[provider]` holding only `fallback`, `route` and tuning keys (`max_retries`,
+  `temperature`, `context_budget_tokens`) is not a route: without it, `fallback` must name at
+  least one route.
 - **Pinning means pinned.** `--route` or `ECLIPSE_ROUTE` (flag wins) builds a one-route chain
   with no router; the failure names the route. Pinning `default` is allowed. An unknown name
   lists the routes that exist, and since the pin is read at config load it errors every command

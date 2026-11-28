@@ -269,11 +269,16 @@ impl ProviderConfig {
     /// Whether anything but the route table says something about the connection. An empty
     /// `[provider]` (or none at all) is how a config that only uses routes looks, and it must
     /// not be mistaken for a `default` route that forgot its `base_url`.
+    ///
+    /// Identity only — where it points, what it serves, which key it uses. A `[provider]` that
+    /// carries nothing but tuning keys (`max_retries`, `temperature`, `context_budget_tokens`)
+    /// is not a route: it names no server, so listing it as one would offer the user a route
+    /// that cannot be used.
     fn declares_connection(&self) -> bool {
-        let mut bare = self.clone();
-        bare.route.clear();
-        bare.fallback = None;
-        bare != ProviderConfig::default()
+        !self.base_url.trim().is_empty()
+            || !self.model.trim().is_empty()
+            || self.api_key.is_some()
+            || self.api_key_env.is_some()
     }
 }
 
@@ -2196,6 +2201,39 @@ timeout_secs = 30
             c.declared_routes().iter().all(|r| r.name != "default"),
             "no phantom default route appears"
         );
+    }
+
+    #[test]
+    fn a_provider_block_of_tuning_keys_alone_does_not_become_a_route() {
+        // `max_retries = 0` at provider level is a tuning key, not a server: a config that
+        // uses only routes must not grow a `default` route with no endpoint, or every error
+        // that lists the routes offers one that cannot be used.
+        let text = "\
+[provider]
+max_retries = 0
+fallback = [\"local\", \"big\"]
+[[provider.route]]
+name = \"local\"
+base_url = \"http://127.0.0.1:8081/v1\"
+model = \"small\"
+[[provider.route]]
+name = \"big\"
+base_url = \"http://127.0.0.1:8082/v1\"
+model = \"large\"
+";
+        let c = parse(text);
+        c.validate_routes().unwrap();
+        let names: Vec<String> = c.declared_routes().into_iter().map(|r| r.name).collect();
+        assert_eq!(names, ["local", "big"], "no phantom default route");
+
+        let mut pinned = parse(text);
+        let e = pinned.pin_route(Some("default"), &|_| None).unwrap_err();
+        let e = e.to_string();
+        assert!(
+            e.contains("unknown route `default`") && e.contains("local, big"),
+            "{e}"
+        );
+        assert!(!e.contains("provider.base_url"), "{e}");
     }
 
     #[test]
