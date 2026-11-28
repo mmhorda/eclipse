@@ -25,7 +25,7 @@ surface (`975318d`). Details in `CHANGELOG.md`.
 |---|---|---|---|
 | **M1** | `.env` + per-surface, per-profile config | **done** — `[user]` landed with M2 | M |
 | **M2** | Context files: `AGENT.md`, `USER.md`, `MEMORY.md` | **done** — the agent knows who it is talking to, and a repo can tell it how to work | L |
-| M3 | Tools schema, one source of truth | plugins, skills and docs all describe tools; needs one schema | M |
+| **M3** | Tools schema, one source of truth | **done** — `tools list`, `tools schema`, `[tools] disabled`; plugins, skills and docs all describe the one descriptor | M |
 | **M4** | Skills (`SKILL.md`) | **done** — the big capability multiplier, and the reason for M2's memory; the `script` tool is M5's | L |
 | M5 | `scripts/` the agent writes | small, high value: a workflow becomes a file | S |
 | M6 | `install.sh`, versions, releases | so it can be installed and versioned by anyone, incl. Max | S |
@@ -56,7 +56,7 @@ Recommended order is the table order. M10 can swap with M11 if a provider is fla
 M1 → M2 → M4 is the spine: config decides where the files live, M2 defines what goes into
 the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved.
 
-## Now — M1, M2, M3, M4, M9, M10, M11 and M16 landed; next is M12
+## Now — M1, M2, M3, M4, M9, M10, M11 and M16 landed; next is M5
 
 **State:** M1, M2, M3, M4, M9, M10, M11 and M16 are done. `.env`, precedence and redaction, `[cli]`,
 `[web]`, the hook surface and the context files are all in, and every one of them drives
