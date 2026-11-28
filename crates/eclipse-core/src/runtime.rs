@@ -108,6 +108,13 @@ impl RunOptions {
 /// blank line. Fragments are additive only: a plugin cannot rewrite or drop the prompt.
 pub struct Agent {
     provider: Arc<dyn ChatProvider>,
+    /// The provider configuration this agent was built from, kept only so that a model chosen
+    /// at runtime can be turned into a provider again. `None` for an agent built around a
+    /// provider it cannot rebuild (tests, embedders), which is why `set_model` can refuse.
+    provider_cfg: Option<crate::config::ProviderConfig>,
+    /// A model chosen for this agent after construction: `--model`, or `/model` in an
+    /// interface. `None` means "whatever the configuration says".
+    model_override: Mutex<Option<String>>,
     /// The provider for auxiliary work the agent does on its own behalf — the summary of
     /// trimmed turns today. A separate slot rather than a second `Agent`, because an aux task
     /// is one request with its own model, not a run: it has no tools, no session and no
@@ -147,6 +154,10 @@ struct SerialApprover<'a> {
 /// nine loose arguments would be a signature nobody reads.
 struct RunCtx<'a> {
     session: &'a str,
+    /// The provider this run talks to. Resolved per run rather than read off the agent, so a
+    /// model chosen at runtime takes effect on the next run without rebuilding the agent —
+    /// and so M12 can put a route table here instead of one provider.
+    provider: &'a dyn ChatProvider,
     prompt: &'a str,
     approver: &'a dyn Approver,
     on_event: &'a (dyn Fn(AgentEvent) + Send + Sync),
@@ -224,6 +235,8 @@ impl Agent {
         max_iterations: usize,
     ) -> Self {
         Self {
+            provider_cfg: None,
+            model_override: Mutex::default(),
             aux: Arc::clone(&provider),
             provider,
             tools,
@@ -331,6 +344,14 @@ impl Agent {
         self
     }
 
+    /// Remember the provider configuration, so a model chosen at runtime can become a
+    /// provider again. Called by [`Agent::from_config_with_env`]; an agent built any other way
+    /// has no configuration to rebuild from and says so if asked to switch model.
+    pub fn with_provider_config(mut self, cfg: crate::config::ProviderConfig) -> Self {
+        self.provider_cfg = Some(cfg);
+        self
+    }
+
     /// Send the agent's own auxiliary requests (the trimmed-turn summary) to a different
     /// provider. The agent does the rest of the work with the main one.
     pub fn with_aux_provider(mut self, aux: Arc<dyn ChatProvider>) -> Self {
@@ -340,6 +361,75 @@ impl Agent {
 
     pub fn aux_provider(&self) -> &Arc<dyn ChatProvider> {
         &self.aux
+    }
+
+    /// The model this agent will use next, override or configuration.
+    pub fn model(&self) -> Option<String> {
+        if let Some(model) = self.model_override.lock().ok().and_then(|m| m.clone()) {
+            return Some(model);
+        }
+        self.provider_cfg.as_ref().map(|c| c.model.clone())
+    }
+
+    /// Use `model` from the next run on, leaving the configuration file alone. `None` clears
+    /// the choice and goes back to whatever the configuration says.
+    ///
+    /// The provider is built here rather than at the start of the run so that a model the
+    /// server cannot actually be asked for fails now, where the person is, instead of in the
+    /// middle of a turn. It does not touch a run already in flight: that one keeps the
+    /// provider it started with.
+    pub fn set_model(&self, model: Option<String>) -> Result<()> {
+        if let Some(name) = &model {
+            let Some(cfg) = &self.provider_cfg else {
+                return Err(Error::Config(format!(
+                    "cannot switch to `{name}`: this agent was not built from a provider \
+                     configuration"
+                )));
+            };
+            let mut cfg = cfg.clone();
+            cfg.model = name.clone();
+            // Build it once to prove the name is acceptable; the result is dropped and the run
+            // will build its own.
+            OpenAiProvider::with_profiles(&cfg, &self.plugins.provider_profiles())?;
+        }
+        if let Ok(mut slot) = self.model_override.lock() {
+            *slot = model;
+        }
+        Ok(())
+    }
+
+    /// What the configured server says it serves. Empty when it answers with nothing usable;
+    /// an error when it cannot be reached, because "no models" and "wrong address" are
+    /// different problems and deserve different words.
+    pub async fn list_models(&self) -> Result<Vec<String>> {
+        let Some(cfg) = &self.provider_cfg else {
+            return Err(Error::Config(
+                "this agent was not built from a provider configuration".into(),
+            ));
+        };
+        crate::provider::list_models(
+            &cfg.base_url,
+            cfg.api_key.as_deref(),
+            std::time::Duration::from_secs(4),
+        )
+        .await
+    }
+
+    /// The provider for the next run: the override applied to the stored configuration, or the
+    /// one this agent was built with.
+    fn provider_for_run(&self) -> Result<Arc<dyn ChatProvider>> {
+        let Some(model) = self.model_override.lock().ok().and_then(|m| m.clone()) else {
+            return Ok(Arc::clone(&self.provider));
+        };
+        let Some(cfg) = &self.provider_cfg else {
+            return Ok(Arc::clone(&self.provider));
+        };
+        let mut cfg = cfg.clone();
+        cfg.model = model;
+        Ok(Arc::new(OpenAiProvider::with_profiles(
+            &cfg,
+            &self.plugins.provider_profiles(),
+        )?))
     }
 
     /// The main provider, for callers that compare it with [`Self::aux_provider`].
@@ -396,6 +486,7 @@ impl Agent {
         .with_context_budget(cfg.provider.context_budget_tokens)
         .with_context_summary(cfg.provider.context_summarize)
         .with_lock_wait(std::time::Duration::from_secs(cfg.sessions.lock_wait_secs))
+        .with_provider_config(cfg.provider.clone())
         .with_plugins(loaded))
     }
 
@@ -570,8 +661,10 @@ impl Agent {
             return Err(Error::Cancelled);
         }
         let mut turns = 0usize;
+        let provider = self.provider_for_run()?;
         let ctx = RunCtx {
             session: &session_id,
+            provider: &*provider,
             prompt,
             approver,
             on_event,
@@ -606,6 +699,7 @@ impl Agent {
         // exactly as it did before the arguments were bundled.
         let RunCtx {
             session: session_id,
+            provider,
             prompt,
             approver,
             on_event,
@@ -799,10 +893,10 @@ impl Agent {
             let reply = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(Error::Cancelled),
-                reply = self.provider.chat_stream_patched(&messages, &turn_specs, &on_delta, &patch) => reply?,
+                reply = provider.chat_stream_patched(&messages, &turn_specs, &on_delta, &patch) => reply?,
             };
             let elapsed_ms = started.elapsed().as_millis() as u64;
-            let mut usage = self.provider.take_usage().unwrap_or_default();
+            let mut usage = provider.take_usage().unwrap_or_default();
             if usage.latency_ms == 0 {
                 usage.latency_ms = elapsed_ms;
             }

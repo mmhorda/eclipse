@@ -5,6 +5,7 @@
 //! once the width is known, which is only known inside `draw`.
 
 use super::app::{self, Activity, App, Block, NoteKind, ToolState};
+use crate::approve::Choice;
 use crate::status;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
@@ -40,7 +41,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     readout(f, app, rows[4]);
 
     if let Some(a) = &app.approval {
-        approval(f, area, &a.tool, &a.summary);
+        approval(f, area, &a.tool, &a.summary, a.choice);
     }
 }
 
@@ -329,9 +330,10 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn approval(f: &mut Frame, area: Rect, tool: &str, summary: &str) {
+fn approval(f: &mut Frame, area: Rect, tool: &str, summary: &str, choice: Choice) {
     let w = (area.width as f32 * 0.7) as u16;
-    let h = 7u16.min(area.height);
+    // Header, blank, summary, blank, one row per answer, blank, keys.
+    let h = (7 + Choice::ALL.len() as u16).min(area.height);
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
     let rect = Rect {
@@ -341,7 +343,7 @@ fn approval(f: &mut Frame, area: Rect, tool: &str, summary: &str) {
         height: h,
     };
     f.render_widget(Clear, rect);
-    let text = Text::from(vec![
+    let mut lines = vec![
         Line::from(vec![
             Span::styled("Allow ", Style::default().fg(DIM)),
             Span::styled(
@@ -353,11 +355,27 @@ fn approval(f: &mut Frame, area: Rect, tool: &str, summary: &str) {
         Line::from(""),
         Line::from(Span::styled(summary.to_string(), Style::default())),
         Line::from(""),
-        Line::from(Span::styled(
-            "y allow · n deny · esc deny and stop",
-            Style::default().fg(FAINT),
-        )),
-    ]);
+    ];
+    for option in Choice::ALL {
+        let label = option.label(tool);
+        lines.push(if option == choice {
+            Line::from(vec![
+                Span::styled("  › ", Style::default().fg(ACCENT)),
+                Span::styled(label, Style::default().add_modifier(Modifier::BOLD)),
+            ])
+        } else {
+            Line::from(Span::styled(
+                format!("    {label}"),
+                Style::default().fg(DIM),
+            ))
+        });
+    }
+    lines.push(Line::from(""));
+    lines.push(Line::from(Span::styled(
+        "↑↓ move · enter confirm · esc deny",
+        Style::default().fg(FAINT),
+    )));
+    let text = Text::from(lines);
     let block = Box_::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::default().fg(WARN))

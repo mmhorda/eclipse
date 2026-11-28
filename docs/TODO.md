@@ -8,7 +8,7 @@ milestone below carries the design decisions already made so they are not re-lit
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
 - **Status:** 0.1.0, alpha. Core loop, CLI, dashboard, sessions, streaming, cancellation,
   approvals, plugins, profiles, provider wire profiles all work and are tested.
-  457 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
+  466 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (public, Apache-2.0).
 - **Read next:** [docs/USER.md](USER.md) for how it behaves today,
   [docs/TECHNICAL.md](TECHNICAL.md) for how it is built, [docs/RIG-STUDY.md](RIG-STUDY.md)
@@ -30,6 +30,7 @@ surface (`975318d`). Details in `CHANGELOG.md`.
 | M5 | `scripts/` the agent writes | small, high value: a workflow becomes a file | S |
 | M6 | `install.sh`, versions, releases | so it can be installed and versioned by anyone, incl. Max | S |
 | **M16** | First run: `eclipse setup` | **done** — the door: no install should need a hand-edited TOML to start | M |
+| **M3b** | Approvals and model selection | **done** — the two things felt within an hour of installing: a y/N prompt for everything, and one model with no way to see what the server serves | S |
 | M17 | Resume and switch sessions | picking up where you left off is a daily action, and the store already answers every query | S–M |
 | M18 | Update check and `eclipse upgrade` | a self-hosted tool still has to be updatable without a manual clone | S–M |
 | M10 | Provider options and error taxonomy | **done** — the wire: what we send, and what we say when it fails | M |
@@ -59,7 +60,7 @@ the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved
 
 **State:** M1, M2, M9, M10, M11 and M16 are done. `.env`, precedence and redaction, `[cli]`,
 `[web]`, the hook surface and the context files are all in, and every one of them drives
-something real; 457 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
+something real; 466 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
 with M2, which is what it was waiting for.
 
 Next, in this order:
@@ -363,6 +364,40 @@ group. The dashboard has no tool view at all today — when it gets one, it shou
 `tools list --json` rather than grow a second registry walker. And the hand-written table in
 `docs/USER.md` stays: it documents the *default policies*, which the arguments schema does not
 carry, while `eclipse tools list` is authoritative for a particular install.
+
+## M3b — Approvals and model selection
+
+**Done.** Three things Max hit within an hour of installing: a y/N prompt for `date`, no way to
+say "stop asking about this one", and one model per config with no way to see what the server
+serves.
+
+**Approvals are a decision, not a keypress.** `Once` / `Session` / `Deny`, in an arrow-key menu
+at a terminal and as `[y/s/N]` through a pipe. The cursor rests on `Deny`, because an accidental
+Enter must not run a command. "For this session" is a `SessionAllows` set shared across the
+turns of one interface session and checked before any prompt is drawn — verified end to end on
+a real PTY: turn 1 shows the menu, turn 2 runs `shell` with no prompt, and both tool results
+reach the model. Nothing is written to the config; a new session asks again.
+
+Decisions:
+- **Per tool, per session, in memory.** A config write from a keypress is a file edit nobody
+  reviewed. If a command should never be asked about, `shell_allowlist` + `shell = "allow"` says
+  so in a place you can read, and `docs/USER.md` now says that too.
+- **`Deny` is the default cursor position**, not `Allow`. One arrow press for a yes is a cheap
+  price for "Enter never runs anything".
+- **The TUI modal and the CLI prompt are the same three answers.** Two interfaces with two
+  vocabularies is how "why does this feel different" starts.
+
+**A model can be chosen at runtime.** `eclipse models` lists what the endpoint reports and
+marks the configured one; `--model NAME` and `/model` (list, `/model 2`, `/model NAME`) switch
+for one run or one session without touching the file. The seam is `RunCtx.provider`: resolved
+per run from the stored `ProviderConfig` plus an override, which is the slot M12's route table
+will fill. `Agent::set_model` builds the provider once to fail fast on a name the server will
+not take.
+
+**Left for M17, deliberately:** a session does not record which model answered it, so a
+resumed session runs the configured model. Recording it is a schema column and a migration —
+worth doing with the rest of the session work rather than bolted on here. The dashboard has no
+model picker either; when it gets one it should call the same `Agent::list_models`.
 
 ## M4 — Skills (`SKILL.md`)
 
@@ -946,7 +981,7 @@ exactly once and is visible in the readout.
 ```sh
 cd /mnt/sandbox/projects/rust-agent
 git pull                              # repo: github.com/mmhorda/eclipse
-cargo test --workspace --offline      # 457 tests, must be green before anything else
+cargo test --workspace --offline      # 466 tests, must be green before anything else
 ./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why
 ```
 

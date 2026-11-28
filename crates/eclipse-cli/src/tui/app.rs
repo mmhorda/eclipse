@@ -4,6 +4,7 @@
 //! through [`App::on_key`] and events through [`App::on_event`], and the view renders the
 //! result. That split is what keeps the drawing code honest.
 
+use crate::approve::Choice;
 use crate::status::{self, Status};
 use eclipse_core::usage::TurnUsage;
 use eclipse_core::AgentEvent;
@@ -58,7 +59,32 @@ pub enum Activity {
 pub struct Approval {
     pub tool: String,
     pub summary: String,
-    pub reply: tokio::sync::oneshot::Sender<bool>,
+    /// Which of the three answers the cursor is on.
+    pub choice: Choice,
+    pub reply: tokio::sync::oneshot::Sender<Choice>,
+}
+
+impl Approval {
+    pub fn new(tool: String, summary: String, reply: tokio::sync::oneshot::Sender<Choice>) -> Self {
+        Self {
+            tool,
+            summary,
+            // The cursor rests on Deny: an accidental Enter must not run a command.
+            choice: Choice::Deny,
+            reply,
+        }
+    }
+
+    /// Move the cursor, wrapping at both ends.
+    pub fn move_by(&mut self, step: isize) {
+        let n = Choice::ALL.len() as isize;
+        let at = Choice::ALL
+            .iter()
+            .position(|c| *c == self.choice)
+            .unwrap_or(Choice::ALL.len() - 1) as isize;
+        let next = (at + step).rem_euclid(n) as usize;
+        self.choice = Choice::ALL[next];
+    }
 }
 
 /// What a key press asks the event loop to do.
@@ -143,6 +169,8 @@ pub struct App {
     pub session: Option<String>,
     pub profile: Option<String>,
     pub model: String,
+    /// What the endpoint last said it serves; empty until `/model` asks.
+    pub models: Vec<String>,
     pub workspace: String,
     pub quit: bool,
     /// Increments on every event, so the spinner has something to turn with.
@@ -167,11 +195,53 @@ impl App {
             running: false,
             profile,
             model: model.to_string(),
+            models: Vec::new(),
             workspace: workspace.to_string(),
             quit: false,
             ticks: 0,
             last_error: None,
         }
+    }
+
+    /// What the endpoint said it serves, kept so `/model 2` means something.
+    pub fn set_models(&mut self, models: Vec<String>) {
+        if models.is_empty() {
+            self.note(
+                NoteKind::Warn,
+                "the endpoint named no models; set `[provider] model` by hand",
+            );
+            self.models.clear();
+            return;
+        }
+        let listing = models
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let here = if *m == self.model { "*" } else { " " };
+                format!("{here} {}) {m}", i + 1)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        self.note(
+            NoteKind::Info,
+            format!("{listing}\n\n/model <number or name> to switch (this session)"),
+        );
+        self.models = models;
+    }
+
+    /// A number from the last listing, or an exact name.
+    pub fn resolve_model(&self, arg: &str) -> Option<String> {
+        if let Ok(n) = arg.parse::<usize>() {
+            if let Some(name) = self.models.get(n.saturating_sub(1)) {
+                return Some(name.clone());
+            }
+        }
+        self.models.iter().find(|m| *m == arg).cloned()
+    }
+
+    /// The name in the header is the model that will answer next; keep it honest.
+    pub fn set_model_name(&mut self, name: &str) {
+        self.model = name.to_string();
     }
 
     pub fn note(&mut self, kind: NoteKind, text: impl Into<String>) {
@@ -313,11 +383,16 @@ impl App {
         self.tail();
     }
 
-    pub fn answer_approval(&mut self, allow: bool) {
+    pub fn answer_approval(&mut self, choice: Choice) {
         if let Some(a) = self.approval.take() {
             // A closed receiver means the run was cancelled meanwhile: nothing to tell.
-            let _ = a.reply.send(allow);
+            let _ = a.reply.send(choice);
         }
+    }
+
+    /// The answer the cursor is on, without moving it.
+    pub fn pending_choice(&self) -> Option<Choice> {
+        self.approval.as_ref().map(|a| a.choice)
     }
 
     // ---- the composer -------------------------------------------------------------

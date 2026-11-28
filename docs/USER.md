@@ -571,11 +571,62 @@ with a message saying why, and it applies to plugin tools too. A name that match
 nothing is reported rather than ignored, because a silent typo in this list is a tool you
 believe is off and is not.
 
-In the CLI an `ask` tool prints `? Allow <tool>: <summary> [y/N]` on stderr and reads
-a line from stdin. Only `y` or `yes` approves; anything else, including end of
-input, declines, and the model is told the user declined. `-y/--yes` approves every
-`ask` tool automatically: use it only for prompts and workspaces you trust, because
-that includes arbitrary `shell` commands. `-y` does not turn `deny` into `allow`.
+**How it asks.** At a terminal you get a menu:
+
+```
+? Allow shell?
+  run `date +%Y`
+
+    Allow once
+    Allow shell for this session
+  › Deny
+
+  ↑↓ move · enter confirm · esc deny
+```
+
+The cursor starts on **Deny**, so a stray Enter cannot run a command. "For this
+session" is remembered for the rest of the interface session — the next `shell` call
+runs without asking, which is what makes a local agent usable — and it is per tool, so
+allowing `shell` says nothing about `write_file`. Nothing is written to the config: a new
+session asks again.
+
+Through a pipe, a script or `-y`, there is no menu and no arrow keys: the prompt is
+`? Allow <tool>: <summary> [y/s/N]`, where `y` is once, `s` is the session and anything
+else (including end of input) declines, and the model is told the user declined.
+
+`-y/--yes` approves every `ask` tool automatically: use it only for prompts and
+workspaces you trust, because that includes arbitrary `shell` commands. `-y` does not
+turn `deny` into `allow`.
+
+If one command should never be asked about again, say so in the config rather than
+answering the menu forever:
+
+```toml
+[tools]
+shell = "allow"
+shell_allowlist = ["date", "ls", "git", "cat"]
+```
+
+`shell_allowlist` means `shell` runs *only* those programs, executed directly with no
+shell syntax, so anything else is refused rather than asked.
+
+**Choosing a model.** `eclipse models` asks the server what it serves and marks the one
+the configuration uses:
+
+```
+endpoint: http://127.0.0.1:18045/v1
+* 1) basalt-inkling2
+  2) gemma-4-12b
+```
+
+`eclipse --model NAME run "…"` uses that model for one run, and `/model` inside the CLI
+or the interface does the same for the rest of the session (`/model` lists, `/model 2` or
+`/model NAME` switches). The configuration file is not changed by either: `[provider]
+model` stays the default, and a new session starts from it again. If the name is not one
+the server offers, the switch fails immediately with the reason rather than mid-turn.
+
+The list is only what the endpoint reports — ids, nothing about context windows or
+whether a model can call tools. A model that cannot will simply fail the loop, visibly.
 
 **Parallel tool calls.** When the model asks for several tools in one turn, `[tools]
 concurrency` decides how many may run at once: `1` (the default) runs them one after

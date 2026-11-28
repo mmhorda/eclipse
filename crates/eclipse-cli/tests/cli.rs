@@ -1861,3 +1861,113 @@ fn a_disabled_entry_that_names_nothing_is_reported_rather_than_ignored() {
     assert!(warned.contains("shel"), "{warned}");
     assert!(warned.contains("Available:"), "{warned}");
 }
+
+/// A server that answers `GET /models` with the given ids and refuses everything else.
+fn serve_models(ids: &[&str]) -> (String, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let body = serde_json::json!({
+        "object": "list",
+        "data": ids.iter().map(|id| serde_json::json!({"id": id})).collect::<Vec<_>>(),
+    })
+    .to_string();
+    let handle = std::thread::spawn(move || {
+        let (mut s, _) = listener.accept().unwrap();
+        let mut req = Vec::new();
+        let mut chunk = [0u8; 2048];
+        while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+            let n = s.read(&mut chunk).unwrap();
+            if n == 0 {
+                return;
+            }
+            req.extend_from_slice(&chunk[..n]);
+        }
+        let head = String::from_utf8_lossy(&req).to_ascii_lowercase();
+        assert!(head.starts_with("get "), "the listing is a GET:\n{head}");
+        assert!(head.contains("/v1/models"), "{head}");
+        let out = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let _ = s.write_all(out.as_bytes());
+    });
+    (base, handle)
+}
+
+#[test]
+fn models_lists_what_the_endpoint_serves_and_marks_the_configured_one() {
+    let home = tempfile::tempdir().unwrap();
+    let (base, server) = serve_models(&["small-model", "big-model"]);
+    write_config(
+        home.path(),
+        &format!("[provider]\nbase_url = \"{base}\"\nmodel = \"big-model\"\n"),
+    );
+    let out = run(home.path(), &["models"]);
+    server.join().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let listed = stdout(&out);
+    assert!(listed.contains("1) small-model"), "{listed}");
+    assert!(
+        listed.contains("* 2) big-model"),
+        "the configured one is marked: {listed}"
+    );
+    // Numbered, so `/model 1` inside the interface means the same thing.
+    assert!(
+        listed.contains("`*` is what this configuration uses"),
+        "{listed}"
+    );
+}
+
+#[test]
+fn a_run_with_model_sends_that_model_and_leaves_the_config_alone() {
+    let home = tempfile::tempdir().unwrap();
+    let (base, server) = serve_capturing("hi");
+    let cfg = format!("[provider]\nbase_url = \"{base}\"\nmodel = \"the-configured-one\"\n");
+    write_config(home.path(), &cfg);
+
+    let out = run(
+        home.path(),
+        &["--model", "chosen-for-this-run", "run", "hello"],
+    );
+    let sent = server.join().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let body: serde_json::Value = serde_json::from_str(&sent).unwrap();
+    assert_eq!(body["model"], "chosen-for-this-run", "{body}");
+
+    // The file is not the switch: `--model` is per run.
+    let after = std::fs::read_to_string(home.path().join(".config/eclipse/config.toml")).unwrap();
+    assert_eq!(after, cfg, "the config must be untouched");
+}
+
+#[test]
+fn the_plain_prompt_still_answers_on_a_pipe() {
+    // The menu needs a terminal; a pipe must keep working, because that is what a script and
+    // every other test in this file drives.
+    let home = tempfile::tempdir().unwrap();
+    let workspace = home.path().join("ws");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let (base, bodies, server) = serve_tool_then_reply("shell", r#"{"command":"true"}"#, "ok");
+    write_config(
+        home.path(),
+        &format!(
+            "[provider]\nbase_url = \"{base}\"\nmodel = \"m\"\n\
+             [tools]\nworkspace_root = \"{}\"\nshell = \"ask\"\n",
+            workspace.display()
+        ),
+    );
+    let out = run_with_stdin(home.path(), &["run", "go"], "s\n");
+    server.join().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let shown = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        shown.contains("[y/s/N]"),
+        "the prompt names the three answers: {shown}"
+    );
+    let _first = bodies.recv().unwrap();
+    let second = bodies.recv().unwrap();
+    assert!(
+        !second.contains("declined"),
+        "`s` is one of the two ways to say yes: {second}"
+    );
+}

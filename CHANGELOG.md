@@ -8,6 +8,17 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Added
 
+- **Approvals are a menu, not a `y/N` prompt.** At a terminal an `ask` tool raises an
+  arrow-key menu — allow once, allow this tool for the session, deny — with the cursor resting
+  on deny. Through a pipe the prompt is `[y/s/N]`, so scripts keep working. "For this session"
+  is remembered in memory for the rest of the interface session, per tool, and never writes to
+  the configuration.
+- **Choose a model at runtime.** `eclipse models` lists what the endpoint reports and marks the
+  configured one; `--model NAME` uses another for one run, and `/model` (`/model`, `/model 2`,
+  `/model NAME`) does the same inside the CLI or the interface for the rest of the session. The
+  configuration is not touched, and a name the server will not take fails at the switch rather
+  than mid-turn.
+
 - **Tools you can inspect.** Every tool the model is offered — built-in or from a plugin — is
   one description: `eclipse tools list` prints policy, provenance (`builtin`,
   `plugin:<name>`) and whether the model is offered it, `--json` prints the same facts, and

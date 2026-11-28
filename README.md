@@ -15,6 +15,9 @@ or keys.
 > end. Many planned features (see [TODO](#todo)) do not exist yet.
 
 - **Sovereign:** you choose the model endpoint; state lives under XDG directories you own.
+- **Asking is a menu, not a quiz:** an `ask` tool raises an arrow-key menu — allow once, allow
+  this tool for the session, deny — with the cursor resting on deny; a pipe gets the `[y/s/N]`
+  line so scripts keep working.
 - **Safe by default:** file reads are confined to a workspace; writes, shell and network
   fetches require approval unless you set their policy to `allow`.
 - **Stoppable:** Ctrl-C (CLI) or Stop (dashboard) ends a run at its next boundary and

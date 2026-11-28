@@ -451,6 +451,25 @@ The keyword vocabulary is closed and asserted by `check_schema` in `tools.rs`. I
 general validator and does not try to be one; it exists to fail on a typo'd keyword
 (`requried`), which every model server silently ignores, leaving the arguments unconstrained.
 
+## Approvals and the run's provider
+
+Two seams in this area are worth knowing about, because features hang off them.
+
+**Approvals carry three answers, not a bool.** `Approver::approve` still returns `bool`, but
+the CLI's `approve` module turns the answer into a [`Choice`]: allow once, allow this tool for
+the session, or deny. The middle answer is a side effect on `SessionAllows`, an
+`Arc<Mutex<HashSet<String>>>` shared by every turn of one interface session and consulted
+*before* any prompt is drawn. The TUI's modal carries the same `Choice` through a `oneshot`, so
+both interfaces decide the same three things. The menu is only for a terminal (`stdin` and
+`stderr` both TTYs); a pipe gets the line prompt, which is also what the tests drive.
+
+**The provider is resolved per run, not read off the agent.** `RunCtx` carries
+`provider: &dyn ChatProvider`, built at the start of each run by `Agent::provider_for_run` from
+the stored `ProviderConfig` plus any model chosen at runtime (`--model`, `/model`). That is why
+a model switch takes effect on the next run without rebuilding the agent, and why
+`Agent::set_model` builds a provider once up front: an unusable name fails where the person is,
+not mid-turn. It is also the slot M12 will fill with a route table instead of one provider.
+
 ## Runtime loop
 
 `Agent::run(session, prompt, approver, on_event)` returns a `RunResult` and emits

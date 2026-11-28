@@ -5,8 +5,10 @@ mod status;
 mod tui;
 mod ui;
 
+mod approve;
+
 use anyhow::{bail, Context, Result};
-use async_trait::async_trait;
+use approve::{SessionAllows, TtyApprover};
 use clap::{Parser, Subcommand};
 use eclipse_core::cancel::Cancel;
 use eclipse_core::config::{self, process_env, Config, Policy};
@@ -15,10 +17,10 @@ use eclipse_core::message::Role;
 use eclipse_core::plugins;
 use eclipse_core::runtime::{Agent, AgentEvent};
 use eclipse_core::session::{now_ms, AutoPrune, ExportFormat, SessionStore, PRUNE_CONFIRM_ABOVE};
-use eclipse_core::tools::{AllowAll, Approver, ToolRegistry};
+use eclipse_core::tools::{AllowAll, ToolRegistry};
 use eclipse_core::usage::TurnUsage;
 use eclipse_core::Error;
-use std::io::{BufRead, IsTerminal, Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use ui::{format_utc, sanitize, EventPrinter, Style};
 
@@ -37,6 +39,10 @@ struct Cli {
     /// Use the line-based REPL instead of the full-screen interface
     #[arg(long)]
     plain: bool,
+    /// Use this model instead of `[provider] model`, for this run or interface session.
+    /// The configuration file is not changed.
+    #[arg(long, global = true)]
+    model: Option<String>,
     /// Use a profile: its config overlay, its own sessions, its own plugins
     /// (default: `default`, or $ECLIPSE_PROFILE)
     #[arg(long, global = true, env = "ECLIPSE_PROFILE")]
@@ -90,6 +96,8 @@ enum Cmd {
         #[command(subcommand)]
         action: MemoryCmd,
     },
+    /// Ask the configured server which models it serves
+    Models,
     /// Inspect the tools the model is offered, and the schema that describes them
     Tools {
         #[command(subcommand)]
@@ -228,34 +236,6 @@ fn write_export(path: &std::path::Path, text: &str, force: bool) -> Result<()> {
         .with_context(|| format!("cannot write {}", path.display()))
 }
 
-/// Asks on the terminal before running a gated tool.
-struct TtyApprover {
-    style: Style,
-}
-
-#[async_trait]
-impl Approver for TtyApprover {
-    async fn approve(&self, tool: &str, summary: &str) -> bool {
-        let prompt = format!(
-            "{} {} {} [y/N] ",
-            self.style.yellow("?"),
-            self.style
-                .bold(&format!("Allow {}:", sanitize(tool, false))),
-            sanitize(summary, false)
-        );
-        tokio::task::spawn_blocking(move || {
-            let mut err = std::io::stderr();
-            let _ = write!(err, "{prompt}");
-            let _ = err.flush();
-            let mut line = String::new();
-            std::io::stdin().lock().read_line(&mut line).is_ok()
-                && matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
-        })
-        .await
-        .unwrap_or(false)
-    }
-}
-
 /// The one-line report for an automatic prune, or `None` when there is nothing to say.
 fn auto_prune_report(outcome: &AutoPrune, style: Style) -> Option<String> {
     match outcome {
@@ -355,6 +335,7 @@ async fn run_prompt(
     session: Option<&str>,
     prompt: &str,
     yes: bool,
+    session_allows: SessionAllows,
 ) -> Result<PromptOutcome> {
     let err_style = Style::for_stderr().with_color_pref(cfg.cli.color);
     let out_style = Style::for_stdout().with_color_pref(cfg.cli.color);
@@ -387,7 +368,7 @@ async fn run_prompt(
             .run_cancellable(session, prompt, &AllowAll, &sink, &cancel)
             .await
     } else {
-        let approver = TtyApprover { style: err_style };
+        let approver = TtyApprover::new(err_style, session_allows);
         agent
             .run_cancellable(session, prompt, &approver, &sink, &cancel)
             .await
@@ -413,6 +394,9 @@ async fn repl(
     history: Option<PathBuf>,
 ) -> Result<()> {
     let out = Style::for_stdout().with_color_pref(cfg.cli.color);
+    // One set for the whole session: "allow shell for this session" has to survive the turn
+    // that answered it, or the menu is a longer way of typing `y`.
+    let session_allows = SessionAllows::new();
     let mut status = build_status(&agent, cfg);
     status.session = session.clone();
     // The panel and the readout are for a person at a terminal; a pipe gets only the reply.
@@ -479,7 +463,7 @@ async fn repl(
         let id = session
             .get_or_insert_with(|| agent.store().new_id())
             .clone();
-        match run_prompt(&agent, cfg, Some(&id), line, yes).await {
+        match run_prompt(&agent, cfg, Some(&id), line, yes, session_allows.clone()).await {
             Ok(PromptOutcome::Replied {
                 session: id,
                 samples,
@@ -862,6 +846,53 @@ async fn real_main() -> Result<()> {
                 print_plugins(&cfg, &style);
             }
         },
+        Some(Cmd::Models) => {
+            let cfg = load_config(&cli)?;
+            let agent = Agent::from_config(&cfg)?;
+            let style = Style::for_stdout().with_color_pref(cfg.cli.color);
+            let current = cli
+                .model
+                .clone()
+                .unwrap_or_else(|| cfg.provider.model.clone());
+            match agent.list_models().await {
+                Ok(models) if models.is_empty() => {
+                    println!(
+                        "{} answered, but named no models. Set `[provider] model` by hand.",
+                        style.dim(&cfg.provider.base_url)
+                    );
+                }
+                Ok(models) => {
+                    println!(
+                        "{} {}",
+                        style.dim("endpoint:"),
+                        style.cyan(&cfg.provider.base_url)
+                    );
+                    for (i, m) in models.iter().enumerate() {
+                        let mark = if *m == current {
+                            style.green("*")
+                        } else {
+                            " ".to_string()
+                        };
+                        println!("{mark} {}) {m}", i + 1);
+                    }
+                    println!();
+                    println!(
+                        "{}",
+                        style.dim("`*` is what this configuration uses. `eclipse --model NAME` picks another for one run; /model does the same inside the interface.")
+                    );
+                }
+                Err(e) => {
+                    // A server that will not answer is a different problem from one that
+                    // answers with nothing, and the message says which.
+                    eprintln!(
+                        "{} could not list models at {}: {e}",
+                        style.red("error:"),
+                        cfg.provider.base_url
+                    );
+                    return Err(e.into());
+                }
+            }
+        }
         Some(Cmd::Tools { action }) => match action {
             ToolsCmd::List { json } => {
                 let cfg = load_config(&cli)?;
@@ -1231,6 +1262,9 @@ async fn real_main() -> Result<()> {
                 Some(n) => agent.with_max_iterations(n),
                 None => agent,
             };
+            if let Some(model) = cli.model.clone() {
+                agent.set_model(Some(model))?;
+            }
             warn_about_plugins(&agent);
             startup_auto_prune(&cfg, session.as_deref());
             let started = std::time::Instant::now();
@@ -1240,6 +1274,7 @@ async fn real_main() -> Result<()> {
                 session.as_deref(),
                 &text,
                 allow_all(cli.yes, &cfg),
+                SessionAllows::new(),
             )
             .await?
             {
@@ -1279,6 +1314,10 @@ async fn real_main() -> Result<()> {
                 }
             }
             let agent = Agent::from_config(&cfg)?;
+            if let Some(model) = cli.model.clone() {
+                // Fail here, at the door, rather than on the first prompt.
+                agent.set_model(Some(model))?;
+            }
             warn_about_plugins(&agent);
             startup_auto_prune(&cfg, cli.session.as_deref());
             let history = cfg.state_dir(&process_env).ok();

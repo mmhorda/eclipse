@@ -12,6 +12,7 @@
 pub mod app;
 pub mod view;
 
+use crate::approve::{Choice, SessionAllows};
 use app::{Action, Activity, App, Approval, Block, NoteKind};
 use eclipse_core::cancel::Cancel;
 use eclipse_core::runtime::{Agent, AgentEvent};
@@ -32,8 +33,10 @@ pub enum UiEvent {
     Approval {
         tool: String,
         summary: String,
-        reply: tokio::sync::oneshot::Sender<bool>,
+        reply: tokio::sync::oneshot::Sender<Choice>,
     },
+    /// What the endpoint says it serves, and what went wrong if it said nothing.
+    Models(Result<Vec<String>, String>),
     /// Nothing happened; exists so the spinner turns and the elapsed time moves.
     Tick,
 }
@@ -41,11 +44,16 @@ pub enum UiEvent {
 /// Asks the user, from inside a run, and parks until the modal answers.
 struct UiApprover {
     tx: Sender<UiEvent>,
+    /// Tools already allowed for this session: answered without a modal.
+    allows: SessionAllows,
 }
 
 #[async_trait::async_trait]
 impl Approver for UiApprover {
     async fn approve(&self, tool: &str, summary: &str) -> bool {
+        if self.allows.contains(tool) {
+            return true;
+        }
         let (tx, rx) = tokio::sync::oneshot::channel();
         if self
             .tx
@@ -59,7 +67,11 @@ impl Approver for UiApprover {
             // The interface is gone; refusing is the safe answer.
             return false;
         }
-        rx.await.unwrap_or(false)
+        let choice = rx.await.unwrap_or(Choice::Deny);
+        if choice == Choice::Session {
+            self.allows.insert(tool);
+        }
+        choice != Choice::Deny
     }
 }
 
@@ -94,7 +106,7 @@ pub struct Setup {
 pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow::Result<()> {
     let Setup {
         status,
-        model,
+        mut model,
         workspace,
         profile,
         session,
@@ -107,6 +119,14 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     app.session = session;
     app.status.session = app.session.clone();
     let agent = Arc::new(agent);
+    // One set for the whole interface session: "allow shell for this session" has to answer
+    // the next `shell` without a modal, including the one in the next turn.
+    let l = Loop {
+        handle: handle.clone(),
+        tx: tx.clone(),
+        agent: Arc::clone(&agent),
+        allows: SessionAllows::new(),
+    };
 
     let _terminal = Terminal::enter();
     let mut terminal =
@@ -140,11 +160,15 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 summary,
                 reply,
             }) => {
-                app.approval = Some(Approval {
-                    tool,
-                    summary,
-                    reply,
-                });
+                app.approval = Some(Approval::new(tool, summary, reply));
+                redraw = true;
+            }
+            Ok(UiEvent::Models(Ok(models))) => {
+                app.set_models(models);
+                redraw = true;
+            }
+            Ok(UiEvent::Models(Err(why))) => {
+                app.note(NoteKind::Warn, format!("could not list models: {why}"));
                 redraw = true;
             }
             Ok(UiEvent::Paste(text)) => {
@@ -158,15 +182,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 match act(&mut app, key) {
                     Action::None => redraw = true,
                     Action::Submit(text) => {
-                        submit(
-                            &handle,
-                            &tx,
-                            &agent,
-                            &mut app,
-                            &mut running_cancel,
-                            text,
-                            yes,
-                        );
+                        submit(&l, &mut app, &mut running_cancel, text, yes);
                         redraw = true;
                     }
                     Action::CancelRun => {
@@ -177,8 +193,12 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                         redraw = true;
                     }
                     Action::Command(cmd) => {
-                        if command(&mut app, &cmd, &mut running_cancel) {
-                            app.quit = true;
+                        match command(&mut app, &cmd, &mut running_cancel) {
+                            Command::Quit => app.quit = true,
+                            Command::Keep => {}
+                            Command::Ask(arg) => {
+                                ask_models(&l, &mut app, &arg, &mut model);
+                            }
                         }
                         redraw = true;
                     }
@@ -193,6 +213,51 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
         }
     }
     Ok(())
+}
+
+/// The handles a turn needs: the runtime, the event channel, the agent and the answers
+/// allowed for this session. Bundled because every call site would otherwise repeat them.
+#[derive(Clone)]
+struct Loop {
+    handle: tokio::runtime::Handle,
+    tx: Sender<UiEvent>,
+    agent: Arc<Agent>,
+    allows: SessionAllows,
+}
+
+/// `/model` and `/model <n|name>`: ask the endpoint, or switch to what it already told us.
+fn ask_models(l: &Loop, app: &mut App, arg: &str, model: &mut String) {
+    if arg.is_empty() {
+        app.note(
+            NoteKind::Info,
+            "asking the endpoint which models it serves…",
+        );
+        let agent = Arc::clone(&l.agent);
+        let tx = l.tx.clone();
+        l.handle.spawn(async move {
+            let listed = agent.list_models().await.map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UiEvent::Models(listed));
+        });
+        return;
+    }
+    let Some(name) = app.resolve_model(arg) else {
+        app.note(
+            NoteKind::Warn,
+            format!("`{arg}` is not in the list; /model prints it, /model <number or name> picks"),
+        );
+        return;
+    };
+    match l.agent.set_model(Some(name.clone())) {
+        Ok(()) => {
+            *model = name.clone();
+            app.set_model_name(&name);
+            app.note(
+                NoteKind::Info,
+                format!("model: {name} — this session only; `[provider] model` is unchanged"),
+            );
+        }
+        Err(e) => app.note(NoteKind::Warn, format!("{e:#}")),
+    }
 }
 
 /// The reader thread: terminal events in, [`UiEvent`] out. Ends when the loop is gone.
@@ -233,12 +298,42 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
     // An approval owns the keyboard while it is up: a stray key must not answer it.
     if app.approval.is_some() {
         match key.code {
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
+                if let Some(a) = app.approval.as_mut() {
+                    a.move_by(-1);
+                }
+                return Action::None;
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                if let Some(a) = app.approval.as_mut() {
+                    a.move_by(1);
+                }
+                return Action::None;
+            }
+            KeyCode::Enter => {
+                if let Some(choice) = app.pending_choice() {
+                    app.answer_approval(choice);
+                }
+                return Action::None;
+            }
+            KeyCode::Char('1') => {
+                app.answer_approval(Choice::Once);
+                return Action::None;
+            }
+            KeyCode::Char('2') => {
+                app.answer_approval(Choice::Session);
+                return Action::None;
+            }
+            KeyCode::Char('3') => {
+                app.answer_approval(Choice::Deny);
+                return Action::None;
+            }
             KeyCode::Char('y') | KeyCode::Char('Y') => {
-                app.answer_approval(true);
+                app.answer_approval(Choice::Once);
                 return Action::None;
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                app.answer_approval(false);
+                app.answer_approval(Choice::Deny);
                 return Action::None;
             }
             _ => return Action::None,
@@ -366,15 +461,7 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
     }
 }
 
-fn submit(
-    handle: &tokio::runtime::Handle,
-    tx: &Sender<UiEvent>,
-    agent: &Arc<Agent>,
-    app: &mut App,
-    running_cancel: &mut Option<Cancel>,
-    text: String,
-    yes: bool,
-) {
+fn submit(l: &Loop, app: &mut App, running_cancel: &mut Option<Cancel>, text: String, yes: bool) {
     app.history.push(&text);
     app.blocks.push(Block::User(text.clone()));
     app.follow = true;
@@ -386,15 +473,17 @@ fn submit(
     // Fix the id before the run so a failed first turn can be retried in the same session.
     let id = app
         .session
-        .get_or_insert_with(|| agent.store().new_id())
+        .get_or_insert_with(|| l.agent.store().new_id())
         .clone();
     app.status.session = Some(id.clone());
 
     let cancel = Cancel::new();
     *running_cancel = Some(cancel.clone());
 
-    let agent = Arc::clone(agent);
-    let tx = tx.clone();
+    let agent = Arc::clone(&l.agent);
+    let tx = l.tx.clone();
+    let allows = l.allows.clone();
+    let handle = l.handle.clone();
     handle.spawn(async move {
         let sink = {
             let tx = tx.clone();
@@ -404,7 +493,10 @@ fn submit(
         };
         // Two approvers, one call site: the runtime takes a trait object either way.
         let allow = AllowAll;
-        let ask = UiApprover { tx: tx.clone() };
+        let ask = UiApprover {
+            tx: tx.clone(),
+            allows,
+        };
         let approver: &dyn Approver = if yes { &allow } else { &ask };
         let result = agent
             .run_cancellable(Some(&id), &text, approver, &sink, &cancel)
@@ -419,9 +511,19 @@ fn submit(
 }
 
 /// Slash commands. Returns whether the interface should close.
-fn command(app: &mut App, cmd: &str, running_cancel: &mut Option<Cancel>) -> bool {
+/// What a slash command asks the loop to do on its behalf. The loop owns the handles; a
+/// command handler that reached for them itself would be a second way to reach the agent.
+#[derive(Debug, PartialEq, Eq)]
+enum Command {
+    Keep,
+    Quit,
+    /// `/model` with an optional argument: empty means "ask the endpoint".
+    Ask(String),
+}
+
+fn command(app: &mut App, cmd: &str, running_cancel: &mut Option<Cancel>) -> Command {
     match cmd {
-        "/exit" | "/quit" => return true,
+        "/exit" | "/quit" => return Command::Quit,
         "/help" => app.note(
             NoteKind::Info,
             "/new     start a new session\n\
@@ -445,6 +547,10 @@ fn command(app: &mut App, cmd: &str, running_cancel: &mut Option<Cancel>) -> boo
             app.note(NoteKind::Info, detail.trim_start().to_string());
         }
         "/clear" => app.blocks.clear(),
+        cmd if cmd == "/model" || cmd.starts_with("/model ") => {
+            let arg = cmd.strip_prefix("/model").unwrap_or("").trim().to_string();
+            return Command::Ask(arg);
+        }
         other => {
             let _ = running_cancel;
             app.note(
@@ -453,7 +559,7 @@ fn command(app: &mut App, cmd: &str, running_cancel: &mut Option<Cancel>) -> boo
             );
         }
     }
-    false
+    Command::Keep
 }
 
 #[cfg(test)]
@@ -544,11 +650,7 @@ mod tests {
     fn an_approval_owns_the_keyboard() {
         let mut a = app();
         let (tx, mut rx) = tokio::sync::oneshot::channel();
-        a.approval = Some(Approval {
-            tool: "shell".into(),
-            summary: "rm -rf".into(),
-            reply: tx,
-        });
+        a.approval = Some(Approval::new("shell".into(), "rm -rf".into(), tx));
         // A normal character is swallowed, not typed into the composer.
         assert_eq!(act(&mut a, key(KeyCode::Char('x'))), Action::None);
         assert!(a.input.is_empty());
@@ -556,7 +658,44 @@ mod tests {
         // `y` answers and clears the modal.
         assert_eq!(act(&mut a, key(KeyCode::Char('y'))), Action::None);
         assert!(a.approval.is_none());
-        assert_eq!(rx.try_recv(), Ok(true));
+        assert_eq!(rx.try_recv(), Ok(Choice::Once));
+    }
+
+    #[test]
+    fn the_cursor_rests_on_deny_and_the_arrows_move_it() {
+        let mut a = app();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        a.approval = Some(Approval::new("shell".into(), "date".into(), tx));
+        assert_eq!(a.pending_choice(), Some(Choice::Deny), "safe by default");
+
+        // One press of enter must not run a command.
+        assert_eq!(act(&mut a, key(KeyCode::Enter)), Action::None);
+        assert_eq!(rx.try_recv(), Ok(Choice::Deny));
+
+        // ...but one arrow up makes it easy to say yes on purpose.
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        a.approval = Some(Approval::new("shell".into(), "date".into(), tx));
+        assert_eq!(act(&mut a, key(KeyCode::Up)), Action::None);
+        assert_eq!(a.pending_choice(), Some(Choice::Session));
+        assert_eq!(act(&mut a, key(KeyCode::Up)), Action::None);
+        assert_eq!(a.pending_choice(), Some(Choice::Once));
+        // It wraps, so holding down never leaves the menu.
+        assert_eq!(act(&mut a, key(KeyCode::Up)), Action::None);
+        assert_eq!(a.pending_choice(), Some(Choice::Deny));
+        assert_eq!(act(&mut a, key(KeyCode::Down)), Action::None);
+        assert_eq!(a.pending_choice(), Some(Choice::Once));
+        assert_eq!(act(&mut a, key(KeyCode::Enter)), Action::None);
+        assert_eq!(rx.try_recv(), Ok(Choice::Once));
+    }
+
+    #[test]
+    fn the_second_answer_is_the_one_that_lasts() {
+        let mut a = app();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        a.approval = Some(Approval::new("shell".into(), "date".into(), tx));
+        // `2` is the session answer, reachable without counting arrows.
+        assert_eq!(act(&mut a, key(KeyCode::Char('2'))), Action::None);
+        assert_eq!(rx.try_recv(), Ok(Choice::Session));
     }
 
     #[test]
@@ -570,7 +709,7 @@ mod tests {
             ..TurnUsage::default()
         });
         let mut cancel = None;
-        assert!(!command(&mut a, "/status", &mut cancel));
+        assert_eq!(command(&mut a, "/status", &mut cancel), Command::Keep);
         let text = match a.blocks.last() {
             Some(Block::Note { text, .. }) => text.clone(),
             other => panic!("expected a note, got {other:?}"),
@@ -588,6 +727,10 @@ mod tests {
         command(&mut a, "/new", &mut cancel);
         assert!(a.session.is_none());
         assert_eq!(a.blocks.len(), 2, "history stays, plus the note");
-        assert!(command(&mut a, "/exit", &mut cancel), "/exit asks to close");
+        assert_eq!(
+            command(&mut a, "/exit", &mut cancel),
+            Command::Quit,
+            "/exit asks to close"
+        );
     }
 }
