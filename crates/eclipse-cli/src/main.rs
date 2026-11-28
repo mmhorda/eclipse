@@ -1241,6 +1241,9 @@ async fn real_main() -> Result<()> {
                         println!("#   {role}");
                     }
                 }
+                for line in eclipse_core::hooks::describe(&cfg.hooks) {
+                    println!("{line}");
+                }
                 print!("{}", cfg.to_toml_redacted()?);
             }
         },
@@ -1648,7 +1651,25 @@ async fn real_main() -> Result<()> {
                     _ => bail!("nothing configured yet; run `eclipse setup` when you are ready"),
                 }
             }
-            let agent = Agent::from_config(&cfg)?;
+            // Decided before the agent is built because the hooks need to know where their
+            // reports go: stderr for the REPL, a note on the screen for the full-screen UI.
+            let tui_ok =
+                !cli.plain && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+            let hook_notes: std::sync::Arc<std::sync::Mutex<Vec<String>>> = Default::default();
+            let agent = if tui_ok {
+                let sink = std::sync::Arc::clone(&hook_notes);
+                Agent::from_config_reporting(
+                    &cfg,
+                    &process_env,
+                    eclipse_core::hooks::Reporting::to(std::sync::Arc::new(move |line: &str| {
+                        if let Ok(mut notes) = sink.lock() {
+                            notes.push(line.to_string());
+                        }
+                    })),
+                )?
+            } else {
+                Agent::from_config(&cfg)?
+            };
             if let Some(model) = cli.model.clone() {
                 // Fail here, at the door, rather than on the first prompt.
                 agent.set_model(Some(model))?;
@@ -1660,8 +1681,6 @@ async fn real_main() -> Result<()> {
             let cfg = load_config(&cli)?;
             // The full-screen interface needs both ends of a terminal; a pipe, a script or
             // `--plain` gets the REPL, which is also what every test drives.
-            let tui_ok =
-                !cli.plain && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
             let update_check = start_update_notice(&cfg, !tui_ok);
             if tui_ok {
                 let mut status = build_status(&agent, &cfg);
@@ -1697,6 +1716,7 @@ async fn real_main() -> Result<()> {
                     session: cli.session.clone(),
                     yes: allow_all(cli.yes, &cfg),
                     notice: update_check.notice.clone(),
+                    hook_notes,
                 };
                 tokio::task::block_in_place(|| tui::run(handle, agent, setup))?;
             } else {

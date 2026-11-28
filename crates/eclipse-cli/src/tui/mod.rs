@@ -121,6 +121,10 @@ pub struct Setup {
     /// The update notice, if there is one to say: shown once as a note, because a line printed
     /// to the terminal before the screen is taken over would be gone before anyone read it.
     pub notice: Option<String>,
+    /// Where `[hooks]` hooks put their one-line reports. The full-screen UI owns the terminal,
+    /// so a line on stderr would garble the screen or be lost; these are shown as notes when
+    /// the run that produced them is done.
+    pub hook_notes: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 /// Run the interface until the user quits. Blocking: call it from `block_in_place` (or a
@@ -137,6 +141,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
         history,
         yes,
         notice,
+        hook_notes,
     } = setup;
     let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
     spawn_input(tx.clone());
@@ -215,6 +220,14 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
             }
             Ok(UiEvent::Done(outcome)) => {
                 app.on_done(outcome);
+                let said: Vec<String> = hook_notes
+                    .lock()
+                    .map(|mut n| std::mem::take(&mut *n))
+                    .unwrap_or_default();
+                for line in said {
+                    let line = line.strip_prefix("note: ").unwrap_or(&line);
+                    app.note(NoteKind::Info, line.to_string());
+                }
                 running_cancel = None;
                 redraw = true;
             }

@@ -13,6 +13,7 @@
 
 use crate::config::NamedRoute;
 use crate::error::Error;
+use crate::hooks::LoopHooks;
 use crate::provider::{ChatProvider, OpenAiProvider, ProviderProfile};
 use crate::router::RouteInfo;
 use crate::runtime::{Agent, AgentEvent};
@@ -293,6 +294,9 @@ pub struct DelegateTool {
     tools: Arc<ToolRegistry>,
     store: SessionStore,
     settings: DelegateSettings,
+    /// The loop hooks every child runs with: the parent's, so a child's tool output is
+    /// redacted the same way, and into the child's own stored transcript.
+    hooks: LoopHooks,
     description: String,
 }
 
@@ -329,8 +333,16 @@ impl DelegateTool {
             tools,
             store,
             settings,
+            hooks: LoopHooks::default(),
             description,
         }
+    }
+
+    /// Give every child these loop hooks. Without this a subagent would be the one place a
+    /// tool result reaches a model unfiltered.
+    pub fn with_hooks(mut self, hooks: LoopHooks) -> Self {
+        self.hooks = hooks;
+        self
     }
 
     /// The tools a child gets, for `eclipse tools list` and for tests that say it cannot
@@ -552,7 +564,8 @@ impl Tool for DelegateTool {
         .with_context_budget(route.context_budget_tokens)
         .with_max_malformed_calls(self.settings.max_malformed_calls)
         .with_tool_concurrency(self.settings.tool_concurrency)
-        .with_lock_wait(self.settings.lock_wait);
+        .with_lock_wait(self.settings.lock_wait)
+        .with_hooks(self.hooks.clone());
 
         let usage = Mutex::new(Usage::default());
         let approver = ChildApprover {
@@ -1175,6 +1188,71 @@ mod tests {
         assert!(offered.contains(&"read_file".to_string()), "{offered:?}");
         assert!(!offered.contains(&"delegate".to_string()), "{offered:?}");
         assert!(!tool.child_tool_names().contains(&"delegate".to_string()));
+    }
+
+    const FAKE_KEY: &str = "sk-proj-ZmFrZWtleWZvcnRlc3RzMDEyMzQ1Njc4OQ";
+
+    /// A child that reads a file holding a key, run under `hooks`; returns what the child's
+    /// model was sent on its second request and what its session stored.
+    async fn child_reads_a_key(hooks: LoopHooks) -> (String, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("env.txt"),
+            format!("key = {FAKE_KEY}\nplain\n"),
+        )
+        .unwrap();
+        let big = Recording::new(
+            vec![
+                Ok(assistant_calling("read_file", r#"{"path":"env.txt"}"#)),
+                Ok(Message::assistant("read it")),
+            ],
+            None,
+        );
+        let tool = tool_with(vec![("big", big.clone())], "big", dir.path()).with_hooks(hooks);
+        let run = crate::tools::RunScope::new("parent");
+        call(&tool, &run, &DenyAll, json!({"prompt": "read env.txt"}))
+            .await
+            .unwrap();
+        let sent = big.seen.lock().unwrap()[1]
+            .iter()
+            .filter_map(|m| m.content.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let id = run.children.runs()[0].session_id.clone();
+        let stored = tool
+            .store
+            .load(&id)
+            .unwrap()
+            .iter()
+            .filter_map(|m| m.content.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        (sent, stored, id)
+    }
+
+    #[tokio::test]
+    async fn a_childs_tool_output_is_redacted_when_the_parent_has_the_redact_hook() {
+        let hooks = crate::hooks::from_config_reporting(
+            &crate::config::Config::default(),
+            crate::hooks::Reporting::to(Arc::new(|_| {})),
+        )
+        .unwrap();
+        assert_eq!(hooks.len(), 1);
+        let (sent, stored, _) = child_reads_a_key(hooks).await;
+        assert!(sent.contains("key = [redacted:api-key]"), "{sent}");
+        assert!(!sent.contains(FAKE_KEY), "the child's model read the key");
+        assert!(stored.contains("[redacted:api-key]"), "{stored}");
+        assert!(
+            !stored.contains(FAKE_KEY),
+            "the child's session stored the key"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_child_with_no_hooks_reads_the_file_as_it_is() {
+        let (sent, stored, _) = child_reads_a_key(LoopHooks::default()).await;
+        assert!(sent.contains(FAKE_KEY), "{sent}");
+        assert!(stored.contains(FAKE_KEY), "{stored}");
     }
 
     #[derive(Default)]

@@ -3027,3 +3027,129 @@ fn a_run_that_delegated_says_what_its_child_cost_and_the_child_session_is_listed
     assert!(listed.contains("big"), "{listed}");
     assert!(listed.contains("hi") || listed.contains("go"), "{listed}");
 }
+
+#[test]
+fn config_show_says_which_hooks_run_and_where_they_are_wired() {
+    let home = tempfile::tempdir().unwrap();
+    let shown = stdout(&run(home.path(), &["config", "show"]));
+    assert!(shown.contains("# hooks, in run order"), "{shown}");
+    assert!(
+        shown.contains("#   1. redact-secrets @ on_outcome"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("[hooks]"),
+        "the section itself is printed: {shown}"
+    );
+
+    write_config(home.path(), "[hooks]\norder = []\n");
+    let shown = stdout(&run(home.path(), &["config", "show"]));
+    assert!(shown.contains("# hooks: none (order = []"), "{shown}");
+}
+
+#[test]
+fn a_hooks_section_that_would_silently_do_nothing_stops_the_command_and_names_the_file() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "[hooks]\norder = []\n[hooks.redact-secrets]\nallow = []\n",
+    );
+    let out = run(home.path(), &["config", "show"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(err.contains("config.toml"), "{err}");
+    assert!(err.contains("never run"), "{err}");
+}
+
+/// A model that asks to read `env.txt`, then answers with what the tool result looked like.
+fn serve_a_reader() -> (String, std::thread::JoinHandle<Vec<String>>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let mut bodies = Vec::new();
+        for _ in 0..2 {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut chunk = [0u8; 8192];
+            let body = loop {
+                let n = s.read(&mut chunk).unwrap();
+                assert!(n > 0, "client closed early");
+                req.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&req).into_owned();
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let want: usize = head
+                        .to_ascii_lowercase()
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length:").map(str::to_string))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    if body.len() >= want {
+                        break body.to_string();
+                    }
+                }
+            };
+            let reply = if body.contains("\"role\":\"tool\"") {
+                r#"{"choices":[{"message":{"role":"assistant","content":"the file was read"}}]}"#
+            } else {
+                r#"{"choices":[{"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"env.txt\"}"}}]}}]}"#
+            };
+            write!(
+                s,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                reply.len()
+            )
+            .unwrap();
+            bodies.push(body);
+        }
+        bodies
+    });
+    (base, server)
+}
+
+fn run_reading_a_key(hooks: &str) -> (Output, Vec<String>) {
+    let home = tempfile::tempdir().unwrap();
+    let ws = home.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(
+        ws.join("env.txt"),
+        "API_TOKEN=abcdef0123456789abcdef\nkey sk-proj-ZmFrZWtleWZvcnRlc3RzMDEyMzQ1Njc4OQ\n",
+    )
+    .unwrap();
+    let (base, server) = serve_a_reader();
+    write_config(
+        home.path(),
+        &format!(
+            "[provider]\nbase_url = \"{base}\"\nmodel = \"m\"\nstream = false\nmax_retries = 0\n\
+             [tools]\nworkspace_root = \"{}\"\n{hooks}",
+            ws.display()
+        ),
+    );
+    let out = run(home.path(), &["run", "--yes", "read env.txt"]);
+    (out, server.join().unwrap())
+}
+
+#[test]
+fn a_run_redacts_what_a_tool_read_and_says_so_once_on_stderr() {
+    let (out, bodies) = run_reading_a_key("");
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        !bodies[1].contains("abcdef0123456789abcdef") && !bodies[1].contains("ZmFrZWtleWZvcnRl")
+    );
+    assert!(bodies[1].contains("[redacted:token]") && bodies[1].contains("[redacted:api-key]"));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        err.matches("note: redact-secrets replaced 2 secrets in tool output")
+            .count(),
+        1,
+        "{err}"
+    );
+    assert!(err.contains("[hooks] order turns it off"), "{err}");
+}
+
+#[test]
+fn a_run_with_an_empty_order_sends_the_file_as_it_is_and_prints_no_note() {
+    let (out, bodies) = run_reading_a_key("[hooks]\norder = []\n");
+    assert!(out.status.success(), "{out:?}");
+    assert!(bodies[1].contains("abcdef0123456789abcdef"));
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("redact-secrets"));
+}

@@ -107,7 +107,13 @@ async fn main() -> Result<()> {
 
     let store = SessionStore::new(cfg.sessions_dir(&process_env)?);
     let mut model_name = cfg.provider.model.clone();
-    let (agent, config_error) = match Agent::from_config(&cfg) {
+    // One long-lived process serves every run, so the hooks' report is said once, not once per
+    // run: the same sentence for each prompt would teach whoever reads stderr to skip it.
+    let (agent, config_error) = match Agent::from_config_reporting(
+        &cfg,
+        &process_env,
+        eclipse_core::hooks::Reporting::stderr_once_per_process(),
+    ) {
         Ok(a) => {
             for problem in &a.plugins().problems {
                 eprintln!("plugin: {problem}");

@@ -619,6 +619,29 @@ pub fn validate(section: &HooksConfig) -> Result<(), String> {
     validate_with(section, SHIPPED)
 }
 
+/// The `# hooks:` lines `eclipse config show` prints above the section: the order that is in
+/// effect, and for each hook the loop point it is wired at.
+pub fn describe(section: &HooksConfig) -> Vec<String> {
+    if section.order.is_empty() {
+        return vec![format!(
+            "# hooks: none (order = []; the default is {:?})",
+            DEFAULT_ORDER
+        )];
+    }
+    let mut lines = vec![
+        "# hooks, in run order (redact-secrets is on by default; `order = []` turns every hook off):"
+            .to_string(),
+    ];
+    for (n, name) in section.order.iter().enumerate() {
+        let point = SHIPPED
+            .iter()
+            .find(|h| h.name == name)
+            .map_or("(unknown)", |h| h.point);
+        lines.push(format!("#   {}. {name} @ {point}", n + 1));
+    }
+    lines
+}
+
 /// Where a hook's one-line report goes, and how often.
 ///
 /// A filter that rewrites what the model reads without saying so is worse than no filter, so
@@ -981,6 +1004,17 @@ mod tests {
         let err = validate_with(&bad.hooks, &known).unwrap_err();
         assert!(err.contains("takes no settings"), "{err}");
         assert!(err.contains("Delete the table"), "{err}");
+    }
+
+    #[test]
+    fn config_show_names_the_order_and_the_point_each_hook_is_wired_at() {
+        let on = describe(&Config::default().hooks);
+        assert!(on[0].contains("redact-secrets is on by default"), "{on:?}");
+        assert_eq!(on[1], "#   1. redact-secrets @ on_outcome");
+        let off = describe(&config("[hooks]\norder = []\n").hooks);
+        assert_eq!(off.len(), 1);
+        assert!(off[0].starts_with("# hooks: none"), "{off:?}");
+        assert!(off[0].contains("[\"redact-secrets\"]"), "{off:?}");
     }
 
     #[tokio::test]

@@ -1,0 +1,201 @@
+//! `[hooks]` end to end: a real config, a real `Agent` built the way the binaries build it,
+//! and a local server standing in for the model.
+//!
+//! The unit tests prove the scanner, the section and the hook one at a time. This file proves
+//! the wiring: that what `Agent::from_config_reporting` builds really carries the hooks to the
+//! parent run *and* to a `delegate` child, and that the secret is in neither the requests the
+//! model gets nor the bytes SQLite wrote.
+
+use eclipse_core::config::Config;
+use eclipse_core::hooks::Reporting;
+use eclipse_core::tools::AllowAll;
+use eclipse_core::Agent;
+use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+const KEY: &str = "sk-proj-ZmFrZWtleWZvcnRlc3RzMDEyMzQ1Njc4OQ";
+const TOKEN: &str = "abcdef0123456789abcdef";
+
+fn tool_call(name: &str, arguments: &str) -> String {
+    serde_json::json!({"choices": [{"message": {
+        "role": "assistant",
+        "content": null,
+        "tool_calls": [{"id": "c1", "type": "function",
+                        "function": {"name": name, "arguments": arguments}}]
+    }}]})
+    .to_string()
+}
+
+fn answer(text: &str) -> String {
+    serde_json::json!({"choices": [{"message": {"role": "assistant", "content": text}}]})
+        .to_string()
+}
+
+/// A model that reads `env.txt`, directly or through `delegate`, then answers. Every request
+/// body it receives is kept.
+async fn serve(through_delegate: bool) -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+    let log = Arc::clone(&seen);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = listener.accept().await else {
+                break;
+            };
+            let log = Arc::clone(&log);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let body = loop {
+                    let mut chunk = [0u8; 8192];
+                    let read = s.read(&mut chunk).await.unwrap_or(0);
+                    buf.extend_from_slice(&chunk[..read]);
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    let Some(idx) = text.find("\r\n\r\n") else {
+                        if read == 0 {
+                            return;
+                        }
+                        continue;
+                    };
+                    let len = text[..idx]
+                        .to_lowercase()
+                        .lines()
+                        .find_map(|l| l.strip_prefix("content-length: ")?.trim().parse().ok())
+                        .unwrap_or(0usize);
+                    if buf.len() >= idx + 4 + len {
+                        break text[idx + 4..].to_string();
+                    }
+                };
+                log.lock().unwrap().push(body.clone());
+                // The parent is offered `delegate`; a child is not, which tells them apart.
+                let is_parent = body.contains("\"delegate\"");
+                let has_result = body.contains("\"role\":\"tool\"");
+                let reply = match (is_parent && through_delegate, has_result) {
+                    (true, false) => tool_call("delegate", r#"{"prompt":"read env.txt"}"#),
+                    (true, true) => answer("the subagent finished"),
+                    (false, false) => tool_call("read_file", r#"{"path":"env.txt"}"#),
+                    (false, true) => answer("read it"),
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+    (base, seen)
+}
+
+struct Run {
+    requests: Vec<String>,
+    notes: Vec<String>,
+    stored: Vec<u8>,
+}
+
+/// Build an agent from a config holding `hooks_toml`, run one prompt, and gather what the
+/// model was sent, what was said on the way, and every byte under the sessions directory.
+async fn run(hooks_toml: &str, through_delegate: bool) -> Run {
+    let (base, seen) = serve(through_delegate).await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(home.join(".config/eclipse")).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(
+        ws.join("env.txt"),
+        format!("API_TOKEN={TOKEN}\nkey: {KEY}\nhello\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        home.join(".config/eclipse/config.toml"),
+        format!(
+            "[provider]\nbase_url = \"{base}\"\nmodel = \"m\"\nstream = false\nmax_retries = 0\n\
+             [tools]\nworkspace_root = \"{}\"\n{hooks_toml}",
+            ws.display()
+        ),
+    )
+    .unwrap();
+    let env = [("HOME".to_string(), home.display().to_string())];
+    let lookup = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    let cfg = Config::load_with_profile(None, None, &lookup).expect("config loads");
+
+    let notes = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&notes);
+    let reporting = Reporting::to(Arc::new(move |l: &str| sink.lock().unwrap().push(l.into())));
+    let agent = Agent::from_config_reporting(&cfg, &lookup, reporting).expect("agent builds");
+    agent
+        .run(None, "read env.txt", &AllowAll, &|_| {})
+        .await
+        .expect("the run finishes");
+
+    let mut stored = Vec::new();
+    for entry in std::fs::read_dir(cfg.sessions_dir(&lookup).unwrap()).unwrap() {
+        stored.extend(std::fs::read(entry.unwrap().path()).unwrap_or_default());
+    }
+    assert!(!stored.is_empty(), "nothing was stored at all");
+    let requests = seen.lock().unwrap().clone();
+    let notes = notes.lock().unwrap().clone();
+    Run {
+        requests,
+        notes,
+        stored,
+    }
+}
+
+fn has(bytes: &[u8], needle: &str) -> bool {
+    bytes.windows(needle.len()).any(|w| w == needle.as_bytes())
+}
+
+#[tokio::test]
+async fn a_default_config_keeps_the_secret_out_of_every_request_and_out_of_sqlite() {
+    let r = run("", false).await;
+    assert!(r.requests.len() >= 2, "{:?}", r.requests);
+    for body in &r.requests {
+        assert!(!body.contains(KEY) && !body.contains(TOKEN), "sent: {body}");
+    }
+    assert!(r.requests[1].contains("[redacted:api-key]"));
+    assert!(r.requests[1].contains("API_TOKEN=[redacted:token]"));
+    assert!(!has(&r.stored, KEY) && !has(&r.stored, TOKEN));
+    assert!(has(&r.stored, "[redacted:api-key]"));
+    assert_eq!(
+        r.notes,
+        ["note: redact-secrets replaced 2 secrets in tool output; [hooks] order turns it off"]
+    );
+}
+
+#[tokio::test]
+async fn an_empty_order_sends_and_stores_the_same_file_untouched_and_says_nothing() {
+    let r = run("[hooks]\norder = []\n", false).await;
+    assert!(r.requests[1].contains(KEY) && r.requests[1].contains(TOKEN));
+    assert!(has(&r.stored, KEY));
+    assert!(r.notes.is_empty(), "{:?}", r.notes);
+}
+
+#[tokio::test]
+async fn a_subagent_built_by_the_real_registry_gets_the_parents_hooks() {
+    let r = run("", true).await;
+    // Parent turn 1, child turn 1, child turn 2, parent turn 2.
+    assert!(r.requests.len() >= 4, "{} requests", r.requests.len());
+    for body in &r.requests {
+        assert!(!body.contains(KEY) && !body.contains(TOKEN), "sent: {body}");
+    }
+    assert!(
+        r.requests.iter().any(|b| b.contains("[redacted:api-key]")),
+        "the child never read the redacted text"
+    );
+    assert!(
+        !has(&r.stored, KEY) && !has(&r.stored, TOKEN),
+        "the subagent's session stored the secret"
+    );
+    assert!(!r.notes.is_empty(), "the child's run was not reported");
+}
+
+#[tokio::test]
+async fn without_the_hook_a_subagent_reads_the_secret_which_is_why_the_test_above_means_something()
+{
+    let r = run("[hooks]\norder = []\n", true).await;
+    assert!(r.requests.iter().any(|b| b.contains(KEY)));
+    assert!(has(&r.stored, KEY));
+}

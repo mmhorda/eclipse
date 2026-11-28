@@ -2,6 +2,7 @@
 
 use crate::config::{process_env, Config, EnvFn};
 use crate::error::{Error, Result};
+use crate::hooks::LoopHooks;
 use crate::message::Message;
 use crate::plugins::{self, Hooks, Plugins};
 use crate::provider::{ChatProvider, OpenAiProvider};
@@ -225,11 +226,21 @@ pub fn registry_for(
     env: EnvFn,
     problems: &mut Vec<String>,
 ) -> ToolRegistry {
-    registry_sharing_model(cfg, loaded, workspace, env, problems, Arc::default())
+    // A listing is never run, so there is nothing for hooks to act on.
+    registry_sharing_model(
+        cfg,
+        loaded,
+        workspace,
+        env,
+        problems,
+        Arc::default(),
+        LoopHooks::default(),
+    )
 }
 
 /// [`registry_for`], with the cell a `--model` choice is written to, so the `delegate` tool
-/// sees a model switched after the registry was built.
+/// sees a model switched after the registry was built, and the loop hooks its children run
+/// with (the parent's, so a subagent's tool output is not the one place a secret gets by).
 fn registry_sharing_model(
     cfg: &Config,
     loaded: &Plugins,
@@ -237,6 +248,7 @@ fn registry_sharing_model(
     env: EnvFn,
     problems: &mut Vec<String>,
     model: Arc<Mutex<Option<String>>>,
+    hooks: LoopHooks,
 ) -> ToolRegistry {
     // What a child gets is this registry built the same way without `delegate`: same policies,
     // same `[tools] disabled`, same plugin tools and hooks, same workspace. Built here, once,
@@ -289,6 +301,7 @@ fn registry_sharing_model(
                 lock_wait: std::time::Duration::from_secs(cfg.sessions.lock_wait_secs),
             },
         )
+        .with_hooks(hooks)
     });
     base_registry(cfg, loaded, workspace, env, problems, delegate)
 }
@@ -740,6 +753,17 @@ impl Agent {
     /// registry (built-ins plus any enabled plugin tools), the plugin hooks, the system
     /// prompt (with any plugin prompt fragments) and the session store for this profile.
     pub fn from_config_with_env(cfg: &Config, env: EnvFn) -> Result<Self> {
+        Self::from_config_reporting(cfg, env, crate::hooks::Reporting::default())
+    }
+
+    /// [`Agent::from_config_with_env`], with the loop hooks of `[hooks]` reporting where
+    /// `reporting` says rather than on stderr for every run. The one hook set built here goes
+    /// to the agent and to every subagent it starts.
+    pub fn from_config_reporting(
+        cfg: &Config,
+        env: EnvFn,
+        reporting: crate::hooks::Reporting,
+    ) -> Result<Self> {
         let chain = cfg.chain()?;
         let mut loaded = plugins::load(&cfg.plugins_dirs(env), &cfg.plugins.enabled)
             .with_scripts_dir(cfg.scripts_dir(env));
@@ -771,6 +795,7 @@ impl Agent {
         let workspace = cfg.workspace_root(env);
         let mut problems = std::mem::take(&mut loaded.problems);
         let model_cell: Arc<Mutex<Option<String>>> = Arc::default();
+        let loop_hooks = crate::hooks::from_config_reporting(cfg, reporting)?;
         let mut registry = registry_sharing_model(
             cfg,
             &loaded,
@@ -778,6 +803,7 @@ impl Agent {
             env,
             &mut problems,
             Arc::clone(&model_cell),
+            loop_hooks.clone(),
         );
         loaded.problems = problems;
         let hooks = Hooks::new(loaded.hooks(), workspace, cfg.profile_name());
@@ -828,6 +854,7 @@ impl Agent {
         .with_routes(routes, chain.source)
         .with_model_cell(model_cell)
         .with_delegate_route(chain.delegate.as_ref().map(|r| r.name.clone()))
+        .with_hooks(loop_hooks)
         .with_plugins(loaded);
         Ok(match aux {
             Some(aux) => agent.with_aux_route(aux),
@@ -1711,6 +1738,150 @@ mod tests {
                 .any(|m| m.content.as_deref().is_some_and(|c| c.contains("SECRET"))),
             "the secret was stored"
         );
+    }
+
+    // ---- M9b: the hooks `[hooks]` builds ---------------------------------------------------
+
+    const FAKE_KEY: &str = "sk-ant-api03-ZmFrZWtleWZvcnRlc3RzMDEyMzQ1Njc4OQ";
+
+    /// What the model was sent on its second request, as one string.
+    fn second_request(p: &Scripted) -> String {
+        p.seen.lock().unwrap()[1]
+            .iter()
+            .map(|m| m.content.clone().unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Everything on disk under the sessions directory, SQLite's write-ahead log included.
+    fn everything_stored(dir: &std::path::Path) -> Vec<u8> {
+        let mut all = Vec::new();
+        for entry in std::fs::read_dir(dir.join("sessions")).unwrap() {
+            all.extend(std::fs::read(entry.unwrap().path()).unwrap_or_default());
+        }
+        all
+    }
+
+    fn contains(haystack: &[u8], needle: &str) -> bool {
+        haystack
+            .windows(needle.len())
+            .any(|w| w == needle.as_bytes())
+    }
+
+    async fn read_a_file_holding_a_key(
+        hooks_toml: &str,
+    ) -> (
+        tempfile::TempDir,
+        Arc<Scripted>,
+        Vec<crate::message::Message>,
+        Vec<String>,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("ws")).unwrap();
+        std::fs::write(
+            dir.path().join("ws/n.txt"),
+            format!("API_TOKEN=abcdef0123456789abcdef\nkey: {FAKE_KEY}\nhello\n"),
+        )
+        .unwrap();
+        let p = Scripted::new(vec![
+            tool_call("c1", "read_file", r#"{"path":"n.txt"}"#),
+            Message::assistant("done"),
+        ]);
+        let cfg = Config::from_toml_str(hooks_toml).unwrap();
+        let hooks = crate::hooks::from_config_reporting(
+            &cfg,
+            crate::hooks::Reporting::to(Arc::new(|_| {})),
+        )
+        .unwrap();
+        let a = agent(p.clone(), dir.path(), 5).with_hooks(hooks);
+        let shown = Mutex::new(Vec::new());
+        let r = a
+            .run(None, "read it", &DenyAll, &|e| {
+                if let AgentEvent::ToolResult { output, .. } = e {
+                    shown.lock().unwrap().push(output);
+                }
+            })
+            .await
+            .unwrap();
+        let saved = a.store().load(&r.session_id).unwrap();
+        (dir, p, saved, shown.into_inner().unwrap())
+    }
+
+    #[tokio::test]
+    async fn with_the_default_config_the_model_reads_redacted_text_and_the_session_stores_it() {
+        let (dir, p, saved, shown) = read_a_file_holding_a_key("").await;
+
+        let sent = second_request(&p);
+        assert!(sent.contains("API_TOKEN=[redacted:token]"), "{sent}");
+        assert!(sent.contains("key: [redacted:api-key]"), "{sent}");
+        assert!(sent.contains("hello"), "ordinary text is kept: {sent}");
+        assert!(!sent.contains(FAKE_KEY) && !sent.contains("abcdef0123456789abcdef"));
+
+        let stored: String = saved
+            .iter()
+            .map(|m| m.content.clone().unwrap_or_default())
+            .collect();
+        assert!(stored.contains("[redacted:api-key]"), "{stored}");
+        assert!(!stored.contains(FAKE_KEY) && !stored.contains("abcdef0123456789abcdef"));
+
+        assert!(
+            shown.iter().all(|o| !o.contains(FAKE_KEY)),
+            "the event stream the UI draws carried the secret: {shown:?}"
+        );
+
+        // Not just the loaded transcript: the bytes SQLite wrote, WAL included.
+        let raw = everything_stored(dir.path());
+        assert!(!raw.is_empty());
+        assert!(
+            !contains(&raw, FAKE_KEY),
+            "the key is in the database files"
+        );
+        assert!(!contains(&raw, "abcdef0123456789abcdef"));
+    }
+
+    #[tokio::test]
+    async fn with_an_empty_order_the_same_file_reaches_the_model_and_the_session_untouched() {
+        let (dir, p, saved, _) = read_a_file_holding_a_key("[hooks]\norder = []\n").await;
+        let sent = second_request(&p);
+        assert!(sent.contains(FAKE_KEY), "{sent}");
+        assert!(sent.contains("API_TOKEN=abcdef0123456789abcdef"), "{sent}");
+        assert!(saved
+            .iter()
+            .any(|m| m.content.as_deref().is_some_and(|c| c.contains(FAKE_KEY))));
+        assert!(contains(&everything_stored(dir.path()), FAKE_KEY));
+    }
+
+    #[tokio::test]
+    async fn an_allowed_fixture_key_is_left_in_the_tool_result_while_other_secrets_are_not() {
+        let (_dir, p, _, _) = read_a_file_holding_a_key(&format!(
+            "[hooks.redact-secrets]\nallow = [\"{FAKE_KEY}\"]\n"
+        ))
+        .await;
+        let sent = second_request(&p);
+        assert!(sent.contains(FAKE_KEY), "{sent}");
+        assert!(sent.contains("API_TOKEN=[redacted:token]"), "{sent}");
+    }
+
+    #[tokio::test]
+    async fn a_redacted_result_does_not_disturb_the_loops_own_bookkeeping() {
+        // The malformed-call guard reads `outcome.malformed`, not the text a hook returns, so
+        // a hook cannot hide a looping model by rewriting the message that says so.
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![
+            tool_call("c1", "no_such_tool", &format!(r#"{{"k":"{FAKE_KEY}"}}"#)),
+            tool_call("c2", "no_such_tool", "{}"),
+            Message::assistant("never reached"),
+        ]);
+        let hooks = crate::hooks::from_config_reporting(
+            &Config::default(),
+            crate::hooks::Reporting::to(Arc::new(|_| {})),
+        )
+        .unwrap();
+        let a = agent(p, dir.path(), 9)
+            .with_max_malformed_calls(2)
+            .with_hooks(hooks);
+        let err = a.run(None, "go", &DenyAll, &|_| {}).await.unwrap_err();
+        assert!(matches!(err, Error::Stopped(_)), "{err:?}");
     }
 
     /// A patch is a one-turn decision. The first turn asks for a tool; the second must not.
