@@ -651,6 +651,33 @@ impl UpdateCheck {
     }
 }
 
+/// `[hooks]`: which in-process loop hooks run, and their settings.
+///
+/// `order` is the composition order, and the only list: a hook that is not named in it does
+/// not run, and a settings table for a hook that is not named in it is refused at load rather
+/// than quietly never used. Absent, it is `["redact-secrets"]`; `order = []` runs nothing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct HooksConfig {
+    pub order: Vec<String>,
+    /// The `[hooks.<name>]` tables. Read as loose TOML so the parser drops nothing: every key
+    /// here is checked by [`crate::hooks::validate`], which names the one that is wrong.
+    #[serde(flatten)]
+    pub settings: BTreeMap<String, toml::Value>,
+}
+
+impl Default for HooksConfig {
+    fn default() -> Self {
+        Self {
+            order: crate::hooks::DEFAULT_ORDER
+                .iter()
+                .map(|n| n.to_string())
+                .collect(),
+            settings: BTreeMap::new(),
+        }
+    }
+}
+
 /// `[update]`: the notice that says a newer commit exists. It is the only request this tool
 /// makes that is neither a model call nor something the user asked for, so it has a switch.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -688,6 +715,7 @@ pub struct Config {
     pub web: WebConfig,
     pub cli: CliConfig,
     pub update: UpdateConfig,
+    pub hooks: HooksConfig,
     pub user: UserConfig,
     pub skills: SkillsConfig,
     /// Which profile this was loaded as. Not part of the file: it comes from `--profile` /
@@ -801,6 +829,8 @@ impl Config {
             Some(p) => Some(p.to_path_buf()),
             None => config_path(env).filter(|p| p.exists()),
         };
+        // The file a `[hooks]` mistake is blamed on: the overlay when the profile has one.
+        let mut hooks_path = base_path.clone();
         let mut value = match &base_path {
             Some(p) => {
                 let mut parsed = read_toml(p)?;
@@ -818,6 +848,9 @@ impl Config {
                     // The profile's own `.env` is already in `lookup`, so a `${VAR}` here can
                     // refer to a secret only that profile has.
                     crate::interpolate::in_value(&mut over, &overlay, lookup)?;
+                    if over.get("hooks").is_some() {
+                        hooks_path = Some(overlay.clone());
+                    }
                     merge_toml(&mut value, over);
                 }
             }
@@ -834,6 +867,10 @@ impl Config {
         // At load, so a typo in the route table is the first thing said and not the thing a
         // run trips over once it has already started talking to a server.
         cfg.validate_routes()?;
+        crate::hooks::validate(&cfg.hooks).map_err(|message| Error::Parse {
+            path: hooks_path.unwrap_or_else(|| PathBuf::from("<defaults>")),
+            message,
+        })?;
         Ok(cfg)
     }
 
@@ -1433,6 +1470,19 @@ check = "daily"
 # Ask here instead: an http(s) URL answering with a commit id (the whole body, or JSON with a
 # `sha` field). May be a host on your own network.
 # remote = "https://git.example.org/api/eclipse/latest"
+
+[hooks]
+# In-process hooks on the agent loop. ON BY DEFAULT: a secret in a tool result (a `.env` you
+# read, a command that prints a key) would go to the model and into the stored session, so
+# `redact-secrets` replaces it with `[redacted:<kind>]` first and says so on stderr. This list
+# is the run order. `order = []` turns every hook off. It scans tool *output* only: what you
+# type, and the arguments the model writes for a tool, are not scanned.
+order = ["redact-secrets"]
+
+[hooks.redact-secrets]
+# Literal strings that must never be redacted (a fixture key you use in tests, say). Matched
+# exactly. `config show` prints this list, so do not put a real secret here.
+allow = []
 "#;
 
 /// What `config init` did, so the caller can report it without re-deriving paths.
@@ -1606,7 +1656,11 @@ pub fn save_config_text(path: &Path, text: &str) -> Result<()> {
 /// Parse config text exactly as the loader would. A writer uses this to prove what it is
 /// about to save is loadable *before* it replaces the user's file.
 pub fn parse_text(text: &str) -> Result<Config> {
-    toml::from_str(text).map_err(|e| Error::Config(format!("invalid config: {e}")))
+    let cfg: Config =
+        toml::from_str(text).map_err(|e| Error::Config(format!("invalid config: {e}")))?;
+    crate::hooks::validate(&cfg.hooks)
+        .map_err(|e| Error::Config(format!("invalid config: {e}")))?;
+    Ok(cfg)
 }
 
 /// Set `KEY=value` in a `.env`, creating it `0600` if it does not exist. An existing line for
@@ -1683,6 +1737,147 @@ mod tests {
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
         move |k| m.get(k).cloned()
+    }
+
+    /// Load `text` as a config file exactly as the binary would, and say what happened.
+    fn load_hooks(text: &str) -> std::result::Result<Config, String> {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("config.toml");
+        std::fs::write(&path, text).unwrap();
+        let env = env_of(&[("HOME", tmp.path().to_str().unwrap())]);
+        Config::load_with_profile(Some(&path), None, &env).map_err(|e| e.to_string())
+    }
+
+    #[test]
+    fn redact_secrets_is_on_by_default_when_there_is_no_hooks_section() {
+        let c = load_hooks("[agent]\nmax_iterations = 3\n").unwrap();
+        assert_eq!(c.hooks.order, ["redact-secrets"]);
+        assert_eq!(Config::default().hooks.order, ["redact-secrets"]);
+        let c = load_hooks("").unwrap();
+        assert_eq!(c.hooks.order, ["redact-secrets"]);
+    }
+
+    #[test]
+    fn an_empty_order_turns_every_hook_off() {
+        let c = load_hooks("[hooks]\norder = []\n").unwrap();
+        assert!(c.hooks.order.is_empty());
+    }
+
+    #[test]
+    fn a_settings_table_alone_keeps_the_default_order() {
+        let c = load_hooks("[hooks.redact-secrets]\nallow = [\"fixture-key\"]\n").unwrap();
+        assert_eq!(c.hooks.order, ["redact-secrets"]);
+    }
+
+    #[test]
+    fn a_hook_name_this_build_does_not_have_is_refused_and_the_real_ones_are_listed() {
+        let err =
+            load_hooks("[hooks]\norder = [\"redact-secrets\", \"redact-secret\"]\n").unwrap_err();
+        assert!(err.contains("`redact-secret`"), "{err}");
+        assert!(err.contains("Hooks that exist: redact-secrets"), "{err}");
+        assert!(err.contains("config.toml"), "the file is named: {err}");
+    }
+
+    #[test]
+    fn a_settings_table_for_a_hook_that_is_not_in_order_is_refused() {
+        let err =
+            load_hooks("[hooks]\norder = []\n[hooks.redact-secrets]\nallow = []\n").unwrap_err();
+        assert!(err.contains("[hooks.redact-secrets]"), "{err}");
+        assert!(err.contains("never run"), "{err}");
+        assert!(err.contains("Add \"redact-secrets\" to order"), "{err}");
+    }
+
+    #[test]
+    fn a_settings_table_for_a_hook_that_does_not_exist_is_refused() {
+        let err = load_hooks("[hooks.nope]\nx = 1\n").unwrap_err();
+        assert!(err.contains("[hooks.nope]"), "{err}");
+        assert!(err.contains("Hooks that exist"), "{err}");
+    }
+
+    #[test]
+    fn an_unknown_key_in_a_hooks_table_is_refused_and_the_known_ones_are_listed() {
+        let err = load_hooks("[hooks.redact-secrets]\nalow = [\"x\"]\n").unwrap_err();
+        assert!(err.contains("unknown key `alow`"), "{err}");
+        assert!(err.contains("accepts: allow"), "{err}");
+    }
+
+    #[test]
+    fn a_stray_key_directly_under_hooks_is_refused() {
+        let err = load_hooks("[hooks]\nenabled = true\n").unwrap_err();
+        assert!(err.contains("`enabled`"), "{err}");
+        assert!(err.contains("`order`"), "{err}");
+    }
+
+    #[test]
+    fn a_hook_listed_twice_and_a_malformed_allow_list_are_refused() {
+        let err =
+            load_hooks("[hooks]\norder = [\"redact-secrets\", \"redact-secrets\"]\n").unwrap_err();
+        assert!(err.contains("twice"), "{err}");
+        let err = load_hooks("[hooks.redact-secrets]\nallow = \"x\"\n").unwrap_err();
+        assert!(err.contains("must be a list of strings"), "{err}");
+        let err = load_hooks("[hooks.redact-secrets]\nallow = [\"\"]\n").unwrap_err();
+        assert!(err.contains("empty string"), "{err}");
+        let err = load_hooks("[hooks.redact-secrets]\nallow = [1]\n").unwrap_err();
+        assert!(err.contains("only strings"), "{err}");
+    }
+
+    #[test]
+    fn a_profile_overlay_that_breaks_the_hooks_section_is_blamed_on_the_overlay() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let dir = home.join(".config/eclipse");
+        std::fs::create_dir_all(dir.join("profiles/work")).unwrap();
+        std::fs::write(
+            dir.join("config.toml"),
+            "[hooks]\norder = [\"redact-secrets\"]\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("profiles/work/config.toml"),
+            "[hooks]\norder = [\"typo\"]\n",
+        )
+        .unwrap();
+        let env = env_of(&[("HOME", home.to_str().unwrap())]);
+        let err = Config::load_with_profile(None, Some("work"), &env)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("profiles/work/config.toml"), "{err}");
+        assert!(err.contains("`typo`"), "{err}");
+    }
+
+    #[test]
+    fn the_starter_config_writes_the_hooks_block_and_it_loads_as_the_default() {
+        assert!(STARTER_CONFIG.contains("[hooks]"));
+        assert!(STARTER_CONFIG.contains("ON BY DEFAULT"));
+        assert!(STARTER_CONFIG.contains("order = []"));
+        let c = parse_text(STARTER_CONFIG).unwrap();
+        assert_eq!(
+            c.hooks,
+            HooksConfig {
+                order: vec!["redact-secrets".into()],
+                settings: [(
+                    "redact-secrets".to_string(),
+                    toml::Value::Table(
+                        [("allow".to_string(), toml::Value::Array(vec![]))]
+                            .into_iter()
+                            .collect()
+                    )
+                )]
+                .into_iter()
+                .collect(),
+            }
+        );
+    }
+
+    #[test]
+    fn the_hooks_section_survives_a_round_trip_through_the_redacted_printout() {
+        let c = load_hooks(
+            "[hooks]\norder = [\"redact-secrets\"]\n[hooks.redact-secrets]\nallow = [\"fx\"]\n",
+        )
+        .unwrap();
+        let shown = c.to_toml_redacted().unwrap();
+        let again = Config::from_toml_str(&shown).unwrap();
+        assert_eq!(again.hooks, c.hooks);
     }
 
     #[test]

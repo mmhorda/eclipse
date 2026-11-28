@@ -36,6 +36,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 
+use crate::config::{Config, HooksConfig};
+use crate::error::Error;
 use crate::message::Message;
 use crate::tools::ToolSpec;
 
@@ -486,6 +488,290 @@ fn ev_clone_settled<'a>(ev: &Settled<'a>) -> Settled<'a> {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// What a build ships, and the one place that turns `[hooks]` into hooks.
+// ---------------------------------------------------------------------------------------------
+
+/// A hook this build knows by name.
+pub struct HookInfo {
+    pub name: &'static str,
+    /// The loop point it is wired at, as `config show` prints it.
+    pub point: &'static str,
+    /// The keys its `[hooks.<name>]` table accepts. Empty: it takes no settings.
+    pub settings: &'static [&'static str],
+    /// Checks the *values* of a settings table whose keys are already known to be valid.
+    pub check: fn(&toml::value::Table) -> Result<(), String>,
+}
+
+/// The hooks this build ships. A name in `[hooks] order` must be one of these.
+pub const SHIPPED: &[HookInfo] = &[HookInfo {
+    name: "redact-secrets",
+    point: "on_outcome",
+    settings: &["allow"],
+    check: check_redact_settings,
+}];
+
+/// What `[hooks] order` is when the section is absent.
+pub const DEFAULT_ORDER: &[&str] = &["redact-secrets"];
+
+/// The `allow` list of `[hooks.redact-secrets]`, validated.
+fn redact_allow(table: &toml::value::Table) -> Result<Vec<String>, String> {
+    let Some(value) = table.get("allow") else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = value.as_array() else {
+        return Err("[hooks.redact-secrets] `allow` must be a list of strings, \
+             e.g. allow = [\"my-fixture-key\"]"
+            .into());
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        match item.as_str() {
+            Some("") => {
+                return Err(
+                    "[hooks.redact-secrets] `allow` holds an empty string, which would \
+                     exempt nothing and read like it exempts everything; remove it"
+                        .into(),
+                )
+            }
+            Some(text) => out.push(text.to_string()),
+            None => {
+                return Err("[hooks.redact-secrets] `allow` must hold only strings, \
+                     e.g. allow = [\"my-fixture-key\"]"
+                    .into())
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn check_redact_settings(table: &toml::value::Table) -> Result<(), String> {
+    redact_allow(table).map(|_| ())
+}
+
+fn names(known: &[HookInfo]) -> String {
+    known.iter().map(|h| h.name).collect::<Vec<_>>().join(", ")
+}
+
+/// Check `[hooks]` against the hooks `known`, saying what is wrong and what to do about it.
+///
+/// This is the whole of the "no silent ignoring" rule for hooks: the section is read with
+/// `flatten` so that nothing in it is dropped by the parser, and every key is accounted for
+/// here instead.
+pub fn validate_with(section: &HooksConfig, known: &[HookInfo]) -> Result<(), String> {
+    let mut seen: Vec<&str> = Vec::new();
+    for name in &section.order {
+        if !known.iter().any(|h| h.name == name) {
+            return Err(format!(
+                "[hooks] order names `{name}`, which this build does not have. \
+                 Hooks that exist: {}. Fix the name, or remove it from order.",
+                names(known)
+            ));
+        }
+        if seen.contains(&name.as_str()) {
+            return Err(format!(
+                "[hooks] order lists `{name}` twice; a hook runs once per event, so the \
+                 second entry would do nothing. Remove one."
+            ));
+        }
+        seen.push(name);
+    }
+    for (key, value) in &section.settings {
+        let Some(table) = value.as_table() else {
+            return Err(format!(
+                "[hooks] has a key `{key}` that is not a hook table. The only key directly \
+                 under [hooks] is `order`; a hook's settings go in [hooks.<name>]."
+            ));
+        };
+        let Some(info) = known.iter().find(|h| h.name == key) else {
+            return Err(format!(
+                "[hooks.{key}] configures a hook this build does not have. \
+                 Hooks that exist: {}. Fix the name, or delete the table.",
+                names(known)
+            ));
+        };
+        if !seen.contains(&key.as_str()) {
+            return Err(format!(
+                "[hooks.{key}] is configured but `{key}` is not in [hooks] order, so it would \
+                 never run. Add \"{key}\" to order, or delete the table."
+            ));
+        }
+        if info.settings.is_empty() {
+            return Err(format!(
+                "[hooks.{key}] is a settings table, but the `{key}` hook takes no settings. \
+                 Delete the table."
+            ));
+        }
+        if let Some(unknown) = table.keys().find(|k| !info.settings.contains(&k.as_str())) {
+            return Err(format!(
+                "[hooks.{key}] has an unknown key `{unknown}`; this hook accepts: {}. \
+                 Fix the spelling, or delete the key.",
+                info.settings.join(", ")
+            ));
+        }
+        (info.check)(table)?;
+    }
+    Ok(())
+}
+
+/// [`validate_with`] against what this build ships.
+pub fn validate(section: &HooksConfig) -> Result<(), String> {
+    validate_with(section, SHIPPED)
+}
+
+/// Where a hook's one-line report goes, and how often.
+///
+/// A filter that rewrites what the model reads without saying so is worse than no filter, so
+/// `redact-secrets` reports. Where that report is *shown* is the front end's business: the CLI
+/// has a stderr, the full-screen UI would lose it to the alternate screen, and the dashboard
+/// is one process serving many runs.
+#[derive(Clone)]
+pub struct Reporting {
+    sink: Arc<dyn Fn(&str) + Send + Sync>,
+    once_per_process: bool,
+}
+
+impl std::fmt::Debug for Reporting {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Reporting")
+            .field("once_per_process", &self.once_per_process)
+            .finish()
+    }
+}
+
+impl Default for Reporting {
+    fn default() -> Self {
+        Self::stderr()
+    }
+}
+
+impl Reporting {
+    /// One line on stderr for every run that had something to report.
+    pub fn stderr() -> Self {
+        Self::to(Arc::new(|line| eprintln!("{line}")))
+    }
+
+    /// One line on stderr for the whole process: a dashboard serves runs for days, and the
+    /// same sentence for every one of them would teach its reader to stop reading it.
+    pub fn stderr_once_per_process() -> Self {
+        Self {
+            once_per_process: true,
+            ..Self::stderr()
+        }
+    }
+
+    /// Hand each line to `sink`, once per run.
+    pub fn to(sink: Arc<dyn Fn(&str) + Send + Sync>) -> Self {
+        Self {
+            sink,
+            once_per_process: false,
+        }
+    }
+}
+
+/// Build the hooks `[hooks]` names, in the order it names them.
+///
+/// The one place a config section becomes hooks, so `run`, the REPL, the full-screen UI, every
+/// dashboard path and a `delegate` child all get the same ones.
+pub fn from_config(cfg: &Config) -> Result<LoopHooks, Error> {
+    from_config_reporting(cfg, Reporting::default())
+}
+
+/// [`from_config`], with the report going where the caller says.
+pub fn from_config_reporting(cfg: &Config, reporting: Reporting) -> Result<LoopHooks, Error> {
+    validate(&cfg.hooks).map_err(Error::Config)?;
+    let mut built: Vec<Arc<dyn LoopHook>> = Vec::new();
+    for name in &cfg.hooks.order {
+        match name.as_str() {
+            "redact-secrets" => {
+                let allow = match cfg.hooks.settings.get("redact-secrets") {
+                    Some(toml::Value::Table(t)) => redact_allow(t).map_err(Error::Config)?,
+                    _ => Vec::new(),
+                };
+                built.push(Arc::new(RedactSecrets::new(allow, reporting.clone())));
+            }
+            // `validate` proved every name is one this build ships; a name added to SHIPPED
+            // without an arm here is caught by the test that builds every shipped hook.
+            other => {
+                return Err(Error::Config(format!(
+                    "[hooks] order names `{other}`, which this build lists but cannot build. \
+                     This is a bug in Eclipse; remove it from order and report it."
+                )))
+            }
+        }
+    }
+    Ok(LoopHooks::new(built))
+}
+
+/// Replaces secrets in tool results before the model reads them, and before they are stored.
+///
+/// It sits at `on_outcome` because that is the one place a secret enters the conversation that
+/// a hook can still stop: the request patch cannot edit messages, and a dispatch hook cannot
+/// rewrite arguments, so what the user types and what the model writes in a call are not
+/// scanned.
+pub struct RedactSecrets {
+    allow: Vec<String>,
+    reporting: Reporting,
+    /// Secrets replaced so far in each run that has not settled yet.
+    counts: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    announced: std::sync::atomic::AtomicBool,
+}
+
+impl RedactSecrets {
+    pub fn new(allow: Vec<String>, reporting: Reporting) -> Self {
+        Self {
+            allow,
+            reporting,
+            counts: Default::default(),
+            announced: Default::default(),
+        }
+    }
+
+    fn counts(&self) -> std::sync::MutexGuard<'_, std::collections::HashMap<String, usize>> {
+        self.counts
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+#[async_trait]
+impl LoopHook for RedactSecrets {
+    async fn on_outcome(&self, ev: Outcome<'_>) -> OutcomeAction {
+        let found = crate::redact::redact(ev.output, &self.allow);
+        if found.count == 0 {
+            return OutcomeAction::Proceed;
+        }
+        *self.counts().entry(ev.session.to_string()).or_insert(0) += found.count;
+        OutcomeAction::ReplaceOutput(found.text)
+    }
+
+    async fn on_run_settled(&self, ev: Settled<'_>) {
+        let Some(count) = self.counts().remove(ev.session) else {
+            return;
+        };
+        if count == 0 {
+            return;
+        }
+        if self.reporting.once_per_process
+            && self
+                .announced
+                .swap(true, std::sync::atomic::Ordering::SeqCst)
+        {
+            return;
+        }
+        let noun = if count == 1 { "secret" } else { "secrets" };
+        let tail = if self.reporting.once_per_process {
+            "; said once per process, later runs are not reported"
+        } else {
+            ""
+        };
+        (self.reporting.sink)(&format!(
+            "note: redact-secrets replaced {count} {noun} in tool output; \
+             [hooks] order turns it off{tail}"
+        ));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -616,5 +902,170 @@ mod tests {
         let err = hooks.completion_call("s", 1, &[], &[]).await.unwrap_err();
         assert_eq!(err, "no more turns");
         assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    fn config(text: &str) -> Config {
+        Config::from_toml_str(text).unwrap()
+    }
+
+    fn collecting() -> (Reporting, Arc<std::sync::Mutex<Vec<String>>>) {
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        (
+            Reporting::to(Arc::new(move |l: &str| {
+                sink.lock().unwrap().push(l.to_string())
+            })),
+            lines,
+        )
+    }
+
+    async fn run_with_secret(hooks: &LoopHooks, session: &str, output: &str) -> String {
+        let shown = match hooks.outcome(session, "read", output, false, false).await {
+            OutcomeAction::ReplaceOutput(t) => t,
+            OutcomeAction::Proceed => output.to_string(),
+            OutcomeAction::Stop(r) => panic!("unexpected stop: {r}"),
+        };
+        hooks
+            .run_settled(Settled {
+                session,
+                turns: 1,
+                ending: Ending::Answered,
+            })
+            .await;
+        shown
+    }
+
+    const KEY: &str = "sk-abcdefghijklmnopqrstuvwxyz0123";
+
+    #[test]
+    fn an_order_of_nothing_builds_no_hooks_and_the_default_builds_one() {
+        assert!(from_config(&config("[hooks]\norder = []\n"))
+            .unwrap()
+            .is_empty());
+        assert_eq!(from_config(&config("")).unwrap().len(), 1);
+        assert_eq!(from_config(&Config::default()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn building_hooks_from_a_config_that_was_never_validated_still_refuses_it() {
+        let err = from_config(&config("[hooks]\norder = [\"nope\"]\n")).unwrap_err();
+        assert!(err.to_string().contains("`nope`"), "{err}");
+        let err =
+            from_config(&config("[hooks]\norder = []\n[hooks.redact-secrets]\n")).unwrap_err();
+        assert!(err.to_string().contains("never run"), "{err}");
+    }
+
+    #[test]
+    fn every_hook_this_build_ships_can_be_built_and_names_a_point() {
+        for info in SHIPPED {
+            let cfg = config(&format!("[hooks]\norder = [\"{}\"]\n", info.name));
+            assert_eq!(from_config(&cfg).unwrap().len(), 1, "{}", info.name);
+            assert!(info.point.starts_with("on_"), "{}", info.name);
+        }
+    }
+
+    #[test]
+    fn a_hook_that_takes_no_settings_refuses_a_settings_table() {
+        fn accept_anything(_: &toml::value::Table) -> Result<(), String> {
+            Ok(())
+        }
+        let known = [HookInfo {
+            name: "plain",
+            point: "on_outcome",
+            settings: &[],
+            check: accept_anything,
+        }];
+        let ok = config("[hooks]\norder = [\"plain\"]\n");
+        assert!(validate_with(&ok.hooks, &known).is_ok());
+        let bad = config("[hooks]\norder = [\"plain\"]\n[hooks.plain]\nallow = []\n");
+        let err = validate_with(&bad.hooks, &known).unwrap_err();
+        assert!(err.contains("takes no settings"), "{err}");
+        assert!(err.contains("Delete the table"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn redact_secrets_replaces_a_secret_in_a_tool_result_and_leaves_the_rest() {
+        let hooks = from_config_reporting(&config(""), collecting().0).unwrap();
+        let shown = run_with_secret(&hooks, "s", &format!("key is {KEY} ok")).await;
+        assert_eq!(shown, "key is [redacted:api-key] ok");
+    }
+
+    #[tokio::test]
+    async fn a_result_with_nothing_to_redact_is_not_replaced_at_all() {
+        let hooks = from_config_reporting(&config(""), collecting().0).unwrap();
+        let action = hooks
+            .outcome(
+                "s",
+                "read",
+                "2024-01-01 INFO listening on :8080",
+                false,
+                false,
+            )
+            .await;
+        assert_eq!(action, OutcomeAction::Proceed);
+    }
+
+    #[tokio::test]
+    async fn an_allowed_literal_is_not_redacted_and_not_reported() {
+        let cfg = config(&format!("[hooks.redact-secrets]\nallow = [\"{KEY}\"]\n"));
+        let (reporting, lines) = collecting();
+        let hooks = from_config_reporting(&cfg, reporting).unwrap();
+        let text = format!("fixture {KEY}");
+        assert_eq!(run_with_secret(&hooks, "s", &text).await, text);
+        assert!(lines.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_report_comes_once_per_run_and_counts_every_secret_in_it() {
+        let (reporting, lines) = collecting();
+        let hooks = from_config_reporting(&config(""), reporting).unwrap();
+        // Two results in one run, then settle: one line.
+        let first = hooks
+            .outcome("s", "read", &format!("a {KEY}"), false, false)
+            .await;
+        assert!(matches!(first, OutcomeAction::ReplaceOutput(_)));
+        run_with_secret(&hooks, "s", &format!("b {KEY} and password=hunter2hunter2")).await;
+        assert_eq!(
+            lines.lock().unwrap().as_slice(),
+            ["note: redact-secrets replaced 3 secrets in tool output; [hooks] order turns it off"]
+        );
+        // A clean run says nothing; the next run with a secret says it again.
+        run_with_secret(&hooks, "t", "nothing here").await;
+        assert_eq!(lines.lock().unwrap().len(), 1);
+        run_with_secret(&hooks, "u", KEY).await;
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].contains("replaced 1 secret in"), "{}", lines[1]);
+    }
+
+    #[tokio::test]
+    async fn the_report_of_a_long_lived_process_comes_once_not_once_per_run() {
+        let lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let sink = lines.clone();
+        let mut reporting = Reporting::to(Arc::new(move |l: &str| {
+            sink.lock().unwrap().push(l.to_string())
+        }));
+        reporting.once_per_process = true;
+        let hooks = from_config_reporting(&config(""), reporting).unwrap();
+        for session in ["a", "b", "c"] {
+            run_with_secret(&hooks, session, KEY).await;
+        }
+        let lines = lines.lock().unwrap();
+        assert_eq!(lines.len(), 1);
+        assert!(lines[0].contains("said once per process"), "{}", lines[0]);
+    }
+
+    #[tokio::test]
+    async fn two_runs_at_once_are_counted_apart() {
+        let (reporting, lines) = collecting();
+        let hooks = from_config_reporting(&config(""), reporting).unwrap();
+        let _ = hooks.outcome("a", "read", KEY, false, false).await;
+        run_with_secret(&hooks, "b", "clean").await;
+        assert!(
+            lines.lock().unwrap().is_empty(),
+            "b must not report a's secret"
+        );
+        run_with_secret(&hooks, "a", "clean").await;
+        assert_eq!(lines.lock().unwrap().len(), 1);
     }
 }
