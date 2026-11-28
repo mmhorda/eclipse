@@ -24,6 +24,11 @@ or keys.
   hooks. No ABI, no interpreter, no rebuild (`examples/plugins/`).
 - **Profiles:** one install, several setups — each with its own config overlay, sessions,
   history and plugins (`--profile work`).
+- **Tells you what it is doing:** the CLI opens with a panel (model, endpoint, profile,
+  every tool and plugin with what it contributes, context budget, workspace, session) and
+  reports each request under the prompt — context used against the budget with a bar,
+  time to first token, wall time, decode tokens/s, and how much of the prompt came from the
+  server's cache. `/status` has the full breakdown. A server that reports nothing shows `--`.
 - **Small and auditable:** three crates (`eclipse-core` library, `eclipse` CLI,
   `eclipse-web` loopback-only dashboard), few dependencies, no external binaries, no
   JS build step.

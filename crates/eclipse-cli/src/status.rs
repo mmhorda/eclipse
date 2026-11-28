@@ -1,0 +1,590 @@
+//! The two things that make a CLI feel alive: a panel that says what this agent is, and a
+//! line under the prompt that says how the last turn went.
+//!
+//! Both are pure formatting over data the core already has, so they are testable without a
+//! terminal and cost nothing when the output is not a TTY (colours off, same layout).
+//!
+//! What is shown is what is actually known. A server that reports no usage gets `--`, never a
+//! made-up number: the whole point of this line is to be trusted at a glance.
+
+use eclipse_core::usage::{TurnUsage, UsageTotals};
+use std::time::Instant;
+
+use crate::ui::Style;
+
+/// Everything the status line and the panel render from.
+pub struct Status {
+    pub model: String,
+    /// Where the requests go, trimmed to `host:port` — the scheme and path are noise here.
+    pub endpoint: String,
+    pub profile: Option<String>,
+    pub workspace: String,
+    pub session: Option<String>,
+    pub budget: usize,
+    /// The model's last reported cost for one request.
+    pub last: Option<TurnUsage>,
+    /// The runtime's estimate of the prompt it assembled last. A fallback for the bar when
+    /// the server reports no usage; the server's own count always wins.
+    pub context_tokens: Option<usize>,
+    pub totals: UsageTotals,
+    pub started: Instant,
+}
+
+impl Status {
+    pub fn new(model: &str, endpoint: &str, budget: usize, workspace: String) -> Self {
+        Self {
+            model: model.to_string(),
+            endpoint: endpoint.to_string(),
+            profile: None,
+            workspace,
+            session: None,
+            budget,
+            last: None,
+            context_tokens: None,
+            totals: UsageTotals::default(),
+            started: Instant::now(),
+        }
+    }
+
+    /// Fold in one request's cost.
+    pub fn record(&mut self, usage: TurnUsage) {
+        self.totals.add(&usage);
+        self.last = Some(usage);
+    }
+
+    /// Fold in one request, adopting the runtime's own view of the prompt size and budget —
+    /// those are measured after trimming, so they are better than anything the CLI can guess.
+    pub fn record_with_context(
+        &mut self,
+        usage: TurnUsage,
+        context_tokens: usize,
+        budget_tokens: usize,
+    ) {
+        self.context_tokens = (context_tokens > 0).then_some(context_tokens);
+        if budget_tokens > 0 {
+            self.budget = budget_tokens;
+        }
+        self.record(usage);
+    }
+}
+
+/// `1234` → `1.2K`, `1234567` → `1.2M`. One decimal below 100 units, none above, so the
+/// numbers stop changing width on every turn.
+pub fn short_tokens(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1_000..=999_999 => {
+            let v = n as f64 / 1_000.0;
+            if v < 100.0 {
+                format!("{v:.1}K")
+            } else {
+                format!("{v:.0}K")
+            }
+        }
+        _ => {
+            let v = n as f64 / 1_000_000.0;
+            if v < 100.0 {
+                format!("{v:.1}M")
+            } else {
+                format!("{v:.0}M")
+            }
+        }
+    }
+}
+
+/// A proportional bar. `width` cells; the fill is clamped, so an over-budget prompt shows a
+/// full bar rather than a panic or a negative count.
+///
+/// A tiny but non-zero fill would otherwise round to nothing and read as "empty", so it gets
+/// a one-eighth block — the smallest thing that is still true.
+pub fn bar(fraction: f64, width: usize) -> String {
+    let fraction = fraction.clamp(0.0, 1.0);
+    let filled = ((fraction * width as f64).round() as usize).min(width);
+    if filled == 0 && fraction > 0.0 {
+        return format!("▏{}", "░".repeat(width - 1));
+    }
+    format!("{}{}", "█".repeat(filled), "░".repeat(width - filled))
+}
+
+/// `8330` → `8.3s`, `95_000` → `1m35s`, `3_600_000` → `1h00m`.
+pub fn short_duration(ms: u64) -> String {
+    match ms {
+        0..=9_999 => format!("{:.1}s", ms as f64 / 1000.0),
+        10_000..=59_999 => format!("{:.0}s", ms as f64 / 1000.0),
+        60_000..=3_599_999 => {
+            let secs = ms / 1000;
+            format!("{}m{:02}s", secs / 60, secs % 60)
+        }
+        _ => {
+            let mins = ms / 60_000;
+            format!("{}h{:02}m", mins / 60, mins % 60)
+        }
+    }
+}
+
+fn opt<T: std::fmt::Display>(v: Option<T>) -> String {
+    v.map(|x| x.to_string()).unwrap_or_else(|| "--".to_string())
+}
+
+impl Status {
+    /// The line above the prompt: identity, context fill, and what the last request cost.
+    pub fn line(&self, style: &Style) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        parts.push(style.bold(&self.model));
+
+        // Context fill: the last assembled prompt against the configured budget.
+        let used = self
+            .last
+            .as_ref()
+            .and_then(|u| u.prompt_tokens)
+            .or_else(|| self.context_tokens.map(|c| c as u64));
+        match (used, self.budget) {
+            (Some(u), b) if b > 0 => {
+                let share = u as f64 / b as f64;
+                parts.push(format!(
+                    "{} {} {}",
+                    style.dim(&format!("{}/{}", short_tokens(u), short_tokens(b as u64))),
+                    style.amber(&bar(share, 12)),
+                    style.dim(&format!("{:.0}%", share * 100.0)),
+                ));
+            }
+            (Some(u), _) => parts.push(style.dim(&format!("ctx {}", short_tokens(u)))),
+            (None, b) if b > 0 => {
+                parts.push(style.dim(&format!("ctx --/{}", short_tokens(b as u64))))
+            }
+            _ => parts.push(style.dim("ctx --")),
+        }
+
+        if let Some(last) = &self.last {
+            if let Some(ms) = last.ttft_ms {
+                parts.push(style.dim(&format!("first {}", short_duration(ms))));
+            }
+            parts.push(style.dim(&short_duration(last.latency_ms)));
+            if let Some(tps) = last.tokens_per_sec() {
+                parts.push(style.dim(&format!("↑{:.0} t/s", tps)));
+            }
+            // Cache: the tokens the server did not have to prefill.
+            match (last.cached_tokens, last.prompt_tokens) {
+                (Some(c), Some(p)) if p > 0 => parts.push(style.dim(&format!(
+                    "⚡{} ({:.0}%)",
+                    short_tokens(c),
+                    c as f64 / p as f64 * 100.0
+                ))),
+                (Some(c), _) => parts.push(style.dim(&format!("⚡{}", short_tokens(c)))),
+                _ => {}
+            }
+        }
+
+        if self.totals.turns > 1 {
+            parts.push(style.dim(&format!(
+                "Σ ↑{} · ↓{}",
+                short_tokens(self.totals.prompt_tokens),
+                short_tokens(self.totals.completion_tokens)
+            )));
+        }
+        parts.push(style.dim(&short_duration(self.started.elapsed().as_millis() as u64)));
+        parts.push(style.dim(&self.workspace_short()));
+        parts.join(&style.dim(" · "))
+    }
+
+    fn workspace_short(&self) -> String {
+        match std::env::var_os("HOME").and_then(|h| h.into_string().ok()) {
+            Some(home) if !home.is_empty() && self.workspace.starts_with(&home) => {
+                format!("~{}", &self.workspace[home.len()..])
+            }
+            _ => self.workspace.clone(),
+        }
+    }
+
+    /// The `/status` read-out: everything known, nothing repeated from the line above.
+    pub fn detail(&self, style: &Style) -> String {
+        let mut out = String::new();
+        let mut row = |k: &str, v: String| {
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&format!("  {} {v}", style.dim(&format!("{k:<13}"))));
+        };
+        row("model", style.bold(&self.model));
+        row("endpoint", self.endpoint.clone());
+        row(
+            "profile",
+            self.profile.clone().unwrap_or_else(|| "default".into()),
+        );
+        row(
+            "context",
+            if self.budget > 0 {
+                format!("budget {}", short_tokens(self.budget as u64))
+            } else {
+                "no budget set".to_string()
+            },
+        );
+        row(
+            "session",
+            self.session.clone().unwrap_or_else(|| "new".into()),
+        );
+        row("workspace", self.workspace.clone());
+        let t = &self.totals;
+        row(
+            "this process",
+            format!(
+                "{} request(s) · ↑{} prompt · ↓{} generated{}",
+                t.turns,
+                short_tokens(t.prompt_tokens),
+                short_tokens(t.completion_tokens),
+                match t.cache_ratio() {
+                    Some(r) => format!(" · cache {:.0}%", r * 100.0),
+                    None => String::new(),
+                }
+            ),
+        );
+        if let Some(last) = &self.last {
+            row(
+                "last request",
+                format!(
+                    "prompt {} ({} cached) · {} generated · {} prefill · {} decode · {} wall{}",
+                    opt(last.prompt_tokens),
+                    opt(last.cached_tokens),
+                    opt(last.completion_tokens),
+                    last.prompt_ms
+                        .map(short_duration)
+                        .unwrap_or_else(|| "--".into()),
+                    last.completion_ms
+                        .map(short_duration)
+                        .unwrap_or_else(|| "--".into()),
+                    short_duration(last.latency_ms),
+                    match (last.tokens_per_sec(), last.ttft_ms) {
+                        (Some(tps), Some(ttft)) => {
+                            format!(" · {tps:.1} t/s · first token {}", short_duration(ttft))
+                        }
+                        (Some(tps), None) => format!(" · {tps:.1} t/s"),
+                        _ => String::new(),
+                    }
+                ),
+            );
+        }
+        out
+    }
+}
+
+/// Break `text` on commas into lines of at most `width` characters, so a long tool list
+/// stays readable instead of running off the edge of the terminal.
+/// One row of the panel: a label column plus a value.
+fn emit(out: &mut String, style: &Style, label: &str, value: &str) {
+    out.push_str(&format!(
+        "  {} {value}\n",
+        style.amber(&format!("{label:<10}"))
+    ));
+}
+
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    for piece in text.split(", ") {
+        if !line.is_empty() && line.chars().count() + 2 + piece.chars().count() > width {
+            lines.push(std::mem::take(&mut line));
+        }
+        if !line.is_empty() {
+            line.push_str(", ");
+        }
+        line.push_str(piece);
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    lines
+}
+
+/// The startup panel: what this process is, what it can do, and where it is pointed.
+///
+/// Sections are omitted when empty rather than shown as `(none)` — an empty plugin list is
+/// not news, and a panel full of empty sections hides the parts that matter.
+pub struct Panel {
+    pub version: String,
+    pub model: String,
+    pub endpoint: String,
+    pub profile: Option<String>,
+    pub workspace: String,
+    pub session: Option<String>,
+    pub budget: usize,
+    pub stream: bool,
+    pub tools: Vec<String>,
+    pub plugins: Vec<String>,
+    pub plugin_problems: Vec<String>,
+}
+
+impl Panel {
+    pub fn render(&self, style: &Style) -> String {
+        let rule = style.dim(&"─".repeat(72));
+        let mut out = String::new();
+        out.push_str(&format!(
+            "\n  {} {}\n",
+            style.amber("◐"),
+            style.bold(&format!("eclipse {}", self.version))
+        ));
+        out.push_str(&format!(
+            "  {}\n\n",
+            style.dim(&format!(
+                "{} · {} · {}{}",
+                self.model,
+                self.endpoint,
+                if self.stream { "stream" } else { "no stream" },
+                match &self.profile {
+                    Some(p) => format!(" · profile {p}"),
+                    None => String::new(),
+                }
+            ))
+        ));
+        out.push_str(&format!("{rule}\n"));
+
+        if !self.tools.is_empty() {
+            let body = format!("({}) {}", self.tools.len(), self.tools.join(", "));
+            let mut lines = wrap(&body, 76);
+            let head = lines.remove(0);
+            emit(&mut out, style, "tools", &head);
+            for extra in lines {
+                out.push_str(&format!("  {}{extra}\n", " ".repeat(11)));
+            }
+        }
+        if !self.plugins.is_empty() {
+            emit(&mut out, style, "plugins", &self.plugins.join(", "));
+        }
+        for problem in &self.plugin_problems {
+            emit(&mut out, style, "", &style.yellow(problem));
+        }
+        emit(
+            &mut out,
+            style,
+            "context",
+            &match self.budget {
+                0 => "no budget set".to_string(),
+                b => format!("budget {}", short_tokens(b as u64)),
+            },
+        );
+        emit(&mut out, style, "workspace", &self.workspace);
+        emit(
+            &mut out,
+            style,
+            "session",
+            self.session.as_deref().unwrap_or("new"),
+        );
+        out.push_str(&format!("{rule}\n"));
+
+        out.push_str(&format!(
+            "  {}\n\n",
+            style.dim(&format!(
+                "{} tools{} · /help for commands · Ctrl-C stops a run, Ctrl-D exits",
+                self.tools.len(),
+                if self.plugins.is_empty() {
+                    String::new()
+                } else {
+                    format!(" · {} plugins", self.plugins.len())
+                }
+            ))
+        ));
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plain() -> Style {
+        Style::plain()
+    }
+
+    /// Labels are padded to a column, so assertions about `label value` pairs collapse runs
+    /// of spaces first rather than hard-coding the padding.
+    fn flat(s: &str) -> String {
+        s.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    #[test]
+    fn token_counts_stay_short_and_stable_width() {
+        assert_eq!(short_tokens(0), "0");
+        assert_eq!(short_tokens(999), "999");
+        assert_eq!(short_tokens(1234), "1.2K");
+        assert_eq!(short_tokens(23100), "23.1K");
+        assert_eq!(short_tokens(327680), "328K");
+        assert_eq!(short_tokens(1_234_567), "1.2M");
+    }
+
+    #[test]
+    fn a_tiny_fill_still_shows_a_sliver() {
+        assert_eq!(bar(0.002, 4), "▏░░░");
+        assert_eq!(bar(0.0, 4), "░░░░", "zero really is empty");
+    }
+
+    #[test]
+    fn the_bar_clamps_instead_of_overflowing() {
+        assert_eq!(bar(0.0, 4), "░░░░");
+        assert_eq!(bar(0.5, 4), "██░░");
+        assert_eq!(bar(1.0, 4), "████");
+        assert_eq!(bar(4.0, 4), "████", "an over-budget prompt fills the bar");
+        assert_eq!(
+            bar(-1.0, 4),
+            "░░░░",
+            "and a nonsense value cannot underflow"
+        );
+    }
+
+    #[test]
+    fn durations_read_like_a_person_wrote_them() {
+        assert_eq!(short_duration(0), "0.0s");
+        assert_eq!(short_duration(8330), "8.3s");
+        assert_eq!(short_duration(42_000), "42s");
+        assert_eq!(short_duration(95_000), "1m35s");
+        assert_eq!(short_duration(3_700_000), "1h01m");
+    }
+
+    #[test]
+    fn a_fresh_status_admits_it_knows_nothing() {
+        let s = Status::new("m", "h/v1", 1000, "/w".into());
+        let line = s.line(&plain());
+        assert!(line.contains("ctx --/1.0K"), "{line}");
+        assert!(!line.contains("t/s"), "no speed before a turn: {line}");
+        assert!(!line.contains("⚡"), "no cache claim before a turn: {line}");
+    }
+
+    #[test]
+    fn the_line_shows_context_fill_speed_and_cache() {
+        let mut s = Status::new("inkling-2-mini", "127.0.0.1:18045", 327_680, "/w".into());
+        s.record(TurnUsage {
+            prompt_tokens: Some(23_100),
+            completion_tokens: Some(120),
+            total_tokens: Some(23_220),
+            cached_tokens: Some(19_000),
+            prompt_ms: Some(400),
+            completion_ms: Some(8_000),
+            latency_ms: 8_400,
+            ttft_ms: Some(900),
+        });
+        let line = s.line(&plain());
+        assert!(line.contains("23.1K/328K"), "{line}");
+        let percent = format!(
+            "{}%",
+            (23100.0_f64 / 327_680.0_f64 * 100.0_f64).round() as i64
+        );
+        assert!(line.contains(&percent), "expected {percent} in {line}");
+        assert!(line.contains("8.4s"), "{line}");
+        assert!(line.contains("↑15 t/s"), "120 tokens in 8 s: {line}");
+        assert!(line.contains("⚡19.0K (82%)"), "{line}");
+        assert!(line.contains("first 0.9s"), "{line}");
+    }
+
+    #[test]
+    fn a_silent_server_shows_dashes_not_zeros() {
+        let mut s = Status::new("m", "h", 0, "/w".into());
+        s.record(TurnUsage {
+            latency_ms: 1200,
+            ..Default::default()
+        });
+        let line = s.line(&plain());
+        assert!(line.contains("ctx --"), "{line}");
+        assert!(line.contains("1.2s"), "{line}");
+        assert!(!line.contains("0 t/s"), "no invented speed: {line}");
+    }
+
+    #[test]
+    fn totals_appear_once_there_is_more_than_one_turn() {
+        let mut s = Status::new("m", "h", 1000, "/w".into());
+        let u = TurnUsage {
+            prompt_tokens: Some(100),
+            completion_tokens: Some(10),
+            ..Default::default()
+        };
+        s.record(u.clone());
+        assert!(!s.line(&plain()).contains("Σ"));
+        s.record(u);
+        let line = s.line(&plain());
+        assert!(line.contains("Σ ↑200 · ↓20"), "{line}");
+    }
+
+    #[test]
+    fn the_panel_lists_tools_plugins_and_problems() {
+        let panel = Panel {
+            version: "0.1.0".into(),
+            model: "m".into(),
+            endpoint: "127.0.0.1:18045/v1".into(),
+            profile: Some("work".into()),
+            workspace: "/w".into(),
+            session: None,
+            budget: 327_680,
+            stream: true,
+            tools: vec!["read_file".into(), "shell".into()],
+            plugins: vec!["git-tools 0.1.0".into()],
+            plugin_problems: vec!["plugin `broken`: api 99".into()],
+        };
+        let text = panel.render(&plain());
+        assert!(text.contains("eclipse 0.1.0"), "{text}");
+        assert!(text.contains("profile work"), "{text}");
+        assert!(text.contains("(2) read_file, shell"), "{text}");
+        assert!(text.contains("git-tools 0.1.0"), "{text}");
+        assert!(
+            text.contains("api 99"),
+            "problems are shown, not hidden: {text}"
+        );
+        assert!(flat(&text).contains("budget 328K"), "{text}");
+        assert!(flat(&text).contains("session new"), "{text}");
+    }
+
+    #[test]
+    fn the_panel_omits_empty_sections() {
+        let panel = Panel {
+            version: "0.1.0".into(),
+            model: "m".into(),
+            endpoint: "h".into(),
+            profile: None,
+            workspace: "/w".into(),
+            session: Some("s1".into()),
+            budget: 0,
+            stream: false,
+            tools: vec![],
+            plugins: vec![],
+            plugin_problems: vec![],
+        };
+        let text = panel.render(&plain());
+        assert!(!text.contains("plugins"), "{text}");
+        assert!(text.contains("no stream"), "{text}");
+        assert!(text.contains("no budget set"), "{text}");
+        assert!(flat(&text).contains("session s1"), "{text}");
+    }
+
+    #[test]
+    fn the_detail_view_reports_timings_it_actually_has() {
+        let mut s = Status::new("m", "h/v1", 1000, "/w".into());
+        s.record(TurnUsage {
+            prompt_tokens: Some(1000),
+            completion_tokens: Some(50),
+            total_tokens: Some(1050),
+            cached_tokens: Some(900),
+            prompt_ms: Some(250),
+            completion_ms: Some(2000),
+            latency_ms: 2400,
+            ttft_ms: Some(300),
+        });
+        let text = s.detail(&plain());
+        assert!(text.contains("prompt 1000 (900 cached)"), "{text}");
+        assert!(text.contains("cache 90%"), "session cache ratio: {text}");
+        assert!(text.contains("25.0 t/s"), "{text}");
+        assert!(text.contains("first token 0.3s"), "{text}");
+    }
+
+    #[test]
+    fn the_workspace_is_home_relative() {
+        let home = std::env::var("HOME").unwrap_or_default();
+        let mut s = Status::new("m", "h", 0, format!("{home}/projects/x"));
+        s.record(TurnUsage::default());
+        if !home.is_empty() {
+            assert!(
+                s.line(&plain()).contains("~/projects/x"),
+                "{}",
+                s.line(&plain())
+            );
+        }
+    }
+}

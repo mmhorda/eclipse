@@ -8,6 +8,18 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Added
 
+- **The CLI now shows its work.** A startup panel (model, endpoint, stream, profile, every
+  tool, each plugin with what it contributes, context budget, workspace, session, and any
+  plugin that failed to load) and a readout line under the prompt: context used against the
+  budget with a bar and percentage, time to first token, wall time, decode tokens/s, prompt
+  tokens served from the server's KV cache with its share, session totals, uptime and
+  workspace. `/status` prints the full breakdown, including prefill vs decode and the
+  session's cache ratio.
+- Usage and timing parsing (`usage.rs`): OpenAI `usage` and its cached-token details, plus
+  llama.cpp `timings`, where `prompt_n` is combined with `cache_n` because `prompt_n`
+  excludes the cached prefix. New `AgentEvent::TurnStats`, one per provider request, carried
+  to the dashboard as an SSE `stats` event. Nothing is estimated: an unreported field is
+  `--`, and latency/time-to-first-token are always measured locally.
 - Logo in `assets/logo/`: hand-authored SVG masters for dark and light surfaces, an
   optically tuned raster set (32–1024 px), a multi-size `.ico`, and `build_logo.py` which
   regenerates the rasters from the same geometry (`--check` fails if they drift). Marked up

@@ -1,5 +1,6 @@
 mod markdown;
 mod repl;
+mod status;
 mod ui;
 
 use anyhow::{bail, Context, Result};
@@ -12,6 +13,7 @@ use eclipse_core::plugins;
 use eclipse_core::runtime::{Agent, AgentEvent};
 use eclipse_core::session::{now_ms, AutoPrune, ExportFormat, SessionStore, PRUNE_CONFIRM_ABOVE};
 use eclipse_core::tools::{AllowAll, Approver, ToolRegistry};
+use eclipse_core::usage::TurnUsage;
 use eclipse_core::Error;
 use std::io::{BufRead, Read, Write};
 use std::path::PathBuf;
@@ -247,8 +249,18 @@ fn startup_auto_prune(cfg: &Config, protect: Option<&str>) {
 }
 
 /// What one prompt produced.
+/// One request's cost, as the runtime reported it.
+struct TurnSample {
+    usage: TurnUsage,
+    context_tokens: usize,
+    budget_tokens: usize,
+}
+
 enum PromptOutcome {
-    Replied(String),
+    Replied {
+        session: String,
+        samples: Vec<TurnSample>,
+    },
     /// Ctrl-C stopped the run before it finished. The prompt stays in the session, so
     /// asking again (or a follow-up) continues the same conversation.
     Cancelled,
@@ -276,7 +288,24 @@ async fn run_prompt(
 ) -> Result<PromptOutcome> {
     let err_style = Style::for_stderr();
     let printer = EventPrinter::new(err_style).with_markdown(Style::for_stdout().color);
-    let sink = |e: AgentEvent| printer.handle(&e);
+    // Usage is data for the status line, not output: collect it, print nothing here.
+    let samples = std::sync::Mutex::new(Vec::new());
+    let sink = |e: AgentEvent| match e {
+        AgentEvent::TurnStats {
+            usage,
+            context_tokens,
+            budget_tokens,
+        } => {
+            if let Ok(mut v) = samples.lock() {
+                v.push(TurnSample {
+                    usage,
+                    context_tokens,
+                    budget_tokens,
+                });
+            }
+        }
+        other => printer.handle(&other),
+    };
     let cancel = Cancel::new();
     let watcher = watch_for_interrupt(cancel.clone());
     let result = if yes {
@@ -291,8 +320,12 @@ async fn run_prompt(
     };
     watcher.abort();
     printer.finish();
+    let samples = samples.into_inner().unwrap_or_default();
     match result {
-        Ok(run) => Ok(PromptOutcome::Replied(run.session_id)),
+        Ok(run) => Ok(PromptOutcome::Replied {
+            session: run.session_id,
+            samples,
+        }),
         Err(Error::Cancelled) => Ok(PromptOutcome::Cancelled),
         Err(e) => Err(e.into()),
     }
@@ -300,19 +333,31 @@ async fn run_prompt(
 
 async fn repl(
     agent: Agent,
+    cfg: &Config,
     mut session: Option<String>,
     yes: bool,
     history: Option<PathBuf>,
 ) -> Result<()> {
     let out = Style::for_stdout();
-    eprintln!(
-        "{} {}",
-        out.bold("eclipse"),
-        out.dim("— /help for commands, /exit to quit")
+    let mut status = build_status(&agent, cfg);
+    status.session = session.clone();
+    // The panel and the readout are for a person at a terminal; a pipe gets only the reply.
+    print!(
+        "{}",
+        if out.tty {
+            build_panel(&agent, cfg).render(&out)
+        } else {
+            String::new()
+        }
     );
+    let _ = std::io::stdout().flush();
     let mut reader = repl::LineReader::detect(repl::history_path(history));
     let plain_prompt = format!("{} ", out.cyan("you>"));
     loop {
+        // Above the prompt, like a readout: rewritten each turn, never scrolled away mid-reply.
+        if out.tty {
+            eprintln!("{}", status.line(&out));
+        }
         let line = match reader.read("you> ", &plain_prompt)? {
             repl::Input::Line(line) => line,
             repl::Input::Interrupted => continue,
@@ -329,7 +374,16 @@ async fn repl(
             "" => continue,
             "/exit" | "/quit" => break,
             "/help" => {
-                println!("/new   start a new session\n/id    show current session id\n/exit  quit");
+                println!(
+                    "/new      start a new session\n\
+                     /id       show the current session id\n\
+                     /status   tokens, cache, timings for this process\n\
+                     /exit     quit"
+                );
+                continue;
+            }
+            "/status" => {
+                println!("{}", status.detail(&out));
                 continue;
             }
             "/new" => {
@@ -352,7 +406,16 @@ async fn repl(
             .get_or_insert_with(|| agent.store().new_id())
             .clone();
         match run_prompt(&agent, Some(&id), line, yes).await {
-            Ok(PromptOutcome::Replied(id)) => session = Some(id),
+            Ok(PromptOutcome::Replied {
+                session: id,
+                samples,
+            }) => {
+                session = Some(id);
+                for s in samples {
+                    status.record_with_context(s.usage, s.context_tokens, s.budget_tokens);
+                }
+                status.session = session.clone();
+            }
             // Ctrl-C: the prompt stays in the session (it is not deleted), so the next
             // thing typed continues the same conversation.
             Ok(PromptOutcome::Cancelled) => {
@@ -371,6 +434,72 @@ fn load_config(cli: &Cli) -> Result<Config> {
         cli.profile.as_deref(),
         &process_env,
     )?)
+}
+
+/// What the banner and the status line need, read from the config this run loaded.
+fn build_status(agent: &Agent, cfg: &Config) -> status::Status {
+    let mut s = status::Status::new(
+        &cfg.provider.model,
+        &endpoint_short(&cfg.provider.base_url),
+        agent.context_budget(),
+        cfg.workspace_root(&process_env).display().to_string(),
+    );
+    s.profile = cfg.profile.clone();
+    s
+}
+
+/// `https://host:port/v1` → `host:port`: the scheme and path are noise in a one-line readout.
+fn endpoint_short(url: &str) -> String {
+    url.split("://")
+        .last()
+        .unwrap_or(url)
+        .split('/')
+        .next()
+        .unwrap_or(url)
+        .to_string()
+}
+
+fn build_panel(agent: &Agent, cfg: &Config) -> status::Panel {
+    let plugins = agent.plugins();
+    status::Panel {
+        version: env!("CARGO_PKG_VERSION").to_string(),
+        model: cfg.provider.model.clone(),
+        endpoint: cfg.provider.base_url.clone(),
+        profile: cfg.profile.clone(),
+        workspace: cfg.workspace_root(&process_env).display().to_string(),
+        session: None,
+        budget: agent.context_budget(),
+        stream: cfg.provider.stream,
+        tools: agent.tool_names(),
+        plugins: plugins
+            .plugins
+            .iter()
+            .map(|p| {
+                let mut parts = Vec::new();
+                for (n, what) in [
+                    (p.manifest.tools.len(), "tool"),
+                    (p.manifest.hooks.len(), "hook"),
+                    (p.manifest.prompts.len(), "prompt"),
+                    (p.manifest.provider_profiles.len(), "profile"),
+                ] {
+                    if n > 0 {
+                        parts.push(format!("{n} {what}{}", if n == 1 { "" } else { "s" }));
+                    }
+                }
+                format!(
+                    "{} {}{}",
+                    p.name,
+                    p.version,
+                    if parts.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" ({})", parts.join(", "))
+                    }
+                )
+            })
+            .collect(),
+        plugin_problems: plugins.problems.clone(),
+    }
 }
 
 /// A plugin that failed to load is a warning on stderr, never a reason to stop: the agent
@@ -691,11 +820,24 @@ async fn real_main() -> Result<()> {
             let agent = Agent::from_config(&cfg)?;
             warn_about_plugins(&agent);
             startup_auto_prune(&cfg, session.as_deref());
-            if let PromptOutcome::Cancelled =
-                run_prompt(&agent, session.as_deref(), &text, cli.yes).await?
-            {
-                eprintln!("{}", style.dim("[cancelled]"));
-                std::process::exit(130);
+            let started = std::time::Instant::now();
+            match run_prompt(&agent, session.as_deref(), &text, cli.yes).await? {
+                PromptOutcome::Cancelled => {
+                    eprintln!("{}", style.dim("[cancelled]"));
+                    std::process::exit(130);
+                }
+                PromptOutcome::Replied { samples, .. } => {
+                    // One-shot stays pipeable: the readout is stderr, and only on a TTY.
+                    if !samples.is_empty() && Style::for_stderr().color {
+                        let mut st = build_status(&agent, &cfg);
+                        // Time the whole invocation, not the moment after it.
+                        st.started = started;
+                        for s in samples {
+                            st.record_with_context(s.usage, s.context_tokens, s.budget_tokens);
+                        }
+                        eprintln!("{}", st.line(&Style::for_stderr()));
+                    }
+                }
             }
         }
         None => {
@@ -704,7 +846,8 @@ async fn real_main() -> Result<()> {
             warn_about_plugins(&agent);
             startup_auto_prune(&cfg, cli.session.as_deref());
             let history = cfg.state_dir(&process_env).ok();
-            repl(agent, cli.session.clone(), cli.yes, history).await?;
+            let cfg = load_config(&cli)?;
+            repl(agent, &cfg, cli.session.clone(), cli.yes, history).await?;
         }
     }
     Ok(())
@@ -730,7 +873,7 @@ mod tests {
 
     #[test]
     fn auto_prune_reports_say_what_happened_and_why_nothing_did() {
-        let plain = Style { color: false };
+        let plain = Style::plain();
         assert_eq!(auto_prune_report(&AutoPrune::Nothing, plain), None);
         let pruned = auto_prune_report(
             &AutoPrune::Pruned {

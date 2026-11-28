@@ -13,6 +13,7 @@ not be verified are marked **(unverified)** and collected under
 - [Runtime loop](#runtime-loop)
 - [Context management](#context-management)
 - [Storage layout](#storage-layout)
+- [Usage, timing and what the CLI shows](#usage-timing-and-what-the-cli-shows)
 - [Plugins](#plugins)
 - [Profiles](#profiles)
 - [Security model](#security-model)
@@ -423,6 +424,52 @@ wins over both, and `sessions.dir` is not profile-aware (an explicit path is exp
 `Config::profile` is `#[serde(skip)]`, so it never appears in `config show` output — the CLI
 prints `# profile: <name>` as a comment instead.
 
+## Usage, timing and what the CLI shows
+
+The provider reports what a request cost; the CLI renders it. Two layers, deliberately
+separate so the dashboard can show the same numbers later without the CLI doing the maths.
+
+**`usage.rs`** parses a response body (or a stream's final chunk) into a `TurnUsage`:
+
+| Field | Source |
+|---|---|
+| `prompt_tokens` | `usage.prompt_tokens`, else `timings.prompt_n + timings.cache_n` |
+| `completion_tokens` | `usage.completion_tokens`, else `timings.predicted_n` |
+| `total_tokens` | `usage.total_tokens`, else prompt + completion |
+| `cached_tokens` | `usage.prompt_tokens_details.cached_tokens`, else `timings.cache_n` |
+| `prompt_ms` / `completion_ms` | `timings.prompt_ms` / `timings.predicted_ms` (prefill / decode) |
+| `latency_ms` | measured around the request by the provider |
+| `ttft_ms` | measured in the runtime, at the first streamed delta |
+
+Two details that are easy to get wrong, and are covered by tests:
+
+- **llama.cpp's `prompt_n` excludes the cached prefix.** The prompt is `prompt_n + cache_n`;
+  reporting `prompt_n` alone understates the context by however much the cache saved.
+- **`usage` wins over `timings`** where both are present, field by field — a server that
+  reports both is not asked to agree with itself.
+
+Nothing is inferred. A server that reports nothing yields `TurnUsage::default()`, and the CLI
+prints `--` for each unknown field rather than `0`, which would read as "this turn was free".
+
+**Where it travels.** `ChatProvider::take_usage()` on the trait (default `None`) lets
+`OpenAiProvider` keep the last call's `TurnUsage` in a `Mutex` and hand it over without
+changing the trait's return type for every provider. The stream accumulator keeps whatever
+`usage`/`timings` chunks arrive into one body, so the streaming and non-streaming paths feed
+the same parser. The runtime then emits `AgentEvent::TurnStats { usage, context_tokens,
+budget_tokens }` once per request — `context_tokens` is the estimate of the prompt it
+actually assembled after trimming, which is the only number that reflects trimming. The web
+surface maps it to an SSE `stats` event; the CLI intercepts it before the printer (the status
+line owns it) and folds it into a `Status`.
+
+**`status.rs` (CLI) is pure formatting** over that data: `short_tokens`, `short_duration`,
+`bar`, `Status::line`, `Status::detail`, `Panel::render`. All take a `Style`, so they are
+tested without a terminal and render identically when colour is off. Two rules held in tests:
+the bar clamps instead of overflowing (an over-budget prompt fills it), and a sub-cell fill
+shows a one-eighth block because a real 0.2% must not look like zero.
+
+Both the panel and the readout are gated on `Style::tty`, not on colour: piping the CLI into
+a file keeps producing exactly the answer and nothing else, even with `NO_COLOR` unset.
+
 ## Security model
 
 The threat model is a single trusted user on a machine they control, talking to a model
@@ -694,11 +741,13 @@ actually exercise:
 | Streaming | `stream.rs` (7) | SSE parser edge cases, accumulator (tool-call assembly, usage-only chunks, errors) |
 | Provider | `provider.rs` (24) | local mock HTTP and SSE servers: bearer header, error mapping, incremental delivery (gated by a `Notify`), tool-call assembly, cut stream, JSON fallback, retry/backoff/`Retry-After`, no retry on 4xx or network error; wire profiles (openai vs llamacpp, plugin override, tools disabled, reply-cap field name, unknown profile) |
 | Context | `context.rs` (12) | token estimate, trimming plan (oldest whole turns, latest turn and tool-call pairing kept, tool specs counted), summary request building and caps, summary cleaning (the exact note wording is asserted in the runtime tests) |
-| Runtime | `runtime.rs` (29) | scripted provider: tool loop, policy gating, trimming, summarisation (one request per run, failure fallback), memory reuse/save/invalid/corrupt/save-failed/per-session, per-session serialisation, dangling-call repair, max iterations, invalid id; cancellation: mid-request stop with the prompt kept and no reply written, an already-cancelled token writing nothing, and a cancelled tool call repaired on the next run; plugins: a plugin tool running through the loop, a guard refusing `shell` from a manifest, a guard pre-empting the approval prompt, prompt fragments appended, and `from_config_with_env` loading only enabled plugins while reporting a broken one |
+| Usage | `usage.rs` (9) | the OpenAI shape, cached-token details, llama.cpp `timings` with `prompt_n + cache_n`, `usage` winning over `timings`, a silent server, decode speed falling back to wall time, totals and cache ratio, garbage fields |
+| Runtime | `runtime.rs` (30) | scripted provider: tool loop, policy gating, trimming, summarisation (one request per run, failure fallback), memory reuse/save/invalid/corrupt/save-failed/per-session, per-session serialisation, dangling-call repair, max iterations, invalid id; cancellation: mid-request stop with the prompt kept and no reply written, an already-cancelled token writing nothing, and a cancelled tool call repaired on the next run; plugins: a plugin tool running through the loop, a guard refusing `shell` from a manifest, a guard pre-empting the approval prompt, prompt fragments appended, and `from_config_with_env` loading only enabled plugins while reporting a broken one; a run reporting one `TurnStats` per request with the measured prompt size, budget, and time-to-first-delta |
 | Plugins | `plugins.rs` (21) | manifest parsing (every section, `deny_unknown_fields`), name/directory match, newer `api`, allowlist gating, profile shadowing, the explicit `override` rule and its refusal, missing command, `kind = "mcp"`, inline vs file schemas and a missing schema file, prompt fragments (order, missing file, both/neither), provider-profile ordering, a command tool's stdin JSON and exit-code error, workspace cwd plus the reduced environment, timeout, `before_tool` refusal and fail-closed spawning, `after_tool` rewrite and no-op, and the shipped `examples/plugins/` loading cleanly |
 | Cancel | `cancel.rs` (4) | starts unset and latches, clones share one flag, `cancelled()` wakes a waiter and returns at once when already set |
 | Token | `token.rs` (2) | random hex and constant-time compare |
 | CLI units | `markdown.rs` (10), `ui.rs` (13), `repl.rs` (4), `main.rs` (3) | markdown rendering rules, event printing and `sanitize`, history round-trip/cap/unreadable file; in `main.rs`: the `clap` definition is valid, global/`run` flag parsing, auto-prune report wording |
+| CLI presentation | `eclipse-cli/src/status.rs` (12) | token and duration shortening, the bar (clamping and the sub-cell sliver), a fresh status admitting it knows nothing, context/speed/cache on the line, a silent server showing `--`, session totals appearing on the second request, the panel's rows, and empty sections omitted |
 | CLI binary | `eclipse-cli/tests/cli.rs` (24) | `config init` (token, `0600`, never printed, `--force`), `run` without provider, incremental streaming output, piped output has no ANSI, `sessions` list/show/rename/delete/export/prune (`--force` boundary), `show` memory section, REPL without a TTY and on EOF (no history file), auto-prune cases, a second process refused while one holds the session (naming the holder pid) and the lock freed by killing it, SIGINT cancelling a run in-flight (exit 130, `[cancelled]`, prompt kept), `plugins list` (enabled/off/broken visibility), a broken plugin warning without stopping a run, and profile overlay + per-profile sessions + `profiles list` |
 | Web | `eclipse-web/src/{app,main}.rs` (28) | login/401/cookie flags, logout, login store cap, Host and Origin checks, hardening headers, `/healthz`, index rendering/escaping, session endpoints and bad ids, chat validation (400/503), 429 concurrency cap, SSE event sequence and per-chunk `delta`, `context_trimmed`, approvals (approve, deny, timeout, disconnect cleanup), `POST /api/runs/:id/cancel` (stops an in-flight run, `cancelled` + `done`, provider future dropped, run then 404s; 400/404 for bad and unknown ids), a closed connection cancelling the run, loopback bind rule, token-length rule |
 

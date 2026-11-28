@@ -40,6 +40,16 @@ pub enum AgentEvent {
         /// What happened with the session's stored memory (`<id>.memory.json`).
         memory: MemoryStatus,
     },
+    /// What one provider request cost, sent once per request (so a turn with tool calls
+    /// reports each request, which is what the numbers are actually about).
+    TurnStats {
+        usage: crate::usage::TurnUsage,
+        /// Estimated size of the prompt that was assembled: the conversation, the system
+        /// prompt and any trim note. Compare with [`Self::TurnStats::budget_tokens`].
+        context_tokens: usize,
+        /// The configured budget; 0 when no budget is set.
+        budget_tokens: usize,
+    },
 }
 
 /// How a run used the session's long-term memory sidecar when it had to trim.
@@ -132,6 +142,16 @@ impl Agent {
     /// The plugins this agent loaded, including any that failed to load and why.
     pub fn plugins(&self) -> &Plugins {
         &self.plugins
+    }
+
+    /// Every tool the model can call, in registry order — what the CLI banner lists.
+    pub fn tool_names(&self) -> Vec<String> {
+        self.tools.names()
+    }
+
+    /// The context budget this agent trims to (0 = no budget set).
+    pub fn context_budget(&self) -> usize {
+        self.context_budget_tokens
     }
 
     /// Record the plugin set this agent was built with (used by
@@ -446,7 +466,20 @@ impl Agent {
             }
             last_trimmed = trimmed;
 
-            let on_delta = |text: &str| on_event(AgentEvent::Delta(text.to_string()));
+            // Time the request, and the first streamed character, because those are the two
+            // numbers that tell you whether a slow turn is prefill or decode.
+            let started = std::time::Instant::now();
+            let first_delta = std::sync::atomic::AtomicU64::new(0);
+            let on_delta = |text: &str| {
+                let ms = started.elapsed().as_millis() as u64;
+                let _ = first_delta.compare_exchange(
+                    0,
+                    ms.max(1),
+                    std::sync::atomic::Ordering::Relaxed,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                on_event(AgentEvent::Delta(text.to_string()));
+            };
             // `biased`: a run that is already cancelled does not start a new request, and
             // it never finishes one after the flag is set.
             let reply = tokio::select! {
@@ -454,6 +487,21 @@ impl Agent {
                 _ = cancel.cancelled() => return Err(Error::Cancelled),
                 reply = self.provider.chat_stream(&messages, &specs, &on_delta) => reply?,
             };
+            let elapsed_ms = started.elapsed().as_millis() as u64;
+            let mut usage = self.provider.take_usage().unwrap_or_default();
+            if usage.latency_ms == 0 {
+                usage.latency_ms = elapsed_ms;
+            }
+            let ttft = first_delta.load(std::sync::atomic::Ordering::Relaxed);
+            usage.ttft_ms = (ttft > 0).then_some(ttft);
+            on_event(AgentEvent::TurnStats {
+                usage,
+                context_tokens: messages
+                    .iter()
+                    .map(crate::context::estimate_message_tokens)
+                    .sum(),
+                budget_tokens: self.context_budget_tokens,
+            });
             self.store.append(&session_id, &reply)?;
             history.push(reply.clone());
 
@@ -508,6 +556,14 @@ mod tests {
     use async_trait::async_trait;
     use std::sync::Mutex;
 
+    /// Everything except the per-request cost events, for tests about the conversation.
+    fn without_stats(events: Vec<AgentEvent>) -> Vec<AgentEvent> {
+        events
+            .into_iter()
+            .filter(|e| !matches!(e, AgentEvent::TurnStats { .. }))
+            .collect()
+    }
+
     /// Replays scripted replies and records what it was sent.
     struct Scripted {
         replies: Mutex<Vec<Message>>,
@@ -534,6 +590,75 @@ mod tests {
                 .pop()
                 .ok_or_else(|| Error::Provider("script exhausted".into()))
         }
+    }
+
+    /// Reports a fixed cost for every request, like a llama.cpp server would.
+    struct Metered {
+        usage: crate::usage::TurnUsage,
+    }
+
+    #[async_trait]
+    impl ChatProvider for Metered {
+        async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> Result<Message> {
+            Ok(Message::assistant("done"))
+        }
+        async fn chat_stream(
+            &self,
+            _: &[Message],
+            _: &[ToolSpec],
+            on_delta: crate::stream::DeltaFn<'_>,
+        ) -> Result<Message> {
+            on_delta("done");
+            Ok(Message::assistant("done"))
+        }
+        fn take_usage(&self) -> Option<crate::usage::TurnUsage> {
+            Some(self.usage.clone())
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_reports_what_each_request_cost() {
+        let dir = tempfile::tempdir().unwrap();
+        let usage = crate::usage::TurnUsage {
+            prompt_tokens: Some(2000),
+            completion_tokens: Some(40),
+            total_tokens: Some(2040),
+            cached_tokens: Some(1700),
+            prompt_ms: Some(250),
+            completion_ms: Some(2000),
+            latency_ms: 2400,
+            ttft_ms: None,
+        };
+        let provider = Arc::new(Metered {
+            usage: usage.clone(),
+        });
+        let a = agent_with(provider, dir.path(), 5).with_context_budget(4096);
+        let events = Mutex::new(Vec::new());
+        a.run(None, "go", &DenyAll, &|e| events.lock().unwrap().push(e))
+            .await
+            .unwrap();
+        let events = events.into_inner().unwrap();
+        let stats: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::TurnStats {
+                    usage,
+                    context_tokens,
+                    budget_tokens,
+                } => Some((usage.clone(), *context_tokens, *budget_tokens)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stats.len(), 1, "one request, one cost event");
+        let (got, context_tokens, budget) = &stats[0];
+        assert_eq!(got.prompt_tokens, Some(2000));
+        assert_eq!(got.cached_tokens, Some(1700));
+        assert_eq!(*budget, 4096);
+        assert!(
+            *context_tokens > 0,
+            "the prompt estimate is measured, not zero"
+        );
+        assert!(got.ttft_ms.is_some(), "the first delta was timed");
     }
 
     /// Streams its reply in word-sized deltas.
@@ -592,7 +717,7 @@ mod tests {
             .unwrap();
         assert_eq!(r.reply, "one two");
         assert_eq!(
-            events.into_inner().unwrap(),
+            without_stats(events.into_inner().unwrap()),
             [
                 AgentEvent::Delta("one ".into()),
                 AgentEvent::Delta("two".into()),
@@ -670,7 +795,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.reply, "it says note");
-        let events = events.into_inner().unwrap();
+        let events = without_stats(events.into_inner().unwrap());
         assert!(matches!(&events[0], AgentEvent::ToolCall { name, .. } if name == "read_file"));
         assert_eq!(
             events[1],

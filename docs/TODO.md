@@ -198,6 +198,16 @@ unless it writes it into a file itself and remembers.
 Done when: live run writes a script and reuses it in a second run; traversal and
 non-executable files are refused; docs explain the intended workflow.
 
+## M5.5 — Dashboard parity for the CLI readout
+
+The CLI shows context fill, cache hits, prefill/decode and tokens/s; the dashboard receives
+the same numbers as an SSE `stats` event but renders none of them. Small job: a footer bar in
+`index.html` (context used/budget, cache share, t/s) fed by that event, using the same
+vocabulary and the same rule — an unreported field is `--`, never a zero.
+
+Done when: a run in the browser shows the same numbers a terminal would, and a silent server
+shows `--` in both.
+
 ## M6 — Install, versioning, releases
 
 **Today:** `install.sh` builds and installs (see below); no tags, no CHANGELOG, no releases.

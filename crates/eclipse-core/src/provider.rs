@@ -5,6 +5,7 @@ use crate::error::{Error, Result};
 use crate::message::{Message, Role};
 use crate::stream::{DeltaFn, SseParser, StreamAccumulator};
 use crate::tools::ToolSpec;
+use crate::usage::TurnUsage;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::fmt;
@@ -27,6 +28,12 @@ pub trait ChatProvider: Send + Sync {
         let _ = on_delta;
         self.chat(messages, tools).await
     }
+
+    /// What the most recent call cost, if the server said. Taken rather than borrowed so a
+    /// caller cannot show the same turn twice; providers that do not measure return `None`.
+    fn take_usage(&self) -> Option<TurnUsage> {
+        None
+    }
 }
 
 pub struct OpenAiProvider {
@@ -40,6 +47,8 @@ pub struct OpenAiProvider {
     stream: bool,
     max_retries: u32,
     retry_base_delay: Duration,
+    /// Filled by every call, drained by [`ChatProvider::take_usage`].
+    last_usage: std::sync::Mutex<Option<TurnUsage>>,
 }
 
 /// How a request is shaped for one backend dialect. Everything here is wire detail: the
@@ -173,6 +182,7 @@ impl OpenAiProvider {
             stream: cfg.stream,
             max_retries: cfg.max_retries,
             retry_base_delay: Duration::from_millis(cfg.retry_base_delay_ms),
+            last_usage: std::sync::Mutex::new(None),
         })
     }
 
@@ -285,22 +295,43 @@ impl OpenAiProvider {
         }
     }
 
-    async fn read_json_reply(resp: reqwest::Response) -> Result<Message> {
+    /// Read a reply body and what the server said it cost.
+    async fn read_json_reply_timed(
+        resp: reqwest::Response,
+        started_ms: u64,
+    ) -> Result<(Message, TurnUsage)> {
         let text = resp
             .text()
             .await
             .map_err(|e| Error::Provider(format!("reading response failed: {e}")))?;
         let body: Value = serde_json::from_str(&text)
             .map_err(|e| Error::Provider(format!("response is not JSON: {e}")))?;
-        parse_response(&body)
+        let msg = parse_response(&body)?;
+        Ok((msg, TurnUsage::from_body(&body, started_ms)))
+    }
+
+    /// Remember what the last call cost. A poisoned lock is not worth failing a turn over:
+    /// the numbers are diagnostics, so we drop them rather than the conversation.
+    fn record_usage(&self, usage: TurnUsage) {
+        if let Ok(mut slot) = self.last_usage.lock() {
+            *slot = Some(usage);
+        }
     }
 }
 
 #[async_trait]
 impl ChatProvider for OpenAiProvider {
     async fn chat(&self, messages: &[Message], tools: &[ToolSpec]) -> Result<Message> {
+        let started = std::time::Instant::now();
         let resp = self.send(&self.request_body(messages, tools)).await?;
-        Self::read_json_reply(resp).await
+        let (msg, usage) =
+            Self::read_json_reply_timed(resp, started.elapsed().as_millis() as u64).await?;
+        self.record_usage(usage);
+        Ok(msg)
+    }
+
+    fn take_usage(&self) -> Option<TurnUsage> {
+        self.last_usage.lock().ok().and_then(|mut slot| slot.take())
     }
 
     async fn chat_stream(
@@ -323,9 +354,13 @@ impl ChatProvider for OpenAiProvider {
             .get(reqwest::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
             .is_some_and(|v| v.to_ascii_lowercase().contains("text/event-stream"));
+        let started = std::time::Instant::now();
         if !is_sse {
             // The server ignored `stream: true` and sent an ordinary reply.
-            return Self::read_json_reply(resp).await;
+            let (msg, usage) =
+                Self::read_json_reply_timed(resp, started.elapsed().as_millis() as u64).await?;
+            self.record_usage(usage);
+            return Ok(msg);
         }
         let mut parser = SseParser::default();
         let mut acc = StreamAccumulator::default();
@@ -341,7 +376,20 @@ impl ChatProvider for OpenAiProvider {
         for event in parser.finish() {
             acc.push_event(&event, on_delta)?;
         }
-        acc.finish()
+        let usage_body = acc.usage_body();
+        let msg = acc.finish()?;
+        let usage = TurnUsage::from_body(&usage_body, started.elapsed().as_millis() as u64);
+        // Only remember it when the server actually said something: the status line shows
+        // `--` rather than a zero it would read as "this turn was free".
+        if !usage.is_empty() {
+            self.record_usage(usage);
+        } else {
+            self.record_usage(TurnUsage {
+                latency_ms: usage.latency_ms,
+                ..Default::default()
+            });
+        }
+        Ok(msg)
     }
 }
 

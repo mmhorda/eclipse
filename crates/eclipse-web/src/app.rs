@@ -688,6 +688,26 @@ async fn chat(
             ),
             Out::Event(AgentEvent::Delta(text)) => sse("delta", json!({"text": text})),
             Out::Event(AgentEvent::Message(text)) => sse("message", json!({"text": text})),
+            Out::Event(AgentEvent::TurnStats {
+                usage,
+                context_tokens,
+                budget_tokens,
+            }) => sse(
+                "stats",
+                json!({
+                    "prompt_tokens": usage.prompt_tokens,
+                    "completion_tokens": usage.completion_tokens,
+                    "total_tokens": usage.total_tokens,
+                    "cached_tokens": usage.cached_tokens,
+                    "prompt_ms": usage.prompt_ms,
+                    "completion_ms": usage.completion_ms,
+                    "latency_ms": usage.latency_ms,
+                    "ttft_ms": usage.ttft_ms,
+                    "tokens_per_sec": usage.tokens_per_sec(),
+                    "context_tokens": context_tokens,
+                    "budget_tokens": budget_tokens,
+                }),
+            ),
             Out::Event(AgentEvent::ContextTrimmed {
                 turns,
                 messages,

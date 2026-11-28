@@ -8,6 +8,9 @@ use std::sync::Mutex;
 #[derive(Clone, Copy)]
 pub struct Style {
     pub color: bool,
+    /// Whether the stream is a terminal. Layout decisions that would pollute a pipe (the
+    /// startup panel, the status line) key off this, not off colour.
+    pub tty: bool,
 }
 
 impl Style {
@@ -22,6 +25,16 @@ impl Style {
     fn detect(is_tty: bool) -> Self {
         Self {
             color: is_tty && std::env::var_os("NO_COLOR").is_none(),
+            tty: is_tty,
+        }
+    }
+
+    /// No colour, no terminal: what a test or a pipe sees.
+    #[cfg(test)]
+    pub fn plain() -> Self {
+        Self {
+            color: false,
+            tty: false,
         }
     }
 
@@ -50,6 +63,15 @@ impl Style {
     }
     pub fn cyan(&self, s: &str) -> String {
         self.paint("36", s)
+    }
+    /// The brand amber: the rings, labels and the context bar. 256-colour 214 is the closest
+    /// stable step to the logo's `#FFB45E`; truecolor would be prettier and less portable.
+    pub fn amber(&self, s: &str) -> String {
+        if self.color {
+            format!("\x1b[38;5;214m{s}\x1b[0m")
+        } else {
+            s.to_string()
+        }
     }
 }
 
@@ -192,6 +214,8 @@ impl EventPrinter {
                 };
                 let _ = writeln!(err, "{}", style.dim(&line));
             }
+            // The status line owns this: printing here would fight with the prompt.
+            AgentEvent::TurnStats { .. } => {}
             AgentEvent::ToolResult {
                 output, is_error, ..
             } => {
@@ -246,9 +270,14 @@ mod tests {
 
     #[test]
     fn plain_style_has_no_escapes() {
-        let s = Style { color: false };
+        let s = Style::plain();
         assert_eq!(s.red("x"), "x");
-        assert!(Style { color: true }.red("x").contains("\x1b[31m"));
+        assert!(Style {
+            color: true,
+            tty: true
+        }
+        .red("x")
+        .contains("\x1b[31m"));
     }
 
     #[test]
@@ -258,7 +287,7 @@ mod tests {
     }
 
     fn render(events: &[AgentEvent]) -> (String, String) {
-        let printer = EventPrinter::new(Style { color: false });
+        let printer = EventPrinter::new(Style::plain());
         let (mut out, mut err) = (Vec::new(), Vec::new());
         for e in events {
             printer.handle_to(e, &mut out, &mut err);
@@ -341,7 +370,7 @@ mod tests {
     }
 
     fn render_md(events: &[AgentEvent]) -> String {
-        let printer = EventPrinter::new(Style { color: false }).with_markdown(true);
+        let printer = EventPrinter::new(Style::plain()).with_markdown(true);
         let (mut out, mut err) = (Vec::new(), Vec::new());
         for e in events {
             printer.handle_to(e, &mut out, &mut err);
@@ -377,7 +406,7 @@ mod tests {
 
     #[test]
     fn markdown_holds_back_a_partial_line_until_it_is_complete() {
-        let printer = EventPrinter::new(Style { color: false }).with_markdown(true);
+        let printer = EventPrinter::new(Style::plain()).with_markdown(true);
         let (mut out, mut err) = (Vec::new(), Vec::new());
         printer.handle_to(&AgentEvent::Delta("half **li".into()), &mut out, &mut err);
         assert!(out.is_empty(), "nothing printed before the newline");

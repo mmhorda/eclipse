@@ -79,6 +79,10 @@ pub struct StreamAccumulator {
     content: String,
     calls: BTreeMap<u64, PartialCall>,
     finished: bool,
+    /// Whatever the stream said about cost: a trailing `usage` chunk (OpenAI) and/or
+    /// `timings` (llama.cpp). Kept as a body so [`crate::usage::TurnUsage`] parses it the
+    /// same way it parses a non-streaming reply.
+    usage: Value,
 }
 
 impl StreamAccumulator {
@@ -96,6 +100,12 @@ impl StreamAccumulator {
             .map_err(|e| Error::Provider(format!("malformed stream chunk: {e}")))?;
         if let Some(err) = chunk.get("error").filter(|e| !e.is_null()) {
             return Err(Error::Provider(format!("stream error: {err}")));
+        }
+        // Cost lands on chunks that carry no text at all — usually the last one.
+        for key in ["usage", "timings"] {
+            if let Some(v) = chunk.get(key).filter(|v| !v.is_null()) {
+                self.usage[key] = v.clone();
+            }
         }
         let Some(choice) = chunk.pointer("/choices/0") else {
             return Ok(()); // e.g. a trailing usage-only chunk
@@ -150,6 +160,11 @@ impl StreamAccumulator {
 
     /// The assembled message. Fails if the stream ended before the model signalled
     /// completion, so a cut connection is never mistaken for a finished reply.
+    /// What the server said this call cost, in the same shape as a non-streaming reply.
+    pub fn usage_body(&self) -> Value {
+        self.usage.clone()
+    }
+
     pub fn finish(self) -> Result<Message> {
         if !self.finished {
             return Err(Error::Provider(

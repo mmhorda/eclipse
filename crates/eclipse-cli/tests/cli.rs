@@ -476,7 +476,12 @@ fn repl_without_a_tty_reads_plain_lines_and_writes_no_history() {
         text.contains("(none yet)") && text.contains("unknown command"),
         "{text}"
     );
-    assert!(text.contains("/new   start a new session"), "{text}");
+    for expected in ["/new", "/id", "/status", "/exit", "start a new session"] {
+        assert!(
+            text.contains(expected),
+            "help should mention {expected}: {text}"
+        );
+    }
     assert!(!home.path().join(".local/state/eclipse/history").exists());
 }
 

@@ -13,6 +13,7 @@ repository; where something is approximate or missing, it says so.
 - [`eclipse run`](#eclipse-run)
 - [The REPL](#the-repl)
 - [Tools and approvals](#tools-and-approvals)
+- [What the CLI shows you](#what-the-cli-shows-you)
 - [Sessions](#sessions)
 - [Context trimming and per-session memory](#context-trimming-and-per-session-memory)
 - [Plugins](#plugins)
@@ -604,6 +605,76 @@ Rules worth knowing:
 - Profile names are `[A-Za-z0-9_-]`, 1–64 characters (they become directory names).
 - The dashboard takes `--profile` too, and a profile with its own `web.auth_token` is a
   separate login.
+
+## What the CLI shows you
+
+When stdout is a terminal, the REPL opens with a panel and every turn is followed by a
+readout line. Both are suppressed when the output is not a terminal, so a pipe or a script
+gets only the reply.
+
+```
+  ◐ eclipse 0.1.0
+  inkling-2-mini · http://127.0.0.1:18045/v1 · stream · profile work
+
+────────────────────────────────────────────────────────────────────────
+  tools      (7) env_probe, fetch, git_log, git_status, read_file, shell, write_file
+  plugins    git-tools 0.1.0 (3 tools, 1 prompt), guard 0.1.0 (1 hook)
+  context    budget 328K
+  workspace  ~/projects/x
+  session    1795858919133-373968-0
+────────────────────────────────────────────────────────────────────────
+  7 tools · 2 plugins · /help for commands · Ctrl-C stops a run, Ctrl-D exits
+```
+
+The panel answers "what am I talking to, and what can it do" before the first keystroke:
+the model, the endpoint, whether streaming is on, the profile, every tool the model can
+call (plugin tools included), each plugin with what it contributes, the context budget, the
+workspace the file tools are confined to, and the session. A plugin that failed to load
+appears there in yellow with the reason, so a broken plugin is visible rather than mysterious.
+
+After each request a line reports what that request cost:
+
+```
+inkling-2-mini · 765/328K ▏░░░░░░░░░░░ 0% · first 0.4s · 0.6s · ↑131 t/s · ⚡724 (95%) · Σ ↑1.5K · ↓110 · 1.0s · ~/projects/x
+```
+
+| Field | Meaning |
+|---|---|
+| `765/328K` | prompt tokens for this request against `provider.context_budget_tokens` |
+| the bar + `0%` | how full the budget is; a tiny fill shows a one-eighth block rather than nothing |
+| `first 0.4s` | time to the first streamed character (what a user actually waits for) |
+| `0.6s` | wall time of the whole request |
+| `↑131 t/s` | decode speed — from the server's own decode timing when it reports one, else the wall time |
+| `⚡724 (95%)` | prompt tokens served from the server's KV/prefix cache, and what share of the prompt that was |
+| `Σ ↑1.5K · ↓110` | this session, so far: prompt tokens sent and tokens generated (appears after the second request) |
+| `1.0s` | how long this CLI process has been running |
+| `~/projects/x` | the workspace |
+
+`/status` prints the same information as a block, plus the split between prefill and decode
+and the session's overall cache ratio:
+
+```
+  model         inkling-2-mini
+  endpoint      127.0.0.1:18045
+  profile       default
+  context       budget 328K
+  session       1795858919133-373968-0
+  workspace     /home/mmhorda/projects/x
+  this process  2 request(s) · ↑1.5K prompt · ↓110 generated · cache 97%
+  last request  prompt 765 (724 cached) · 62 generated · 0.1s prefill · 0.5s decode · 0.6s wall · 131.1 t/s · first token 0.4s
+```
+
+**Where the numbers come from, and when they are missing.** Two dialects are understood:
+
+- OpenAI-style `usage` (`prompt_tokens`, `completion_tokens`, `total_tokens`, and
+  `prompt_tokens_details.cached_tokens` when the server caches a prefix).
+- llama.cpp `timings` (`prompt_n`, `prompt_ms`, `predicted_n`, `predicted_ms`, `cache_n`).
+  Note `prompt_n` counts only what the server processed: the real prompt is
+  `prompt_n + cache_n`, and `cache_n` is what the `⚡` figure shows.
+
+A server that reports neither shows `--` for those fields; nothing is estimated to fill the
+gap, and the latency is always real because it is measured locally. A turn that makes tool
+calls makes **several** requests, and the line reports the last one — which is why `Σ` exists.
 
 ## The web dashboard (`eclipse-web`)
 
