@@ -191,6 +191,25 @@ pub struct ProviderConfig {
     /// Wire profile: `openai` (default), `llamacpp`, or one a plugin declares. Profiles
     /// change how the request is shaped, never what the model is asked.
     pub profile: Option<String>,
+    /// Nucleus sampling. Unset = do not send. Most local servers default to 1.0 anyway; set
+    /// this when a model rambles.
+    pub top_p: Option<f64>,
+    /// Ask for a reproducible sample where the backend supports it. Unset = do not send.
+    pub seed: Option<i64>,
+    /// Up to four sequences the reply must stop at. Unset = do not send.
+    pub stop: Option<Vec<String>>,
+    /// `low`, `medium` or `high` on backends that have a reasoning knob. Unset = do not send;
+    /// a spelling this backend does not know comes back as a 400 naming the field.
+    pub reasoning_effort: Option<String>,
+    /// Ask for several tool calls in one reply. Unset = do not send.
+    pub parallel_tool_calls: Option<bool>,
+    /// `auto`, `none`, `required`, or a tool name. Overrides the profile's default; unset
+    /// leaves the profile's own value (`auto` where the backend understands the field).
+    pub tool_choice: Option<crate::hooks::ToolChoice>,
+    /// JSON merged into every request body, after the config's own fields and before a
+    /// per-turn patch. The escape hatch for `chat_template_kwargs` and backend quirks this
+    /// build does not model.
+    pub extra_body: Option<serde_json::Value>,
 }
 
 impl Default for ProviderConfig {
@@ -209,6 +228,13 @@ impl Default for ProviderConfig {
             context_summarize: true,
             max_tokens: None,
             profile: None,
+            top_p: None,
+            seed: None,
+            stop: None,
+            reasoning_effort: None,
+            parallel_tool_calls: None,
+            tool_choice: None,
+            extra_body: None,
         }
     }
 }
@@ -704,10 +730,23 @@ model = ""
 timeout_secs = 120
 # Stream replies token by token (falls back to a normal reply if the server cannot).
 # stream = true
-# Retry HTTP 429 / 5xx with exponential backoff (2s, 4s, 8s); 0 disables. Other 4xx
-# errors and network errors are not retried. Streams are only retried before they start.
+# Retry what is worth retrying: HTTP 408/429/5xx, and anything that never got an answer
+# (a refused, reset or timed-out connection). Waits 2s, 4s, 8s unless the server sends a
+# Retry-After (honoured up to 30s). 0 disables. A stream that breaks off is retried once,
+# and only when no text has been shown yet. A wrong key or a rejected option is never
+# retried — it would fail the same way every time.
 # max_retries = 3
 # retry_base_delay_ms = 2000
+# Optional sampling and tool knobs. Each is sent only when set, so a backend that rejects
+# unknown fields is never handed one.
+# top_p = 0.95
+# seed = 42
+# stop = ["</s>"]
+# reasoning_effort = "high"          # low / medium / high, on backends that have it
+# parallel_tool_calls = true
+# tool_choice = "auto"               # auto / none / required / a tool name
+# Anything the fields above do not cover, merged into the request body as JSON:
+# extra_body = { chat_template_kwargs = { enable_thinking = false } }
 # Approximate cap (chars/4 estimate) on the context sent per request; the oldest turns
 # are trimmed past it. 0 = disabled.
 # context_budget_tokens = 0

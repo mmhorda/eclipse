@@ -8,7 +8,7 @@ milestone below carries the design decisions already made so they are not re-lit
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
 - **Status:** 0.1.0, alpha. Core loop, CLI, dashboard, sessions, streaming, cancellation,
   approvals, plugins, profiles, provider wire profiles all work and are tested.
-  390 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
+  410 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (public, Apache-2.0).
 - **Read next:** [docs/USER.md](USER.md) for how it behaves today,
   [docs/TECHNICAL.md](TECHNICAL.md) for how it is built, [docs/RIG-STUDY.md](RIG-STUDY.md)
@@ -30,6 +30,7 @@ surface (`975318d`). Details in `CHANGELOG.md`.
 | M5 | `scripts/` the agent writes | small, high value: a workflow becomes a file | S |
 | M6 | `install.sh`, versions, releases | so it can be installed and versioned by anyone, incl. Max | S |
 | **M16** | First run: `eclipse setup` | **done** — the door: no install should need a hand-edited TOML to start | M |
+| M10 | Provider options and error taxonomy | **done** — the wire: what we send, and what we say when it fails | M |
 | M7 | MCP plugin kind | the cheapest way to jump capability | M |
 | M8 | Hardening leftovers | known gaps, none blocking daily use | M–XL |
 | — | M5.4 leftovers (picker, dashboard search) | small, and the store already answers the queries | S |
@@ -52,10 +53,10 @@ Recommended order is the table order. M10 can swap with M11 if a provider is fla
 M1 → M2 → M4 is the spine: config decides where the files live, M2 defines what goes into
 the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved.
 
-## Now — M9, M11 and M16 landed; next is M9b's `[hooks]` table or M10
+## Now — M9, M10, M11 and M16 landed; next is M9b's `[hooks]` table
 
-**State:** M1, M9, M11 and M16 are done. `.env`, precedence and redaction, `[cli]`,
-`[web]` and the hook surface are all in, and every one of them drives something real; 390
+**State:** M1, M9, M10, M11 and M16 are done. `.env`, precedence and redaction, `[cli]`,
+`[web]` and the hook surface are all in, and every one of them drives something real; 410
 tests, `fmt` + `clippy -D warnings` clean. M1's only open item is `[user]`, which waits for
 the file M2 delivers.
 
@@ -65,9 +66,6 @@ Next, in this order:
    (`redact-secrets` first). It needs a settings story before it needs code. The other two
    M9b items are blocked, not skipped: `documents` / `history` in `RequestPatch` wait for
    M14's trace/cassette shape, and `repair(name, args)` waits for M13's per-run hook state.
-2. **M10 — provider options and an error taxonomy.** The one that costs a real turn: a
-   reset connection or a stream cut mid-reply fails the run today. M10 may swap forward
-   with M9b whenever a provider starts flaking.
 
 A profile-aware `setup` (writing a profile overlay instead of the main config) is the
 obvious next slice of M16, and belongs with M2's `[user]` file rather than on its own.
@@ -515,31 +513,67 @@ Left for M9b, and deliberately not faked:
 
 ## M10 — Provider options and an error taxonomy
 
-**Today:** `Error::Provider(String)` — the status, the body and the request id are formatted
-into a string and lost. `send()` retries 429 and 5xx only; a connection reset, a timeout or
-a stream cut mid-reply fails the run on the spot. Rig classifies all of transport, timeout,
-408/429/5xx and truncation as retryable, and keeps the provider's reply.
+**State: done.**
 
-**Wanted:**
+**Before this:** `Error::Provider(String)` — the status, the body and the request id were
+formatted into one string and the structure was gone. The only retry rule was an inline
+`status == 429 || status.is_server_error()`, so a connection reset or a timeout failed the
+run on the spot, and a stream that broke after the first token failed it too. `[provider]`
+could set `temperature` and a reply cap, and everything else — `top_p`, `seed`, `stop`,
+`reasoning_effort`, `parallel_tool_calls`, a real `tool_choice` — had to go through
+`extra_body` or the profile's JSON blob, where nothing validated it and nothing could
+explain a 400.
+
+**What landed:**
 
 - `Error::Provider(ProviderFailure)` with `kind()`, `is_retryable()`, `status()`, `body()`,
-  `request_id()`. Variants worth having: `Transport`, `Http { status, body }`,
-  `Unauthorized`, `InvalidRequest`, `Truncated`, `Response`. `#[non_exhaustive]`.
-- Retry policy keyed on `is_retryable()`, not on an inline status check. A stream that ends
-  before `[DONE]`/`finish_reason` is `Truncated` and gets one retry — but only if nothing was
-  streamed to the UI yet, otherwise the user sees duplicated text. Encode that rule.
-- **Typed request options** on `[provider]`: `top_p`, `seed`, `stop`, `reasoning_effort`,
-  `parallel_tool_calls`, and `tool_choice` (`auto`/`none`/`required`/named) replacing the
-  profile's boolean. Each is optional; unset means "do not send" so a backend that rejects
-  unknown fields is never given one. `[provider] extra_body` (JSON, merged last) stays as the
-  escape hatch for `chat_template_kwargs` and friends.
-- Keep `ProviderProfile` as the wire-profile layer: options are *what we want*, the profile
-  is *how this backend spells it*. `max_tokens_field` already works that way.
+  `request_id()`, `retry_after_secs()` and `hint()`. Variants `Transport`,
+  `Unauthorized`, `InvalidRequest`, `Http`, `Truncated`, `Response`, all
+  `#[non_exhaustive]`. `HttpFailure` keeps the server's body, the request id under any of
+  the four header names servers use, the `Retry-After`, and a hint.
+- **The hint is the point.** A 404 says to check `provider.base_url` and `provider.model`; a
+  400/422 whose body names a field we actually sent says which config line to drop and
+  names the model — *"`top_p` was sent for model `qwen3.8-27b` and this server refused it —
+  remove `provider.top_p` from the config, or send it under `[provider] extra_body` if this
+  backend spells it another way"*. The field is matched as a **word**, so a body that
+  mentions `stop_reason` is not blamed on `provider.stop`.
+- **The retry policy moved out of the request path** into `ProviderFailure::is_retryable()`:
+  408/429/5xx, and every `Transport` failure, because no answer at all is the definition of
+  safe to repeat. A wrong key or a refused option is never retried. A final failure says how
+  many attempts were spent.
+- **A cut stream is retried once, and only when nothing was shown.** `stream_with` counts the
+  deltas it forwarded; text already on screen would be printed twice by a retry. One retry,
+  not `max_retries`, because each attempt is a whole model call. A connection that drops
+  after the headers counts as the same failure (`Truncated`).
+- **Typed request options**: `top_p`, `seed`, `stop`, `reasoning_effort`,
+  `parallel_tool_calls`, `tool_choice` (`auto` / `none` / `required` / a bare tool name),
+  plus `extra_body` as the escape hatch. Unset means *not sent*, so a backend that rejects
+  unknown fields never sees one. `top_p` outside `0..=1` is a config error at construction.
+- Documented layering: basics → `temperature`/reply cap → typed options → profile `body` →
+  `extra_body` → per-turn `RequestPatch`.
 
-Done when: a connection reset mid-run retries and succeeds against a flaky test server; a
-500 with a body surfaces status, body and request id; an unsupported option fails with a
-message naming the option and the model rather than a 400 nobody can read; `top_p` and
-`seed` reach the wire in a recorded request test.
+**The one deviation from the brief, and why:** the profile keeps its `tool_choice` boolean
+rather than losing it to the config field. The two answer different questions — the profile
+says *does this backend understand the field* (a dialect question; `llamacpp` says no), the
+config says *what value do we want*. Unset leaves the profile's default (`auto`); an
+explicit value goes out even on a profile that would not default to it, because it is the
+operator's decision. Deleting the boolean would have made every `llamacpp` config start
+sending a field that profile exists to suppress.
+
+**Done when** (all four, each a test by name): a connection reset retries and succeeds
+against a flaky server (`a_connection_that_drops_before_answering_is_retried_and_then_succeeds`);
+a 500 surfaces status, body and request id
+(`an_http_failure_keeps_the_status_the_body_and_the_request_id`); an unsupported option fails
+naming the option and the model (`an_option_the_server_refuses_names_the_option_and_the_model`);
+`top_p` and `seed` reach the wire in a recorded request
+(`the_options_are_on_the_wire_not_just_in_the_body_builder`). Plus the rules themselves:
+`a_stream_cut_before_any_text_is_retried_once_and_can_succeed`,
+`a_stream_cut_after_text_is_not_retried`, and an unreadable reply that is not repeated.
+
+**Left for later, deliberately:** resuming a cut stream instead of repeating it (needs a
+provider that supports it — none of the local servers do); a per-model capability table so
+an unsupported option is refused *before* the request; and mapping `HttpFailure` into the
+dashboard's JSON error body rather than the rendered string it shows today.
 
 ## M11 — Per-run budget and tool concurrency
 
@@ -723,7 +757,7 @@ exactly once and is visible in the readout.
 ```sh
 cd /mnt/sandbox/projects/rust-agent
 git pull                              # repo: github.com/mmhorda/eclipse
-cargo test --workspace --offline      # 390 tests, must be green before anything else
+cargo test --workspace --offline      # 410 tests, must be green before anything else
 ./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why
 ```
 

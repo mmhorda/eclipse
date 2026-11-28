@@ -8,6 +8,26 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Added
 
+- **A provider failure you can act on.** `Error::Provider` now carries a `ProviderFailure`
+  instead of a formatted string: `kind()`, `is_retryable()`, `status()`, `body()`,
+  `request_id()`, `retry_after_secs()` and `hint()`, over `Transport`, `Unauthorized`,
+  `InvalidRequest`, `Http`, `Truncated` and `Response`. Status, the server's own body and the
+  request id (under any of the four header names servers use) are kept rather than flattened.
+  Where the answer says enough, a hint names what to change — a 400 that mentions `top_p`
+  tells you to remove `provider.top_p` and names the model it was sent to.
+- **A retry policy instead of an inline status check.** 408/429/5xx, plus every failure that
+  never got an answer (refused, reset, timeout) — a connection reset now retries and can
+  succeed where it used to kill the run. A wrong key or a rejected option is never retried.
+  A final failure says how many attempts were spent.
+- **A cut stream is retried once**, and only when nothing has been shown yet: replaying text
+  the reader has already seen is worse than failing. One retry rather than `max_retries`,
+  because each attempt is a whole model call. A connection that drops after the headers is
+  the same failure.
+- `[provider]` typed options: `top_p`, `seed`, `stop`, `reasoning_effort`,
+  `parallel_tool_calls` and `tool_choice` (`auto` / `none` / `required` / a bare tool name),
+  each sent only when set; `extra_body` stays the escape hatch for everything else. An
+  out-of-range `top_p` is a config error naming the key.
+
 - **`eclipse setup`, and a first run that does not need an editor.** A fresh install used to
   be: `config init` writes a config with `base_url = ""`, `eclipse` refuses to start, edit the
   TOML by hand, try again. `setup` now asks for the model server URL, the API key, the model

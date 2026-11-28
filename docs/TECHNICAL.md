@@ -57,7 +57,7 @@ checked in CI), licence `Apache-2.0`.
 | `runtime` | `Agent`: the model ⇄ tool loop, persistence as it goes, the in-process session mutex plus the cross-process `flock`, cancellation check points, events (`AgentEvent`), memory status (`MemoryStatus`). |
 | `cancel` | `Cancel`: a cloneable cancellation token (`AtomicBool` + `Notify`) with `cancel`, `is_cancelled` and an awaitable `cancelled`. |
 | `plugins` | `load` / `Plugins`: discover and parse `plugin.toml` manifests, build `CommandTool`s and `Hook`s, collect `ProviderProfile`s and prompt fragments. `Hooks::before` / `Hooks::after` run the hook processes. Nothing here links to plugin code. |
-| `provider` | `ChatProvider` trait (`chat`, `chat_stream`; the default `chat_stream` just calls `chat`) and `OpenAiProvider` (`reqwest`): request building, retry/backoff, SSE streaming. |
+| `provider` | `ChatProvider` trait (`chat`, `chat_stream`; the default `chat_stream` just calls `chat`) and `OpenAiProvider` (`reqwest`): request building and typed `RequestOptions`, wire profiles, the retry policy, SSE streaming and the one-retry rule for a cut stream. |
 | `stream` | Pure, I/O-free streaming helpers: `SseParser` (bytes → SSE events) and `StreamAccumulator` (chunks → a complete `Message`). |
 | `tools` | `Tool` and `Approver` traits, `ToolRegistry` (policy gating, dispatch, output cap), `ReadFile`, `WriteFile`, `Shell`, `Fetch`, workspace confinement. |
 | `netguard` | SSRF classification: which hosts and IP addresses `fetch` may contact; DNS resolution with a timeout. |
@@ -65,7 +65,7 @@ checked in CI), licence `Apache-2.0`.
 | `context` | Token estimation, trimming plan, trim/summary notes, the summarisation request and its input caps. |
 | `session` | `SessionStore`: JSONL transcripts, title/memory/lock sidecars, the `SessionLock` guard, listing, delete, export, retention/prune/auto-prune, crash repair. |
 | `token` | `random_hex` / `generate` (OS CSPRNG via `getrandom`) and `constant_time_eq`; used for the dashboard token, login ids and approval ids. |
-| `error` | The single `Error` enum (`Config`, `Io`, `Parse`, `Provider`, `Session`, `MaxIterations`, `Cancelled`) and `Result` alias (`thiserror`). |
+| `error` | The single `Error` enum (`Config`, `Io`, `Parse`, `Provider`, `Session`, `MaxIterations`, `Cancelled`, `Stopped`) and `Result` alias (`thiserror`), plus the provider failure taxonomy: `ProviderFailure`, its `kind()` / `is_retryable()` / `status()` / `body()` / `request_id()` and `HttpFailure` with the body, request id, `Retry-After` and a hint worth acting on. |
 
 ### `eclipse-cli` modules
 
@@ -289,24 +289,73 @@ Defaults: `provider.timeout_secs = 120`, `stream = true`, `max_retries = 3`,
 
 `OpenAiProvider` posts to the chat-completions endpoint with `reqwest` (rustls). The
 request carries `model`, `messages`, `temperature` (only if set), `stream: true` when
-streaming, and `tools` plus `tool_choice: "auto"` only when at least one tool is
-advertised. A bearer header is sent only if an API key is set. The client timeout is
-`provider.timeout_secs` for the **whole request, including a streamed body**.
+streaming, and `tools` plus `tool_choice` when at least one tool is advertised. A bearer
+header is sent only if an API key is set. The client timeout is `provider.timeout_secs`
+for the **whole request, including a streamed body**.
 
-**Retry/backoff** (inside the request-sending step):
+**Request options.** `[provider]` exposes `top_p`, `seed`, `stop`, `reasoning_effort`,
+`parallel_tool_calls` and `tool_choice` as typed fields, and `extra_body` (JSON) as the
+escape hatch. Each typed field is `Option` and an unset one is **not sent at all**, so a
+backend that rejects unknown fields is never handed one. They are laid down in this order,
+later winning:
 
-- Retried: HTTP **429** and **5xx** only.
-- Not retried: other 4xx statuses, and network/transport errors (connect failure,
-  timeout): they fail at once.
+1. the basics — `model`, `messages`, `tools`;
+2. `temperature` and the reply cap (under the profile's `max_tokens_field`);
+3. the typed options;
+4. the wire profile's `body` (a dialect's explicit fields outrank our defaults);
+5. `extra_body` (the standing escape hatch — `chat_template_kwargs` and friends);
+6. a per-turn `RequestPatch` from a hook, because a decision made for this turn is more
+   specific than a standing one.
+
+`tool_choice` is split across the two layers on purpose: the profile's boolean answers *does
+this backend understand the field* (a dialect question, and `llamacpp` says no), while
+`provider.tool_choice` answers *what value do we want*. Unset leaves the profile's own
+default (`auto`); an explicit value — including a bare tool name — is the operator's
+decision and is sent even on a profile that would not default to it. `top_p` outside
+`0..=1` is refused at construction as a config error, which beats the same 400 from every
+backend in turn, each explaining it differently.
+
+**Failures.** `Error::Provider` carries a `ProviderFailure`, not a formatted string, so two
+callers can ask questions: the retry loop wants `is_retryable()`, and the operator wants
+`status()`, `body()` and `request_id()`.
+
+| Variant | When | Retryable |
+|---|---|---|
+| `Transport { url, message }` | no answer at all: refused, reset, TLS, timeout | yes |
+| `Unauthorized(HttpFailure)` | 401 / 403 | no |
+| `InvalidRequest(HttpFailure)` | 400 / 404 / 405 / 422 | no |
+| `Http(HttpFailure)` | any other non-2xx | 408, 429, 5xx only |
+| `Truncated { message, streamed_chars }` | the reply broke off before the model finished | once, and only if nothing was shown |
+| `Response { message, body }` | a 2xx we cannot read | no |
+
+`HttpFailure` keeps `status`, the server's `body` (clipped to 600 characters),
+`request_id` (`x-request-id`, `request-id`, `x-amzn-requestid` or `cf-ray`),
+`retry_after_secs`, and an optional `hint`. The hint is what turns *"HTTP 400: unknown
+field"* into something a person can act on: a 404 says to check `provider.base_url` and
+`provider.model`, and a 400/422 whose body names a field we actually sent says which
+config line to remove (`provider.top_p`) and names the model. The field is matched as a
+**word**, so a body mentioning `stop_reason` does not get blamed on `provider.stop`. A
+hint only ever adds advice; the status and the server's own words are always reported.
+
+**Retry policy** lives in one place (`ProviderFailure::is_retryable`), not in an inline
+status check:
+
+- Retried: HTTP **408/429/5xx**, and every `Transport` failure — no answer at all is the
+  definition of safe to repeat.
+- Not retried: a wrong key, a rejected option, a reply we could not parse. They fail the
+  same way every time, and retrying them only wastes the operator's morning.
 - Wait before retry *n*: `retry_base_delay_ms × 2^(n-1)` (2 s, 4 s, 8 s by default), up
   to `max_retries` retries. A `Retry-After` header in **seconds** replaces the computed
   wait; the HTTP-date form is ignored. A `Retry-After` above 30 s ends retrying
-  immediately.
-- A final failure reports `... (gave up after N attempt(s))`. Error body snippets are
-  limited to 300 characters.
-- Because retry happens at the HTTP-status stage, it only ever applies *before* a
-  response body starts being consumed. A stream that breaks mid-way is returned as an
-  error and **not resumed or replayed**.
+  immediately rather than stalling the agent.
+- A final failure says how many attempts were spent (`4 attempts, with backoff`), so "it
+  failed" never hides "it retried four times".
+- A stream that breaks **after** it started is retried exactly **once**, and only when
+  nothing has been handed to the reader: `stream_with` counts the deltas it forwarded, and
+  a retry with text already on screen would print the beginning of the answer twice. One
+  retry rather than `max_retries`, because each attempt is a whole model call. A connection
+  that drops after the headers is the same failure — a reply that did not finish
+  (`Truncated`), whether it broke before or after the first byte arrived.
 
 **SSE streaming** (`stream` module):
 
@@ -892,8 +941,9 @@ Other honest limits found while documenting:
 - No login rate limiting or lockout; logins are in-memory only.
 - Per-session memory only; no long-term/cross-session memory. Token budgeting is a
   chars/4 heuristic.
-- Provider retry is HTTP-status-only (429/5xx); network errors and interrupted streams
-  are not retried or resumed.
+- A cut stream is retried once and only before any text is shown, and a retried stream
+  starts from the beginning: there is no resume, so a long reply that breaks after the
+  first token fails rather than continuing. Nothing is replayed to the reader.
 - `write_file` has no content-size cap; `confine` has a TOCTOU window.
 - A plugin tool or hook runs with the user's privileges and no sandbox; its own `policy`
   field may say `allow`, which is a decision the manifest makes, not the config.
@@ -935,8 +985,9 @@ actually exercise:
 | Config | `eclipse-core/src/config.rs` (31) | defaults (including `lock_wait_secs = 30`), TOML parse, unknown-policy rejection, env overrides and `api_key_env` precedence, XDG/`HOME` path derivation, explicit-vs-default missing file, starter config parses and matches defaults, refuses to overwrite, `auto_prune` default, `~` expansion, redaction of `api_key` and `web.auth_token` (the starter token itself is checked by the CLI integration tests); profile overlay merge, profile name validation, the environment/argument precedence, the default profile keeping the plain state dir, and plugin directory order; plus the in-place editor `setup` uses: filling a blank line, un-commenting a template key, not reaching into another section with the same key name, appending a missing section, and `0600` on the files it writes |
 | Session store | `session.rs` (35) | message round trip (content, tool calls, tool call ids), dense `seq` ordering, persistence across handles, listing order/preview/title, corrupt row naming its `seq`, export (JSON shape, Markdown turns/calls/results/title), id and title validation, prune candidates (age/count/fallback), `auto_prune` outcomes incl. the 10 boundary and the protected session, memory round trip and validation and corruption, per-session scoping, `0600` database, lock exclusion (second holder refused, holder pid named, released on drop, per-session), the wait deadline, legacy import (once, idempotent, files kept, truncated tail dropped, mid-file corruption refused, sidecars imported verbatim, deleted sessions staying deleted), and search (text, tool arguments, hostile query syntax, hit position) |
 | Tools | `tools.rs` (22), `netguard.rs` (5), `html.rs` (5) | dispatch/policy (deny, ask, unknown, bad JSON), confinement (`..`, absolute, symlink, dangling symlink), `read_file` bounds, shell output cap, timeout, grandchild kill, SIGKILL escalation, allowlist; fetch scheme checks, SSRF rejection, no-redirect, HTML conversion, raw, non-HTML; pure IP classification; HTML-to-text |
+| Errors | `error.rs` (4) | the retry policy's status set, every variant answering `kind`/`is_retryable`/`status`/`body`/`request_id`, and the rendering worth quoting (status, body, request id, hint) |
 | Streaming | `stream.rs` (7) | SSE parser edge cases, accumulator (tool-call assembly, usage-only chunks, errors) |
-| Provider | `provider.rs` (26) | local mock HTTP and SSE servers: bearer header, error mapping, incremental delivery (gated by a `Notify`), tool-call assembly, cut stream, JSON fallback, retry/backoff/`Retry-After`, no retry on 4xx or network error; wire profiles (openai vs llamacpp, plugin override, tools disabled, reply-cap field name, unknown profile) |
+| Provider | `provider.rs` (41) | local mock HTTP and SSE servers: bearer header, error mapping, incremental delivery (gated by a `Notify`), tool-call assembly, cut stream, JSON fallback, retry/backoff/`Retry-After`; the failure taxonomy (status/body/request id kept, unauthorized and invalid-request classified, a dropped connection retried and then succeeding, a dead server giving up with the attempt count, an unreadable reply not retried, the option-naming hint, word-boundary field matching); the typed options (absent until set, on the wire when set, an out-of-range `top_p`, `tool_choice` overriding the profile, `extra_body` and a patch winning over it); and a cut stream retried once only when nothing was shown |
 | Context | `context.rs` (12) | token estimate, trimming plan (oldest whole turns, latest turn and tool-call pairing kept, tool specs counted), summary request building and caps, summary cleaning (the exact note wording is asserted in the runtime tests) |
 | Usage | `usage.rs` (8) | the OpenAI shape, cached-token details, llama.cpp `timings` with `prompt_n + cache_n`, `usage` winning over `timings`, a silent server, decode speed falling back to wall time, totals and cache ratio, garbage fields |
 | Runtime | `runtime.rs` (46) | scripted provider: tool loop, policy gating, trimming, summarisation (one request per run, failure fallback), memory reuse/save/invalid/corrupt/save-failed/per-session, per-session serialisation, dangling-call repair, max iterations, invalid id; cancellation: mid-request stop with the prompt kept and no reply written, an already-cancelled token writing nothing, and a cancelled tool call repaired on the next run; plugins: a plugin tool running through the loop, a guard refusing `shell` from a manifest, a guard pre-empting the approval prompt, prompt fragments appended, and `from_config_with_env` loading only enabled plugins while reporting a broken one; a run reporting one `TurnStats` per request with the measured prompt size, budget, and time-to-first-delta; the loop knobs: a per-run budget below the agent's (and the error naming it), a budget of 0 read as 1 turn, an agent gate of 0 read as 1, `[agent]`/`[tools]` values reaching the agent from the config, three 250 ms calls finishing in about one call's time at gate 3, results committed in the model's order when completion order is the reverse, approvals never overlapping, a cancelled concurrent turn writing no partial results (and both dangling calls repaired next run), and a one-call turn still emitting call-then-result |

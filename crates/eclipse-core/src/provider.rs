@@ -1,7 +1,8 @@
 //! OpenAI-compatible chat-completions client. The endpoint and key come only from config.
 
 use crate::config::ProviderConfig;
-use crate::error::{Error, Result};
+use crate::error::{Error, HttpFailure, ProviderFailure, Result};
+use crate::hooks::ToolChoice;
 use crate::message::{Message, Role};
 use crate::stream::{DeltaFn, SseParser, StreamAccumulator};
 use crate::tools::ToolSpec;
@@ -42,7 +43,7 @@ pub trait ChatProvider: Send + Sync {
         patch: &crate::hooks::RequestPatch,
     ) -> Result<Message> {
         if !patch.is_empty() {
-            return Err(Error::Provider(format!(
+            return Err(Error::provider(format!(
                 "this provider cannot apply a request patch ({} set); use an \
                  OpenAI-compatible provider, or a hook that only observes",
                 patch.describe()
@@ -58,6 +59,51 @@ pub trait ChatProvider: Send + Sync {
     }
 }
 
+/// The optional knobs `[provider]` exposes: *what we want* sent. The wire profile is the
+/// other half — *how this backend spells it*, and whether it understands the field at all.
+///
+/// Every field is optional and an unset one is never sent, so a backend that rejects unknown
+/// fields is never handed one it did not ask for. `[provider] extra_body` is the escape hatch
+/// for the rest.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RequestOptions {
+    pub top_p: Option<f64>,
+    pub seed: Option<i64>,
+    pub stop: Option<Vec<String>>,
+    pub reasoning_effort: Option<String>,
+    pub parallel_tool_calls: Option<bool>,
+    pub tool_choice: Option<ToolChoice>,
+    /// Merged into the body after every standing field and before a per-turn patch.
+    pub extra_body: Value,
+}
+
+impl RequestOptions {
+    /// The keys this set of options will actually put on the wire. Used to explain a 400 that
+    /// names one of them instead of leaving the operator with the server's sentence alone.
+    fn applied_keys(&self) -> Vec<&'static str> {
+        let mut keys = Vec::new();
+        if self.top_p.is_some() {
+            keys.push("top_p");
+        }
+        if self.seed.is_some() {
+            keys.push("seed");
+        }
+        if self.stop.is_some() {
+            keys.push("stop");
+        }
+        if self.reasoning_effort.is_some() {
+            keys.push("reasoning_effort");
+        }
+        if self.parallel_tool_calls.is_some() {
+            keys.push("parallel_tool_calls");
+        }
+        if self.tool_choice.is_some() {
+            keys.push("tool_choice");
+        }
+        keys
+    }
+}
+
 pub struct OpenAiProvider {
     client: reqwest::Client,
     url: String,
@@ -65,6 +111,7 @@ pub struct OpenAiProvider {
     model: String,
     temperature: Option<f64>,
     max_tokens: Option<u32>,
+    options: RequestOptions,
     profile: ProviderProfile,
     stream: bool,
     max_retries: u32,
@@ -144,14 +191,96 @@ impl ProviderProfile {
 /// treated as a final failure rather than stalling the agent.
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(30);
 
-/// Only rate limiting and server-side failures are worth repeating.
-fn is_retryable(status: reqwest::StatusCode) -> bool {
-    status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
-}
-
 /// Wait before retry number `retry` (1-based): base, 2x base, 4x base, ...
 fn backoff_delay(base: Duration, retry: u32) -> Duration {
     base.saturating_mul(1u32 << (retry - 1).min(16))
+}
+
+/// The id to quote at support, under any of the names servers use for it.
+fn request_id(headers: &reqwest::header::HeaderMap) -> Option<String> {
+    ["x-request-id", "request-id", "x-amzn-requestid", "cf-ray"]
+        .iter()
+        .find_map(|name| {
+            let value = headers.get(*name)?.to_str().ok()?.trim();
+            (!value.is_empty()).then(|| value.to_string())
+        })
+}
+
+/// Does `haystack` name `field` as a word? Guards short keys like `stop` against matching
+/// the middle of `stop_reason` or of prose.
+fn mentions_field(haystack: &str, field: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    haystack.match_indices(field).any(|(i, _)| {
+        let before_ok = i == 0 || !is_word_byte(bytes[i - 1]);
+        let after = i + field.len();
+        let after_ok = after >= bytes.len() || !is_word_byte(bytes[after]);
+        before_ok && after_ok
+    })
+}
+
+fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Why a request got no answer, in words an operator can act on. The deepest cause is the
+/// useful part: reqwest's own message is `error sending request for url (<url>)`, and the
+/// url is already in the failure.
+fn describe_transport(e: &reqwest::Error) -> String {
+    let detail = deepest_cause(e);
+    if e.is_timeout() {
+        return format!("the request timed out: {detail}");
+    }
+    if e.is_connect() {
+        return format!("the connection could not be established: {detail} — is the server up?");
+    }
+    if e.is_body() || e.is_decode() {
+        return format!("the connection broke while sending or decoding: {detail}");
+    }
+    detail
+}
+
+fn deepest_cause(e: &dyn std::error::Error) -> String {
+    let mut source = e.source();
+    let mut text = e.to_string();
+    while let Some(inner) = source {
+        text = inner.to_string();
+        source = inner.source();
+    }
+    text
+}
+
+/// Say how many attempts were spent, so "it failed" never hides "it retried four times".
+fn with_attempts(failure: ProviderFailure, attempts: u32) -> ProviderFailure {
+    if attempts <= 1 {
+        return failure;
+    }
+    let note = format!("{attempts} attempts, with backoff");
+    match failure {
+        ProviderFailure::Transport { url, message } => ProviderFailure::Transport {
+            url,
+            message: format!("{message} ({note})"),
+        },
+        ProviderFailure::Unauthorized(mut h) => {
+            h.hint = Some(join_hint(h.hint.take(), &note));
+            ProviderFailure::Unauthorized(h)
+        }
+        ProviderFailure::InvalidRequest(mut h) => {
+            h.hint = Some(join_hint(h.hint.take(), &note));
+            ProviderFailure::InvalidRequest(h)
+        }
+        ProviderFailure::Http(mut h) => {
+            h.hint = Some(join_hint(h.hint.take(), &note));
+            ProviderFailure::Http(h)
+        }
+        other => other,
+    }
+}
+
+fn join_hint(hint: Option<String>, note: &str) -> String {
+    match hint {
+        Some(h) => format!("{h}; {note}"),
+        None => note.to_string(),
+    }
 }
 
 /// A `Retry-After` given in seconds (the HTTP-date form is ignored).
@@ -190,9 +319,40 @@ impl OpenAiProvider {
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(cfg.timeout_secs))
             .build()
-            .map_err(|e| Error::Provider(e.to_string()))?;
+            .map_err(|e| Error::provider(format!("could not build an HTTP client: {e}")))?;
         let profile =
             ProviderProfile::resolve(cfg.profile.as_deref().unwrap_or("openai"), from_plugins)?;
+        let options = RequestOptions {
+            top_p: cfg.top_p,
+            seed: cfg.seed,
+            stop: cfg
+                .stop
+                .as_ref()
+                .map(|s| {
+                    s.iter()
+                        .filter(|one| !one.is_empty())
+                        .cloned()
+                        .collect::<Vec<_>>()
+                })
+                .filter(|s: &Vec<String>| !s.is_empty()),
+            reasoning_effort: cfg
+                .reasoning_effort
+                .clone()
+                .map(|r| r.trim().to_string())
+                .filter(|r| !r.is_empty()),
+            parallel_tool_calls: cfg.parallel_tool_calls,
+            tool_choice: cfg.tool_choice.clone(),
+            extra_body: cfg.extra_body.clone().unwrap_or(serde_json::Value::Null),
+        };
+        // A range check here beats a 400 from every backend in turn, each explaining it
+        // differently.
+        if let Some(top_p) = options.top_p {
+            if !(0.0..=1.0).contains(&top_p) {
+                return Err(Error::Config(format!(
+                    "provider.top_p must be between 0 and 1, got {top_p}"
+                )));
+            }
+        }
         Ok(Self {
             client,
             url: format!("{base}/chat/completions"),
@@ -200,6 +360,7 @@ impl OpenAiProvider {
             model: cfg.model.clone(),
             temperature: cfg.temperature,
             max_tokens: cfg.max_tokens,
+            options,
             profile,
             stream: cfg.stream,
             max_retries: cfg.max_retries,
@@ -229,8 +390,14 @@ impl OpenAiProvider {
         let mut body = json!({"model": self.model, "messages": messages});
         if self.profile.supports_tools && !tools.is_empty() {
             body["tools"] = json!(tools);
-            if self.profile.tool_choice {
-                body["tool_choice"] = json!("auto");
+            // The profile says whether this backend understands the field; the config says
+            // what value we want. Left unset, the profile's own default applies (`auto` for
+            // the profiles that have it), which is what the agent wants: call a tool when one
+            // is worth calling.
+            match &self.options.tool_choice {
+                Some(choice) => body["tool_choice"] = choice.to_json(),
+                None if self.profile.tool_choice => body["tool_choice"] = json!("auto"),
+                None => {}
             }
         }
         if let Some(t) = self.temperature {
@@ -239,8 +406,30 @@ impl OpenAiProvider {
         if let (Some(max), Some(field)) = (self.max_tokens, &self.profile.max_tokens_field) {
             body[field] = json!(max);
         }
-        // Last, so a profile's explicit fields win over the defaults above.
+        // The optional knobs, each only when asked for.
+        if let Some(p) = self.options.top_p {
+            body["top_p"] = json!(p);
+        }
+        if let Some(seed) = self.options.seed {
+            body["seed"] = json!(seed);
+        }
+        if let Some(stop) = &self.options.stop {
+            body["stop"] = json!(stop);
+        }
+        if let Some(effort) = &self.options.reasoning_effort {
+            body["reasoning_effort"] = json!(effort);
+        }
+        if let Some(parallel) = self.options.parallel_tool_calls {
+            body["parallel_tool_calls"] = json!(parallel);
+        }
+        // Then the profile, so a dialect's explicit fields win over the defaults above.
         merge_json(&mut body, self.profile.body.clone());
+        // ...then the escape hatch, which exists precisely for what the profile does not
+        // model. A per-turn patch still lands after it: a decision made for this turn is more
+        // specific than a standing one.
+        if !self.options.extra_body.is_null() {
+            merge_json(&mut body, self.options.extra_body.clone());
+        }
         // After the profile: a per-turn patch is the more specific decision.
         if let Some(t) = patch.temperature {
             body["temperature"] = json!(t);
@@ -282,11 +471,18 @@ fn merge_json(base: &mut Value, over: Value) {
 
 /// Extract the first choice's message from a chat-completions response body.
 pub fn parse_response(body: &Value) -> Result<Message> {
-    let msg = body
-        .pointer("/choices/0/message")
-        .ok_or_else(|| Error::Provider(format!("response has no choices: {}", clip(body))))?;
-    let mut m: Message = serde_json::from_value(msg.clone())
-        .map_err(|e| Error::Provider(format!("malformed message: {e}")))?;
+    let msg = body.pointer("/choices/0/message").ok_or_else(|| {
+        Error::Provider(ProviderFailure::Response {
+            message: "the reply has no choices".into(),
+            body: Some(clip(body)),
+        })
+    })?;
+    let mut m: Message = serde_json::from_value(msg.clone()).map_err(|e| {
+        Error::Provider(ProviderFailure::Response {
+            message: format!("the message is not one we can read: {e}"),
+            body: Some(clip(msg)),
+        })
+    })?;
     m.role = Role::Assistant;
     for (i, call) in m.tool_calls.iter_mut().enumerate() {
         if call.id.is_empty() {
@@ -305,11 +501,18 @@ fn clip(v: &Value) -> String {
 }
 
 impl OpenAiProvider {
-    /// POST the request. HTTP 429 and 5xx are retried up to `max_retries` times with
-    /// exponential backoff (a `Retry-After` in seconds replaces the computed wait, capped
-    /// at 30 s; a longer one ends the retries). Any other non-2xx status and any network
-    /// error fails immediately. The error says how many attempts were made. Only the
-    /// request is retried: a stream that breaks after it started is not resumed.
+    /// POST the request, retrying while the failure is one the taxonomy calls retryable —
+    /// which is `408`/`429`/`5xx` and anything that never got an answer (a refused, reset or
+    /// timed-out connection), because those are the server's own transient trouble rather
+    /// than a mistake in what we asked for.
+    ///
+    /// Waits `retry_base_delay_ms`, then double, then double again, unless the server sent a
+    /// `Retry-After` (in seconds, honoured up to 30 s; a longer one ends the retries rather
+    /// than stalling the agent). The error reports how many attempts were spent.
+    ///
+    /// Only the *request* is retried here. A stream that breaks after it started is dealt
+    /// with in [`OpenAiProvider::stream_with`], which knows whether the reader has already
+    /// been shown text.
     async fn send(&self, body: &Value) -> Result<reqwest::Response> {
         let mut retries = 0u32;
         loop {
@@ -317,34 +520,98 @@ impl OpenAiProvider {
             if let Some(k) = &self.api_key {
                 req = req.bearer_auth(k);
             }
-            let resp = req.send().await.map_err(|e| {
-                let earlier = if retries > 0 {
-                    format!(" (after {retries} retried HTTP failure(s))")
-                } else {
-                    String::new()
-                };
-                Error::Provider(format!("request to {} failed: {e}{earlier}", self.url))
-            })?;
-            let status = resp.status();
-            if status.is_success() {
-                return Ok(resp);
-            }
-            let wait = retry_after(resp.headers());
-            let text = resp.text().await.unwrap_or_default();
-            let snippet: String = text.chars().take(300).collect();
-            let mut msg = format!("HTTP {status}: {snippet}");
-            if is_retryable(status) && self.max_retries > 0 {
-                if retries < self.max_retries && wait.map_or(true, |w| w <= MAX_RETRY_AFTER) {
+            let failure = match req.send().await {
+                Ok(resp) if resp.status().is_success() => return Ok(resp),
+                Ok(resp) => self.classify_http(resp, body).await,
+                Err(e) => ProviderFailure::Transport {
+                    url: self.url.clone(),
+                    message: describe_transport(&e),
+                },
+            };
+            match self.wait_before_retry(retries, &failure) {
+                Some(delay) => {
                     retries += 1;
-                    let delay =
-                        wait.unwrap_or_else(|| backoff_delay(self.retry_base_delay, retries));
                     tokio::time::sleep(delay).await;
-                    continue;
                 }
-                msg.push_str(&format!(" (gave up after {} attempt(s))", retries + 1));
+                None => return Err(Error::Provider(with_attempts(failure, retries + 1))),
             }
-            return Err(Error::Provider(msg));
         }
+    }
+
+    /// How long to wait before repeating a failed attempt, or `None` to stop trying.
+    fn wait_before_retry(&self, retries: u32, failure: &ProviderFailure) -> Option<Duration> {
+        if !failure.is_retryable() || self.max_retries == 0 || retries >= self.max_retries {
+            return None;
+        }
+        match failure.retry_after_secs().map(Duration::from_secs) {
+            Some(asked) if asked > MAX_RETRY_AFTER => None,
+            Some(asked) => Some(asked),
+            None => Some(backoff_delay(self.retry_base_delay, retries + 1)),
+        }
+    }
+
+    /// Turn a non-2xx answer into the failure that describes it, keeping what the server
+    /// said. `sent` is the body we asked with, so a 400 naming a field we set can say which
+    /// config line to look at instead of quoting the server and stopping there.
+    async fn classify_http(&self, resp: reqwest::Response, sent: &Value) -> ProviderFailure {
+        let status = resp.status().as_u16();
+        let request_id = request_id(resp.headers());
+        let retry_after_secs = retry_after(resp.headers()).map(|d| d.as_secs());
+        // The body must be read before the response is dropped; a body we cannot read is not
+        // worth a different failure than a body that is empty.
+        let text = resp.text().await.unwrap_or_default();
+        let mut failure = HttpFailure {
+            status,
+            body: text.chars().take(600).collect(),
+            request_id,
+            retry_after_secs,
+            hint: None,
+        };
+        failure.hint = self.explain(status, &failure.body, sent);
+        match status {
+            401 | 403 => ProviderFailure::Unauthorized(failure),
+            400 | 404 | 405 | 422 => ProviderFailure::InvalidRequest(failure),
+            _ => ProviderFailure::Http(failure),
+        }
+    }
+
+    /// What to change, when the answer says enough to tell. Only ever adds advice: the
+    /// status and the server's own words are always reported as they came.
+    fn explain(&self, status: u16, body: &str, sent: &Value) -> Option<String> {
+        if status == 404 {
+            return Some(format!(
+                "check provider.base_url and provider.model: `{}` may not be served at this URL",
+                self.model
+            ));
+        }
+        if !matches!(status, 400 | 422) {
+            return None;
+        }
+        let lower = body.to_ascii_lowercase();
+        // A field we sent, named by the server. Longer names first so `top_p` is not matched
+        // by a stray `p`, and a bare `stop` only counts as a word.
+        let mut candidates: Vec<String> = self
+            .options
+            .applied_keys()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        if let Some(field) = &self.profile.max_tokens_field {
+            if sent.get(field.as_str()).is_some() {
+                candidates.push(field.clone());
+            }
+        }
+        candidates.sort_by_key(|k| std::cmp::Reverse(k.len()));
+        let named = candidates
+            .iter()
+            .find(|key| mentions_field(&lower, key))
+            .cloned()?;
+        Some(format!(
+            "`{named}` was sent for model `{}` and this server refused it — remove provider.{named} \
+             from the config, or send it under `[provider] extra_body` if this backend spells it \
+             another way",
+            self.model
+        ))
     }
 
     /// Read a reply body and what the server said it cost.
@@ -352,12 +619,18 @@ impl OpenAiProvider {
         resp: reqwest::Response,
         started_ms: u64,
     ) -> Result<(Message, TurnUsage)> {
-        let text = resp
-            .text()
-            .await
-            .map_err(|e| Error::Provider(format!("reading response failed: {e}")))?;
-        let body: Value = serde_json::from_str(&text)
-            .map_err(|e| Error::Provider(format!("response is not JSON: {e}")))?;
+        let text = resp.text().await.map_err(|e| {
+            Error::Provider(ProviderFailure::Transport {
+                url: "the reply body".into(),
+                message: format!("the connection dropped while reading it: {e}"),
+            })
+        })?;
+        let body: Value = serde_json::from_str(&text).map_err(|e| {
+            Error::Provider(ProviderFailure::Response {
+                message: format!("the reply is not JSON: {e}"),
+                body: Some(text.chars().take(600).collect()),
+            })
+        })?;
         let msg = parse_response(&body)?;
         Ok((msg, TurnUsage::from_body(&body, started_ms)))
     }
@@ -427,6 +700,11 @@ impl ChatProvider for OpenAiProvider {
 
 impl OpenAiProvider {
     /// The streaming turn with a patch applied, shared by both trait methods.
+    ///
+    /// A reply that breaks off before the model finished is retried exactly once, and only
+    /// when nothing has reached the reader yet: repeating a request whose text is already on
+    /// screen would print the beginning of the answer twice, which is worse than failing.
+    /// One retry rather than `max_retries`, because each attempt is a whole model call.
     async fn stream_with(
         &self,
         messages: &[Message],
@@ -439,7 +717,41 @@ impl OpenAiProvider {
         if self.profile.stream_usage {
             body["stream_options"] = json!({"include_usage": true});
         }
-        let mut resp = self.send(&body).await?;
+        // Atomic rather than a Cell: `on_delta` is Send + Sync, so the counter has to be too.
+        let shown = std::sync::atomic::AtomicUsize::new(0);
+        let counting = |text: &str| {
+            shown.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            on_delta(text);
+        };
+        let mut attempts = 0u32;
+        loop {
+            match self.stream_once(&body, &counting).await {
+                Ok((msg, usage)) => {
+                    self.note_usage(usage);
+                    return Ok(msg);
+                }
+                Err(e) => {
+                    let retry = attempts == 0
+                        && self.max_retries > 0
+                        && shown.load(std::sync::atomic::Ordering::Relaxed) == 0
+                        && e.provider_failure().is_some_and(|f| f.is_retryable());
+                    if !retry {
+                        return Err(e);
+                    }
+                    attempts += 1;
+                }
+            }
+        }
+    }
+
+    /// One streaming attempt: send, read the events, fold them into a message. No retries
+    /// here — the caller owns the decision to repeat a whole turn.
+    async fn stream_once(
+        &self,
+        body: &Value,
+        on_delta: DeltaFn<'_>,
+    ) -> Result<(Message, TurnUsage)> {
+        let mut resp = self.send(body).await?;
         let is_sse = resp
             .headers()
             .get(reqwest::header::CONTENT_TYPE)
@@ -448,18 +760,31 @@ impl OpenAiProvider {
         let started = std::time::Instant::now();
         if !is_sse {
             // The server ignored `stream: true` and sent an ordinary reply.
-            let (msg, usage) =
-                Self::read_json_reply_timed(resp, started.elapsed().as_millis() as u64).await?;
-            self.record_usage(usage);
-            return Ok(msg);
+            return Self::read_json_reply_timed(resp, started.elapsed().as_millis() as u64).await;
         }
         let mut parser = SseParser::default();
         let mut acc = StreamAccumulator::default();
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| Error::Provider(format!("reading stream failed: {e}")))?
-        {
+        let mut received = 0usize;
+        loop {
+            let chunk = match resp.chunk().await {
+                Ok(Some(chunk)) => chunk,
+                Ok(None) => break,
+                Err(e) => {
+                    // A connection that drops after the headers is a reply we were reading and
+                    // did not finish — the same thing as a stream that stops early, and
+                    // retryable on the same terms.
+                    let message = if received == 0 {
+                        format!("the connection dropped before the reply arrived: {e}")
+                    } else {
+                        format!("the connection dropped mid-reply: {e}")
+                    };
+                    return Err(Error::Provider(ProviderFailure::Truncated {
+                        message,
+                        streamed_chars: received,
+                    }));
+                }
+            };
+            received += chunk.len();
             for event in parser.push(&chunk) {
                 acc.push_event(&event, on_delta)?;
             }
@@ -469,18 +794,23 @@ impl OpenAiProvider {
         }
         let usage_body = acc.usage_body();
         let msg = acc.finish()?;
-        let usage = TurnUsage::from_body(&usage_body, started.elapsed().as_millis() as u64);
-        // Only remember it when the server actually said something: the status line shows
-        // `--` rather than a zero it would read as "this turn was free".
-        if !usage.is_empty() {
-            self.record_usage(usage);
-        } else {
+        Ok((
+            msg,
+            TurnUsage::from_body(&usage_body, started.elapsed().as_millis() as u64),
+        ))
+    }
+
+    /// Only remember usage when the server actually said something: the status line shows
+    /// `--` rather than a zero it would read as "this turn was free".
+    fn note_usage(&self, usage: TurnUsage) {
+        if usage.is_empty() {
             self.record_usage(TurnUsage {
                 latency_ms: usage.latency_ms,
                 ..Default::default()
             });
+        } else {
+            self.record_usage(usage);
         }
-        Ok(msg)
     }
 }
 
@@ -499,23 +829,42 @@ pub async fn list_models(
     let client = reqwest::Client::builder()
         .timeout(timeout)
         .build()
-        .map_err(|e| Error::Provider(e.to_string()))?;
+        .map_err(|e| Error::provider(format!("could not build an HTTP client: {e}")))?;
     let mut req = client.get(&url);
     if let Some(key) = api_key {
         req = req.bearer_auth(key);
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| Error::Provider(format!("{url}: {e}")))?;
+    let resp = req.send().await.map_err(|e| {
+        Error::Provider(ProviderFailure::Transport {
+            url: url.clone(),
+            message: describe_transport(&e),
+        })
+    })?;
     let status = resp.status();
+    let request_id = request_id(resp.headers());
+    let text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
-        return Err(Error::Provider(format!("{url}: HTTP {status}")));
+        let failure = HttpFailure {
+            status: status.as_u16(),
+            body: text.chars().take(300).collect(),
+            request_id,
+            retry_after_secs: None,
+            hint: None,
+        };
+        return Err(Error::Provider(
+            if status.as_u16() == 401 || status.as_u16() == 403 {
+                ProviderFailure::Unauthorized(failure)
+            } else {
+                ProviderFailure::Http(failure)
+            },
+        ));
     }
-    let body: serde_json::Value = resp
-        .json()
-        .await
-        .map_err(|e| Error::Provider(format!("{url}: {e}")))?;
+    let body: serde_json::Value = serde_json::from_str(&text).map_err(|e| {
+        Error::Provider(ProviderFailure::Response {
+            message: format!("{url} did not answer with JSON: {e}"),
+            body: Some(text.chars().take(300).collect()),
+        })
+    })?;
     let mut out: Vec<String> = body
         .get("data")
         .and_then(serde_json::Value::as_array)
@@ -670,6 +1019,43 @@ mod tests {
             let req = read_request(&mut s).await;
             s.write_all(response.as_bytes()).await.unwrap();
             req
+        });
+        (base, h)
+    }
+
+    /// SSE server whose first connection carries `first` and closes (a cut stream), and whose
+    /// second connection answers normally. Counts the connections it served.
+    async fn serve_sse_cut_then_ok(
+        first: &'static str,
+    ) -> (String, tokio::task::JoinHandle<usize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let h = tokio::spawn(async move {
+            let mut seen = 0;
+            for attempt in 0..2 {
+                let Ok(Ok((mut s, _))) =
+                    tokio::time::timeout(Duration::from_millis(700), listener.accept()).await
+                else {
+                    break;
+                };
+                let _ = read_request(&mut s).await;
+                seen += 1;
+                let body = if attempt == 0 {
+                    first.to_string()
+                } else {
+                    "data: {\"choices\":[{\"delta\":{\"content\":\"whole\"},\"finish_reason\":\"stop\"}]}\n\n\
+                     data: [DONE]\n\n"
+                        .to_string()
+                };
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n")
+                    .await;
+                let _ = s.write_all(body.as_bytes()).await;
+                let _ = s.flush().await;
+                drop(s);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            seen
         });
         (base, h)
     }
@@ -888,10 +1274,10 @@ mod tests {
         let base = Duration::from_secs(2);
         let waits: Vec<_> = (1..=3).map(|n| backoff_delay(base, n).as_secs()).collect();
         assert_eq!(waits, [2, 4, 8]);
-        assert!(is_retryable(reqwest::StatusCode::TOO_MANY_REQUESTS));
-        assert!(is_retryable(reqwest::StatusCode::BAD_GATEWAY));
+        assert!(crate::error::is_retryable_status(429));
+        assert!(crate::error::is_retryable_status(502));
         for s in [400, 401, 403, 404, 422] {
-            assert!(!is_retryable(reqwest::StatusCode::from_u16(s).unwrap()));
+            assert!(!crate::error::is_retryable_status(s));
         }
         assert_eq!(ProviderConfig::default().max_retries, 3);
         assert_eq!(ProviderConfig::default().retry_base_delay_ms, 2000);
@@ -936,7 +1322,7 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(
-            err.contains("502") && err.contains("last") && err.contains("gave up after 4 attempt"),
+            err.contains("502") && err.contains("last") && err.contains("4 attempts"),
             "{err}"
         );
         assert_eq!(server.await.unwrap(), 4, "1 try + 3 retries, no more");
@@ -1012,11 +1398,8 @@ mod tests {
             .await
             .unwrap_err()
             .to_string();
-        assert!(
-            err.contains("429") && err.contains("gave up after 1 attempt"),
-            "{err}"
-        );
-        assert_eq!(server.await.unwrap(), 1);
+        assert!(err.contains("429") && err.contains("later"), "{err}");
+        assert_eq!(server.await.unwrap(), 1, "a Retry-After of an hour is a no");
     }
 
     #[tokio::test]
@@ -1035,25 +1418,90 @@ mod tests {
         assert_eq!(server.await.unwrap(), 2);
     }
 
+    /// Accepts the first connection, reads the request and closes without answering — what a
+    /// reset or a crashed proxy looks like — then serves one good reply.
+    async fn serve_drop_then_ok() -> (String, tokio::task::JoinHandle<usize>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let h = tokio::spawn(async move {
+            let mut seen = 0;
+            if let Ok(Ok((mut s, _))) =
+                tokio::time::timeout(Duration::from_millis(500), listener.accept()).await
+            {
+                read_request(&mut s).await;
+                seen += 1;
+                drop(s); // nothing written: the client sees the connection go away
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            if let Ok(Ok((mut s, _))) =
+                tokio::time::timeout(Duration::from_millis(500), listener.accept()).await
+            {
+                read_request(&mut s).await;
+                seen += 1;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{OK_BODY}",
+                    OK_BODY.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+            seen
+        });
+        (base, h)
+    }
+
     #[tokio::test]
-    async fn network_errors_are_not_retried() {
-        // Nothing listens here: one failed connection, reported as is.
+    async fn a_connection_that_drops_before_answering_is_retried_and_then_succeeds() {
+        let (base, server) = serve_drop_then_ok().await;
+        let reply = OpenAiProvider::new(&cfg(&base))
+            .unwrap()
+            .chat(&[Message::user("x")], &[])
+            .await
+            .expect("a dropped connection is transport trouble, so it is worth repeating");
+        assert_eq!(reply.content.as_deref(), Some("ok"));
+        assert_eq!(
+            server.await.unwrap(),
+            2,
+            "the dropped connection was repeated"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_that_is_never_there_gives_up_and_says_how_many_attempts_it_spent() {
+        // Nothing listens here: every attempt fails to connect, and the retries are finite.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}/v1", listener.local_addr().unwrap());
         drop(listener);
         let mut c = cfg(&base);
-        c.retry_base_delay_ms = 600_000;
-        let err = tokio::time::timeout(
-            Duration::from_secs(5),
-            OpenAiProvider::new(&c)
-                .unwrap()
-                .chat(&[Message::user("x")], &[]),
-        )
-        .await
-        .expect("network error was retried with backoff")
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("failed"), "{err}");
+        c.max_retries = 1;
+        c.retry_base_delay_ms = 1;
+        let err = OpenAiProvider::new(&c)
+            .unwrap()
+            .chat(&[Message::user("x")], &[])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("could not reach"), "{err}");
+        assert!(err.contains("connection could not be established"), "{err}");
+        assert!(err.contains("2 attempts"), "it says what it spent: {err}");
+    }
+
+    #[tokio::test]
+    async fn retries_can_be_turned_off_entirely() {
+        let (base, server) = serve_script(vec![
+            ("503 Service Unavailable", "", "busy"),
+            ("200 OK", "", OK_BODY),
+        ])
+        .await;
+        let mut c = cfg(&base);
+        c.max_retries = 0;
+        let err = OpenAiProvider::new(&c)
+            .unwrap()
+            .chat(&[Message::user("x")], &[])
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("503"), "{err}");
+        assert_eq!(server.await.unwrap(), 1, "max_retries = 0 means one try");
     }
 
     #[test]
@@ -1222,5 +1670,298 @@ mod tests {
         .expect_err("404 is not a model list");
         assert!(err.to_string().contains("404"), "{err}");
         serving.join().unwrap();
+    }
+
+    // ---- M10: the failure taxonomy, the retry policy and the typed options --------------
+
+    #[tokio::test]
+    async fn an_http_failure_keeps_the_status_the_body_and_the_request_id() {
+        // A server that keeps failing: four answers of the same 500, which is what the retry
+        // loop actually meets. (A one-shot server would be worse than useless here — the
+        // retries would hit "connection refused" and report that instead of the 500.)
+        let err_body = r#"{"error":{"message":"upstream model crashed"}}"#;
+        let (base, server) = serve_script(vec![
+            (
+                "500 Internal Server Error",
+                "x-request-id: req_abc123\r\n",
+                err_body,
+            ),
+            (
+                "500 Internal Server Error",
+                "x-request-id: req_abc123\r\n",
+                err_body,
+            ),
+            (
+                "500 Internal Server Error",
+                "x-request-id: req_abc123\r\n",
+                err_body,
+            ),
+            (
+                "500 Internal Server Error",
+                "x-request-id: req_abc123\r\n",
+                err_body,
+            ),
+        ])
+        .await;
+        let err = OpenAiProvider::new(&cfg(&base))
+            .unwrap()
+            .chat(&[Message::user("x")], &[])
+            .await
+            .unwrap_err();
+        let failure = err.provider_failure().expect("a provider failure");
+        assert_eq!(failure.kind(), crate::error::ProviderFailureKind::Http);
+        assert_eq!(failure.status(), Some(500));
+        assert!(
+            failure.body().unwrap().contains("upstream model crashed"),
+            "the server's own words survive: {:?}",
+            failure.body()
+        );
+        assert_eq!(failure.request_id(), Some("req_abc123"));
+        assert_eq!(server.await.unwrap(), 4, "1 try + 3 retries");
+        // ...and the same things are in what a person actually reads.
+        let rendered = err.to_string();
+        assert!(rendered.contains("500"), "{rendered}");
+        assert!(rendered.contains("upstream model crashed"), "{rendered}");
+        assert!(rendered.contains("req_abc123"), "{rendered}");
+        assert!(rendered.contains("4 attempts"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn a_wrong_key_is_classified_as_unauthorized_and_not_retried() {
+        let (base, server) = serve_script(vec![
+            ("401 Unauthorized", "", r#"{"error":"bad key"}"#),
+            ("200 OK", "", OK_BODY),
+        ])
+        .await;
+        let err = OpenAiProvider::new(&cfg(&base))
+            .unwrap()
+            .chat(&[Message::user("x")], &[])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.provider_failure().map(|f| f.kind()),
+            Some(crate::error::ProviderFailureKind::Unauthorized)
+        );
+        assert!(!err.provider_failure().unwrap().is_retryable());
+        // The second scripted answer is never asked for.
+        assert!(
+            server.await.unwrap() <= 1,
+            "a bad key is not worth repeating"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_option_the_server_refuses_names_the_option_and_the_model() {
+        let (base, _h) = serve_once(
+            "400 Bad Request",
+            r#"{"error":{"message":"unknown field 'top_p'","type":"invalid_request_error"}}"#,
+        )
+        .await;
+        let mut c = cfg(&base);
+        c.model = "qwen3.8-27b".into();
+        c.top_p = Some(0.9);
+        let err = OpenAiProvider::new(&c)
+            .unwrap()
+            .chat(&[Message::user("x")], &[])
+            .await
+            .unwrap_err();
+        let failure = err.provider_failure().unwrap();
+        assert_eq!(
+            failure.kind(),
+            crate::error::ProviderFailureKind::InvalidRequest
+        );
+        assert_eq!(failure.status(), Some(400));
+        let hint = failure.hint().expect("a hint naming the field");
+        assert!(hint.contains("top_p"), "{hint}");
+        assert!(hint.contains("qwen3.8-27b"), "{hint}");
+        assert!(
+            hint.contains("extra_body"),
+            "it says what to do instead: {hint}"
+        );
+        // The operator sees it in the message they actually get.
+        assert!(err.to_string().contains("provider.top_p"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_reply_is_not_retried() {
+        let (base, server) = serve_script(vec![
+            ("200 OK", "", "this is not json"),
+            ("200 OK", "", OK_BODY),
+        ])
+        .await;
+        let err = OpenAiProvider::new(&cfg(&base))
+            .unwrap()
+            .chat(&[Message::user("x")], &[])
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.provider_failure().map(|f| f.kind()),
+            Some(crate::error::ProviderFailureKind::Response)
+        );
+        assert_eq!(server.await.unwrap(), 1, "reading it twice reads the same");
+    }
+
+    #[test]
+    fn optional_fields_are_absent_from_the_body_until_asked_for() {
+        let p = OpenAiProvider::new(&cfg("http://h/v1")).unwrap();
+        let body = p.request_body(&[Message::user("hi")], &[]);
+        for key in [
+            "top_p",
+            "seed",
+            "stop",
+            "reasoning_effort",
+            "parallel_tool_calls",
+        ] {
+            assert!(
+                body.get(key).is_none(),
+                "{key} must not be sent unless configured: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn top_p_seed_and_the_rest_reach_the_body_when_set() {
+        let mut c = cfg("http://h/v1");
+        c.top_p = Some(0.9);
+        c.seed = Some(7);
+        c.stop = Some(vec!["</s>".into(), "USER:".into()]);
+        c.reasoning_effort = Some("high".into());
+        c.parallel_tool_calls = Some(false);
+        let p = OpenAiProvider::new(&c).unwrap();
+        let body = p.request_body(&[Message::user("hi")], &[]);
+        assert_eq!(body["top_p"], json!(0.9));
+        assert_eq!(body["seed"], json!(7));
+        assert_eq!(body["stop"], json!(["</s>", "USER:"]));
+        assert_eq!(body["reasoning_effort"], json!("high"));
+        assert_eq!(body["parallel_tool_calls"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn the_options_are_on_the_wire_not_just_in_the_body_builder() {
+        let (base, h) = serve_once("200 OK", OK_BODY).await;
+        let mut c = cfg(&base);
+        c.top_p = Some(0.9);
+        c.seed = Some(7);
+        OpenAiProvider::new(&c)
+            .unwrap()
+            .chat(&[Message::user("x")], &[])
+            .await
+            .unwrap();
+        let sent = h.await.unwrap();
+        assert!(sent.contains("\"top_p\":0.9"), "{sent}");
+        assert!(sent.contains("\"seed\":7"), "{sent}");
+    }
+
+    #[test]
+    fn an_out_of_range_top_p_is_a_config_error_rather_than_a_400() {
+        let mut c = cfg("http://h/v1");
+        c.top_p = Some(1.5);
+        let err = OpenAiProvider::new(&c).unwrap_err().to_string();
+        assert!(err.contains("provider.top_p"), "{err}");
+        assert!(err.contains("1.5"), "{err}");
+    }
+
+    #[test]
+    fn a_tool_choice_from_config_overrides_the_profiles_default() {
+        // The profile's boolean decides whether an *unset* choice is sent; an explicit one is
+        // the operator's decision and goes out even on a profile that would not default to it.
+        let tools = vec![ToolSpec {
+            kind: "function",
+            function: ToolSpecFunction {
+                name: "read_file".into(),
+                description: "read".into(),
+                parameters: json!({"type": "object"}),
+            },
+        }];
+        let mut c = cfg("http://h/v1");
+        c.profile = Some("llamacpp".into());
+        let plain = OpenAiProvider::new(&c).unwrap();
+        assert!(plain
+            .request_body(&[Message::user("hi")], &tools)
+            .get("tool_choice")
+            .is_none());
+
+        c.tool_choice = Some(ToolChoice::Function("read_file".into()));
+        let forced = OpenAiProvider::new(&c).unwrap();
+        let body = forced.request_body(&[Message::user("hi")], &tools);
+        assert_eq!(
+            body["tool_choice"],
+            json!({"type": "function", "function": {"name": "read_file"}})
+        );
+    }
+
+    #[test]
+    fn extra_body_is_the_escape_hatch_and_a_turn_patch_still_wins() {
+        let mut c = cfg("http://h/v1");
+        c.extra_body = Some(json!({
+            "chat_template_kwargs": {"enable_thinking": false},
+            "seed": 1
+        }));
+        let p = OpenAiProvider::new(&c).unwrap();
+        let body = p.request_body(&[Message::user("hi")], &[]);
+        assert_eq!(
+            body["chat_template_kwargs"]["enable_thinking"],
+            json!(false)
+        );
+        assert_eq!(body["seed"], json!(1));
+
+        // A per-turn patch is the more specific decision, so it lands after the escape hatch.
+        let patch = crate::hooks::RequestPatch {
+            extra_params: [("seed".to_string(), json!(99))].into_iter().collect(),
+            ..Default::default()
+        };
+        let patched = p.request_body_with(&[Message::user("hi")], &[], &patch);
+        assert_eq!(patched["seed"], json!(99));
+        assert_eq!(
+            patched["chat_template_kwargs"]["enable_thinking"],
+            json!(false)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stream_cut_before_any_text_is_retried_once_and_can_succeed() {
+        // Only a usage chunk arrives before the cut: nothing was shown, so repeating the turn
+        // cannot duplicate anything the reader has seen.
+        let (base, server) =
+            serve_sse_cut_then_ok("data: {\"choices\":[],\"usage\":{\"total_tokens\":3}}\n\n")
+                .await;
+        let p = OpenAiProvider::new(&cfg(&base)).unwrap();
+        let reply = p
+            .chat_stream(&[Message::user("x")], &[], &|_| {})
+            .await
+            .expect("a cut before any text is worth one more request");
+        assert_eq!(reply.content.as_deref(), Some("whole"));
+        assert_eq!(server.await.unwrap(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_stream_cut_after_text_is_not_retried() {
+        // "half" was already handed to the reader; repeating the turn would print it twice.
+        let (base, server) =
+            serve_sse_cut_then_ok("data: {\"choices\":[{\"delta\":{\"content\":\"half\"}}]}\n\n")
+                .await;
+        let p = OpenAiProvider::new(&cfg(&base)).unwrap();
+        let seen = Mutex::new(Vec::<String>::new());
+        let err = p
+            .chat_stream(&[Message::user("x")], &[], &|t| {
+                seen.lock().unwrap().push(t.to_string())
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(*seen.lock().unwrap(), ["half"]);
+        assert_eq!(
+            err.provider_failure().map(|f| f.kind()),
+            Some(crate::error::ProviderFailureKind::Truncated)
+        );
+        assert_eq!(server.await.unwrap(), 1, "the reader already saw the start");
+    }
+
+    #[test]
+    fn a_field_name_is_matched_as_a_word_not_as_a_substring() {
+        assert!(mentions_field("unknown field 'top_p'", "top_p"));
+        assert!(mentions_field("top_p is not supported", "top_p"));
+        assert!(!mentions_field("the stop_reason was null", "stop"));
+        assert!(!mentions_field("unstoppable", "stop"));
+        assert!(mentions_field("bad value for stop", "stop"));
     }
 }

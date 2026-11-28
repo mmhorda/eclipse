@@ -149,6 +149,45 @@ impl ToolChoice {
             }),
         }
     }
+
+    /// The config form: one string. The three keywords mean what OpenAI means by them;
+    /// anything else is a tool name, which is why `tool_choice = "read_file"` reads the way
+    /// a person writes it.
+    pub fn as_config_str(&self) -> &str {
+        match self {
+            ToolChoice::Auto => "auto",
+            ToolChoice::None => "none",
+            ToolChoice::Required => "required",
+            ToolChoice::Function(name) => name,
+        }
+    }
+
+    pub fn from_config_str(value: &str) -> ToolChoice {
+        match value.trim() {
+            "auto" => ToolChoice::Auto,
+            "none" => ToolChoice::None,
+            "required" => ToolChoice::Required,
+            other => ToolChoice::Function(other.to_string()),
+        }
+    }
+}
+
+impl serde::Serialize for ToolChoice {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.as_config_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for ToolChoice {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        if text.trim().is_empty() {
+            return Err(serde::de::Error::custom(
+                "tool_choice must be `auto`, `none`, `required`, or a tool name",
+            ));
+        }
+        Ok(ToolChoice::from_config_str(&text))
+    }
 }
 
 /// A run beginning. `prompt` is what the user asked for, after the CLI resolved it.
@@ -503,6 +542,22 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(a.active_tools, Some(vec!["shell".to_string()]));
+    }
+
+    #[test]
+    fn a_tool_choice_reads_from_config_as_one_string() {
+        use ToolChoice::*;
+        assert_eq!(ToolChoice::from_config_str("auto"), Auto);
+        assert_eq!(ToolChoice::from_config_str(" none "), None);
+        assert_eq!(ToolChoice::from_config_str("required"), Required);
+        assert_eq!(
+            ToolChoice::from_config_str("read_file"),
+            Function("read_file".into()),
+            "anything that is not a keyword is a tool name"
+        );
+        for choice in [Auto, None, Required, Function("read_file".into())] {
+            assert_eq!(ToolChoice::from_config_str(choice.as_config_str()), choice);
+        }
     }
 
     #[test]

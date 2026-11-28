@@ -3,7 +3,7 @@
 //! Pure and synchronous: bytes go in, events and a final [`Message`] come out, so the
 //! parsing is testable without any network.
 
-use crate::error::{Error, Result};
+use crate::error::{Error, ProviderFailure, Result};
 use crate::message::{FunctionCall, Message, ToolCall};
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -96,10 +96,18 @@ impl StreamAccumulator {
             self.finished = true;
             return Ok(());
         }
-        let chunk: Value = serde_json::from_str(data)
-            .map_err(|e| Error::Provider(format!("malformed stream chunk: {e}")))?;
+        let chunk: Value = serde_json::from_str(data).map_err(|e| {
+            Error::Provider(ProviderFailure::Response {
+                message: format!("malformed stream chunk: {e}"),
+                body: Some(data.chars().take(300).collect()),
+            })
+        })?;
         if let Some(err) = chunk.get("error").filter(|e| !e.is_null()) {
-            return Err(Error::Provider(format!("stream error: {err}")));
+            // A server that reports trouble inside the stream instead of with a status.
+            return Err(Error::Provider(ProviderFailure::Response {
+                message: format!("the server reported an error mid-stream: {err}"),
+                body: Some(data.chars().take(300).collect()),
+            }));
         }
         // Cost lands on chunks that carry no text at all — usually the last one.
         for key in ["usage", "timings"] {
@@ -167,9 +175,10 @@ impl StreamAccumulator {
 
     pub fn finish(self) -> Result<Message> {
         if !self.finished {
-            return Err(Error::Provider(
-                "stream ended before the model finished its reply".into(),
-            ));
+            return Err(Error::Provider(ProviderFailure::Truncated {
+                message: "the stream ended before the model finished its reply".into(),
+                streamed_chars: self.content.chars().count(),
+            }));
         }
         let content = (!self.content.is_empty()).then_some(self.content);
         if self.calls.is_empty() {
@@ -300,10 +309,13 @@ mod tests {
     fn stream_without_completion_or_with_error_chunk_fails() {
         let (msg, deltas) = feed(&[r#"{"choices":[{"delta":{"content":"partial"}}]}"#]);
         assert_eq!(deltas, ["partial"]);
-        assert!(msg
-            .unwrap_err()
-            .to_string()
-            .contains("before the model finished"));
+        let err = msg.unwrap_err();
+        assert!(err.to_string().contains("before it finished"), "{err}");
+        assert_eq!(
+            err.provider_failure().map(|f| f.kind()),
+            Some(crate::error::ProviderFailureKind::Truncated),
+            "a cut stream is classified, not just described"
+        );
         let (msg, _) = feed(&[r#"{"error":{"message":"overloaded"}}"#]);
         assert!(msg.unwrap_err().to_string().contains("overloaded"));
         let (msg, _) = feed(&["{not json"]);

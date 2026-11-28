@@ -15,7 +15,7 @@ pub enum Error {
     #[error("failed to parse {path}: {message}")]
     Parse { path: PathBuf, message: String },
     #[error("provider error: {0}")]
-    Provider(String),
+    Provider(ProviderFailure),
     #[error("session error: {0}")]
     Session(String),
     #[error("agent stopped after {0} iterations without a final answer")]
@@ -43,5 +43,351 @@ impl Error {
             path: path.into(),
             source,
         }
+    }
+
+    /// A provider failure with nothing but an explanation, for call sites that have no more
+    /// structure to offer than a message.
+    pub fn provider(message: impl Into<String>) -> Self {
+        Error::Provider(ProviderFailure::other(message))
+    }
+
+    /// The provider failure inside this error, when it is one. A caller that cares about the
+    /// status or the retry policy asks here instead of matching the variant itself.
+    pub fn provider_failure(&self) -> Option<&ProviderFailure> {
+        match self {
+            Error::Provider(f) => Some(f),
+            _ => None,
+        }
+    }
+}
+
+/// Which way talking to the model server failed.
+///
+/// Kept as structure rather than a formatted string because two callers need to ask
+/// questions about it: the retry loop wants `is_retryable()`, and the operator wants the
+/// status, the body the server actually sent and the id to quote at support.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ProviderFailure {
+    /// No answer at all: DNS, connection refused or reset, TLS, timeout. The request may
+    /// never have reached the server, which is exactly why it is safe to repeat.
+    #[error("could not reach {url}: {message}")]
+    Transport { url: String, message: String },
+
+    /// 401 or 403: the key is missing, wrong, or not allowed to use this model.
+    #[error("unauthorized: {0}")]
+    Unauthorized(HttpFailure),
+
+    /// 400, 404, 405, 422: the request is wrong for this server or this model — an option
+    /// it does not know, a model name it does not serve, a tool schema it cannot parse.
+    #[error("invalid request: {0}")]
+    InvalidRequest(HttpFailure),
+
+    /// Any other non-2xx answer.
+    #[error("{0}")]
+    Http(HttpFailure),
+
+    /// The stream ended before the model said it was done. Retryable, but see
+    /// [`ProviderFailure::is_retryable`] and the rule the provider applies: only when
+    /// nothing has been shown to the reader yet, because replaying text they already read
+    /// is worse than failing.
+    #[error("the reply was cut off before it finished: {message}")]
+    Truncated {
+        message: String,
+        /// How much text had arrived before the cut, for the message.
+        streamed_chars: usize,
+    },
+
+    /// A successful-looking answer that is not a chat completion we can read.
+    #[error("unexpected response: {message}")]
+    Response {
+        message: String,
+        body: Option<String>,
+    },
+}
+
+/// The parts of a non-2xx answer worth keeping.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HttpFailure {
+    pub status: u16,
+    /// The server's own words, clipped. Usually a JSON error object; sometimes an HTML
+    /// page from a proxy, which is itself the diagnosis.
+    pub body: String,
+    /// `x-request-id` (or `request-id`) if the server sent one — the thing support asks for.
+    pub request_id: Option<String>,
+    /// `Retry-After` in seconds, when the server said how long to wait.
+    pub retry_after_secs: Option<u64>,
+    /// What to do about it, when we can tell. Names the option and the model, because
+    /// "HTTP 400: unknown field" is not something a person can act on.
+    pub hint: Option<String>,
+}
+
+impl std::fmt::Display for HttpFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HTTP {}", self.status)?;
+        if !self.body.is_empty() {
+            write!(f, ": {}", self.body)?;
+        }
+        if let Some(id) = &self.request_id {
+            write!(f, " [request id {id}]")?;
+        }
+        if let Some(hint) = &self.hint {
+            write!(f, " — {hint}")?;
+        }
+        Ok(())
+    }
+}
+
+/// [`ProviderFailure`] without its payload, for callers that match on the shape of the
+/// failure rather than its contents.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ProviderFailureKind {
+    Transport,
+    Unauthorized,
+    InvalidRequest,
+    Http,
+    Truncated,
+    Response,
+}
+
+impl ProviderFailureKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ProviderFailureKind::Transport => "transport",
+            ProviderFailureKind::Unauthorized => "unauthorized",
+            ProviderFailureKind::InvalidRequest => "invalid_request",
+            ProviderFailureKind::Http => "http",
+            ProviderFailureKind::Truncated => "truncated",
+            ProviderFailureKind::Response => "response",
+        }
+    }
+}
+
+impl std::fmt::Display for ProviderFailureKind {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl ProviderFailure {
+    /// A failure with nothing but an explanation: a reply we could not read, a test double,
+    /// an error the server put inside a stream.
+    pub fn other(message: impl Into<String>) -> Self {
+        ProviderFailure::Response {
+            message: message.into(),
+            body: None,
+        }
+    }
+
+    pub fn kind(&self) -> ProviderFailureKind {
+        match self {
+            ProviderFailure::Transport { .. } => ProviderFailureKind::Transport,
+            ProviderFailure::Unauthorized(_) => ProviderFailureKind::Unauthorized,
+            ProviderFailure::InvalidRequest(_) => ProviderFailureKind::InvalidRequest,
+            ProviderFailure::Http(_) => ProviderFailureKind::Http,
+            ProviderFailure::Truncated { .. } => ProviderFailureKind::Truncated,
+            ProviderFailure::Response { .. } => ProviderFailureKind::Response,
+        }
+    }
+
+    /// Whether repeating the request could plausibly work. Deliberately conservative: a
+    /// wrong key or a rejected option will fail the same way every time, and retrying it
+    /// only wastes the operator's morning.
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            ProviderFailure::Transport { .. } => true,
+            ProviderFailure::Truncated { .. } => true,
+            ProviderFailure::Http(h) => is_retryable_status(h.status),
+            ProviderFailure::Unauthorized(_) | ProviderFailure::InvalidRequest(_) => false,
+            ProviderFailure::Response { .. } => false,
+        }
+    }
+
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            ProviderFailure::Unauthorized(h)
+            | ProviderFailure::InvalidRequest(h)
+            | ProviderFailure::Http(h) => Some(h.status),
+            _ => None,
+        }
+    }
+
+    /// The server's own words, when there were any.
+    pub fn body(&self) -> Option<&str> {
+        match self {
+            ProviderFailure::Unauthorized(h)
+            | ProviderFailure::InvalidRequest(h)
+            | ProviderFailure::Http(h) => Some(&h.body),
+            ProviderFailure::Response { body, .. } => body.as_deref(),
+            _ => None,
+        }
+    }
+
+    pub fn request_id(&self) -> Option<&str> {
+        match self {
+            ProviderFailure::Unauthorized(h)
+            | ProviderFailure::InvalidRequest(h)
+            | ProviderFailure::Http(h) => h.request_id.as_deref(),
+            _ => None,
+        }
+    }
+
+    /// How long the server asked us to wait, in seconds.
+    pub fn retry_after_secs(&self) -> Option<u64> {
+        match self {
+            ProviderFailure::Unauthorized(h)
+            | ProviderFailure::InvalidRequest(h)
+            | ProviderFailure::Http(h) => h.retry_after_secs,
+            _ => None,
+        }
+    }
+
+    /// What the operator should do next, when we can say.
+    pub fn hint(&self) -> Option<&str> {
+        match self {
+            ProviderFailure::Unauthorized(h)
+            | ProviderFailure::InvalidRequest(h)
+            | ProviderFailure::Http(h) => h.hint.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+/// 429 and 5xx are the server's own transient trouble; 408 is a timeout it admits to.
+/// Everything else in 4xx is a mistake in the request that repeating will not fix.
+pub fn is_retryable_status(status: u16) -> bool {
+    status == 408 || status == 429 || (500..600).contains(&status)
+}
+
+/// Keep a string-to-failure conversion available so a plain message is never a compile
+/// error in a hurry — but prefer a real variant where one exists.
+impl From<&str> for ProviderFailure {
+    fn from(s: &str) -> Self {
+        ProviderFailure::other(s)
+    }
+}
+
+impl From<String> for ProviderFailure {
+    fn from(s: String) -> Self {
+        ProviderFailure::other(s)
+    }
+}
+
+impl From<ProviderFailure> for Error {
+    fn from(f: ProviderFailure) -> Self {
+        Error::Provider(f)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn http(status: u16) -> HttpFailure {
+        HttpFailure {
+            status,
+            body: "{\"error\":\"nope\"}".into(),
+            request_id: Some("req-7".into()),
+            retry_after_secs: None,
+            hint: None,
+        }
+    }
+
+    #[test]
+    fn the_retry_policy_is_the_servers_transient_trouble_and_nothing_else() {
+        assert!(is_retryable_status(408));
+        assert!(is_retryable_status(429));
+        assert!(is_retryable_status(500));
+        assert!(is_retryable_status(503));
+        assert!(is_retryable_status(599));
+        assert!(!is_retryable_status(400));
+        assert!(!is_retryable_status(401));
+        assert!(!is_retryable_status(404));
+        assert!(!is_retryable_status(422));
+        assert!(!is_retryable_status(200));
+    }
+
+    #[test]
+    fn each_variant_answers_the_questions_a_caller_asks() {
+        let transport = ProviderFailure::Transport {
+            url: "http://127.0.0.1:9/v1".into(),
+            message: "connection reset by peer".into(),
+        };
+        assert_eq!(transport.kind(), ProviderFailureKind::Transport);
+        assert_eq!(transport.kind().as_str(), "transport");
+        assert!(
+            transport.is_retryable(),
+            "an unanswered request is safe to repeat"
+        );
+        assert_eq!(transport.status(), None);
+        assert_eq!(transport.body(), None);
+
+        let auth = ProviderFailure::Unauthorized(http(401));
+        assert_eq!(auth.kind(), ProviderFailureKind::Unauthorized);
+        assert!(
+            !auth.is_retryable(),
+            "a wrong key fails the same way every time"
+        );
+        assert_eq!(auth.status(), Some(401));
+        assert_eq!(auth.body(), Some("{\"error\":\"nope\"}"));
+        assert_eq!(auth.request_id(), Some("req-7"));
+
+        let bad = ProviderFailure::InvalidRequest(http(400));
+        assert!(!bad.is_retryable());
+        assert_eq!(bad.kind(), ProviderFailureKind::InvalidRequest);
+
+        assert!(ProviderFailure::Http(http(503)).is_retryable());
+        assert!(ProviderFailure::Http(http(429)).is_retryable());
+        assert!(!ProviderFailure::Http(http(404)).is_retryable());
+
+        let cut = ProviderFailure::Truncated {
+            message: "stream ended".into(),
+            streamed_chars: 12,
+        };
+        assert!(cut.is_retryable());
+        assert_eq!(cut.kind(), ProviderFailureKind::Truncated);
+        assert_eq!(cut.status(), None);
+
+        let odd = ProviderFailure::other("no choices");
+        assert!(
+            !odd.is_retryable(),
+            "a reply we cannot read will read the same twice"
+        );
+        assert_eq!(odd.kind(), ProviderFailureKind::Response);
+    }
+
+    #[test]
+    fn an_http_failure_displays_the_things_worth_quoting() {
+        let mut f = http(500);
+        f.body = "upstream exploded".into();
+        let rendered = ProviderFailure::Http(f).to_string();
+        assert!(rendered.contains("HTTP 500"), "{rendered}");
+        assert!(rendered.contains("upstream exploded"), "{rendered}");
+        assert!(rendered.contains("req-7"), "{rendered}");
+
+        let hinted = ProviderFailure::InvalidRequest(HttpFailure {
+            status: 400,
+            body: "unknown field".into(),
+            request_id: None,
+            retry_after_secs: None,
+            hint: Some("provider.top_p is not supported by model m".into()),
+        })
+        .to_string();
+        assert!(hinted.contains("provider.top_p"), "{hinted}");
+    }
+
+    #[test]
+    fn a_plain_message_still_becomes_a_provider_error() {
+        let e = Error::provider("script exhausted");
+        assert_eq!(
+            e.to_string(),
+            "provider error: unexpected response: script exhausted"
+        );
+        let from_string: Error = Error::Provider("boom".to_string().into());
+        assert_eq!(
+            from_string.to_string(),
+            "provider error: unexpected response: boom"
+        );
     }
 }

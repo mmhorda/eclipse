@@ -285,10 +285,18 @@ api_key = ...                 # optional; discouraged, redacted by config show
 temperature = ...             # optional; sent only if set
 timeout_secs = 120            # whole-request timeout, including a streamed reply
 stream = true                 # token streaming
-max_retries = 3               # retries for HTTP 429 / 5xx only
+max_retries = 3               # what is worth repeating (see Provider failures below)
 retry_base_delay_ms = 2000    # backoff base: 2 s, 4 s, 8 s ...
 context_budget_tokens = 0     # 0 = never trim (see Context trimming)
 context_summarize = true      # summarise trimmed turns (needs context_budget_tokens > 0)
+# Optional, and each sent only when set:
+# top_p = 0.95
+# seed = 42
+# stop = ["</s>"]
+# reasoning_effort = "high"   # low / medium / high
+# parallel_tool_calls = true
+# tool_choice = "auto"        # auto / none / required / a tool name
+# extra_body = { chat_template_kwargs = { enable_thinking = false } }
 
 [agent]
 max_iterations = 10           # model <-> tool round-trips per run (see --max-iterations)
@@ -326,6 +334,44 @@ auth_token = "<64 hex>"       # written by `config init`
 
 Under `[provider]` there are also `profile` (wire dialect: `openai` or `llamacpp`, default
 `openai`) and `max_tokens` (reply cap; unset = no cap).
+
+### Provider options
+
+`top_p`, `seed`, `stop`, `reasoning_effort`, `parallel_tool_calls` and `tool_choice` are
+typed fields. **An unset one is not sent at all**, so a backend that rejects unknown fields
+is never handed one — which is why the default config sends none of them. `tool_choice`
+takes `auto`, `none`, `required`, or a bare tool name (`tool_choice = "read_file"`); leaving
+it unset keeps the profile's own default (`auto` for `openai`, nothing for `llamacpp`), and
+setting it explicitly has your decision override the profile. Anything these fields do not
+cover goes in `extra_body`, a JSON blob merged into every request body (`chat_template_kwargs`
+and the like). A `top_p` outside 0 to 1 is refused when the config is read, with a message
+naming the key, rather than reaching the server.
+
+### Provider failures
+
+What you are told, and what gets retried:
+
+| What happened | Retried? |
+|---|---|
+| No answer at all: connection refused, reset, timeout | yes, with backoff |
+| 408, 429, 5xx | yes, with backoff |
+| 401, 403 (wrong or missing key) | no |
+| 400, 404, 422 (a field or model the server rejects) | no |
+| The reply broke off before it finished | once, and only if no text had been shown yet |
+| A reply we cannot read | no |
+
+A cut stream is retried only while nothing has reached your screen: repeating a reply you
+have already started reading would print its beginning twice. Each retry costs a whole model
+call, so `max_retries = 0` turns all of it off, and `retry_base_delay_ms` sets the first
+wait (2 s, then 4 s, then 8 s by default). A `Retry-After` from the server is honoured up to
+30 s; a longer one ends the retries instead of stalling the run.
+
+A failure reports the status, the body the server actually sent, and the request id when
+there is one — the three things support asks for. Where the answer makes it obvious, it adds
+a line saying what to change: a 404 points at `provider.base_url` and `provider.model`, and a
+400 that names a field you configured names the exact config line to remove and the model it
+was sent to. That advice is only ever added on top; the status and the server's words are
+always reported as they came.
 
 Unknown values for a policy (anything other than `deny`/`ask`/`allow`) are rejected
 when the config loads.
