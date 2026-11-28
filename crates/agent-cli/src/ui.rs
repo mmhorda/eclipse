@@ -157,16 +157,28 @@ impl EventPrinter {
                     style.dim(&format!("→ {name}({})", clip(arguments, 100)))
                 );
             }
-            AgentEvent::ContextTrimmed { turns, messages } => {
+            AgentEvent::ContextTrimmed {
+                turns,
+                messages,
+                summarized,
+                summary_error,
+            } => {
                 state.close_line(out);
                 *state = PrintState::default();
-                let _ = writeln!(
-                    err,
-                    "{}",
-                    style.dim(&format!(
-                        "[context: {turns} older turn(s), {messages} message(s) not sent to fit provider.context_budget_tokens]"
-                    ))
-                );
+                let line = if *summarized {
+                    format!(
+                        "[context: {turns} older turn(s), {messages} message(s) replaced by an approximate model-written summary to fit provider.context_budget_tokens]"
+                    )
+                } else {
+                    let why = summary_error
+                        .as_ref()
+                        .map(|e| format!("; summary failed ({})", clip(e, 100)))
+                        .unwrap_or_default();
+                    format!(
+                        "[context: {turns} older turn(s), {messages} message(s) not sent to fit provider.context_budget_tokens{why}]"
+                    )
+                };
+                let _ = writeln!(err, "{}", style.dim(&line));
             }
             AgentEvent::ToolResult {
                 output, is_error, ..
@@ -280,12 +292,38 @@ mod tests {
         let (out, err) = render(&[AgentEvent::ContextTrimmed {
             turns: 3,
             messages: 12,
+            summarized: false,
+            summary_error: None,
         }]);
         assert_eq!(out, "");
         assert!(
-            err.contains("3 older turn(s)") && err.contains("12 message(s)"),
+            err.contains("3 older turn(s)")
+                && err.contains("12 message(s)")
+                && err.contains("not sent")
+                && !err.contains("summary"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn context_summary_and_its_failure_are_both_visible() {
+        let event = |summarized, summary_error| AgentEvent::ContextTrimmed {
+            turns: 2,
+            messages: 8,
+            summarized,
+            summary_error,
+        };
+        let (_, ok) = render(&[event(true, None)]);
+        assert!(
+            ok.contains("2 older turn(s)") && ok.contains("approximate model-written summary"),
+            "{ok}"
+        );
+        let (_, failed) = render(&[event(false, Some("HTTP 500\x1b[2J".into()))]);
+        assert!(
+            failed.contains("not sent") && failed.contains("summary failed (HTTP 500"),
+            "{failed}"
+        );
+        assert!(!failed.contains('\x1b'), "error text is escaped");
     }
 
     fn render_md(events: &[AgentEvent]) -> String {

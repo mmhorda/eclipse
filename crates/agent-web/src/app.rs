@@ -609,9 +609,19 @@ async fn chat(
             ),
             Out::Event(AgentEvent::Delta(text)) => sse("delta", json!({"text": text})),
             Out::Event(AgentEvent::Message(text)) => sse("message", json!({"text": text})),
-            Out::Event(AgentEvent::ContextTrimmed { turns, messages }) => sse(
+            Out::Event(AgentEvent::ContextTrimmed {
+                turns,
+                messages,
+                summarized,
+                summary_error,
+            }) => sse(
                 "context_trimmed",
-                json!({"turns": turns, "messages": messages}),
+                json!({
+                    "turns": turns,
+                    "messages": messages,
+                    "summarized": summarized,
+                    "summary_error": summary_error,
+                }),
             ),
             Out::ApprovalRequest {
                 id,
@@ -1101,6 +1111,41 @@ mod tests {
         assert!(at("data: {\"text\":\"tok\"}") < at("data: {\"text\":\"ens\"}"));
         assert!(at("event: delta") < at("event: message"));
         assert!(body.contains("data: {\"text\":\"tokens\"}"));
+    }
+
+    #[tokio::test]
+    async fn context_trimmed_event_reports_whether_a_summary_replaced_the_turns() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        for i in 0..3 {
+            store
+                .append("s", &Message::user(format!("old{i} {}", "y".repeat(400))))
+                .unwrap();
+            store.append("s", &Message::assistant("ok")).unwrap();
+        }
+        let agent = Agent::new(
+            Arc::new(Canned),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            "sys".into(),
+            3,
+        )
+        .with_context_budget(150)
+        .with_context_summary(true);
+        let st = Arc::new(authed(Some(Arc::new(agent)), store, "m", None));
+        let body = text(
+            router(st)
+                .oneshot(chat_req(json!({"message": "hi", "session_id": "s"})))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(body.contains("event: context_trimmed"), "{body}");
+        assert!(
+            body.contains("\"summarized\":true") && body.contains("\"summary_error\":null"),
+            "{body}"
+        );
+        assert!(body.contains("event: message"));
     }
 
     /// App whose model asks to write `ws/o.txt` (policy "ask") and then finishes.

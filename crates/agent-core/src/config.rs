@@ -100,6 +100,10 @@ pub struct ProviderConfig {
     /// / 4, a rough heuristic). When exceeded, the oldest turns are dropped and replaced
     /// by a marker note. 0 = disabled.
     pub context_budget_tokens: usize,
+    /// When the budget forces trimming, spend one extra provider request per run on a
+    /// model-written summary of the dropped turns (approximate; falls back to the plain
+    /// marker note if the request fails). Has no effect while `context_budget_tokens` is 0.
+    pub context_summarize: bool,
 }
 
 impl Default for ProviderConfig {
@@ -115,6 +119,7 @@ impl Default for ProviderConfig {
             max_retries: 3,
             retry_base_delay_ms: 2000,
             context_budget_tokens: 0,
+            context_summarize: true,
         }
     }
 }
@@ -132,6 +137,7 @@ impl fmt::Debug for ProviderConfig {
             .field("max_retries", &self.max_retries)
             .field("retry_base_delay_ms", &self.retry_base_delay_ms)
             .field("context_budget_tokens", &self.context_budget_tokens)
+            .field("context_summarize", &self.context_summarize)
             .finish()
     }
 }
@@ -370,8 +376,12 @@ timeout_secs = 120
 # max_retries = 3
 # retry_base_delay_ms = 2000
 # Approximate cap (chars/4 estimate) on the context sent per request; the oldest turns
-# are trimmed past it, with a "[trimmed N older turns]" note. 0 = disabled.
+# are trimmed past it. 0 = disabled.
 # context_budget_tokens = 0
+# When trimming happens, make ONE extra provider request per run to summarise the dropped
+# turns (approximate, model-written; the first 20000 characters of them). If that fails the
+# plain "[trimmed N older turns]" note is used instead. Set false to never make that request.
+# context_summarize = true
 
 [agent]
 max_iterations = 10

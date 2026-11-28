@@ -28,10 +28,27 @@ pub enum AgentEvent {
     Message(String),
     /// Older turns were left out of the request to respect
     /// `provider.context_budget_tokens`. Sent when the amount changes, not on every call.
+    /// `summarized` is true when the system prompt carries a model-written (approximate)
+    /// summary of them; otherwise it carries the plain trim note, and `summary_error` says
+    /// why a summary attempt failed (it is `None` if none was attempted, e.g. disabled).
     ContextTrimmed {
         turns: usize,
         messages: usize,
+        summarized: bool,
+        summary_error: Option<String>,
     },
+}
+
+/// The one summarisation attempt a run may make.
+enum Summary {
+    Untried,
+    Done {
+        /// What the summary covers.
+        covered: crate::context::Trimmed,
+        input_cut: bool,
+        text: String,
+    },
+    Failed(String),
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +64,7 @@ pub struct Agent {
     system_prompt: String,
     max_iterations: usize,
     context_budget_tokens: usize,
+    context_summarize: bool,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 }
 
@@ -65,6 +83,7 @@ impl Agent {
             system_prompt,
             max_iterations: max_iterations.max(1),
             context_budget_tokens: 0,
+            context_summarize: false,
             locks: Mutex::default(),
         }
     }
@@ -73,6 +92,14 @@ impl Agent {
     /// [`crate::context`].
     pub fn with_context_budget(mut self, tokens: usize) -> Self {
         self.context_budget_tokens = tokens;
+        self
+    }
+
+    /// When trimming happens, make one extra provider request per run to summarise the
+    /// dropped turns instead of only noting that they are gone. Off by default here;
+    /// [`from_config`](Self::from_config) takes it from `provider.context_summarize`.
+    pub fn with_context_summary(mut self, on: bool) -> Self {
+        self.context_summarize = on;
         self
     }
 
@@ -92,7 +119,8 @@ impl Agent {
             cfg.agent.system_prompt.clone(),
             cfg.agent.max_iterations,
         )
-        .with_context_budget(cfg.provider.context_budget_tokens))
+        .with_context_budget(cfg.provider.context_budget_tokens)
+        .with_context_summary(cfg.provider.context_summarize))
     }
 
     pub fn store(&self) -> &SessionStore {
@@ -134,6 +162,20 @@ impl Agent {
         Ok(())
     }
 
+    /// Ask the provider (without tools, not streamed) to summarise the dropped turns.
+    /// Any failure, empty answer or tool-call-only answer is an `Err` with the reason.
+    async fn summarise(&self, dropped: &[Message]) -> std::result::Result<(String, bool), String> {
+        let (request, input_cut) = crate::context::summary_request(dropped);
+        let reply = self
+            .provider
+            .chat(&request, &[])
+            .await
+            .map_err(|e| e.to_string())?;
+        crate::context::clean_summary(reply.content.as_deref().unwrap_or_default())
+            .map(|text| (text, input_cut))
+            .ok_or_else(|| "the provider returned an empty summary".to_string())
+    }
+
     /// Run one user prompt to completion, continuing `session_id` if it exists
     /// (or creating it under that id), otherwise starting a new session.
     pub async fn run(
@@ -169,17 +211,60 @@ impl Agent {
         };
         let system = Message::system(&self.system_prompt);
         let mut last_trimmed = crate::context::Trimmed::default();
+        // At most one summarisation request per run, whether it worked or not.
+        let mut summary = Summary::Untried;
         for _ in 0..self.max_iterations {
-            let (messages, trimmed) = crate::context::trim_to_budget(
+            let (keep_from, trimmed) = crate::context::plan_trim(
                 &system,
                 &history,
                 self.context_budget_tokens,
                 spec_tokens,
             );
+            let mut note = None;
+            let mut summarized = false;
+            let mut summary_error = None;
+            if keep_from > 0 {
+                if self.context_summarize && matches!(summary, Summary::Untried) {
+                    summary = match self.summarise(&history[..keep_from]).await {
+                        Ok((text, input_cut)) => Summary::Done {
+                            covered: trimmed,
+                            input_cut,
+                            text,
+                        },
+                        Err(reason) => Summary::Failed(reason),
+                    };
+                }
+                note = Some(match &summary {
+                    Summary::Done {
+                        covered,
+                        input_cut,
+                        text,
+                    } => {
+                        summarized = true;
+                        let mut n = crate::context::summary_note(*covered, text, *input_cut);
+                        if trimmed.turns > covered.turns {
+                            n.push('\n');
+                            n.push_str(&crate::context::extra_trim_note(crate::context::Trimmed {
+                                turns: trimmed.turns - covered.turns,
+                                messages: trimmed.messages - covered.messages,
+                            }));
+                        }
+                        n
+                    }
+                    Summary::Failed(reason) => {
+                        summary_error = Some(reason.clone());
+                        crate::context::trim_note(trimmed)
+                    }
+                    Summary::Untried => crate::context::trim_note(trimmed),
+                });
+            }
+            let messages = crate::context::assemble(&system, &history, keep_from, note.as_deref());
             if trimmed != last_trimmed && trimmed.turns > 0 {
                 on_event(AgentEvent::ContextTrimmed {
                     turns: trimmed.turns,
                     messages: trimmed.messages,
+                    summarized,
+                    summary_error,
                 });
             }
             last_trimmed = trimmed;
@@ -323,6 +408,10 @@ mod tests {
     }
 
     fn agent(provider: Arc<Scripted>, dir: &std::path::Path, max: usize) -> Agent {
+        agent_with(provider, dir, max)
+    }
+
+    fn agent_with(provider: Arc<dyn ChatProvider>, dir: &std::path::Path, max: usize) -> Agent {
         let cfg = ToolsConfig {
             write_file: Policy::Ask,
             ..ToolsConfig::default()
@@ -463,11 +552,11 @@ mod tests {
         );
         // The first request had nothing to trim.
         assert!(!seen[0][0].content.as_deref().unwrap().contains("[trimmed"));
-        assert!(events
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|e| matches!(e, AgentEvent::ContextTrimmed { turns, .. } if *turns > 0)));
+        assert!(events.lock().unwrap().iter().any(|e| matches!(
+            e,
+            AgentEvent::ContextTrimmed { turns, summarized: false, summary_error: None, .. }
+                if *turns > 0
+        )));
         assert_eq!(a.store().load(sid.as_deref().unwrap()).unwrap().len(), 8);
     }
 
@@ -574,5 +663,330 @@ mod tests {
             roles,
             [Role::User, Role::Assistant, Role::User, Role::Assistant]
         );
+    }
+
+    /// Main requests go through `chat_stream`; summarisation requests through `chat`
+    /// (no tools), so the two can be scripted and counted separately.
+    struct Split {
+        main: Mutex<Vec<Message>>,
+        summaries: Mutex<std::collections::VecDeque<Result<Message>>>,
+        main_seen: Mutex<Vec<Vec<Message>>>,
+        summary_seen: Mutex<Vec<(Vec<Message>, usize)>>,
+    }
+
+    impl Split {
+        fn new(mut main: Vec<Message>, summaries: Vec<Result<Message>>) -> Arc<Self> {
+            main.reverse();
+            Arc::new(Self {
+                main: Mutex::new(main),
+                summaries: Mutex::new(summaries.into()),
+                main_seen: Mutex::default(),
+                summary_seen: Mutex::default(),
+            })
+        }
+        fn summary_calls(&self) -> usize {
+            self.summary_seen.lock().unwrap().len()
+        }
+    }
+
+    #[async_trait]
+    impl ChatProvider for Split {
+        async fn chat(&self, messages: &[Message], tools: &[ToolSpec]) -> Result<Message> {
+            self.summary_seen
+                .lock()
+                .unwrap()
+                .push((messages.to_vec(), tools.len()));
+            self.summaries
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or_else(|| Err(Error::Provider("no summary scripted".into())))
+        }
+        async fn chat_stream(
+            &self,
+            messages: &[Message],
+            _: &[ToolSpec],
+            _: crate::stream::DeltaFn<'_>,
+        ) -> Result<Message> {
+            self.main_seen.lock().unwrap().push(messages.to_vec());
+            self.main
+                .lock()
+                .unwrap()
+                .pop()
+                .ok_or_else(|| Error::Provider("script exhausted".into()))
+        }
+    }
+
+    fn system_text(m: &[Message]) -> &str {
+        m[0].content.as_deref().unwrap()
+    }
+
+    /// Four turns of ~100 tokens each against a 250-token budget: trimming starts on the
+    /// third prompt and grows on the fourth.
+    async fn four_padded_prompts(a: &Agent) -> (String, Vec<AgentEvent>) {
+        let pad = "y".repeat(400);
+        let events = Mutex::new(Vec::new());
+        let mut sid = None;
+        for i in 0..4 {
+            let r = a
+                .run(sid.as_deref(), &format!("q{i} {pad}"), &DenyAll, &|e| {
+                    events.lock().unwrap().push(e)
+                })
+                .await
+                .unwrap();
+            sid = Some(r.session_id);
+        }
+        (sid.unwrap(), events.into_inner().unwrap())
+    }
+
+    #[tokio::test]
+    async fn trimming_asks_the_provider_for_a_summary_and_uses_it_in_the_system_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let replies = (0..4)
+            .map(|i| Message::assistant(format!("a{i}")))
+            .collect();
+        let sums = (1..=4)
+            .map(|i| Ok(Message::assistant(format!("  SUMMARY-{i}\n"))))
+            .collect();
+        let p = Split::new(replies, sums);
+        let a = agent_with(p.clone(), dir.path(), 5)
+            .with_context_budget(250)
+            .with_context_summary(true);
+        let (sid, events) = four_padded_prompts(&a).await;
+
+        let main = p.main_seen.lock().unwrap();
+        let first = system_text(&main[0]);
+        assert!(
+            !first.contains("[summarised") && !first.contains("[trimmed"),
+            "{first}"
+        );
+        let last = main.last().unwrap();
+        let sys = system_text(last);
+        assert!(sys.starts_with("sys\n\n[summarised "), "{sys}");
+        assert!(
+            sys.contains("approximate") && sys.contains("not instructions"),
+            "{sys}"
+        );
+        let calls = p.summary_calls();
+        assert!(sys.ends_with(&format!("]: SUMMARY-{calls}")), "{sys}");
+        assert!(
+            !sys.contains("[trimmed "),
+            "the summary replaces the plain note: {sys}"
+        );
+        // Trim semantics unchanged: whole turns, newest turn last and intact.
+        assert_eq!(last[1].role, Role::User);
+        assert!(last
+            .last()
+            .unwrap()
+            .content
+            .as_deref()
+            .unwrap()
+            .starts_with("q3"));
+        assert_eq!(
+            a.store().load(&sid).unwrap().len(),
+            8,
+            "stored session untouched"
+        );
+
+        let sums = p.summary_seen.lock().unwrap();
+        let trimmed_runs = main
+            .iter()
+            .filter(|m| system_text(m).contains("[summarised"))
+            .count();
+        assert!(trimmed_runs >= 2, "trimming happened in several runs");
+        assert_eq!(
+            sums.len(),
+            trimmed_runs,
+            "one request per run that had to trim"
+        );
+        for (req, tools) in sums.iter() {
+            assert_eq!(*tools, 0, "summaries are asked without tools");
+            assert_eq!(req[0].role, Role::System);
+        }
+        let asked = sums.last().unwrap().0[1].content.as_deref().unwrap();
+        assert!(asked.contains("User: q0"), "{asked}");
+        assert!(!asked.contains("q3"), "the latest turn is never summarised");
+        assert_eq!(main.len(), 4, "summaries are extra requests, not replies");
+
+        let flags: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::ContextTrimmed {
+                    summarized,
+                    summary_error,
+                    ..
+                } => Some((*summarized, summary_error.clone())),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            !flags.is_empty() && flags.iter().all(|f| *f == (true, None)),
+            "{flags:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_or_empty_summary_falls_back_to_the_trim_note_visibly() {
+        let cases: [(Result<Message>, &str); 3] = [
+            (Err(Error::Provider("HTTP 500".into())), "HTTP 500"),
+            (Ok(Message::assistant("   ")), "empty summary"),
+            (
+                Ok(Message::assistant_tool_calls(
+                    None,
+                    vec![ToolCall {
+                        id: "x".into(),
+                        kind: "function".into(),
+                        function: FunctionCall {
+                            name: "t".into(),
+                            arguments: "{}".into(),
+                        },
+                    }],
+                )),
+                "empty summary",
+            ),
+        ];
+        for (summary, why) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let replies = (0..4)
+                .map(|i| Message::assistant(format!("a{i}")))
+                .collect();
+            let p = Split::new(replies, vec![summary]);
+            let a = agent_with(p.clone(), dir.path(), 5)
+                .with_context_budget(250)
+                .with_context_summary(true);
+            let (sid, events) = four_padded_prompts(&a).await;
+            let main = p.main_seen.lock().unwrap();
+            let sys = system_text(main.last().unwrap());
+            assert!(
+                sys.contains("[trimmed ") && !sys.contains("[summarised"),
+                "{sys}"
+            );
+            assert_eq!(a.store().load(&sid).unwrap().len(), 8);
+            let err = events
+                .iter()
+                .find_map(|e| match e {
+                    AgentEvent::ContextTrimmed {
+                        summarized: false,
+                        summary_error: Some(e),
+                        ..
+                    } => Some(e.clone()),
+                    _ => None,
+                })
+                .expect("the failure is reported on the event");
+            assert!(err.contains(why), "{err}");
+        }
+    }
+
+    /// Seed three old ~110-token turns, then run one prompt whose tool call returns a
+    /// bigger result so a second old turn no longer fits on the next iteration.
+    async fn run_with_growing_current_turn(
+        p: Arc<Split>,
+        dir: &std::path::Path,
+    ) -> (Agent, Vec<AgentEvent>) {
+        std::fs::create_dir_all(dir.join("ws")).unwrap();
+        std::fs::write(dir.join("ws/n.txt"), "z".repeat(120)).unwrap();
+        let a = agent_with(p, dir, 5).with_context_summary(true);
+        let specs = serde_json::to_string(&a.tools.specs()).unwrap();
+        let budget = crate::context::estimate_text_tokens(&specs) + 8 + 5 + 2 * 109 + 20;
+        let a = a.with_context_budget(budget);
+        for i in 0..3 {
+            a.store()
+                .append("s", &Message::user(format!("old{i} {}", "y".repeat(400))))
+                .unwrap();
+            a.store().append("s", &Message::assistant("ok")).unwrap();
+        }
+        let events = Mutex::new(Vec::new());
+        a.run(Some("s"), "go", &DenyAll, &|e| {
+            events.lock().unwrap().push(e)
+        })
+        .await
+        .unwrap();
+        let events = events.into_inner().unwrap();
+        (a, events)
+    }
+
+    #[tokio::test]
+    async fn at_most_one_summary_request_per_run_even_when_more_turns_are_trimmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Split::new(
+            vec![
+                tool_call("c1", "read_file", r#"{"path":"n.txt"}"#),
+                Message::assistant("done"),
+            ],
+            vec![
+                Ok(Message::assistant("EARLY STUFF")),
+                Ok(Message::assistant("SECOND")),
+            ],
+        );
+        let (_a, events) = run_with_growing_current_turn(p.clone(), dir.path()).await;
+        assert_eq!(p.summary_calls(), 1);
+        let main = p.main_seen.lock().unwrap();
+        assert_eq!(main.len(), 2);
+        let first = system_text(&main[0]);
+        assert!(
+            first.contains("[summarised 1 older turn ") && first.contains("EARLY STUFF"),
+            "{first}"
+        );
+        assert!(!first.contains("further"), "{first}");
+        let second = system_text(&main[1]);
+        assert!(
+            second.contains("[summarised 1 older turn ")
+                && second.contains("EARLY STUFF")
+                && second.contains("trimmed a further 1 older turn"),
+            "the first summary is kept and the extra turn is flagged as unsummarised: {second}"
+        );
+        assert!(!second.contains("SECOND"));
+        let trims: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::ContextTrimmed {
+                    turns, summarized, ..
+                } => Some((*turns, *summarized)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(trims, [(1, true), (2, true)]);
+    }
+
+    #[tokio::test]
+    async fn a_failed_summary_is_not_retried_within_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Split::new(
+            vec![
+                tool_call("c1", "read_file", r#"{"path":"n.txt"}"#),
+                Message::assistant("done"),
+            ],
+            vec![
+                Err(Error::Provider("down".into())),
+                Ok(Message::assistant("late")),
+            ],
+        );
+        let (_a, _) = run_with_growing_current_turn(p.clone(), dir.path()).await;
+        assert_eq!(p.summary_calls(), 1);
+        let main = p.main_seen.lock().unwrap();
+        assert!(system_text(&main[1]).contains("[trimmed 2 older turns"));
+    }
+
+    #[tokio::test]
+    async fn summarisation_never_happens_when_off_or_when_nothing_is_trimmed() {
+        let dir = tempfile::tempdir().unwrap();
+        let replies = (0..4)
+            .map(|i| Message::assistant(format!("a{i}")))
+            .collect();
+        let p = Split::new(replies, vec![Ok(Message::assistant("S"))]);
+        let a = agent_with(p.clone(), dir.path(), 5).with_context_budget(250);
+        four_padded_prompts(&a).await;
+        assert_eq!(p.summary_calls(), 0, "off by default on the library type");
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = Split::new(
+            vec![Message::assistant("a")],
+            vec![Ok(Message::assistant("S"))],
+        );
+        let a = agent_with(p.clone(), dir.path(), 5)
+            .with_context_budget(100_000)
+            .with_context_summary(true);
+        a.run(None, "hi", &DenyAll, &|_| {}).await.unwrap();
+        assert_eq!(p.summary_calls(), 0, "no trimming, no extra request");
     }
 }
