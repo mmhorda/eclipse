@@ -55,7 +55,7 @@ checked in CI), licence `Apache-2.0`.
 |--------|---------|
 | `config` | `Config` and its sections (`ProviderConfig`, `AgentConfig`, `ToolsConfig`, `SessionsConfig`, `WebConfig`), `Policy` (`deny`/`ask`/`allow`), `FetchHtml` (`text`/`raw`), XDG path resolution, env overrides, starter-file writer, redacted TOML output. |
 | `message` | OpenAI-compatible chat types: `Role`, `Message` (`content` optional, `tool_calls`, `tool_call_id`), `ToolCall`, `FunctionCall` (arguments kept as the model's raw JSON string). |
-| `runtime` | `Agent`: the model ⇄ tool loop, persistence as it goes, the in-process session mutex plus the cross-process `flock`, cancellation check points, events (`AgentEvent`), memory status (`MemoryStatus`), and the auxiliary-provider slot (`aux`, defaulting to the main provider) that the trimmed-turn summary goes through. |
+| `runtime` | `Agent`: the model ⇄ tool loop, persistence as it goes, the in-process session mutex plus the cross-process `flock`, cancellation check points, events (`AgentEvent`), memory status (`MemoryStatus`), and the auxiliary-provider slot (`aux`, defaulting to the selected route's provider; `[provider] aux` fills it from a route by name) that the trimmed-turn summary goes through. |
 | `cancel` | `Cancel`: a cloneable cancellation token (`AtomicBool` + `Notify`) with `cancel`, `is_cancelled` and an awaitable `cancelled`. |
 | `plugins` | `load` / `Plugins`: discover and parse `plugin.toml` manifests, build `CommandTool`s and `Hook`s, collect `ProviderProfile`s and prompt fragments. `Hooks::before` / `Hooks::after` run the hook processes. Nothing here links to plugin code. |
 | `provider` | `ChatProvider` trait (`chat`, `chat_stream`; the default `chat_stream` just calls `chat`) and `OpenAiProvider` (`reqwest`): request building and typed `RequestOptions`, wire profiles, the retry policy, SSE streaming and the one-retry rule for a cut stream. |
@@ -577,8 +577,9 @@ nothing else happens: no router is built and the one provider is called directly
 "behaviour exactly as today" means in code. With `Fallback` or `Pinned`, `provider_for_run` builds
 a fresh `Router` for each run (its state is the run's record of what has failed) and returns it
 beside the provider, so `run_cancellable_with` can copy `Router::hops()` into `RunResult.hops`
-after the loop. Per-agent settings (`context_budget_tokens`, `context_summarize`) and the
-auxiliary slot come from the first route; a hop to a route with a smaller context window
+after the loop. Per-agent settings (`context_budget_tokens`, `context_summarize`) come from the
+first route, and so does the auxiliary slot unless `[provider] aux` names another (next
+section); a hop to a route with a smaller context window
 surfaces as that server's 400, which fails the run and names the route. `--model` and `/model`
 change the first route's model only (`route_infos()` reports it). A pinned route is a chain of
 one, so its failures are named too. The error path needs no event: a failed run carries the
@@ -594,6 +595,54 @@ same and stores the hops in `Status::last_hops`; the full-screen interface recei
 `UiEvent::Routed` before `Done`. `eclipse models` asks `Agent::list_models`, which goes to the
 selected route's `base_url`. `config show` prints `# routes:` comment lines from `chain()`
 above the redacted TOML. The dashboard shows the first route's model name only.
+
+## Auxiliary tasks and the role table
+
+An auxiliary task is work the agent does on its own behalf, never for the user. Today there is
+one: the summary of trimmed turns. It is **one request, no tools, no session, no approval**, and
+it never reaches the transcript: `Agent::summarise` calls `aux.chat(&request, &[])` and the
+reply becomes a note in the next request's system prompt. (The one thing it leaves behind is the
+session's `<id>.memory.json` sidecar, which is the existing M5 memory feature and belongs to the
+user's session, not to the aux call. The aux call has no session id of its own.) If a task needs
+tools, a transcript or approvals it is a subagent (slice 3), not an aux task.
+
+**The slot.** `Agent.aux` is an `Arc<dyn ChatProvider>`, defaulting to the selected route's
+provider (`Agent::new`, `with_routes`). `with_aux_provider` replaces it; `with_aux_route`
+does the same from an `AgentRoute` and also records the route's name for the role table.
+`[provider] aux = "cheap"` is a route lookup: `Config::validate_routes` checks at load that the
+name is a declared route (an unknown one lists the routes that exist; an empty one and an `aux`
+inside a `[[provider.route]]` are refused, like `fallback` and `route`), `Config::chain()`
+resolves it into `Chain.aux` and checks it has a `base_url` and `model`, and
+`Agent::from_config_with_env` builds an `OpenAiProvider` from that route's own settings and
+passes it through `with_aux_route`. It is built separately from the turn's provider even when
+both are the same route, so an aux request never shares a usage slot with a turn. Unset, `Chain.aux`
+is `None` and the slot is what it always was. A pin does not move an explicit `aux`: pinning is
+about where the user's work goes. A pinned run with `aux` unset summarises on the pinned route,
+because that is the selected one.
+
+**No router, no chain.** The aux slot has no `Router`. A dead aux route spends its own
+`max_retries` (default 3 with backoff, about fourteen seconds) once, then `summarise` returns
+`Err`, the run keeps the plain `[trimmed ...]` note and `ContextTrimmed.summary_error` says why.
+That is the unchanged "fall back to the plain note" path. It is left this way on purpose: a
+summary is throwaway work, walking a fallback chain for it would hide a dead route behind
+extra latency and spend another route's tokens on housekeeping, and the summary is at most one
+attempt per run anyway. Set `max_retries = 0` on the aux route to make it fail fast. The unset
+case has the same wart as before: aux stays on the first route even after a run hopped off it.
+`/model` changes the turn's provider only; the aux provider was built at start.
+
+**The role table.** `router::role_table(aux, selected)` is the one answer to "which route does
+each role use", over the constant `ROLES`. `Chain::roles()` (used by `config show`) and
+`Agent::roles()` (used by `build_status` and `build_panel`) both call it, so the three
+readouts cannot disagree. A `RoleRoute` renders as `summary → cheap`, or
+`summary → local (no aux route set)` when `aux` is unset (`default` when no chain is configured).
+`/status` and the panel print an `aux` row only when `aux` is set, so a config that does not
+use it sees nothing new.
+
+**Only roles that exist get a row.** `summary` exists. There is no `title` role: nothing in the
+tree generates a session title (a title is `SessionStore::rename`, typed by the user), so a
+`title` row would be a config key with no consumer. `delegate` is slice 3 (subagents) and arrives
+with it. Neither was forgotten. Adding a role means adding it to `ROLES` together with the code
+that consumes it.
 
 ## One description per tool
 
@@ -753,7 +802,8 @@ Disabled unless `provider.context_budget_tokens > 0`.
   `[trimmed N older turn(s) (M message(s)) to fit the context budget; earlier conversation is not shown]`.
 - **Summarisation** (`provider.context_summarize`): the runtime makes **at most one**
   summary attempt per run (states `Untried`/`Done`/`Failed`; a failure is not retried
-  and falls back to the plain note). The summary request is non-streaming with no tools;
+  and falls back to the plain note). The request goes to the auxiliary provider (see
+  "Auxiliary tasks and the role table"). It is non-streaming with no tools;
   its input is capped at 20 000 characters in total and 2 000 per message; the system
   prompt for it tells the model to treat the excerpt as data, not instructions; the
   result is capped at 2 000 characters (plus an ellipsis). The note then reads

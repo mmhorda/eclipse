@@ -215,6 +215,11 @@ pub struct ProviderConfig {
     /// Unset means "just the `default` route", which is what a config without routes does.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback: Option<Vec<String>>,
+    /// The route that does the agent's own housekeeping — the summary of trimmed turns — and
+    /// never the user's work. Only meaningful directly under `[provider]`; a route that carries
+    /// one is a config error. Unset means "the route this run is on".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aux: Option<String>,
     /// `[[provider.route]]`: named, complete provider configurations. Only meaningful
     /// directly under `[provider]`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -295,6 +300,7 @@ impl NamedRoute {
         let mut config = config.clone();
         config.route.clear();
         config.fallback = None;
+        config.aux = None;
         Self {
             name: name.to_string(),
             config,
@@ -340,6 +346,18 @@ pub enum ChainSource {
 pub struct Chain {
     pub routes: Vec<NamedRoute>,
     pub source: ChainSource,
+    /// The route `[provider] aux` names; `None` when unset, which means the first of `routes`.
+    pub aux: Option<NamedRoute>,
+}
+
+impl Chain {
+    /// Which route each role uses: the one answer `config show`, `/status` and the panel share.
+    pub fn roles(&self) -> Vec<crate::router::RoleRoute> {
+        crate::router::role_table(
+            self.aux.as_ref().map(|r| r.name.as_str()),
+            self.routes.first().map_or("", |r| r.name.as_str()),
+        )
+    }
 }
 
 /// `api_key_env` (and an explicit override) resolved against `env`. Kept as one function so
@@ -378,6 +396,7 @@ impl Default for ProviderConfig {
             tool_choice: None,
             extra_body: None,
             fallback: None,
+            aux: None,
             route: Vec::new(),
         }
     }
@@ -398,6 +417,7 @@ impl fmt::Debug for ProviderConfig {
             .field("context_budget_tokens", &self.context_budget_tokens)
             .field("context_summarize", &self.context_summarize)
             .field("fallback", &self.fallback)
+            .field("aux", &self.aux)
             .field("route", &self.route)
             .finish()
     }
@@ -903,10 +923,10 @@ impl Config {
                      route of that name; rename the route, or move its settings out of [provider]"
                 )));
             }
-            if r.config.fallback.is_some() || !r.config.route.is_empty() {
+            if r.config.fallback.is_some() || r.config.aux.is_some() || !r.config.route.is_empty() {
                 return Err(Error::Config(format!(
-                    "route `{name}` has its own `fallback` or `route`; those belong directly \
-                     under [provider], not inside a route"
+                    "route `{name}` has its own `fallback`, `aux` or `route`; those belong \
+                     directly under [provider], not inside a route"
                 )));
             }
             if r.config.base_url.trim().is_empty() {
@@ -947,6 +967,21 @@ impl Config {
                     )));
                 }
                 listed.push(name);
+            }
+        }
+        if let Some(aux) = &p.aux {
+            if aux.trim().is_empty() {
+                return Err(Error::Config(
+                    "provider.aux is empty; name the route that does housekeeping, or remove \
+                     the key to use the route the run is on"
+                        .into(),
+                ));
+            }
+            if !self.declared_routes().iter().any(|r| &r.name == aux) {
+                return Err(Error::Config(format!(
+                    "provider.aux names `{aux}`, which is not a route. Routes that exist: {}",
+                    self.route_names()
+                )));
             }
         }
         Ok(())
@@ -1017,7 +1052,16 @@ impl Config {
         for route in &routes {
             route.require_endpoint(source)?;
         }
-        Ok(Chain { routes, source })
+        // validate_routes proved the name is declared.
+        let aux = self.provider.aux.as_deref().and_then(find);
+        if let Some(aux) = &aux {
+            aux.require_endpoint(source)?;
+        }
+        Ok(Chain {
+            routes,
+            source,
+            aux,
+        })
     }
 
     pub fn sessions_dir(&self, env: EnvFn) -> Result<PathBuf> {
@@ -2307,6 +2351,80 @@ model = \"large\"
             "[[provider.route]]\nname=\"r\"\nbase_url=\"u\"\nmodel=\"m\"\nfallback=[\"r\"]\n",
         );
         assert!(e.contains("`r`") && e.contains("directly"), "{e}");
+    }
+
+    const WITH_AUX: &str = "\
+[provider]
+base_url = \"http://d/v1\"
+model = \"dm\"
+aux = \"cheap\"
+[[provider.route]]
+name = \"cheap\"
+base_url = \"http://c/v1\"
+model = \"cm\"
+";
+
+    #[test]
+    fn aux_names_a_route_and_the_role_table_says_so() {
+        let chain = parse(WITH_AUX).chain().unwrap();
+        assert_eq!(chain.aux.as_ref().map(|r| r.name.as_str()), Some("cheap"));
+        assert_eq!(chain.aux.unwrap().config.model, "cm");
+        let roles = parse(WITH_AUX).chain().unwrap().roles();
+        assert_eq!(roles.len(), 1, "only roles that exist get a row");
+        assert_eq!(roles[0].to_string(), "summary \u{2192} cheap");
+    }
+
+    #[test]
+    fn with_no_aux_the_summary_role_uses_the_selected_route_and_says_it_was_not_set() {
+        let chain = parse(TWO_ROUTES).chain().unwrap();
+        assert!(chain.aux.is_none());
+        assert_eq!(
+            chain.roles()[0].to_string(),
+            "summary \u{2192} local (no aux route set)"
+        );
+        let bare = parse("[provider]\nbase_url=\"u\"\nmodel=\"m\"\n");
+        assert_eq!(
+            bare.chain().unwrap().roles()[0].to_string(),
+            "summary \u{2192} default (no aux route set)"
+        );
+    }
+
+    #[test]
+    fn an_unknown_aux_route_is_refused_listing_the_routes_that_exist() {
+        let e = refusal(&WITH_AUX.replace("aux = \"cheap\"", "aux = \"ghost\""));
+        assert!(
+            e.contains("provider.aux names `ghost`") && e.contains("default, cheap"),
+            "{e}"
+        );
+        let e = refusal(&WITH_AUX.replace("aux = \"cheap\"", "aux = \"\""));
+        assert!(e.contains("provider.aux is empty"), "{e}");
+    }
+
+    #[test]
+    fn aux_inside_a_route_is_refused_like_fallback_and_route() {
+        let e = refusal(
+            "[[provider.route]]\nname=\"r\"\nbase_url=\"u\"\nmodel=\"m\"\naux=\"r\"\n\
+             [provider]\nfallback=[\"r\"]\n",
+        );
+        assert!(
+            e.contains("`r`") && e.contains("`aux`") && e.contains("directly"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_wrong_typed_aux_is_an_error_naming_the_key() {
+        let e = Config::from_toml_str("[provider]\naux = 3\n").unwrap_err();
+        assert!(e.contains("aux"), "{e}");
+    }
+
+    #[test]
+    fn aux_may_name_the_default_route_when_provider_is_one() {
+        let c = parse(&WITH_AUX.replace("aux = \"cheap\"", "aux = \"default\""));
+        assert_eq!(c.chain().unwrap().aux.unwrap().name, "default");
+        let tuning_only = "[provider]\naux = \"default\"\nmax_retries = 1\n\
+             [[provider.route]]\nname=\"r\"\nbase_url=\"u\"\nmodel=\"m\"\n";
+        assert!(refusal(tuning_only).contains("Routes that exist: r"));
     }
 
     #[test]

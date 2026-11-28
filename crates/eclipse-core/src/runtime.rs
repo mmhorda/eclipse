@@ -144,8 +144,10 @@ pub struct Agent {
     /// trimmed turns today. A separate slot rather than a second `Agent`, because an aux task
     /// is one request with its own model, not a run: it has no tools, no session and no
     /// approval. Defaults to the main provider, so nothing changes until something sets it.
-    /// M12 turns this into a route by name (`[provider] aux = "cheap"`).
+    /// `[provider] aux = "cheap"` fills it from a route by name ([`Agent::with_aux_route`]).
     aux: Arc<dyn ChatProvider>,
+    /// The route `aux` came from; `None` when it is the selected route's own provider.
+    aux_name: Option<String>,
     tools: Arc<ToolRegistry>,
     store: SessionStore,
     system_prompt: String,
@@ -287,6 +289,7 @@ impl Agent {
             chain_source: crate::config::ChainSource::Default,
             model_override: Mutex::default(),
             aux: Arc::clone(&provider),
+            aux_name: None,
             provider,
             tools,
             store,
@@ -412,6 +415,7 @@ impl Agent {
         if let Some(first) = routes.first() {
             self.provider = Arc::clone(&first.provider);
             self.aux = Arc::clone(&first.provider);
+            self.aux_name = None;
             self.provider_cfg = Some(first.config.clone());
         }
         if source != crate::config::ChainSource::Default {
@@ -463,7 +467,29 @@ impl Agent {
     /// provider. The agent does the rest of the work with the main one.
     pub fn with_aux_provider(mut self, aux: Arc<dyn ChatProvider>) -> Self {
         self.aux = aux;
+        self.aux_name = None;
         self
+    }
+
+    /// Send auxiliary work to the route `[provider] aux` names. The route's own settings
+    /// (timeout, retries) govern the request: a dead aux route spends its own `max_retries`,
+    /// and the summary then falls back to the plain trim note. It has no router and no chain,
+    /// because a summary is not worth walking one.
+    pub fn with_aux_route(self, route: AgentRoute) -> Self {
+        let name = route.name;
+        let mut agent = self.with_aux_provider(route.provider);
+        agent.aux_name = Some(name);
+        agent
+    }
+
+    /// Which route each role uses: [`crate::router::role_table`] over what this agent holds.
+    pub fn roles(&self) -> Vec<crate::router::RoleRoute> {
+        let selected = self
+            .routes
+            .first()
+            .map(|r| r.name.as_str())
+            .unwrap_or(crate::config::DEFAULT_ROUTE);
+        crate::router::role_table(self.aux_name.as_deref(), selected)
     }
 
     pub fn aux_provider(&self) -> &Arc<dyn ChatProvider> {
@@ -647,7 +673,26 @@ impl Agent {
             .first()
             .map(|r| Arc::clone(&r.provider))
             .ok_or_else(|| Error::Config("no provider route is configured".into()))?;
-        Ok(Self::new(
+        // A provider of its own, so the aux request never shares a usage slot with the turn.
+        let aux = match &chain.aux {
+            Some(route) => {
+                let provider =
+                    OpenAiProvider::with_profiles(&route.config, &loaded.provider_profiles())
+                        .map_err(|e| match e {
+                            Error::Config(m) => {
+                                Error::Config(format!("aux route `{}`: {m}", route.name))
+                            }
+                            e => e,
+                        })?;
+                Some(AgentRoute {
+                    name: route.name.clone(),
+                    config: route.config.clone(),
+                    provider: Arc::new(provider),
+                })
+            }
+            None => None,
+        };
+        let agent = Self::new(
             first_provider,
             Arc::new(registry),
             store,
@@ -661,7 +706,11 @@ impl Agent {
         .with_context_summary(selected.context_summarize)
         .with_lock_wait(std::time::Duration::from_secs(cfg.sessions.lock_wait_secs))
         .with_routes(routes, chain.source)
-        .with_plugins(loaded))
+        .with_plugins(loaded);
+        Ok(match aux {
+            Some(aux) => agent.with_aux_route(aux),
+            None => agent,
+        })
     }
 
     pub fn store(&self) -> &SessionStore {

@@ -9,24 +9,28 @@ use eclipse_core::error::{Error, ProviderFailure};
 use eclipse_core::tools::AllowAll;
 use eclipse_core::Agent;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const OK_BODY: &str =
     r#"{"choices":[{"message":{"role":"assistant","content":"hello from here"}}]}"#;
 
-/// A server that answers every request with `status` and `body`, counting them.
-async fn serve(status: &'static str, body: &'static str) -> (String, Arc<AtomicUsize>) {
+/// A server that answers every request with `status` and `body`, handing each request body to
+/// `record`.
+async fn spawn_server(
+    status: &'static str,
+    body: &'static str,
+    record: impl Fn(String) + Send + Sync + 'static,
+) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
-    let seen = Arc::new(AtomicUsize::new(0));
-    let counter = Arc::clone(&seen);
+    let record = Arc::new(record);
     tokio::spawn(async move {
         loop {
             let Ok((mut s, _)) = listener.accept().await else {
                 break;
             };
-            let counter = Arc::clone(&counter);
+            let record = Arc::clone(&record);
             tokio::spawn(async move {
                 let mut buf = Vec::new();
                 loop {
@@ -46,10 +50,10 @@ async fn serve(status: &'static str, body: &'static str) -> (String, Arc<AtomicU
                         .find_map(|l| l.strip_prefix("content-length: ")?.trim().parse().ok())
                         .unwrap_or(0usize);
                     if buf.len() >= idx + 4 + len {
+                        record(text[idx + 4..].to_string());
                         break;
                     }
                 }
-                counter.fetch_add(1, Ordering::SeqCst);
                 let resp = format!(
                     "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
@@ -58,6 +62,28 @@ async fn serve(status: &'static str, body: &'static str) -> (String, Arc<AtomicU
             });
         }
     });
+    base
+}
+
+/// A server that answers every request with `status` and `body`, counting them.
+async fn serve(status: &'static str, body: &'static str) -> (String, Arc<AtomicUsize>) {
+    let seen = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&seen);
+    let base = spawn_server(status, body, move |_| {
+        counter.fetch_add(1, Ordering::SeqCst);
+    })
+    .await;
+    (base, seen)
+}
+
+/// A server that answers every request with `body` and keeps what it was asked.
+async fn serve_recording(body: &'static str) -> (String, Arc<Mutex<Vec<String>>>) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    let base = spawn_server("200 OK", body, move |req| {
+        log.lock().unwrap().push(req);
+    })
+    .await;
     (base, seen)
 }
 
@@ -301,4 +327,210 @@ async fn a_model_chosen_at_runtime_applies_to_the_first_route_only() {
         .map(|i| i.model.clone())
         .collect();
     assert_eq!(shown, ["other", "big-model"]);
+}
+
+// ---- auxiliary tasks (M12, slice 2) ----
+
+const SUMMARY_BODY: &str =
+    r#"{"choices":[{"message":{"role":"assistant","content":"AUX-SUMMARY: padding, mostly"}}]}"#;
+
+/// Tuning that makes four long prompts in one session force a trim, with streaming and
+/// retries off so a server's answer or silence is the whole story.
+const TRIMMING: &str = "context_budget_tokens = 250\nstream = false\nmax_retries = 0\n";
+
+/// Four long prompts in one session: the third and fourth no longer fit the budget.
+async fn four_long_turns(agent: &Agent) -> (String, Vec<eclipse_core::AgentEvent>) {
+    let pad = "y".repeat(400);
+    let events = Mutex::new(Vec::new());
+    let mut sid: Option<String> = None;
+    for i in 0..4 {
+        let run = agent
+            .run(sid.as_deref(), &format!("q{i} {pad}"), &AllowAll, &|e| {
+                events.lock().unwrap().push(e)
+            })
+            .await
+            .expect("the turn completes");
+        sid = Some(run.session_id);
+    }
+    (sid.unwrap(), events.into_inner().unwrap())
+}
+
+fn summary_requests(seen: &Arc<Mutex<Vec<String>>>) -> usize {
+    seen.lock()
+        .unwrap()
+        .iter()
+        .filter(|b| b.contains("Conversation excerpt to summarise"))
+        .count()
+}
+
+#[tokio::test]
+async fn the_summary_goes_to_the_aux_route_while_the_turn_goes_to_the_default() {
+    let (main, main_seen) = serve_recording(OK_BODY).await;
+    let (cheap, cheap_seen) = serve_recording(SUMMARY_BODY).await;
+    let toml = format!(
+        "[provider]\nbase_url = \"{main}\"\nmodel = \"main-model\"\naux = \"cheap\"\n{TRIMMING}\
+         [[provider.route]]\nname = \"cheap\"\nbase_url = \"{cheap}\"\nmodel = \"cheap-model\"\n\
+         stream = false\nmax_retries = 0\n"
+    );
+    let fx = Fixture::new(&toml, &[]);
+    let agent = fx.agent();
+    assert_eq!(agent.roles()[0].to_string(), "summary \u{2192} cheap");
+    let (sid, events) = four_long_turns(&agent).await;
+
+    let main_bodies = main_seen.lock().unwrap().clone();
+    assert_eq!(
+        main_bodies.len(),
+        4,
+        "the default served every turn, and only the turns"
+    );
+    assert!(main_bodies.iter().all(|b| b.contains("main-model")));
+    assert_eq!(
+        summary_requests(&main_seen),
+        0,
+        "the default was never asked to summarise"
+    );
+    assert!(
+        main_bodies.last().unwrap().contains("AUX-SUMMARY"),
+        "the summary the aux route wrote went into the next turn's prompt"
+    );
+
+    let cheap_bodies = cheap_seen.lock().unwrap().clone();
+    assert!(!cheap_bodies.is_empty(), "the aux route was asked");
+    assert!(
+        cheap_bodies
+            .iter()
+            .all(|b| b.contains("cheap-model") && b.contains("Conversation excerpt to summarise")),
+        "and only to summarise"
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            eclipse_core::AgentEvent::ContextTrimmed {
+                summarized: true,
+                ..
+            }
+        )),
+        "the readout says the trim was summarised"
+    );
+
+    // One request, no tools, no session, never in the transcript.
+    for raw in &cheap_bodies {
+        let body: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert!(
+            body.get("tools").is_none(),
+            "an aux request carries no tools: {body}"
+        );
+    }
+    assert_eq!(
+        fx.agent().store().list().unwrap().len(),
+        1,
+        "aux made no session of its own"
+    );
+    let transcript = agent.store().load(&sid).unwrap();
+    assert_eq!(
+        transcript.len(),
+        8,
+        "four turns, two messages each, nothing from aux"
+    );
+    assert!(transcript.iter().all(|m| {
+        let text = m.content.as_deref().unwrap_or_default();
+        !text.contains("AUX-SUMMARY") && !text.contains("Conversation excerpt")
+    }));
+}
+
+#[tokio::test]
+async fn with_no_aux_the_summary_goes_to_the_route_the_run_is_on() {
+    let (local, local_seen) = serve_recording(SUMMARY_BODY).await;
+    let (big, big_seen) = serve_recording(OK_BODY).await;
+    let toml = format!(
+        "[provider]\nfallback = [\"local\", \"big\"]\n\
+         [[provider.route]]\nname = \"local\"\nbase_url = \"{local}\"\nmodel = \"local-model\"\n{TRIMMING}\
+         [[provider.route]]\nname = \"big\"\nbase_url = \"{big}\"\nmodel = \"big-model\"\n{TRIMMING}"
+    );
+    let fx = Fixture::new(&toml, &[]);
+    let agent = fx.agent();
+    assert_eq!(
+        agent.roles()[0].to_string(),
+        "summary \u{2192} local (no aux route set)"
+    );
+    four_long_turns(&agent).await;
+    assert!(
+        summary_requests(&local_seen) >= 1,
+        "the first route summarised"
+    );
+    assert_eq!(big_seen.lock().unwrap().len(), 0, "and nothing hopped");
+}
+
+#[tokio::test]
+async fn a_pinned_runs_aux_defaults_to_the_pinned_route_and_an_aux_that_is_set_still_applies() {
+    let (local, local_seen) = serve_recording(OK_BODY).await;
+    let (big, big_seen) = serve_recording(SUMMARY_BODY).await;
+    let (cheap, cheap_seen) = serve_recording(SUMMARY_BODY).await;
+    let routes = format!(
+        "[[provider.route]]\nname = \"local\"\nbase_url = \"{local}\"\nmodel = \"local-model\"\n{TRIMMING}\
+         [[provider.route]]\nname = \"big\"\nbase_url = \"{big}\"\nmodel = \"big-model\"\n{TRIMMING}\
+         [[provider.route]]\nname = \"cheap\"\nbase_url = \"{cheap}\"\nmodel = \"cheap-model\"\n{TRIMMING}"
+    );
+    let mut fx = Fixture::new(
+        &format!("[provider]\nfallback = [\"local\", \"big\"]\n{routes}"),
+        &[],
+    );
+    fx.pin(Some("big"));
+    four_long_turns(&fx.agent()).await;
+    assert!(
+        summary_requests(&big_seen) >= 1,
+        "the pinned route summarised"
+    );
+    assert_eq!(local_seen.lock().unwrap().len(), 0);
+
+    let mut fx = Fixture::new(
+        &format!("[provider]\nfallback = [\"local\", \"big\"]\naux = \"cheap\"\n{routes}"),
+        &[],
+    );
+    fx.pin(Some("big"));
+    four_long_turns(&fx.agent()).await;
+    assert!(
+        summary_requests(&cheap_seen) >= 1,
+        "pinning is about the user's work; aux still goes where the config says"
+    );
+}
+
+#[tokio::test]
+async fn a_dead_aux_route_costs_the_summary_and_nothing_else() {
+    let (main, main_seen) = serve_recording(OK_BODY).await;
+    let toml = format!(
+        "[provider]\nbase_url = \"{main}\"\nmodel = \"main-model\"\naux = \"cheap\"\n{TRIMMING}\
+         [[provider.route]]\nname = \"cheap\"\nbase_url = \"{}\"\nmodel = \"cheap-model\"\n\
+         stream = false\nmax_retries = 0\n",
+        dead()
+    );
+    let fx = Fixture::new(&toml, &[]);
+    let (_, events) = four_long_turns(&fx.agent()).await;
+    assert_eq!(
+        main_seen.lock().unwrap().len(),
+        4,
+        "every turn still completed"
+    );
+    assert_eq!(
+        summary_requests(&main_seen),
+        0,
+        "aux has no fallback to the main route"
+    );
+    assert!(
+        main_seen
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .contains("[trimmed "),
+        "the plain trim note stands in for the summary"
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        eclipse_core::AgentEvent::ContextTrimmed {
+            summarized: false,
+            summary_error: Some(_),
+            ..
+        }
+    )));
 }

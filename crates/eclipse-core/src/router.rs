@@ -82,6 +82,48 @@ pub struct RouteInfo {
     pub endpoint: String,
 }
 
+/// The jobs the agent does on its own behalf that can be sent to a route of their own.
+///
+/// Only roles with a consumer are listed. `summary` is the summary of trimmed turns. There is
+/// no `title` role: nothing generates a session title (a title is a `rename`, typed by the
+/// user), so a `title` row would be a config key with no consumer. `delegate` belongs to the
+/// subagents of M12 slice 3 and arrives with them.
+pub const ROLES: &[&str] = &["summary"];
+
+/// Which route one role uses, and whether the config said so.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoleRoute {
+    pub role: &'static str,
+    pub route: String,
+    /// `false` when `[provider] aux` is unset and the role uses the route the run is on.
+    pub set: bool,
+}
+
+impl fmt::Display for RoleRoute {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} \u{2192} {}", self.role, self.route)?;
+        if !self.set {
+            write!(f, " (no aux route set)")?;
+        }
+        Ok(())
+    }
+}
+
+/// Which route each role uses. The one answer to the question: `eclipse config show`, `/status`
+/// and the startup panel all print this, so they cannot disagree. `aux` is `[provider] aux`;
+/// `selected` is the first route of the chain, which is where a role with no route of its own
+/// goes.
+pub fn role_table(aux: Option<&str>, selected: &str) -> Vec<RoleRoute> {
+    ROLES
+        .iter()
+        .map(|role| RoleRoute {
+            role,
+            route: aux.unwrap_or(selected).to_string(),
+            set: aux.is_some(),
+        })
+        .collect()
+}
+
 /// One link of the chain: a name and the provider that talks to it.
 pub struct RouterEntry {
     pub name: String,
