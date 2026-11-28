@@ -511,3 +511,135 @@ fn run_with_piped_stdout_prints_markdown_source_without_ansi() {
     );
     assert!(!out.stderr.contains(&0x1b), "no ANSI on stderr either");
 }
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64
+}
+
+/// `rust-agent run hi` against a one-reply mock server, with `config_toml` as the config.
+fn run_with_config(home: &std::path::Path, config_toml: &str, extra: &[&str]) -> Output {
+    let (base, server) = serve_one_reply("ok");
+    let cfg = home.join("c.toml");
+    std::fs::write(&cfg, config_toml).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_rust-agent"))
+        .args(["--config", cfg.to_str().unwrap(), "run"])
+        .args(extra)
+        .arg("hi")
+        .env_clear()
+        .env("HOME", home)
+        .env("NO_COLOR", "1")
+        .env("RUST_AGENT_BASE_URL", &base)
+        .env("RUST_AGENT_MODEL", "m")
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    out
+}
+
+fn sessions_dir(home: &std::path::Path) -> std::path::PathBuf {
+    let dir = home.join(".local/state/rust-agent/sessions");
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn count_sessions(dir: &std::path::Path) -> usize {
+    std::fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+        .count()
+}
+
+#[test]
+fn auto_prune_is_off_by_default() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = sessions_dir(home.path());
+    for i in 0..5 {
+        seed_aged_session(&dir, &format!("s{i}"), 1_000 + i);
+    }
+    let out = run_with_config(home.path(), "[sessions]\nretention_keep_count = 1\n", &[]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(count_sessions(&dir), 6, "5 seeded + the new run");
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("auto-prune"));
+}
+
+#[test]
+fn auto_prune_deletes_at_most_ten_and_says_so() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = sessions_dir(home.path());
+    let now = now_ms();
+    for i in 0..12 {
+        seed_aged_session(&dir, &format!("s{i:02}"), now - 10_000 + i);
+    }
+    let out = run_with_config(
+        home.path(),
+        "[sessions]\nauto_prune = true\nretention_keep_count = 2\n",
+        &[],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("auto-prune: removed 10 old session(s)"),
+        "{err}"
+    );
+    assert_eq!(count_sessions(&dir), 3, "2 kept + the new run");
+    assert!(dir.join("s11.jsonl").exists() && dir.join("s10.jsonl").exists());
+    assert_eq!(stdout(&out), "ok\n", "reports go to stderr, not the reply");
+}
+
+#[test]
+fn auto_prune_refuses_to_delete_more_than_ten() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = sessions_dir(home.path());
+    let now = now_ms();
+    for i in 0..13 {
+        seed_aged_session(&dir, &format!("s{i:02}"), now - 10_000 + i);
+    }
+    let out = run_with_config(
+        home.path(),
+        "[sessions]\nauto_prune = true\nretention_keep_count = 2\n",
+        &[],
+    );
+    assert!(out.status.success(), "the run itself still works: {out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("auto-prune skipped: 11 sessions") && err.contains("nothing was deleted"),
+        "{err}"
+    );
+    assert_eq!(
+        count_sessions(&dir),
+        14,
+        "13 seeded + the new run, none deleted"
+    );
+}
+
+#[test]
+fn auto_prune_without_any_limit_never_deletes() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = sessions_dir(home.path());
+    seed_aged_session(&dir, "ancient", 1_000);
+    let out = run_with_config(home.path(), "[sessions]\nauto_prune = true\n", &[]);
+    assert!(out.status.success(), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("neither retention_keep_days"), "{err}");
+    assert!(dir.join("ancient.jsonl").exists());
+}
+
+#[test]
+fn auto_prune_keeps_the_session_being_resumed() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = sessions_dir(home.path());
+    seed_aged_session(&dir, "resume-me", 1_000);
+    seed_aged_session(&dir, "stale", 2_000);
+    let out = run_with_config(
+        home.path(),
+        "[sessions]\nauto_prune = true\nretention_keep_days = 30\n",
+        &["-s", "resume-me"],
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(dir.join("resume-me.jsonl").exists());
+    assert!(!dir.join("stale.jsonl").exists());
+}

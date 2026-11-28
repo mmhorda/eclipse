@@ -5,7 +5,7 @@ mod ui;
 use agent_core::config::{self, process_env, Config};
 use agent_core::message::Role;
 use agent_core::runtime::{Agent, AgentEvent};
-use agent_core::session::{now_ms, ExportFormat, SessionStore};
+use agent_core::session::{now_ms, AutoPrune, ExportFormat, SessionStore, PRUNE_CONFIRM_ABOVE};
 use agent_core::tools::{AllowAll, Approver};
 use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
@@ -105,9 +105,6 @@ enum SessionsCmd {
     },
 }
 
-/// `sessions prune` refuses to delete more than this many sessions without `--force`.
-const PRUNE_CONFIRM_ABOVE: usize = 10;
-
 #[derive(Clone, Copy, clap::ValueEnum)]
 enum ExportKind {
     Json,
@@ -166,6 +163,61 @@ impl Approver for TtyApprover {
         })
         .await
         .unwrap_or(false)
+    }
+}
+
+/// The one-line report for an automatic prune, or `None` when there is nothing to say.
+fn auto_prune_report(outcome: &AutoPrune, style: Style) -> Option<String> {
+    match outcome {
+        AutoPrune::Nothing => None,
+        AutoPrune::NoLimits => Some(format!(
+            "{} sessions.auto_prune is on but neither retention_keep_days nor \
+             retention_keep_count is set; nothing was pruned",
+            style.yellow("auto-prune:")
+        )),
+        AutoPrune::Pruned { removed, failed } => {
+            let mut line = format!("{} removed {removed} old session(s)", style.dim("auto-prune:"));
+            if *failed > 0 {
+                line.push_str(&format!(" ({failed} could not be deleted)"));
+            }
+            Some(line)
+        }
+        AutoPrune::Skipped { would_remove } => Some(format!(
+            "{} {would_remove} sessions match the retention policy, more than {PRUNE_CONFIRM_ABOVE}; \
+             nothing was deleted (review with `sessions list`, then run `sessions prune --force`)",
+            style.yellow("auto-prune skipped:")
+        )),
+    }
+}
+
+/// Apply `[sessions] auto_prune` (off by default) before a prompt or the REPL. Reports on
+/// stderr; a failure only warns, it never stops the run. `protect` is the session about to
+/// be resumed, which is never deleted.
+fn startup_auto_prune(cfg: &Config, protect: Option<&str>) {
+    if !cfg.sessions.auto_prune {
+        return;
+    }
+    let style = Style::for_stderr();
+    let result = cfg
+        .sessions_dir(&process_env)
+        .map_err(anyhow::Error::from)
+        .and_then(|dir| {
+            SessionStore::new(dir)
+                .auto_prune(
+                    cfg.sessions.retention_keep_days,
+                    cfg.sessions.retention_keep_count,
+                    now_ms(),
+                    protect,
+                )
+                .map_err(anyhow::Error::from)
+        });
+    match result {
+        Ok(outcome) => {
+            if let Some(line) = auto_prune_report(&outcome, style) {
+                eprintln!("{line}");
+            }
+        }
+        Err(e) => eprintln!("{} {e:#}", style.yellow("auto-prune failed:")),
     }
 }
 
@@ -379,11 +431,13 @@ async fn real_main() -> Result<()> {
             }
             let cfg = Config::load(cli.config.as_deref())?;
             let agent = Agent::from_config(&cfg)?;
+            startup_auto_prune(&cfg, session.as_deref());
             run_prompt(&agent, session.as_deref(), &text, cli.yes).await?;
         }
         None => {
             let cfg = Config::load(cli.config.as_deref())?;
             let agent = Agent::from_config(&cfg)?;
+            startup_auto_prune(&cfg, cli.session.as_deref());
             repl(agent, cli.session.clone(), cli.yes).await?;
         }
     }
@@ -406,6 +460,28 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn auto_prune_reports_say_what_happened_and_why_nothing_did() {
+        let plain = Style { color: false };
+        assert_eq!(auto_prune_report(&AutoPrune::Nothing, plain), None);
+        let pruned = auto_prune_report(
+            &AutoPrune::Pruned {
+                removed: 3,
+                failed: 1,
+            },
+            plain,
+        )
+        .unwrap();
+        assert!(pruned.contains("removed 3 old session(s)") && pruned.contains("1 could not"));
+        let skipped = auto_prune_report(&AutoPrune::Skipped { would_remove: 11 }, plain).unwrap();
+        assert!(
+            skipped.contains("11 sessions") && skipped.contains("nothing was deleted"),
+            "{skipped}"
+        );
+        let none = auto_prune_report(&AutoPrune::NoLimits, plain).unwrap();
+        assert!(none.contains("neither retention_keep_days"), "{none}");
     }
 
     #[test]

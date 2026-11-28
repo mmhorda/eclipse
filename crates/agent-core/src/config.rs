@@ -198,11 +198,16 @@ pub struct SessionsConfig {
     /// Defaults to `<state_dir>/sessions`.
     pub dir: Option<PathBuf>,
     /// Default for `sessions prune --keep-days`: delete sessions whose last activity is
-    /// older than this many days. 0 = disabled. Never applied automatically.
+    /// older than this many days. 0 = disabled. Applied unattended only if `auto_prune`.
     pub retention_keep_days: u64,
     /// Default for `sessions prune --keep-count`: keep only the newest N sessions.
-    /// 0 = disabled. Never applied automatically.
+    /// 0 = disabled. Applied unattended only if `auto_prune`.
     pub retention_keep_count: usize,
+    /// Apply the retention limits when the CLI starts (`run` and the REPL), before the
+    /// prompt. Off by default. It deletes only if at most 10 sessions would go; otherwise
+    /// it warns and deletes nothing. With both limits 0 it does nothing. The web dashboard
+    /// never prunes.
+    pub auto_prune: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -392,10 +397,13 @@ max_output_bytes = 32768
 
 [sessions]
 # dir = "~/.local/state/rust-agent/sessions"
-# Defaults for `rust-agent sessions prune` (0 = off). Nothing is ever pruned
-# automatically; these only apply when you run that command.
+# Defaults for `rust-agent sessions prune` (0 = off).
 # retention_keep_days = 0
 # retention_keep_count = 0
+# Off by default. When true, the CLI (`run` and the REPL, not the dashboard) applies the
+# limits above at startup, but only deletes if at most 10 sessions would go; otherwise
+# it prints a warning and deletes nothing. Does nothing if both limits are 0.
+# auto_prune = false
 
 [web]
 host = "127.0.0.1"
@@ -574,6 +582,15 @@ mod tests {
         let env = env_of(&[("HOME", dir.path().to_str().unwrap())]);
         assert!(Config::load_with(None, &env).is_ok());
         assert!(Config::load_with(Some(&dir.path().join("nope.toml")), &env).is_err());
+    }
+
+    #[test]
+    fn auto_prune_is_off_by_default_and_can_be_enabled() {
+        assert!(!Config::default().sessions.auto_prune);
+        let c = Config::from_toml_str("[sessions]\nauto_prune = true\nretention_keep_count = 5\n")
+            .unwrap();
+        assert!(c.sessions.auto_prune);
+        assert_eq!(c.sessions.retention_keep_count, 5);
     }
 
     #[test]

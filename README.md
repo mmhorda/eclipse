@@ -171,8 +171,9 @@ not summarisation: trimmed content is simply not seen by the model.
 - Sessions: `$XDG_STATE_HOME/rust-agent/sessions/<id>.jsonl` (default
   `~/.local/state/rust-agent/sessions`), one `{ts, message}` record per line, files `0600`.
   A title set with `sessions rename` is kept in `<id>.meta.json` beside it; the
-  transcript is never rewritten. The system prompt is not stored. Nothing is ever
-  pruned automatically; see `sessions prune`.
+  transcript is never rewritten. The system prompt is not stored. Nothing is pruned
+  unless you run `sessions prune` or turn on `[sessions] auto_prune` (off by default, see
+  [Sessions commands](#sessions-commands)).
 - REPL history: `$XDG_STATE_HOME/rust-agent/history` (default
   `~/.local/state/rust-agent/history`), mode `0600`, last 1000 lines, saved after each
   entered line and shared across REPL runs. It is used only on a terminal; with piped
@@ -224,12 +225,36 @@ echo "explain this" | ./target/release/rust-agent run -
 | `sessions export <id> [--format json\|markdown] [--force] <path>` | Full transcript, default `json` |
 | `sessions prune [--keep-days N] [--keep-count N] [--force]` | Delete old sessions and their `.meta.json` sidecars; prints how many were removed |
 
-`prune` is always an explicit action; nothing prunes automatically, on tool calls or
-otherwise. A session is deleted if its last activity is older than `--keep-days`, or if
+`prune` is an explicit action. A session is deleted if its last activity is older than `--keep-days`, or if
 it is not among the `--keep-count` most recently active sessions. Omitted flags fall
 back to `[sessions] retention_keep_days` / `retention_keep_count` (both default `0` =
 that limit is off); if neither limit is set the command refuses to run. Deleting more
 than 10 sessions requires `--force`, otherwise nothing is removed.
+
+#### Automatic pruning (`auto_prune`, off by default)
+
+```toml
+[sessions]
+auto_prune = true          # default: false
+retention_keep_days = 30   # 0 = this limit is off
+retention_keep_count = 200 # 0 = this limit is off
+```
+
+With `auto_prune = true`, `rust-agent run` and the REPL apply the same retention limits at
+startup, before the prompt or REPL begins, using the same selection as `sessions prune`.
+It mirrors the manual `--force` rule and never silently wipes history:
+
+- If the policy would remove **10 or fewer** sessions they are deleted, and a line on
+  stderr says how many (`auto-prune: removed N old session(s)`).
+- If it would remove **more than 10**, nothing is deleted and a warning says how many
+  match; review with `sessions list` and run `sessions prune --force` yourself.
+- If both `retention_keep_days` and `retention_keep_count` are 0 it deletes nothing and
+  warns that no limit is set.
+- The session named by `-s/--session` is never deleted by the startup pass.
+- A failure while pruning is reported as a warning and does not stop the run.
+
+It does not run for `sessions`/`config` subcommands, and **the web dashboard never prunes
+automatically**. The reports go to stderr, so a piped reply on stdout is unaffected.
 
 `export` writes every turn in order, including assistant tool calls (name, id,
 arguments) and tool results. JSON (`rust-agent-session/1`) carries each record with its
@@ -303,7 +328,7 @@ classification for SSRF, shell process-group kill (a grandchild must die), the p
 (against local mock HTTP and SSE servers), the runtime loop (scripted provider), CLI
 binaries (incl. incremental output and session commands) and the web routes (login/401,
 approval approve/deny/timeout, delta events), session retention pruning (incl. meta
-sidecars and the `--force` guard), provider retry/backoff against a scripted mock server,
+sidecars and the `--force` guard, and the `auto_prune` boundary of 10 vs 11), provider retry/backoff against a scripted mock server,
 HTML-to-text and the raw option, REPL history round-trip and the no-TTY fallback,
 context-budget trimming, and the markdown renderer (unit tests plus a piped-stdout check
 that no ANSI is emitted). CI
@@ -321,7 +346,8 @@ Done (see the sections above):
 - [x] Dashboard authentication (generated token, login cookie).
 - [x] Session delete / rename / export.
 - [x] Disk retention for sessions: explicit `sessions prune` (by age and/or count,
-      `--force` above 10); deliberately not automatic.
+      `--force` above 10), plus an opt-in `[sessions] auto_prune` (default off) applied by
+      the CLI at startup, which refuses to delete more than 10 sessions.
 - [x] Retries with exponential backoff for provider 429/5xx.
 - [x] HTML-to-text for `fetch` (approximate; raw HTML on request).
 - [x] REPL line editing and persistent history.

@@ -46,6 +46,24 @@ pub enum ExportFormat {
 
 const MAX_TITLE_CHARS: usize = 200;
 
+/// Pruning more sessions than this at once needs an explicit `--force` (manual prune) and
+/// is refused outright by [`SessionStore::auto_prune`].
+pub const PRUNE_CONFIRM_ABOVE: usize = 10;
+
+/// Result of [`SessionStore::auto_prune`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoPrune {
+    /// Both retention limits are 0: nothing to apply, nothing deleted.
+    NoLimits,
+    /// The policy selects no session.
+    Nothing,
+    /// Deleted `removed` sessions; `failed` could not be deleted.
+    Pruned { removed: usize, failed: usize },
+    /// The policy would remove `would_remove` sessions, more than
+    /// [`PRUNE_CONFIRM_ABOVE`]: nothing was deleted.
+    Skipped { would_remove: usize },
+}
+
 /// Sidecar file next to `<id>.jsonl`. Ids cannot contain '.', so it never collides with
 /// another session, and `list` only reads `.jsonl` files.
 #[derive(Serialize, Deserialize)]
@@ -346,6 +364,45 @@ impl SessionStore {
             })
             .map(|(_, (_, id))| id)
             .collect())
+    }
+
+    /// Apply a retention policy unattended, as `[sessions] auto_prune` does at CLI startup.
+    /// Mirrors the manual `--force` rule: it deletes only when the policy would remove at
+    /// most [`PRUNE_CONFIRM_ABOVE`] sessions, otherwise it deletes nothing and reports
+    /// how many it would have removed. With both limits 0 it never deletes. `protect`
+    /// (the session about to be resumed) is never deleted, even if it is old.
+    pub fn auto_prune(
+        &self,
+        keep_days: u64,
+        keep_count: usize,
+        now_ms: u64,
+        protect: Option<&str>,
+    ) -> Result<AutoPrune> {
+        if keep_days == 0 && keep_count == 0 {
+            return Ok(AutoPrune::NoLimits);
+        }
+        let doomed: Vec<String> = self
+            .prune_candidates(keep_days, keep_count, now_ms)?
+            .into_iter()
+            .filter(|id| Some(id.as_str()) != protect)
+            .collect();
+        if doomed.is_empty() {
+            return Ok(AutoPrune::Nothing);
+        }
+        if doomed.len() > PRUNE_CONFIRM_ABOVE {
+            return Ok(AutoPrune::Skipped {
+                would_remove: doomed.len(),
+            });
+        }
+        let mut removed = 0;
+        let mut failed = 0;
+        for id in &doomed {
+            match self.delete(id) {
+                Ok(()) => removed += 1,
+                Err(_) => failed += 1,
+            }
+        }
+        Ok(AutoPrune::Pruned { removed, failed })
     }
 
     /// The full stored transcript: every request/response turn and tool call, in order.
@@ -660,6 +717,70 @@ mod tests {
         assert!(!dir.path().join("old.meta.json").exists());
         assert!(dir.path().join("new.jsonl").exists());
         assert_eq!(store.title("new").unwrap().as_deref(), Some("New one"));
+    }
+
+    #[test]
+    fn auto_prune_deletes_up_to_ten_sessions_and_refuses_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        let now = now_ms();
+        for i in 0..12 {
+            write_session(dir.path(), &format!("s{i:02}"), now - i);
+        }
+        // keep 2 of 12: exactly 10 would go, which is allowed.
+        assert_eq!(
+            store.auto_prune(0, 2, now, None).unwrap(),
+            AutoPrune::Pruned {
+                removed: 10,
+                failed: 0
+            }
+        );
+        assert_eq!(store.list().unwrap().len(), 2);
+
+        for i in 0..11 {
+            write_session(dir.path(), &format!("t{i:02}"), now - 1000 - i);
+        }
+        // 13 sessions, keep 2: 11 would go, more than the limit, so nothing is deleted.
+        assert_eq!(
+            store.auto_prune(0, 2, now, None).unwrap(),
+            AutoPrune::Skipped { would_remove: 11 }
+        );
+        assert_eq!(store.list().unwrap().len(), 13);
+    }
+
+    #[test]
+    fn auto_prune_never_runs_without_a_limit_and_reports_nothing_to_do() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        write_session(dir.path(), "old", 1_000);
+        assert_eq!(
+            store.auto_prune(0, 0, now_ms(), None).unwrap(),
+            AutoPrune::NoLimits
+        );
+        assert_eq!(
+            store.auto_prune(0, 5, now_ms(), None).unwrap(),
+            AutoPrune::Nothing
+        );
+        assert!(dir.path().join("old.jsonl").exists());
+    }
+
+    #[test]
+    fn auto_prune_spares_the_protected_session_and_removes_sidecars() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path());
+        write_session(dir.path(), "resume-me", 1_000);
+        write_session(dir.path(), "stale", 2_000);
+        store.rename("stale", "Stale").unwrap();
+        assert_eq!(
+            store.auto_prune(1, 0, now_ms(), Some("resume-me")).unwrap(),
+            AutoPrune::Pruned {
+                removed: 1,
+                failed: 0
+            }
+        );
+        assert!(dir.path().join("resume-me.jsonl").exists());
+        assert!(!dir.path().join("stale.jsonl").exists());
+        assert!(!dir.path().join("stale.meta.json").exists());
     }
 
     #[test]
