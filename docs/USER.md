@@ -1031,9 +1031,21 @@ you> ...
 | `/help` | list the commands |
 | `/new` | start a new session on the next message |
 | `/id` | print the current session id (`(none yet)` before the first message) |
+| `/status` | tokens, cache and timings for this process |
 | `/exit`, `/quit` | leave (so does Ctrl-D / end of input) |
 
-Any other `/word` prints `unknown command; try /help`. Blank lines are ignored.
+`/help` prints this list from the same table the full-screen interface and Tab completion
+use, so the three cannot disagree. **Three commands exist only in the full-screen interface**
+— `/clear`, `/resume` (also `/sessions`) and `/model` — because the plain REPL has no screen
+to clear and no picker to open. Typing one here says so (`/clear is only in the full-screen
+interface (run eclipse without --plain)`) rather than "unknown command". Any other `/word`
+prints `unknown command; try /help`. Blank lines are ignored.
+
+**Tab completes a command** on a terminal, while the command word is being typed (the line
+starts with `/` and has no space yet): `/ne` + Tab becomes `/new`; `/` + Tab lists every
+command. Anywhere else — ordinary prose, or after the command word — Tab inserts nothing, as before (the terminal
+may beep). The piped fallback has no editor, so no
+completion.
 
 - **On a terminal** (stdin *and* stdout are TTYs) the REPL uses `rustyline`: line
   editing, and persistent history in `<state>/history` (default
@@ -1634,7 +1646,7 @@ The composer refuses a second prompt while a run is in flight (the session is be
 to); `esc` stops the run and your text stays. A prompt interrupted with `esc` stays in the
 session, so a follow-up continues the same conversation.
 
-Commands: `/new`, `/id`, `/status`, `/clear`, `/help`, `/exit`.
+Commands: `/new`, `/resume` (also `/sessions`), `/model`, `/id`, `/status`, `/clear`, `/help`, `/exit` — the same table the plain REPL reads (see [The REPL](#the-repl) for the three that are full-screen only).
 
 **When it is not a terminal**, or with `--plain`, you get the line-based REPL instead: the
 same panel and readout, but printed above the prompt rather than painted. Piping the agent

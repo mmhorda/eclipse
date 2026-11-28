@@ -1,3 +1,4 @@
+mod commands;
 mod markdown;
 mod repl;
 mod scripts_cli;
@@ -464,6 +465,53 @@ async fn run_prompt(
     }
 }
 
+/// What one line of the plain REPL asked for, when it was a slash command.
+enum ReplStep {
+    Quit,
+    /// Print this and prompt again.
+    Say(String),
+    /// Not run: no such command, or one that only the full-screen interface has.
+    Refused(String),
+}
+
+/// Run `line` if it is a slash command; `None` means it is a prompt for the model.
+///
+/// The words come from `commands::COMMANDS`, so `/help` and Tab cannot name something this
+/// does not do. The `match` stays a `match` (the handlers need the REPL's own state); the drift
+/// test in this module is what holds it to the table.
+fn repl_command(
+    line: &str,
+    session: &mut Option<String>,
+    status: &status::Status,
+    out: &Style,
+) -> Option<ReplStep> {
+    use commands::{Front, Parsed};
+    if !line.starts_with('/') {
+        return None;
+    }
+    let command = match commands::parse(line, Front::Repl) {
+        Parsed::Run(command, _) => command,
+        Parsed::Elsewhere(command) => {
+            return Some(ReplStep::Refused(command.unavailable_in(Front::Repl)))
+        }
+        Parsed::Unknown(_) => return Some(ReplStep::Refused("unknown command; try /help".into())),
+    };
+    Some(match command.name {
+        "/exit" => ReplStep::Quit,
+        "/help" => ReplStep::Say(format!(
+            "{}\ntab completes a command",
+            commands::help(Front::Repl)
+        )),
+        "/status" => ReplStep::Say(status.detail(out)),
+        "/new" => {
+            *session = None;
+            ReplStep::Say(out.dim("new session"))
+        }
+        "/id" => ReplStep::Say(session.as_deref().unwrap_or("(none yet)").to_string()),
+        _ => ReplStep::Refused("unknown command; try /help".into()),
+    })
+}
+
 async fn repl(
     agent: Agent,
     cfg: &Config,
@@ -506,36 +554,20 @@ async fn repl(
         if !line.is_empty() {
             reader.remember(line);
         }
-        match line {
-            "" => continue,
-            "/exit" | "/quit" => break,
-            "/help" => {
-                println!(
-                    "/new      start a new session\n\
-                     /id       show the current session id\n\
-                     /status   tokens, cache, timings for this process\n\
-                     /exit     quit"
-                );
+        if line.is_empty() {
+            continue;
+        }
+        match repl_command(line, &mut session, &status, &out) {
+            None => {}
+            Some(ReplStep::Quit) => break,
+            Some(ReplStep::Say(text)) => {
+                println!("{text}");
                 continue;
             }
-            "/status" => {
-                println!("{}", status.detail(&out));
+            Some(ReplStep::Refused(text)) => {
+                println!("{}", out.yellow(&text));
                 continue;
             }
-            "/new" => {
-                session = None;
-                println!("{}", out.dim("new session"));
-                continue;
-            }
-            "/id" => {
-                println!("{}", session.as_deref().unwrap_or("(none yet)"));
-                continue;
-            }
-            _ if line.starts_with('/') => {
-                println!("{}", out.yellow("unknown command; try /help"));
-                continue;
-            }
-            _ => {}
         }
         // Fix the id up front so a failed first turn can be retried in the same session.
         let id = session
@@ -1821,5 +1853,102 @@ mod tests {
             cli.route, None,
             "no flag means no pin from the command line"
         );
+    }
+
+    fn repl_status() -> status::Status {
+        status::Status::new("m", "h:1", 1000, "/w".into())
+    }
+
+    #[test]
+    fn every_command_the_table_gives_the_repl_is_handled_here() {
+        use commands::{Front, COMMANDS};
+        let status = repl_status();
+        for c in COMMANDS {
+            for word in std::iter::once(c.name).chain(c.aliases.iter().copied()) {
+                let mut session = Some("s1".to_string());
+                let got = repl_command(word, &mut session, &status, &Style::plain());
+                if c.front.serves(Front::Repl) {
+                    assert!(
+                        matches!(got, Some(ReplStep::Quit | ReplStep::Say(_))),
+                        "{word} is in the table but the REPL does not run it"
+                    );
+                } else {
+                    match got {
+                        Some(ReplStep::Refused(why)) => {
+                            assert!(why.contains("only in"), "{word}: {why}")
+                        }
+                        _ => panic!("{word} is not for the REPL and was not refused"),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_repl_handles_nothing_the_table_does_not_list() {
+        let status = repl_status();
+        for word in [
+            "/",
+            "/ne",
+            "/news",
+            "/NEW",
+            "/stat",
+            "/statuses",
+            "/exi",
+            "/h",
+            "/session",
+            "/q",
+            "//new",
+            "/new now",
+            "/id 1",
+            "/exit now",
+        ] {
+            let mut session = None;
+            match repl_command(word, &mut session, &status, &Style::plain()) {
+                Some(ReplStep::Refused(why)) => assert!(why.contains("unknown"), "{word}: {why}"),
+                _ => panic!("{word:?} ran"),
+            }
+        }
+    }
+
+    #[test]
+    fn a_line_that_is_not_a_slash_command_is_left_for_the_model() {
+        let mut session = None;
+        let status = repl_status();
+        for line in ["hello", "hello /new", "what does /new do"] {
+            assert!(repl_command(line, &mut session, &status, &Style::plain()).is_none());
+        }
+    }
+
+    #[test]
+    fn the_repl_help_is_the_table_for_the_repl_and_names_no_full_screen_command() {
+        let mut session = None;
+        let Some(ReplStep::Say(help)) =
+            repl_command("/help", &mut session, &repl_status(), &Style::plain())
+        else {
+            panic!("/help did not print");
+        };
+        for name in ["/new", "/id", "/status", "/help", "/exit"] {
+            assert!(help.contains(name), "{name} missing from\n{help}");
+        }
+        for name in ["/clear", "/resume", "/model"] {
+            assert!(!help.contains(name), "{name} is full-screen only:\n{help}");
+        }
+    }
+
+    #[test]
+    fn new_forgets_the_session_and_id_reports_it() {
+        let status = repl_status();
+        let mut session = Some("abc".to_string());
+        let Some(ReplStep::Say(id)) = repl_command("/id", &mut session, &status, &Style::plain())
+        else {
+            panic!("/id did not print");
+        };
+        assert_eq!(id, "abc");
+        assert!(matches!(
+            repl_command("/new", &mut session, &status, &Style::plain()),
+            Some(ReplStep::Say(_))
+        ));
+        assert!(session.is_none());
     }
 }

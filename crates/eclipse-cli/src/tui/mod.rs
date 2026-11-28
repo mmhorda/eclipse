@@ -305,7 +305,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                     Action::Command(cmd) => {
                         match command(&mut app, &cmd, &mut running_cancel) {
                             Command::Quit => app.quit = true,
-                            Command::Keep => {}
+                            Command::Keep | Command::Unknown => {}
                             Command::Ask(arg) => {
                                 ask_models(&l, &mut app, &arg, &mut model);
                             }
@@ -454,38 +454,8 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
-    // The session list owns the keyboard while it is up, for the same reason an approval does:
-    // a stray key must not switch the session out from under a person.
-    if app.picker.is_some() {
-        match key.code {
-            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
-                if let Some(p) = app.picker.as_mut() {
-                    p.move_by(-1);
-                }
-                return Action::None;
-            }
-            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
-                if let Some(p) = app.picker.as_mut() {
-                    p.move_by(1);
-                }
-                return Action::None;
-            }
-            KeyCode::Enter => {
-                let chosen = app.picker.as_ref().and_then(|p| p.current()).cloned();
-                return match chosen {
-                    Some(item) => Action::Resume(item.id),
-                    None => Action::None,
-                };
-            }
-            KeyCode::Esc => {
-                app.picker = None;
-                return Action::None;
-            }
-            _ => return Action::None,
-        }
-    }
-
-    // An approval owns the keyboard while it is up: a stray key must not answer it.
+    // An approval owns the keyboard while it is up: a stray key must not answer it. It comes
+    // before the session list and the command list, and neither opens over it.
     if app.approval.is_some() {
         match key.code {
             KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
@@ -524,6 +494,37 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
             }
             KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
                 app.answer_approval(Choice::Deny);
+                return Action::None;
+            }
+            _ => return Action::None,
+        }
+    }
+
+    // The session list owns the keyboard while it is up, for the same reason an approval does:
+    // a stray key must not switch the session out from under a person.
+    if app.picker.is_some() {
+        match key.code {
+            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
+                if let Some(p) = app.picker.as_mut() {
+                    p.move_by(-1);
+                }
+                return Action::None;
+            }
+            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+                if let Some(p) = app.picker.as_mut() {
+                    p.move_by(1);
+                }
+                return Action::None;
+            }
+            KeyCode::Enter => {
+                let chosen = app.picker.as_ref().and_then(|p| p.current()).cloned();
+                return match chosen {
+                    Some(item) => Action::Resume(item.id),
+                    None => Action::None,
+                };
+            }
+            KeyCode::Esc => {
+                app.picker = None;
                 return Action::None;
             }
             _ => return Action::None,
@@ -704,7 +705,6 @@ fn submit(l: &Loop, app: &mut App, running_cancel: &mut Option<Cancel>, text: St
     });
 }
 
-/// Slash commands. Returns whether the interface should close.
 /// What a slash command asks the loop to do on its behalf. The loop owns the handles; a
 /// command handler that reached for them itself would be a second way to reach the agent.
 #[derive(Debug, PartialEq, Eq)]
@@ -717,21 +717,34 @@ enum Command {
     Sessions,
     /// `/new`: start a session that does not exist yet.
     New,
+    /// Nothing ran: no such command here. The note saying so is already in the transcript.
+    Unknown,
 }
 
+/// Keys the `/help` footer names; the commands above it come from `commands::help`.
+const KEY_HINTS: &str = "keys: esc stop · ⇧↑/⇧↓ scroll · ⌃U clear line · ⌃D quit";
+
+/// The words come from `commands::COMMANDS`; the `match` stays a `match` because the handlers
+/// need the interface's own state, and the drift test below holds it to the table.
 fn command(app: &mut App, cmd: &str, running_cancel: &mut Option<Cancel>) -> Command {
-    match cmd {
-        "/exit" | "/quit" => return Command::Quit,
+    use crate::commands::{self as table, Front, Parsed};
+    let _ = running_cancel;
+    let (command, arg) = match table::parse(cmd, Front::Tui) {
+        Parsed::Run(command, arg) => (command, arg),
+        Parsed::Elsewhere(command) => {
+            app.note(NoteKind::Warn, command.unavailable_in(Front::Tui));
+            return Command::Unknown;
+        }
+        Parsed::Unknown(line) => {
+            app.note(NoteKind::Warn, format!("unknown command {line}; try /help"));
+            return Command::Unknown;
+        }
+    };
+    match command.name {
+        "/exit" => return Command::Quit,
         "/help" => app.note(
             NoteKind::Info,
-            "/new     start a new session\n\
-             /resume  open a stored session (↑↓, enter)\n\
-             /model   list the models this endpoint serves\n\
-             /id      show the current session id\n\
-             /status  tokens, cache, timings, budget\n\
-             /clear   clear the transcript\n\
-             /exit    quit\n\
-             keys: esc stop · ⇧↑/⇧↓ scroll · ⌃U clear line · ⌃D quit",
+            format!("{}\n{KEY_HINTS}", table::help(Front::Tui)),
         ),
         "/new" => return Command::New,
         "/id" => {
@@ -743,17 +756,14 @@ fn command(app: &mut App, cmd: &str, running_cancel: &mut Option<Cancel>) -> Com
             app.note(NoteKind::Info, detail.trim_start().to_string());
         }
         "/clear" => app.blocks.clear(),
-        "/resume" | "/sessions" => return Command::Sessions,
-        cmd if cmd == "/model" || cmd.starts_with("/model ") => {
-            let arg = cmd.strip_prefix("/model").unwrap_or("").trim().to_string();
-            return Command::Ask(arg);
-        }
+        "/resume" => return Command::Sessions,
+        "/model" => return Command::Ask(arg.to_string()),
         other => {
-            let _ = running_cancel;
             app.note(
                 NoteKind::Warn,
                 format!("unknown command {other}; try /help"),
             );
+            return Command::Unknown;
         }
     }
     Command::Keep
@@ -941,6 +951,70 @@ mod tests {
         let mut cancel = None;
         assert_eq!(command(&mut a, "/resume", &mut cancel), Command::Sessions);
         assert_eq!(command(&mut a, "/sessions", &mut cancel), Command::Sessions);
+    }
+
+    #[test]
+    fn every_command_the_table_gives_the_interface_is_handled_here() {
+        use crate::commands::{Front, COMMANDS};
+        let mut cancel = None;
+        for c in COMMANDS {
+            for word in std::iter::once(c.name).chain(c.aliases.iter().copied()) {
+                let mut a = app();
+                let got = command(&mut a, word, &mut cancel);
+                if c.front.serves(Front::Tui) {
+                    assert_ne!(
+                        got,
+                        Command::Unknown,
+                        "{word} is in the table but not handled"
+                    );
+                } else {
+                    assert_eq!(got, Command::Unknown, "{word} is not for this interface");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_interface_handles_nothing_the_table_does_not_list() {
+        let mut cancel = None;
+        // Near-misses of real commands, and words only a hand-written `match` would know.
+        for word in [
+            "/",
+            "/ne",
+            "/news",
+            "/NEW",
+            "/stat",
+            "/statuses",
+            "/clea",
+            "/exi",
+            "/h",
+            "/models",
+            "/session",
+            "/q",
+            "/mod",
+            "new",
+            "//new",
+            "/new now",
+            "/id 1",
+            "/exit now",
+        ] {
+            let mut a = app();
+            assert_eq!(
+                command(&mut a, word, &mut cancel),
+                Command::Unknown,
+                "{word:?} ran"
+            );
+            assert!(
+                matches!(
+                    a.blocks.last(),
+                    Some(Block::Note {
+                        kind: NoteKind::Warn,
+                        ..
+                    })
+                ),
+                "{word:?} gave no warning"
+            );
+        }
     }
 
     fn welcome() -> app::Welcome {

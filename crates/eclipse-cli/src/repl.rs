@@ -4,12 +4,22 @@
 //! history, Ctrl-R search). Without a TTY (a pipe, a file, CI) it falls back to plain
 //! line reading, exactly as before, and touches no history file.
 //!
+//! Tab completes a slash command (`commands::COMMANDS`) while the command word is being typed,
+//! and lists the candidates when several match; anywhere else Tab edits as the editor always
+//! did.
+//!
 //! History lives in `<state_dir>/history` (default `~/.local/state/eclipse/history`),
 //! owner-only (`0600`) because prompts can contain sensitive text. It keeps the most
 //! recent [`MAX_HISTORY`] entries and skips consecutive duplicates.
 
+use crate::commands::{self, Completion, Front};
+use rustyline::completion::{Completer, Pair};
 use rustyline::error::ReadlineError;
-use rustyline::{Config, DefaultEditor};
+use rustyline::highlight::Highlighter;
+use rustyline::hint::Hinter;
+use rustyline::history::DefaultHistory;
+use rustyline::validate::Validator;
+use rustyline::{CompletionType, Config, Context, Editor, Helper};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
@@ -23,6 +33,52 @@ pub const MAX_HISTORY: usize = 1000;
 pub fn history_path(state_dir: Option<PathBuf>) -> Option<PathBuf> {
     state_dir.map(|d| d.join("history"))
 }
+
+/// Tab completion for the command word, and nothing else.
+pub struct CommandHelper;
+
+impl CommandHelper {
+    fn candidates(line: &str, pos: usize) -> Vec<Pair> {
+        // Only at the end of the line: completing in the middle would leave the tail behind.
+        if pos != line.len() {
+            return Vec::new();
+        }
+        let found = match commands::complete(line, Front::Repl) {
+            Completion::Unique(c) => vec![c],
+            Completion::Several(found) => found,
+            Completion::None => return Vec::new(),
+        };
+        found
+            .into_iter()
+            .map(|c| Pair {
+                display: c.spelling(line).to_string(),
+                replacement: c.fill(line),
+            })
+            .collect()
+    }
+}
+
+impl Completer for CommandHelper {
+    type Candidate = Pair;
+
+    fn complete(
+        &self,
+        line: &str,
+        pos: usize,
+        _ctx: &Context<'_>,
+    ) -> rustyline::Result<(usize, Vec<Pair>)> {
+        Ok((0, Self::candidates(line, pos)))
+    }
+}
+
+impl Hinter for CommandHelper {
+    type Hint = String;
+}
+impl Highlighter for CommandHelper {}
+impl Validator for CommandHelper {}
+impl Helper for CommandHelper {}
+
+type LineEditor = Editor<CommandHelper, DefaultHistory>;
 
 /// What one attempt to read a line produced.
 pub enum Input {
@@ -40,7 +96,7 @@ pub enum LineReader {
 }
 
 pub struct Editing {
-    editor: DefaultEditor,
+    editor: LineEditor,
     path: Option<PathBuf>,
 }
 
@@ -98,8 +154,13 @@ impl Editing {
             .max_history_size(max_history.max(1))?
             .history_ignore_dups(true)?
             .auto_add_history(false)
+            // Several candidates are listed at once, not cycled through one Tab at a time:
+            // listing is how a person finds out what the choices are.
+            .completion_type(CompletionType::List)
+            .completion_show_all_if_ambiguous(true)
             .build();
-        let mut editor = DefaultEditor::with_config(config)?;
+        let mut editor = LineEditor::with_config(config)?;
+        editor.set_helper(Some(CommandHelper));
         if let Some(p) = &path {
             if let Err(e) = load_history(&mut editor, p) {
                 eprintln!("warning: cannot read history {}: {e}", p.display());
@@ -129,7 +190,7 @@ impl Editing {
 }
 
 /// Load `path` into the editor; a missing file is an empty history.
-pub fn load_history(editor: &mut DefaultEditor, path: &Path) -> rustyline::Result<()> {
+pub fn load_history(editor: &mut LineEditor, path: &Path) -> rustyline::Result<()> {
     if !path.exists() {
         return Ok(());
     }
@@ -137,7 +198,7 @@ pub fn load_history(editor: &mut DefaultEditor, path: &Path) -> rustyline::Resul
 }
 
 /// Write the history to `path`, creating the directory and keeping the file `0600`.
-pub fn save_history(editor: &mut DefaultEditor, path: &Path) -> rustyline::Result<()> {
+pub fn save_history(editor: &mut LineEditor, path: &Path) -> rustyline::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -251,5 +312,48 @@ mod tests {
         std::fs::write(&path, [0xff, 0xfe, 0x00, b'\n']).unwrap();
         let e = Editing::new(Some(path), MAX_HISTORY).unwrap();
         assert!(e.entries().len() <= 1);
+    }
+
+    fn answers(line: &str) -> Vec<(String, String)> {
+        let history = DefaultHistory::new();
+        let ctx = Context::new(&history);
+        let (start, found) = CommandHelper
+            .complete(line, line.len(), &ctx)
+            .expect("completing cannot fail");
+        assert_eq!(start, 0, "the whole line is replaced");
+        found
+            .into_iter()
+            .map(|p| (p.display, p.replacement))
+            .collect()
+    }
+
+    #[test]
+    fn tab_on_a_unique_prefix_offers_that_one_command() {
+        assert_eq!(answers("/ne"), [("/new".to_string(), "/new".to_string())]);
+        assert_eq!(
+            answers("/st"),
+            [("/status".to_string(), "/status".to_string())]
+        );
+    }
+
+    #[test]
+    fn tab_on_a_bare_slash_offers_what_the_repl_has_and_not_the_full_screen_commands() {
+        let shown: Vec<String> = answers("/").into_iter().map(|(d, _)| d).collect();
+        assert_eq!(shown, ["/new", "/id", "/status", "/help", "/exit"]);
+        assert!(answers("/cl").is_empty());
+        assert!(answers("/mo").is_empty());
+    }
+
+    #[test]
+    fn tab_in_ordinary_prose_offers_nothing() {
+        for line in ["hello", "tell me about /ne", "", "/new ", "/ne w"] {
+            assert!(answers(line).is_empty(), "{line:?}");
+        }
+    }
+
+    #[test]
+    fn an_alias_completes_to_what_was_typed_and_the_cursor_must_be_at_the_end() {
+        assert_eq!(answers("/qu"), [("/quit".to_string(), "/quit".to_string())]);
+        assert!(CommandHelper::candidates("/ne", 2).is_empty());
     }
 }

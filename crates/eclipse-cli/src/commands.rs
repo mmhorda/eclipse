@@ -1,0 +1,384 @@
+//! The slash commands, in one table.
+//!
+//! The plain REPL, the full-screen interface, `/help`, and Tab completion all read
+//! [`COMMANDS`]. Before this the set lived in three places — the REPL's `match`, the
+//! interface's `match`, and two hand-written `/help` strings — and they had already drifted:
+//! the REPL's help named four commands and the interface's named seven.
+//!
+//! What the table does *not* hold is what a command does. Each front end keeps a plain
+//! `match` on the canonical name, because the handlers need different things (the REPL prints,
+//! the interface posts notes and asks its loop to open pickers), and a table of closures would
+//! need a shared context type that fits neither. The drift test in each front end closes the
+//! gap instead: every command the table says it serves must be handled there.
+
+/// Which interface has a command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Front {
+    /// The plain line REPL (`--plain`, or any stdout that is not a terminal).
+    Repl,
+    /// The full-screen interface.
+    Tui,
+    Both,
+}
+
+impl Front {
+    /// Whether something marked `self` is available to `viewer`. `Both` as the viewer means
+    /// "do not filter".
+    pub fn serves(self, viewer: Front) -> bool {
+        self == Front::Both || viewer == Front::Both || self == viewer
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Command {
+    /// The canonical word, with its slash: `/new`.
+    pub name: &'static str,
+    /// Other words that run the same command; `/resume` is also `/sessions`.
+    pub aliases: &'static [&'static str],
+    /// Set where the command takes an argument, written as it should read in `/help`.
+    pub args: Option<&'static str>,
+    /// One line, no trailing full stop.
+    pub help: &'static str,
+    pub front: Front,
+}
+
+/// Every slash command, in the order `/help` and the menu list them.
+///
+/// `/clear`, `/resume` and `/model` are full-screen-only today: the plain REPL has no screen
+/// to clear and no picker to open. Giving it plain-text versions is a separate change.
+pub const COMMANDS: &[Command] = &[
+    Command {
+        name: "/new",
+        aliases: &[],
+        args: None,
+        help: "start a new session",
+        front: Front::Both,
+    },
+    Command {
+        name: "/resume",
+        aliases: &["/sessions"],
+        args: None,
+        help: "open a stored session (↑↓, enter)",
+        front: Front::Tui,
+    },
+    Command {
+        name: "/model",
+        aliases: &[],
+        args: Some("[number|name]"),
+        help: "list the models this endpoint serves, or switch to one",
+        front: Front::Tui,
+    },
+    Command {
+        name: "/id",
+        aliases: &[],
+        args: None,
+        help: "show the current session id",
+        front: Front::Both,
+    },
+    Command {
+        name: "/status",
+        aliases: &[],
+        args: None,
+        help: "tokens, cache, timings for this process",
+        front: Front::Both,
+    },
+    Command {
+        name: "/clear",
+        aliases: &[],
+        args: None,
+        help: "clear the transcript",
+        front: Front::Tui,
+    },
+    Command {
+        name: "/help",
+        aliases: &[],
+        args: None,
+        help: "list the commands",
+        front: Front::Both,
+    },
+    Command {
+        name: "/exit",
+        aliases: &["/quit"],
+        args: None,
+        help: "quit",
+        front: Front::Both,
+    },
+];
+
+impl Command {
+    /// `/model [number|name]`: the name and its argument, as `/help` and the menu show it.
+    pub fn label(&self) -> String {
+        match self.args {
+            Some(args) => format!("{} {args}", self.name),
+            None => self.name.to_string(),
+        }
+    }
+
+    /// The word to put in the line for someone who has typed `prefix`: the name, unless only
+    /// an alias starts with it — `/qu` completes to `/quit`, not to a command they did not type.
+    pub fn spelling(&self, prefix: &str) -> &'static str {
+        if self.name.starts_with(prefix) {
+            return self.name;
+        }
+        self.aliases
+            .iter()
+            .copied()
+            .find(|a| a.starts_with(prefix))
+            .unwrap_or(self.name)
+    }
+
+    /// What completing `prefix` to this command leaves in the line. A command that takes an
+    /// argument gets a space after it, so the next key is the argument.
+    pub fn fill(&self, prefix: &str) -> String {
+        let word = self.spelling(prefix);
+        if self.args.is_some() {
+            format!("{word} ")
+        } else {
+            word.to_string()
+        }
+    }
+
+    /// Why this command does nothing in `here`, for the front end that was asked for it.
+    pub fn unavailable_in(&self, here: Front) -> String {
+        let (only, how) = match here {
+            Front::Repl => ("the full-screen interface", "run eclipse without --plain"),
+            _ => ("the plain REPL", "run eclipse --plain"),
+        };
+        format!("{} is only in {only} ({how})", self.name)
+    }
+}
+
+/// The command a word names, by canonical name or alias, exactly.
+pub fn lookup(word: &str) -> Option<&'static Command> {
+    COMMANDS
+        .iter()
+        .find(|c| c.name == word || c.aliases.contains(&word))
+}
+
+/// The commands whose name or an alias starts with `prefix`, in table order, that `front` has.
+pub fn matching(prefix: &str, front: Front) -> Vec<&'static Command> {
+    COMMANDS
+        .iter()
+        .filter(|c| c.front.serves(front))
+        .filter(|c| c.name.starts_with(prefix) || c.aliases.iter().any(|a| a.starts_with(prefix)))
+        .collect()
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Completion {
+    Unique(&'static Command),
+    Several(Vec<&'static Command>),
+    None,
+}
+
+/// What Tab does to `line`. Only while the command word is being typed: the line starts with
+/// `/` and has no whitespace yet. Anything else — prose, or an argument — is `None`, so Tab
+/// stays whatever the editor already made it.
+pub fn complete(line: &str, front: Front) -> Completion {
+    if !line.starts_with('/') || line.contains(char::is_whitespace) {
+        return Completion::None;
+    }
+    let mut found = matching(line, front);
+    match found.len() {
+        0 => Completion::None,
+        1 => Completion::Unique(found.remove(0)),
+        _ => Completion::Several(found),
+    }
+}
+
+/// A line that starts with `/`, resolved against what `front` has.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Parsed<'a> {
+    /// A command this interface has, with the text after the word (trimmed, maybe empty).
+    Run(&'static Command, &'a str),
+    /// A real command that only the other interface has.
+    Elsewhere(&'static Command),
+    /// No such command, or an argument given to one that takes none. Carries the line.
+    Unknown(&'a str),
+}
+
+pub fn parse(line: &str, front: Front) -> Parsed<'_> {
+    let line = line.trim();
+    let (word, rest) = match line.split_once(char::is_whitespace) {
+        Some((word, rest)) => (word, rest.trim()),
+        None => (line, ""),
+    };
+    match lookup(word) {
+        None => Parsed::Unknown(line),
+        Some(c) if !c.front.serves(front) => Parsed::Elsewhere(c),
+        Some(c) if !rest.is_empty() && c.args.is_none() => Parsed::Unknown(line),
+        Some(c) => Parsed::Run(c, rest),
+    }
+}
+
+/// The `/help` body for `front`: one line per command, in table order.
+pub fn help(front: Front) -> String {
+    let shown: Vec<&Command> = COMMANDS.iter().filter(|c| c.front.serves(front)).collect();
+    let width = shown
+        .iter()
+        .map(|c| c.label().chars().count())
+        .max()
+        .unwrap_or(0);
+    shown
+        .iter()
+        .map(|c| {
+            let also = if c.aliases.is_empty() {
+                String::new()
+            } else {
+                format!(" (also {})", c.aliases.join(", "))
+            };
+            format!("{:<width$}  {}{also}", c.label(), c.help)
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(found: &[&Command]) -> Vec<&'static str> {
+        found.iter().map(|c| c.name).collect()
+    }
+
+    #[test]
+    fn every_word_in_the_table_is_unique() {
+        let mut words: Vec<&str> = COMMANDS
+            .iter()
+            .flat_map(|c| std::iter::once(c.name).chain(c.aliases.iter().copied()))
+            .collect();
+        let all = words.len();
+        words.sort_unstable();
+        words.dedup();
+        assert_eq!(words.len(), all, "a name or alias is listed twice");
+        assert!(words.iter().all(|w| w.starts_with('/')));
+    }
+
+    #[test]
+    fn lookup_finds_a_name_or_an_alias_exactly() {
+        assert_eq!(lookup("/resume").map(|c| c.name), Some("/resume"));
+        assert_eq!(lookup("/sessions").map(|c| c.name), Some("/resume"));
+        assert_eq!(lookup("/quit").map(|c| c.name), Some("/exit"));
+        assert!(lookup("/re").is_none(), "a prefix is not a command");
+        assert!(lookup("/NEW").is_none());
+        assert!(lookup("new").is_none());
+    }
+
+    #[test]
+    fn matching_lists_names_and_aliases_in_table_order() {
+        assert_eq!(names(&matching("/s", Front::Tui)), ["/resume", "/status"]);
+        assert_eq!(names(&matching("/ses", Front::Tui)), ["/resume"]);
+        assert_eq!(names(&matching("/qu", Front::Tui)), ["/exit"]);
+        assert_eq!(
+            names(&matching("/", Front::Tui)),
+            ["/new", "/resume", "/model", "/id", "/status", "/clear", "/help", "/exit"]
+        );
+        assert!(matching("/zzz", Front::Tui).is_empty());
+    }
+
+    #[test]
+    fn matching_only_offers_what_the_front_end_has() {
+        assert_eq!(names(&matching("/s", Front::Repl)), ["/status"]);
+        assert_eq!(
+            names(&matching("/", Front::Repl)),
+            ["/new", "/id", "/status", "/help", "/exit"]
+        );
+        assert!(matching("/cl", Front::Repl).is_empty());
+        assert_eq!(names(&matching("/cl", Front::Tui)), ["/clear"]);
+    }
+
+    #[test]
+    fn complete_is_unique_several_or_none_by_how_many_match() {
+        assert_eq!(
+            complete("/ne", Front::Repl),
+            Completion::Unique(&COMMANDS[0])
+        );
+        match complete("/s", Front::Tui) {
+            Completion::Several(found) => assert_eq!(names(&found), ["/resume", "/status"]),
+            other => panic!("expected several, got {other:?}"),
+        }
+        assert_eq!(complete("/zzz", Front::Tui), Completion::None);
+        assert!(matches!(complete("/", Front::Tui), Completion::Several(_)));
+    }
+
+    #[test]
+    fn complete_only_answers_while_the_command_word_is_being_typed() {
+        for line in [
+            "",
+            "hello",
+            "hello /ne",
+            " /ne",
+            "/new ",
+            "/model gem",
+            "/ne w",
+        ] {
+            assert_eq!(complete(line, Front::Tui), Completion::None, "{line:?}");
+        }
+    }
+
+    #[test]
+    fn an_alias_completes_to_the_alias_and_an_argument_command_gets_a_space() {
+        let resume = lookup("/resume").unwrap();
+        assert_eq!(resume.fill("/ses"), "/sessions");
+        assert_eq!(resume.fill("/re"), "/resume");
+        assert_eq!(resume.fill("/"), "/resume");
+        assert_eq!(lookup("/model").unwrap().fill("/mo"), "/model ");
+        assert_eq!(lookup("/exit").unwrap().fill("/qu"), "/quit");
+        assert_eq!(lookup("/new").unwrap().fill("/ne"), "/new");
+    }
+
+    #[test]
+    fn help_has_one_aligned_line_per_command_the_front_end_has() {
+        let tui = help(Front::Tui);
+        assert_eq!(tui.lines().count(), COMMANDS.len());
+        assert!(tui.contains("/resume"), "{tui}");
+        assert!(tui.contains("(also /sessions)"), "{tui}");
+        assert!(tui.contains("(also /quit)"), "{tui}");
+        // The help column starts at the same place on every line.
+        let col = |l: &str, needle: &str| l.find(needle);
+        assert_eq!(
+            col(tui.lines().nth(1).unwrap_or(""), "open a stored"),
+            col(tui.lines().nth(2).unwrap_or(""), "list the models")
+        );
+        assert!(tui.lines().all(|l| l == l.trim_end()));
+
+        let repl = help(Front::Repl);
+        assert_eq!(
+            repl.lines()
+                .map(|l| l.split_whitespace().next().unwrap_or(""))
+                .collect::<Vec<_>>(),
+            ["/new", "/id", "/status", "/help", "/exit"]
+        );
+        for tui_only in ["/clear", "/resume", "/model"] {
+            assert!(!repl.contains(tui_only), "{repl}");
+        }
+    }
+
+    #[test]
+    fn parse_resolves_aliases_and_separates_the_other_front_ends_commands() {
+        assert_eq!(
+            parse("/sessions", Front::Tui),
+            Parsed::Run(lookup("/resume").unwrap(), "")
+        );
+        assert_eq!(
+            parse("  /model  gemma ", Front::Tui),
+            Parsed::Run(lookup("/model").unwrap(), "gemma")
+        );
+        assert_eq!(
+            parse("/clear", Front::Repl),
+            Parsed::Elsewhere(lookup("/clear").unwrap())
+        );
+        assert_eq!(parse("/nope", Front::Tui), Parsed::Unknown("/nope"));
+        assert_eq!(parse("/new now", Front::Tui), Parsed::Unknown("/new now"));
+        assert_eq!(parse("/", Front::Tui), Parsed::Unknown("/"));
+    }
+
+    #[test]
+    fn an_unavailable_command_says_where_it_is() {
+        let said = lookup("/clear").unwrap().unavailable_in(Front::Repl);
+        assert!(
+            said.contains("/clear") && said.contains("full-screen"),
+            "{said}"
+        );
+    }
+}
