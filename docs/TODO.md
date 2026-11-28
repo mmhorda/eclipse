@@ -1379,6 +1379,22 @@ Done when: a typed prompt round-trips a struct against llama.cpp; a backend that
 schema still yields a parsed value or a clear error; one retry with the serde error happens
 exactly once and is visible in the readout.
 
+## Later — asked for, not scheduled
+
+Not milestones. Nothing here has a design yet, none of it blocks the order above, and all of it
+is a request rather than a plan: kept so it is not lost in a chat log.
+
+- **Slash-command completion in the REPL and the TUI.** Typing `/` opens the list of commands,
+  the arrow keys move through it, Enter takes the highlighted one and Tab fills it in; `/ne` then
+  Tab completes to the single match when there is exactly one and shows the still-matching
+  commands when there are several. Today the set is discoverable only through `/help`, the parser
+  wants an exact word, and a prefix that matches nothing is just "unknown command".
+  What it needs: **one command table** shared by the parser, `/help`, and both front ends — today
+  they are three separate lists and they drift. The TUI is the harder half: completion inside an
+  owned input line, without eating a paste or a multi-line prompt, and a decision on whether Tab
+  also completes arguments (`/sessions switch <id>`), which is where this stops being cheap.
+  Worth doing before the command set grows past what `/help` can show at a glance.
+
 ## Decisions already made (do not re-litigate)
 
 1. **Plugins are data plus a process.** No ABI, no interpreter, no in-process plugin code.
