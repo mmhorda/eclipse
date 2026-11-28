@@ -20,7 +20,11 @@ env:
 
 jobs:
   release:
-    runs-on: ubuntu-latest
+    # Built on the oldest Ubuntu still supported, not `ubuntu-latest`: the runner's glibc is the
+    # floor the binary demands of everyone who downloads it. `ubuntu-latest` had glibc 2.43, which
+    # is newer than Debian 13 carries (2.41) — the first release could not run on the machine it
+    # was built for. 22.04 gives a 2.35 floor, which covers Debian 12+, Ubuntu 22.04+ and RHEL 9.
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4
 
@@ -60,6 +64,15 @@ jobs:
       - name: Package
         run: |
           set -euo pipefail
+          # The floor the tarball demands of a machine. Checked, not assumed: the runner image is
+          # replaced without warning and a newer glibc is silent until someone's download does
+          # not start.
+          max=$(objdump -T target/release/eclipse | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)
+          echo "newest glibc symbol this binary needs: $max"
+          case "$max" in
+            GLIBC_2.3[0-5]) ;;
+            *) echo "::error::$max is above the 2.35 floor ubuntu-22.04 promises — the download would not start on older distros"; exit 1 ;;
+          esac
           name="eclipse-${GITHUB_REF_NAME}-x86_64-unknown-linux-gnu"
           mkdir -p "dist/$name"
           install -m 0755 target/release/eclipse "dist/$name/eclipse"
