@@ -18,6 +18,7 @@ repository; where something is approximate or missing, it says so.
 - [The interface](#the-interface)
 - [What the CLI shows you](#what-the-cli-shows-you)
 - [Sessions](#sessions)
+- [Redacting secrets](#redacting-secrets)
 - [Context trimming and per-session memory](#context-trimming-and-per-session-memory)
 - [Plugins](#plugins)
 - [Profiles](#profiles)
@@ -433,7 +434,16 @@ auth_token = "<64 hex>"       # written by `config init`
 [update]
 check = "daily"              # "daily" | "weekly" | "off": the only non-model request; see Upgrading
 # remote = "https://…"       # optional: where to ask for the latest commit
+
+[hooks]
+order = ["redact-secrets"]    # run order; absent = this, so redaction is ON; [] runs no hooks
+[hooks.redact-secrets]
+allow = []                    # literal strings that are never redacted
 ```
+
+`[hooks]` is explained under [Redacting secrets](#redacting-secrets). An unknown hook name in
+`order`, a `[hooks.<name>]` table for a hook that is not in `order`, and an unknown key in
+a table are all refused when the config loads.
 
 Under `[provider]` there are also `profile` (wire dialect: `openai` or `llamacpp`, default
 `openai`) and `max_tokens` (reply cap; unset = no cap).
@@ -646,8 +656,8 @@ call returns when its child is done.
 
 **What the child inherits.** The tools, built the same way (the same policies, `[tools] disabled`,
 workspace confinement, plugin tools and tool hooks), without `delegate`; the route's context budget;
-the malformed-call limit and tool concurrency. **What it does not.** The conversation, your
-`AGENT.md` / `USER.md` / `MEMORY.md`, the skills index, `[agent] system_prompt`, loop hooks and the
+the malformed-call limit, tool concurrency and the `[hooks]` loop hooks, so `redact-secrets` covers its tool output. **What it does not.** The conversation, your
+`AGENT.md` / `USER.md` / `MEMORY.md`, the skills index, `[agent] system_prompt` and the
 fallback chain. If it needs context, the parent has to put it in the `prompt`.
 
 **What you see.** The answer is the tool result, followed by the child's own usage:
@@ -1287,6 +1297,118 @@ waited <n>s`. The lock is a kernel `flock`, so a crashed or killed process relea
 immediately — a stale lock file never blocks you. The reading commands (`sessions list`,
 `show`, `export`) do not take the lock.
 
+## Redacting secrets
+
+Eclipse ships one in-process hook, `redact-secrets`, and it is **on by default**. When a tool
+returns text that contains something that looks like a credential, the hook replaces it with a
+label before the model reads it, and before the transcript is written, so the secret is in
+neither the prompt nor SQLite:
+
+```text
+$ eclipse run --yes "read .env and tell me what is in it"
+note: redact-secrets replaced 2 secrets in tool output; [hooks] order turns it off
+The file sets API_TOKEN=[redacted:token] and a key [redacted:api-key].
+```
+
+### Why it is on by default, and the argument against
+
+A secret in a tool result is the failure worth preventing: it goes to the model's server, into
+the session database and into any export, and nothing can recall it. A default that protects
+only people who knew to ask protects the wrong people.
+
+The counter-argument is real: **a fixture key in a file you are reading gets mangled.** If you
+ask the agent to look at a test that contains `sk-…` on purpose, the model sees
+`[redacted:api-key]` instead. It is visible rather than silent, because the hook says so on
+stderr, and you have two ways out:
+
+```toml
+[hooks.redact-secrets]
+allow = ["sk-test-0000000000000000000000"]   # matched literally; a hit inside it is skipped
+```
+
+```toml
+[hooks]
+order = []        # no hooks at all: tool output reaches the model untouched
+```
+
+### Settings
+
+```toml
+[hooks]
+# Run order matters: this list is the composition order. [] runs no hooks.
+order = ["redact-secrets"]
+
+[hooks.redact-secrets]
+# Literal strings that must never be redacted (a fixture key you use in tests, say).
+allow = []
+```
+
+`eclipse config init` writes this block; `eclipse config show` prints the effective order and,
+for each hook, the point it is wired at (`redact-secrets @ on_outcome`). Loading refuses, naming
+the key and the file:
+
+- a name in `order` that no build knows (the message lists the names that exist);
+- a name listed twice;
+- a `[hooks.<name>]` table whose name is not in `order`: it is configured and would never run,
+  which is the silent-disable trap, so it is an error rather than a shrug;
+- an unknown key inside a hook's table (the message lists the keys it accepts), or a table for a
+  hook that takes no settings;
+- an `allow` that is not a list of non-empty strings.
+
+`config show` prints `allow` as written (it redacts by key name, and `allow` is not a secret
+name), so do not put a real secret in it.
+
+### What it matches
+
+Hand-written scanning, no regular-expression engine, tuned for few false alarms:
+
+| Looks like | Becomes |
+|---|---|
+| `sk-` + 20 or more of `A-Za-z0-9_-` (covers `sk-ant-`, `sk-proj-`) | `[redacted:api-key]` |
+| `ghp_` `gho_` `ghu_` `ghs_` `ghr_` + 30 or more alphanumerics; `github_pat_` + 20 or more of alphanumerics and `_` | `[redacted:github-token]` |
+| `AKIA` or `ASIA` + exactly 16 uppercase alphanumerics | `[redacted:aws-key-id]` |
+| `xoxb-` `xoxp-` `xoxa-` `xoxr-` `xoxs-` + 10 or more | `[redacted:slack-token]` |
+| `AIza` + 35 of `A-Za-z0-9_-` | `[redacted:google-key]` |
+| a whole `-----BEGIN … PRIVATE KEY-----` to `-----END … PRIVATE KEY-----` block | `[redacted:private-key]` |
+| `Bearer <token>` (the word stays) | `[redacted:bearer-token]` |
+| a JWT: `eyJ…` `.` `…` `.` `…` in base64url | `[redacted:jwt]` |
+| `scheme://user:pass@host` (the user stays) | `[redacted:password]` |
+| an assignment to `api_key`, `apikey`, `token`, `secret`, `password`, `passwd`, `pwd`, `client_secret` or `access_key` (any case, `=` or `:`) with a plain value of 12 or more of `A-Za-z0-9_/+=-` | the value becomes `[redacted:<keyword>]`, lower-case: `API_TOKEN=[redacted:token]` |
+
+A name matches when it *ends* with one of those words, so `API_TOKEN=…` and `DB_PASSWORD=…` are
+caught; `SECRET_KEY` is not on the list. A value that is `${…}`, `$(…)`, a path, or shorter than 12
+characters is left alone. Ordinary prose and logs pass through byte for byte, an
+already-`[redacted:…]` region is not touched, and running the filter twice changes nothing.
+
+It is a filter of known shapes, not proof of absence. A secret in no recognised shape gets
+through, a truncated tool output can leave half of a key, and the assignment rule will sometimes
+redact a long identifier (`token = some_long_variable_name`) that was not a secret.
+
+### What it does not cover
+
+**Only tool results are scanned.** That is the one place a secret enters the prompt and can still
+be stopped before the model reads it. The hook surface cannot do more: `on_completion_call`
+may patch a request but cannot edit messages (`RequestPatch` has no message editing yet), and
+`on_dispatch` cannot rewrite a tool's arguments. So:
+
+- **your own prompt is not scanned**: a key you type yourself still goes to the model;
+- **the model's own tool arguments are not scanned**, so a model that was handed a secret some
+  other way can still write it into a `write_file` call;
+- the system prompt, `MEMORY.md` and the `memory` tool are not scanned either.
+
+A hook is policy, not a sandbox: an approved `shell` command can still print anything.
+
+### Where you are told
+
+Once per run, on stderr: `note: redact-secrets replaced 2 secrets in tool output; [hooks] order
+turns it off`. Nothing is printed when nothing was replaced. In the full-screen interface the
+same line appears as a note in the transcript (stderr would garble the screen). In the
+dashboard, a long-lived process, it is **once per process**, not once per run: the line says so,
+and later runs are not reported.
+
+A `delegate` subagent inherits the parent's hooks, so its tool output is redacted too; it reports
+on its own run.
+
 ## Context trimming and per-session memory
 
 Models have finite context windows. By default (`provider.context_budget_tokens = 0`)
@@ -1697,6 +1819,9 @@ redirects to `/`; a wrong token returns the form with HTTP 401. `POST /logout` c
 
 ## Honest caveats
 
+- **Secret redaction covers tool results only.** `redact-secrets` is on by default, but it
+  matches known shapes, does not scan your prompt or the model's tool arguments, and can mangle a
+  fixture key (exempt it with `allow`). See [Redacting secrets](#redacting-secrets).
 - **Single user, one token.** No accounts, no per-user history, no login rate
   limiting.
 - **No TLS.** The dashboard is plain HTTP on loopback only. Do not expose it through a

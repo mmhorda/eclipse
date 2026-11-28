@@ -8,6 +8,25 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Added
 
+- **Loop hooks are reachable, and `redact-secrets` ships (M9b).** A `[hooks]` section names the
+  in-process hooks and their run order: `order = ["redact-secrets"]`, with
+  `[hooks.redact-secrets] allow = [...]` for literal strings that must never be redacted.
+  **The hook is on by default** (an absent `[hooks]` means that order); `order = []` turns it off.
+  A secret in a tool result is the failure worth preventing; the cost is that a fixture key in a
+  file you read gets mangled, which is visible because the hook says so and which `allow`
+  exempts. It runs at `on_outcome` and replaces matches in tool results with labels
+  (`[redacted:api-key]`, `github-token`, `aws-key-id`, `slack-token`, `google-key`,
+  `private-key`, `bearer-token`, `jwt`, `password`, and `<keyword>` for `API_TOKEN=…`-style
+  assignments) before the model reads them and before the transcript is stored, so the secret is
+  not in SQLite either. The scanner is hand-written, no new dependency. It says so once per run
+  on stderr (a note in the TUI; once per process in the dashboard). **Not covered, and said
+  plainly in the docs:** your own prompt and the model's own tool arguments are not scanned.
+  Loading refuses an unknown hook name (listing the real ones), a `[hooks.<name>]` table for a
+  hook that is not in `order` (configured but would never run), an unknown key, and a bad
+  `allow`, each naming the file. `config init` writes the block, `config show` prints the
+  effective order and the point each hook is wired at. `hooks::from_config` is the one place a
+  config becomes hooks, so `run`, the REPL, the TUI and the dashboard share them.
+
 - **Upgrading a source install (M18).** `install.sh` now records `<state>/install.json` (channel,
   prefix, the checkout it was built from, its commit or `null`, the time, the build profile) and
   `--uninstall` removes it. `eclipse upgrade` fetches the recorded checkout, lists what is new
@@ -338,6 +357,8 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Fixed
 
+- **A `delegate` subagent now inherits the parent's loop hooks.** It was built with none, so a
+  child's tool output would have bypassed `redact-secrets`. Tested.
 - `eclipse ... | head` died with a panic about a broken pipe; SIGPIPE is now left at its
   default, so a piped command exits quietly like any other.
 

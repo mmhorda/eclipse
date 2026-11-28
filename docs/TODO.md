@@ -8,7 +8,7 @@ milestone below carries the design decisions already made so they are not re-lit
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
 - **Status:** 0.1.0, alpha. Core loop, CLI, dashboard, sessions, streaming, cancellation,
   approvals, plugins, profiles, provider wire profiles all work and are tested.
-  728 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
+  798 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (Apache-2.0). **Private until the first public
   release.** The repository is the only remote copy, so a push is the backup; the update notice
   needs a repository readable without a token and therefore stays silent until it goes public
@@ -47,7 +47,7 @@ product around it). Order matters: M9 is the extension point every later milesto
 
 | # | Milestone | Why it is here | Size |
 |---|---|---|---|
-| **M9** | Hook surface + per-turn request patch | **done** (`975318d`) — surface in, no hooks shipped on purpose; M9b leftovers are listed under the section | L |
+| **M9** | Hook surface + per-turn request patch | **done** (`975318d`) — surface in; **M9b** made it reachable (`[hooks]`, `redact-secrets`); two M9b items stay blocked on M13/M14, see `## M9b state` | L |
 | **M11** | Per-run budget + tool concurrency | **done** — `run --max-iterations`, the web body field, and `[tools] concurrency`; see the section | S–M |
 | **M10** | Provider options + error taxonomy | **done** (`32009f9`) — `ProviderFailure` with status/body/request id/hint, a policy that retries what never got an answer and repeats a cut stream once, and typed `top_p`/`seed`/`stop`/`reasoning_effort`/`parallel_tool_calls`/`tool_choice` | M |
 | **M12** | Model routes, fallback, aux tasks, subagents | **done** (slices 1–3; see `## M12 state — slice 3` for what it did *not* deliver) — routes and fallback, the `aux` route, the role table, and the `delegate` tool | L |
@@ -60,9 +60,9 @@ Recommended order is the table order. M10 can swap with M11 if a provider is fla
 M1 → M2 → M4 is the spine: config decides where the files live, M2 defines what goes into
 the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved.
 
-## Now — M1, M2, M3, M4, M5, M9, M10, M11, M12, M16 and M18 landed
+## Now — M1, M2, M3, M4, M5, M9, M9b, M10, M11, M12, M16 and M18 landed
 
-**State:** M1, M2, M3, M4, M5, M9, M10, M11, M12, M16 and M18 are done. `.env`, precedence and redaction, `[cli]`,
+**State:** M1, M2, M3, M4, M5, M9, M9b, M10, M11, M12, M16 and M18 are done. `.env`, precedence and redaction, `[cli]`,
 `[web]`, the hook surface and the context files are all in, and every one of them drives
 something real; 728 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
 with M2, which is what it was waiting for.
@@ -72,10 +72,11 @@ Next, in this order:
 1. ~~**M18** (upgrade)~~ — **done**; `## M18 state` lists what it did not deliver. M5 is done;
    its section says what it left for later. **M12 is closed** (slices 1–3; `## M12 state —
    slice 3` lists what it did not deliver, so nothing in it is re-opened by mistake).
-2. **M9b — make the hooks reachable.** A `[hooks]` table naming shipped hooks
-   (`redact-secrets` first). It needs a settings story before it needs code. The other two
-   M9b items are blocked, not skipped: `documents` / `history` in `RequestPatch` wait for
-   M14's trace/cassette shape, and `repair(name, args)` waits for M13's per-run hook state.
+2. ~~**M9b — make the hooks reachable.**~~ — **done**; `## M9b state` has the settings story and
+   what it did not deliver. Two M9b items are **blocked, not skipped**, and stay so:
+   `documents` / `history` in `RequestPatch` wait for M14's trace/cassette shape, and
+   `repair(name, args)` waits for M13's per-run hook state. Do not start either before its
+   milestone.
 
 A profile-aware `setup` (writing a profile overlay instead of the main config) is the
 obvious next slice of M16, and belongs with M2's `[user]` file rather than on its own.
@@ -905,7 +906,7 @@ malformed-call guard — is guarantee, not policy, and a hook must not be able t
 Everything the study listed as extensible is now reachable from outside; nothing that keeps
 the loop honest is.
 
-Left for M9b, and deliberately not faked:
+Left for M9b, and deliberately not faked (reachability has since landed, see `## M9b state`; the other two are still blocked):
 - **Reachability.** No `[hooks]` config and no CLI surface yet, so the only users are
   embedders (the dashboard, tests). A `[hooks]` table naming shipped hooks — redact-secrets
   is the obvious first one — is the next step, and it needs a settings story first.
@@ -915,6 +916,59 @@ Left for M9b, and deliberately not faked:
 - **`repair(name, args)` on a malformed call.** `max_consecutive_malformed_tool_calls` fails
   loudly, which was the safety half. Letting a hook rewrite a broken call needs per-run hook
   state, which arrives with M13's durable runs rather than as a bolt-on.
+
+## M9b state
+
+**Landed:** a `[hooks]` section makes the M9 surface reachable, and `redact-secrets` is the first
+hook it names. `hooks::from_config(&Config)` is the one place a config becomes `LoopHooks`; every
+run path (`run`, the REPL, the TUI, each dashboard path) and the `delegate` child gets the same
+hooks. `docs/USER.md` (Redacting secrets), `docs/TECHNICAL.md` (Reachability), `CHANGELOG.md` and
+`README.md` describe it.
+
+**The settings story, and why.**
+
+```toml
+[hooks]
+order = ["redact-secrets"]      # the composition order; [] runs no hooks
+
+[hooks.redact-secrets]
+allow = []                       # literal strings that are never redacted
+```
+
+- *`order` is a list because order is the point.* Hooks compose in registration order (patches
+  merge, rewrites chain, `stop` ends the chain); a list is the one TOML shape that carries an
+  order. Per-hook tables hold only settings.
+- *A table cannot switch a hook on.* A `[hooks.<name>]` table whose name is not in `order` is a
+  load error: it is configured and would never run, the silent-disable trap.
+- *Nothing is silently ignored.* An unknown hook name in `order` (the message lists the real
+  ones), a duplicate, an unknown key, a table for a hook that takes no settings, and a bad
+  `allow` are errors that name the key and the file. No key exists without a consumer.
+- *On by default.* An absent `[hooks]` means `order = ["redact-secrets"]`. A secret in a tool
+  result is the failure worth preventing and cannot be recalled once it has reached a server and
+  a transcript; `order = []` is the off switch. The counter-argument (a fixture key in a file you
+  read is mangled) is in the docs, with `allow`; it is visible because the hook reports it.
+- *At `on_outcome`.* It is the only point that can stop a secret before the model reads it:
+  `on_completion_call` cannot edit messages (no message editing in `RequestPatch` until M14) and
+  `DispatchAction` cannot rewrite arguments. So **the user's prompt and the model's tool
+  arguments are not scanned**, and the docs say so plainly.
+- *Reported once per run on stderr* (a transcript note in the TUI; once per process in the
+  dashboard). A filter that quietly rewrites what the model reads is worse than none.
+- *A `delegate` child did not inherit hooks* (it was built with none); that is fixed and tested,
+  since delegation would otherwise route round the filter.
+
+**Deliberately not done.**
+- **`documents` / `history` in `RequestPatch`: still blocked on M14.** Unchanged.
+- **`repair(name, args)`: still blocked on M13.** Unchanged.
+- Scanning the user's prompt, the model's tool arguments, the system prompt, `MEMORY.md` and the
+  `memory` tool. It needs message editing (M14) and argument rewriting, which the surface
+  deliberately lacks.
+- A regex engine or any new dependency; the scanner is hand-written.
+- More hooks, per-hook `[hooks.<name>]` settings beyond `allow`, or hook-defined hooks from
+  plugins: a policy worth sharing is a plugin, and nothing asks for them yet.
+- Per-run notes for each `delegate` child beyond the child's own session report, and a
+  per-run (rather than per-process) report in the dashboard.
+- Entropy-based detection: high precision first; false alarms in a filter people cannot see
+  are worse than a known shape missed.
 
 ## M10 — Provider options and an error taxonomy
 
@@ -1425,7 +1479,7 @@ is a request rather than a plan: kept so it is not lost in a chat log.
 ```sh
 cd /mnt/sandbox/projects/rust-agent
 git pull                              # repo: github.com/mmhorda/eclipse
-CARGO_NET_OFFLINE=1 ./verify.sh      # 728 tests, fmt + clippy, must be green
+CARGO_NET_OFFLINE=1 ./verify.sh      # 798 tests, fmt + clippy, must be green
 ./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why
 ```
 

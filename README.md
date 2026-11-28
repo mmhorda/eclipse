@@ -27,6 +27,11 @@ or keys. The one request it makes that is not a model call or yours is a daily u
 - **Extensible without a fork:** a plugin is a directory with a `plugin.toml` — it can add
   tools, append prompt fragments, declare a provider wire profile, or guard tool calls with
   hooks. No ABI, no interpreter, no rebuild (`examples/plugins/`).
+- **Redacts secrets from tool output, on by default:** an in-process `redact-secrets` hook
+  replaces API keys, tokens, private keys and `password=…`-style values in what tools return
+  with `[redacted:…]` before the model reads it or the transcript is stored, and says so once per
+  run. `[hooks] order = []` turns it off. It does not scan your own prompt or the model's tool
+  arguments ([docs/USER.md](docs/USER.md#redacting-secrets)).
 - **Profilable and told who it is talking to:** a repo's `AGENT.md`, your `USER.md` and the
   agent's own `MEMORY.md` are layered onto the system prompt, each labelled with the path it
   came from; `eclipse context show` prints exactly what goes in and what was cut.

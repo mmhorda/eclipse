@@ -56,6 +56,8 @@ checked in CI), licence `Apache-2.0`.
 | `config` | `Config` and its sections (`ProviderConfig`, `AgentConfig`, `ToolsConfig`, `SessionsConfig`, `WebConfig`), `Policy` (`deny`/`ask`/`allow`), `FetchHtml` (`text`/`raw`), XDG path resolution, env overrides, starter-file writer, redacted TOML output. |
 | `message` | OpenAI-compatible chat types: `Role`, `Message` (`content` optional, `tool_calls`, `tool_call_id`), `ToolCall`, `FunctionCall` (arguments kept as the model's raw JSON string). |
 | `runtime` | `Agent`: the model ⇄ tool loop, persistence as it goes, the in-process session mutex plus the cross-process `flock`, cancellation check points, events (`AgentEvent`), memory status (`MemoryStatus`), and the auxiliary-provider slot (`aux`, defaulting to the selected route's provider; `[provider] aux` fills it from a route by name) that the trimmed-turn summary goes through. |
+| `hooks` | The in-process `LoopHook` surface (six points, action enums, `RequestPatch`, ordered `LoopHooks`) and, since M9b, what makes it reachable: the shipped-hook table (`SHIPPED`, `HookInfo`), `validate` for the `[hooks]` section, `from_config` / `from_config_reporting` (the one place a config becomes hooks), `describe` for `config show`, `Reporting` (where the once-per-run note goes) and the `RedactSecrets` hook. |
+| `redact` | The secret scanner `redact-secrets` calls: `redact(&str, allow) -> Redacted` over hand-written matchers, no regex engine. Pure and allocation-light; knows nothing about hooks or config. |
 | `cancel` | `Cancel`: a cloneable cancellation token (`AtomicBool` + `Notify`) with `cancel`, `is_cancelled` and an awaitable `cancelled`. |
 | `plugins` | `load` / `Plugins`: discover and parse `plugin.toml` manifests, build `CommandTool`s and `Hook`s, collect `ProviderProfile`s and prompt fragments. `Hooks::before` / `Hooks::after` run the hook processes. Nothing here links to plugin code. |
 | `provider` | `ChatProvider` trait (`chat`, `chat_stream`; the default `chat_stream` just calls `chat`) and `OpenAiProvider` (`reqwest`): request building and typed `RequestOptions`, wire profiles, the retry policy, SSE streaming and the one-retry rule for a cut stream. |
@@ -197,6 +199,9 @@ call; anything that blocks is latency on every turn. A hook that needs to shell 
 network service or take its time is a plugin (`plugins.rs`), which has its own process, its own
 timeouts and no access to the loop's memory.
 
+**Shipped hooks are named in config** (see [Reachability](#reachability-hooks-and-from_config)): the loop itself still ships none of its
+own, and `[hooks] order` is how a user gets `redact-secrets`.
+
 **What stays native, deliberately.** Cancellation, the iteration cap, the dangling-call repair
 and the consecutive-malformed-call guard are guarantees, not policy: a hook must not be able to
 break them, so they are not hooks. `max_consecutive_malformed_tool_calls` (default 0 = off)
@@ -210,6 +215,51 @@ cannot express a patch **refuses** it rather than dropping it: a hook that set `
 a provider that ignored it would make the model look irrational for a reason nothing in the
 transcript records. The OpenAI-compatible provider applies patch fields after the profile's, so
 a per-turn decision beats a standing one.
+
+### Reachability: `[hooks]` and `from_config`
+
+`[hooks] order` names shipped hooks; `hooks::from_config(&Config) -> Result<LoopHooks, Error>` is the
+only place that turns the section into hooks, and `Agent::from_config_reporting` calls it once.
+Every run path therefore gets the same hooks — `run`, the REPL, the TUI, each dashboard path and
+the `delegate` child — because they all build their agent there. An embedder that wants its own
+hooks still uses `Agent::with_hooks`.
+
+*Why `order` plus tables, and not one table per hook.* The composition order is a decision, and
+TOML tables have none; a list carries it. A table by itself cannot switch a hook on, so a
+`[hooks.<name>]` table whose name is not in `order` is **refused at load**: it is configured and
+would never run. `HooksConfig` reads the section with `#[serde(flatten)]` so that serde drops
+nothing, and `hooks::validate` then accounts for every key: unknown name (listing the ones that
+exist), duplicate name, unknown table, a table outside `order`, a table for a hook that takes no
+settings, an unknown key (listing the accepted ones), a bad `allow`. `load_with_profile` runs it
+and reports `Error::Parse` naming the file the offending section came from (the profile overlay
+when it has a `[hooks]`, else the main file). An absent `[hooks]` is `order = ["redact-secrets"]`:
+on by default, and `order = []` is the off switch. `order = []` registers no hooks, so the
+agent is the one M9 shipped.
+
+**`redact-secrets` is an `on_outcome` hook returning `ReplaceOutput`.** That is the only point
+that can stop a secret before the model reads it: `on_completion_call` cannot edit messages
+(`RequestPatch` has no message editing until M14) and `DispatchAction` cannot rewrite arguments.
+The corollary is a limit, not a detail: the user's prompt and the model's own tool arguments are
+never scanned. The replacement is what the runtime stores, so the transcript and SQLite hold the
+redacted text; `runtime.rs` tests read the raw database and WAL bytes to prove it.
+
+**The scanner** (`redact.rs`). `scan` is one left-to-right pass: at each position it tries each
+matcher and, on a hit, emits the label and jumps past the span. `redact` repeats the pass up to
+`MAX_RESCANS = 8` times until nothing changes, which is what makes the output idempotent (a
+replacement can expose a new match at a seam, e.g. a label next to a `Bearer`); labels are never
+re-matched because `[redacted:…]` regions are skipped. Cost stays linear on hostile input by
+three caps: a span already taken is never rescanned, the assignment name run is capped at 65
+bytes, and the private-key footer is searched for within `MAX_KEY_BODY` (16 KiB) only; a longer
+block falls back to the run of base64 lines that follows the header. A fuzz test and a
+pathological-input test guard both properties. `allow` strings are literal, and a hit is skipped
+only if it lies wholly inside one.
+
+**Reporting.** `RedactSecrets` counts replacements per session and, on `on_run_settled`, says
+so once and forgets the session. `Reporting` chooses the sink: stderr (CLI), a collecting sink
+the TUI drains into a transcript note on `Done` (stderr would garble the alternate screen), and
+`stderr_once_per_process` for the dashboard, where a per-run line would be noise in a process
+that serves many runs. A `delegate` child shares the parent's `LoopHooks` (`DelegateTool::with_hooks`)
+and reports on its own session.
 
 ## Configuration resolution
 
@@ -716,8 +766,12 @@ large model, and a delegated job is supposed to be bounded and specific. The cei
 `MAX_CHILD_ITERATIONS = 20`: a larger job should be split by the parent. The child's answer is
 truncated to the tool output cap leaving room for the usage footer.
 
+**Inherited since M9b:** the parent's `LoopHooks`. `DelegateTool` holds a clone (`with_hooks`) and
+builds each child with it, so `redact-secrets` covers a child's tool output; before M9b the
+child was built with none, which would have made delegation a way round the filter.
+
 **Not inherited:** the conversation, `AGENT.md`/`USER.md`/`MEMORY.md`, the skills index,
-`[agent] system_prompt`, loop hooks, the router (no fallback hops), and the parent's cancel token.
+`[agent] system_prompt`, the router (no fallback hops), and the parent's cancel token.
 The route's `/model` override is shared through one `Arc<Mutex<Option<String>>>` cell, but only
 for a child on the *selected* route.
 
@@ -1526,6 +1580,9 @@ Deliberately not implemented (the authoritative list is the README TODO):
 
 Other honest limits found while documenting:
 
+- `redact-secrets` scans tool results only: not the user's prompt, not the model's tool
+  arguments, not the system prompt or `MEMORY.md`. It matches known shapes and can both miss a
+  secret and mangle a fixture (`allow`).
 - No login rate limiting or lockout; logins are in-memory only.
 - Per-session memory only; no long-term/cross-session memory. Token budgeting is a
   chars/4 heuristic.
@@ -1587,6 +1644,8 @@ script CI runs. Numbers move; the shape does not. What the tests actually exerci
 | Context | `context.rs` (12) | token estimate, trimming plan (oldest whole turns, latest turn and tool-call pairing kept, tool specs counted), summary request building and caps, summary cleaning (the exact note wording is asserted in the runtime tests) |
 | Usage | `usage.rs` (8) | the OpenAI shape, cached-token details, llama.cpp `timings` with `prompt_n + cache_n`, `usage` winning over `timings`, a silent server, decode speed falling back to wall time, totals and cache ratio, garbage fields |
 | Runtime | `runtime.rs` (46) | scripted provider: tool loop, policy gating, trimming, summarisation (one request per run, failure fallback), memory reuse/save/invalid/corrupt/save-failed/per-session, per-session serialisation, dangling-call repair, max iterations, invalid id; cancellation: mid-request stop with the prompt kept and no reply written, an already-cancelled token writing nothing, and a cancelled tool call repaired on the next run; plugins: a plugin tool running through the loop, a guard refusing `shell` from a manifest, a guard pre-empting the approval prompt, prompt fragments appended, and `from_config_with_env` loading only enabled plugins while reporting a broken one; a run reporting one `TurnStats` per request with the measured prompt size, budget, and time-to-first-delta; the loop knobs: a per-run budget below the agent's (and the error naming it), a budget of 0 read as 1 turn, an agent gate of 0 read as 1, `[agent]`/`[tools]` values reaching the agent from the config, three 250 ms calls finishing in about one call's time at gate 3, results committed in the model's order when completion order is the reverse, approvals never overlapping, a cancelled concurrent turn writing no partial results (and both dangling calls repaired next run), and a one-call turn still emitting call-then-result |
+| Redaction | `eclipse-core/src/redact.rs` (33) | every pattern firing and its near-miss not firing, `allow` as a literal, idempotence, labels never re-matched, ordinary prose and logs byte-identical, a fuzz round, and pathological runs that must stay linear |
+| Hooks reachability | `hooks.rs` (18), `config.rs`, `runtime.rs`, `tools_delegate.rs`, `eclipse-core/tests/hooks_wiring.rs` (4), `eclipse-cli/tests/cli.rs` | default-on with `[hooks]` absent, `order = []` registering nothing, unknown name / table outside `order` / unknown key / bad `allow` each refused naming the file, the model receiving redacted text, the session (raw SQLite and WAL bytes) storing it, a delegate child redacted and, without the child's hooks, not; the note once per run; `config show` printing the order and the points |
 | Plugins | `plugins.rs` (24) | manifest parsing (every section, `deny_unknown_fields`), name/directory match, newer `api`, allowlist gating, profile shadowing, the explicit `override` rule and its refusal, missing command, `kind = "mcp"`, inline vs file schemas and a missing schema file, prompt fragments (order, missing file, both/neither), provider-profile ordering, a command tool's stdin JSON and exit-code error, workspace cwd plus the reduced environment, timeout, `before_tool` refusal and fail-closed spawning, `after_tool` rewrite and no-op, the payload naming the `call_id` (and `null` when there is none), and the shipped `examples/plugins/` loading cleanly; `ECLIPSE_SCRIPTS_DIR` reaching a tool process and a hook process, and `PATH` left alone |
 | Cancel | `cancel.rs` (4) | starts unset and latches, clones share one flag, `cancelled()` wakes a waiter and returns at once when already set |
 | Token | `token.rs` (2) | random hex and constant-time compare |
