@@ -147,7 +147,7 @@ a newer eclipse is available (a1b2c3d, installed 9f8e7d6): run `eclipse upgrade`
 
 **This is the only outbound request Eclipse makes that is not a model call or something you
 asked for** (`fetch`, a plugin you installed, `eclipse upgrade`). It is one unauthenticated `GET`
-for the latest commit of the public repository (`api.github.com`), with a 2 second timeout, at
+for the latest commit of the repository (`api.github.com`), with a 2 second timeout, at
 most once per `[update] check` period — `"daily"` (the default) or `"weekly"`. It carries no
 identifier and no configuration — only the `User-Agent: eclipse/<version>` GitHub requires —
 and, as with any request, the server sees your address.
@@ -160,6 +160,13 @@ then. It also stays quiet without an `install.json` or when the install has no c
 tarball), because there is nothing to compare. `[update] remote = "https://…"` points the
 check at another URL that answers with a commit id (a bare 40-hex body, or JSON with a `sha`)
 — a mirror or a fork. Because you named it, it may be a host on your network.
+
+**It needs a repository that answers without a token, which today means a public one.** Until the
+first public release this repository is private, so the GitHub URL answers `404`, the check fails
+quietly, and nothing is printed — by design, and it is cached for the period, so it does not retry
+on every run. Upgrading is unaffected: `eclipse upgrade` and `eclipse upgrade --check` go through
+your own git credentials from the checkout, not through this URL. If you want the notice back
+before then, point `[update] remote` at something readable.
 
 ## Prerequisites and building
 

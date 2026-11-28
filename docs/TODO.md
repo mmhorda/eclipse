@@ -9,7 +9,11 @@ milestone below carries the design decisions already made so they are not re-lit
 - **Status:** 0.1.0, alpha. Core loop, CLI, dashboard, sessions, streaming, cancellation,
   approvals, plugins, profiles, provider wire profiles all work and are tested.
   728 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
-- **Repo:** https://github.com/mmhorda/eclipse (public, Apache-2.0).
+- **Repo:** https://github.com/mmhorda/eclipse (Apache-2.0). **Private until the first public
+  release.** The repository is the only remote copy, so a push is the backup; the update notice
+  needs a repository readable without a token and therefore stays silent until it goes public
+  (`docs/USER.md` → the update notice, `docs/TECHNICAL.md` → the notice). Flipping it public is
+  M6's job, with the tags.
 - **Read next:** [docs/USER.md](USER.md) for how it behaves today,
   [docs/TECHNICAL.md](TECHNICAL.md) for how it is built, [docs/RIG-STUDY.md](RIG-STUDY.md)
   for the gap analysis against rig.rs that M9–M15 come from.

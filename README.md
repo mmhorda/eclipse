@@ -53,6 +53,9 @@ or keys. The one request it makes that is not a model call or yours is a daily u
 
 ## Install
 
+The repository is private until the first public release, so the clone below needs an account
+with access to it. Nothing else in the install path depends on the repository being public.
+
 ```sh
 git clone https://github.com/mmhorda/eclipse && cd eclipse
 ./install.sh                 # builds release, installs into ~/.local/bin, writes a starter config
@@ -61,7 +64,8 @@ eclipse --version
 
 `./install.sh --prefix /usr/local`, `--debug`, `--no-build`, `--dry-run`,
 `./install.sh --uninstall` (keeps config and sessions) and `--uninstall --purge` (removes
-them). Nothing needs root unless the prefix does.
+them). Nothing needs root unless the prefix does. `--upgrade` is what `eclipse upgrade` calls:
+build, then install, and never touch `config.toml` or the sessions.
 
 `install.sh` records the install in `~/.local/state/eclipse/install.json`, which is what makes
 `eclipse upgrade` (pull, rebuild, reinstall; `--check` for cron) work without cloning again.

@@ -1412,7 +1412,11 @@ vetting) for the built-in GitHub URL; `Reach::Anywhere` for a user-set `[update]
 the user named and may be a LAN host. That is also the one place the tool does network I/O that
 is not a provider call or a tool: `Fetch` calls the same function. The answer is parsed as a
 bare 40/64-hex body or JSON with `sha` (`Accept: application/vnd.github.sha` returns the
-former); anything else is a failed check and is not cached. Failures are never printed.
+former); anything else is a failed check and is not cached. Failures are never printed. A private
+repository answers `404` to this unauthenticated `GET`, so the notice stays silent for as long as
+the repo is private — one failed attempt per period, never a retry per run. `upgrade --check`
+is the way to know: it runs `git fetch` in the checkout with the user's credentials, and it does
+not go through this URL.
 
 ## Web dashboard internals
 
