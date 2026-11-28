@@ -285,7 +285,7 @@ clamped to a year because logins live in memory and cannot outlive the process a
 
 Defaults: `provider.timeout_secs = 120`, `stream = true`, `max_retries = 3`,
 `retry_base_delay_ms = 2000`, `context_budget_tokens = 0`, `context_summarize = true`;
-`agent.max_iterations = 10`; tools `read_file = allow`, `write_file/shell/fetch = ask`,
+`agent.max_iterations = 10`; tools `read_file = allow`, `write_file/shell/fetch/script = ask`,
 `shell_timeout_secs = 30`, `fetch_timeout_secs = 20`, `fetch_html = text`,
 `max_output_bytes = 32768`, `concurrency = 1`, `shell_allowlist = []`; `sessions.retention_keep_days = 0`,
 `retention_keep_count = 0`, `auto_prune = false`, `lock_wait_secs = 30`; `web.host =

@@ -298,6 +298,12 @@ pub struct ToolsConfig {
     pub write_file: Policy,
     pub shell: Policy,
     pub fetch: Policy,
+    /// The `script` tool, which runs a file from the scripts directory. `ask` by default: a
+    /// script is arbitrary code, and one the agent wrote itself is no more trustworthy for it.
+    /// A bare `{"list": true}` is a read of a directory the user owns and is not asked about.
+    pub script: Policy,
+    /// Timeout for `shell` and for `script`: they are the same kind of thing, a process the
+    /// agent started, and one number keeps them honest with each other.
     pub shell_timeout_secs: u64,
     /// If non-empty, `shell` only runs these program names, without a shell.
     pub shell_allowlist: Vec<String>,
@@ -325,6 +331,7 @@ impl Default for ToolsConfig {
             write_file: Policy::Ask,
             shell: Policy::Ask,
             fetch: Policy::Ask,
+            script: Policy::Ask,
             shell_timeout_secs: 30,
             shell_allowlist: Vec::new(),
             fetch_timeout_secs: 20,
@@ -712,6 +719,22 @@ impl Config {
         }
     }
 
+    /// Where this profile's scripts live: `scripts/` under [`Self::context_dir`], so the
+    /// profile's own directory when a profile is in effect and the shared one otherwise.
+    /// Nothing falls back from one to the other — a profile with no scripts has none, which is
+    /// the same rule the profile's `MEMORY.md` follows.
+    ///
+    /// Always absolute: the path is handed to scripts in `ECLIPSE_SCRIPTS_DIR` and compared
+    /// against the paths a model writes, and `--config some/relative/config.toml` would
+    /// otherwise make it mean something different from one working directory to the next.
+    pub fn scripts_dir(&self, env: EnvFn) -> Option<PathBuf> {
+        let dir = self.context_dir(env)?.join("scripts");
+        if dir.is_absolute() {
+            return Some(dir);
+        }
+        std::env::current_dir().ok().map(|cwd| cwd.join(dir))
+    }
+
     /// Where the global `AGENT.md` lives (the config directory, whatever `--config` says).
     pub fn global_context_dir(&self, env: EnvFn) -> Option<PathBuf> {
         config_path(env)
@@ -883,6 +906,10 @@ read_file = "allow"
 write_file = "ask"
 shell = "ask"
 fetch = "ask"
+# Runs a file from `<config dir>/scripts/` (the profile's own `scripts/` under a profile);
+# `write_file` may write there too. Listing the scripts is never asked about.
+script = "ask"
+# Timeout for `shell` and `script`.
 shell_timeout_secs = 30
 # When non-empty, `shell` runs only these programs, directly (no shell syntax).
 # shell_allowlist = ["ls", "git", "cat"]
@@ -1719,6 +1746,49 @@ mod tests {
             cfg.context_dir(&env),
             Some(PathBuf::from("/home/m/.config/eclipse/profiles/work"))
         );
+    }
+
+    #[test]
+    fn scripts_live_under_the_profile_when_there_is_one_and_the_config_directory_otherwise() {
+        let env = |k: &str| match k {
+            "HOME" => Some("/home/m".to_string()),
+            _ => None,
+        };
+        let mut cfg = Config::default();
+        assert_eq!(
+            cfg.scripts_dir(&env),
+            Some(PathBuf::from("/home/m/.config/eclipse/scripts"))
+        );
+        cfg.profile = Some("work".into());
+        assert_eq!(
+            cfg.scripts_dir(&env),
+            Some(PathBuf::from(
+                "/home/m/.config/eclipse/profiles/work/scripts"
+            ))
+        );
+        let no_home = |_: &str| None;
+        assert_eq!(Config::default().scripts_dir(&no_home), None);
+    }
+
+    #[test]
+    fn a_relative_config_path_still_gives_an_absolute_scripts_directory() {
+        let env = |k: &str| match k {
+            "ECLIPSE_CONFIG" => Some("rel/config.toml".to_string()),
+            _ => None,
+        };
+        let dir = Config::default().scripts_dir(&env).unwrap();
+        assert!(dir.is_absolute(), "{}", dir.display());
+        assert!(dir.ends_with("rel/scripts"), "{}", dir.display());
+    }
+
+    #[test]
+    fn the_script_tool_is_asked_about_by_default_and_the_policy_can_be_set_in_the_file() {
+        assert_eq!(Config::default().tools.script, Policy::Ask);
+        let cfg = Config::from_toml_str("[tools]\nscript = \"deny\"\n").unwrap();
+        assert_eq!(cfg.tools.script, Policy::Deny);
+        let starter = Config::from_toml_str(STARTER_CONFIG).unwrap();
+        assert_eq!(starter.tools.script, Policy::Ask);
+        assert!(Config::from_toml_str("[tools]\nscript = \"yolo\"\n").is_err());
     }
 
     #[test]
