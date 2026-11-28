@@ -25,6 +25,7 @@ pub mod token;
 pub mod tools;
 pub mod tools_delegate;
 pub mod tools_memory;
+pub mod tools_patch;
 pub mod tools_script;
 pub mod tools_skills;
 pub mod update;

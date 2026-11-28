@@ -1371,7 +1371,30 @@ model. `allow`: runs directly. Defaults: `read_file = allow`; the rest `ask`. Th
 dashboard approver and the CLI approver both decline on anything but an explicit
 approval (see below).
 
-### Workspace confinement (`read_file`, `write_file`)
+### `patch`: one edit, one place
+
+`patch` is the same side effect as `write_file` with a smaller blast radius: it takes
+`old_string`/`new_string` and replaces exactly that text. It exists because the alternative —
+re-emitting a whole file to change a line — costs output tokens in proportion to file size and
+carries one chance per line to drop something the model never meant to touch.
+
+Three rules, in `tools_patch.rs`:
+
+- **One place or nothing.** More than one match is an error naming the line numbers; `replace_all`
+  is the only way to mean several. Zero matches writes nothing at all, so there is never a
+  half-applied edit.
+- **Exact first, then indentation-blind.** When the verbatim match fails, the text is looked for
+  line by line with `trim()` on both sides — a model re-indenting a block it quoted from a read
+  is the commonest near miss. The span is cut to the needle's shape, so a needle without a
+  trailing newline does not swallow the file's newline and cannot join two lines. The result
+  says the match was relaxed.
+- **Written through `replace_file`**, the temp-and-rename helper, so a crash mid-write leaves the
+  old file.
+
+`skill_manage patch` calls the same `hits()` and `splice()`: two tools that edit text must not
+end up forgiving different things.
+
+### Workspace confinement (`read_file`, `write_file`, `patch`)
 
 `confine` joins the requested path to the workspace root, normalises it lexically (so
 `..` is resolved), finds the **deepest existing ancestor** with `symlink_metadata`,

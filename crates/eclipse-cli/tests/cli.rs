@@ -1904,6 +1904,7 @@ fn tools_list_shows_policy_provenance_and_whether_the_model_is_offered_a_tool() 
     for row in [
         "read_file     allow   builtin",
         "write_file    ask     builtin",
+        "patch         ask     builtin",
         "fetch         ask     builtin",
         "script        ask     builtin",
         "memory        allow   builtin",
@@ -1920,7 +1921,7 @@ fn tools_list_shows_policy_provenance_and_whether_the_model_is_offered_a_tool() 
     );
     // Disabled is not the same as denied, and the listing says which.
     assert!(listed.contains("no (disabled)"), "{listed}");
-    assert!(listed.contains("9 offered to the model"), "{listed}");
+    assert!(listed.contains("10 offered to the model"), "{listed}");
 
     // --json is the same facts, machine-readable.
     let out = run(home.path(), &["tools", "list", "--json"]);

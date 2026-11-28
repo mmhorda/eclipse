@@ -1071,6 +1071,7 @@ The model can call:
 |------|---------|--------------|
 | `read_file` | `allow` | Read a UTF-8 regular file inside the workspace (output capped at `max_output_bytes`). |
 | `write_file` | `ask` | Create or overwrite a file inside the workspace, or inside the scripts directory (creates parent directories; no size limit on the content). |
+| `patch` | `ask` | Edit part of a file that already exists: the text to replace and the text to put there instead. The old text must occur exactly once, or `replace_all` says it meant every one. Returns a small diff. Indentation and trailing spaces are forgiven when nothing matches verbatim, and it says so. |
 | `shell` | `ask` | Run a command in the workspace root with a timeout and output cap. An optional `cwd` runs it in another directory inside the workspace, in the scripts directory or inside a skill's own directory; any other directory is refused. The scripts directory is first on `PATH`. |
 | `script` | `ask` | List the scripts in your scripts directory, or run one by name (see [Scripts](#scripts)). |
 | `fetch` | `ask` | HTTP(S) GET with SSRF checks; HTML is converted to approximate plain text unless raw is requested. |

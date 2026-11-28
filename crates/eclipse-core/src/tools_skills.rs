@@ -11,11 +11,12 @@
 //! ever read or write inside its own directory, and a refusal says which skill and why.
 
 use crate::skills::{self, Found, Root, Source, SKILL_FILE, SUPPORT_DIRS};
-use crate::tools::{str_arg, Tool, ToolError};
+use crate::tools::{replace_file, str_arg, Tool, ToolError};
+use crate::tools_patch as patch_tool;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 /// The largest body or supporting file `skill_manage` will write. A skill is a procedure, not a
 /// data store; a model that wants to write more than this is usually looping.
@@ -274,7 +275,10 @@ Use `patch` to change it, or choose another name",
             .map_err(|e| failed(format!("cannot read {}: {e}", target.display())))?;
         let current = String::from_utf8(current)
             .map_err(|_| failed(format!("{} is not UTF-8 text", target.display())))?;
-        match current.matches(old).count() {
+        // The same matcher `patch` uses, so the two cannot forgive different things: exact
+        // first, then indentation-blind, and never a second place.
+        let locations = patch_tool::hits(&current, old);
+        match locations.len() {
             1 => {}
             0 => {
                 return Err(failed(format!(
@@ -289,7 +293,7 @@ Use `patch` to change it, or choose another name",
                 )))
             }
         }
-        let updated = current.replacen(old, new, 1);
+        let updated = patch_tool::splice(&current, &locations, new);
         if rel == SKILL_FILE {
             match skills::parse(&updated) {
                 Err(reason) if found.skill().is_some() => {
@@ -505,23 +509,10 @@ fn validate_name(name: &str) -> Result<(), ToolError> {
     }
 }
 
-/// Write `content` beside `path` and rename it over, so a reader sees the old file or the new
-/// one and a crash leaves no half-written `SKILL.md`.
-fn replace_file(path: &Path, content: &str) -> Result<(), ToolError> {
-    let mut tmp = path.as_os_str().to_owned();
-    tmp.push(format!(".tmp{}", std::process::id()));
-    let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, content)
-        .and_then(|_| std::fs::rename(&tmp, path))
-        .map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            failed(format!("cannot write {}: {e}", path.display()))
-        })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::Path;
 
     fn root(dir: &Path) -> Vec<Root> {
         vec![Root {

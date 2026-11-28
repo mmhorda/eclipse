@@ -8,6 +8,18 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Added
 
+- **`patch`: an edit, not a rewrite.** New built-in tool (`patch = "ask"` in `[tools]`). It takes
+  `old_string` and `new_string` and replaces exactly that text, so changing one line of a
+  two-hundred-line file no longer means re-emitting the whole file — no wasted output, and no
+  way to silently drop an untouched line. The old text must occur exactly once, or the call fails
+  and names the lines it found; `replace_all` is the only way to mean several. Nothing is written
+  when nothing matches, so there is never a half-applied edit. When the text is not found
+  verbatim it is looked for line by line ignoring indentation and trailing spaces — a model
+  re-indenting a block it quoted is the commonest near miss — and the result says the match was
+  relaxed. The result is a small unified diff of the lines that changed. `skill_manage patch` now
+  uses the same matcher and the same temp-and-rename write, so two tools that edit text cannot
+  drift into forgiving different things.
+
 - **The logo, in the terminal.** The full-screen interface now opens on the actual Eclipse mark
   beside the wordmark: black disc, white-hot corona, amber bloom, drawn as truecolor half-blocks
   by `crates/eclipse-cli/src/tui/logo.rs` from the same geometry as `assets/logo/build_logo.py`

@@ -1052,7 +1052,10 @@ mod tests {
         let just_too_narrow = super::logo::MARK_COLS + 3 + WORDMARK_COLS - 1;
         let shown = text_of(&welcome_lines(&sample_welcome(), None, just_too_narrow));
         assert!(!shown.contains('▀'), "no half-drawn mark:\n{shown}");
-        assert!(shown.contains('█'), "the wordmark takes its place:\n{shown}");
+        assert!(
+            shown.contains('█'),
+            "the wordmark takes its place:\n{shown}"
+        );
         assert!(shown.contains("workspace"), "{shown}");
     }
 

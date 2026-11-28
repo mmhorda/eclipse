@@ -282,6 +282,15 @@ impl ToolRegistry {
             Arc::new(WriteFile::new(root.clone(), scripts_dir.clone())),
             cfg.write_file,
         );
+        // `patch` edits a file `write_file` could have written, so it is built over the same
+        // roots rather than its own set of rules that could drift.
+        r.register(
+            Arc::new(crate::tools_patch::Patch::new(WriteFile::new(
+                root.clone(),
+                scripts_dir.clone(),
+            ))),
+            cfg.patch,
+        );
         r.register(
             Arc::new(Shell {
                 root,
@@ -541,6 +550,21 @@ pub(crate) fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolErr
         .ok_or_else(|| ToolError::InvalidArgs(format!("missing string field `{key}`")))
 }
 
+/// Write `content` beside `path` and rename it over, so a reader sees the old file or the new
+/// one and a crash leaves no half-written file. `patch` and `skill_manage` both edit in place;
+/// one implementation, so neither can be the one that truncates on a full disk.
+pub(crate) fn replace_file(path: &Path, content: &str) -> Result<(), ToolError> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".tmp{}", std::process::id()));
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, content)
+        .and_then(|_| std::fs::rename(&tmp, path))
+        .map_err(|e| {
+            let _ = std::fs::remove_file(&tmp);
+            ToolError::Failed(format!("cannot write {}: {e}", path.display()))
+        })
+}
+
 /// Lexically normalise (`.`/`..`) without touching the filesystem.
 fn normalize(p: &Path) -> PathBuf {
     let mut out = PathBuf::new();
@@ -634,7 +658,7 @@ pub struct WriteFile {
 }
 
 impl WriteFile {
-    fn new(root: PathBuf, scripts: Option<PathBuf>) -> Self {
+    pub(crate) fn new(root: PathBuf, scripts: Option<PathBuf>) -> Self {
         let description = match &scripts {
             None => "Create or overwrite a text file inside the workspace.".to_string(),
             Some(dir) => format!(
@@ -664,7 +688,7 @@ you run `chmod +x` on it with `shell`; see the `script` tool.",
 
     /// Where `requested` is to be written: inside the workspace, else inside the scripts
     /// directory, else refused with both roots named.
-    fn resolve(&self, requested: &str) -> Result<PathBuf, ToolError> {
+    pub(crate) fn resolve(&self, requested: &str) -> Result<PathBuf, ToolError> {
         let in_workspace = confine(&self.root, requested);
         let Some(scripts) = &self.scripts else {
             return in_workspace;
@@ -1600,7 +1624,10 @@ mod tests {
     async fn builtin_defaults_are_gated() {
         let dir = tempfile::tempdir().unwrap();
         let r = ToolRegistry::from_config(&ToolsConfig::default(), dir.path().to_path_buf());
-        assert_eq!(r.names(), ["fetch", "read_file", "shell", "write_file"]);
+        assert_eq!(
+            r.names(),
+            ["fetch", "patch", "read_file", "shell", "write_file"]
+        );
         let out = r
             .dispatch("shell", r#"{"command":"echo hi"}"#, &DenyAll)
             .await;

@@ -474,6 +474,9 @@ pub struct ToolsConfig {
     pub workspace_root: Option<PathBuf>,
     pub read_file: Policy,
     pub write_file: Policy,
+    /// The `patch` tool: a targeted edit of a file that already exists. Same default as
+    /// `write_file`, because it is the same side effect, more carefully aimed.
+    pub patch: Policy,
     pub shell: Policy,
     pub fetch: Policy,
     /// The `script` tool, which runs a file from the scripts directory. `ask` by default: a
@@ -511,6 +514,7 @@ impl Default for ToolsConfig {
             workspace_root: None,
             read_file: Policy::Allow,
             write_file: Policy::Ask,
+            patch: Policy::Ask,
             shell: Policy::Ask,
             fetch: Policy::Ask,
             script: Policy::Ask,
@@ -1394,6 +1398,9 @@ max_iterations = 10
 # workspace_root = "~/notes"
 read_file = "allow"
 write_file = "ask"
+# Edits a file that already exists: gives the text to replace and what to put there instead,
+# so a one-line change costs one line. Same default as `write_file` — same side effect, aimed.
+patch = "ask"
 shell = "ask"
 fetch = "ask"
 # Runs a file from `<config dir>/scripts/` (the profile's own `scripts/` under a profile);
