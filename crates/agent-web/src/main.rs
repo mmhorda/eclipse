@@ -59,12 +59,12 @@ async fn main() -> Result<()> {
             (None, Some(e.to_string()))
         }
     };
-    let state = Arc::new(AppState {
+    let state = Arc::new(AppState::new(
         agent,
         store,
-        model: cfg.provider.model.clone(),
+        cfg.provider.model.clone(),
         config_error,
-    });
+    ));
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await

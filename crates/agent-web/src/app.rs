@@ -4,7 +4,7 @@ use agent_core::message::Message;
 use agent_core::runtime::{Agent, AgentEvent};
 use agent_core::tools::DenyAll;
 use axum::extract::{Path, Request, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
@@ -16,9 +16,12 @@ use serde::Deserialize;
 use serde_json::json;
 use std::convert::Infallible;
 use std::sync::Arc;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 
 const INDEX_HTML: &str = include_str!("index.html");
+
+/// Agent runs allowed in flight at once; further chat requests get HTTP 429.
+const MAX_CONCURRENT_CHATS: usize = 4;
 
 pub struct AppState {
     /// `None` when the provider is not configured; the dashboard still starts.
@@ -26,6 +29,24 @@ pub struct AppState {
     pub store: agent_core::session::SessionStore,
     pub model: String,
     pub config_error: Option<String>,
+    chat_slots: Arc<Semaphore>,
+}
+
+impl AppState {
+    pub fn new(
+        agent: Option<Arc<Agent>>,
+        store: agent_core::session::SessionStore,
+        model: String,
+        config_error: Option<String>,
+    ) -> Self {
+        Self {
+            agent,
+            store,
+            model,
+            config_error,
+            chat_slots: Arc::new(Semaphore::new(MAX_CONCURRENT_CHATS)),
+        }
+    }
 }
 
 pub type Shared = Arc<AppState>;
@@ -47,30 +68,51 @@ fn is_loopback_host(authority: &str) -> bool {
     } else {
         authority.split(':').next().unwrap_or("")
     };
-    matches!(host, "127.0.0.1" | "localhost" | "::1")
+    host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost")
 }
 
-/// Defends the local dashboard against DNS-rebinding and cross-site requests: both the
-/// `Host` header and (if present) the `Origin` header must name a loopback host.
+/// Defends the local dashboard against DNS-rebinding and cross-site requests: the
+/// `Host` header must name a loopback host and, if an `Origin` is sent, it must be the
+/// dashboard's own origin (so another local web app on a different port is rejected too).
+/// All responses also get headers that stop framing, sniffing and external loads.
 async fn guard_local_origin(req: Request, next: Next) -> Response {
-    let host_ok = req
+    let host = req
         .headers()
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(is_loopback_host);
+        .filter(|h| is_loopback_host(h));
     let origin_ok = match req.headers().get(header::ORIGIN) {
         None => true,
         Some(o) => o
             .to_str()
             .ok()
-            .and_then(|o| o.split_once("://"))
-            .is_some_and(|(_, rest)| is_loopback_host(rest)),
+            .and_then(|o| o.strip_prefix("http://"))
+            .zip(host)
+            .is_some_and(|(auth, host)| auth.eq_ignore_ascii_case(host)),
     };
-    if host_ok && origin_ok {
+    let mut resp = if host.is_some() && origin_ok {
         next.run(req).await
     } else {
         (StatusCode::FORBIDDEN, "forbidden: non-local host or origin").into_response()
-    }
+    };
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
+             connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+        ),
+    );
+    h.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    h.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    resp
 }
 
 fn escape_html(s: &str) -> String {
@@ -197,9 +239,17 @@ async fn chat(
         None => agent.store().new_id(),
     };
 
+    let Ok(permit) = st.chat_slots.clone().try_acquire_owned() else {
+        return Err(error(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many chats in progress; try again shortly",
+        ));
+    };
+
     let (tx, rx) = mpsc::unbounded_channel::<Out>();
     let sid = session_id.clone();
     tokio::spawn(async move {
+        let _permit = permit;
         let events = tx.clone();
         let sink = move |e: AgentEvent| {
             let _ = events.send(Out::Event(e));
@@ -269,12 +319,12 @@ mod tests {
                 3,
             ))
         });
-        Arc::new(AppState {
+        Arc::new(AppState::new(
             agent,
             store,
-            model: "test-<model>".into(),
-            config_error: (!configured).then(|| "provider.base_url is not set".into()),
-        })
+            "test-<model>".into(),
+            (!configured).then(|| "provider.base_url is not set".into()),
+        ))
     }
 
     fn get_req(uri: &str, host: &str) -> HttpRequest<Body> {
@@ -345,9 +395,56 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         assert_eq!(
-            app.oneshot(req).await.unwrap().status(),
+            app.clone().oneshot(req).await.unwrap().status(),
             StatusCode::FORBIDDEN
         );
+        // Another loopback origin (a different local web app) is foreign too.
+        let req = HttpRequest::get("/healthz")
+            .header("host", "127.0.0.1:8787")
+            .header("origin", "http://127.0.0.1:9999")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+        let req = HttpRequest::get("/healthz")
+            .header("host", "localhost:8787")
+            .header("origin", "http://localhost:8787")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(app.oneshot(req).await.unwrap().status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn responses_carry_hardening_headers() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = router(state(dir.path(), true))
+            .oneshot(get_req("/", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        let csp = r.headers()[header::CONTENT_SECURITY_POLICY]
+            .to_str()
+            .unwrap();
+        assert!(csp.contains("frame-ancestors 'none'") && csp.contains("default-src 'none'"));
+        assert_eq!(r.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    }
+
+    #[tokio::test]
+    async fn chat_is_rejected_when_all_slots_are_busy() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let _held = st
+            .chat_slots
+            .clone()
+            .acquire_many_owned(MAX_CONCURRENT_CHATS as u32)
+            .await
+            .unwrap();
+        let r = router(st)
+            .oneshot(chat_req(json!({"message": "x"})))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
     }
 
     #[tokio::test]

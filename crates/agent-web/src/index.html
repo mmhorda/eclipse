@@ -52,6 +52,7 @@
   const status = document.getElementById('status');
   const list = document.getElementById('sessions');
   let sessionId = null;
+  let busy = false;
 
   function add(kind, text) {
     const el = document.createElement('div');
@@ -67,7 +68,10 @@
   }
 
   async function loadSession(id) {
-    const r = await fetch('/api/sessions/' + encodeURIComponent(id));
+    if (busy) return;
+    let r;
+    try { r = await fetch('/api/sessions/' + encodeURIComponent(id)); }
+    catch (e) { return add('error', String(e)); }
     if (!r.ok) return add('error', 'Could not load session');
     sessionId = id;
     log.textContent = '';
@@ -83,6 +87,7 @@
     if (li) loadSession(li.dataset.id);
   });
   document.getElementById('new').addEventListener('click', () => {
+    if (busy) return;
     sessionId = null; log.textContent = ''; markActive(); input.focus();
   });
 
@@ -107,7 +112,8 @@
 
   async function submit() {
     const text = input.value.trim();
-    if (!text) return;
+    if (!text || busy) return;
+    busy = true;
     input.value = '';
     input.dataset.last = text.slice(0, 50);
     add('user', text);
@@ -123,6 +129,7 @@
         add('error', err.error || ('HTTP ' + resp.status));
         return;
       }
+      let finished = false;
       const reader = resp.body.getReader();
       const dec = new TextDecoder();
       let buf = '';
@@ -138,13 +145,15 @@
             if (line.startsWith('event:')) event = line.slice(6).trim();
             else if (line.startsWith('data:')) data += line.slice(5).trim();
           }
+          if (event === 'done') finished = true;
           if (data) handle(event, JSON.parse(data));
         }
       }
+      if (!finished) add('error', 'Connection closed before the reply finished');
     } catch (e) {
       add('error', String(e));
     } finally {
-      send.disabled = false; status.textContent = ''; input.focus();
+      busy = false; send.disabled = false; status.textContent = ''; input.focus();
     }
   }
 
