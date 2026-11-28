@@ -791,9 +791,10 @@ published binary could not start on the machine it was built for. The release no
 `ubuntu-22.04` (a 2.35 floor) and packaging reads the newest `GLIBC_` symbol in the binary and
 fails if it rises above that floor. The download needs GLIBC 2.34 as published.
 
-**Not yet done:** the repository is still private, so nothing points at the release: M18's
-`[update]` check and the README's clone line become true when it flips. That is a one-way door
-and is Max's call.
+**Public since this release:** `github.com/mmhorda/eclipse` is public, so an anonymous
+`git clone` works (checked) and the release page and API answer without a token. M18's
+`[update]` check therefore has something real to read — untested on a released install,
+because no machine has one yet.
 
 **Still to do:** the systemd user timer for the cron tool — `install.sh` is what would install
 it, and it lands with the scheduling milestone rather than before it. macOS and Windows
