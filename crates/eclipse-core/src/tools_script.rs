@@ -22,7 +22,7 @@
 //! script for its description and no more, so a directory holding a large file costs what a
 //! small one does.
 
-use crate::tools::{run_to_completion, str_arg, Tool, ToolError, SHELL_KILL_GRACE};
+use crate::tools::{str_arg, Tool, ToolError, SHELL_KILL_GRACE};
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::ffi::OsString;
@@ -302,10 +302,31 @@ pub fn command(dir: &Path, script: &Path, args: &[String]) -> std::process::Comm
 
 /// The command for a named script, after every refusal that can be decided without running it.
 /// Both the plain and the bridged path start here, so a name is vetted once.
-fn prepare(dir: &Path, name: &str, args: &[String]) -> Result<tokio::process::Command, ToolError> {
+fn prepare(dir: &Path, name: &str, args: &[String]) -> Result<Run, ToolError> {
     let script = resolve(dir, name)
         .map_err(|why| ToolError::Failed(format!("script {name:?} refused: {why}")))?;
-    Ok(tokio::process::Command::from(command(dir, &script, args)))
+    Ok(Run {
+        dir: dir.to_path_buf(),
+        script,
+        args: args.to_vec(),
+    })
+}
+
+/// A script to run, kept apart from the [`Command`](tokio::process::Command) that runs it.
+///
+/// A command cannot be cloned, and starting one can be refused with `ETXTBSY` — the file is still
+/// open for writing somewhere, usually in a child another thread forked a microsecond ago. Being
+/// able to build the command again is what makes trying again possible.
+struct Run {
+    dir: PathBuf,
+    script: PathBuf,
+    args: Vec<String>,
+}
+
+impl Run {
+    fn command(&self) -> tokio::process::Command {
+        tokio::process::Command::from(command(&self.dir, &self.script, &self.args))
+    }
 }
 
 /// Why a script could not be started, for the one failure that has a fix the agent can make.
@@ -532,8 +553,14 @@ impl Tool for ScriptTool {
             Action::List => return self.render_list(),
             Action::Run { name, args } => (name, args),
         };
-        let cmd = prepare(&self.dir, &name, &script_args)?;
-        run_to_completion(cmd, self.timeout, self.max_bytes, self.kill_grace).await
+        let run = prepare(&self.dir, &name, &script_args)?;
+        crate::tools::run_built(
+            || run.command(),
+            self.timeout,
+            self.max_bytes,
+            self.kill_grace,
+        )
+        .await
     }
 
     /// A run inside a run's scope gets a tool bridge: the script can call tools with
@@ -548,9 +575,9 @@ impl Tool for ScriptTool {
             Action::List => return self.render_list(),
             Action::Run { name, args } => (name, args),
         };
-        let cmd = prepare(&self.dir, &name, &script_args)?;
-        crate::tools_bridge::run_with_bridge(
-            cmd,
+        let run = prepare(&self.dir, &name, &script_args)?;
+        crate::tools_bridge::run_with_bridge_built(
+            || run.command(),
             self.max_bytes,
             self.timeout,
             self.kill_grace,

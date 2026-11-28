@@ -1169,6 +1169,58 @@ and named in `ECLIPSE_SCRIPTS_DIR`, so a script there runs as a bare command."
 /// group (a background child cannot keep the run alive) and is reported as a timeout, output
 /// is read up to `max_bytes` per stream and a flooding child is cut off, and dropping the
 /// future kills the group.
+/// Start a child built on demand, trying again when the kernel refuses the file for a moment.
+///
+/// `ETXTBSY` ("Text file busy") does not mean the file is wrong: it means someone still holds it
+/// open for writing. In a program that writes a script and then runs it, the holder is usually a
+/// child forked by another thread — the descriptor is inherited until that child execs. The
+/// window is microseconds, so a fresh attempt is the right answer, not an error the person has to
+/// interpret and work around.
+pub(crate) async fn start_retrying<F>(mut build: F, max_bytes: usize) -> Result<Running, ToolError>
+where
+    F: FnMut() -> tokio::process::Command,
+{
+    let mut attempt = 0u32;
+    loop {
+        match start(build(), max_bytes) {
+            Ok(running) => return Ok(running),
+            Err(e) if attempt < 4 && is_text_busy(&e) => {
+                attempt += 1;
+                tokio::time::sleep(Duration::from_millis(1 << attempt)).await;
+            }
+            Err(e) => return Err(ToolError::Failed(crate::tools_script::start_error(&e))),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn is_text_busy(e: &std::io::Error) -> bool {
+    e.raw_os_error() == Some(libc::ETXTBSY)
+}
+
+#[cfg(not(unix))]
+fn is_text_busy(_: &std::io::Error) -> bool {
+    false
+}
+
+/// [`run_to_completion`] for a child that has to be built again if starting it is refused.
+pub(crate) async fn run_built<F>(
+    mut build: F,
+    timeout: Duration,
+    max_bytes: usize,
+    kill_grace: Duration,
+) -> Result<String, ToolError>
+where
+    F: FnMut() -> tokio::process::Command,
+{
+    let mut running = start_retrying(&mut build, max_bytes).await?;
+    let status = match tokio::time::timeout(timeout, running.wait()).await {
+        Ok(done) => done?,
+        Err(_) => return Err(running.timed_out(timeout, kill_grace).await),
+    };
+    Ok(running.finish(status).await)
+}
+
 pub(crate) async fn run_to_completion(
     cmd: tokio::process::Command,
     timeout: Duration,
@@ -1197,19 +1249,23 @@ pub(crate) struct Running {
     err: tokio::task::JoinHandle<(String, bool)>,
 }
 
-pub(crate) fn spawn(
+pub(crate) fn spawn(cmd: tokio::process::Command, max_bytes: usize) -> Result<Running, ToolError> {
+    start(cmd, max_bytes).map_err(|e| ToolError::Failed(crate::tools_script::start_error(&e)))
+}
+
+/// [`spawn`] with the `io::Error` kept: "Text file busy" is a refusal that passes in a moment,
+/// and a caller can only tell it apart from a real failure while the errno is still there.
+pub(crate) fn start(
     mut cmd: tokio::process::Command,
     max_bytes: usize,
-) -> Result<Running, ToolError> {
+) -> std::io::Result<Running> {
     cmd.stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| ToolError::Failed(crate::tools_script::start_error(&e)))?;
+    let mut child = cmd.spawn()?;
     let pgid = child.id();
     let guard = pgroup::Guard::new(pgid);
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
@@ -1228,10 +1284,14 @@ pub(crate) fn spawn(
 
 impl Running {
     pub(crate) async fn wait(&mut self) -> Result<std::process::ExitStatus, ToolError> {
-        self.child
-            .wait()
-            .await
-            .map_err(|e| ToolError::Failed(format!("failed to wait: {e}")))
+        match self.child.wait().await {
+            Ok(status) => {
+                // Reaped: the pid — and so the group id — can be reused from here on.
+                self.guard.disarm();
+                Ok(status)
+            }
+            Err(e) => Err(ToolError::Failed(format!("failed to wait: {e}"))),
+        }
     }
 
     /// The timeout message, after stopping the whole group. `kill_grace` is honoured for the
@@ -1240,6 +1300,10 @@ impl Running {
         if let Some(pgid) = self.pgid {
             pgroup::terminate(&mut self.child, pgid, kill_grace).await;
         }
+        // `terminate` reaped the child, so the group id is the kernel's to hand out again. The
+        // guard must not fire on the way out: on a host with a small `pid_max` that kill reaches
+        // whoever was given the id next.
+        self.guard.disarm();
         ToolError::Failed(format!("timed out after {}s", timeout.as_secs()))
     }
 
@@ -1917,19 +1981,19 @@ mod tests {
 
     #[cfg(unix)]
     fn process_alive(pid: i32) -> bool {
-        // SAFETY: signal 0 only probes for existence.
-        let exists = unsafe { libc::kill(pid, 0) } == 0;
-        // A zombie nobody has reaped yet is already dead.
-        let zombie = std::fs::read_to_string(format!("/proc/{pid}/stat"))
-            .map(|s| {
+        // One read, not two probes. `kill(pid, 0)` followed by a read of `/proc/<pid>/stat` gave a
+        // false "still alive" whenever the kernel reaped the zombie in between: the existence
+        // check had already said yes, the state read then failed, and `unwrap_or(false)` said
+        // "not a zombie". The state character on its own answers the question, and a process with
+        // no `/proc` entry is gone.
+        std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .ok()
+            .and_then(|s| {
                 s.rsplit(')')
                     .next()
-                    .unwrap_or("")
-                    .trim_start()
-                    .starts_with('Z')
+                    .map(|state| !state.trim_start().starts_with(['Z', 'X']))
             })
-            .unwrap_or(false);
-        exists && !zombie
+            .unwrap_or(false)
     }
 
     #[cfg(unix)]
@@ -1968,7 +2032,15 @@ mod tests {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        assert!(!process_alive(pid), "grandchild {pid} survived the timeout");
+        // When this fails it is worth knowing what the process actually was: a `sleep` still in
+        // the group means the signal never reached it, a zombie means the group died and nobody
+        // reaped it, a different programme means the pid belonged to someone else.
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+        assert!(
+            !process_alive(pid),
+            "grandchild {pid} survived the timeout after {:.2}s; stat = {stat:?}",
+            started.elapsed().as_secs_f32()
+        );
         assert!(started.elapsed() < Duration::from_secs(8));
     }
 

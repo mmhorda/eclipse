@@ -24,7 +24,7 @@
 //! nothing needs an `Arc` back into the registry. The output readers are their own tasks — a
 //! child that fills its stdout pipe must not stop serving its own requests.
 
-use crate::tools::{spawn, CallScope, ToolError, ToolRegistry};
+use crate::tools::{CallScope, ToolError, ToolRegistry};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -209,10 +209,40 @@ pub async fn run_with_bridge(
     kill_grace: Duration,
     scope: &CallScope<'_>,
 ) -> Result<String, ToolError> {
+    let mut once = Some(cmd);
+    run_with_bridge_built(
+        || once.take().expect("built once"),
+        max_bytes,
+        timeout,
+        kill_grace,
+        scope,
+    )
+    .await
+}
+
+/// [`run_with_bridge`] for a child that has to be built again if starting it is refused —
+/// `ETXTBSY` on a script another thread was writing, say. The bridge socket is bound once, so the
+/// retry is the same bridge with a new process.
+pub async fn run_with_bridge_built<F>(
+    mut build: F,
+    max_bytes: usize,
+    timeout: Duration,
+    kill_grace: Duration,
+    scope: &CallScope<'_>,
+) -> Result<String, ToolError>
+where
+    F: FnMut() -> tokio::process::Command,
+{
     let bridge = Bridge::bind()?;
-    let mut cmd = cmd;
-    cmd.env(ENV_TOOL_SOCKET, bridge.path());
-    let mut running = spawn(cmd, max_bytes)?;
+    let mut running = crate::tools::start_retrying(
+        || {
+            let mut cmd = build();
+            cmd.env(ENV_TOOL_SOCKET, bridge.path());
+            cmd
+        },
+        max_bytes,
+    )
+    .await?;
     let status = match tokio::time::timeout(timeout, bridge.wait_serving(&mut running, scope)).await
     {
         Ok(done) => done?,
@@ -313,7 +343,7 @@ pub fn bridge_available(registry: &ToolRegistry) -> bool {
 mod tests {
     use super::*;
     use crate::config::Policy;
-    use crate::tools::{AllowAll, DenyAll, RunScope, Tool};
+    use crate::tools::{spawn, AllowAll, DenyAll, RunScope, Tool};
 
     struct Echo;
 
