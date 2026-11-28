@@ -14,4 +14,4 @@ pub mod token;
 pub mod tools;
 
 pub use error::{Error, Result};
-pub use runtime::{Agent, AgentEvent, RunResult};
+pub use runtime::{Agent, AgentEvent, MemoryStatus, RunResult};

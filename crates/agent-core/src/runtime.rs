@@ -36,7 +36,24 @@ pub enum AgentEvent {
         messages: usize,
         summarized: bool,
         summary_error: Option<String>,
+        /// What happened with the session's stored memory (`<id>.memory.json`).
+        memory: MemoryStatus,
     },
+}
+
+/// How a run used the session's long-term memory sidecar when it had to trim.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemoryStatus {
+    /// Memory was not involved: no summary attempted, or the attempt failed (nothing is
+    /// ever stored then).
+    NotUsed,
+    /// A stored summary covering the dropped turns was reused: no provider request.
+    Reused,
+    /// A fresh summary was generated and written to the sidecar.
+    Saved,
+    /// A fresh summary was generated and used, but writing the sidecar failed (the run
+    /// is unaffected); carries the reason.
+    SaveFailed(String),
 }
 
 /// The one summarisation attempt a run may make.
@@ -47,6 +64,7 @@ enum Summary {
         covered: crate::context::Trimmed,
         input_cut: bool,
         text: String,
+        memory: MemoryStatus,
     },
     Failed(String),
 }
@@ -95,8 +113,10 @@ impl Agent {
         self
     }
 
-    /// When trimming happens, make one extra provider request per run to summarise the
-    /// dropped turns instead of only noting that they are gone. Off by default here;
+    /// When trimming happens, summarise the dropped turns instead of only noting that they
+    /// are gone: reuse the session's stored memory (`<id>.memory.json`) if it still covers
+    /// them, otherwise make one extra provider request per run and store the result.
+    /// Off by default here;
     /// [`from_config`](Self::from_config) takes it from `provider.context_summarize`.
     pub fn with_context_summary(mut self, on: bool) -> Self {
         self.context_summarize = on;
@@ -176,6 +196,21 @@ impl Agent {
             .ok_or_else(|| "the provider returned an empty summary".to_string())
     }
 
+    /// A stored summary of this session that still covers everything about to be dropped
+    /// (`trimmed`) and passes validation; anything else counts as no memory.
+    fn reusable_memory(
+        &self,
+        id: &str,
+        trimmed: crate::context::Trimmed,
+        history_len: usize,
+    ) -> Option<crate::session::Memory> {
+        self.store.usable_memory(id).filter(|m| {
+            m.covered_turns >= trimmed.turns
+                && m.covered_messages >= trimmed.messages
+                && m.covered_messages <= history_len
+        })
+    }
+
     /// Run one user prompt to completion, continuing `session_id` if it exists
     /// (or creating it under that id), otherwise starting a new session.
     pub async fn run(
@@ -223,15 +258,46 @@ impl Agent {
             let mut note = None;
             let mut summarized = false;
             let mut summary_error = None;
+            let mut memory_status = MemoryStatus::NotUsed;
             if keep_from > 0 {
                 if self.context_summarize && matches!(summary, Summary::Untried) {
-                    summary = match self.summarise(&history[..keep_from]).await {
-                        Ok((text, input_cut)) => Summary::Done {
-                            covered: trimmed,
-                            input_cut,
-                            text,
-                        },
-                        Err(reason) => Summary::Failed(reason),
+                    summary = if let Some(m) =
+                        self.reusable_memory(&session_id, trimmed, history.len())
+                    {
+                        Summary::Done {
+                            covered: crate::context::Trimmed {
+                                turns: m.covered_turns,
+                                messages: m.covered_messages,
+                            },
+                            input_cut: m.input_cut,
+                            text: m.summary,
+                            memory: MemoryStatus::Reused,
+                        }
+                    } else {
+                        match self.summarise(&history[..keep_from]).await {
+                            Ok((text, input_cut)) => {
+                                // Best effort: only a successful summary is stored, and a
+                                // failure to store it is reported, never fatal.
+                                let stored = crate::session::Memory {
+                                    summary: text.clone(),
+                                    covered_turns: trimmed.turns,
+                                    covered_messages: trimmed.messages,
+                                    generated_at_ms: crate::session::now_ms(),
+                                    input_cut,
+                                };
+                                let memory = match self.store.save_memory(&session_id, &stored) {
+                                    Ok(()) => MemoryStatus::Saved,
+                                    Err(e) => MemoryStatus::SaveFailed(e.to_string()),
+                                };
+                                Summary::Done {
+                                    covered: trimmed,
+                                    input_cut,
+                                    text,
+                                    memory,
+                                }
+                            }
+                            Err(reason) => Summary::Failed(reason),
+                        }
                     };
                 }
                 note = Some(match &summary {
@@ -239,14 +305,21 @@ impl Agent {
                         covered,
                         input_cut,
                         text,
+                        memory,
                     } => {
                         summarized = true;
-                        let mut n = crate::context::summary_note(*covered, text, *input_cut);
+                        memory_status = memory.clone();
+                        // A reused summary may cover more than is dropped now.
+                        let noted = crate::context::Trimmed {
+                            turns: covered.turns.min(trimmed.turns),
+                            messages: covered.messages.min(trimmed.messages),
+                        };
+                        let mut n = crate::context::summary_note(noted, text, *input_cut);
                         if trimmed.turns > covered.turns {
                             n.push('\n');
                             n.push_str(&crate::context::extra_trim_note(crate::context::Trimmed {
                                 turns: trimmed.turns - covered.turns,
-                                messages: trimmed.messages - covered.messages,
+                                messages: trimmed.messages.saturating_sub(covered.messages),
                             }));
                         }
                         n
@@ -265,6 +338,7 @@ impl Agent {
                     messages: trimmed.messages,
                     summarized,
                     summary_error,
+                    memory: memory_status,
                 });
             }
             last_trimmed = trimmed;
@@ -862,6 +936,13 @@ mod tests {
                 "{sys}"
             );
             assert_eq!(a.store().load(&sid).unwrap().len(), 8);
+            assert!(
+                !dir.path()
+                    .join("sessions")
+                    .join(format!("{sid}.memory.json"))
+                    .exists(),
+                "a failed summary is never stored"
+            );
             let err = events
                 .iter()
                 .find_map(|e| match e {
@@ -883,9 +964,19 @@ mod tests {
         p: Arc<Split>,
         dir: &std::path::Path,
     ) -> (Agent, Vec<AgentEvent>) {
+        run_growing(p, dir, true, &|_| {}).await
+    }
+
+    /// As above, with `before` called on the store once the old turns are seeded.
+    async fn run_growing(
+        p: Arc<Split>,
+        dir: &std::path::Path,
+        summarize: bool,
+        before: &dyn Fn(&SessionStore),
+    ) -> (Agent, Vec<AgentEvent>) {
         std::fs::create_dir_all(dir.join("ws")).unwrap();
         std::fs::write(dir.join("ws/n.txt"), "z".repeat(120)).unwrap();
-        let a = agent_with(p, dir, 5).with_context_summary(true);
+        let a = agent_with(p, dir, 5).with_context_summary(summarize);
         let specs = serde_json::to_string(&a.tools.specs()).unwrap();
         let budget = crate::context::estimate_text_tokens(&specs) + 8 + 5 + 2 * 109 + 20;
         let a = a.with_context_budget(budget);
@@ -895,6 +986,7 @@ mod tests {
                 .unwrap();
             a.store().append("s", &Message::assistant("ok")).unwrap();
         }
+        before(a.store());
         let events = Mutex::new(Vec::new());
         a.run(Some("s"), "go", &DenyAll, &|e| {
             events.lock().unwrap().push(e)
@@ -988,5 +1080,244 @@ mod tests {
             .with_context_summary(true);
         a.run(None, "hi", &DenyAll, &|_| {}).await.unwrap();
         assert_eq!(p.summary_calls(), 0, "no trimming, no extra request");
+    }
+
+    fn memory_of(dir: &std::path::Path, sid: &str) -> Option<crate::session::Memory> {
+        SessionStore::new(dir.join("sessions")).memory(sid).unwrap()
+    }
+
+    fn trims(events: &[AgentEvent]) -> Vec<(usize, MemoryStatus)> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::ContextTrimmed { turns, memory, .. } => Some((*turns, memory.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn a_fresh_summary_is_persisted_and_a_stale_one_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let replies = (0..4)
+            .map(|i| Message::assistant(format!("a{i}")))
+            .collect();
+        let sums = (1..=4)
+            .map(|i| Ok(Message::assistant(format!("SUMMARY-{i}"))))
+            .collect();
+        let p = Split::new(replies, sums);
+        let a = agent_with(p.clone(), dir.path(), 5)
+            .with_context_budget(250)
+            .with_context_summary(true);
+        let (sid, events) = four_padded_prompts(&a).await;
+        let calls = p.summary_calls();
+        assert!(calls >= 2, "the sidecar went stale as trimming grew");
+        let m = memory_of(dir.path(), &sid).expect("sidecar written");
+        assert_eq!(m.summary, format!("SUMMARY-{calls}"));
+        let last_trim = trims(&events).pop().unwrap();
+        assert_eq!(m.covered_turns, last_trim.0);
+        assert!(m.covered_messages >= m.covered_turns * 2 && m.generated_at_ms > 0);
+        assert_eq!(last_trim.1, MemoryStatus::Saved);
+        let raw = std::fs::read_to_string(
+            dir.path()
+                .join("sessions")
+                .join(format!("{sid}.memory.json")),
+        )
+        .unwrap();
+        assert!(raw.contains("\"covered_turns\"") && raw.contains("\"generated_at_ms\""));
+        assert_eq!(
+            a.store().load(&sid).unwrap().len(),
+            8,
+            "transcript untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_covering_memory_is_reused_without_any_provider_summary_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Split::new(
+            vec![
+                tool_call("c1", "read_file", r#"{"path":"n.txt"}"#),
+                Message::assistant("done"),
+            ],
+            vec![Ok(Message::assistant("SHOULD NOT BE ASKED"))],
+        );
+        let stored = crate::session::Memory {
+            summary: "REMEMBERED".into(),
+            covered_turns: 3,
+            covered_messages: 6,
+            generated_at_ms: 7,
+            input_cut: false,
+        };
+        let before = stored.clone();
+        let (a, events) = run_growing(p.clone(), dir.path(), true, &|st| {
+            st.save_memory("s", &before).unwrap()
+        })
+        .await;
+        assert_eq!(p.summary_calls(), 0);
+        let main = p.main_seen.lock().unwrap();
+        let first = system_text(&main[0]);
+        assert!(
+            first.contains("[summarised 1 older turn ") && first.ends_with("]: REMEMBERED"),
+            "{first}"
+        );
+        let second = system_text(&main[1]);
+        assert!(
+            second.contains("[summarised 2 older turns ") && !second.contains("further"),
+            "{second}"
+        );
+        assert_eq!(
+            trims(&events),
+            [(1, MemoryStatus::Reused), (2, MemoryStatus::Reused)]
+        );
+        assert_eq!(
+            a.store().memory("s").unwrap(),
+            Some(stored),
+            "not rewritten"
+        );
+        assert_eq!(a.store().load("s").unwrap().len(), 6 + 4);
+    }
+
+    #[tokio::test]
+    async fn invalid_or_non_covering_memory_is_treated_as_missing() {
+        let mem = |summary: &str, turns, messages| crate::session::Memory {
+            summary: summary.into(),
+            covered_turns: turns,
+            covered_messages: messages,
+            generated_at_ms: 1,
+            input_cut: false,
+        };
+        let cases = [
+            mem("   ", 3, 6),
+            mem(&"x".repeat(2_500), 3, 6),
+            mem("more messages than exist", 3, 600),
+        ];
+        for bad in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let p = Split::new(
+                vec![
+                    tool_call("c1", "read_file", r#"{"path":"n.txt"}"#),
+                    Message::assistant("done"),
+                ],
+                vec![Ok(Message::assistant("FRESH"))],
+            );
+            let wrote = std::cell::Cell::new(false);
+            let (a, events) = run_growing(p.clone(), dir.path(), true, &|st| {
+                // Invalid ones cannot go through save_memory, so write the file.
+                let path = st.dir().join("s.memory.json");
+                std::fs::write(&path, serde_json::to_string(&bad).unwrap()).unwrap();
+                wrote.set(true);
+            })
+            .await;
+            assert!(wrote.get());
+            assert_eq!(p.summary_calls(), 1, "{bad:?}");
+            let first = system_text(&p.main_seen.lock().unwrap()[0]).to_string();
+            assert!(first.ends_with("]: FRESH"), "{first}");
+            assert_eq!(trims(&events)[0].1, MemoryStatus::Saved);
+            let now = a.store().memory("s").unwrap().unwrap();
+            assert_eq!(now.summary, "FRESH");
+            assert!(now.validate().is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_corrupt_memory_file_is_replaced_by_a_fresh_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Split::new(
+            vec![
+                tool_call("c1", "read_file", r#"{"path":"n.txt"}"#),
+                Message::assistant("done"),
+            ],
+            vec![Ok(Message::assistant("FRESH"))],
+        );
+        let (a, _) = run_growing(p.clone(), dir.path(), true, &|st| {
+            std::fs::write(st.dir().join("s.memory.json"), "{garbage").unwrap();
+        })
+        .await;
+        assert_eq!(p.summary_calls(), 1);
+        assert_eq!(a.store().memory("s").unwrap().unwrap().summary, "FRESH");
+    }
+
+    #[tokio::test]
+    async fn failing_to_persist_memory_does_not_break_the_run_and_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Split::new(
+            vec![
+                tool_call("c1", "read_file", r#"{"path":"n.txt"}"#),
+                Message::assistant("done"),
+            ],
+            vec![Ok(Message::assistant("FRESH"))],
+        );
+        // A directory where the sidecar belongs makes both reading and replacing it fail.
+        let (a, events) = run_growing(p.clone(), dir.path(), true, &|st| {
+            std::fs::create_dir(st.dir().join("s.memory.json")).unwrap();
+        })
+        .await;
+        assert_eq!(p.summary_calls(), 1);
+        let first = system_text(&p.main_seen.lock().unwrap()[0]).to_string();
+        assert!(first.ends_with("]: FRESH"), "the summary is still used");
+        assert!(matches!(
+            &trims(&events)[0].1,
+            MemoryStatus::SaveFailed(e) if !e.is_empty()
+        ));
+        assert_eq!(a.store().load("s").unwrap().len(), 6 + 4, "run completed");
+        assert!(!dir.path().join("sessions/s.memory.json.tmp").exists());
+    }
+
+    #[tokio::test]
+    async fn memory_is_never_taken_from_another_session_or_used_when_summaries_are_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Split::new(
+            vec![
+                tool_call("c1", "read_file", r#"{"path":"n.txt"}"#),
+                Message::assistant("done"),
+            ],
+            vec![Ok(Message::assistant("MINE"))],
+        );
+        let (a, _) = run_growing(p.clone(), dir.path(), true, &|st| {
+            st.append("other", &Message::user("x")).unwrap();
+            let m = crate::session::Memory {
+                summary: "OTHER SESSION SECRET".into(),
+                covered_turns: 50,
+                covered_messages: 100,
+                generated_at_ms: 1,
+                input_cut: false,
+            };
+            st.save_memory("other", &m).unwrap();
+        })
+        .await;
+        assert_eq!(p.summary_calls(), 1, "no reuse across sessions");
+        for m in p.main_seen.lock().unwrap().iter() {
+            assert!(!system_text(m).contains("SECRET"));
+        }
+        assert_eq!(a.store().memory("s").unwrap().unwrap().summary, "MINE");
+        assert_eq!(
+            a.store().memory("other").unwrap().unwrap().summary,
+            "OTHER SESSION SECRET"
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let p = Split::new(
+            vec![
+                tool_call("c1", "read_file", r#"{"path":"n.txt"}"#),
+                Message::assistant("done"),
+            ],
+            vec![],
+        );
+        let (_, events) = run_growing(p.clone(), dir.path(), false, &|st| {
+            let m = crate::session::Memory {
+                summary: "REMEMBERED".into(),
+                covered_turns: 3,
+                covered_messages: 6,
+                generated_at_ms: 1,
+                input_cut: false,
+            };
+            st.save_memory("s", &m).unwrap();
+        })
+        .await;
+        assert_eq!(p.summary_calls(), 0);
+        let first = system_text(&p.main_seen.lock().unwrap()[0]).to_string();
+        assert!(first.contains("[trimmed ") && !first.contains("REMEMBERED"));
+        assert_eq!(trims(&events)[0].1, MemoryStatus::NotUsed);
     }
 }

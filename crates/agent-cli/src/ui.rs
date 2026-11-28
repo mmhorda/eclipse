@@ -1,7 +1,7 @@
 //! Minimal terminal styling: ANSI colors, disabled when not a TTY or `NO_COLOR` is set.
 
 use crate::markdown;
-use agent_core::runtime::AgentEvent;
+use agent_core::runtime::{AgentEvent, MemoryStatus};
 use std::io::{IsTerminal, Write};
 use std::sync::Mutex;
 
@@ -162,12 +162,24 @@ impl EventPrinter {
                 messages,
                 summarized,
                 summary_error,
+                memory,
             } => {
                 state.close_line(out);
                 *state = PrintState::default();
                 let line = if *summarized {
+                    let how = match memory {
+                        MemoryStatus::Reused => {
+                            "; reused from this session's stored memory, no provider request"
+                                .to_string()
+                        }
+                        MemoryStatus::Saved => "; saved to this session's memory".to_string(),
+                        MemoryStatus::SaveFailed(e) => {
+                            format!("; could not save session memory ({})", clip(e, 100))
+                        }
+                        MemoryStatus::NotUsed => String::new(),
+                    };
                     format!(
-                        "[context: {turns} older turn(s), {messages} message(s) replaced by an approximate model-written summary to fit provider.context_budget_tokens]"
+                        "[context: {turns} older turn(s), {messages} message(s) replaced by an approximate model-written summary to fit provider.context_budget_tokens{how}]"
                     )
                 } else {
                     let why = summary_error
@@ -294,6 +306,7 @@ mod tests {
             messages: 12,
             summarized: false,
             summary_error: None,
+            memory: MemoryStatus::NotUsed,
         }]);
         assert_eq!(out, "");
         assert!(
@@ -312,6 +325,7 @@ mod tests {
             messages: 8,
             summarized,
             summary_error,
+            memory: MemoryStatus::NotUsed,
         };
         let (_, ok) = render(&[event(true, None)]);
         assert!(

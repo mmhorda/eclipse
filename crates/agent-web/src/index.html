@@ -168,7 +168,10 @@
         add('tool', '[context: ' + data.turns + ' older turn(s) ' +
           (data.summarized ? 'replaced by an approximate model-written summary' : 'not sent') +
           ' to fit the context budget' +
-          (data.summary_error ? '; summary failed' : '') + ']');
+          (data.summary_error ? '; summary failed' : '') +
+          (data.memory === 'reused' ? '; reused from this session\'s stored memory' : '') +
+          (data.memory === 'saved' ? '; saved to this session\'s memory' : '') +
+          (data.memory === 'save_failed' ? '; could not save session memory' : '') + ']');
         break;
       case 'tool_result': add(data.is_error ? 'error' : 'tool', '  ' + data.output); break;
       case 'message':

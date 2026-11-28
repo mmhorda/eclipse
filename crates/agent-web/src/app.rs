@@ -614,15 +614,26 @@ async fn chat(
                 messages,
                 summarized,
                 summary_error,
-            }) => sse(
-                "context_trimmed",
-                json!({
-                    "turns": turns,
-                    "messages": messages,
-                    "summarized": summarized,
-                    "summary_error": summary_error,
-                }),
-            ),
+                memory,
+            }) => {
+                let (memory, memory_error) = match memory {
+                    agent_core::MemoryStatus::NotUsed => ("not_used", None),
+                    agent_core::MemoryStatus::Reused => ("reused", None),
+                    agent_core::MemoryStatus::Saved => ("saved", None),
+                    agent_core::MemoryStatus::SaveFailed(e) => ("save_failed", Some(e)),
+                };
+                sse(
+                    "context_trimmed",
+                    json!({
+                        "turns": turns,
+                        "messages": messages,
+                        "summarized": summarized,
+                        "summary_error": summary_error,
+                        "memory": memory,
+                        "memory_error": memory_error,
+                    }),
+                )
+            }
             Out::ApprovalRequest {
                 id,
                 tool,
@@ -1143,6 +1154,10 @@ mod tests {
         assert!(body.contains("event: context_trimmed"), "{body}");
         assert!(
             body.contains("\"summarized\":true") && body.contains("\"summary_error\":null"),
+            "{body}"
+        );
+        assert!(
+            body.contains("\"memory\":\"saved\"") && body.contains("\"memory_error\":null"),
             "{body}"
         );
         assert!(body.contains("event: message"));
