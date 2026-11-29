@@ -1974,6 +1974,12 @@ Nothing is waiting here right now.
     process or an OS sandbox is what makes it impossible. Never describe a hook as a sandbox.
 11. **Loop behaviour is data, not an edit.** After M9, a new policy is a hook or a config key.
     A change to `runtime.rs` that hardcodes a rule is the thing this list exists to prevent.
+12. **The compiled handoff is the product; the model-written summary is opt-in.** Max, 2026-11-29:
+    `provider.context_summarize` keeps its code and defaults to **off** — it stays as the A/B
+    reference the 22d harness compares against, not as the default behaviour. The compute half is
+    deterministic and cannot invent; the model half is an extra request per run.
+13. **Compaction defaults stay at 0.85 / 20 turns / 6000 chars** until 22d has numbers on Eclipse's
+    own sessions. Max, 2026-11-29: no pre-emptive tightening to 0.75.
 
 ## If this session is dead
 

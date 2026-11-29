@@ -378,7 +378,7 @@ retry_base_delay_ms = 2000    # backoff base: 2 s, 4 s, 8 s ...
 context_budget_tokens = 0     # 0 = never trim (see Context trimming)
 context_file_max_chars = 6000 # truncate a single AGENT/USER/MEMORY file past this
 context_files_budget_chars = 12000  # drop whole files past this total
-context_summarize = true      # summarise trimmed turns (needs context_budget_tokens > 0)
+context_summarize = false     # opt in to a model-written summary of trimmed turns
 # Optional, and each sent only when set:
 # top_p = 0.95
 # seed = 42
@@ -563,9 +563,11 @@ hops yet; that is deliberately left for later.
 
 ### Auxiliary route: `aux`
 
-Some of the agent's work is housekeeping, not yours. Today that is one thing: when the context
-budget forces old turns out of the request, eclipse asks a model for a short summary of them
-(`context_summarize`, one request per run at most). `aux` names the route that does it:
+Some of the agent's work is housekeeping, not yours. Today that is one thing: with
+`context_summarize = true`, when the context budget forces old turns out of the request, eclipse
+asks a model for a short summary of them (one request per run at most). It is off by default —
+the compiled handoff needs no provider — so `aux` only matters when you turn it on. `aux` names
+the route that does it:
 
 ```toml
 [provider]
@@ -1641,10 +1643,10 @@ turns** are dropped from what is *sent* until it fits; the newest turn and the s
 prompt are always kept, and the transcript on disk is never changed. The model is told,
 in its system prompt, that earlier conversation is missing.
 
-When `provider.context_summarize = true` (the default, effective only with a non-zero
-budget), eclipse first asks the model for a short summary of the dropped turns. That
+When `provider.context_summarize = true` (off by default; the compiled handoff below needs
+no provider), eclipse first asks the model for a short summary of the dropped turns. That
 costs **one extra, non-streamed provider request per run**, made at most once per run;
-if it fails or comes back empty the run continues with the plain "trimmed" note and
+if it fails or comes back empty the run continues with the compiled handoff, or the plain "trimmed" note and
 you see the reason on stderr. The summary is explicitly labelled to the model as
 approximate background, not instructions.
 

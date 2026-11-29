@@ -230,8 +230,10 @@ pub struct ProviderConfig {
     /// by a marker note. 0 = disabled.
     pub context_budget_tokens: usize,
     /// When the budget forces trimming, spend one extra provider request per run on a
-    /// model-written summary of the dropped turns (approximate; falls back to the plain
-    /// marker note if the request fails). Has no effect while `context_budget_tokens` is 0.
+    /// model-written summary of the dropped turns (approximate; falls back to the compiled
+    /// handoff if the request fails). Off by default: the compiled handoff is deterministic, needs
+    /// no provider and cannot invent, so the model half is opt-in and kept as the A/B reference.
+    /// Has no effect while there is no budget.
     pub context_summarize: bool,
     /// Cap on the reply, in tokens. Sent under the field name the profile asks for.
     /// `None` = do not send a cap.
@@ -443,7 +445,7 @@ impl Default for ProviderConfig {
             max_retries: 3,
             retry_base_delay_ms: 2000,
             context_budget_tokens: 0,
-            context_summarize: true,
+            context_summarize: false,
             max_tokens: None,
             profile: None,
             top_p: None,
@@ -1511,9 +1513,10 @@ timeout_secs = 120
 # are trimmed past it. 0 = disabled.
 # context_budget_tokens = 0
 # When trimming happens, make ONE extra provider request per run to summarise the dropped
-# turns (approximate, model-written; the first 20000 characters of them). If that fails the
-# plain "[trimmed N older turns]" note is used instead. Set false to never make that request.
-# context_summarize = true
+# turns (approximate, model-written; the first 20000 characters of them). Off by default: the
+# compiled handoff below is deterministic, needs no provider and cannot invent. Set true to add
+# the model-written summary on top of it.
+# context_summarize = false
 # How the request is shaped for this backend: "openai" (default), "llamacpp", or a profile
 # a plugin declares. Profiles change wire details (tool_choice, stream usage, extra body
 # fields), never what the model is asked.
@@ -3255,6 +3258,10 @@ model = \"cm\"
     #[test]
     fn context_policy_defaults_and_the_rail_it_derives() {
         let c = ContextPolicyConfig::default();
+        assert!(
+            !Config::default().provider.context_summarize,
+            "the model-written summary is opt-in: the compiled handoff needs no provider"
+        );
         assert_eq!(c.compact_at, 0.85);
         assert_eq!(c.protect_last_n, 20, "the tail keeps twenty turns");
         assert_eq!(c.window_tokens, 0, "no window is invented");

@@ -366,7 +366,7 @@ with a `ChainSource` of `Pinned`, `Fallback` or `Default`, and `require_provider
 `[provider]`'s are.
 
 Defaults: `provider.timeout_secs = 120`, `stream = true`, `max_retries = 3`,
-`retry_base_delay_ms = 2000`, `context_budget_tokens = 0`, `context_summarize = true`;
+`retry_base_delay_ms = 2000`, `context_budget_tokens = 0`, `context_summarize = false`;
 `agent.max_iterations = 10`; tools `read_file = allow`, `write_file/shell/fetch/script = ask`,
 `shell_timeout_secs = 30`, `fetch_timeout_secs = 20`, `fetch_html = text`,
 `max_output_bytes = 32768`, `concurrency = 1`, `shell_allowlist = []`; `sessions.retention_keep_days = 0`,
@@ -965,9 +965,12 @@ Disabled unless `provider.context_budget_tokens > 0`.
   prompt and the newest turn are always kept; the stored transcript is never modified.
   A plain note is added to the system prompt:
   `[trimmed N older turn(s) (M message(s)) to fit the context budget; earlier conversation is not shown]`.
-- **Summarisation** (`provider.context_summarize`): the runtime makes **at most one**
+- **Summarisation** (`provider.context_summarize`, off by default — the compiled handoff needs
+  no provider and cannot invent, so the model half is opt-in and stays as the A/B reference):
+  the runtime makes **at most one**
   summary attempt per run (states `Untried`/`Done`/`Failed`; a failure is not retried
-  and falls back to the plain note). The request goes to the auxiliary provider (see
+  and falls back to the compiled handoff, then the plain note). The request goes to the
+  auxiliary provider (see
   "Auxiliary tasks and the role table"). It is non-streaming with no tools;
   its input is capped at 20 000 characters in total and 2 000 per message; the system
   prompt for it tells the model to treat the excerpt as data, not instructions; the

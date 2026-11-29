@@ -6,6 +6,12 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+- **The model-written summary is opt-in.** `provider.context_summarize` now defaults to `false`.
+  When a request has to drop turns, what goes in is the compiled handoff — deterministic, local,
+  no provider request, nothing paraphrased — and the summary is an extra request that only runs
+  when asked for. The code stays, because it is the A/B reference the comparison harness needs;
+  what changes is that a long session no longer spends a model call per run by default. A config
+  that already sets the key keeps its answer.
 - **The compiled handoff is stored with the session, and reused while it still covers the drop.**
   A long session recompiled the handoff on every request that dropped turns. `session::Memory`
   is now schema v2: the model-written summary and the compiled handoff live side by side, each

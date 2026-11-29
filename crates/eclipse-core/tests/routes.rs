@@ -350,7 +350,8 @@ const SUMMARY_BODY: &str =
 
 /// Tuning that makes four long prompts in one session force a trim, with streaming and
 /// retries off so a server's answer or silence is the whole story.
-const TRIMMING: &str = "context_budget_tokens = 250\nstream = false\nmax_retries = 0\n";
+const TRIMMING: &str =
+    "context_budget_tokens = 250\ncontext_summarize = true\nstream = false\nmax_retries = 0\n";
 
 /// Four long prompts in one session: the third and fourth no longer fit the budget.
 async fn four_long_turns(agent: &Agent) -> (String, Vec<eclipse_core::AgentEvent>) {

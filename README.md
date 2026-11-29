@@ -178,8 +178,9 @@ Done (see the documentation above):
 - [x] REPL line editing and persistent history.
 - [x] Context-window management by trimming oldest turns to
       `provider.context_budget_tokens` (heuristic chars/4).
-- [x] Summarising trimmed turns: one extra provider request per run when trimming applies
-      (`provider.context_summarize`), falling back visibly to the plain trim note.
+- [x] Compiling trimmed turns into a deterministic handoff (no provider call), stored with the
+      session and reused while it still covers the drop; an optional model-written summary on
+      top (`provider.context_summarize`, off by default) kept as the A/B reference.
 - [x] Long-term memory, scoped to **per-session** memory: the summary of trimmed turns is
       stored in `<id>.memory.json`, reused without a provider request while it still covers
       the dropped turns, and removed with the session. It is approximate, never shared
