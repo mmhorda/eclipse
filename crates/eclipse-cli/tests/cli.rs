@@ -3273,3 +3273,124 @@ fn a_run_with_an_empty_order_sends_the_file_as_it_is_and_prints_no_note() {
     assert!(bodies[1].contains("abcdef0123456789abcdef"));
     assert!(!String::from_utf8_lossy(&out.stderr).contains("redact-secrets"));
 }
+
+/// Serve a llama.cpp-shaped streaming reply — one reasoning fragment, one text fragment and a
+/// final chunk carrying `finish_reason` and `usage` — and answer the startup probes so the run
+/// gets as far as its request. The listener is dropped when the thread ends, which is what
+/// leaves the port with nothing behind it.
+#[cfg(unix)]
+fn serve_one_stream(
+    reasoning: &str,
+    content: &str,
+) -> (String, std::net::SocketAddr, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}/v1");
+    let sse = format!(
+        "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        serde_json::json!({"choices": [{"index": 0, "delta": {"reasoning_content": reasoning}}]}),
+        serde_json::json!({"choices": [{"index": 0, "delta": {"content": content}}]}),
+        serde_json::json!({
+            "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+            "usage": {"prompt_tokens": 9, "completion_tokens": 3, "total_tokens": 12}
+        }),
+    );
+    let handle = std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut s) = conn else { return };
+            let mut head = Vec::new();
+            let mut chunk = [0u8; 2048];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(&chunk[..n]),
+                }
+            }
+            // The startup probe asks /props and /v1/models; only the turn is worth an answer.
+            if String::from_utf8_lossy(&head).starts_with("POST") {
+                // Read the body off the socket before answering, so the client is not writing
+                // into a closed connection.
+                s.set_read_timeout(Some(Duration::from_millis(200))).ok();
+                let want: usize = String::from_utf8_lossy(&head)
+                    .to_ascii_lowercase()
+                    .lines()
+                    .find_map(|l| {
+                        l.strip_prefix("content-length:")
+                            .map(|v| v.trim().to_string())
+                    })
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
+                let split = head.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                let mut body = head[split..].to_vec();
+                while body.len() < want {
+                    match s.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => body.extend_from_slice(&chunk[..n]),
+                    }
+                }
+                write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n{sse}"
+                )
+                .unwrap();
+                return; // one turn, then this server is gone for good
+            }
+            write!(
+                s,
+                "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+            )
+            .unwrap();
+        }
+    });
+    (base, addr, handle)
+}
+
+/// M14's done-when: a recorded run replays with no server running. The recorder is a stub that
+/// speaks llama.cpp's wire shape; it is stopped before the replay, the replay points at the
+/// same dead port, and the only way it can print the reply is from the cassette.
+#[cfg(unix)]
+#[test]
+fn a_recorded_run_replays_with_no_server_running() {
+    let (base, addr, server) =
+        serve_one_stream("weighing the options", "replayed from the cassette");
+    let home = tempfile::tempdir().unwrap();
+    let eclipse = || {
+        let mut c = Command::new(env!("CARGO_BIN_EXE_eclipse"));
+        c.env_clear()
+            .env("HOME", home.path())
+            .env("ECLIPSE_MODEL", "m")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null());
+        c
+    };
+
+    let recorded = eclipse()
+        .args(["run", "--cassette", "offline", "hi"])
+        .env("ECLIPSE_BASE_URL", &base)
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(recorded.status.success(), "{recorded:?}");
+    let first = stdout(&recorded);
+    assert!(first.contains("replayed from the cassette"), "{first}");
+    assert!(
+        !first.contains("weighing the options"),
+        "the reasoner's fragments are not prose: {first}"
+    );
+    assert!(
+        std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(250)).is_err(),
+        "the stub that recorded the cassette must be gone: {addr} still answers"
+    );
+
+    let replayed = eclipse()
+        .args(["run", "--replay-cassette", "offline", "hi"])
+        .env("ECLIPSE_BASE_URL", &base)
+        .output()
+        .unwrap();
+    assert!(replayed.status.success(), "{replayed:?}");
+    assert_eq!(
+        stdout(&replayed),
+        first,
+        "the replay answers from the cassette, not from a server that is not there"
+    );
+}

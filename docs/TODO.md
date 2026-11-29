@@ -72,7 +72,7 @@ product around it). Order matters: M9 is the extension point every later milesto
 | **M11** | Per-run budget + tool concurrency | **done** — `run --max-iterations`, the web body field, and `[tools] concurrency`; see the section | S–M |
 | **M10** | Provider options + error taxonomy | **done** (`32009f9`) — `ProviderFailure` with status/body/request id/hint, a policy that retries what never got an answer and repeats a cut stream once, and typed `top_p`/`seed`/`stop`/`reasoning_effort`/`parallel_tool_calls`/`tool_choice` | M |
 | **M12** | Model routes, fallback, aux tasks, subagents | **done** (slices 1–3; see `## M12 state — slice 3` for what it did *not* deliver) — routes and fallback, the `aux` route, the role table, and the `delegate` tool | L |
-| **M14** | Streaming + tracing + cassette | reasoning and tool-argument deltas, spans you can ship, record/replay for the loop | M |
+| **M14** | Streaming + tracing + cassette | **done** — `ReasoningDelta`/`ToolCallDelta` through every surface, spans with GenAI attribute names, a cassette that replays with no server running; `## M14 state` lists what it left out | M |
 | **M13** | Durable runs, out-of-process approvals | approval that survives a restart; scoped to pending calls, not a second state machine | L |
 | **M15** | Structured output (`prompt_typed`) | typed extraction and machine-checkable replies; smallest of the seven | S–M |
 | **M22** | Compaction: compile the handoff, then one bounded question | replaces drop-the-oldest trimming with the `nox-compact` design — deterministic compile of the middle window, one validated judgement pass on `aux`; see `## M22` | S / L / M / S–M in four slices |
@@ -109,9 +109,10 @@ Next, in this order:
    `runtime.rs` region M14's streaming changes sit in, which is the only reason it is not
    already open.
 
-**State of the tree (2026-11-29, last session before the next).** M14's cassette is wired into
-`eclipse run` (`--cassette` / `--replay-cassette`, saved on a completed run only); the
-dashboard has no reasoning panel yet. The readout's context figure is now the endpoint's
+**State of the tree (2026-11-29, last session before the next).** M14 is closed: the cassette
+is wired into `eclipse run` (`--cassette` / `--replay-cassette`, saved on a completed run
+only), a recorded run replays against a dead port, and the dashboard renders reasoning and a
+call being composed. The readout's context figure is now the endpoint's
 advertised window for **the model that will answer next** — probed at startup and re-probed
 after `/model` switches model or route, with `context_budget_tokens` always winning. Verified
 live against llama-swap (`inkling-2-mini` 327680, `gemma-4-12b-it-qat` 131072) and in a pty
@@ -1537,7 +1538,11 @@ backend wants it — `openai` does, `llamacpp` does not) and now `finish_reason`
 serialize; sourced from the wire, not guessed). The TUI renders reasoning as its own dim block
 (`💭`), keeps a partial-args tail on the running tool block, closes the block on the next reply,
 and restores reasoning blocks when replaying a session from disk. The REPL printer ignores both
-fragment events — prose is the reply. The dashboard emits `reasoning` and `tool_call_delta` SSE.
+fragment events — prose is the reply. The dashboard renders reasoning the same way (a dim
+`💭` block closed by the next block), fills a call being composed into the block that
+becomes the real call rather than duplicating it, and shows stored reasoning when a
+session is reloaded; a test pins both handlers against the page, so an event cannot be
+emitted into nothing again.
 
 **Done — tracing.** `invoke_agent` (one run), `chat` (one request: model, route, finish reason,
 tokens, cache hits, latency) and `execute_tool` (name, call id, outcome, duration) spans, with
@@ -1554,13 +1559,15 @@ completed run — a half-recorded cassette would read as a real one, which is wo
 and `eclipse run --replay-cassette <name>` replays from it instead of the network, with the
 cassette loaded at build time so an unreadable one is a build error. An end-to-end test
 through the agent (record → save → replay → divergence fails the run) is in
-`runtime::tests`. Narrow scope as designed: provider traffic only — the transcript and hooks
-own tool side effects, and the dashboard has no reasoning panel.
+`runtime::tests`. The "no server running" half is proven at the CLI:
+`a_recorded_run_replays_with_no_server_running` records against a stub that speaks
+llama.cpp's streaming shape, stops it, checks the port refuses connections, and replays
+against that dead port — same bytes or the test fails. Narrow scope as designed: provider
+traffic only; the transcript and hooks own tool side effects.
 
-**Not done:** the "recorded llama.cpp run replays with no server running" end-to-end check
-(needs a live server + a real recorded run; unit tests cover the shape), the dashboard's
-reasoning rendering, and the aux/delegate provider paths are not covered by the cassette
-(by design).
+**Not done:** the aux and delegate provider paths are not covered by the cassette (by design —
+they are not the loop's traffic). Everything else in this milestone's done-when line is a test
+named as a sentence; M14 is closed.
 
 ## M22 — Compaction: compile the handoff, then one bounded question
 

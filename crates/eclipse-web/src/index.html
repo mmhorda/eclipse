@@ -30,6 +30,9 @@
   .msg.approval button { border:1px solid var(--line); border-radius:6px; padding:4px 14px; cursor:pointer; color:var(--fg); background:transparent; }
   .msg.approval button.yes { background:var(--accent); color:#04101f; border:0; font-weight:600; }
   .msg.error { color:var(--err); border:1px solid var(--err); }
+  .msg.reasoning { font-size:13px; font-style:italic; color:var(--dim); border-left:3px solid var(--line); border-radius:0; padding:6px 12px; }
+  .msg.reasoning::before { content:'💭 '; font-style:normal; }
+  .msg.composing { opacity:.7; }
   #form { display:flex; gap:8px; padding:14px 20px; border-top:1px solid var(--line); max-width:840px; width:100%; margin:0 auto; }
   textarea { flex:1; resize:none; background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:10px; font:inherit; }
   button.send { background:var(--accent); color:#04101f; border:0; border-radius:8px; padding:0 18px; font-weight:600; cursor:pointer; }
@@ -66,6 +69,16 @@
   let runId = null;   // id of the chat run in flight; Stop cancels it
   let busy = false;
   let live = null; // assistant bubble currently being filled by `delta` events
+  let thinking = null; // reasoning block currently being filled by `reasoning` events
+  let composing = null; // tool block whose arguments are still arriving
+
+  // A streamed block ends when the next kind of block starts: one bubble at a time, and a
+  // finished reasoning block never collects the reply that follows it.
+  function endBlocks() {
+    thinking = null;
+    composing = null;
+    live = null;
+  }
 
   function add(kind, text) {
     const el = document.createElement('div');
@@ -89,7 +102,10 @@
     if (!r.ok) return add('error', 'Could not load session');
     sessionId = id;
     log.textContent = '';
+    // Oldest first, in the order a turn produced them: what the model thought, what it asked
+    // for, what it said. The reasoning field is `reasoning_content` on the wire.
     for (const m of await r.json()) {
+      if (m.reasoning_content) add('reasoning', m.reasoning_content);
       for (const c of m.tool_calls || []) add('tool', '→ ' + c.function.name + '(' + c.function.arguments + ')');
       if (m.content) add(m.role === 'tool' ? 'tool' : m.role, m.content);
     }
@@ -163,12 +179,37 @@
         }
         markActive();
         break;
+      case 'reasoning':
+        if (thinking) thinking.textContent += data.text;
+        else thinking = add('reasoning', data.text);
+        log.scrollTop = log.scrollHeight;
+        break;
       case 'delta':
+        thinking = null; composing = null;
         if (!live) live = add('assistant', '');
         live.textContent += data.text;
         log.scrollTop = log.scrollHeight;
         break;
-      case 'tool_call': live = null; add('tool', '→ ' + data.name + '(' + data.arguments + ')'); break;
+      case 'tool_call_delta':
+        // Arguments arriving for a call that is still being composed. The bubble it fills
+        // becomes the real call when `tool_call` names it, so nothing is shown twice.
+        thinking = null; live = null;
+        if (!composing) {
+          composing = add('tool', '');
+          composing.classList.add('composing');
+        }
+        composing.textContent += data.json;
+        log.scrollTop = log.scrollHeight;
+        break;
+      case 'tool_call':
+        if (composing) {
+          composing.classList.remove('composing');
+          composing.textContent = '→ ' + data.name + '(' + data.arguments + ')';
+        } else {
+          add('tool', '→ ' + data.name + '(' + data.arguments + ')');
+        }
+        endBlocks();
+        break;
       case 'context_trimmed':
         add('tool', '[context: ' + data.turns + ' older turn(s) ' +
           (data.summarized ? 'replaced by an approximate model-written summary' : 'not sent') +
@@ -181,12 +222,13 @@
       case 'tool_result': add(data.is_error ? 'error' : 'tool', '  ' + data.output); break;
       case 'message':
         // The final text is authoritative; it replaces whatever was streamed.
+        thinking = null; composing = null;
         if (live) { live.textContent = data.text; live = null; } else add('assistant', data.text);
         break;
       case 'approval_request': showApproval(data); break;
       case 'approval_resolved': resolveApproval(data); break;
-      case 'cancelled': live = null; add('tool', '[cancelled]'); break;
-      case 'error': live = null; add('error', data.message); break;
+      case 'cancelled': endBlocks(); add('tool', '[cancelled]'); break;
+      case 'error': endBlocks(); add('error', data.message); break;
     }
   }
 
@@ -194,7 +236,7 @@
     const text = input.value.trim();
     if (!text || busy) return;
     busy = true;
-    live = null;
+    endBlocks();
     input.value = '';
     input.dataset.last = text.slice(0, 50);
     add('user', text);

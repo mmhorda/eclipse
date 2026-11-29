@@ -1379,6 +1379,85 @@ mod tests {
         assert!(body.contains("data: {\"text\":\"tokens\"}"));
     }
 
+    /// Reasoning and tool-argument fragments are their own events, in the order the turn
+    /// produced them: what the model thought, then what it was composing, then its reply.
+    /// The dashboard renders them as separate blocks, so the events have to arrive separate.
+    #[tokio::test]
+    async fn reasoning_and_argument_fragments_are_their_own_events_before_the_reply() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let agent = Agent::new(
+            Arc::new(ThinksAloud),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            "sys".into(),
+            3,
+        );
+        let st = Arc::new(authed(Some(Arc::new(agent)), store, "m", None));
+        let body = text(
+            router(st)
+                .oneshot(chat_req(json!({"message": "hi"})))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let at = |needle: &str| {
+            body.find(needle)
+                .unwrap_or_else(|| panic!("missing {needle} in {body}"))
+        };
+        assert!(body.contains("event: reasoning"), "{body}");
+        assert!(
+            body.contains("data: {\"text\":\"weighing \"}")
+                && body.contains("data: {\"text\":\"it\"}"),
+            "each reasoning fragment is its own event: {body}"
+        );
+        assert!(
+            body.contains("event: tool_call_delta")
+                && body.contains("data: {\"index\":0,\"json\":\"{\\\"path\\\"\"}"),
+            "the argument fragment keeps its call index: {body}"
+        );
+        assert!(
+            at("event: reasoning") < at("event: tool_call_delta"),
+            "reasoning comes before the call it explains"
+        );
+        assert!(at("event: tool_call_delta") < at("event: message"));
+        // The dashboard has no reasoning panel that could invent one: the page has to handle
+        // both events, or the stream is emitted into nothing.
+        for handler in ["case 'reasoning'", "case 'tool_call_delta'"] {
+            assert!(INDEX_HTML.contains(handler), "the page handles {handler}");
+        }
+        assert!(
+            INDEX_HTML.contains("m.reasoning_content"),
+            "a reloaded session shows the reasoning it stored"
+        );
+    }
+
+    /// Emits a reasoning fragment, then a tool-argument fragment, then a plain reply. No
+    /// tool call completes, so the run ends with `stop`.
+    struct ThinksAloud;
+
+    #[async_trait]
+    impl ChatProvider for ThinksAloud {
+        async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> CoreResult<Message> {
+            unreachable!()
+        }
+        async fn chat_stream(
+            &self,
+            _: &[Message],
+            _: &[ToolSpec],
+            on_delta: eclipse_core::stream::DeltaFn<'_>,
+        ) -> CoreResult<Message> {
+            on_delta(eclipse_core::stream::Delta::Reasoning("weighing ".into()));
+            on_delta(eclipse_core::stream::Delta::Reasoning("it".into()));
+            on_delta(eclipse_core::stream::Delta::ToolCallArgs {
+                index: 0,
+                json: "{\"path\"".into(),
+            });
+            on_delta(eclipse_core::stream::Delta::Text("done".into()));
+            Ok(Message::assistant("done"))
+        }
+    }
+
     #[tokio::test]
     async fn context_trimmed_event_reports_whether_a_summary_replaced_the_turns() {
         let dir = tempfile::tempdir().unwrap();

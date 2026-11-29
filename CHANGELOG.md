@@ -53,6 +53,17 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   records to `<state>/cassettes/<name>.json` (saved on a completed run only); `eclipse run
   --replay-cassette <name>` replays instead of the network, with the cassette loaded at build
   time. Covers provider traffic only; the aux and delegate provider paths are not covered.
+- **The dashboard renders reasoning, and a call being composed.** The `reasoning` and
+  `tool_call_delta` events were emitted into a page with no handler for either, so thinking was
+  invisible and a `write_file` appeared only once its arguments were complete. Reasoning now
+  lands in its own dim `💭` block (closed by the next block, the same rule the TUI uses), the
+  arguments of a call still being composed fill a block that becomes the real call instead of
+  duplicating it, and reloading a session shows the reasoning it stored (`reasoning_content`).
+- **A recorded run replays with no server running — proven at the CLI.** `a_recorded_run_replays
+  _with_no_server_running`: a stub that speaks llama.cpp's streaming shape (a reasoning
+  fragment, a text fragment, `finish_reason` + `usage`, `[DONE]`) records a cassette, is then
+  stopped, and the replay points at the same dead port. The only way the second run prints the
+  reply is from the cassette, and it must print byte-identical output.
 
 - **Scheduled prompts: `eclipse cron`.** `add`, `list`, `run`, `logs`, `remove`, and a systemd
   user timer (`install-timer`, or `install.sh --with-timer`) that ticks once a minute. Schedules
