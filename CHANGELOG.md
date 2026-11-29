@@ -6,6 +6,15 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+- **The context bar's end is the model's window, and the compaction threshold is a mark on it.**
+  The readout used the threshold as its denominator, so a 327K model was drawn as a 279K one: the
+  bar read full while there was 40K of window left, and the last of the window was invisible.
+  `UiEvent::Budget` now carries the window as well as the rail, `context_text` measures against
+  the window (falling back to a configured `provider.context_budget_tokens` when nobody stated
+  one, and to `-- · no budget` when nobody stated anything), and `status::bar_marked` draws the
+  threshold as its own column — visible from an empty bar, `▓` fill once the prompt has reached
+  it, no marker at all when `compact_at = 0`. The panel, `/status` and the readout now share one
+  policy line: `budget 279K of 328K window · compacts at 85% · keeps last 20 turns verbatim`.
 - **The context budget follows the model, not the process.** Switching to a model with a
   different window (or a different route) left the readout showing the window the process
   started with — 328K stayed on screen after moving to a model that serves 131K, and the other

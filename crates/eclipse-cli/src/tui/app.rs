@@ -656,10 +656,13 @@ impl App {
         self.models.iter().find(|m| *m == arg).cloned()
     }
 
-    /// The budget the endpoint advertised for the model now in use. A configured
-    /// `context_budget_tokens` always wins, so this is only called when there is none.
-    pub fn set_budget(&mut self, budget: usize) {
-        if budget > 0 {
+    /// Fold in what a probe found after a model switch: the window the endpoint advertises and
+    /// the rail derived from it. A window of `0` means the probe got nothing, and then the
+    /// readout keeps what it has rather than inventing a window or a threshold. A rail of `0`
+    /// with a window is real — `compact_at = 0` is the threshold switched off.
+    pub fn set_context(&mut self, window: usize, budget: usize) {
+        if window > 0 {
+            self.status.window = window;
             self.status.budget = budget;
         }
     }
@@ -1078,26 +1081,45 @@ pub fn short_path(path: &str, room: usize) -> String {
     format!("…{tail}")
 }
 
-/// The context line: used/budget, a bar, and the share. Honest about a missing budget.
+/// The context line: used/window, a bar with the compaction threshold marked, and the share of
+/// the window. The denominator is the model's window, never the rail — a bar that fills at 85%
+/// claims the model is smaller than it is and hides the last of the window. When nobody stated
+/// a window, the configured rail is all there is to be a share of; when there is neither, the
+/// line says so instead of drawing a bar against a number nobody gave.
 pub fn context_text(status: &Status, width: usize) -> String {
-    match (status.context_used(), status.budget) {
-        (Some(used), budget) if budget > 0 => {
-            let share = used as f64 / budget as f64;
+    let window = status.denominator();
+    if window == 0 {
+        return match status.context_used() {
+            Some(used) => format!("{} tokens · no budget", status::short_tokens(used as u64)),
+            None => "-- · no budget".to_string(),
+        };
+    }
+    let marker = status.marker_share().unwrap_or(0.0);
+    match status.context_used() {
+        Some(used) => {
+            let share = used as f64 / window as f64;
             format!(
                 "{}/{} {} {:.0}%",
                 status::short_tokens(used as u64),
-                status::short_tokens(budget as u64),
-                status::bar(share, width),
+                status::short_tokens(window as u64),
+                status::bar_marked(share, marker, width),
                 share * 100.0
             )
         }
-        (Some(used), _) => format!("{} tokens", status::short_tokens(used as u64)),
-        (None, b) if b > 0 => format!(
+        None => format!(
             "--/{} {}",
-            status::short_tokens(b as u64),
-            status::bar(0.0, width)
+            status::short_tokens(window as u64),
+            status::bar_marked(0.0, marker, width)
         ),
-        (None, _) => "-- · no budget".to_string(),
+    }
+}
+
+/// Whether the prompt has gone past the compaction threshold: the bar's fill and the colour of
+/// the readout both say so, rather than a silent relabelling of the denominator.
+pub fn context_passed(status: &Status) -> bool {
+    match (status.context_used(), status.marker_share()) {
+        (Some(used), Some(marker)) => used as f64 / status.denominator() as f64 >= marker,
+        _ => false,
     }
 }
 
@@ -1110,16 +1132,33 @@ mod tests {
     }
 
     #[test]
-    fn a_probed_budget_replaces_the_readout_and_zero_leaves_it_alone() {
+    fn a_probed_window_replaces_the_readout_and_zero_leaves_it_alone() {
         let mut a = app();
         assert_eq!(a.status.budget, 1000);
-        a.set_budget(0);
+        a.set_context(0, 0);
+        assert_eq!(
+            a.status.window, 0,
+            "a failed probe does not invent a window"
+        );
         assert_eq!(
             a.status.budget, 1000,
             "a missing window is not a budget of zero"
         );
-        a.set_budget(327_680);
-        assert_eq!(a.status.budget, 327_680, "the model's own window wins");
+        a.set_context(327_680, 278_528);
+        assert_eq!(a.status.window, 327_680, "the model's own window wins");
+        assert_eq!(a.status.budget, 278_528, "and its rail follows the window");
+    }
+
+    #[test]
+    fn a_switched_model_with_the_threshold_off_keeps_its_window_and_drops_the_rail() {
+        let mut a = app();
+        a.set_context(327_680, 278_528);
+        a.set_context(131_072, 0);
+        assert_eq!(a.status.window, 131_072);
+        assert_eq!(
+            a.status.budget, 0,
+            "compact_at = 0 is a switch-off, not a stale number from the last model"
+        );
     }
 
     #[test]
@@ -1308,11 +1347,71 @@ mod tests {
         let mut s = Status::new("m", "h:1", 0, "/w".into());
         assert_eq!(context_text(&s, 4), "-- · no budget");
         s.budget = 1000;
-        assert_eq!(context_text(&s, 4), "--/1.0K ░░░░");
+        assert_eq!(
+            context_text(&s, 4),
+            "--/1.0K ░░░░",
+            "a configured rail with no window is all there is to be a share of, and it is \
+             still not marked"
+        );
         s.context_tokens = Some(250);
         let text = context_text(&s, 4);
         assert!(text.starts_with("250/1.0K █"), "{text}");
         assert!(text.ends_with("25%"), "{text}");
+    }
+
+    #[test]
+    fn the_bar_denominator_is_the_window_not_the_compaction_threshold() {
+        let mut s = Status::new("inkling-2-mini", "127.0.0.1:18045", 278_528, "/w".into());
+        s.window = 327_680;
+        assert_eq!(
+            context_text(&s, 10),
+            format!("--/328K {}", status::bar_marked(0.0, 0.85, 10)),
+            "328K, not 279K: the denominator is the model's window"
+        );
+        s.context_tokens = Some(12_300);
+        let text = context_text(&s, 10);
+        assert!(text.starts_with("12.3K/328K "), "{text}");
+        assert!(
+            text.contains(status::MARKER),
+            "the tripwire is drawn: {text}"
+        );
+        assert_eq!(
+            text,
+            format!(
+                "12.3K/328K {} 4%",
+                status::bar_marked(12_300.0 / 327_680.0, 0.85, 10)
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_run_past_the_threshold_still_measures_against_the_window() {
+        let mut s = Status::new("m", "h:1", 278_528, "/w".into());
+        s.window = 327_680;
+        s.context_tokens = Some(300_000);
+        let text = context_text(&s, 10);
+        assert!(
+            text.contains("/328K "),
+            "the window is still the whole bar: {text}"
+        );
+        assert!(text.ends_with("92%"), "the share is of the window: {text}");
+        assert!(context_passed(&s), "past the tripwire: {text}");
+        assert!(
+            text.contains('▓'),
+            "the fill past the marker looks different, not just red: {text}"
+        );
+    }
+
+    #[test]
+    fn the_threshold_switched_off_draws_no_marker() {
+        let mut s = Status::new("m", "h:1", 0, "/w".into());
+        s.window = 327_680;
+        s.context_tokens = Some(100_000);
+        let text = context_text(&s, 10);
+        assert!(!text.contains(status::MARKER), "compact_at = 0: {text}");
+        assert!(!context_passed(&s));
+        assert_eq!(text, format!("100K/328K {} 31%", status::bar(0.3051, 10)));
     }
 
     #[test]

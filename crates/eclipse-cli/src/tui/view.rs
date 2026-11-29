@@ -882,10 +882,30 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
     }
 
     let mut right: Vec<Span> = Vec::new();
-    right.push(Span::styled(
-        app::context_text(s, 10),
-        Style::default().fg(DIM),
-    ));
+    // The compaction tripwire is the one cell of the bar that is not "how full" but "when does
+    // it start paying": it is coloured apart from the fill, and the whole readout turns warm
+    // once the prompt has gone past it.
+    let passed = app::context_passed(s);
+    let text = app::context_text(s, 10);
+    let mut rest = text.split(status::MARKER);
+    if let Some(head) = rest.next() {
+        right.push(Span::styled(
+            head.to_string(),
+            Style::default().fg(if passed { WARN } else { DIM }),
+        ));
+    }
+    for part in rest {
+        right.push(Span::styled(
+            status::MARKER.to_string(),
+            Style::default().fg(BAD),
+        ));
+        if !part.is_empty() {
+            right.push(Span::styled(
+                part.to_string(),
+                Style::default().fg(if passed { WARN } else { DIM }),
+            ));
+        }
+    }
     if let Some(last) = &s.last {
         right.push(Span::styled(" · ", Style::default().fg(FAINT)));
         right.push(Span::styled(

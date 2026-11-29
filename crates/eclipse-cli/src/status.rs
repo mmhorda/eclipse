@@ -25,6 +25,9 @@ pub struct Status {
     /// The model's own window when it is known and different from the budget — the rail is
     /// a share of it, and `budget 278k` deserves to say it is 85% of 327k. 0 = unknown.
     pub window: usize,
+    /// Turns kept verbatim at the tail by the compaction policy; 0 = not known here, and then
+    /// the policy line leaves the clause out rather than inventing one.
+    pub keep: usize,
     /// The model's last reported cost for one request.
     pub last: Option<TurnUsage>,
     /// The runtime's estimate of the prompt it assembled last. A fallback for the bar when
@@ -81,6 +84,7 @@ impl Status {
             session: None,
             budget,
             window: 0,
+            keep: 0,
             last: None,
             context_tokens: None,
             totals: UsageTotals::default(),
@@ -148,6 +152,25 @@ impl Status {
         }
         self.record(usage);
     }
+
+    /// The bar's denominator: the model's own window when anyone stated one, else the
+    /// configured rail, which is all that is known then. 0 = nothing known to be a share of.
+    pub fn denominator(&self) -> usize {
+        if self.window > 0 {
+            self.window
+        } else {
+            self.budget
+        }
+    }
+
+    /// Where compaction begins, as a share of the window — or `None` when there is no window
+    /// to be a share of, when the threshold is off, or when it sits at the hard limit.
+    pub fn marker_share(&self) -> Option<f64> {
+        if self.window == 0 || self.budget == 0 || self.budget >= self.window {
+            return None;
+        }
+        Some(self.budget as f64 / self.window as f64)
+    }
 }
 
 /// `10 turns · tools one at a time`: the loop's two numbers, in the same words everywhere
@@ -187,18 +210,42 @@ pub fn short_tokens(n: u64) -> String {
     }
 }
 
-/// `budget 278k of 327k window`, or `budget 278k` when the window is unknown or identical.
-pub fn budget_line(budget: usize, window: usize) -> String {
+/// `budget 279K of 328K window · compacts at 85% · keeps last 20 turns verbatim`, the one line
+/// the panel, `/status` and the banner share so no two surfaces describe one run differently.
+///
+/// `0` budget with a known window means the threshold is off (`compact_at = 0`), which is a
+/// policy worth naming rather than an absence to hide behind "no budget set".
+pub fn budget_line(budget: usize, window: usize, keep: usize) -> String {
+    let tail = match keep {
+        0 => String::new(),
+        1 => " · keeps the newest turn verbatim".to_string(),
+        n => format!(" · keeps last {n} turns verbatim"),
+    };
     match (budget, window) {
-        (0, _) => "no budget set".to_string(),
+        (0, 0) => "no budget set".to_string(),
+        (0, w) => format!("window {} · compaction off", short_tokens(w as u64)),
         (b, w) if w > b => format!(
+            "budget {} of {} window · compacts at {:.0}%{tail}",
+            short_tokens(b as u64),
+            short_tokens(w as u64),
+            b as f64 / w as f64 * 100.0
+        ),
+        (b, 0) => format!("budget {} · window unknown", short_tokens(b as u64)),
+        (b, w) => format!(
             "budget {} of {} window",
             short_tokens(b as u64),
             short_tokens(w as u64)
         ),
-        (b, _) => format!("budget {}", short_tokens(b as u64)),
     }
 }
+
+/// The column where compaction begins, drawn on the context bar. `│` is one cell wide in a
+/// monospaced terminal and reads as a tripwire even where there is no colour at all.
+pub const MARKER: char = '│';
+
+/// The fill once it has reached the marker: the "living on borrowed time" zone. A shape rather
+/// than a colour, so it survives a pipe, a `--no-color` run, and a screenshot.
+const PAST_MARKER: char = '▓';
 
 /// A proportional bar. `width` cells; the fill is clamped, so an over-budget prompt shows a
 /// full bar rather than a panic or a negative count.
@@ -212,6 +259,61 @@ pub fn bar(fraction: f64, width: usize) -> String {
         return format!("▏{}", "░".repeat(width - 1));
     }
     format!("{}{}", "█".repeat(filled), "░".repeat(width - filled))
+}
+
+/// A bar whose denominator is the whole window, with the compaction threshold marked as one
+/// column. `share` and `marker` are both shares of that window; `marker` outside `(0, 1)` is
+/// not a tripwire (`0` is off, `1` is the hard limit the bar's own end already is) and the bar
+/// falls back to being unmarked.
+///
+/// The marker takes its cell from the fill, so it stays visible at every share including
+/// zero — a tripwire nobody can see before it trips is not a tripwire. It lands on the cell
+/// that *contains* the threshold (floor), so `marker = 0.85` on a 10-cell bar is column 8 of
+/// 0–9, between the 80% and 90% cells. Once the fill reaches the marker the fill itself changes
+/// shape: `▓` is the "living on borrowed time" zone, a fact a pipe and a monochrome terminal
+/// both keep, rather than a silent relabelling of the denominator.
+pub fn bar_marked(share: f64, marker: f64, width: usize) -> String {
+    if width == 0 {
+        return String::new();
+    }
+    let show = !marker.is_nan() && marker > 0.0 && marker < 1.0;
+    if !show {
+        return bar(share, width);
+    }
+    let column = ((marker * width as f64) as usize).min(width - 1);
+    let share = share.clamp(0.0, 1.0);
+    let filled = ((share * width as f64).round() as usize).min(width);
+    let fill = if share >= marker { PAST_MARKER } else { '█' };
+    let mut cells: Vec<char> = (0..width)
+        .map(|i| {
+            if i == column {
+                MARKER
+            } else if i < filled {
+                fill
+            } else {
+                '░'
+            }
+        })
+        .collect();
+    // The sliver rule of `bar`, unless the marker already owns that first cell.
+    if filled == 0 && share > 0.0 && column != 0 {
+        cells[0] = '▏';
+    }
+    cells.into_iter().collect()
+}
+
+/// The marked bar with the tripwire painted apart from the fill. `status` returns text, so the
+/// caller owns colour — here and in the TUI, so both surfaces colour it the same way.
+fn marked_bar(style: &Style, share: f64, marker: f64, width: usize) -> String {
+    let bar = bar_marked(share, marker, width);
+    let mut out = String::new();
+    for (i, piece) in bar.split(MARKER).enumerate() {
+        if i > 0 {
+            out.push_str(&style.red(&MARKER.to_string()));
+        }
+        out.push_str(&style.amber(piece));
+    }
+    out
 }
 
 /// `8330` → `8.3s`, `95_000` → `1m35s`, `3_600_000` → `1h00m`.
@@ -240,25 +342,33 @@ impl Status {
         let mut parts: Vec<String> = Vec::new();
         parts.push(style.bold(&self.model));
 
-        // Context fill: the last assembled prompt against the configured budget.
+        // Context fill: the last assembled prompt as a share of the model's window, with the
+        // compaction threshold marked. The bar's end is the model's limit, not the rail.
         let used = self
             .last
             .as_ref()
             .and_then(|u| u.prompt_tokens)
             .or_else(|| self.context_tokens.map(|c| c as u64));
-        match (used, self.budget) {
-            (Some(u), b) if b > 0 => {
-                let share = u as f64 / b as f64;
+        let denom = self.denominator();
+        let marker = self.marker_share().unwrap_or(0.0);
+        match (used, denom) {
+            (Some(u), d) if d > 0 => {
+                let share = u as f64 / d as f64;
                 parts.push(format!(
-                    "{} {} {}",
-                    style.dim(&format!("{}/{}", short_tokens(u), short_tokens(b as u64))),
-                    style.amber(&bar(share, 12)),
+                    "{} {} {}{}",
+                    style.dim(&format!("{}/{}", short_tokens(u), short_tokens(d as u64))),
+                    marked_bar(style, share, marker, 12),
                     style.dim(&format!("{:.0}%", share * 100.0)),
+                    if marker > 0.0 && share >= marker {
+                        style.dim(&format!(" · compacts at {:.0}%", marker * 100.0))
+                    } else {
+                        String::new()
+                    }
                 ));
             }
             (Some(u), _) => parts.push(style.dim(&format!("ctx {}", short_tokens(u)))),
-            (None, b) if b > 0 => {
-                parts.push(style.dim(&format!("ctx --/{}", short_tokens(b as u64))))
+            (None, d) if d > 0 => {
+                parts.push(style.dim(&format!("ctx --/{}", short_tokens(d as u64))))
             }
             _ => parts.push(style.dim("ctx --")),
         }
@@ -334,7 +444,7 @@ impl Status {
             "profile",
             self.profile.clone().unwrap_or_else(|| "default".into()),
         );
-        row("context", budget_line(self.budget, self.window));
+        row("context", budget_line(self.budget, self.window, self.keep));
         if self.max_iterations > 0 {
             row("loop", loop_line(self.max_iterations, self.concurrency));
         }
@@ -443,6 +553,9 @@ pub struct Panel {
     /// The model's own window when it is known and different from the budget — the rail is
     /// a share of it, and `budget 278k` deserves to say it is 85% of 327k. 0 = unknown.
     pub window: usize,
+    /// Turns kept verbatim at the tail by the compaction policy; 0 = not known here, and then
+    /// the policy line leaves the clause out rather than inventing one.
+    pub keep: usize,
     /// The loop's own two numbers: how many turns a run gets and how many tool calls may
     /// run at once (0 turns = not known, and the row is omitted).
     pub max_iterations: usize,
@@ -515,7 +628,7 @@ impl Panel {
             &mut out,
             style,
             "context",
-            &budget_line(self.budget, self.window),
+            &budget_line(self.budget, self.window, self.keep),
         );
         if self.max_iterations > 0 {
             emit(
@@ -649,6 +762,7 @@ mod tests {
             session: None,
             budget: 0,
             window: 0,
+            keep: 0,
             max_iterations: 10,
             concurrency: 1,
             stream: true,
@@ -703,6 +817,7 @@ mod tests {
             session: None,
             budget: 0,
             window: 0,
+            keep: 0,
             max_iterations: 10,
             concurrency: 1,
             stream: true,
@@ -768,6 +883,79 @@ mod tests {
             bar(-1.0, 4),
             "░░░░",
             "and a nonsense value cannot underflow"
+        );
+    }
+
+    #[test]
+    fn a_marked_bar_puts_the_tripwire_where_the_policy_says_and_never_hides_it() {
+        // 0.85 of a 10-cell bar is the cell covering 80–90%, so column 8 (0-indexed).
+        assert_eq!(bar_marked(0.0, 0.85, 10), "░░░░░░░░│░", "visible at zero");
+        assert_eq!(bar_marked(0.5, 0.85, 10), "█████░░░│░");
+        assert_eq!(
+            bar_marked(1.0, 0.85, 10),
+            "▓▓▓▓▓▓▓▓│▓",
+            "a full window is past the tripwire, and the marker still owns its cell"
+        );
+    }
+
+    #[test]
+    fn a_marked_bar_marks_the_edges_of_the_scale_honestly() {
+        // The cell containing the threshold, not the nearest one: 0.85 * 10 = 8.5 floors to 8.
+        assert_eq!(
+            bar_marked(0.82, 0.85, 10),
+            "████████│░",
+            "just under is not passed"
+        );
+        assert_eq!(
+            bar_marked(0.85, 0.85, 10),
+            "▓▓▓▓▓▓▓▓│░",
+            "at the threshold the fill itself changes state"
+        );
+        // A threshold in the first cell still leaves a bar behind it.
+        assert_eq!(bar_marked(0.0, 0.05, 10), "│░░░░░░░░░");
+        assert_eq!(
+            bar_marked(0.0, 0.85, 1),
+            "│",
+            "a one-cell bar has no room but the marker"
+        );
+        assert_eq!(bar_marked(0.5, 0.85, 0), "", "no width, no bar");
+    }
+
+    #[test]
+    fn a_marker_outside_the_scale_is_not_drawn_at_all() {
+        assert_eq!(
+            bar_marked(0.5, 0.0, 10),
+            bar(0.5, 10),
+            "compact_at = 0 is off: an unmarked bar"
+        );
+        assert_eq!(
+            bar_marked(0.5, 1.0, 10),
+            bar(0.5, 10),
+            "the hard limit is the bar's own end"
+        );
+        assert_eq!(bar_marked(0.5, f64::NAN, 10), bar(0.5, 10));
+    }
+
+    #[test]
+    fn the_policy_line_names_the_threshold_and_what_is_kept() {
+        assert_eq!(
+            budget_line(278_528, 327_680, 20),
+            "budget 279K of 328K window · compacts at 85% · keeps last 20 turns verbatim"
+        );
+        assert_eq!(
+            budget_line(0, 327_680, 20),
+            "window 328K · compaction off",
+            "compact_at = 0 says so rather than hiding behind `no budget set`"
+        );
+        assert_eq!(budget_line(0, 0, 0), "no budget set");
+        assert_eq!(
+            budget_line(200_000, 0, 0),
+            "budget 200K · window unknown",
+            "a rail with no window is stated as such"
+        );
+        assert_eq!(
+            budget_line(131_072, 131_072, 1),
+            "budget 131K of 131K window"
         );
     }
 
@@ -854,6 +1042,7 @@ mod tests {
             session: None,
             budget: 327_680,
             window: 0,
+            keep: 0,
             max_iterations: 10,
             concurrency: 3,
             stream: true,
@@ -888,6 +1077,7 @@ mod tests {
             session: Some("s1".into()),
             budget: 0,
             window: 0,
+            keep: 0,
             max_iterations: 0,
             concurrency: 1,
             stream: false,

@@ -49,9 +49,13 @@ pub enum UiEvent {
     /// A session that has been read back: its id, its transcript, and whether it was cut off
     /// mid-tool-call.
     Resumed(Result<(String, Vec<Block>, bool), String>),
-    /// What the endpoint advertises for the model now in use, after a switch. `None` leaves
-    /// the budget alone: a missing window is not a reason to invent one.
-    Budget(Option<usize>),
+    /// What the endpoint advertises for the model now in use, after a switch, and the rail
+    /// derived from it. A window of `0` leaves the readout alone: a missing window is not a
+    /// reason to invent one.
+    Budget {
+        window: usize,
+        budget: usize,
+    },
     /// Nothing happened; exists so the spinner turns and the elapsed time moves.
     Tick,
 }
@@ -249,10 +253,8 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 app.set_models_from(route, models);
                 redraw = true;
             }
-            Ok(UiEvent::Budget(budget)) => {
-                if let Some(b) = budget {
-                    app.set_budget(b);
-                }
+            Ok(UiEvent::Budget { window, budget }) => {
+                app.set_context(window, budget);
                 redraw = true;
             }
             Ok(UiEvent::Sessions(Ok(items))) => {
@@ -520,11 +522,18 @@ fn reprobe_budget(l: &Loop) {
         let window = agent
             .advertised_context_window(std::time::Duration::from_secs(2))
             .await;
-        // A failed probe leaves the budget alone rather than inventing a window.
-        if let Some(w) = window {
+        // A failed probe leaves the readout alone rather than inventing a window.
+        let seen = window.map(|w| {
             agent.set_advertised_window(w);
-        }
-        let _ = tx.send(UiEvent::Budget(window.map(|_| agent.context_budget())));
+            // `[context] window_tokens`, when it is set, is what this process will actually
+            // use, so that is what the readout must show even when the endpoint said something
+            // else.
+            agent.context_window()
+        });
+        let _ = tx.send(UiEvent::Budget {
+            window: seen.unwrap_or(0),
+            budget: agent.context_budget(),
+        });
     });
 }
 

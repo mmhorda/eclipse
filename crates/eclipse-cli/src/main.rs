@@ -711,11 +711,13 @@ fn load_config(cli: &Cli) -> Result<Config> {
 /// follows from it.
 ///
 /// Nothing is asked when the answer cannot change anything: an explicit
-/// `provider.context_budget_tokens`, a `[context] window_tokens`, or `compact_at = 0` all make
-/// the probe pointless, and a pointless request at every startup is a tax on the server.
-/// The probe is one best-effort request, capped at 2 s, and never fails the startup.
+/// `provider.context_budget_tokens` or a `[context] window_tokens` already say what the rail is.
+/// `compact_at = 0` does *not* skip the probe — the threshold being off does not make the window
+/// unknown, and the readout draws its bar against the window, so asking is how it can show real
+/// headroom instead of `no budget`. The probe is one best-effort request, capped at 2 s, and
+/// never fails the startup.
 async fn resolved_budget_tokens(agent: &Agent, cfg: &Config) -> usize {
-    if agent.context_budget() > 0 || agent.context_window() > 0 || cfg.context.compact_at <= 0.0 {
+    if agent.context_budget() > 0 || agent.context_window() > 0 {
         return agent.context_budget();
     }
     // The model the banner shows is the model whose window we ask about: after `--model` and
@@ -754,6 +756,7 @@ fn build_status(agent: &Agent, cfg: &Config, budget: usize) -> status::Status {
     );
     s.profile = cfg.profile.clone();
     s.window = agent.context_window();
+    s.keep = cfg.context.protect_last_n.max(1);
     s.max_iterations = agent.max_iterations();
     s.concurrency = agent.tool_concurrency();
     s.pinned = agent.chain_source() == eclipse_core::config::ChainSource::Pinned;
@@ -840,6 +843,7 @@ fn build_panel(agent: &Agent, cfg: &Config, budget: usize) -> status::Panel {
         session: None,
         budget,
         window: agent.context_window(),
+        keep: cfg.context.protect_last_n.max(1),
         max_iterations: agent.max_iterations(),
         concurrency: agent.tool_concurrency(),
         stream: agent

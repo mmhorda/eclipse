@@ -1007,6 +1007,13 @@ eclipse run --max-iterations 3 "what changed today?"  # this run gets 3 turns, n
   next — and re-asks after `/model` switches to a different model or route, because the window
   belongs to the model, not to the process. A configured budget always wins; an endpoint that
   advertises nothing leaves the figure as a plain token count.
+- **The bar ends at the window, and the compaction threshold is a mark on it.** `12.3K/328K
+  ██░░░░░░│░ 4%` means what it says: 4% of a 328K model, with the tripwire at 85% drawn in red.
+  The denominator is never the threshold (a bar that filled at 85% would claim the model was
+  279K and hide the last 49K), the marker is visible from an empty bar so it can be predicted
+  before it trips, and once the prompt reaches it the fill turns to `▓` and the readout warms up.
+  `compact_at = 0` draws no marker and `/status` says `compaction off`; nobody stating a window
+  says `no budget` rather than guessing one.
 - **Cassettes.** `eclipse run --cassette <name>` records the run's provider traffic to
   `<state>/cassettes/<name>.json` and saves on a completed run (a half-recorded cassette
   would read as a real one, so a failed run records nothing). `eclipse run --replay-cassette
