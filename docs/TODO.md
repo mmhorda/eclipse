@@ -955,7 +955,14 @@ and no per-server `max_output_bytes` (the registry's cap applies, as for every t
 which servers started and how long they took — the first `npx` call can take seconds the readout
 does not explain.
 
-## M8 — Hardening leftovers (carried over, unchanged)
+## M8 — Hardening leftovers
+
+**Where this stands:** the two items that were *work* are done — `config check` (below) and the
+`ETXTBSY` retry. What is left in this section is mostly **stance**: decisions to stay CLI-only, to
+run plugins as trusted local processes, to keep the dashboard on loopback with one token. They are
+listed so the choice is visible, not because they are queued. The one genuine gap is cancellation
+reach: a provider that ignores a dropped connection, or a child that escaped its process group, keeps
+working after the run stops — the run's state is right, the work is not stopped.
 
 - **Shell sandbox:** none. `shell` has timeout, output cap, process-group kill and an optional
   allowlist; a child that leaves its process group escapes the kill. Options: cgroup, or a
