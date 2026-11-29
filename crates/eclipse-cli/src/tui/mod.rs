@@ -20,7 +20,11 @@ use eclipse_core::cancel::Cancel;
 use eclipse_core::runtime::{Agent, AgentEvent};
 use eclipse_core::tools::{AllowAll, Approver};
 use eclipse_core::Error;
-use ratatui::crossterm::event::{self, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent,
+};
+use ratatui::crossterm::execute;
 use std::sync::mpsc::{RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,6 +33,9 @@ use std::time::Duration;
 pub enum UiEvent {
     Key(KeyEvent),
     Paste(String),
+    /// A wheel notch, or a click this interface ignores. Wheel-only on purpose: nothing here
+    /// needs a pointer, and a capture that answers no clicks is a capture that keeps the wheel.
+    Mouse(MouseEvent),
     Agent(AgentEvent),
     /// A run ended: the session id, or a message for the transcript.
     Done(Result<String, String>),
@@ -106,12 +113,28 @@ struct Terminal;
 impl Terminal {
     fn enter() -> Self {
         ratatui::init();
+        // Two things raw mode does not give you, and both of them were bugs until they were
+        // asked for:
+        //
+        // * mouse capture, because without it a wheel notch arrives as an arrow key, and an
+        //   arrow key is "the previous command" here. The wheel then walked the history instead
+        //   of scrolling the transcript. With capture on, the wheel is a `Mouse` event and the
+        //   transcript gets it. Text selection needs shift held, which the hint line says.
+        // * bracketed paste, because without it every newline inside a paste arrives as `Enter`,
+        //   and this interface reads `Enter` as "submit". A 2 kB paste became a dozen attempts
+        //   to start a run, each one refused with "a run is in flight".
+        let mut out = std::io::stdout();
+        let _ = execute!(out, EnableMouseCapture, EnableBracketedPaste);
         Self
     }
 }
 
 impl Drop for Terminal {
     fn drop(&mut self) {
+        let mut out = std::io::stdout();
+        // Before `restore()`: a terminal left in bracketed-paste mode pastes escape sequences
+        // into the shell prompt after the interface has exited.
+        let _ = execute!(out, DisableBracketedPaste, DisableMouseCapture);
         ratatui::restore();
     }
 }
@@ -294,7 +317,11 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 redraw = true;
             }
             Ok(UiEvent::Paste(text)) => {
-                app.insert_str(&text);
+                app.take_paste(&text);
+                redraw = true;
+            }
+            Ok(UiEvent::Mouse(m)) => {
+                wheel(&mut app, m.kind);
                 redraw = true;
             }
             Ok(UiEvent::Key(key)) => {
@@ -572,6 +599,11 @@ fn spawn_input(tx: Sender<UiEvent>) {
                         break;
                     }
                 }
+                Ok(event::Event::Mouse(m)) => {
+                    if tx.send(UiEvent::Mouse(m)).is_err() {
+                        break;
+                    }
+                }
                 // Resize is handled by the next draw: the layout is recomputed anyway.
                 Ok(_) => {}
                 Err(_) => break,
@@ -584,6 +616,18 @@ fn spawn_input(tx: Sender<UiEvent>) {
             Err(_) => break,
         }
     });
+}
+
+/// What a wheel notch means here: the transcript, three lines a notch — the same step ⇧↑/⇧↓ take,
+/// and it stops following the tail so the next token arriving from the model cannot undo the
+/// scroll. Clicks are ignored: nothing in this interface needs a pointer, and a capture that
+/// answers them would be a capture taken for no reason.
+fn wheel(app: &mut App, kind: event::MouseEventKind) {
+    match kind {
+        event::MouseEventKind::ScrollUp => app.scroll_up(3),
+        event::MouseEventKind::ScrollDown => app.scroll_down(3),
+        _ => {}
+    }
 }
 
 /// One key, one decision. Anything that needs the loop (sending, cancelling) comes back
@@ -901,6 +945,9 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
 }
 
 fn submit(l: &Loop, app: &mut App, running_cancel: &mut Option<Cancel>, text: String, yes: bool) {
+    // The line carried chips where the paste was; the model gets the paste.
+    let text = app.expand_pastes(&text);
+    app.pastes.clear();
     app.history.push(&text);
     app.blocks.push(Block::User(text.clone()));
     app.follow = true;
@@ -973,7 +1020,7 @@ enum Command {
 
 /// Keys the `/help` footer names; the commands above it come from `commands::help`.
 const KEY_HINTS: &str =
-    "keys: / menu · tab complete · ↑↓ choose · esc stop · ⇧↑/⇧↓ scroll · ⌃U clear line · ⌃D quit";
+    "keys: / menu · tab complete · ↑↓ choose · esc stop · wheel or ⇧↑/⇧↓ scroll (⇧drag to select) · ⌃U clear line · ⌃D quit";
 
 /// The words come from `commands::COMMANDS`; the `match` stays a `match` because the handlers
 /// need the interface's own state, and the drift test below holds it to the table.
@@ -1746,5 +1793,175 @@ mod tests {
         assert_eq!(a.resolve_model("2").as_deref(), Some("beta"));
         assert_eq!(a.resolve_model("beta").as_deref(), Some("beta"));
         assert_eq!(a.resolve_model("9"), None);
+    }
+}
+
+#[cfg(test)]
+mod wheel_and_paste_tests {
+    use super::*;
+    use crate::tui::app::{App, PASTE_INLINE_LIMIT};
+    use ratatui::crossterm::event::MouseEventKind;
+
+    fn app() -> App {
+        let mut app = App::new(
+            crate::status::Status::new("a-model", "http://localhost:1", 1000, "/tmp/ws".into()),
+            "a-model",
+            "/tmp/ws",
+            None,
+        );
+        // Enough transcript that scrolling means something.
+        for i in 0..100 {
+            app.blocks.push(app::Block::Note {
+                kind: app::NoteKind::Info,
+                text: format!("line {i}"),
+            });
+        }
+        app
+    }
+
+    #[test]
+    fn the_terminal_is_told_about_the_wheel_and_about_pastes() {
+        // The two modes `ratatui::init()` does not set, and whose absence was the bug: without
+        // `?1000h` the wheel arrives as an arrow key (which walks the history), and without
+        // `?2004h` a pasted newline arrives as `Enter` (which submits).
+        use ratatui::crossterm::execute;
+        let mut on = Vec::new();
+        execute!(on, EnableMouseCapture, EnableBracketedPaste).unwrap();
+        let on = String::from_utf8_lossy(&on).to_string();
+        assert!(
+            on.contains("\x1b[?1000h"),
+            "mouse capture is not enabled: {on:?}"
+        );
+        assert!(
+            on.contains("\x1b[?2004h"),
+            "bracketed paste is not enabled: {on:?}"
+        );
+
+        let mut off = Vec::new();
+        execute!(off, DisableBracketedPaste, DisableMouseCapture).unwrap();
+        let off = String::from_utf8_lossy(&off).to_string();
+        assert!(
+            off.contains("\x1b[?2004l"),
+            "bracketed paste would outlive the interface: {off:?}"
+        );
+        assert!(
+            off.contains("\x1b[?1000l"),
+            "mouse capture would outlive the interface: {off:?}"
+        );
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_transcript_and_stops_following_the_tail() {
+        let mut app = app();
+        assert_eq!(app.scroll, 0);
+        assert!(app.follow);
+
+        wheel(&mut app, MouseEventKind::ScrollUp);
+        assert_eq!(app.scroll, 3, "a notch is three lines");
+        assert!(
+            !app.follow,
+            "scrolling back must stop the tail from following"
+        );
+
+        wheel(&mut app, MouseEventKind::ScrollUp);
+        assert_eq!(app.scroll, 6);
+
+        wheel(&mut app, MouseEventKind::ScrollDown);
+        assert_eq!(app.scroll, 3);
+
+        // Back at the tail, following resumes: the next token should scroll again.
+        wheel(&mut app, MouseEventKind::ScrollDown);
+        assert_eq!(app.scroll, 0);
+        assert!(app.follow);
+
+        // The wheel never touches the prompt history, which is what it used to do.
+        wheel(&mut app, MouseEventKind::ScrollUp);
+        assert!(app.input.is_empty(), "a wheel notch typed nothing");
+    }
+
+    #[test]
+    fn a_click_is_not_a_scroll() {
+        let mut app = app();
+        wheel(
+            &mut app,
+            MouseEventKind::Down(ratatui::crossterm::event::MouseButton::Left),
+        );
+        assert_eq!(app.scroll, 0);
+        assert!(app.follow);
+    }
+
+    #[test]
+    fn a_short_paste_goes_straight_into_the_line() {
+        let mut app = app();
+        app.take_paste("crates/eclipse-cli/src/tui/mod.rs");
+        assert_eq!(app.input, "crates/eclipse-cli/src/tui/mod.rs");
+        assert!(app.pastes.is_empty());
+        assert_eq!(app.expand_pastes(&app.input), app.input);
+    }
+
+    #[test]
+    fn a_paste_with_a_newline_is_a_chip_even_when_it_is_short() {
+        // This is the one that broke: two short lines arrived as two `Enter`s and each one tried
+        // to start a run, so the screen filled with "a run is in flight".
+        let mut app = app();
+        app.take_paste("first line\nsecond line");
+        assert!(app.input.starts_with("[Pasted #1:"), "{}", app.input);
+        assert!(
+            !app.input.contains('\n'),
+            "a newline must never reach the line"
+        );
+        assert_eq!(app.pastes.len(), 1);
+        assert_eq!(
+            app.expand_pastes(&app.input),
+            "first line\nsecond line",
+            "the model gets the paste, not the chip"
+        );
+    }
+
+    #[test]
+    fn a_long_single_line_paste_is_a_chip_and_keeps_every_character() {
+        let mut app = app();
+        let long = "x".repeat(PASTE_INLINE_LIMIT + 1);
+        app.take_paste(&long);
+        assert!(app.input.starts_with("[Pasted #1:"), "{}", app.input);
+        assert_eq!(app.expand_pastes(&app.input), long);
+    }
+
+    #[test]
+    fn two_pastes_are_two_chips_and_both_come_back_where_they_were() {
+        let mut app = app();
+        app.take_paste("a\nb");
+        app.insert_str(" and ");
+        app.take_paste("c\nd");
+        let expanded = app.expand_pastes(&app.input);
+        assert_eq!(expanded, "a\nb and c\nd", "{}", app.input);
+    }
+
+    #[test]
+    fn backspace_removes_a_chip_whole_and_takes_its_text_with_it() {
+        let mut app = app();
+        app.take_paste("a\nb");
+        let chip = app.input.clone();
+        app.backspace();
+        assert!(app.input.is_empty(), "{}", app.input);
+        assert!(app.pastes.is_empty(), "the text went with the chip");
+        assert_eq!(
+            app.expand_pastes(&chip),
+            chip,
+            "with nothing behind it a chip expands to itself, not to a paste nobody asked for"
+        );
+
+        // A chip deleted as a unit cannot come back through a later expansion.
+        app.insert_str("x");
+        assert_eq!(app.expand_pastes(&app.input), "x");
+    }
+
+    #[test]
+    fn a_typed_character_is_still_one_character() {
+        let mut app = app();
+        app.insert_str("abc");
+        app.backspace();
+        assert_eq!(app.input, "ab");
+        assert!(app.pastes.is_empty());
     }
 }

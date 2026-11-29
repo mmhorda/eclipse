@@ -291,6 +291,11 @@ pub struct AppState {
     /// or the browser holds a cookie the server has already forgotten.
     login_ttl: Duration,
     logins: Logins,
+    /// The config file this process was started with, and the profile overlay in force. The
+    /// settings endpoints read and write that file rather than a copy in memory: what the next
+    /// run loads is the file, so what a page shows has to be the file too.
+    pub config_path: Option<std::path::PathBuf>,
+    pub profile: Option<String>,
 }
 
 impl AppState {
@@ -314,7 +319,34 @@ impl AppState {
             auth_token,
             login_ttl,
             logins: Logins::new(login_ttl),
+            config_path: None,
+            profile: None,
         }
+    }
+
+    /// Where this process reads its config from, for the settings page.
+    pub fn with_config_path(
+        mut self,
+        path: Option<std::path::PathBuf>,
+        profile: Option<String>,
+    ) -> Self {
+        self.config_path = path;
+        self.profile = profile;
+        self
+    }
+
+    /// The config as the file says *now*.
+    fn reload_config(&self) -> Result<eclipse_core::config::Config, String> {
+        let path = self
+            .config_path
+            .as_ref()
+            .ok_or_else(|| "this dashboard was started without a config file".to_string())?;
+        eclipse_core::config::Config::load_with_profile(
+            Some(path),
+            self.profile.as_deref(),
+            &eclipse_core::config::process_env,
+        )
+        .map_err(|e| e.to_string())
     }
 
     /// What the next turn will be asked for. A model chosen in the picker wins over the one the
@@ -366,6 +398,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/sessions/:id/pin", post(pin_session))
         .route("/api/sessions/:id/delete", post(delete_session))
         .route("/api/search", get(search_sessions))
+        .route("/api/settings", get(list_settings).post(write_setting))
         .route("/api/models", get(list_models))
         .route("/api/model", post(choose_model))
         .route("/api/chat", post(chat))
@@ -839,6 +872,85 @@ where
     D: serde::Deserializer<'de>,
 {
     Option::<String>::deserialize(d).map(Some)
+}
+
+/// `GET /api/settings` — every key this build reads, its value, and whether it is the default.
+///
+/// Read from the file on each request, not from a copy taken at startup: the point of the page is
+/// to change the file, and a page that shows yesterday's answer to that is worse than none.
+async fn list_settings(State(st): State<Shared>) -> Response {
+    match st.reload_config() {
+        Ok(cfg) => Json(json!({
+            "profile": cfg.profile_name(),
+            "settings": cfg.settings().iter().map(setting_json).collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+/// A setting as the page may see it: a secret's value is never in the answer, only whether it is
+/// set. Everything else is the TOML rendering a person would type.
+fn setting_json(s: &eclipse_core::config::Setting) -> serde_json::Value {
+    json!({
+        "key": s.path(),
+        "section": s.section,
+        "value": if s.secret { serde_json::Value::Null } else { json!(s.rendered()) },
+        "default": s.default.as_ref().map(std::string::ToString::to_string),
+        "is_default": s.is_default(),
+        "secret": s.secret,
+        "set": s.value.is_some(),
+        "applies": s.applies.as_str(),
+    })
+}
+
+#[derive(Deserialize)]
+struct SettingWrite {
+    key: String,
+    /// What the person typed. Read as TOML when it parses and as a string when it does not, the
+    /// same rule `config set` follows, so the two cannot disagree about `9000` or `gemma-4-12b`.
+    value: String,
+}
+
+/// `POST /api/settings` `{"key": "provider.model", "value": "qwen"}` — one key, proved before it
+/// is written, then read back from disk to answer with what the file now says.
+async fn write_setting(State(st): State<Shared>, Json(body): Json<SettingWrite>) -> Response {
+    let Some(path) = st.config_path.clone() else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this dashboard was started without a config file",
+        )
+        .into_response();
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("{}: {e}", path.display()),
+            )
+            .into_response()
+        }
+    };
+    let typed = eclipse_core::config::parse_value(&body.value);
+    let edited = match eclipse_core::config::set_in_text(&text, &body.key, &typed) {
+        Ok(edited) => edited,
+        Err(why) => return error(StatusCode::BAD_REQUEST, why).into_response(),
+    };
+    if let Err(e) = eclipse_core::config::save_config_text(&path, &edited) {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+    }
+    match st.reload_config() {
+        Ok(cfg) => match cfg.setting(&body.key) {
+            Some(setting) => Json(setting_json(&setting)).into_response(),
+            None => error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("`{}` is not in the file it was just written to", body.key),
+            )
+            .into_response(),
+        },
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
 }
 
 /// `POST /api/model` `{"model": "name"}` picks the model for the next turn, `{"model": null}`
