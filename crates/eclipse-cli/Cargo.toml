@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 tracing-subscriber.workspace = true
-eclipse-core = { version = "0.5.1", path = "../eclipse-core" }
+eclipse-core = { version = "0.5.2", path = "../eclipse-core" }
 anyhow.workspace = true
 async-trait.workspace = true
 clap.workspace = true
