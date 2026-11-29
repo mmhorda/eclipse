@@ -6,6 +6,11 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.3.0] — 2026-11-29
+
+An install made from a tarball can finally upgrade itself, which is the half that made a
+downloaded release worth downloading. Plus a refusal that explains itself.
+
 - **A release install can be upgraded.** `eclipse upgrade` used to refuse a `channel: "release"`
   record outright: only a checkout could be pulled and rebuilt. It now asks for the newest tag
   (`api.github.com/repos/mmhorda/eclipse/releases/latest`, or `[update] releases`), downloads that
@@ -34,6 +39,14 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 - **A major version asks first.** A tag whose major number differs from the installed one prints
   the version pair and the release page and wants a `y`; with no terminal to ask in — a cron job,
   a pipe — it refuses rather than assuming.
+
+- **The dashboard's origin refusal says which check failed.** Every refusal used to read
+  `forbidden: non-local host or origin`, which cannot tell a request that arrived through the wrong
+  name (a LAN address, a proxy, a stale bookmark) from one another page sent — so a login that
+  never reached the token looked like a rejected token. It now names the header, the value and the
+  rule, and points at the SSH tunnel for reaching the dashboard from another machine. A trailing
+  dot is treated as the same name (`localhost.` is `localhost`), and the Origin comparison takes
+  the authority whatever the scheme instead of requiring a literal `http://`.
 
 ## [0.2.0] — 2026-11-29
 

@@ -2436,5 +2436,11 @@ Then read "Now" first: it says which slice is in flight and what is left of it. 
 the first unchecked milestone above. Conventions to keep: `fmt` + `clippy -D
 warnings` clean, every new behaviour with a test named as a sentence, docs updated in the same
 commit (`docs/USER.md` for behaviour, `docs/TECHNICAL.md` for internals, this file for plan),
-conventional commit messages, one milestone per branch, push to GitHub so nothing lives only
-in a session.
+conventional commit messages, push to GitHub so nothing lives only in a session.
+
+**Where a commit goes.** `develop` is the integration branch and `main` is what is released;
+neither takes a direct push. A change is a short-lived branch (`feat/…`, `fix/…`, `docs/…`,
+`chore/…`) with one topic, a pull request into `develop`, and a merge once `verify` is green.
+`main` moves only by a pull request from `develop`, and the tag is cut on `main` after the
+release workflow has attached the artefacts. Both branches are protected: a pull request is
+required, `verify` must pass, force pushes and deletions are refused.

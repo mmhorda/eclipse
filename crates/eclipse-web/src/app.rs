@@ -432,7 +432,42 @@ fn is_loopback_host(authority: &str) -> bool {
     } else {
         authority.split(':').next().unwrap_or("")
     };
+    // `localhost.` is `localhost`: the trailing dot is the root label, not a different name, and a
+    // browser that is handed one will send it back verbatim.
+    let host = host.trim_end_matches('.');
     host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost")
+}
+
+/// Why this request is not from the dashboard, in the words the page will show. `None` means it
+/// is allowed.
+///
+/// The reason is the point. Every refusal used to read "non-local host or origin", which cannot
+/// tell a request that arrived through a wrong name from one a different page sent — so the one
+/// message a person is likely to see first told them nothing about which. Both are named, with
+/// what arrived.
+fn refusal_reason(host: Option<&str>, origin: Option<&str>) -> Option<String> {
+    let Some(host) = host else {
+        return Some("the request carried no Host header".to_string());
+    };
+    if !is_loopback_host(host) {
+        return Some(format!(
+            "Host {host:?} is not 127.0.0.1, ::1 or localhost. Open the dashboard on this \
+             machine's own address, http://127.0.0.1:<port>; from another machine use an SSH \
+             tunnel, which keeps the header local. A reverse proxy or a LAN name in front of the \
+             dashboard is refused by design, because the token is the only thing guarding it"
+        ));
+    }
+    let origin = origin?;
+    let authority = origin.split_once("://").map_or(origin, |(_, rest)| rest);
+    if authority.eq_ignore_ascii_case(host) {
+        return None;
+    }
+    Some(format!(
+        "Origin {origin:?} is not this dashboard: the page that sent the request lives at \
+         {authority:?}, and the request arrived for {host:?}. That mismatch is what a cross-site \
+         request looks like — another local web app on a different port, or a proxy that \
+         rewrote the Host header"
+    ))
 }
 
 /// Defends the local dashboard against DNS-rebinding and cross-site requests: the
@@ -440,24 +475,22 @@ fn is_loopback_host(authority: &str) -> bool {
 /// dashboard's own origin (so another local web app on a different port is rejected too).
 /// All responses also get headers that stop framing, sniffing and external loads.
 async fn guard_local_origin(req: Request, next: Next) -> Response {
+    // Copied out before the request is handed on: the refusal is decided from these two values and
+    // nothing borrows `req` across the await.
     let host = req
         .headers()
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
-        .filter(|h| is_loopback_host(h));
-    let origin_ok = match req.headers().get(header::ORIGIN) {
-        None => true,
-        Some(o) => o
-            .to_str()
-            .ok()
-            .and_then(|o| o.strip_prefix("http://"))
-            .zip(host)
-            .is_some_and(|(auth, host)| auth.eq_ignore_ascii_case(host)),
-    };
-    let mut resp = if host.is_some() && origin_ok {
-        next.run(req).await
-    } else {
-        (StatusCode::FORBIDDEN, "forbidden: non-local host or origin").into_response()
+        .map(str::to_string);
+    let origin = req
+        .headers()
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string);
+    let refusal = refusal_reason(host.as_deref(), origin.as_deref());
+    let mut resp = match refusal {
+        None => next.run(req).await,
+        Some(why) => (StatusCode::FORBIDDEN, format!("forbidden: {why}")).into_response(),
     };
     let h = resp.headers_mut();
     h.insert(
@@ -1211,6 +1244,36 @@ mod tests {
         ))
     }
 
+    /// The response body as text: the refusals are read by a person, so what they say is tested.
+    async fn body_text(r: Response) -> String {
+        let bytes = axum::body::to_bytes(r.into_body(), 64 * 1024)
+            .await
+            .unwrap_or_default();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[test]
+    fn the_refusal_names_which_check_failed_and_what_arrived() {
+        let no_host = refusal_reason(None, None).expect("refused");
+        assert!(no_host.contains("no Host header"), "{no_host}");
+        let foreign = refusal_reason(Some("dash.example.com"), None).expect("refused");
+        assert!(foreign.contains("dash.example.com"), "{foreign}");
+        let cross_site =
+            refusal_reason(Some("127.0.0.1:8787"), Some("http://127.0.0.1:9999")).expect("refused");
+        assert!(
+            cross_site.contains("Origin") && cross_site.contains("9999"),
+            "{cross_site}"
+        );
+
+        // A plain navigation sends no Origin; the same authority under either scheme is this
+        // dashboard; anything else is not.
+        assert!(refusal_reason(Some("localhost:8787"), None).is_none());
+        assert!(refusal_reason(Some("127.0.0.1:8787"), Some("http://127.0.0.1:8787")).is_none());
+        assert!(refusal_reason(Some("127.0.0.1:8787"), Some("https://127.0.0.1:8787")).is_none());
+        assert!(refusal_reason(Some("localhost.:8787"), Some("http://localhost:8787")).is_some());
+        assert!(refusal_reason(Some("127.0.0.1:8787"), Some("null")).is_some());
+    }
+
     fn get_req(uri: &str, host: &str) -> HttpRequest<Body> {
         HttpRequest::get(uri)
             .header("host", host)
@@ -1575,6 +1638,14 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        // The refusal names the header it did not like. A person who typed a LAN name or clicked
+        // a proxied link reads why, instead of suspecting their token.
+        let said = body_text(r).await;
+        assert!(
+            said.contains("evil.example.com") && said.contains("127.0.0.1"),
+            "{said}"
+        );
+        assert!(said.contains("SSH tunnel"), "{said}");
         let req = HttpRequest::get("/healthz")
             .header("host", "127.0.0.1:8787")
             .header("origin", "https://evil.example.com")
@@ -1584,15 +1655,23 @@ mod tests {
             app.clone().oneshot(req).await.unwrap().status(),
             StatusCode::FORBIDDEN
         );
-        // Another loopback origin (a different local web app) is foreign too.
+        // Another loopback origin (a different local web app) is foreign too, and this refusal
+        // has to be distinguishable from the Host one: same port-less name, different port.
         let req = HttpRequest::get("/healthz")
             .header("host", "127.0.0.1:8787")
             .header("origin", "http://127.0.0.1:9999")
             .body(Body::empty())
             .unwrap();
-        assert_eq!(
-            app.clone().oneshot(req).await.unwrap().status(),
-            StatusCode::FORBIDDEN
+        let r = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        let said = body_text(r).await;
+        assert!(
+            said.contains("Origin") && said.contains("9999") && said.contains("8787"),
+            "the message names both sides: {said}"
+        );
+        assert!(
+            !said.contains("is not 127.0.0.1"),
+            "not the Host refusal: {said}"
         );
         let req = HttpRequest::get("/healthz")
             .header("host", "localhost:8787")
@@ -2449,6 +2528,10 @@ mod tests {
         assert!(is_loopback_host("[::1]:8787"));
         assert!(!is_loopback_host("127.0.0.1.evil.com"));
         assert!(!is_loopback_host("example.com:80"));
+        // The root label: `localhost.` is `localhost`, and a browser sends back what it was given.
+        assert!(is_loopback_host("localhost.:8787"));
+        assert!(is_loopback_host("127.0.0.1.:8787"));
+        assert!(!is_loopback_host("localhost.evil.com:8787"));
     }
 
     #[tokio::test]
