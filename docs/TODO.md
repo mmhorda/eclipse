@@ -8,7 +8,7 @@ milestone below carries the design decisions already made so they are not re-lit
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
 - **Status:** 0.1.0, alpha, **public**. Core loop, CLI, dashboard, sessions, streaming,
   cancellation, approvals, plugins, profiles, provider wire profiles, scheduled prompts all work
-  and are tested. 996 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
+  and are tested. 978 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (Apache-2.0), **public since 2026-11-28**, with
   `v0.1.0` tagged and released (binaries for x86_64 Linux, both a static-ish glibc 2.34 floor and
   the packaging guard that keeps it there). The repository is the only remote copy, so a push is
@@ -1575,7 +1575,7 @@ named as a sentence; M14 is closed.
 ## M22 — Compaction: compile the handoff, then one bounded question
 
 **Today:** when `context_budget_tokens` is exceeded, `context::plan_trim` drops the oldest
-turns and keeps the latest one; with `context_summarize` on, one provider request per run
+turns and keeps the latest one; with the old summary path on (deleted since — see #12), one provider request per run
 writes a ≤2 000-char paraphrase of the first 20 000 characters of what was dropped. Nothing
 protects a head, nothing protects a recent tail beyond the last turn, the note is written by a
 model so it can invent, and the budget is only there if somebody set it — the advertised
@@ -1703,7 +1703,8 @@ run does.
 
 Behaviour change, deliberate and in `CHANGELOG.md`: past the rail the *middle* goes, not the
 oldest prefix, and with a probe-capable endpoint that rail now exists by default.
-`context_summarize` covers the dropped middle; everything else about it is unchanged.
+the old summary path covered the dropped middle; everything else about it was unchanged. (That path is
+now deleted — see *Decisions already made* #12.)
 
 Tests: five on the planner (the middle is dropped and named; the ask is kept when the tail
 leaves room; the tail is at most `protect_last_n` turns; the ask gives way rather than a turn
@@ -1825,7 +1826,7 @@ and a `Rejected` event; pass off makes no request). Workspace at 1 010 tests.
 **Next: 22d — the harness** (`compact verify --determinism`, `compact compare` vs the summary
 path).
 
-**Decisions this needed from Max before 22c (answered):** `context_summarize` is kept, default
+**Decisions this needed from Max before 22c (answered then, superseded by #12):** `context_summarize` is kept, default
 off, as the A/B reference; the defaults stay `compact_at 0.85`, `protect_last_n 20`, handoff budget
 `0.06 × window` clamped 1 500–8 000 tokens until 22d has numbers on Eclipse's own sessions.
 
@@ -2015,10 +2016,16 @@ Nothing is waiting here right now.
     process or an OS sandbox is what makes it impossible. Never describe a hook as a sandbox.
 11. **Loop behaviour is data, not an edit.** After M9, a new policy is a hook or a config key.
     A change to `runtime.rs` that hardcodes a rule is the thing this list exists to prevent.
-12. **The compiled handoff is the product; the model-written summary is opt-in.** Max, 2026-11-29:
-    `provider.context_summarize` keeps its code and defaults to **off** — it stays as the A/B
-    reference the 22d harness compares against, not as the default behaviour. The compute half is
-    deterministic and cannot invent; the model half is an extra request per run.
+12. **One compaction: compute plus model, and nothing else.** Max, 2026-11-29 (supersedes the
+    earlier "summary is opt-in" decision of the same day): there is exactly one way a trimmed
+    middle is described. `provider.context_summarize` is **deleted** — key, code, schema field and
+    wire field — not kept behind a flag, because a second description of the same middle is a
+    second chance to disagree with the transcript and a second thing to maintain. The compile
+    half is deterministic and cannot invent; the model half is the judgement pass, **on by
+    default** (`[context] judge`), one bounded call per dropped range. Compaction is **automatic**
+    (at `compact_at`) and **manual** (`/compress`, alias `/compact`). 22d's `compare` therefore
+    has no A/B reference left: it measures wall clock, size and fact retention against the
+    transcript, which is the honest baseline.
 13. **Compaction defaults stay at 0.85 / 20 turns / 6000 chars** until 22d has numbers on Eclipse's
     own sessions. Max, 2026-11-29: no pre-emptive tightening to 0.75.
 
@@ -2027,7 +2034,7 @@ Nothing is waiting here right now.
 ```sh
 cd ~/src/eclipse
 git pull                              # repo: github.com/mmhorda/eclipse
-CARGO_NET_OFFLINE=1 ./verify.sh      # 996 tests, fmt + clippy, must be green
+CARGO_NET_OFFLINE=1 ./verify.sh      # 978 tests, fmt + clippy, must be green
 ./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why
 ```
 

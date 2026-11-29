@@ -797,19 +797,24 @@ impl App {
             AgentEvent::ContextTrimmed {
                 turns,
                 messages,
-                summarized,
-                summary_error,
+                judgement,
                 ..
             } => {
-                let how = if summarized {
-                    "summarised into memory"
-                } else {
-                    "left out"
-                };
-                let mut text =
-                    format!("context: {turns} older turn(s), {messages} message(s) {how}");
-                if let Some(e) = summary_error {
-                    text.push_str(&format!(" (summary failed: {e})"));
+                let mut text = format!(
+                    "context: {turns} older turn(s), {messages} message(s) replaced by the \
+                     compiled handoff"
+                );
+                match judgement {
+                    eclipse_core::JudgementStatus::Off => {}
+                    eclipse_core::JudgementStatus::Used { bullets } => {
+                        text.push_str(&format!("; {bullets} judgement bullet(s) added"))
+                    }
+                    eclipse_core::JudgementStatus::Rejected(e) => {
+                        text.push_str(&format!("; judgement rejected ({e})"))
+                    }
+                    eclipse_core::JudgementStatus::Failed(e) => {
+                        text.push_str(&format!("; judgement failed ({e})"))
+                    }
                 }
                 self.note(NoteKind::Warn, text);
             }

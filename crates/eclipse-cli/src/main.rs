@@ -563,6 +563,9 @@ enum ReplStep {
     Quit,
     /// Print this and prompt again.
     Say(String),
+    /// `/compress`: compact from here on. The agent is the caller's, so the step is handed back
+    /// rather than reached for — the same `match` stays pure and testable without a server.
+    Compress,
     /// Not run: no such command, or one that only the full-screen interface has.
     Refused(String),
 }
@@ -601,6 +604,7 @@ fn repl_command(
             ReplStep::Say(out.dim("new session"))
         }
         "/id" => ReplStep::Say(session.as_deref().unwrap_or("(none yet)").to_string()),
+        "/compress" => ReplStep::Compress,
         _ => ReplStep::Refused("unknown command; try /help".into()),
     })
 }
@@ -656,6 +660,18 @@ async fn repl(
             Some(ReplStep::Quit) => break,
             Some(ReplStep::Say(text)) => {
                 println!("{text}");
+                continue;
+            }
+            Some(ReplStep::Compress) => {
+                agent.compress_now();
+                println!(
+                    "{}",
+                    out.dim(
+                        "compacted: from the next request on, the first turn and the newest turns \
+                         stay verbatim and everything between them is the compiled handoff. The \
+                         transcript on disk is unchanged"
+                    )
+                );
                 continue;
             }
             Some(ReplStep::Refused(text)) => {
@@ -2053,26 +2069,20 @@ async fn real_main() -> Result<()> {
                     match store.memory(id) {
                         Ok(None) => {}
                         Ok(Some(m)) if m.validate().is_ok() => {
-                            if let Some(summary) = m.usable_summary() {
-                                println!(
-                                    "\n{}",
-                                    style.dim(&format!(
-                                        "memory (model-written and approximate, not the \
-                                         transcript; covers the first {} turn(s), {} message(s); \
-                                         saved {}):",
-                                        m.covered_turns,
-                                        m.covered_messages,
-                                        format_utc(m.generated_at_ms)
-                                    ))
-                                );
-                                println!("{}", sanitize(summary, true));
-                            }
                             if let Some(h) = m.usable_handoff() {
+                                let model = match &h.judgement {
+                                    Some(j) => format!(
+                                        ", plus {} judgement bullet(s) from {}",
+                                        j.text.lines().count(),
+                                        sanitize(&j.model, false)
+                                    ),
+                                    None => String::new(),
+                                };
                                 println!(
                                     "\n{}",
                                     style.dim(&format!(
-                                        "compiled handoff (deterministic, no model call; stands \
-                                         in for {} turn(s), {} message(s); built by compact {}; \
+                                        "compiled handoff (deterministic compile; stands in for \
+                                         {} turn(s), {} message(s); built by compact {}{model}; \
                                          saved {}):",
                                         h.covered_turns,
                                         h.covered_messages,
@@ -2410,7 +2420,10 @@ mod tests {
                 let got = repl_command(word, &mut session, &status, &Style::plain());
                 if c.front.serves(Front::Repl) {
                     assert!(
-                        matches!(got, Some(ReplStep::Quit | ReplStep::Say(_))),
+                        matches!(
+                            got,
+                            Some(ReplStep::Quit | ReplStep::Say(_) | ReplStep::Compress)
+                        ),
                         "{word} is in the table but the REPL does not run it"
                     );
                 } else {

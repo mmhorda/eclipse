@@ -229,12 +229,6 @@ pub struct ProviderConfig {
     /// / 4, a rough heuristic). When exceeded, the oldest turns are dropped and replaced
     /// by a marker note. 0 = disabled.
     pub context_budget_tokens: usize,
-    /// When the budget forces trimming, spend one extra provider request per run on a
-    /// model-written summary of the dropped turns (approximate; falls back to the compiled
-    /// handoff if the request fails). Off by default: the compiled handoff is deterministic, needs
-    /// no provider and cannot invent, so the model half is opt-in and kept as the A/B reference.
-    /// Has no effect while there is no budget.
-    pub context_summarize: bool,
     /// Cap on the reply, in tokens. Sent under the field name the profile asks for.
     /// `None` = do not send a cap.
     pub max_tokens: Option<u32>,
@@ -445,7 +439,6 @@ impl Default for ProviderConfig {
             max_retries: 3,
             retry_base_delay_ms: 2000,
             context_budget_tokens: 0,
-            context_summarize: false,
             max_tokens: None,
             profile: None,
             top_p: None,
@@ -476,7 +469,6 @@ impl fmt::Debug for ProviderConfig {
             .field("max_retries", &self.max_retries)
             .field("retry_base_delay_ms", &self.retry_base_delay_ms)
             .field("context_budget_tokens", &self.context_budget_tokens)
-            .field("context_summarize", &self.context_summarize)
             .field("fallback", &self.fallback)
             .field("aux", &self.aux)
             .field("delegate", &self.delegate)
@@ -845,7 +837,7 @@ impl Default for ContextPolicyConfig {
         Self {
             compact_at: 0.85,
             protect_last_n: crate::context::DEFAULT_PROTECT_LAST_N,
-            judge: false,
+            judge: true,
             judge_timeout_secs: 20,
             window_tokens: 0,
             handoff_chars: 6_000,
@@ -1520,11 +1512,6 @@ timeout_secs = 120
 # Approximate cap (chars/4 estimate) on the context sent per request; the oldest turns
 # are trimmed past it. 0 = disabled.
 # context_budget_tokens = 0
-# When trimming happens, make ONE extra provider request per run to summarise the dropped
-# turns (approximate, model-written; the first 20000 characters of them). Off by default: the
-# compiled handoff below is deterministic, needs no provider and cannot invent. Set true to add
-# the model-written summary on top of it.
-# context_summarize = false
 # How the request is shaped for this backend: "openai" (default), "llamacpp", or a profile
 # a plugin declares. Profiles change wire details (tool_choice, stream usage, extra body
 # fields), never what the model is asked.
@@ -1629,8 +1616,8 @@ deferred = []
 
 [context]
 # What a request does when it no longer fits the model's window. The first turn and the newest
-# turns stay verbatim; what does not fit is dropped from the middle and named in the system
-# prompt (and summarised, if `provider.context_summarize` is on).
+# turns stay verbatim; what does not fit is replaced by the compiled handoff, which the system
+# prompt describes to the model.
 # Share of the window at which that happens: 0.85 = 85%. 0 turns the threshold off, leaving
 # only `provider.context_budget_tokens` (and `window_tokens` below does nothing).
 # compact_at = 0.85
@@ -1641,7 +1628,7 @@ deferred = []
 # compaction that spends a provider request. Every path, port, number and dotted name in an
 # accepted bullet has to appear in the digest the model read, so it can explain a decision but
 # not invent one.
-# judge = false
+# judge = true
 # How long that call may take before the deterministic handoff ships without it.
 # judge_timeout_secs = 20
 # The window to assume when the endpoint advertises none. 0 = assume nothing, so nothing is
@@ -2975,7 +2962,7 @@ model = \"cm\"
         assert_eq!(chain.aux.unwrap().config.model, "cm");
         let roles = parse(WITH_AUX).chain().unwrap().roles();
         assert_eq!(roles.len(), 2, "only roles that exist get a row");
-        assert_eq!(roles[0].to_string(), "summary \u{2192} cheap");
+        assert_eq!(roles[0].to_string(), "judgement \u{2192} cheap");
         assert_eq!(
             roles[1].to_string(),
             "delegate \u{2192} default (no delegate route set)"
@@ -2994,7 +2981,7 @@ model = \"cm\"
         let roles = chain.roles();
         assert_eq!(
             roles[0].to_string(),
-            "summary \u{2192} default (no aux route set)"
+            "judgement \u{2192} default (no aux route set)"
         );
         assert_eq!(roles[1].to_string(), "delegate \u{2192} cheap");
     }
@@ -3068,12 +3055,12 @@ model = \"cm\"
         assert!(chain.aux.is_none());
         assert_eq!(
             chain.roles()[0].to_string(),
-            "summary \u{2192} local (no aux route set)"
+            "judgement \u{2192} local (no aux route set)"
         );
         let bare = parse("[provider]\nbase_url=\"u\"\nmodel=\"m\"\n");
         assert_eq!(
             bare.chain().unwrap().roles()[0].to_string(),
-            "summary \u{2192} default (no aux route set)"
+            "judgement \u{2192} default (no aux route set)"
         );
     }
 
@@ -3275,9 +3262,10 @@ model = \"cm\"
     fn context_policy_defaults_and_the_rail_it_derives() {
         let c = ContextPolicyConfig::default();
         assert!(
-            !Config::default().provider.context_summarize,
-            "the model-written summary is opt-in: the compiled handoff needs no provider"
+            c.judge,
+            "the model half is the judgement pass, and it ships on: compile plus one bounded call"
         );
+        assert_eq!(c.judge_timeout_secs, 20, "and it cannot hang the turn");
         assert_eq!(c.compact_at, 0.85);
         assert_eq!(c.protect_last_n, 20, "the tail keeps twenty turns");
         assert_eq!(c.window_tokens, 0, "no window is invented");

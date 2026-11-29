@@ -747,8 +747,6 @@ async fn chat(
             Out::Event(AgentEvent::ContextTrimmed {
                 turns,
                 messages,
-                summarized,
-                summary_error,
                 memory,
                 judgement,
             }) => {
@@ -771,8 +769,6 @@ async fn chat(
                     json!({
                         "turns": turns,
                         "messages": messages,
-                        "summarized": summarized,
-                        "summary_error": summary_error,
                         "memory": memory,
                         "memory_error": memory_error,
                         "judgement": judgement,
@@ -1471,7 +1467,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn context_trimmed_event_reports_whether_a_summary_replaced_the_turns() {
+    async fn context_trimmed_event_reports_the_judgement_pass_and_the_handoff() {
         let dir = tempfile::tempdir().unwrap();
         let store = SessionStore::new(dir.path().join("sessions"));
         for i in 0..3 {
@@ -1488,7 +1484,7 @@ mod tests {
             3,
         )
         .with_context_budget(150)
-        .with_context_summary(true);
+        .with_judgement(false, std::time::Duration::from_secs(1));
         let st = Arc::new(authed(Some(Arc::new(agent)), store, "m", None));
         let body = text(
             router(st)
@@ -1498,13 +1494,21 @@ mod tests {
         )
         .await;
         assert!(body.contains("event: context_trimmed"), "{body}");
+        // The judgement pass is off in this app, and the dashboard says exactly that rather than
+        // implying a model wrote something.
         assert!(
-            body.contains("\"summarized\":true") && body.contains("\"summary_error\":null"),
+            body.contains("\"judgement\":\"off\"")
+                && body.contains("\"judgement_bullets\":0")
+                && body.contains("\"judgement_error\":null"),
             "{body}"
         );
         assert!(
             body.contains("\"memory\":\"saved\"") && body.contains("\"memory_error\":null"),
             "{body}"
+        );
+        assert!(
+            !body.contains("summarized") && !body.contains("summary_error"),
+            "the summary path is gone from the wire too: {body}"
         );
         assert!(body.contains("event: message"));
     }

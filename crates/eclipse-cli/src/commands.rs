@@ -83,6 +83,13 @@ pub const COMMANDS: &[Command] = &[
         front: Front::Both,
     },
     Command {
+        name: "/compress",
+        aliases: &["/compact"],
+        args: None,
+        help: "replace this session's older turns with the compiled handoff now",
+        front: Front::Both,
+    },
+    Command {
         name: "/clear",
         aliases: &[],
         args: None,
@@ -271,7 +278,17 @@ mod tests {
         assert_eq!(names(&matching("/qu", Front::Tui)), ["/exit"]);
         assert_eq!(
             names(&matching("/", Front::Tui)),
-            ["/new", "/resume", "/model", "/id", "/status", "/clear", "/help", "/exit"]
+            [
+                "/new",
+                "/resume",
+                "/model",
+                "/id",
+                "/status",
+                "/compress",
+                "/clear",
+                "/help",
+                "/exit"
+            ]
         );
         assert!(matching("/zzz", Front::Tui).is_empty());
     }
@@ -281,7 +298,7 @@ mod tests {
         assert_eq!(names(&matching("/s", Front::Repl)), ["/status"]);
         assert_eq!(
             names(&matching("/", Front::Repl)),
-            ["/new", "/id", "/status", "/help", "/exit"]
+            ["/new", "/id", "/status", "/compress", "/help", "/exit"]
         );
         assert!(matching("/cl", Front::Repl).is_empty());
         assert_eq!(names(&matching("/cl", Front::Tui)), ["/clear"]);
@@ -347,7 +364,7 @@ mod tests {
             repl.lines()
                 .map(|l| l.split_whitespace().next().unwrap_or(""))
                 .collect::<Vec<_>>(),
-            ["/new", "/id", "/status", "/help", "/exit"]
+            ["/new", "/id", "/status", "/compress", "/help", "/exit"]
         );
         for tui_only in ["/clear", "/resume", "/model"] {
             assert!(!repl.contains(tui_only), "{repl}");

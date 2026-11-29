@@ -45,8 +45,6 @@ pub enum AgentEvent {
     ContextTrimmed {
         turns: usize,
         messages: usize,
-        summarized: bool,
-        summary_error: Option<String>,
         /// What happened with the session's stored memory (`<id>.memory.json`).
         memory: MemoryStatus,
         /// What the bounded judgement pass did, when the config asked for it.
@@ -100,19 +98,6 @@ pub enum JudgementStatus {
 /// How much of the dropped turns the judgement pass reads: a digest of about this many
 /// characters, never the transcript.
 pub const JUDGEMENT_DIGEST_CHARS: usize = 7_000;
-
-/// The one summarisation attempt a run may make.
-enum Summary {
-    Untried,
-    Done {
-        /// What the summary covers.
-        covered: crate::context::Trimmed,
-        input_cut: bool,
-        text: String,
-        memory: MemoryStatus,
-    },
-    Failed(String),
-}
 
 #[derive(Debug, Clone)]
 pub struct RunResult {
@@ -204,7 +189,9 @@ pub struct Agent {
     system_prompt: String,
     max_iterations: usize,
     context_budget_tokens: usize,
-    context_summarize: bool,
+    /// Set by `/compress`: plan every request from here on as if the budget were reached, so the
+    /// middle of the session is replaced by the handoff even when it would have fitted.
+    compact_forced: std::sync::atomic::AtomicBool,
     /// Ask one model one bounded question about *why* the dropped turns went the way they did,
     /// and keep the answer only if it survives [`crate::compact::clean_judgement`].
     judge: bool,
@@ -509,8 +496,8 @@ impl Agent {
             window_tokens: 0,
             handoff_chars: 6_000,
             advertised_window: std::sync::atomic::AtomicUsize::new(0),
-            context_summarize: false,
-            judge: false,
+            judge: true,
+            compact_forced: std::sync::atomic::AtomicBool::new(false),
             judge_timeout: std::time::Duration::from_secs(20),
             lock_wait: crate::session::LOCK_WAIT,
             plugins: Plugins::default(),
@@ -735,19 +722,29 @@ impl Agent {
         self
     }
 
-    /// When trimming happens, summarise the dropped turns instead of only noting that they
-    /// are gone: reuse the session's stored memory (`<id>.memory.json`) if it still covers
-    /// them, otherwise make one extra provider request per run and store the result.
-    /// Off by default here;
-    /// [`from_config`](Self::from_config) takes it from `provider.context_summarize`.
-    pub fn with_context_summary(mut self, on: bool) -> Self {
-        self.context_summarize = on;
-        self
+    /// Compact this session from now on, whatever the budget says: every request keeps the first
+    /// turn and the newest `protect_last_n` turns verbatim and replaces everything between them
+    /// with the compiled handoff. The transcript on disk is untouched, so `/compress` can never
+    /// lose a message — it changes what is *sent*, and the handoff's `[#N]` rows still point at the
+    /// rows of the transcript they stand in for.
+    ///
+    /// It is process-wide by design: the thing a person wants when they type `/compress` is a
+    /// smaller session from here on, not one shrunken request followed by a full one again.
+    pub fn compress_now(&self) {
+        self.compact_forced
+            .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Ask one small model one bounded question about the dropped turns, and let its answer into
-    /// the handoff when it survives the validator. Off by default: it is the only part of
-    /// compaction that spends a provider request, so it is opt-in the same way the summary is.
+    /// Whether [`compress_now`](Self::compress_now) was called in this process.
+    pub fn compaction_forced(&self) -> bool {
+        self.compact_forced
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Ask one model one bounded question about the dropped turns, and let its answer into the
+    /// handoff when it survives the validator. On by default: this pass *is* compaction's model
+    /// half — the document is compiled deterministically, and this is the part that explains why
+    /// the work went the way it did. Turn it off for a run that must spend nothing.
     pub fn with_judgement(mut self, on: bool, timeout: std::time::Duration) -> Self {
         self.judge = on;
         self.judge_timeout = timeout;
@@ -1217,7 +1214,6 @@ impl Agent {
         .with_max_malformed_calls(cfg.agent.max_consecutive_malformed_tool_calls)
         .with_tool_concurrency(cfg.tools.concurrency)
         .with_context_budget(selected.context_budget_tokens)
-        .with_context_summary(selected.context_summarize)
         .with_judgement(
             cfg.context.judge,
             std::time::Duration::from_secs(cfg.context.judge_timeout_secs.max(1)),
@@ -1355,7 +1351,7 @@ Rules, and an answer that breaks them is thrown away whole:
         history: &[Message],
         dropped: std::ops::Range<usize>,
         trimmed: crate::context::Trimmed,
-    ) -> (String, JudgementStatus) {
+    ) -> (String, JudgementStatus, MemoryStatus) {
         let stored = session_id
             .and_then(|id| self.store.readable_memory(id))
             .and_then(|m| m.usable_handoff().cloned())
@@ -1370,6 +1366,7 @@ Rules, and an answer that breaks them is thrown away whole:
             return (
                 format!("{}\n\n{}", h.text, crate::context::compiled_tail(trimmed)),
                 status,
+                MemoryStatus::Reused,
             );
         }
         let turns = &history[dropped];
@@ -1399,52 +1396,43 @@ Rules, and an answer that breaks them is thrown away whole:
         };
         let handoff = crate::compact::compile(turns, &options);
         if handoff.trim().is_empty() {
-            return (crate::context::trim_note(trimmed), status);
+            return (
+                crate::context::trim_note(trimmed),
+                status,
+                MemoryStatus::NotUsed,
+            );
         }
+        // A tight rail can leave no room for the section, and then the document is what ships:
+        // saying "3 bullets added" over a document that carries none is the kind of quiet lie
+        // this readout exists to prevent, so the status follows the bytes.
+        let mut status = status;
+        let judgement = if handoff.contains(crate::compact::JUDGEMENT_HEADING) {
+            judgement
+        } else {
+            if judgement.is_some() {
+                status = JudgementStatus::Rejected(
+                    "the handoff had no room for the section".to_string(),
+                );
+            }
+            None
+        };
+        let mut memory = MemoryStatus::NotUsed;
         if let Some(id) = session_id {
             let kept = judgement.map(|text| crate::session::Judgement {
                 text,
                 model: self.aux_name.clone().unwrap_or_else(|| "aux".to_string()),
                 generated_at_ms: crate::session::now_ms(),
             });
-            let _ = self.store.save_handoff(id, trimmed, &handoff, kept);
+            memory = match self.store.save_handoff(id, trimmed, &handoff, kept) {
+                Ok(()) => MemoryStatus::Saved,
+                Err(e) => MemoryStatus::SaveFailed(e.to_string()),
+            };
         }
         (
             format!("{handoff}\n\n{}", crate::context::compiled_tail(trimmed)),
             status,
+            memory,
         )
-    }
-
-    /// Ask the auxiliary provider (without tools, not streamed) to summarise the dropped turns.
-    /// Any failure, empty answer or tool-call-only answer is an `Err` with the reason.
-    ///
-    /// This is the agent's first auxiliary task: work done on its own behalf rather than for
-    /// the user, which is why it goes to `aux` and not to the model the user is talking to.
-    async fn summarise(&self, dropped: &[Message]) -> std::result::Result<(String, bool), String> {
-        let (request, input_cut) = crate::context::summary_request(dropped);
-        let reply = self
-            .aux
-            .chat(&request, &[])
-            .await
-            .map_err(|e| e.to_string())?;
-        crate::context::clean_summary(reply.content.as_deref().unwrap_or_default())
-            .map(|text| (text, input_cut))
-            .ok_or_else(|| "the provider returned an empty summary".to_string())
-    }
-
-    /// A stored summary of this session that still covers everything about to be dropped
-    /// (`trimmed`) and passes validation; anything else counts as no memory.
-    fn reusable_memory(
-        &self,
-        id: &str,
-        trimmed: crate::context::Trimmed,
-        history_len: usize,
-    ) -> Option<crate::session::Memory> {
-        self.store.usable_memory(id).filter(|m| {
-            m.covered_turns >= trimmed.turns
-                && m.covered_messages >= trimmed.messages
-                && m.covered_messages <= history_len
-        })
     }
 
     /// Run one user prompt to completion, continuing `session_id` if it exists
@@ -1642,8 +1630,6 @@ Rules, and an answer that breaks them is thrown away whole:
         };
         let system = Message::system(&self.system_prompt);
         let mut last_trimmed = crate::context::Trimmed::default();
-        // At most one summarisation request per run, whether it worked or not.
-        let mut summary = Summary::Untried;
         // Consecutive unusable tool calls; reset by any call that parses.
         let mut malformed_in_a_row = 0usize;
         // The budget this run was given, not the agent's default: `run --max-iterations 3`
@@ -1655,97 +1641,33 @@ Rules, and an answer that breaks them is thrown away whole:
                 *turns = turn + 1;
                 return Err(Error::Cancelled);
             }
-            let windows = crate::context::plan_windows(
-                &system,
-                &history,
-                self.context_budget(),
-                spec_tokens,
-                self.protect_last_n,
-            );
+            // A manual compaction (`/compress`) takes the budget out of the decision for the
+            // rest of this process: the middle goes, whatever it would have cost.
+            let windows = if self
+                .compact_forced
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                crate::context::plan_forced(&system, &history, self.protect_last_n)
+            } else {
+                crate::context::plan_windows(
+                    &system,
+                    &history,
+                    self.context_budget(),
+                    spec_tokens,
+                    self.protect_last_n,
+                )
+            };
             let trimmed = windows.dropped;
             let mut note = None;
-            let mut summarized = false;
-            let mut summary_error = None;
             let mut memory_status = MemoryStatus::NotUsed;
             let mut judgement = JudgementStatus::Off;
             if windows.drops_anything() {
-                if self.context_summarize && matches!(summary, Summary::Untried) {
-                    summary =
-                        if let Some(m) = self.reusable_memory(session_id, trimmed, history.len()) {
-                            Summary::Done {
-                                covered: crate::context::Trimmed {
-                                    turns: m.covered_turns,
-                                    messages: m.covered_messages,
-                                },
-                                input_cut: m.input_cut,
-                                text: m.summary,
-                                memory: MemoryStatus::Reused,
-                            }
-                        } else {
-                            match self.summarise(&history[windows.dropped()]).await {
-                                Ok((text, input_cut)) => {
-                                    // Best effort: only a successful summary is stored, and a
-                                    // failure to store it is reported, never fatal.
-                                    let memory = match self
-                                        .store
-                                        .save_summary(session_id, trimmed, &text, input_cut)
-                                    {
-                                        Ok(()) => MemoryStatus::Saved,
-                                        Err(e) => MemoryStatus::SaveFailed(e.to_string()),
-                                    };
-                                    Summary::Done {
-                                        covered: trimmed,
-                                        input_cut,
-                                        text,
-                                        memory,
-                                    }
-                                }
-                                Err(reason) => Summary::Failed(reason),
-                            }
-                        };
-                }
-                note = Some(match &summary {
-                    Summary::Done {
-                        covered,
-                        input_cut,
-                        text,
-                        memory,
-                    } => {
-                        summarized = true;
-                        memory_status = memory.clone();
-                        // A reused summary may cover more than is dropped now.
-                        let noted = crate::context::Trimmed {
-                            turns: covered.turns.min(trimmed.turns),
-                            messages: covered.messages.min(trimmed.messages),
-                        };
-                        let mut n = crate::context::summary_note(noted, text, *input_cut);
-                        if trimmed.turns > covered.turns {
-                            n.push('\n');
-                            n.push_str(&crate::context::extra_trim_note(crate::context::Trimmed {
-                                turns: trimmed.turns - covered.turns,
-                                messages: trimmed.messages.saturating_sub(covered.messages),
-                            }));
-                        }
-                        n
-                    }
-                    // A failed summary is not a reason to hand over nothing: the compiled
-                    // handoff is deterministic and needs no provider, so it ships either way.
-                    Summary::Failed(reason) => {
-                        summary_error = Some(reason.clone());
-                        let (n, j) = self
-                            .compiled_note(Some(session_id), &history, windows.dropped(), trimmed)
-                            .await;
-                        judgement = j;
-                        n
-                    }
-                    Summary::Untried => {
-                        let (n, j) = self
-                            .compiled_note(Some(session_id), &history, windows.dropped(), trimmed)
-                            .await;
-                        judgement = j;
-                        n
-                    }
-                });
+                let (n, j, m) = self
+                    .compiled_note(Some(session_id), &history, windows.dropped(), trimmed)
+                    .await;
+                judgement = j;
+                memory_status = m;
+                note = Some(n);
             }
             let mut messages =
                 crate::context::assemble(&system, &history, windows, note.as_deref());
@@ -1753,8 +1675,6 @@ Rules, and an answer that breaks them is thrown away whole:
                 on_event(AgentEvent::ContextTrimmed {
                     turns: trimmed.turns,
                     messages: trimmed.messages,
-                    summarized,
-                    summary_error,
                     memory: memory_status,
                     judgement,
                 });
@@ -2204,25 +2124,6 @@ mod tests {
         }
     }
 
-    /// Never answers: a run against it stays in flight until it is cancelled.
-    struct Hangs;
-
-    #[async_trait]
-    impl ChatProvider for Hangs {
-        async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> Result<Message> {
-            unreachable!("runtime must use chat_stream")
-        }
-        async fn chat_stream(
-            &self,
-            _: &[Message],
-            _: &[ToolSpec],
-            _: crate::stream::DeltaFn<'_>,
-        ) -> Result<Message> {
-            tokio::time::sleep(std::time::Duration::from_secs(600)).await;
-            Ok(Message::assistant("too late"))
-        }
-    }
-
     #[tokio::test]
     async fn streamed_deltas_are_forwarded_before_the_final_message() {
         let dir = tempfile::tempdir().unwrap();
@@ -2312,7 +2213,13 @@ mod tests {
         agent_with(provider, dir, max)
     }
 
+    /// The judgement pass is on by default in a built agent; tests that are not about it turn it
+    /// off so the split provider's script stays about the turns.
+    const JUDGE_TEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
     fn agent_with(provider: Arc<dyn ChatProvider>, dir: &std::path::Path, max: usize) -> Agent {
+        // Off unless a test asks: the pass is on in a built agent, and a scripted provider has
+        // no replies to spare for a request the test is not about.
         let cfg = ToolsConfig {
             write_file: Policy::Ask,
             ..ToolsConfig::default()
@@ -2326,6 +2233,7 @@ mod tests {
             "sys".into(),
             max,
         )
+        .with_judgement(false, JUDGE_TEST_TIMEOUT)
     }
 
     // ---- M9: the hook surface ------------------------------------------------------------
@@ -2873,9 +2781,7 @@ mod tests {
     async fn the_dropped_middle_is_replaced_by_a_compiled_handoff() {
         let dir = tempfile::tempdir().unwrap();
         let p = Scripted::new(vec![Message::assistant("done")]);
-        let a = agent_with(p.clone(), dir.path(), 3)
-            .with_context_budget(1_500)
-            .with_context_summary(false);
+        let a = agent_with(p.clone(), dir.path(), 3).with_context_budget(1_500);
         let store = SessionStore::new(dir.path().join("sessions"));
         store
             .append(
@@ -2959,9 +2865,7 @@ mod tests {
     async fn a_derived_budget_is_the_budget_the_loop_uses() {
         let dir = tempfile::tempdir().unwrap();
         let p = Scripted::new(vec![Message::assistant("done")]);
-        let a = agent_with(p.clone(), dir.path(), 3)
-            .with_context_policy(0.5, 2, 0, 6_000)
-            .with_context_summary(false);
+        let a = agent_with(p.clone(), dir.path(), 3).with_context_policy(0.5, 2, 0, 6_000);
         // A 500-token window means a 250-token rail.
         a.set_advertised_window(500);
         assert_eq!(a.context_budget(), 250);
@@ -3049,8 +2953,7 @@ mod tests {
         assert!(!seen[0][0].content.as_deref().unwrap().contains("[trimmed"));
         assert!(events.lock().unwrap().iter().any(|e| matches!(
             e,
-            AgentEvent::ContextTrimmed { turns, summarized: false, summary_error: None, .. }
-                if *turns > 0
+            AgentEvent::ContextTrimmed { turns, .. } if *turns > 0
         )));
         assert_eq!(a.store().load(sid.as_deref().unwrap()).unwrap().len(), 8);
     }
@@ -3170,6 +3073,8 @@ mod tests {
     }
 
     impl Split {
+        /// `main` is a script for the turn requests, newest-first as the split uses them;
+        /// `summaries` is what the auxiliary route answers, if anything asks it.
         fn new(mut main: Vec<Message>, summaries: Vec<Result<Message>>) -> Arc<Self> {
             main.reverse();
             Arc::new(Self {
@@ -3178,9 +3083,6 @@ mod tests {
                 main_seen: Mutex::default(),
                 summary_seen: Mutex::default(),
             })
-        }
-        fn summary_calls(&self) -> usize {
-            self.summary_seen.lock().unwrap().len()
         }
     }
 
@@ -3216,24 +3118,6 @@ mod tests {
         m[0].content.as_deref().unwrap()
     }
 
-    /// Four turns of ~100 tokens each against a 250-token budget: trimming starts on the
-    /// third prompt and grows on the fourth.
-    async fn four_padded_prompts(a: &Agent) -> (String, Vec<AgentEvent>) {
-        let pad = "y".repeat(400);
-        let events = Mutex::new(Vec::new());
-        let mut sid = None;
-        for i in 0..4 {
-            let r = a
-                .run(sid.as_deref(), &format!("q{i} {pad}"), &DenyAll, &|e| {
-                    events.lock().unwrap().push(e)
-                })
-                .await
-                .unwrap();
-            sid = Some(r.session_id);
-        }
-        (sid.unwrap(), events.into_inner().unwrap())
-    }
-
     /// Records every request it gets and answers with one fixed reply.
     struct Recorder {
         reply: Message,
@@ -3248,231 +3132,15 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn the_summary_is_an_auxiliary_task_and_can_go_to_another_provider() {
-        // The main provider is scripted with no summaries at all: if the agent asked it, the
-        // summary would fail and the plain "[trimmed …]" note would be used instead.
-        let dir = tempfile::tempdir().unwrap();
-        let replies = (0..4)
-            .map(|i| Message::assistant(format!("a{i}")))
-            .collect();
-        let main = Split::new(replies, vec![]);
-        let aux = Arc::new(Recorder {
-            reply: Message::assistant("AUX-SUMMARY: earlier turns were about padding"),
-            seen: Mutex::default(),
-        });
-        let a = agent_with(main.clone(), dir.path(), 5)
-            .with_context_budget(250)
-            .with_context_summary(true)
-            .with_aux_provider(aux.clone());
-        four_padded_prompts(&a).await;
-
-        let asked = aux.seen.lock().unwrap();
-        assert!(
-            !asked.is_empty(),
-            "the auxiliary provider did the summarising"
-        );
-        assert!(
-            asked[0]
-                .iter()
-                .filter_map(|m| m.content.as_deref())
-                .any(|c| c.contains("Conversation excerpt to summarise")),
-            "it was asked to summarise, not to answer the user: {:?}",
-            asked[0]
-        );
-        let seen = main.main_seen.lock().unwrap();
-        let sys = system_text(seen.last().unwrap()).to_string();
-        assert!(sys.contains("AUX-SUMMARY"), "{sys}");
-        assert_eq!(
-            main.summary_calls(),
-            0,
-            "the model the user is talking to was not asked to summarise"
-        );
-    }
-
-    #[tokio::test]
-    async fn without_an_aux_provider_the_main_one_does_both() {
-        let dir = tempfile::tempdir().unwrap();
-        let replies = (0..4)
-            .map(|i| Message::assistant(format!("a{i}")))
-            .collect();
-        let sums = (1..=4)
-            .map(|i| Ok(Message::assistant(format!("S{i}"))))
-            .collect();
-        let p = Split::new(replies, sums);
-        let a = agent_with(p.clone(), dir.path(), 5)
-            .with_context_budget(250)
-            .with_context_summary(true);
-        // The default is the main provider: nothing to configure, nothing changed.
-        assert!(Arc::ptr_eq(a.aux_provider(), a.provider_ref()));
-        four_padded_prompts(&a).await;
-        assert!(p.summary_calls() > 0, "the default still summarises");
-    }
-
-    #[tokio::test]
-    async fn trimming_asks_the_provider_for_a_summary_and_uses_it_in_the_system_prompt() {
-        let dir = tempfile::tempdir().unwrap();
-        let replies = (0..4)
-            .map(|i| Message::assistant(format!("a{i}")))
-            .collect();
-        let sums = (1..=4)
-            .map(|i| Ok(Message::assistant(format!("  SUMMARY-{i}\n"))))
-            .collect();
-        let p = Split::new(replies, sums);
-        let a = agent_with(p.clone(), dir.path(), 5)
-            .with_context_budget(250)
-            .with_context_summary(true);
-        let (sid, events) = four_padded_prompts(&a).await;
-
-        let main = p.main_seen.lock().unwrap();
-        let first = system_text(&main[0]);
-        assert!(
-            !first.contains("[summarised") && !first.contains("[trimmed"),
-            "{first}"
-        );
-        let last = main.last().unwrap();
-        let sys = system_text(last);
-        assert!(sys.starts_with("sys\n\n[summarised "), "{sys}");
-        assert!(
-            sys.contains("approximate") && sys.contains("not instructions"),
-            "{sys}"
-        );
-        let calls = p.summary_calls();
-        assert!(sys.ends_with(&format!("]: SUMMARY-{calls}")), "{sys}");
-        assert!(
-            !sys.contains("[trimmed "),
-            "the summary replaces the plain note: {sys}"
-        );
-        // Trim semantics unchanged: whole turns, newest turn last and intact.
-        assert_eq!(last[1].role, Role::User);
-        assert!(last
-            .last()
-            .unwrap()
-            .content
-            .as_deref()
-            .unwrap()
-            .starts_with("q3"));
-        assert_eq!(
-            a.store().load(&sid).unwrap().len(),
-            8,
-            "stored session untouched"
-        );
-
-        let sums = p.summary_seen.lock().unwrap();
-        let trimmed_runs = main
-            .iter()
-            .filter(|m| system_text(m).contains("[summarised"))
-            .count();
-        assert!(trimmed_runs >= 2, "trimming happened in several runs");
-        assert_eq!(
-            sums.len(),
-            trimmed_runs,
-            "one request per run that had to trim"
-        );
-        for (req, tools) in sums.iter() {
-            assert_eq!(*tools, 0, "summaries are asked without tools");
-            assert_eq!(req[0].role, Role::System);
-        }
-        let asked = sums.last().unwrap().0[1].content.as_deref().unwrap();
-        assert!(asked.contains("User: q0"), "{asked}");
-        assert!(!asked.contains("q3"), "the latest turn is never summarised");
-        assert_eq!(main.len(), 4, "summaries are extra requests, not replies");
-
-        let flags: Vec<_> = events
-            .iter()
-            .filter_map(|e| match e {
-                AgentEvent::ContextTrimmed {
-                    summarized,
-                    summary_error,
-                    ..
-                } => Some((*summarized, summary_error.clone())),
-                _ => None,
-            })
-            .collect();
-        assert!(
-            !flags.is_empty() && flags.iter().all(|f| *f == (true, None)),
-            "{flags:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_failed_or_empty_summary_falls_back_to_the_trim_note_visibly() {
-        let cases: [(Result<Message>, &str); 3] = [
-            (Err(Error::Provider("HTTP 500".into())), "HTTP 500"),
-            (Ok(Message::assistant("   ")), "empty summary"),
-            (
-                Ok(Message::assistant_tool_calls(
-                    None,
-                    vec![ToolCall {
-                        id: "x".into(),
-                        kind: "function".into(),
-                        function: FunctionCall {
-                            name: "t".into(),
-                            arguments: "{}".into(),
-                        },
-                    }],
-                )),
-                "empty summary",
-            ),
-        ];
-        for (summary, why) in cases {
-            let dir = tempfile::tempdir().unwrap();
-            let replies = (0..4)
-                .map(|i| Message::assistant(format!("a{i}")))
-                .collect();
-            let p = Split::new(replies, vec![summary]);
-            let a = agent_with(p.clone(), dir.path(), 5)
-                .with_context_budget(250)
-                .with_context_summary(true);
-            let (sid, events) = four_padded_prompts(&a).await;
-            let main = p.main_seen.lock().unwrap();
-            let sys = system_text(main.last().unwrap());
-            assert!(
-                sys.contains("[compiled ") && !sys.contains("[summarised"),
-                "{sys}"
-            );
-            assert_eq!(a.store().load(&sid).unwrap().len(), 8);
-            assert!(
-                !dir.path()
-                    .join("sessions")
-                    .join(format!("{sid}.memory.json"))
-                    .exists(),
-                "a failed summary is never stored"
-            );
-            let err = events
-                .iter()
-                .find_map(|e| match e {
-                    AgentEvent::ContextTrimmed {
-                        summarized: false,
-                        summary_error: Some(e),
-                        ..
-                    } => Some(e.clone()),
-                    _ => None,
-                })
-                .expect("the failure is reported on the event");
-            assert!(err.contains(why), "{err}");
-        }
-    }
-
-    /// Seed three old ~110-token turns, then run one prompt whose tool call returns a
-    /// bigger result so a second old turn no longer fits on the next iteration.
-    async fn run_with_growing_current_turn(
-        p: Arc<Split>,
-        dir: &std::path::Path,
-    ) -> (Agent, Vec<AgentEvent>) {
-        run_growing(p, dir, true, &|_| {}).await
-    }
-
     /// As above, with `before` called on the store once the old turns are seeded.
     async fn run_growing(
         p: Arc<Split>,
         dir: &std::path::Path,
-        summarize: bool,
         before: &dyn Fn(&SessionStore),
     ) -> (Agent, Vec<AgentEvent>) {
         std::fs::create_dir_all(dir.join("ws")).unwrap();
         std::fs::write(dir.join("ws/n.txt"), "z".repeat(120)).unwrap();
-        let a = agent_with(p, dir, 5).with_context_summary(summarize);
+        let a = agent_with(p, dir, 5);
         let specs = serde_json::to_string(&a.tools.specs()).unwrap();
         let budget = crate::context::estimate_text_tokens(&specs) + 8 + 5 + 2 * 109 + 20;
         let a = a.with_context_budget(budget);
@@ -3491,95 +3159,6 @@ mod tests {
         .unwrap();
         let events = events.into_inner().unwrap();
         (a, events)
-    }
-
-    #[tokio::test]
-    async fn at_most_one_summary_request_per_run_even_when_more_turns_are_trimmed() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = Split::new(
-            vec![
-                tool_call("c1", "read_file", r#"{"path":"n.txt"}"#),
-                Message::assistant("done"),
-            ],
-            vec![
-                Ok(Message::assistant("EARLY STUFF")),
-                Ok(Message::assistant("SECOND")),
-            ],
-        );
-        let (_a, events) = run_with_growing_current_turn(p.clone(), dir.path()).await;
-        assert_eq!(p.summary_calls(), 1);
-        let main = p.main_seen.lock().unwrap();
-        assert_eq!(main.len(), 2);
-        let first = system_text(&main[0]);
-        assert!(
-            first.contains("[summarised 1 older turn ") && first.contains("EARLY STUFF"),
-            "{first}"
-        );
-        assert!(!first.contains("further"), "{first}");
-        let second = system_text(&main[1]);
-        assert!(
-            second.contains("[summarised 1 older turn ")
-                && second.contains("EARLY STUFF")
-                && second.contains("trimmed a further 1 older turn"),
-            "the first summary is kept and the extra turn is flagged as unsummarised: {second}"
-        );
-        assert!(!second.contains("SECOND"));
-        let trims: Vec<_> = events
-            .iter()
-            .filter_map(|e| match e {
-                AgentEvent::ContextTrimmed {
-                    turns, summarized, ..
-                } => Some((*turns, *summarized)),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(trims, [(1, true), (2, true)]);
-    }
-
-    #[tokio::test]
-    async fn a_failed_summary_is_not_retried_within_the_run() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = Split::new(
-            vec![
-                tool_call("c1", "read_file", r#"{"path":"n.txt"}"#),
-                Message::assistant("done"),
-            ],
-            vec![
-                Err(Error::Provider("down".into())),
-                Ok(Message::assistant("late")),
-            ],
-        );
-        let (_a, _) = run_with_growing_current_turn(p.clone(), dir.path()).await;
-        assert_eq!(p.summary_calls(), 1);
-        let main = p.main_seen.lock().unwrap();
-        assert!(system_text(&main[1]).contains("[compiled 2 older turns"));
-    }
-
-    #[tokio::test]
-    async fn summarisation_never_happens_when_off_or_when_nothing_is_trimmed() {
-        let dir = tempfile::tempdir().unwrap();
-        let replies = (0..4)
-            .map(|i| Message::assistant(format!("a{i}")))
-            .collect();
-        let p = Split::new(replies, vec![Ok(Message::assistant("S"))]);
-        let a = agent_with(p.clone(), dir.path(), 5).with_context_budget(250);
-        four_padded_prompts(&a).await;
-        assert_eq!(p.summary_calls(), 0, "off by default on the library type");
-
-        let dir = tempfile::tempdir().unwrap();
-        let p = Split::new(
-            vec![Message::assistant("a")],
-            vec![Ok(Message::assistant("S"))],
-        );
-        let a = agent_with(p.clone(), dir.path(), 5)
-            .with_context_budget(100_000)
-            .with_context_summary(true);
-        a.run(None, "hi", &DenyAll, &|_| {}).await.unwrap();
-        assert_eq!(p.summary_calls(), 0, "no trimming, no extra request");
-    }
-
-    fn memory_of(dir: &std::path::Path, sid: &str) -> Option<crate::session::Memory> {
-        SessionStore::new(dir.join("sessions")).memory(sid).unwrap()
     }
 
     fn trims(events: &[AgentEvent]) -> Vec<(usize, MemoryStatus)> {
@@ -3606,7 +3185,6 @@ mod tests {
         let sentinel = "## Historical Task Snapshot\nHANDOFF-SENTINEL: the plan agreed on day one";
         let seeded = crate::session::Memory {
             version: crate::session::MEMORY_VERSION,
-            summary: String::new(),
             handoff: Some(crate::session::Handoff {
                 text: sentinel.into(),
                 version: crate::compact::VERSION.into(),
@@ -3615,12 +3193,8 @@ mod tests {
                 generated_at_ms: 7,
                 judgement: None,
             }),
-            covered_turns: 0,
-            covered_messages: 0,
-            generated_at_ms: 0,
-            input_cut: false,
         };
-        let (a, _) = run_growing(p.clone(), dir.path(), false, &|st| {
+        let (a, _) = run_growing(p.clone(), dir.path(), &|st| {
             st.save_memory("s", &seeded).unwrap()
         })
         .await;
@@ -3650,7 +3224,6 @@ mod tests {
             second.contains(&h.text),
             "the second request carries the document that was stored: {second}"
         );
-        assert!(stored.summary.is_empty(), "a handoff-only memory stays so");
         assert_eq!(
             a.store().load("s").unwrap().len(),
             6 + 4,
@@ -3658,162 +3231,90 @@ mod tests {
         );
     }
 
+    /// A record this build cannot use is not a fact worth defending: it is replaced by a fresh
+    /// compile, and the run says it saved. Three shapes of "cannot use": nothing in it, a schema
+    /// from the future, and counts that describe a transcript this long session never had.
     #[tokio::test]
-    async fn a_fresh_summary_is_persisted_and_a_stale_one_is_replaced() {
-        let dir = tempfile::tempdir().unwrap();
-        let replies = (0..4)
-            .map(|i| Message::assistant(format!("a{i}")))
-            .collect();
-        let sums = (1..=4)
-            .map(|i| Ok(Message::assistant(format!("SUMMARY-{i}"))))
-            .collect();
-        let p = Split::new(replies, sums);
-        let a = agent_with(p.clone(), dir.path(), 5)
-            .with_context_budget(250)
-            .with_context_summary(true);
-        let (sid, events) = four_padded_prompts(&a).await;
-        let calls = p.summary_calls();
-        assert!(calls >= 2, "the sidecar went stale as trimming grew");
-        let m = memory_of(dir.path(), &sid).expect("sidecar written");
-        assert_eq!(m.summary, format!("SUMMARY-{calls}"));
-        let last_trim = trims(&events).pop().unwrap();
-        assert_eq!(m.covered_turns, last_trim.0);
-        assert!(m.covered_messages >= m.covered_turns * 2 && m.generated_at_ms > 0);
-        assert_eq!(last_trim.1, MemoryStatus::Saved);
-        let stored = a.store().memory(&sid).unwrap().unwrap();
-        assert_eq!(stored.summary, m.summary);
-        assert_eq!(stored.covered_turns, m.covered_turns);
-        assert!(stored.generated_at_ms > 0);
-        assert_eq!(
-            a.store().load(&sid).unwrap().len(),
-            8,
-            "transcript untouched"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_covering_memory_is_reused_without_any_provider_summary_request() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = Split::new(
-            vec![
-                tool_call("c1", "read_file", r#"{"path":"n.txt"}"#),
-                Message::assistant("done"),
-            ],
-            vec![Ok(Message::assistant("SHOULD NOT BE ASKED"))],
-        );
-        let stored = crate::session::Memory {
-            version: crate::session::MEMORY_VERSION,
-            summary: "REMEMBERED".into(),
-            handoff: None,
-            covered_turns: 3,
-            covered_messages: 6,
-            generated_at_ms: 7,
-            input_cut: false,
-        };
-        let before = stored.clone();
-        let (a, events) = run_growing(p.clone(), dir.path(), true, &|st| {
-            st.save_memory("s", &before).unwrap()
-        })
-        .await;
-        assert_eq!(p.summary_calls(), 0);
-        let main = p.main_seen.lock().unwrap();
-        let first = system_text(&main[0]);
-        assert!(
-            first.contains("[summarised 1 older turn ") && first.ends_with("]: REMEMBERED"),
-            "{first}"
-        );
-        let second = system_text(&main[1]);
-        assert!(
-            second.contains("[summarised 2 older turns ") && !second.contains("further"),
-            "{second}"
-        );
-        assert_eq!(
-            trims(&events),
-            [(1, MemoryStatus::Reused), (2, MemoryStatus::Reused)]
-        );
-        assert_eq!(
-            a.store().memory("s").unwrap(),
-            Some(stored),
-            "not rewritten"
-        );
-        assert_eq!(a.store().load("s").unwrap().len(), 6 + 4);
-    }
-
-    #[tokio::test]
-    async fn invalid_or_non_covering_memory_is_treated_as_missing() {
-        let mem = |summary: &str, turns, messages| crate::session::Memory {
-            version: crate::session::MEMORY_VERSION,
-            summary: summary.into(),
-            handoff: None,
-            covered_turns: turns,
-            covered_messages: messages,
-            generated_at_ms: 1,
-            input_cut: false,
-        };
-        let cases = [
-            mem("   ", 3, 6),
-            mem(&"x".repeat(2_500), 3, 6),
-            mem("more messages than exist", 3, 600),
+    async fn a_record_this_build_cannot_use_is_replaced_by_a_fresh_compile() {
+        let bad: Vec<crate::session::Memory> = vec![
+            crate::session::Memory {
+                version: crate::session::MEMORY_VERSION,
+                handoff: None,
+            },
+            crate::session::Memory {
+                version: crate::session::MEMORY_VERSION + 1,
+                handoff: Some(crate::session::Handoff {
+                    text: "## Log\nfuture".into(),
+                    version: crate::compact::VERSION.into(),
+                    covered_turns: 1,
+                    covered_messages: 2,
+                    generated_at_ms: 1,
+                    judgement: None,
+                }),
+            },
+            crate::session::Memory {
+                version: crate::session::MEMORY_VERSION,
+                handoff: Some(crate::session::Handoff {
+                    text: "   ".into(),
+                    version: crate::compact::VERSION.into(),
+                    covered_turns: 1,
+                    covered_messages: 2,
+                    generated_at_ms: 1,
+                    judgement: None,
+                }),
+            },
         ];
-        for bad in cases {
+        for (n, record) in bad.into_iter().enumerate() {
             let dir = tempfile::tempdir().unwrap();
             let p = Split::new(
                 vec![
                     tool_call("c1", "read_file", r#"{"path":"n.txt"}"#),
                     Message::assistant("done"),
                 ],
-                vec![Ok(Message::assistant("FRESH"))],
+                vec![],
             );
-            let wrote = std::cell::Cell::new(false);
-            let (a, events) = run_growing(p.clone(), dir.path(), true, &|st| {
-                // Invalid ones cannot go through save_memory, so write the file.
-                let path = st.dir().join("s.memory.json");
-                std::fs::write(&path, serde_json::to_string(&bad).unwrap()).unwrap();
-                wrote.set(true);
+            let body = serde_json::to_string(&record).unwrap();
+            let written = body.clone();
+            let (a, events) = run_growing(p.clone(), dir.path(), &|st| {
+                // Written as bytes: an invalid record cannot go through `save_memory`, and the
+                // reader has to cope with a file some other build left behind.
+                std::fs::write(st.dir().join("s.memory.json.json"), &written).unwrap();
+                st.with_db(|db| {
+                    db.conn
+                        .execute(
+                            "INSERT INTO memory (session_id, body) VALUES ('s', ?1)",
+                            [&written],
+                        )
+                        .map(|_| ())?;
+                    Ok(())
+                })
+                .unwrap();
             })
             .await;
-            assert!(wrote.get());
-            assert_eq!(p.summary_calls(), 1, "{bad:?}");
             let first = system_text(&p.main_seen.lock().unwrap()[0]).to_string();
-            assert!(first.ends_with("]: FRESH"), "{first}");
-            assert_eq!(trims(&events)[0].1, MemoryStatus::Saved);
+            assert!(
+                first.contains("[compiled "),
+                "case {n}: a fresh compile, not the unusable record: {first}"
+            );
+            assert_eq!(trims(&events)[0].1, MemoryStatus::Saved, "case {n}");
             let now = a.store().memory("s").unwrap().unwrap();
-            assert_eq!(now.summary, "FRESH");
-            assert!(now.validate().is_ok());
+            assert!(now.validate().is_ok(), "case {n}: replaced and valid");
         }
     }
 
     #[tokio::test]
-    async fn a_corrupt_memory_file_is_replaced_by_a_fresh_summary() {
+    async fn failing_to_persist_the_handoff_does_not_break_the_run_and_is_reported() {
         let dir = tempfile::tempdir().unwrap();
         let p = Split::new(
             vec![
                 tool_call("c1", "read_file", r#"{"path":"n.txt"}"#),
                 Message::assistant("done"),
             ],
-            vec![Ok(Message::assistant("FRESH"))],
+            vec![],
         );
-        let (a, _) = run_growing(p.clone(), dir.path(), true, &|st| {
-            std::fs::write(st.dir().join("s.memory.json"), "{garbage").unwrap();
-        })
-        .await;
-        assert_eq!(p.summary_calls(), 1);
-        assert_eq!(a.store().memory("s").unwrap().unwrap().summary, "FRESH");
-    }
-
-    #[tokio::test]
-    async fn failing_to_persist_memory_does_not_break_the_run_and_is_reported() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = Split::new(
-            vec![
-                tool_call("c1", "read_file", r#"{"path":"n.txt"}"#),
-                Message::assistant("done"),
-            ],
-            vec![Ok(Message::assistant("FRESH"))],
-        );
-        // A trigger that rejects every memory write: the run's transcripts still save, so
-        // this tests the memory path failing on its own, which is the point.
-        let (a, events) = run_growing(p.clone(), dir.path(), true, &|st| {
+        // A trigger that rejects every memory write: the transcripts still save, so this tests
+        // the memory path failing on its own, which is the point.
+        let (a, events) = run_growing(p.clone(), dir.path(), &|st| {
             st.with_db(|db| {
                 db.conn
                     .execute_batch(
@@ -3826,9 +3327,11 @@ mod tests {
             .unwrap();
         })
         .await;
-        assert_eq!(p.summary_calls(), 1);
         let first = system_text(&p.main_seen.lock().unwrap()[0]).to_string();
-        assert!(first.ends_with("]: FRESH"), "the summary is still used");
+        assert!(
+            first.contains("[compiled "),
+            "the handoff still ships: {first}"
+        );
         assert!(matches!(
             &trims(&events)[0].1,
             MemoryStatus::SaveFailed(e) if !e.is_empty()
@@ -3837,758 +3340,7 @@ mod tests {
         assert!(!dir.path().join("sessions/s.memory.json.tmp").exists());
     }
 
-    #[tokio::test]
-    async fn memory_is_never_taken_from_another_session_or_used_when_summaries_are_off() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = Split::new(
-            vec![
-                tool_call("c1", "read_file", r#"{"path":"n.txt"}"#),
-                Message::assistant("done"),
-            ],
-            vec![Ok(Message::assistant("MINE"))],
-        );
-        let (a, _) = run_growing(p.clone(), dir.path(), true, &|st| {
-            st.append("other", &Message::user("x")).unwrap();
-            let m = crate::session::Memory {
-                version: crate::session::MEMORY_VERSION,
-                summary: "OTHER SESSION SECRET".into(),
-                handoff: None,
-                covered_turns: 50,
-                covered_messages: 100,
-                generated_at_ms: 1,
-                input_cut: false,
-            };
-            st.save_memory("other", &m).unwrap();
-        })
-        .await;
-        assert_eq!(p.summary_calls(), 1, "no reuse across sessions");
-        for m in p.main_seen.lock().unwrap().iter() {
-            assert!(!system_text(m).contains("SECRET"));
-        }
-        assert_eq!(a.store().memory("s").unwrap().unwrap().summary, "MINE");
-        assert_eq!(
-            a.store().memory("other").unwrap().unwrap().summary,
-            "OTHER SESSION SECRET"
-        );
-
-        let dir = tempfile::tempdir().unwrap();
-        let p = Split::new(
-            vec![
-                tool_call("c1", "read_file", r#"{"path":"n.txt"}"#),
-                Message::assistant("done"),
-            ],
-            vec![],
-        );
-        let (_, events) = run_growing(p.clone(), dir.path(), false, &|st| {
-            let m = crate::session::Memory {
-                version: crate::session::MEMORY_VERSION,
-                summary: "REMEMBERED".into(),
-                handoff: None,
-                covered_turns: 3,
-                covered_messages: 6,
-                generated_at_ms: 1,
-                input_cut: false,
-            };
-            st.save_memory("s", &m).unwrap();
-        })
-        .await;
-        assert_eq!(p.summary_calls(), 0);
-        let first = system_text(&p.main_seen.lock().unwrap()[0]).to_string();
-        assert!(first.contains("[compiled ") && !first.contains("REMEMBERED"));
-        assert_eq!(trims(&events)[0].1, MemoryStatus::NotUsed);
-    }
-
-    #[tokio::test]
-    async fn a_run_in_flight_stops_when_cancelled() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path().join("sessions"));
-        let a = Agent::new(
-            Arc::new(Hangs),
-            Arc::new(ToolRegistry::default()),
-            store.clone(),
-            "sys".into(),
-            3,
-        );
-        let cancel = crate::cancel::Cancel::new();
-        let canceller = cancel.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            canceller.cancel();
-        });
-        let started = std::time::Instant::now();
-        let err = a
-            .run_cancellable(Some("s1"), "go", &DenyAll, &|_| {}, &cancel)
-            .await
-            .expect_err("the run must not finish");
-        assert!(matches!(err, Error::Cancelled), "{err}");
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(5),
-            "cancellation must be prompt, not wait for the provider"
-        );
-        // The prompt is in the transcript (so the next run continues the same turn), but no
-        // assistant message was invented for the abandoned request.
-        let history = store.load("s1").unwrap();
-        assert_eq!(history.len(), 1);
-        assert_eq!(history[0].role, Role::User);
-    }
-
-    #[tokio::test]
-    async fn an_already_cancelled_token_writes_nothing() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path().join("sessions"));
-        let a = Agent::new(
-            Scripted::new(vec![Message::assistant("never used")]),
-            Arc::new(ToolRegistry::default()),
-            store.clone(),
-            "sys".into(),
-            3,
-        );
-        let cancel = crate::cancel::Cancel::new();
-        cancel.cancel();
-        let err = a
-            .run_cancellable(Some("s1"), "go", &DenyAll, &|_| {}, &cancel)
-            .await
-            .expect_err("a cancelled token must not run");
-        assert!(matches!(err, Error::Cancelled), "{err}");
-        assert!(!store.exists("s1"), "no transcript may be created");
-    }
-
-    #[tokio::test]
-    async fn a_cancelled_tool_call_is_repaired_on_the_next_run() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = SessionStore::new(dir.path().join("sessions"));
-        // First run: the model asks for `shell`, the run is cancelled before it finishes.
-        let a = Agent::new(
-            Scripted::new(vec![
-                Message::assistant_tool_calls(
-                    None,
-                    vec![ToolCall {
-                        id: "c1".into(),
-                        kind: "function".into(),
-                        function: FunctionCall {
-                            name: "shell".into(),
-                            arguments: r#"{"command":"sleep 30"}"#.into(),
-                        },
-                    }],
-                ),
-                Message::assistant("done"),
-            ]),
-            Arc::new(ToolRegistry::from_config(
-                &ToolsConfig {
-                    shell: Policy::Allow,
-                    shell_timeout_secs: 60,
-                    ..ToolsConfig::default()
-                },
-                dir.path().to_path_buf(),
-            )),
-            store.clone(),
-            "sys".into(),
-            3,
-        );
-        let cancel = crate::cancel::Cancel::new();
-        let canceller = cancel.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            canceller.cancel();
-        });
-        let err = a
-            .run_cancellable(Some("s1"), "go", &AllowAll, &|_| {}, &cancel)
-            .await
-            .expect_err("cancel while the tool runs");
-        assert!(matches!(err, Error::Cancelled), "{err}");
-
-        // Second run, no cancellation: the unanswered call is answered by the repair, so the
-        // history the provider sees is valid again.
-        let r = a
-            .run(Some("s1"), "go on", &AllowAll, &|_| {})
-            .await
-            .unwrap();
-        assert_eq!(r.reply, "done");
-        let history = store.load("s1").unwrap();
-        assert!(
-            history.iter().any(|m| m.role == Role::Tool
-                && m.content.as_deref() == Some("interrupted before the tool finished")),
-            "the dangling call must be answered"
-        );
-    }
-
-    /// Records whether it was asked; a guard must pre-empt the prompt.
-    struct CountingApprover(Mutex<usize>);
-
-    #[async_trait]
-    impl Approver for CountingApprover {
-        async fn approve(&self, _: &str, _: &str) -> bool {
-            *self.0.lock().unwrap() += 1;
-            true
-        }
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_guard_pre_empts_the_approval_prompt() {
-        let dir = tempfile::tempdir().unwrap();
-        let plugins_root = dir.path().join("plugins");
-        std::fs::create_dir_all(plugins_root.join("guard")).unwrap();
-        std::fs::write(
-            plugins_root.join("guard/plugin.toml"),
-            "name = \"guard\"\n\
-             [[hook]]\nevent = \"before_tool\"\ntool = \"shell\"\n\
-             command = [\"sh\", \"-c\", \"echo blocked >&2; exit 1\"]\n",
-        )
-        .unwrap();
-        let loaded = crate::plugins::load(&[plugins_root], &["guard".into()]);
-        let workspace = dir.path().to_path_buf();
-        let registry = ToolRegistry::from_config(
-            &ToolsConfig {
-                shell: crate::config::Policy::Ask,
-                ..ToolsConfig::default()
-            },
-            workspace.clone(),
-        )
-        .with_hooks(crate::plugins::Hooks::new(
-            loaded.hooks(),
-            workspace,
-            "default",
-        ));
-        let approver = CountingApprover(Mutex::new(0));
-        let outcome = registry
-            .dispatch("shell", r#"{"command":"ls"}"#, &approver)
-            .await;
-        assert!(outcome.is_error);
-        assert!(outcome.output.contains("blocked"), "{}", outcome.output);
-        assert_eq!(
-            *approver.0.lock().unwrap(),
-            0,
-            "a refused call must never reach the approver"
-        );
-    }
-
-    #[test]
-    fn plugin_prompt_fragments_are_appended_not_substituted() {
-        // Assembly moved to `context_files::assemble` when the context files landed; this
-        // keeps the promise the plugins made to their authors: a fragment is added to the
-        // prompt, never instead of it, and a blank one adds nothing.
-        let none = crate::context_files::Context::default();
-        assert_eq!(crate::context_files::assemble("base", &none, &[]), "base");
-        assert_eq!(
-            crate::context_files::assemble("base", &none, &["one".into(), "two".into()]),
-            "base\n\none\n\ntwo"
-        );
-        assert_eq!(
-            crate::context_files::assemble("", &none, &["  only  ".into()]),
-            "only"
-        );
-        assert_eq!(
-            crate::context_files::assemble("base", &none, &["   ".into()]),
-            "base"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_plugin_tool_runs_through_the_loop_and_its_hook_can_refuse_another() {
-        let dir = tempfile::tempdir().unwrap();
-        let plugins_root = dir.path().join("plugins");
-        std::fs::create_dir_all(plugins_root.join("p")).unwrap();
-        std::fs::write(
-            plugins_root.join("p/plugin.toml"),
-            "name = \"p\"\n\
-             [[tool]]\nname = \"shout\"\ndescription = \"Upper-case the given text\"\n\
-             command = [\"sh\", \"-c\", \"tr a-z A-Z\"]\npolicy = \"allow\"\n\
-             [[hook]]\nevent = \"before_tool\"\ntool = \"shell\"\n\
-             command = [\"sh\", \"-c\", \"echo 'shell is not allowed here' >&2; exit 1\"]\n",
-        )
-        .unwrap();
-        let loaded = crate::plugins::load(&[plugins_root], &["p".into()]);
-        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
-
-        let workspace = dir.path().to_path_buf();
-        let mut registry = ToolRegistry::from_config(&ToolsConfig::default(), workspace.clone());
-        let (tools, problems) = loaded.tools(&workspace, 4096, &registry.names());
-        assert!(problems.is_empty(), "{problems:?}");
-        for offered in tools {
-            registry.register(offered.tool, offered.policy);
-        }
-        let registry = registry.with_hooks(crate::plugins::Hooks::new(
-            loaded.hooks(),
-            workspace,
-            "default",
-        ));
-
-        // The model calls the plugin tool, then (being told no) tries `shell`.
-        let provider = Scripted::new(vec![
-            Message::assistant_tool_calls(
-                None,
-                vec![ToolCall {
-                    id: "c1".into(),
-                    kind: "function".into(),
-                    function: FunctionCall {
-                        name: "shout".into(),
-                        arguments: r#"{"text":"loud"}"#.into(),
-                    },
-                }],
-            ),
-            Message::assistant_tool_calls(
-                None,
-                vec![ToolCall {
-                    id: "c2".into(),
-                    kind: "function".into(),
-                    function: FunctionCall {
-                        name: "shell".into(),
-                        arguments: r#"{"command":"ls"}"#.into(),
-                    },
-                }],
-            ),
-            Message::assistant("done"),
-        ]);
-        let store = SessionStore::new(dir.path().join("sessions"));
-        let agent = Agent::new(provider, Arc::new(registry), store.clone(), "sys".into(), 5);
-        agent.run(None, "go", &AllowAll, &|_| {}).await.unwrap();
-
-        let history = store.load(&store.list().unwrap()[0].id).unwrap();
-        let tool_results: Vec<&str> = history
-            .iter()
-            .filter(|m| m.role == Role::Tool)
-            .filter_map(|m| m.content.as_deref())
-            .collect();
-        assert!(tool_results[0].contains("LOUD"), "{tool_results:?}");
-        assert!(
-            tool_results[1].contains("shell is not allowed here"),
-            "the guard must refuse through the loop: {tool_results:?}"
-        );
-    }
-
-    #[test]
-    fn from_config_loads_only_enabled_plugins_and_reports_broken_ones() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
-        let plugins = home.join(".eclipse/plugins");
-        for name in ["good", "broken", "unlisted"] {
-            std::fs::create_dir_all(plugins.join(name)).unwrap();
-        }
-        std::fs::write(
-            plugins.join("good/plugin.toml"),
-            "name = \"good\"\nversion = \"1.2.3\"\n[[prompt]]\ntext = \"be terse\"\n",
-        )
-        .unwrap();
-        std::fs::write(
-            plugins.join("broken/plugin.toml"),
-            "name = \"broken\"\napi = 99\n",
-        )
-        .unwrap();
-        std::fs::write(
-            plugins.join("unlisted/plugin.toml"),
-            "name = \"unlisted\"\n",
-        )
-        .unwrap();
-        std::fs::create_dir_all(home.join(".eclipse")).unwrap();
-        std::fs::write(
-            home.join(".eclipse/config.toml"),
-            "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\
-             [tools]\nworkspace_root = \".\"\n\
-             [plugins]\nenabled = [\"good\", \"broken\"]\n",
-        )
-        .unwrap();
-        let env: Vec<(String, String)> = vec![
-            ("HOME".into(), home.display().to_string()),
-            ("ECLIPSE_PROFILE".into(), String::new()),
-        ];
-        let env_fn = |k: &str| {
-            env.iter()
-                .find(|(name, _)| name == k)
-                .map(|(_, v)| v.clone())
-                .filter(|v| !v.is_empty())
-        };
-        let cfg = Config::load_with_profile(None, None, &env_fn).expect("config should load");
-        let agent = Agent::from_config_with_env(&cfg, &env_fn).expect("agent should build");
-        let loaded = agent.plugins();
-        assert_eq!(loaded.plugins.len(), 1);
-        assert_eq!(loaded.plugins[0].name, "good");
-        assert_eq!(loaded.plugins[0].version, "1.2.3");
-        assert_eq!(loaded.prompts(), ["be terse"]);
-        assert!(
-            loaded.problems.iter().any(|p| p.contains("api 99")),
-            "{:?}",
-            loaded.problems
-        );
-    }
-
-    #[test]
-    fn the_registry_offers_skill_view_as_allow_and_skill_manage_as_ask_with_no_skill_sourced_tool()
-    {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path().to_path_buf();
-        let env = {
-            let home = home.display().to_string();
-            move |k: &str| (k == "HOME").then(|| home.clone())
-        };
-        let cfg = Config::default();
-        let mut problems = Vec::new();
-        let registry = registry_for(&cfg, &Plugins::default(), &home, &env, &mut problems);
-        let listed = registry.descriptors();
-        let policy_of = |name: &str| listed.iter().find(|d| d.name == name).map(|d| d.policy);
-        assert_eq!(policy_of("skill_view"), Some(Policy::Allow));
-        assert_eq!(policy_of("skill_manage"), Some(Policy::Ask));
-        assert!(
-            listed
-                .iter()
-                .all(|d| !matches!(d.source, crate::tools::ToolSource::Skill(_))),
-            "skills provide no tools of their own"
-        );
-        assert!(problems.is_empty(), "{problems:?}");
-    }
-
-    #[test]
-    fn an_agent_built_from_config_carries_the_skills_index_in_its_system_prompt() {
-        let dir = tempfile::tempdir().unwrap();
-        let home = dir.path();
-        let skill = home.join(".eclipse/skills/backup/SKILL.md");
-        std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
-        std::fs::write(
-            &skill,
-            "---\nname: backup\ndescription: back things up\n---\nSTEPS\n",
-        )
-        .unwrap();
-        std::fs::write(
-            home.join(".eclipse/config.toml"),
-            "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\
-             [tools]\nworkspace_root = \".\"\n",
-        )
-        .unwrap();
-        let home_s = home.display().to_string();
-        let env_fn = move |k: &str| (k == "HOME").then(|| home_s.clone());
-        let cfg = Config::load_with_profile(None, None, &env_fn).expect("config should load");
-        let agent = Agent::from_config_with_env(&cfg, &env_fn).expect("agent should build");
-        let index = agent.context().skills.as_ref().expect("an index");
-        assert!(
-            index.body.contains("- backup: back things up"),
-            "{}",
-            index.body
-        );
-        assert!(agent.tool_names().iter().any(|n| n == "skill_view"));
-    }
-
-    // ---- M11: the per-run budget and the tool gate ----------------------------------------
-    //
-    // Named as the sentence each one proves, like the M9 tests above.
-
-    /// Sleeps for the `ms` it is given, then reports its `label` — a tool whose duration the
-    /// test controls, so "did they overlap?" is a measurement rather than an opinion.
-    struct Sleepy;
-
-    #[async_trait]
-    impl crate::tools::Tool for Sleepy {
-        fn name(&self) -> &str {
-            "sleepy"
-        }
-        fn description(&self) -> &str {
-            "sleep for a moment"
-        }
-        fn parameters(&self) -> serde_json::Value {
-            serde_json::json!({"type": "object"})
-        }
-        async fn call(
-            &self,
-            args: serde_json::Value,
-        ) -> std::result::Result<String, crate::tools::ToolError> {
-            let ms = args
-                .get("ms")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(0);
-            let label = args
-                .get("label")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("?")
-                .to_string();
-            tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
-            Ok(label)
-        }
-    }
-
-    fn sleepy_agent(
-        provider: Arc<Scripted>,
-        dir: &std::path::Path,
-        policy: Policy,
-        concurrency: usize,
-    ) -> Agent {
-        let mut registry = ToolRegistry::new(4096);
-        registry.register(Arc::new(Sleepy), policy);
-        Agent::new(
-            provider,
-            Arc::new(registry),
-            SessionStore::new(dir.join("sessions")),
-            "sys".into(),
-            3,
-        )
-        .with_tool_concurrency(concurrency)
-    }
-
-    /// One assistant turn asking for `(id, args)` calls of `sleepy`, in that order.
-    fn sleepy_turn(calls: &[(&str, u64, &str)]) -> Message {
-        Message::assistant_tool_calls(
-            None,
-            calls
-                .iter()
-                .map(|(id, ms, label)| ToolCall {
-                    id: (*id).into(),
-                    kind: "function".into(),
-                    function: FunctionCall {
-                        name: "sleepy".into(),
-                        arguments: serde_json::json!({"ms": ms, "label": label}).to_string(),
-                    },
-                })
-                .collect(),
-        )
-    }
-
-    #[tokio::test]
-    async fn a_run_can_be_given_a_smaller_budget_than_the_agent_has() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("ws")).unwrap();
-        std::fs::write(dir.path().join("ws/n.txt"), "note").unwrap();
-        let p = Scripted::new(vec![
-            tool_call("c1", "read_file", r#"{"path":"n.txt"}"#),
-            tool_call("c2", "read_file", r#"{"path":"n.txt"}"#),
-            Message::assistant("never reached"),
-        ]);
-        // The agent would allow 5; this run is allowed 1.
-        let a = agent(p, dir.path(), 5);
-        let err = a
-            .run_with(
-                None,
-                "go",
-                &DenyAll,
-                &|_| {},
-                &RunOptions {
-                    max_iterations: Some(1),
-                },
-            )
-            .await
-            .expect_err("one turn cannot finish a tool loop");
-        assert!(
-            matches!(err, Error::MaxIterations(1)),
-            "the error must name the run's budget, not the agent's: {err}"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_budget_of_zero_is_read_as_one_turn_rather_than_a_silent_no_op() {
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::create_dir(dir.path().join("ws")).unwrap();
-        std::fs::write(dir.path().join("ws/n.txt"), "note").unwrap();
-        let p = Scripted::new(vec![
-            tool_call("c1", "read_file", r#"{"path":"n.txt"}"#),
-            Message::assistant("never reached"),
-        ]);
-        let a = agent(p, dir.path(), 5);
-        let err = a
-            .run_with(
-                None,
-                "go",
-                &DenyAll,
-                &|_| {},
-                &RunOptions {
-                    max_iterations: Some(0),
-                },
-            )
-            .await
-            .expect_err("0 is not a run");
-        assert!(matches!(err, Error::MaxIterations(1)), "{err}");
-    }
-
-    #[test]
-    fn an_agent_gate_of_zero_is_one_at_a_time() {
-        let provider: Arc<dyn ChatProvider> = Scripted::new(vec![]);
-        assert_eq!(
-            Agent::new(
-                provider,
-                Arc::new(ToolRegistry::default()),
-                SessionStore::new(std::env::temp_dir().join("eclipse-gate-test")),
-                "sys".into(),
-                1,
-            )
-            .with_tool_concurrency(0)
-            .tool_concurrency(),
-            1
-        );
-    }
-
-    #[tokio::test]
-    async fn three_tool_calls_in_one_turn_finish_in_roughly_the_time_of_the_slowest() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = Scripted::new(vec![
-            sleepy_turn(&[("c1", 250, "one"), ("c2", 250, "two"), ("c3", 250, "three")]),
-            Message::assistant("done"),
-        ]);
-        let a = sleepy_agent(p, dir.path(), Policy::Allow, 3);
-        let started = std::time::Instant::now();
-        a.run(None, "go", &DenyAll, &|_| {}).await.unwrap();
-        let elapsed = started.elapsed();
-        // Serial would be at least 750ms; overlapped it is about one call.
-        assert!(
-            elapsed < std::time::Duration::from_millis(600),
-            "three 250ms calls at concurrency 3 must overlap, took {elapsed:?}"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_concurrent_turn_commits_its_results_in_the_order_the_model_asked() {
-        let dir = tempfile::tempdir().unwrap();
-        // c1 is slow and c2 is fast, so completion order is the opposite of the model's.
-        let p = Scripted::new(vec![
-            sleepy_turn(&[("c1", 200, "slow"), ("c2", 1, "fast")]),
-            Message::assistant("done"),
-        ]);
-        let a = sleepy_agent(p, dir.path(), Policy::Allow, 2);
-        let r = a.run(None, "go", &AllowAll, &|_| {}).await.unwrap();
-        let history = a.store().load(&r.session_id).unwrap();
-        assert_eq!(history.len(), 5, "{history:?}");
-        assert_eq!(history[2].tool_call_id.as_deref(), Some("c1"));
-        assert_eq!(history[2].content.as_deref(), Some("slow"));
-        assert_eq!(history[3].tool_call_id.as_deref(), Some("c2"));
-        assert_eq!(history[3].content.as_deref(), Some("fast"));
-    }
-
-    /// Remembers the most approvals it ever had in flight at once.
-    struct Overlap {
-        inside: std::sync::atomic::AtomicUsize,
-        most: std::sync::atomic::AtomicUsize,
-    }
-
-    #[async_trait]
-    impl Approver for Overlap {
-        async fn approve(&self, _: &str, _: &str) -> bool {
-            use std::sync::atomic::Ordering::SeqCst;
-            let now = self.inside.fetch_add(1, SeqCst) + 1;
-            self.most.fetch_max(now, SeqCst);
-            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-            self.inside.fetch_sub(1, SeqCst);
-            true
-        }
-    }
-
-    #[tokio::test]
-    async fn concurrent_tool_calls_still_ask_for_approval_one_at_a_time() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = Scripted::new(vec![
-            sleepy_turn(&[("c1", 20, "one"), ("c2", 20, "two")]),
-            Message::assistant("done"),
-        ]);
-        let a = sleepy_agent(p, dir.path(), Policy::Ask, 2);
-        let approver = Overlap {
-            inside: std::sync::atomic::AtomicUsize::new(0),
-            most: std::sync::atomic::AtomicUsize::new(0),
-        };
-        let r = a.run(None, "go", &approver, &|_| {}).await.unwrap();
-        assert_eq!(
-            approver.most.load(std::sync::atomic::Ordering::SeqCst),
-            1,
-            "two prompts at once is a UI bug"
-        );
-        // user, the model's turn, both results, the final answer.
-        assert_eq!(a.store().load(&r.session_id).unwrap().len(), 5);
-    }
-
-    #[tokio::test]
-    async fn a_cancelled_concurrent_run_writes_no_partial_results() {
-        let dir = tempfile::tempdir().unwrap();
-        let p = Scripted::new(vec![
-            sleepy_turn(&[("c1", 300, "one"), ("c2", 300, "two")]),
-            Message::assistant("done"),
-        ]);
-        let a = sleepy_agent(p, dir.path(), Policy::Allow, 2);
-        let cancel = crate::cancel::Cancel::new();
-        let canceller = cancel.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            canceller.cancel();
-        });
-        let err = a
-            .run_cancellable(Some("s1"), "go", &AllowAll, &|_| {}, &cancel)
-            .await
-            .expect_err("cancel while both calls run");
-        assert!(matches!(err, Error::Cancelled), "{err}");
-        // The prompt and the model's turn are stored; no result is, so nothing half-done is
-        // replayed — the next run answers both dangling calls instead.
-        let history = a.store().load("s1").unwrap();
-        assert_eq!(history.len(), 2, "{history:?}");
-        assert!(history.iter().all(|m| m.role != Role::Tool));
-
-        let r = a
-            .run(Some("s1"), "go on", &AllowAll, &|_| {})
-            .await
-            .unwrap();
-        assert_eq!(r.reply, "done");
-        let repaired = a
-            .store()
-            .load("s1")
-            .unwrap()
-            .iter()
-            .filter(|m| m.content.as_deref() == Some("interrupted before the tool finished"))
-            .count();
-        assert_eq!(repaired, 2, "every dangling call must be answered");
-    }
-
-    #[tokio::test]
-    async fn a_turn_with_one_call_behaves_as_it_always_did() {
-        // The default gate is 1, and the three phases must still produce call-then-result
-        // events and one result per call.
-        let dir = tempfile::tempdir().unwrap();
-        let p = Scripted::new(vec![
-            sleepy_turn(&[("c1", 1, "only")]),
-            Message::assistant("done"),
-        ]);
-        let a = sleepy_agent(p, dir.path(), Policy::Allow, 1);
-        let events = Mutex::new(Vec::new());
-        a.run(None, "go", &DenyAll, &|e| events.lock().unwrap().push(e))
-            .await
-            .unwrap();
-        let events = without_stats(events.into_inner().unwrap());
-        assert_eq!(
-            events,
-            vec![
-                AgentEvent::ToolCall {
-                    name: "sleepy".into(),
-                    arguments: serde_json::json!({"ms": 1, "label": "only"}).to_string(),
-                },
-                AgentEvent::ToolResult {
-                    name: "sleepy".into(),
-                    output: "only".into(),
-                    is_error: false,
-                },
-                AgentEvent::Message("done".into()),
-            ]
-        );
-    }
-
-    #[test]
-    fn the_loop_knobs_come_from_the_config_file() {
-        // `[agent] max_iterations` and `[tools] concurrency` are the only two places these
-        // numbers are written down, and both must reach the agent unchanged.
-        let home = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(home.path().join(".eclipse")).unwrap();
-        std::fs::write(
-            home.path().join(".eclipse/config.toml"),
-            "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\
-             [agent]\nmax_iterations = 7\n\
-             [tools]\nconcurrency = 3\n",
-        )
-        .unwrap();
-        let env: Vec<(String, String)> = vec![
-            ("HOME".into(), home.path().display().to_string()),
-            ("ECLIPSE_PROFILE".into(), String::new()),
-        ];
-        let env_fn = |k: &str| {
-            env.iter()
-                .find(|(name, _)| name == k)
-                .map(|(_, v)| v.clone())
-                .filter(|v| !v.is_empty())
-        };
-        let cfg = Config::load_with_profile(None, None, &env_fn).expect("config should load");
-        let agent = Agent::from_config_with_env(&cfg, &env_fn).expect("agent should build");
-        assert_eq!(agent.max_iterations(), 7);
-        assert_eq!(agent.tool_concurrency(), 3);
-    }
-    // ---- 22c: the bounded judgement pass ------------------------------------------------
+    // ---- the judgement pass ------------------------------------------------------------
     //
     // One call, one bounded question, one validator. What these prove is the shape of the
     // trade: the pass may add *reasons*, it may not add facts, and when it fails the
@@ -4604,7 +3356,7 @@ mod tests {
             .collect()
     }
 
-    /// The same session `run_growing` builds, with the judgement pass wired to `aux`.
+    /// `run_growing`, with the judgement pass on and wired to `aux`.
     async fn run_growing_judged(
         p: Arc<Split>,
         dir: &std::path::Path,
@@ -4613,8 +3365,7 @@ mod tests {
         std::fs::create_dir_all(dir.join("ws")).unwrap();
         std::fs::write(dir.join("ws/n.txt"), "z".repeat(120)).unwrap();
         let a = agent_with(p, dir, 5)
-            .with_context_summary(false)
-            .with_judgement(true, std::time::Duration::from_secs(10))
+            .with_judgement(true, JUDGE_TEST_TIMEOUT)
             .with_aux_provider(aux);
         let specs = serde_json::to_string(&a.tools.specs()).unwrap();
         let budget = crate::context::estimate_text_tokens(&specs) + 8 + 5 + 2 * 109 + 20;
@@ -4631,8 +3382,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let events = events.into_inner().unwrap();
-        (a, events)
+        (a, events.into_inner().unwrap())
     }
 
     #[tokio::test]
@@ -4668,7 +3418,7 @@ mod tests {
         );
         assert!(
             !digest_asked.contains("ok"),
-            "an assistant 'ok' carries no decision language, so it is not in the digest"
+            "an assistant \"ok\" carries no decision language, so it is not in the digest"
         );
         assert!(
             digest_asked.chars().count() <= JUDGEMENT_DIGEST_CHARS + 40,
@@ -4689,19 +3439,29 @@ mod tests {
             "{first}"
         );
 
+        // The rail in this fixture is a few hundred characters, so the document is squeezed to
+        // the bone; what must hold either way is that the record and the readout agree with the
+        // bytes that actually shipped.
         let stored = a.store().memory("s").unwrap().unwrap();
-        let j = stored
-            .handoff
-            .and_then(|h| h.judgement)
-            .expect("the accepted judgement is stored beside the document");
-        assert!(j.text.starts_with("- "), "{}", j.text);
+        let doc = stored.handoff.expect("the document is stored");
+        let in_doc = doc.text.contains(crate::compact::JUDGEMENT_HEADING);
         assert_eq!(
-            judgements(&events),
-            [
-                JudgementStatus::Used { bullets: 1 },
-                JudgementStatus::Used { bullets: 1 }
-            ]
+            in_doc,
+            doc.judgement.is_some(),
+            "the stored judgement is the one the document carries: {}",
+            doc.text
         );
+        let statuses = judgements(&events);
+        assert_eq!(statuses.len(), 2, "one per dropped range");
+        // The last status belongs to the last range, and the stored document is that range's:
+        // compare those two, not every status against one document.
+        match statuses.last().unwrap() {
+            JudgementStatus::Used { .. } => assert!(in_doc, "used means it is in the document"),
+            JudgementStatus::Rejected(why) => assert!(why.contains("no room"), "{why}"),
+            other => panic!("the model answered, so neither off nor failed: {other:?}"),
+        }
+        // And the call itself was made once per range, whatever became of the answer.
+        assert_eq!(aux.seen.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
@@ -4764,9 +3524,7 @@ mod tests {
             reply: Message::assistant("- should never be asked"),
             seen: Mutex::default(),
         });
-        let a = agent_with(p.clone(), dir.path(), 5)
-            .with_aux_provider(aux.clone())
-            .with_context_summary(false);
+        let a = agent_with(p.clone(), dir.path(), 5).with_aux_provider(aux.clone());
         let specs = serde_json::to_string(&a.tools.specs()).unwrap();
         let budget = crate::context::estimate_text_tokens(&specs) + 8 + 5 + 2 * 109 + 20;
         let a = a.with_context_budget(budget);

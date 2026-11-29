@@ -365,16 +365,16 @@ fn sessions_show_labels_memory_and_delete_and_prune_remove_it() {
     let home = tempfile::tempdir().unwrap();
     let dir = seed_session(home.path(), "abc");
     seed_session(home.path(), "keep");
-    let memory = r#"{"summary":"user reads a.txt\u001b[2J","covered_turns":2,"covered_messages":4,"generated_at_ms":1709210099000}"#;
+    let memory = r###"{"version":3,"handoff":{"text":"## Session Log\n[#0] user reads a.txt\u001b[2J","version":"2.0.0","covered_turns":2,"covered_messages":4,"generated_at_ms":1709210099000}}"###;
     std::fs::write(dir.join("abc.memory.json"), memory).unwrap();
-    // Written before the store first opens, so it is part of the import: an empty summary is
-    // stored but must never be used.
-    std::fs::write(dir.join("keep.memory.json"), r#"{"summary":""}"#).unwrap();
+    // Written before the store first opens, so it is part of the import: a record with nothing
+    // in it is stored but must never be used.
+    std::fs::write(dir.join("keep.memory.json"), r#"{"version":3}"#).unwrap();
     let shown = stdout(&run(home.path(), &["sessions", "show", "abc"]));
     assert!(
         shown.contains("user: what is in a.txt?")
-            && shown.contains("memory (model-written and approximate, not the transcript;")
-            && shown.contains("first 2 turn(s), 4 message(s)")
+            && shown.contains("compiled handoff (deterministic compile;")
+            && shown.contains("2 turn(s), 4 message(s)")
             && shown.contains("user reads a.txt"),
         "{shown}"
     );
@@ -2858,7 +2858,7 @@ fn config_show_prints_the_aux_key_and_the_role_table() {
     let shown = stdout(&out);
     assert!(shown.contains("# aux: (not set)"), "{shown}");
     assert!(
-        shown.contains("#   summary \u{2192} local (no aux route set)"),
+        shown.contains("#   judgement \u{2192} local (no aux route set)"),
         "{shown}"
     );
     assert!(
@@ -2876,7 +2876,7 @@ fn config_show_prints_the_aux_key_and_the_role_table() {
     .unwrap();
     let shown = stdout(&eclipse_with(home.path(), &cfg, &[], &["config", "show"]));
     assert!(shown.contains("# aux: big"), "{shown}");
-    assert!(shown.contains("#   summary \u{2192} big\n"), "{shown}");
+    assert!(shown.contains("#   judgement \u{2192} big\n"), "{shown}");
     assert!(shown.contains("aux = \"big\""), "{shown}");
 
     std::fs::write(
@@ -2956,7 +2956,7 @@ fn slash_status_names_the_aux_route_only_when_one_is_set() {
     };
     let with = status(true);
     assert!(
-        with.contains("roles") && with.contains("summary \u{2192} big"),
+        with.contains("roles") && with.contains("judgement \u{2192} big"),
         "{with}"
     );
     let without = status(false);
@@ -2977,7 +2977,7 @@ fn config_show_and_slash_status_say_where_delegate_goes_when_it_has_a_route() {
     assert!(shown.contains("# delegate: big"), "{shown}");
     assert!(shown.contains("#   delegate \u{2192} big\n"), "{shown}");
     assert!(
-        shown.contains("#   summary \u{2192} local (no aux route set)"),
+        shown.contains("#   judgement \u{2192} local (no aux route set)"),
         "{shown}"
     );
 

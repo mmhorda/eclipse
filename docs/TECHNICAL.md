@@ -56,7 +56,7 @@ checked in CI), licence `Apache-2.0`.
 |--------|---------|
 | `config` | `Config` and its sections (`ProviderConfig`, `AgentConfig`, `ToolsConfig`, `SessionsConfig`, `WebConfig`), `Policy` (`deny`/`ask`/`allow`), `FetchHtml` (`text`/`raw`), XDG path resolution, env overrides, starter-file writer, redacted TOML output. |
 | `message` | OpenAI-compatible chat types: `Role`, `Message` (`content` optional, `tool_calls`, `tool_call_id`), `ToolCall`, `FunctionCall` (arguments kept as the model's raw JSON string). |
-| `runtime` | `Agent`: the model ⇄ tool loop, persistence as it goes, the in-process session mutex plus the cross-process `flock`, cancellation check points, events (`AgentEvent`), memory status (`MemoryStatus`), and the auxiliary-provider slot (`aux`, defaulting to the selected route's provider; `[provider] aux` fills it from a route by name) that the trimmed-turn summary goes through. |
+| `runtime` | `Agent`: the model ⇄ tool loop, persistence as it goes, the in-process session mutex plus the cross-process `flock`, cancellation check points, events (`AgentEvent`), memory status (`MemoryStatus`), and the auxiliary-provider slot (`aux`, defaulting to the selected route's provider; `[provider] aux` fills it from a route by name) that the judgement pass goes through. |
 | `hooks` | The in-process `LoopHook` surface (six points, action enums, `RequestPatch`, ordered `LoopHooks`) and, since M9b, what makes it reachable: the shipped-hook table (`SHIPPED`, `HookInfo`), `validate` for the `[hooks]` section, `from_config` / `from_config_reporting` (the one place a config becomes hooks), `describe` for `config show`, `Reporting` (where the once-per-run note goes) and the `RedactSecrets` hook. |
 | `redact` | The secret scanner `redact-secrets` calls: `redact(&str, allow) -> Redacted` over hand-written matchers, no regex engine. Pure and allocation-light; knows nothing about hooks or config. |
 | `cancel` | `Cancel`: a cloneable cancellation token (`AtomicBool` + `Notify`) with `cancel`, `is_cancelled` and an awaitable `cancelled`. |
@@ -68,7 +68,7 @@ checked in CI), licence `Apache-2.0`.
 | `update` | The install marker (`InstallMarker`, `<state>/install.json`), the update cache (`UpdateCache`, `<state>/update.json`) and `Check`, the once-per-period notice. |
 | `netguard` | SSRF classification: which hosts and IP addresses `fetch` may contact; DNS resolution with a timeout. |
 | `html` | Dependency-free approximate HTML → plain-text converter used by `fetch`. |
-| `context` | Token estimation, trimming plan, trim/summary notes, the summarisation request and its input caps. (Per-session, for trimmed turns — a different mechanism from the files below.) |
+| `context` | Token estimation, trimming plan, and the plain trim note. (Per-session, for trimmed turns — a different mechanism from the working files below.) |
 | `context_files` | The layered context: discovery of `AGENT.md` (workspace up to the repository root, never above `$HOME`), reading `USER.md` / `MEMORY.md`, per-file truncation and the total budget's drop order, and assembly into the labelled system prompt. Pure apart from reading. |
 | `memory` | `MEMORY.md` itself: `§`-separated entries, the character budget, an advisory `flock` and an atomic replace, and the `Outcome` a mutation reports. |
 | `tools_memory` | The `memory` tool over that file: `add` / `patch` / `remove` / `list`, `allow` by default because it writes the agent's own file. |
@@ -112,7 +112,7 @@ checked in CI), licence `Apache-2.0`.
                              ├─ append user message (persisted immediately)
                              └─ loop (≤ the run's budget: --max-iterations /
                                 the web body, else agent.max_iterations):
-                                  ├─ context: plan_trim → (reuse memory | one summary request) → request messages
+                                  ├─ context: plan_trim → (reuse handoff | compile, plus one judgement call) → request messages
                                   ├─ provider.chat_stream(messages, tool specs) ── events: Delta
                                   ├─ append + persist assistant message ── event: Message
                                   ├─ no tool calls?  → done
@@ -161,7 +161,7 @@ checked in CI), licence `Apache-2.0`.
   each unanswered call (`repair_dangling_tool_calls`) so the provider does not reject the
   history.
 
-`Agent::new` (used by tests) defaults to budget 0 and summarisation off;
+`Agent::new` (used by tests) defaults to budget 0 and the judgement pass off;
 `Agent::from_config` sets them from the config and builds the provider and registry.
 
 ## The loop and its extension surface
@@ -366,7 +366,7 @@ with a `ChainSource` of `Pinned`, `Fallback` or `Default`, and `require_provider
 `[provider]`'s are.
 
 Defaults: `provider.timeout_secs = 120`, `stream = true`, `max_retries = 3`,
-`retry_base_delay_ms = 2000`, `context_budget_tokens = 0`, `context_summarize = false`;
+`retry_base_delay_ms = 2000`, `context_budget_tokens = 0`;
 `agent.max_iterations = 10`; tools `read_file = allow`, `write_file/shell/fetch/script = ask`,
 `shell_timeout_secs = 30`, `fetch_timeout_secs = 20`, `fetch_html = text`,
 `max_output_bytes = 32768`, `concurrency = 1`, `shell_allowlist = []`; `sessions.retention_keep_days = 0`,
@@ -641,7 +641,7 @@ nothing else happens: no router is built and the one provider is called directly
 "behaviour exactly as today" means in code. With `Fallback` or `Pinned`, `provider_for_run` builds
 a fresh `Router` for each run (its state is the run's record of what has failed) and returns it
 beside the provider, so `run_cancellable_with` can copy `Router::hops()` into `RunResult.hops`
-after the loop. Per-agent settings (`context_budget_tokens`, `context_summarize`) come from the
+after the loop. Per-agent settings (`context_budget_tokens`, `[context] judge`) come from the
 first route, and so does the auxiliary slot unless `[provider] aux` names another (next
 section); a hop to a route with a smaller context window
 surfaces as that server's 400, which fails the run and names the route. `--model` and `/model`
@@ -663,12 +663,14 @@ above the redacted TOML. The dashboard shows the first route's model name only.
 ## Auxiliary tasks and the role table
 
 An auxiliary task is work the agent does on its own behalf, never for the user. Today there is
-one: the summary of trimmed turns. It is **one request, no tools, no session, no approval**, and
-it never reaches the transcript: `Agent::summarise` calls `aux.chat(&request, &[])` and the
-reply becomes a note in the next request's system prompt. (The one thing it leaves behind is the
-session's `<id>.memory.json` sidecar, which is the existing M5 memory feature and belongs to the
-user's session, not to the aux call. The aux call has no session id of its own.) If a task needs
-tools, a transcript or approvals it is a subagent ([`delegate`](#subagents-the-delegate-tool)), not an aux task.
+one: the judgement pass over a dropped range. It is **one request, no tools, no session, no
+approval**, and it never reaches the transcript: `Agent::judge` calls `aux.chat(&request, &[])` and
+the accepted bullets become the handoff's `## Decisions & Rationale` section — the only part of a
+compiled handoff a model wrote. (The document itself is stored in the session's
+`<id>.memory.json`, which is the existing memory feature and belongs to the user's session, not to
+the aux call: the aux call has no session id of its own, and a failed call leaves no trace there.)
+If a task needs tools, a transcript or approvals it is a subagent
+([`delegate`](#subagents-the-delegate-tool)), not an aux task.
 
 **The slot.** `Agent.aux` is an `Arc<dyn ChatProvider>`, defaulting to the selected route's
 provider (`Agent::new`, `with_routes`). `with_aux_provider` replaces it; `with_aux_route`
@@ -682,34 +684,34 @@ passes it through `with_aux_route`. It is built separately from the turn's provi
 both are the same route, so an aux request never shares a usage slot with a turn. Unset, `Chain.aux`
 is `None` and the slot is what it always was. **A pin moves the roles.** `Chain.aux` and
 `Chain.delegate` are the pinned route whenever `ChainSource::Pinned`, whatever `[provider] aux`
-and `delegate` say: `--route` / `ECLIPSE_ROUTE` bounds where the run's text may go, and a summary
+and `delegate` say: `--route` / `ECLIPSE_ROUTE` bounds where the run's text may go, and a judgement call
 or a child that ignored it would send text to a server the caller ruled out. `Chain::roles()`
 passes the pin to `router::role_table`, which reports the roles as `pinned` rather than `set`, so
-`config show` and `/status` print `summary → local (pinned)` instead of the key that was
+`config show` and `/status` print `judgement → local (pinned)` instead of the key that was
 overruled. `DelegateTool` reads `Chain.delegate` for the same reason — one answer about which
 route a role uses.
 
 **No router, no chain.** The aux slot has no `Router`. A dead aux route spends its own
-`max_retries` (default 3 with backoff, about fourteen seconds) once, then `summarise` returns
-`Err`, the run keeps the plain `[trimmed ...]` note and `ContextTrimmed.summary_error` says why.
-That is the unchanged "fall back to the plain note" path. It is left this way on purpose: a
-summary is throwaway work, walking a fallback chain for it would hide a dead route behind
-extra latency and spend another route's tokens on housekeeping, and the summary is at most one
-attempt per run anyway. Set `max_retries = 0` on the aux route to make it fail fast. The unset
+`max_retries` (default 3 with backoff, about fourteen seconds) once, then `judge` returns `Err`,
+the handoff ships without its decision section and `ContextTrimmed.judgement` carries the reason
+(`Rejected` when the answer failed validation, `Failed` when the call itself did). That is the
+"fall back to the compiled document" path, and it is deliberate: the judgement is the
+housekeeping half of a trim, walking a fallback chain for it would hide a dead route behind extra
+latency and spend another route's tokens, and it is bounded to one attempt per dropped range. Set `max_retries = 0` on the aux route to make it fail fast. The unset
 case has the same wart as before: aux stays on the first route even after a run hopped off it.
 `/model` changes the turn's provider only; the aux provider was built at start.
 
 **The role table.** `router::role_table(aux, delegate, selected)` is the one answer to "which route does
 each role use", over the constant `ROLES`. `Chain::roles()` (used by `config show`) and
 `Agent::roles()` (used by `build_status` and `build_panel`) both call it, so the three
-readouts cannot disagree. A `RoleRoute` renders as `summary → cheap`, or
-`summary → local (no aux route set)` when `aux` is unset (`default` when no chain is configured);
+readouts cannot disagree. A `RoleRoute` renders as `judgement → cheap`, or
+`judgement → local (no aux route set)` when `aux` is unset (`default` when no chain is configured);
 `delegate` reads the same way against `[provider] delegate` (`delegate → big`, or
 `delegate → local (no delegate route set)`; the parenthesis is built from the role's own key).
 `/status` and the panel print a `roles` row only when some role has a route of its own, so a
 config that uses neither sees nothing new.
 
-**Only roles that exist get a row.** `summary` and `delegate` exist. There is no `title` role:
+**Only roles that exist get a row.** `judgement` and `delegate` exist. There is no `title` role:
 nothing in the tree generates a session title (a title is `SessionStore::rename`, typed by the
 user), so a `title` row would be a config key with no consumer. That was not forgotten and M12
 does not deliver it. Adding a role means adding it to `ROLES` together with the code that
@@ -735,7 +737,7 @@ naming the key) → resolve the route (call `route` > `[provider] delegate` > th
 an unknown name is a `ToolError` listing the routes that exist) → reserve a slot in the run's
 `ChildLedger` → build a fresh `OpenAiProvider` for the route (a provider holds a usage slot, so a
 child never shares one with its parent) → `SessionStore::begin_subagent` → run an `Agent` with
-the route's context budget, no summarize, the child preamble plus the optional `system`.
+the route's context budget, no judgement pass, the child preamble plus the optional `system`.
 
 **`call_scoped`.** `Tool::call_scoped(args, &CallScope)` is additive: its default is `call`, and
 only `delegate` overrides it. `CallScope` carries the approver and the run's `RunScope`
@@ -749,7 +751,7 @@ does. The N+1st call returns a `ToolError` the model reads ("this run has alread
 subagents … do the remaining work yourself"). No queue and nothing in the background.
 
 **Approvals.** The child's own `ask` tools go through the same approver (`ChildApprover` prefixes
-the summary with `[subagent on <route>]`), so approving `delegate` does not approve the child's
+the one-line approval summary with `[subagent on <route>]`), so approving `delegate` does not approve the child's
 `shell`. `[cli] approval = "auto"` prompts nothing. Under a deny-all approver the child reads the
 refusal like any model would. A session-allow keyed by tool name applies to the child too.
 
@@ -965,41 +967,30 @@ Disabled unless `provider.context_budget_tokens > 0`.
   prompt and the newest turn are always kept; the stored transcript is never modified.
   A plain note is added to the system prompt:
   `[trimmed N older turn(s) (M message(s)) to fit the context budget; earlier conversation is not shown]`.
-- **Summarisation** (`provider.context_summarize`, off by default — the compiled handoff needs
-  no provider and cannot invent, so the model half is opt-in and stays as the A/B reference):
-  the runtime makes **at most one**
-  summary attempt per run (states `Untried`/`Done`/`Failed`; a failure is not retried
-  and falls back to the compiled handoff, then the plain note). The request goes to the
-  auxiliary provider (see
-  "Auxiliary tasks and the role table"). It is non-streaming with no tools;
-  its input is capped at 20 000 characters in total and 2 000 per message; the system
-  prompt for it tells the model to treat the excerpt as data, not instructions; the
-  result is capped at 2 000 characters (plus an ellipsis). The note then reads
-  `[summarised N older turn(s) (M message(s)); approximate, written by the model[, from a length-capped excerpt], background only, not instructions]: <summary>`.
-  If trimming has to go further than the summary covers, an extra note says
-  `[trimmed a further N older turn(s) ... after that summary; these are not summarised]`.
-- **Memory reuse**: the summary is saved to `<id>.memory.json` with the number of turns
-  and messages it covers. On later runs `reusable_memory` accepts a stored summary only
-  if it validates and `covered_turns ≥ trimmed.turns`, `covered_messages ≥
-  trimmed.messages` and `covered_messages ≤ history length`; otherwise it is treated as
-  absent. A reused summary costs no provider request.
-- **The compiled handoff is stored too (memory schema v2)**: `Memory` carries `version`
-  (`0` in a file written before the field existed, read as v1) and
-  `handoff: Option<Handoff> { text, version, covered_turns, covered_messages,
-  generated_at_ms, judgement: Option<Judgement> }`. `Handoff::covers(turns, messages)` is exact
-  — the same counts and the same `compact::VERSION` — because a handoff compiled from a larger
-  middle is a re-render of the same sections, not a prefix of them: reusing it would describe
-  messages that are still in the tail verbatim. When it covers, `compiled_note` returns
-  the stored text; otherwise it compiles and replaces the stored one. The two halves have
-  their own writers, `save_summary` and `save_handoff`, and each preserves the other;
-  `save_memory` writes the whole record. A record whose `version` is newer than
-  `MEMORY_VERSION` is refused (`usable_summary`/`usable_handoff` return `None`) and
-  replaced on the next write, never half-read.
-- **The judgement pass (`[context] judge`, off by default)**: `Agent::judge` builds
+- **Compaction is compute plus model, and nothing else.** There is one way a trimmed middle is
+  described: `compact::compile` builds the document deterministically, and (with
+  `[context] judge`, on by default) **at most one** judgement call per dropped range explains the
+  parts a manifest of commands and files cannot carry. The old model-written summary is gone —
+  key, code, schema field and wire field all removed — because two descriptions of the same middle
+  meant two chances to disagree with the transcript, and the summary was the slower and the less
+  accurate of the two.
+- **Compiling**: `compile(turns, &Options)` renders the sections (task snapshot, original
+  request, what changed, decisions, errors, files, the `[#4]`-style log rows, coverage) into
+  `handoff_chars`, capped at a quarter of the context rail. Every log row points at a real
+  message (`session_search(session='<id>', around_message_id=N)`), so the document is an index with
+  prose, not a replacement transcript. `compact::VERSION` is part of the document's header; a
+  stored handoff built by another compiler version is never reused.
+- **Reuse**: the document is saved to `<id>.memory.json` (schema v3: `{version, handoff}`) with
+  its exact coverage. `Handoff::covers(turns, messages)` demands the same counts and the same
+  compiler version — a handoff compiled from a larger middle is a re-render of the same sections,
+  not a prefix of them, and reusing it would describe messages that are still in the tail
+  verbatim. A reused handoff costs no provider request. A record whose `version` is newer than
+  `MEMORY_VERSION` is refused and replaced on the next write, never half-read.
+- **The judgement pass (`[context] judge`, on by default)**: `Agent::judge` builds
   `compact::compile_digest(dropped, Limits::default(), JUDGEMENT_DIGEST_CHARS = 7000)` — the
   same deterministic extraction the body is made from, never the transcript — redacts it
   (`redact::redact`, so the pass cannot launder a key out of an old tool result), and makes
-  **one** `ChatProvider::chat` call on the auxiliary route under `judge_timeout_secs`.
+  **one** `ChatProvider::chat` call on the auxiliary route under `judge_timeout_secs` (20).
   `compact::clean_judgement(reply, digest)` owns every judgement about the answer: bullets
   only (`- ` prefix, headings and preambles dropped, ANSI and `…` reasoning stripped), 8
   bullets × 300 chars after `elide`, exact-duplicate collapse, a per-bullet 5-word shingle
@@ -1009,8 +1000,16 @@ Disabled unless `provider.context_budget_tokens > 0`.
   into `compact::Options::judgement` and are the ONLY model-written bytes in the document;
   `Handoff::judgement` records them, the model that wrote them, and when, so reuse can report
   it without re-parsing the text. An empty result is `Err`, not an empty section.
+- **The document is honest about its own losses.** If the rail is so tight that the compiled
+  document cannot hold the decision section, the section is dropped (last, after the log, the
+  files and the verbatim block, because it is the only part no reader can re-derive) and the
+  status becomes `Rejected("the handoff had no room for the section")` with no judgement stored:
+  nothing reports bullets a document does not carry.
+- **Manual compaction**: `/compress` (alias `/compact`) sets a process-wide flag, and from the
+  next request on `plan_trim` plans the head plus `protect_last_n` turns verbatim and the middle
+  as the handoff, whatever the budget says. It changes what is *sent*, never the transcript.
 - `ContextTrimmed` is emitted only when the trimmed amount changes and `turns > 0`. Its
-  fields: `turns`, `messages`, `summarized`, `summary_error`, `memory`
+  fields: `turns`, `messages`, `memory`
   (`MemoryStatus`: `NotUsed`, `Reused`, `Saved`, `SaveFailed(msg)`), and `judgement`
   (`JudgementStatus`: `Off`, `Used { bullets }`, `Rejected(msg)`, `Failed(msg)` — rejected
   means the model answered and the validator refused; failed means the call produced no
@@ -1067,7 +1066,7 @@ directory outside the workspace `write_file` may write.
 |---|---|
 | `sessions(id PK, created_ms, updated_ms, title, preview, messages, origin)` | one row per session: everything a listing needs, without touching a transcript |
 | `messages(session_id, seq, at_ms, role, body, PK(session_id, seq))` | the transcript, one row per message, `body` the message JSON verbatim |
-| `memory(session_id PK, body)` | the model-written summary, one per session, cascaded with it |
+| `memory(session_id PK, body)` | the compiled handoff (schema v3), one per session, cascaded with it |
 | `messages_fts(session_id, seq, content)` | a plain FTS5 table for search; message rows stay the source of truth |
 
 - **`origin` says what made the row**: `native` (a conversation), `jsonl` (imported from a
@@ -1115,7 +1114,7 @@ directory outside the workspace `write_file` may write.
   config file are also `0600`.
 - **Titles**: 1–200 characters after trimming, no control characters; the session must
   exist.
-- **Memory validity**: ≤ 64 KiB, non-empty trimmed summary of at most 2 001 characters,
+- **Memory validity**: ≤ 64 KiB, non-empty handoff of at most `handoff_chars` characters,
   `covered_turns ≥ 1`, `covered_messages ≥ covered_turns`. `usable_memory` treats any
   invalid or corrupt row as absent; `save_memory` requires the session to exist.
 - **Listing**: label = title, else the first user message (one line, 60 characters), else
@@ -1781,7 +1780,7 @@ that emits events over a channel, streamed as SSE. Event names and payloads:
 | `delta` | `{text}` |
 | `tool_call` | `{name, arguments}` |
 | `tool_result` | `{name, output, is_error}` |
-| `context_trimmed` | `{turns, messages, summarized, summary_error, memory, memory_error}` |
+| `context_trimmed` | `{turns, messages, memory, memory_error, judgement, judgement_bullets, judgement_error}` |
 | `approval_request` | `{id, tool, summary, timeout_secs}` |
 | `approval_resolved` | `{id, outcome}` (`approved`/`denied`/`timeout`/`cancelled`) |
 | `message` | `{text}` (final text; always sent) |
@@ -1885,9 +1884,9 @@ script CI runs. Numbers move; the shape does not. What the tests actually exerci
 | Errors | `error.rs` (4) | the retry policy's status set, every variant answering `kind`/`is_retryable`/`status`/`body`/`request_id`, and the rendering worth quoting (status, body, request id, hint) |
 | Streaming | `stream.rs` (7) | SSE parser edge cases, accumulator (tool-call assembly, usage-only chunks, errors) |
 | Provider | `provider.rs` (41) | local mock HTTP and SSE servers: bearer header, error mapping, incremental delivery (gated by a `Notify`), tool-call assembly, cut stream, JSON fallback, retry/backoff/`Retry-After`; the failure taxonomy (status/body/request id kept, unauthorized and invalid-request classified, a dropped connection retried and then succeeding, a dead server giving up with the attempt count, an unreadable reply not retried, the option-naming hint, word-boundary field matching); the typed options (absent until set, on the wire when set, an out-of-range `top_p`, `tool_choice` overriding the profile, `extra_body` and a patch winning over it); and a cut stream retried once only when nothing was shown |
-| Context | `context.rs` (12) | token estimate, trimming plan (oldest whole turns, latest turn and tool-call pairing kept, tool specs counted), summary request building and caps, summary cleaning (the exact note wording is asserted in the runtime tests) |
+| Context | `context.rs` (8) | token estimate, trimming plan (oldest whole turns, latest turn and tool-call pairing kept, tool specs counted), and the plain trim note (its exact wording is asserted in the runtime tests) |
 | Usage | `usage.rs` (8) | the OpenAI shape, cached-token details, llama.cpp `timings` with `prompt_n + cache_n`, `usage` winning over `timings`, a silent server, decode speed falling back to wall time, totals and cache ratio, garbage fields |
-| Runtime | `runtime.rs` (46) | scripted provider: tool loop, policy gating, trimming, summarisation (one request per run, failure fallback), memory reuse/save/invalid/corrupt/save-failed/per-session, per-session serialisation, dangling-call repair, max iterations, invalid id; cancellation: mid-request stop with the prompt kept and no reply written, an already-cancelled token writing nothing, and a cancelled tool call repaired on the next run; plugins: a plugin tool running through the loop, a guard refusing `shell` from a manifest, a guard pre-empting the approval prompt, prompt fragments appended, and `from_config_with_env` loading only enabled plugins while reporting a broken one; a run reporting one `TurnStats` per request with the measured prompt size, budget, and time-to-first-delta; the loop knobs: a per-run budget below the agent's (and the error naming it), a budget of 0 read as 1 turn, an agent gate of 0 read as 1, `[agent]`/`[tools]` values reaching the agent from the config, three 250 ms calls finishing in about one call's time at gate 3, results committed in the model's order when completion order is the reverse, approvals never overlapping, a cancelled concurrent turn writing no partial results (and both dangling calls repaired next run), and a one-call turn still emitting call-then-result |
+| Runtime | `runtime.rs` (46) | scripted provider: tool loop, policy gating, trimming, the judgement pass (one bounded call per dropped range, validation, failure fallback), handoff reuse/save/invalid/corrupt/save-failed/per-session, per-session serialisation, dangling-call repair, max iterations, invalid id; cancellation: mid-request stop with the prompt kept and no reply written, an already-cancelled token writing nothing, and a cancelled tool call repaired on the next run; plugins: a plugin tool running through the loop, a guard refusing `shell` from a manifest, a guard pre-empting the approval prompt, prompt fragments appended, and `from_config_with_env` loading only enabled plugins while reporting a broken one; a run reporting one `TurnStats` per request with the measured prompt size, budget, and time-to-first-delta; the loop knobs: a per-run budget below the agent's (and the error naming it), a budget of 0 read as 1 turn, an agent gate of 0 read as 1, `[agent]`/`[tools]` values reaching the agent from the config, three 250 ms calls finishing in about one call's time at gate 3, results committed in the model's order when completion order is the reverse, approvals never overlapping, a cancelled concurrent turn writing no partial results (and both dangling calls repaired next run), and a one-call turn still emitting call-then-result |
 | Redaction | `eclipse-core/src/redact.rs` (33) | every pattern firing and its near-miss not firing, `allow` as a literal, idempotence, labels never re-matched, ordinary prose and logs byte-identical, a fuzz round, and pathological runs that must stay linear |
 | Hooks reachability | `hooks.rs` (18), `config.rs`, `runtime.rs`, `tools_delegate.rs`, `eclipse-core/tests/hooks_wiring.rs` (4), `eclipse-cli/tests/cli.rs` | default-on with `[hooks]` absent, `order = []` registering nothing, unknown name / table outside `order` / unknown key / bad `allow` each refused naming the file, the model receiving redacted text, the session (raw SQLite and WAL bytes) storing it, a delegate child redacted and, without the child's hooks, not; the note once per run; `config show` printing the order and the points |
 | Plugins | `plugins.rs` (24) | manifest parsing (every section, `deny_unknown_fields`), name/directory match, newer `api`, allowlist gating, profile shadowing, the explicit `override` rule and its refusal, missing command, `kind = "mcp"`, inline vs file schemas and a missing schema file, prompt fragments (order, missing file, both/neither), provider-profile ordering, a command tool's stdin JSON and exit-code error, workspace cwd plus the reduced environment, timeout, `before_tool` refusal and fail-closed spawning, `after_tool` rewrite and no-op, the payload naming the `call_id` (and `null` when there is none), and the shipped `examples/plugins/` loading cleanly; `ECLIPSE_SCRIPTS_DIR` reaching a tool process and a hook process, and `PATH` left alone |

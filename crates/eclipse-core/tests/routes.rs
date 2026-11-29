@@ -345,24 +345,32 @@ async fn a_model_chosen_at_runtime_applies_to_the_first_route_only() {
 
 // ---- auxiliary tasks (M12, slice 2) ----
 
-const SUMMARY_BODY: &str =
-    r#"{"choices":[{"message":{"role":"assistant","content":"AUX-SUMMARY: padding, mostly"}}]}"#;
+/// What the auxiliary route answers when it plays the judgement pass: one grounded bullet, no
+/// identifier the digest does not contain.
+const JUDGE_BODY: &str = r#"{"choices":[{"message":{"role":"assistant","content":"- the earlier turns were settled, so the work went on"}}]}"#;
 
 /// Tuning that makes four long prompts in one session force a trim, with streaming and
 /// retries off so a server's answer or silence is the whole story.
-const TRIMMING: &str =
-    "context_budget_tokens = 250\ncontext_summarize = true\nstream = false\nmax_retries = 0\n";
+const TRIMMING: &str = "context_budget_tokens = 1200\nstream = false\nmax_retries = 0\n";
 
 /// Four long prompts in one session: the third and fourth no longer fit the budget.
 async fn four_long_turns(agent: &Agent) -> (String, Vec<eclipse_core::AgentEvent>) {
-    let pad = "y".repeat(400);
+    // Real prose, not a padding blob: the judgement pass summarises a digest of these turns,
+    // and a wall of one letter is (rightly) dropped from it as scaffolding.
+    let pad = (0..40)
+        .map(|n| format!("detail{n}"))
+        .collect::<Vec<_>>()
+        .join(" ");
     let events = Mutex::new(Vec::new());
     let mut sid: Option<String> = None;
     for i in 0..4 {
         let run = agent
-            .run(sid.as_deref(), &format!("q{i} {pad}"), &AllowAll, &|e| {
-                events.lock().unwrap().push(e)
-            })
+            .run(
+                sid.as_deref(),
+                &format!("q{i}: the widget port in the notes is wrong, check the config. {pad}"),
+                &AllowAll,
+                &|e| events.lock().unwrap().push(e),
+            )
             .await
             .expect("the turn completes");
         sid = Some(run.session_id);
@@ -370,18 +378,18 @@ async fn four_long_turns(agent: &Agent) -> (String, Vec<eclipse_core::AgentEvent
     (sid.unwrap(), events.into_inner().unwrap())
 }
 
-fn summary_requests(seen: &Arc<Mutex<Vec<String>>>) -> usize {
+fn judge_requests(seen: &Arc<Mutex<Vec<String>>>) -> usize {
     seen.lock()
         .unwrap()
         .iter()
-        .filter(|b| b.contains("Conversation excerpt to summarise"))
+        .filter(|b| b.contains("DIGEST:"))
         .count()
 }
 
 #[tokio::test]
-async fn the_summary_goes_to_the_aux_route_while_the_turn_goes_to_the_default() {
+async fn the_judgement_pass_goes_to_the_aux_route_while_the_turn_goes_to_the_default() {
     let (main, main_seen) = serve_recording(OK_BODY).await;
-    let (cheap, cheap_seen) = serve_recording(SUMMARY_BODY).await;
+    let (cheap, cheap_seen) = serve_recording(JUDGE_BODY).await;
     let toml = format!(
         "[provider]\nbase_url = \"{main}\"\nmodel = \"main-model\"\naux = \"cheap\"\n{TRIMMING}\
          [[provider.route]]\nname = \"cheap\"\nbase_url = \"{cheap}\"\nmodel = \"cheap-model\"\n\
@@ -389,7 +397,7 @@ async fn the_summary_goes_to_the_aux_route_while_the_turn_goes_to_the_default() 
     );
     let fx = Fixture::new(&toml, &[]);
     let agent = fx.agent();
-    assert_eq!(agent.roles()[0].to_string(), "summary \u{2192} cheap");
+    assert_eq!(agent.roles()[0].to_string(), "judgement \u{2192} cheap");
     let (sid, events) = four_long_turns(&agent).await;
 
     let main_bodies = main_seen.lock().unwrap().clone();
@@ -400,32 +408,66 @@ async fn the_summary_goes_to_the_aux_route_while_the_turn_goes_to_the_default() 
     );
     assert!(main_bodies.iter().all(|b| b.contains("main-model")));
     assert_eq!(
-        summary_requests(&main_seen),
+        judge_requests(&main_seen),
         0,
-        "the default was never asked to summarise"
+        "the default was never asked to judge"
     );
-    assert!(
-        main_bodies.last().unwrap().contains("AUX-SUMMARY"),
-        "the summary the aux route wrote went into the next turn's prompt"
+    // What the aux route wrote reaches the prompt only if the document had room for it; with a
+    // 1 200-token rail it does not, and then neither the readout nor the stored record may claim
+    // it does. Both halves of that are asserted here, because the honest failure IS the feature.
+    let statuses: Vec<_> = events
+        .iter()
+        .filter_map(|e| match e {
+            eclipse_core::AgentEvent::ContextTrimmed { judgement, .. } => Some(judgement.clone()),
+            _ => None,
+        })
+        .collect();
+    let body = main_bodies.last().unwrap();
+    let stored = fx
+        .agent()
+        .store()
+        .memory(&sid)
+        .unwrap()
+        .unwrap()
+        .handoff
+        .unwrap();
+    let in_doc = body.contains(eclipse_core::compact::JUDGEMENT_HEADING);
+    assert_eq!(
+        in_doc,
+        stored.judgement.is_some(),
+        "the record and the document agree on whether the pass is in it: {body}"
     );
+    // The last status belongs to the last document; earlier ranges have their own, and are not
+    // compared against a body this test did not keep.
+    match statuses.last().expect("every trim is reported") {
+        eclipse_core::JudgementStatus::Used { bullets } => assert!(
+            in_doc && *bullets >= 1,
+            "a used status is only reported over a document that carries the section: {body}"
+        ),
+        eclipse_core::JudgementStatus::Rejected(why) => {
+            assert!(why.contains("no room"), "{why}");
+            assert!(!in_doc, "a rejection means the section is absent: {body}");
+        }
+        other => panic!("unexpected {other:?}"),
+    }
 
     let cheap_bodies = cheap_seen.lock().unwrap().clone();
     assert!(!cheap_bodies.is_empty(), "the aux route was asked");
     assert!(
         cheap_bodies
             .iter()
-            .all(|b| b.contains("cheap-model") && b.contains("Conversation excerpt to summarise")),
-        "and only to summarise"
+            .all(|b| b.contains("cheap-model") && b.contains("DIGEST:")),
+        "and only to judge"
     );
     assert!(
         events.iter().any(|e| matches!(
             e,
             eclipse_core::AgentEvent::ContextTrimmed {
-                summarized: true,
+                judgement: eclipse_core::JudgementStatus::Used { .. },
                 ..
             }
         )),
-        "the readout says the trim was summarised"
+        "the readout says the judgement pass landed"
     );
 
     // One request, no tools, no session, never in the transcript.
@@ -449,13 +491,13 @@ async fn the_summary_goes_to_the_aux_route_while_the_turn_goes_to_the_default() 
     );
     assert!(transcript.iter().all(|m| {
         let text = m.content.as_deref().unwrap_or_default();
-        !text.contains("AUX-SUMMARY") && !text.contains("Conversation excerpt")
+        !text.contains("the earlier turns were settled") && !text.contains("Conversation excerpt")
     }));
 }
 
 #[tokio::test]
-async fn with_no_aux_the_summary_goes_to_the_route_the_run_is_on() {
-    let (local, local_seen) = serve_recording(SUMMARY_BODY).await;
+async fn with_no_aux_the_judgement_pass_goes_to_the_route_the_run_is_on() {
+    let (local, local_seen) = serve_recording(JUDGE_BODY).await;
     let (big, big_seen) = serve_recording(OK_BODY).await;
     let toml = format!(
         "[provider]\nfallback = [\"local\", \"big\"]\n\
@@ -466,21 +508,18 @@ async fn with_no_aux_the_summary_goes_to_the_route_the_run_is_on() {
     let agent = fx.agent();
     assert_eq!(
         agent.roles()[0].to_string(),
-        "summary \u{2192} local (no aux route set)"
+        "judgement \u{2192} local (no aux route set)"
     );
     four_long_turns(&agent).await;
-    assert!(
-        summary_requests(&local_seen) >= 1,
-        "the first route summarised"
-    );
+    assert!(judge_requests(&local_seen) >= 1, "the first route judged");
     assert_eq!(big_seen.lock().unwrap().len(), 0, "and nothing hopped");
 }
 
 #[tokio::test]
 async fn a_pinned_run_sends_aux_to_the_pinned_route_even_when_the_config_names_another() {
     let (local, local_seen) = serve_recording(OK_BODY).await;
-    let (big, big_seen) = serve_recording(SUMMARY_BODY).await;
-    let (cheap, cheap_seen) = serve_recording(SUMMARY_BODY).await;
+    let (big, big_seen) = serve_recording(JUDGE_BODY).await;
+    let (cheap, cheap_seen) = serve_recording(JUDGE_BODY).await;
     let routes = format!(
         "[[provider.route]]\nname = \"local\"\nbase_url = \"{local}\"\nmodel = \"local-model\"\n{TRIMMING}\
          [[provider.route]]\nname = \"big\"\nbase_url = \"{big}\"\nmodel = \"big-model\"\n{TRIMMING}\
@@ -492,10 +531,7 @@ async fn a_pinned_run_sends_aux_to_the_pinned_route_even_when_the_config_names_a
     );
     fx.pin(Some("big"));
     four_long_turns(&fx.agent()).await;
-    assert!(
-        summary_requests(&big_seen) >= 1,
-        "the pinned route summarised"
-    );
+    assert!(judge_requests(&big_seen) >= 1, "the pinned route judged");
     assert_eq!(local_seen.lock().unwrap().len(), 0);
 
     // `aux = "cheap"`, and the pin still wins: a pin says where this run's text may go, so a
@@ -507,18 +543,18 @@ async fn a_pinned_run_sends_aux_to_the_pinned_route_even_when_the_config_names_a
     fx.pin(Some("big"));
     four_long_turns(&fx.agent()).await;
     assert!(
-        summary_requests(&big_seen) >= 1,
-        "the pinned route summarised, not `cheap`"
+        judge_requests(&big_seen) >= 1,
+        "the pinned route judged, not `cheap`"
     );
     assert_eq!(
         cheap_seen.lock().unwrap().len(),
         0,
-        "a pinned run must not summarise on a route the pin ruled out"
+        "a pinned run must not send the pass to a route the pin ruled out"
     );
 }
 
 #[tokio::test]
-async fn a_dead_aux_route_costs_the_summary_and_nothing_else() {
+async fn a_dead_aux_route_costs_the_judgement_pass_and_nothing_else() {
     let (main, main_seen) = serve_recording(OK_BODY).await;
     let toml = format!(
         "[provider]\nbase_url = \"{main}\"\nmodel = \"main-model\"\naux = \"cheap\"\n{TRIMMING}\
@@ -534,7 +570,7 @@ async fn a_dead_aux_route_costs_the_summary_and_nothing_else() {
         "every turn still completed"
     );
     assert_eq!(
-        summary_requests(&main_seen),
+        judge_requests(&main_seen),
         0,
         "aux has no fallback to the main route"
     );
@@ -545,13 +581,12 @@ async fn a_dead_aux_route_costs_the_summary_and_nothing_else() {
             .last()
             .unwrap()
             .contains("[compiled "),
-        "the compiled handoff stands in for the summary"
+        "the compiled handoff ships without the pass"
     );
     assert!(events.iter().any(|e| matches!(
         e,
         eclipse_core::AgentEvent::ContextTrimmed {
-            summarized: false,
-            summary_error: Some(_),
+            judgement: eclipse_core::JudgementStatus::Failed(_),
             ..
         }
     )));

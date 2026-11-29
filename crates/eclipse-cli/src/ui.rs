@@ -194,8 +194,6 @@ impl EventPrinter {
             AgentEvent::ContextTrimmed {
                 turns,
                 messages,
-                summarized,
-                summary_error,
                 memory,
                 judgement,
             } => {
@@ -216,33 +214,20 @@ impl EventPrinter {
                         }
                     }
                 };
-                let line = if *summarized {
-                    let how = match memory {
-                        MemoryStatus::Reused => {
-                            "; reused from this session's stored memory, no provider request"
-                                .to_string()
-                        }
-                        MemoryStatus::Saved => "; saved to this session's memory".to_string(),
-                        MemoryStatus::SaveFailed(e) => {
-                            format!("; could not save session memory ({})", clip(e, 100))
-                        }
-                        MemoryStatus::NotUsed => String::new(),
-                    };
-                    format!(
-                        "[context: {turns} older turn(s), {messages} message(s) replaced by an approximate model-written summary to fit provider.context_budget_tokens{how}]"
-                    )
-                } else {
-                    // The compiled handoff is what replaces the dropped turns now, and it costs
-                    // nothing: the note says so instead of implying a request that never happened.
-                    let why = summary_error
-                        .as_ref()
-                        .map(|e| format!("; summary failed ({})", clip(e, 100)))
-                        .unwrap_or_default();
-                    format!(
-                        "[context: {turns} older turn(s), {messages} message(s) replaced by a compiled handoff to fit provider.context_budget_tokens{why}{}]",
-                        said(judgement)
-                    )
+                let how = match memory {
+                    MemoryStatus::Reused => {
+                        "; reused from this session's memory, no recompile".to_string()
+                    }
+                    MemoryStatus::Saved => "; saved to this session's memory".to_string(),
+                    MemoryStatus::SaveFailed(e) => {
+                        format!("; could not save session memory ({})", clip(e, 100))
+                    }
+                    MemoryStatus::NotUsed => String::new(),
                 };
+                let line = format!(
+                    "[context: {turns} older turn(s), {messages} message(s) replaced by the compiled handoff to fit provider.context_budget_tokens{how}{}]",
+                    said(judgement)
+                );
                 let _ = writeln!(err, "{}", style.dim(&line));
             }
             // Reasoning and tool-call argument fragments are for the TUI; the REPL reply
@@ -380,8 +365,6 @@ mod tests {
         let (out, err) = render(&[AgentEvent::ContextTrimmed {
             turns: 3,
             messages: 12,
-            summarized: false,
-            summary_error: None,
             memory: MemoryStatus::NotUsed,
             judgement: JudgementStatus::Off,
         }]);
@@ -396,26 +379,34 @@ mod tests {
     }
 
     #[test]
-    fn context_summary_and_its_failure_are_both_visible() {
-        let event = |summarized, summary_error| AgentEvent::ContextTrimmed {
+    fn the_judgement_pass_is_reported_where_it_stands_or_why_it_did_not() {
+        let event = |j| AgentEvent::ContextTrimmed {
             turns: 2,
             messages: 8,
-            summarized,
-            summary_error,
             memory: MemoryStatus::NotUsed,
-            judgement: JudgementStatus::Off,
+            judgement: j,
         };
-        let (_, ok) = render(&[event(true, None)]);
+        let (_, used) = render(&[event(JudgementStatus::Used { bullets: 3 })]);
         assert!(
-            ok.contains("2 older turn(s)") && ok.contains("approximate model-written summary"),
-            "{ok}"
+            used.contains("2 older turn(s)")
+                && used.contains("compiled handoff")
+                && used.contains("3 grounded bullets added by the aux route"),
+            "{used}"
         );
-        let (_, failed) = render(&[event(false, Some("HTTP 500\x1b[2J".into()))]);
+        let (_, rejected) = render(&[event(JudgementStatus::Rejected(
+            "1 bullet(s) named something the digest does not contain\x1b[2J".into(),
+        ))]);
         assert!(
-            failed.contains("compiled handoff") && failed.contains("summary failed (HTTP 500"),
-            "{failed}"
+            rejected.contains("judgement rejected (1 bullet(s)")
+                && rejected.contains("compiled handoff"),
+            "{rejected}"
         );
-        assert!(!failed.contains('\x1b'), "error text is escaped");
+        assert!(!rejected.contains('\x1b'), "error text is escaped");
+        let (_, off) = render(&[event(JudgementStatus::Off)]);
+        assert!(
+            off.contains("compiled handoff") && !off.contains("judgement"),
+            "off says nothing about a pass that did not run: {off}"
+        );
     }
 
     fn render_md(events: &[AgentEvent]) -> String {

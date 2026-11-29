@@ -378,7 +378,7 @@ retry_base_delay_ms = 2000    # backoff base: 2 s, 4 s, 8 s ...
 context_budget_tokens = 0     # 0 = never trim (see Context trimming)
 context_file_max_chars = 6000 # truncate a single AGENT/USER/MEMORY file past this
 context_files_budget_chars = 12000  # drop whole files past this total
-context_summarize = false     # opt in to a model-written summary of trimmed turns
+judge = true                  # in [context], not here: one bounded call for the handoff
 # Optional, and each sent only when set:
 # top_p = 0.95
 # seed = 42
@@ -556,18 +556,18 @@ is where a session starts.
 `--model` changes the model of the route the run starts from — the pinned route, or the first one
 — and nothing else. `/model` in the full-screen interface goes further: it can move the session
 onto another route, then pick a model from that route's list. The choice lasts for the session;
-the configuration file is not touched. The context budget and the summary setting come from the first route; a hop to a
+the configuration file is not touched. The context budget and the judgement setting come from the first route; a hop to a
 route with a smaller context window will be refused by that server with a 400, which fails
 the run and names the route. The web dashboard uses the configured chain but does not show
 hops yet; that is deliberately left for later.
 
 ### Auxiliary route: `aux`
 
-Some of the agent's work is housekeeping, not yours. Today that is one thing: with
-`context_summarize = true`, when the context budget forces old turns out of the request, eclipse
-asks a model for a short summary of them (one request per run at most). It is off by default —
-the compiled handoff needs no provider — so `aux` only matters when you turn it on. `aux` names
-the route that does it:
+Some of the agent's work is housekeeping, not yours. Today that is one thing: the **judgement
+pass** (`[context] judge`, on by default). When compaction drops the middle of a conversation,
+one bounded call explains *why* that stretch went the way it did, and its validated bullets
+become a section of the handoff. That call goes to `aux` — a cheaper or nearer model than the one
+you are talking to — so `aux` is worth setting:
 
 ```toml
 [provider]
@@ -581,32 +581,33 @@ base_url = "http://127.0.0.1:8081/v1"
 model = "qwen3-4b"
 ```
 
-**What it is for.** The summary is throwaway: it only has to be good enough to remind the
-model what happened. Spending the big model on it is how a local setup becomes slow. Point
-`aux` at a smaller or cheaper route and your turns stay on the route you chose. Set it when you
-use a context budget and your main model is large, slow or metered.
+**What it is for.** The judgement call is housekeeping: it only has to explain a stretch of work
+the model can no longer see. Spending the big model on it is how a local setup becomes slow. Point
+`aux` at a smaller or cheaper route and your turns stay on the route you chose. Set it when your
+main model is large, slow or metered.
 
-**What it costs.** One extra request per run in which trimming happens and no stored summary
-covers the dropped turns, sent to the `aux` route. It carries no tools and no session, takes no
+**What it costs.** At most one extra request per dropped range, when the compiled document cannot
+be reused, sent to the `aux` route. It carries no tools and no session, takes no
 approval, and never appears in the transcript. The turn itself is unchanged. Note that the text
 of the older turns is sent to the aux route, so do not point `aux` at a cloud route if your turns
 must stay on your own box.
 
-**With none.** Without `aux` the summary goes to the route the run is on (the first route of
-the chain, or the pinned one), exactly as before, and nothing new is printed. A config without
-routes needs no change.
+**With none.** Without `aux` the judgement call goes to the route the run is on (the first route
+of the chain, or the pinned one) and nothing new is printed. A config without routes needs no
+change.
 
-**If the aux route is down.** The summary is skipped and the older turns are replaced by the
-plain `[trimmed ...]` note, with the reason on stderr; the run itself carries on. The aux
-route is not part of the `fallback` chain, so it is not walked for a summary. It retries by its
+**If the aux route is down.** The judgement is skipped and the older turns are replaced by the
+compiled handoff without its decision section, with the reason in the trim event and on stderr;
+the run itself carries on. The aux route is not part of the `fallback` chain, so it is not walked
+for a judgement. It retries by its
 own `max_retries` first (about fourteen seconds by default), so set `max_retries = 0` on a
 route you expect to be down.
 
 **A pin wins over `aux` and `delegate`.** `--route local` (or `ECLIPSE_ROUTE`) is what you say
-when this run's text must not go anywhere else, so it moves the summaries and the subagents too,
+when this run's text must not go anywhere else, so it moves the judgement calls and the subagents too,
 even when `aux` or `delegate` name another route: a pin is a statement about where the text may
 go, and a role route that ignored it would be exactly the leak it was meant to close. The role
-table says so — `summary → local (pinned)` — and `config show` prints the effective route next
+table says so — `judgement → local (pinned)` — and `config show` prints the effective route next
 to the key you wrote. Without a pin, a role you set goes where you set it. Mistakes are refused when the config loads: an `aux`
 naming a route that does not exist (the message lists the ones that do), an empty `aux`, or an
 `aux` written inside a `[[provider.route]]` (it belongs directly under `[provider]`).
@@ -617,14 +618,14 @@ naming a route that does not exist (the message lists the ones that do), an empt
 # aux: cheap
 # delegate: big
 # roles:
-#   summary → cheap
+#   judgement → cheap
 #   delegate → big
 ```
 
-or, with none, `summary → default (no aux route set)` and `delegate → default (no delegate route
-set)`. `/status` and the startup panel add a `roles  summary → cheap, delegate → big` row when
-some role has a route of its own. **Only roles that exist have a row.** `summary` and `delegate`
-do. There is no `title` role because nothing generates a session title (a title is a `rename`,
+or, with none, `judgement → default (no aux route set)` and `delegate → default (no delegate
+route set)`. `/status` and the startup panel add a `roles  judgement → cheap, delegate → big` row
+when some role has a route of its own. **Only roles that exist have a row.** `judgement` and
+`delegate` do. There is no `title` role because nothing generates a session title (a title is a `rename`,
 typed by you); that is a decision, not an oversight.
 
 ### Subagents: `delegate`
@@ -1131,6 +1132,7 @@ you> ...
 | `/new` | start a new session on the next message |
 | `/id` | print the current session id (`(none yet)` before the first message) |
 | `/status` | tokens, cache and timings for this process |
+| `/compress`, `/compact` | compact this session now: from the next message on, the first turn and the newest turns stay verbatim and the middle is the compiled handoff |
 | `/exit`, `/quit` | leave (so does Ctrl-D / end of input) |
 
 `/help` prints this list from the same table the full-screen interface and Tab completion
@@ -1430,7 +1432,7 @@ alternative — silence — leaves the model reading a stranger's answer as its 
 
 **Upgrading from the JSONL version.** The first time the new build runs it imports every
 `<id>.jsonl` transcript into the database, once, in one transaction — titles and memory
-summaries included. The files are left where they are: nothing is deleted on import, and if
+memory records included. The files are left where they are: nothing is deleted on import, and if
 the database is ever lost, deleting it re-imports them. Deleting a session removes its
 files too, so it stays deleted.
 
@@ -1446,14 +1448,12 @@ eclipse sessions prune --keep-count 20 --force
   characters), else the id. With no sessions it prints `no sessions in <dir>`.
   Sessions that cannot be read are skipped.
 - **show** prints `role: content` per message, with tool calls as
-  `[call name(args)]`. If the session has a valid **memory** sidecar it is printed
-  after the transcript: the model-written summary under `memory (model-written and
-  approximate, not the transcript; covers the first N turn(s), M message(s); saved
-  <UTC>):`, and the compiled handoff under `compiled handoff (deterministic, no model
-  call; stands in for N turn(s), M message(s); built by compact <version>; saved <UTC>):`.
-  Either half may be absent — a session with `context_summarize` off carries only the
-  handoff. An invalid or unreadable memory file produces a warning on stderr and is
-  ignored.
+  `[call name(args)]`. If the session has a valid **memory** record it is printed after
+  the transcript, under `compiled handoff (deterministic compile; stands in for N turn(s),
+  M message(s); built by compact <version>[, plus K judgement bullet(s) from <route>];
+  saved <UTC>):`. There is only one shape of memory now — a model-written summary is not
+  one of them — so a record either holds a handoff or holds nothing. An invalid or
+  unreadable record produces a warning on stderr and is ignored.
 - **rename** sets a title of 1–200 characters (control characters are rejected). The
   session must exist.
 - **delete** removes the transcript, title and memory files; it errors if the session
@@ -1498,7 +1498,7 @@ owner-only):
 
 - `<id>.jsonl`: the transcript, one `{ts, message}` JSON object per line;
 - `<id>.meta.json`: the title, if you set one;
-- `<id>.memory.json`: the per-session memory summary, if one was written;
+- `<id>.memory.json`: the compiled handoff for this session, if one was built;
 - `<id>.lock`: present while a run holds the session (it contains that process's pid).
   It is a kernel lock, not data: the lock is released when the process exits or dies,
   and the file is removed with the session.
@@ -1643,13 +1643,6 @@ turns** are dropped from what is *sent* until it fits; the newest turn and the s
 prompt are always kept, and the transcript on disk is never changed. The model is told,
 in its system prompt, that earlier conversation is missing.
 
-When `provider.context_summarize = true` (off by default; the compiled handoff below needs
-no provider), eclipse first asks the model for a short summary of the dropped turns. That
-costs **one extra, non-streamed provider request per run**, made at most once per run;
-if it fails or comes back empty the run continues with the compiled handoff, or the plain "trimmed" note and
-you see the reason on stderr. The summary is explicitly labelled to the model as
-approximate background, not instructions.
-
 When the window is short, the dropped turns are replaced by a **compiled handoff** — deterministic,
 local, no provider request: the user's own asks, the assistant lines that carried decision
 language, files and commands touched, and a log of `[#N]` rows pointing back at the transcript.
@@ -1671,11 +1664,23 @@ and there is **no long-term, cross-session memory**.
 bar marks that point and keeps the window as its denominator, so `--/328K` means the model's own
 limit, not the tripwire. `0` turns compaction off.
 
-### The judgement pass (opt-in)
+Compaction is **automatic** — it happens the moment a request would not fit — and **manual**:
+`/compress` (also `/compact`, the same command) drops the middle of the session now and keeps it
+dropped for the rest of that process, whatever the budget says. It changes what is *sent*, never
+the transcript on disk: every `[#N]` row of the handoff still points at a message you can read with
+`session_search`, so a manual compaction costs you a request's worth of context, not a message.
 
-`[context] judge = true` adds one more thing to the handoff, and it is the only part of compaction
-that spends a provider request: **one** non-streamed call per dropped range, to the auxiliary
-route (`provider.aux`, else the primary model), bounded by `judge_timeout_secs` (20).
+One honest edge: if the rail is so tight that the document has no room for the judgement section,
+the section is not included — and neither the status line nor the stored record claims it was.
+
+### The judgement pass: compaction's model half
+
+`[context] judge` (on by default) is what makes compaction *compute plus model* rather than compute
+alone: the document is compiled deterministically, and this adds the reasoning that a transcript
+of commands and files cannot carry. It is the only part of compaction that spends a provider
+request — **one** non-streamed call per dropped range, to the auxiliary route (`provider.aux`, else
+the primary model), bounded by `judge_timeout_secs` (20). `judge = false` for a process that must
+spend nothing; the handoff is then exactly what the compiler produced.
 
 It asks one question — the wording is fixed and shipped in the binary — for at most eight bullets
 saying **why** the work went the way it did: the reasoning that settled something, the constraint
@@ -2071,7 +2076,7 @@ redirects to `/`; a wrong token returns the form with HTTP 401. `POST /logout` c
   | `delta` | `{text}`: a fragment of the reply |
   | `tool_call` | `{name, arguments}` |
   | `tool_result` | `{name, output, is_error}` |
-  | `context_trimmed` | `{turns, messages, summarized, summary_error, memory, memory_error}`; `memory` is `not_used`, `reused`, `saved` or `save_failed` |
+  | `context_trimmed` | `{turns, messages, memory, memory_error, judgement, judgement_bullets, judgement_error}`; `memory` is `not_used`, `reused`, `saved` or `save_failed` |
   | `approval_request` | `{id, tool, summary, timeout_secs}` |
   | `approval_resolved` | `{id, outcome}`; outcome is `approved`, `denied`, `timeout` or `cancelled` |
   | `cancelled` | `{}`; the run was stopped, followed by `done` |

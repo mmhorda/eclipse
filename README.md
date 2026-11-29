@@ -178,17 +178,15 @@ Done (see the documentation above):
 - [x] REPL line editing and persistent history.
 - [x] Context-window management by trimming oldest turns to
       `provider.context_budget_tokens` (heuristic chars/4).
-- [x] Compiling trimmed turns into a deterministic handoff (no provider call), stored with the
-      session and reused while it still covers the drop; an optional model-written summary on
-      top (`provider.context_summarize`, off by default) kept as the A/B reference.
-- [x] An optional **judgement pass** (`[context] judge`, off by default): one bounded call about
-      *why* the dropped work went the way it did, whose bullets are kept only where every path,
-      port, number and dotted name in them appears in the digest the model read. It may explain a
-      decision; it may not invent one.
-- [x] Long-term memory, scoped to **per-session** memory: the summary of trimmed turns is
-      stored in `<id>.memory.json`, reused without a provider request while it still covers
-      the dropped turns, and removed with the session. It is approximate, never shared
-      across sessions, and not a substitute for the transcript.
+- [x] Compaction that is **compute plus model**, and nothing else: trimmed turns are compiled
+      into a deterministic handoff (no provider call), and one bounded **judgement pass**
+      (`[context] judge`, on by default) adds *why* the dropped work went the way it did. Its
+      bullets are kept only where every path, port, number and dotted name in them appears in the
+      digest the model read: it may explain a decision, it may not invent one.
+- [x] Compaction is **automatic** (it happens when a request would not fit) and **manual**
+      (`/compress`, alias `/compact`). The handoff is stored in `<id>.memory.json` and reused
+      without a provider request while it still covers the drop; it is removed with the session,
+      never shared across sessions, and never a substitute for the transcript.
 - [x] Approximate markdown rendering in the CLI on a terminal (plain text otherwise).
 - [x] Cancelling a run: Ctrl-C in the CLI (a second Ctrl-C exits at once) and a Stop
       button / closed connection in the dashboard (`POST /api/runs/<id>/cancel`). The run

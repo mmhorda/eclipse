@@ -6,8 +6,29 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+- **One compaction, compute plus model. The model-written summary is gone.**
+  `provider.context_summarize` no longer exists — key, code, schema field and wire field all
+  removed — because keeping two descriptions of the same dropped middle meant two chances to
+  disagree with the transcript, and the summary was both the slower and the less exact of the two.
+  What remains is what shipped in practice: `compact::compile` builds the handoff
+  deterministically (no provider call, `[#N]` rows that point at real messages), and the
+  **judgement pass is now on by default** (`[context] judge`), so the default shape is
+  *compute, then one bounded model call for the why*. `judge = false` still turns that call off
+  for a run that must spend nothing. Memory schema is **v3** — `{version, handoff}` — and a v1/v2
+  file still loads with its summary ignored and dropped on the next write; nothing half-reads.
+- **Compaction is automatic *and* manual.** `/compress` (alias `/compact`, same command, in the
+  REPL and the full-screen interface) drops the middle of the session now and keeps it dropped
+  for the rest of the process, whatever the budget says: the head and the newest
+  `protect_last_n` turns stay verbatim, the middle becomes the compiled handoff. It changes what
+  is sent, never the transcript.
+- **The judgement section is no longer the first thing a tight document drops,** and the readout
+  no longer overstates itself: everything else in a handoff is re-derivable from the transcript,
+  so the section goes last — and if it still does not fit, the status becomes
+  `Rejected("the handoff had no room for the section")` and nothing is stored. The dashboard's
+  `context_trimmed` event now reports `judgement`, `judgement_bullets` and `judgement_error`
+  instead of `summarized` and `summary_error`.
 - **The judgement pass: one bounded question about *why*, and a validator that keeps it honest.**
-  `[context] judge` (off by default) adds one non-streamed call per dropped range to the
+  `[context] judge` (on by default) adds one non-streamed call per dropped range to the
   auxiliary route, asking for at most eight bullets on the reasoning behind the dropped turns —
   the constraint that decided something, the option that was ruled out and why. It reads a
   7 000-character digest of those turns, redacted before the request leaves, never the transcript,
@@ -22,21 +43,12 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   (`Off`/`Used{bullets}`/`Rejected`/`Failed`) says which on stderr, in the dashboard's
   `context_trimmed` event and in `eclipse context show`. Off means no request at all.
 
-- **The model-written summary is opt-in.** `provider.context_summarize` now defaults to `false`.
-  When a request has to drop turns, what goes in is the compiled handoff — deterministic, local,
-  no provider request, nothing paraphrased — and the summary is an extra request that only runs
-  when asked for. The code stays, because it is the A/B reference the comparison harness needs;
-  what changes is that a long session no longer spends a model call per run by default. A config
-  that already sets the key keeps its answer.
 - **The compiled handoff is stored with the session, and reused while it still covers the drop.**
-  A long session recompiled the handoff on every request that dropped turns. `session::Memory`
-  is now schema v2: the model-written summary and the compiled handoff live side by side, each
-  with its own writer (`save_summary`, `save_handoff`) so neither path can clobber the other, and
-  a v1 record — no `version`, no `handoff` — still loads and gains a handoff in place. A stored
-  handoff is reused only when it was compiled for exactly the range being dropped and by the same
+  A long session recompiled the handoff on every request that dropped turns. A stored handoff is
+  reused only when it was compiled for exactly the range being dropped and by the same
   `compact::VERSION`; a wider or narrower range, or another build's shape, is recompiled. A record
   this build cannot read (a newer schema) is refused rather than half-read. `eclipse sessions show`
-  prints both halves with what each covers.
+  prints it with what it covers and, when the judgement pass wrote one, which route it came from.
 - **The context bar's end is the model's window, and the compaction threshold is a mark on it.**
   The readout used the threshold as its denominator, so a 327K model was drawn as a 279K one: the
   bar read full while there was 40K of window left, and the last of the window was invisible.

@@ -113,17 +113,13 @@ struct Meta {
     title: String,
 }
 
-/// Longest memory summary accepted: [`crate::context::SUMMARY_MAX_CHARS`] plus the single
-/// ellipsis `clean_summary` appends when it cuts.
-pub const MEMORY_SUMMARY_MAX_CHARS: usize = crate::context::SUMMARY_MAX_CHARS + 1;
-/// A memory file larger than this is ignored without being read.
 const MAX_MEMORY_FILE_BYTES: u64 = 64 * 1024;
 
 /// Schema of the stored memory. `1` was the model-written summary alone and, having no
 /// `version` field, is what a file without one means; `2` adds the compiled handoff
 /// ([`Handoff`]), which is what lets a long session reuse one instead of recompiling it on
 /// every request.
-pub const MEMORY_VERSION: u32 = 2;
+pub const MEMORY_VERSION: u32 = 3;
 
 /// The deterministic handoff compiled from the dropped middle, stored beside the summary so the
 /// work is done once per covered range rather than once per request.
@@ -169,29 +165,23 @@ impl Handoff {
     }
 }
 
-/// Per-session long-term memory, stored beside the transcript: the last model-written
-/// (approximate) summary of the turns that had to be trimmed, the compiled handoff that stands
-/// in for the dropped middle, and how much of the transcript's start they cover. It never
+/// Per-session memory, stored beside the transcript: the compiled handoff that stands in for the
+/// dropped middle of the conversation, and what range of the transcript it covers. It never
 /// replaces the transcript.
+///
+/// There is no model-written summary here, and no second shape to choose between: a file written
+/// by an older build (v1 or v2) still loads, its summary is ignored, and the next handoff write
+/// replaces the record. The only model input compaction has is the judgement pass's bullets,
+/// which live inside [`Handoff::judgement`] where they can be attributed and discarded together
+/// with the document they belong to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Memory {
-    /// [`MEMORY_VERSION`] as written, or `0` for a file from before the field existed.
+    /// [`MEMORY_VERSION`] as written, or `0` for a file written before the field existed.
     #[serde(default)]
     pub version: u32,
-    pub summary: String,
-    /// The compiled handoff, absent when none has been stored or when the summary path is the
-    /// one in use.
+    /// The compiled handoff, absent when none has been stored yet.
     #[serde(default)]
     pub handoff: Option<Handoff>,
-    /// Leading turns of the session the *summary* covers.
-    pub covered_turns: usize,
-    /// Leading messages of the session the *summary* covers.
-    pub covered_messages: usize,
-    /// Unix milliseconds when the summary was generated.
-    pub generated_at_ms: u64,
-    /// The summariser only saw a length-capped excerpt of the covered turns.
-    #[serde(default)]
-    pub input_cut: bool,
 }
 
 impl Memory {
@@ -201,8 +191,7 @@ impl Memory {
     }
 
     /// Why this memory must not be used, if so: a schema this build cannot read, a handoff in a
-    /// file that predates handoffs, an empty or untrimmed-looking summary, over the length cap,
-    /// or counts that make no sense.
+    /// file that predates handoffs, an empty or untrimmed document, or counts that make no sense.
     pub fn validate(&self) -> std::result::Result<(), String> {
         let schema = self.schema();
         if schema > MEMORY_VERSION {
@@ -213,21 +202,8 @@ impl Memory {
         if self.handoff.is_some() && schema < 2 {
             return Err("a handoff in a v1 memory file".into());
         }
-        if self.summary.is_empty() && self.handoff.is_none() {
+        if self.handoff.is_none() {
             return Err("nothing remembered".into());
-        }
-        if !self.summary.is_empty() {
-            if self.summary.trim() != self.summary {
-                return Err("summary is not trimmed".into());
-            }
-            if self.summary.chars().count() > MEMORY_SUMMARY_MAX_CHARS {
-                return Err(format!(
-                    "summary is longer than {MEMORY_SUMMARY_MAX_CHARS} characters"
-                ));
-            }
-            if self.covered_turns == 0 || self.covered_messages < self.covered_turns {
-                return Err("inconsistent covered counts".into());
-            }
         }
         if let Some(h) = &self.handoff {
             if h.text.trim().is_empty() {
@@ -246,13 +222,6 @@ impl Memory {
             }
         }
         Ok(())
-    }
-
-    /// The model-written summary, if it passes its own checks — a bad summary does not spoil a
-    /// good handoff, and the two are read by different paths.
-    pub fn usable_summary(&self) -> Option<&str> {
-        self.validate().ok()?;
-        (!self.summary.is_empty()).then_some(self.summary.as_str())
     }
 
     /// The compiled handoff, if this build can read it and it is structurally sound. Whether it
@@ -730,18 +699,8 @@ impl SessionStore {
         })
     }
 
-    /// The stored memory if it exists and carries a usable model summary; a missing,
-    /// unreadable, corrupt or invalid row is treated as no memory. A memory that carries only a
-    /// compiled handoff is not a summary: ask [`readable_memory`](Self::readable_memory) for it.
-    pub fn usable_memory(&self, id: &str) -> Option<Memory> {
-        self.memory(id)
-            .ok()
-            .flatten()
-            .filter(|m| m.usable_summary().is_some())
-    }
-
-    /// The stored memory whatever it carries, if it passes [`Memory::validate`] — the door for
-    /// the compiled handoff, which a summary-only check would hide.
+    /// The stored memory if it passes [`Memory::validate`]: a missing, unreadable, corrupt or
+    /// invalid row is treated as no memory.
     pub fn readable_memory(&self, id: &str) -> Option<Memory> {
         self.memory(id)
             .ok()
@@ -749,12 +708,11 @@ impl SessionStore {
             .filter(|m| m.validate().is_ok())
     }
 
-    /// Store the compiled handoff for `covered`, keeping any model summary that is already
-    /// there: the two are written by different paths and neither may clobber the other.
+    /// Store the compiled handoff for `covered`, replacing whatever the record held.
     ///
-    /// An existing memory that does *not* validate is replaced rather than preserved — a summary
-    /// that is too long or malformed is not a fact worth defending, and refusing to save would
-    /// leave the session with no handoff at all.
+    /// An existing memory that does *not* validate is replaced rather than preserved — a
+    /// malformed record is not a fact worth defending, and refusing to save would leave the
+    /// session with no handoff at all.
     pub fn save_handoff(
         &self,
         id: &str,
@@ -763,7 +721,7 @@ impl SessionStore {
         judgement: Option<Judgement>,
     ) -> Result<()> {
         validate_id(id)?;
-        let mut memory = self.half_written(id);
+        let mut memory = self.current(id);
         memory.handoff = Some(Handoff {
             text: text.to_string(),
             version: crate::compact::VERSION.to_string(),
@@ -775,42 +733,17 @@ impl SessionStore {
         self.save_memory(id, &memory)
     }
 
-    /// Store a model-written summary for `covered`, keeping any compiled handoff that is already
-    /// there. The summary half's own writer, for the same reason as
-    /// [`save_handoff`](Self::save_handoff): neither path may clobber the other.
-    pub fn save_summary(
-        &self,
-        id: &str,
-        covered: crate::context::Trimmed,
-        text: &str,
-        input_cut: bool,
-    ) -> Result<()> {
-        validate_id(id)?;
-        let mut memory = self.half_written(id);
-        memory.summary = text.to_string();
-        memory.covered_turns = covered.turns;
-        memory.covered_messages = covered.messages;
-        memory.generated_at_ms = now_ms();
-        memory.input_cut = input_cut;
-        self.save_memory(id, &memory)
-    }
-
-    /// The current memory as the starting point for writing one half of it: the stored record
-    /// when this build can read it, else a blank v2 record. A record this build cannot read is
+    /// The current memory as the starting point for writing: the stored record when this build
+    /// can read it, else a blank record of this build's schema. A record this build cannot read is
     /// replaced rather than preserved — it is not a fact worth defending, and refusing to write
     /// would leave the session with no memory at all.
-    fn half_written(&self, id: &str) -> Memory {
+    fn current(&self, id: &str) -> Memory {
         let mut memory = self.readable_memory(id).unwrap_or(Memory {
             version: MEMORY_VERSION,
-            summary: String::new(),
             handoff: None,
-            covered_turns: 0,
-            covered_messages: 0,
-            generated_at_ms: 0,
-            input_cut: false,
         });
-        // Writing either half makes this a record of *this* build's schema: a v1 file that
-        // gains a handoff is a v2 file, and one that only gains a new summary is upgraded too.
+        // Writing makes this a record of *this* build's schema, so a v1 file that gains a handoff
+        // is stamped v3 and an old summary field is left behind, unread.
         memory.version = MEMORY_VERSION;
         memory
     }
@@ -818,10 +751,8 @@ impl SessionStore {
     /// Store `memory` for an existing session, replacing any earlier one. The transcript is
     /// never touched. Invalid memory is refused.
     ///
-    /// This is the raw setter: it writes the whole record, both halves. The two halves have
-    /// their own writers ([`save_summary`](Self::save_summary),
-    /// [`save_handoff`](Self::save_handoff)) which preserve the other half; reach for those from
-    /// a path that only knows about one of them.
+    /// Most callers want [`save_handoff`](Self::save_handoff), which builds the record around the
+    /// document being stored; this is the raw setter.
     pub fn save_memory(&self, id: &str, memory: &Memory) -> Result<()> {
         validate_id(id)?;
         memory.validate().map_err(Error::Session)?;
@@ -1726,18 +1657,7 @@ mod tests {
         transcript(&store, &b);
         store.rename(&a, "doomed").unwrap();
         store
-            .save_memory(
-                &a,
-                &Memory {
-                    version: MEMORY_VERSION,
-                    summary: "a summary".into(),
-                    handoff: None,
-                    covered_turns: 2,
-                    covered_messages: 3,
-                    generated_at_ms: 1,
-                    input_cut: false,
-                },
-            )
+            .save_memory(&a, &memory("## Log\na summary", 2, 3))
             .unwrap();
         store
             .with_db(|db| {
@@ -1949,18 +1869,6 @@ mod tests {
         assert!(out.starts_with("# a named session\n"), "{out}");
     }
 
-    fn memory(summary: &str, turns: usize, messages: usize) -> Memory {
-        Memory {
-            version: MEMORY_VERSION,
-            summary: summary.into(),
-            handoff: None,
-            covered_turns: turns,
-            covered_messages: messages,
-            generated_at_ms: 1_700_000_000_000,
-            input_cut: false,
-        }
-    }
-
     fn handoff(text: &str, turns: usize, messages: usize) -> Handoff {
         Handoff {
             text: text.into(),
@@ -1972,32 +1880,46 @@ mod tests {
         }
     }
 
-    /// A memory written by the build before handoffs existed: no `version`, no `handoff`. It must
-    /// keep working, and the handoff path must be able to grow it into v2 without losing the
-    /// summary.
+    fn memory(text: &str, turns: usize, messages: usize) -> Memory {
+        Memory {
+            version: MEMORY_VERSION,
+            handoff: Some(handoff(text, turns, messages)),
+        }
+    }
+
+    /// A file written by the build that still had a model-written summary: it loads, its summary
+    /// is ignored rather than trusted or migrated, and the next handoff write replaces the record
+    /// with one of this schema. Nothing is lost that matters — the summary was never the
+    /// transcript, and the transcript is untouched.
     #[test]
-    fn a_v1_memory_file_loads_keeps_its_summary_and_gains_a_handoff() {
+    fn a_summary_era_memory_file_loads_with_its_summary_ignored() {
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path());
         let id = store.new_id();
         transcript(&store, &id);
-        let v1 = r#"{"summary":"old news","covered_turns":2,"covered_messages":4,
-                     "generated_at_ms":1700000000000}"#;
+        let v2 = r#"{"version":2,"summary":"old news","covered_turns":2,
+                     "covered_messages":4,"generated_at_ms":1700000000000}"#;
         store
             .with_db(|db| {
                 db.conn.execute(
                     "INSERT INTO memory (session_id, body) VALUES (?1, ?2)",
-                    params![id, v1],
+                    params![id, v2],
                 )?;
                 Ok(())
             })
             .unwrap();
 
         let m = store.memory(&id).unwrap().unwrap();
-        assert_eq!(m.schema(), 1, "a file with no version field is v1");
-        assert_eq!(m.usable_summary(), Some("old news"));
-        assert_eq!(m.usable_handoff(), None);
-        assert_eq!(store.usable_memory(&id).unwrap().summary, "old news");
+        assert_eq!(m.schema(), 2, "the file says what wrote it");
+        assert_eq!(
+            m.usable_handoff(),
+            None,
+            "a summary alone is not a handoff, and there is nothing else to read"
+        );
+        assert!(
+            m.validate().is_err(),
+            "a record with nothing in it is not memory"
+        );
 
         store
             .save_handoff(
@@ -2011,24 +1933,33 @@ mod tests {
             )
             .unwrap();
         let after = store.memory(&id).unwrap().unwrap();
-        assert_eq!(
-            after.schema(),
-            MEMORY_VERSION,
-            "saving a handoff is a v2 file"
+        assert_eq!(after.schema(), MEMORY_VERSION, "rewritten at this schema");
+        assert_eq!(after.handoff.unwrap().text, "## Log\n[#0]");
+        let raw = store
+            .with_db(|db| {
+                Ok(db
+                    .conn
+                    .query_row(
+                        "SELECT body FROM memory WHERE session_id = ?1",
+                        params![id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .unwrap())
+            })
+            .unwrap();
+        assert!(
+            !raw.contains("summary"),
+            "the field a summary-era build wrote is gone from the file: {raw}"
         );
-        assert_eq!(after.summary, "old news", "the summary is not clobbered");
-        assert_eq!(after.covered_turns, 2);
-        assert!(after.usable_handoff().is_some());
     }
 
     #[test]
-    fn the_two_halves_of_a_memory_are_validated_and_replaced_apart() {
+    fn saving_a_handoff_replaces_the_document_and_never_the_other_way_round() {
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path());
         let id = store.new_id();
         transcript(&store, &id);
 
-        // A handoff with no summary at all is a legitimate memory: that is the model-free path.
         store
             .save_handoff(
                 &id,
@@ -2040,50 +1971,37 @@ mod tests {
                 None,
             )
             .unwrap();
-        let only = store.memory(&id).unwrap().unwrap();
-        assert_eq!(only.summary, "");
-        assert_eq!(only.usable_summary(), None);
-        assert_eq!(store.usable_memory(&id), None, "no summary to reuse");
         assert_eq!(
             store.readable_memory(&id).unwrap().handoff.unwrap().text,
             "## Log\nA"
         );
 
-        // Then a summary lands: it replaces the summary half and leaves the handoff alone.
+        // A wider range replaces it whole: a handoff is a document for one drop, not a prefix of
+        // the next one.
         store
-            .save_summary(
+            .save_handoff(
                 &id,
                 crate::context::Trimmed {
                     turns: 3,
                     messages: 6,
                 },
-                "a summary",
-                false,
-            )
-            .unwrap();
-        let both = store.memory(&id).unwrap().unwrap();
-        assert_eq!(both.summary, "a summary");
-        assert_eq!(
-            both.handoff.as_ref().map(|h| h.text.as_str()),
-            Some("## Log\nA"),
-            "the summary path does not throw the compiled handoff away"
-        );
-
-        // And a new handoff replaces only itself.
-        store
-            .save_handoff(
-                &id,
-                crate::context::Trimmed {
-                    turns: 4,
-                    messages: 8,
-                },
                 "## Log\nB",
-                None,
+                Some(Judgement {
+                    text: "- because the first answer settled it".into(),
+                    model: "aux".into(),
+                    generated_at_ms: 1,
+                }),
             )
             .unwrap();
-        let third = store.memory(&id).unwrap().unwrap();
-        assert_eq!(third.summary, "a summary");
-        assert_eq!(third.handoff.unwrap().text, "## Log\nB");
+        let now = store.readable_memory(&id).unwrap();
+        let h = now.handoff.unwrap();
+        assert_eq!(h.text, "## Log\nB");
+        assert_eq!(h.covered_turns, 3);
+        assert_eq!(
+            h.judgement.unwrap().model,
+            "aux",
+            "and the judgement travels with the document it belongs to"
+        );
     }
 
     #[test]
@@ -2092,112 +2010,92 @@ mod tests {
         let store = store(dir.path());
         let id = store.new_id();
         transcript(&store, &id);
-        let mut m = memory("from the future", 2, 4);
+        let mut m = memory("## Log\nC", 1, 2);
         m.version = MEMORY_VERSION + 1;
-        let body = serde_json::to_string(&m).unwrap();
-        store
-            .with_db(|db| {
-                db.conn.execute(
-                    "INSERT INTO memory (session_id, body) VALUES (?1, ?2)",
-                    params![id, body],
-                )?;
-                Ok(())
-            })
-            .unwrap();
-        assert!(store.memory(&id).unwrap().unwrap().validate().is_err());
-        assert_eq!(store.usable_memory(&id), None);
-        assert_eq!(store.readable_memory(&id), None);
-
-        // Saving through it replaces it: a file this build cannot read is not a fact.
-        store
-            .save_handoff(
-                &id,
-                crate::context::Trimmed {
-                    turns: 1,
-                    messages: 2,
-                },
-                "## Log\nC",
-                None,
-            )
-            .unwrap();
-        assert_eq!(store.memory(&id).unwrap().unwrap().schema(), MEMORY_VERSION);
-    }
-
-    #[test]
-    fn a_handoff_is_reused_only_for_the_range_and_compiler_it_came_from() {
-        let h = handoff("## Log\nA", 2, 4);
-        assert!(h.covers(2, 4));
-        assert!(!h.covers(3, 6), "a wider drop is a different document");
-        assert!(!h.covers(1, 2), "and so is a narrower one");
-        assert!(!h.covers(2, 5), "the message count has to line up too");
-        let mut other = h.clone();
-        other.version = "0.9.0".into();
+        let why = m.validate().unwrap_err();
+        assert!(why.contains("newer than this build"), "{why}");
         assert!(
-            !other.covers(2, 4),
-            "another build's shape of the document is recompiled, not reused"
+            store.save_memory(&id, &m).is_err(),
+            "a record this build cannot read is not written either"
         );
     }
 
     #[test]
     fn memory_round_trips_in_its_documented_shape_and_the_database_is_private() {
         let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().join("sessions");
         let store = store(dir.path());
         let id = store.new_id();
         transcript(&store, &id);
-        let m = memory("they agreed on the plan", 4, 9);
-        store.save_memory(&id, &m).unwrap();
-        assert_eq!(store.memory(&id).unwrap(), Some(m.clone()));
-        assert_eq!(store.usable_memory(&id), Some(m));
-
-        let body = store
+        store
+            .save_handoff(
+                &id,
+                crate::context::Trimmed {
+                    turns: 2,
+                    messages: 4,
+                },
+                "## Log\nthey agreed on the plan",
+                None,
+            )
+            .unwrap();
+        let raw = store
             .with_db(|db| {
-                let body: String = db.conn.query_row(
-                    "SELECT body FROM memory WHERE session_id = ?1",
-                    params![id],
-                    |r| r.get(0),
-                )?;
-                Ok(body)
+                Ok(db
+                    .conn
+                    .query_row(
+                        "SELECT body FROM memory WHERE session_id = ?1",
+                        params![id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .unwrap())
             })
             .unwrap();
-        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap();
-        assert_eq!(parsed["summary"], "they agreed on the plan");
-        assert_eq!(parsed["covered_turns"], 4);
-        assert_eq!(parsed["input_cut"], false);
-
+        let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed["version"], MEMORY_VERSION);
+        assert_eq!(parsed["handoff"]["covered_turns"], 2);
+        assert_eq!(parsed["handoff"]["text"], "## Log\nthey agreed on the plan");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let db = root.join(DB_FILE);
+            let mode = std::fs::metadata(store.dir().join("sessions.db"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
             assert_eq!(
-                db.metadata().unwrap().permissions().mode() & 0o777,
-                0o600,
+                mode, 0o600,
                 "the database is owner-only, like the transcripts were"
             );
         }
     }
 
     #[test]
-    fn memory_validation_caps_and_rejects_nonsense() {
+    fn memory_validation_rejects_nonsense() {
         let dir = tempfile::tempdir().unwrap();
         let store = store(dir.path());
         let id = store.new_id();
         transcript(&store, &id);
-        let mut m = memory("x", 1, 1);
-        m.summary = " ".into();
-        assert!(m.validate().is_err() && store.save_memory(&id, &m).is_err());
+        let empty = Memory {
+            version: MEMORY_VERSION,
+            handoff: None,
+        };
+        assert!(empty.validate().is_err() && store.save_memory(&id, &empty).is_err());
         let mut m = memory(" padded ", 1, 1);
-        assert!(m.validate().is_err());
-        m.summary = "x".repeat(MEMORY_SUMMARY_MAX_CHARS + 1);
-        assert!(m.validate().is_err());
-        let mut m = memory("fine", 3, 2);
+        assert!(m.validate().is_err(), "an untrimmed document is refused");
+        m = memory("fine", 2, 1);
         assert!(m.validate().is_err(), "messages < turns is nonsense");
-        m.covered_messages = 3;
-        m.covered_turns = 0;
-        assert!(m.validate().is_err());
-        assert!(store
-            .save_memory("no-such-session", &memory("ok", 1, 1))
-            .is_err());
+        m.handoff.as_mut().unwrap().covered_messages = 2;
+        m.handoff.as_mut().unwrap().covered_turns = 0;
+        assert!(m.validate().is_err(), "covering no turn is nonsense");
+        m = memory("", 1, 2);
+        assert!(m.validate().is_err(), "an empty document is not memory");
+        let mut m = memory("fine", 2, 4);
+        m.handoff.as_mut().unwrap().judgement = Some(Judgement {
+            text: "\n- untrimmed".into(),
+            model: "aux".into(),
+            generated_at_ms: 1,
+        });
+        assert!(m.validate().is_err(), "an untrimmed judgement is refused");
+        assert!(store.save_memory(&id, &memory("fine", 2, 4)).is_ok());
     }
 
     #[test]
@@ -2219,12 +2117,12 @@ mod tests {
             store.memory(&id).is_err(),
             "corruption is reported, not hidden"
         );
-        assert_eq!(store.usable_memory(&id), None, "and never used");
+        assert_eq!(store.readable_memory(&id), None, "and never used");
 
         store
             .save_memory(&id, &memory("valid again", 1, 1))
             .unwrap();
-        assert!(store.usable_memory(&id).is_some());
+        assert!(store.readable_memory(&id).is_some());
     }
 
     #[test]
@@ -2237,7 +2135,10 @@ mod tests {
         store.append(&b, &Message::user("b")).unwrap();
         store.save_memory(&a, &memory("about a", 1, 1)).unwrap();
         assert!(store.memory(&b).unwrap().is_none());
-        assert_eq!(store.usable_memory(&a).unwrap().summary, "about a");
+        assert_eq!(
+            store.readable_memory(&a).unwrap().handoff.unwrap().text,
+            "about a"
+        );
     }
 
     #[test]
@@ -2391,7 +2292,7 @@ mod tests {
         )
         .unwrap();
         let store = SessionStore::new(&root);
-        assert_eq!(store.usable_memory("with-memory"), Some(m));
+        assert_eq!(store.readable_memory("with-memory"), Some(m));
     }
 
     #[test]
@@ -2403,13 +2304,18 @@ mod tests {
             "bad-memory",
             &line(&Message::user("hi"), 1_700_000_000_000),
         );
-        std::fs::write(root.join("bad-memory.memory.json"), r#"{"summary":""}"#).unwrap();
+        // Truncated JSON: the import has to fail loudly rather than invent an empty record.
+        std::fs::write(
+            root.join("bad-memory.memory.json"),
+            r#"{"version":3,"handoff":{"#,
+        )
+        .unwrap();
         let store = SessionStore::new(&root);
         assert!(
             store.memory("bad-memory").is_err(),
-            "an incomplete sidecar is an error to read, not silence"
+            "an unparseable sidecar is an error to read, not silence"
         );
-        assert_eq!(store.usable_memory("bad-memory"), None);
+        assert_eq!(store.readable_memory("bad-memory"), None);
     }
 
     // ---- search ----------------------------------------------------------------

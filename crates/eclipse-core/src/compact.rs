@@ -1989,14 +1989,12 @@ fn omitted_room(lines: &[Line]) -> usize {
         + 1
 }
 
-const DROPPABLE_SECTIONS: [&str; 6] = [
-    "threads",
-    "error_names",
-    "fixes",
-    "earlier",
-    "memory",
-    "judgement",
-];
+/// Sections given up, in order, when the document will not fit. Everything here can be recovered
+/// from the transcript — the log rows are `[#N]` pointers, and files, commands and error names are
+/// re-extractable. The judgement section is *not* on this list: it is the one part of a handoff no
+/// later reader can reconstruct, so [`fit`] gives it up only after every other measure, including
+/// trimming the log, has failed.
+const DROPPABLE_SECTIONS: [&str; 5] = ["threads", "error_names", "fixes", "earlier", "memory"];
 
 fn drop_section(proj: &mut Projection, name: &str) {
     match name {
@@ -2074,6 +2072,13 @@ fn trim_sections(
     while text.len() > budget && work.verbatim.len() > 400 {
         let next = (work.verbatim.len() * 2 / 3).max(400);
         work.verbatim = elide(&work.verbatim, next);
+        text = render(&work, session_id, limits, lines);
+    }
+    // Last resort, after the log, the files, the sections and the verbatim block have all been
+    // squeezed. It is still possible for a document to be elided to fit with this section inside
+    // the cut; that is why the caller checks for the heading before it claims the bullets shipped.
+    if text.len() > budget && has_section(&work, "judgement") {
+        drop_section(&mut work, "judgement");
         text = render(&work, session_id, limits, lines);
     }
     text

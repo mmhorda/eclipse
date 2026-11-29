@@ -746,7 +746,7 @@ mod tests {
         s.routes = chain();
         s.roles = roles(Some("cheap"));
         assert!(
-            flat(&s.detail(&plain())).contains("roles summary \u{2192} cheap"),
+            flat(&s.detail(&plain())).contains("roles judgement \u{2192} cheap"),
             "{}",
             s.detail(&plain())
         );
@@ -774,7 +774,7 @@ mod tests {
             plugin_problems: Vec::new(),
         };
         assert!(
-            flat(&panel.render(&plain())).contains("roles summary \u{2192} cheap"),
+            flat(&panel.render(&plain())).contains("roles judgement \u{2192} cheap"),
             "{}",
             panel.render(&plain())
         );
@@ -787,7 +787,7 @@ mod tests {
         let both = eclipse_core::router::role_table(Some("cheap"), Some("big"), "local", false);
         assert_eq!(
             roles_line(&both).unwrap(),
-            "summary \u{2192} cheap, delegate \u{2192} big"
+            "judgement \u{2192} cheap, delegate \u{2192} big"
         );
         let delegate_only = eclipse_core::router::role_table(None, Some("big"), "local", false);
         assert_eq!(roles_line(&delegate_only).unwrap(), "delegate \u{2192} big");
@@ -801,7 +801,7 @@ mod tests {
         let pinned = eclipse_core::router::role_table(Some("cheap"), Some("big"), "local", true);
         assert_eq!(
             roles_line(&pinned).unwrap(),
-            "summary \u{2192} local (pinned), delegate \u{2192} local (pinned)"
+            "judgement \u{2192} local (pinned), delegate \u{2192} local (pinned)"
         );
         assert!(pinned.iter().all(|r| !r.set && r.pinned));
     }

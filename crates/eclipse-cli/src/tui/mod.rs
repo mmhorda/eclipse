@@ -343,6 +343,16 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                                 ask_models(&l, &mut app, &arg, &mut model);
                             }
                             Command::Sessions => ask_sessions(&l, &mut app),
+                            Command::Compress => {
+                                l.agent.compress_now();
+                                app.note(
+                                    NoteKind::Info,
+                                    "compacted: the next request keeps the first turn and the \
+                                     newest turns and replaces the middle with the compiled \
+                                     handoff; the transcript is unchanged"
+                                        .to_string(),
+                                );
+                            }
                             Command::New => {
                                 let welcome = app.blocks.iter().find_map(|b| match b {
                                     Block::Welcome(w) => Some(w.clone()),
@@ -907,6 +917,8 @@ enum Command {
     Sessions,
     /// `/new`: start a session that does not exist yet.
     New,
+    /// `/compress`: compact this session from the next request on.
+    Compress,
     /// Nothing ran: no such command here. The note saying so is already in the transcript.
     Unknown,
 }
@@ -947,6 +959,7 @@ fn command(app: &mut App, cmd: &str, running_cancel: &mut Option<Cancel>) -> Com
             app.note(NoteKind::Info, detail.trim_start().to_string());
         }
         "/clear" => app.blocks.clear(),
+        "/compress" => return Command::Compress,
         "/resume" => return Command::Sessions,
         "/model" => return Command::Ask(arg.to_string()),
         other => {
@@ -1163,7 +1176,17 @@ mod tests {
         typed(&mut a, "/");
         assert_eq!(
             menu_names(&a),
-            ["/new", "/resume", "/model", "/id", "/status", "/clear", "/help", "/exit"]
+            [
+                "/new",
+                "/resume",
+                "/model",
+                "/id",
+                "/status",
+                "/compress",
+                "/clear",
+                "/help",
+                "/exit"
+            ]
         );
         assert_eq!(a.menu.as_ref().map(|m| m.cursor), Some(0));
         assert_eq!(a.input, "/");
@@ -1246,7 +1269,7 @@ mod tests {
         act(&mut a, key(KeyCode::Backspace));
         assert_eq!(menu_names(&a), ["/resume", "/status"]);
         act(&mut a, key(KeyCode::Backspace));
-        assert_eq!(menu_names(&a).len(), 8, "back to the bare slash");
+        assert_eq!(menu_names(&a).len(), 9, "back to the bare slash");
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "an empty line has no menu");
 

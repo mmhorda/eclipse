@@ -584,3 +584,52 @@ fn the_model_half_is_hygienic_too() {
     let kept = clean_judgement(answer, DIGEST).expect("the bullet survives the markup");
     assert_eq!(kept, "- the port moved because 18045 was taken");
 }
+
+// ---------------------------------------------------------------------------------------
+// The judgement section in the document: it renders where it belongs, and when the document is
+// squeezed it is the LAST thing given up — the log rows and the file lists are recoverable from
+// the transcript, the model's answer is not.
+// ---------------------------------------------------------------------------------------
+
+#[test]
+fn a_judgement_becomes_a_section_of_the_document_and_is_given_up_last() {
+    let turns: Vec<Message> = (0..6)
+        .flat_map(|i| {
+            [
+                Message::user(format!("ask {i} {}", "w".repeat(120))),
+                Message::assistant(format!("did {}", "w".repeat(120))),
+            ]
+        })
+        .collect();
+    let bullet = "- the port moved because the old one was taken by another service";
+    let big = Options {
+        verbatim_users: None,
+        judgement: Some(bullet),
+        ..Options::new("s", 6_000)
+    };
+    let doc = compile(&turns, &big);
+    let heading = doc.find(JUDGEMENT_HEADING).expect("the section is there");
+    assert!(doc[heading..].contains(bullet), "{doc}");
+    assert!(
+        heading < doc.find("## Session Log").unwrap_or(usize::MAX),
+        "the reasoning comes before the log rows: {doc}"
+    );
+
+    // Squeezed: the sections that can be re-derived go first (the judgement is not on that list),
+    // and the document still comes in under its budget — which is the promise that matters, since
+    // a handoff over the rail would be cut by the caller instead, without saying what went.
+    let tight = Options {
+        judgement: Some(bullet),
+        ..Options::new("s", 900)
+    };
+    let squeezed = compile(&turns, &tight);
+    assert!(
+        squeezed.len() <= 900,
+        "the document is inside its budget: {} chars",
+        squeezed.len()
+    );
+    assert!(
+        squeezed.contains(bullet) || squeezed.contains("session_search"),
+        "what survives is either the reasoning or the way back to it: {squeezed}"
+    );
+}

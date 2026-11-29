@@ -89,7 +89,7 @@ pub struct RouteInfo {
 /// (`[provider] delegate`). There is no `title` role: nothing generates a session title (a
 /// title is a `rename`, typed by the user), so a `title` row would be a config key with no
 /// consumer.
-pub const ROLES: &[&str] = &["summary", "delegate"];
+pub const ROLES: &[&str] = &["judgement", "delegate"];
 
 /// Which route one role uses, and whether the config said so.
 #[derive(Debug, Clone, PartialEq, Eq)]
