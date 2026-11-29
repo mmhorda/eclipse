@@ -3452,3 +3452,75 @@ fn context_show_does_not_invent_a_window() {
     assert!(text.contains("# window: unknown"), "{text}");
     assert!(text.contains("# budget: none"), "{text}");
 }
+
+/// `eclipse context handoff` prints what a compaction would put in the system prompt: read out
+/// of the transcript, bounded, and citing rows the session actually has.
+#[test]
+fn context_handoff_prints_the_compiled_middle() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".eclipse");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\n\
+         [context]\nprotect_last_n = 2\nhandoff_chars = 4000\n",
+    )
+    .unwrap();
+
+    let store = eclipse_core::session::SessionStore::new(dir.join("state/sessions"));
+    store
+        .append(
+            "handoff-1",
+            &eclipse_core::message::Message::user("fix the port in /etc/eclipse/config.toml"),
+        )
+        .unwrap();
+    for index in 0..6 {
+        store
+            .append(
+                "handoff-1",
+                &eclipse_core::message::Message::assistant(format!("step {index} done")),
+            )
+            .unwrap();
+        store
+            .append(
+                "handoff-1",
+                &eclipse_core::message::Message::user(format!("and now step {index}")),
+            )
+            .unwrap();
+    }
+
+    let out = run(home.path(), &["context", "handoff", "-s", "handoff-1"]);
+    let text = stdout(&out);
+    assert!(out.status.success(), "{text}");
+    assert!(text.contains("## Original Request"), "{text}");
+    assert!(
+        text.contains("fix the port in /etc/eclipse/config.toml"),
+        "the first ask is not in the handoff: {text}"
+    );
+    assert!(text.contains("## Session Log (oldest first)"), "{text}");
+    assert!(text.contains("[#"), "no row is cited: {text}");
+    assert!(
+        text.lines().any(|line| line.starts_with("# ") && line.contains("compiled to")),
+        "the header does not say what was compiled: {text}"
+    );
+
+    // A budget too small to say everything still says something, and says what it left out.
+    let small = stdout(&run(
+        home.path(),
+        &["context", "handoff", "-s", "handoff-1", "--chars", "300"],
+    ));
+    assert!(small.contains("omitted") || small.contains("compiled to 3"), "{small}");
+
+    // JSON for anything that wants to read it.
+    let json = stdout(&run(
+        home.path(),
+        &["context", "handoff", "-s", "handoff-1", "--json"],
+    ));
+    let value: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+    assert_eq!(value["session"], "handoff-1");
+    assert!(value["handoff"].as_str().unwrap().contains("## Session Log"));
+
+    // An unknown session is an error, not an empty handoff.
+    let missing = run(home.path(), &["context", "handoff", "-s", "nope"]);
+    assert!(!missing.status.success());
+}

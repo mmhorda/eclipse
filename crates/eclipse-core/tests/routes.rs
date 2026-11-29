@@ -543,8 +543,8 @@ async fn a_dead_aux_route_costs_the_summary_and_nothing_else() {
             .unwrap()
             .last()
             .unwrap()
-            .contains("[trimmed "),
-        "the plain trim note stands in for the summary"
+            .contains("[compiled "),
+        "the compiled handoff stands in for the summary"
     );
     assert!(events.iter().any(|e| matches!(
         e,

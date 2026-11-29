@@ -30,7 +30,7 @@ fn function_kind() -> String {
     "function".into()
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
     #[serde(default)]
@@ -52,6 +52,25 @@ pub struct Message {
     pub tool_calls: Vec<ToolCall>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// The row's sequence number in the session store, when this message was loaded from one.
+    /// Not wire payload and not persisted (the row already carries it): it exists so a compiled
+    /// handoff can cite `[#N]` and that ref lands on a real row.
+    #[serde(skip)]
+    pub seq: Option<u64>,
+}
+
+/// Two messages are the same when they say the same thing. `seq` is provenance — the row a
+/// message came from — not part of its identity, so a message built in a test equals the same
+/// message loaded from a session.
+impl PartialEq for Message {
+    fn eq(&self, other: &Self) -> bool {
+        self.role == other.role
+            && self.content == other.content
+            && self.reasoning == other.reasoning
+            && self.finish_reason == other.finish_reason
+            && self.tool_calls == other.tool_calls
+            && self.tool_call_id == other.tool_call_id
+    }
 }
 
 impl Message {
@@ -75,6 +94,7 @@ impl Message {
             finish_reason: None,
             tool_calls: calls,
             tool_call_id: None,
+            seq: None,
         }
     }
 
@@ -86,6 +106,7 @@ impl Message {
             finish_reason: None,
             tool_calls: Vec::new(),
             tool_call_id: Some(call_id.into()),
+            seq: None,
         }
     }
 
@@ -97,6 +118,7 @@ impl Message {
             finish_reason: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
+            seq: None,
         }
     }
 }

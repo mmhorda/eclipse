@@ -827,6 +827,9 @@ pub struct ContextPolicyConfig {
     /// The window to assume when the endpoint advertises none (`/props`, `/v1/models`). `0`
     /// means assume nothing: a request is never shortened on a guessed window.
     pub window_tokens: usize,
+    /// Hard cap, in characters, on the compiled handoff that stands in for the dropped middle.
+    /// A handoff that grows to fill the window would defeat the point of compacting it.
+    pub handoff_chars: usize,
 }
 
 impl Default for ContextPolicyConfig {
@@ -835,6 +838,7 @@ impl Default for ContextPolicyConfig {
             compact_at: 0.85,
             protect_last_n: crate::context::DEFAULT_PROTECT_LAST_N,
             window_tokens: 0,
+            handoff_chars: 6_000,
         }
     }
 }
@@ -856,6 +860,13 @@ impl ContextPolicyConfig {
                 "context.compact_at: {} is not a share of the window; use 0.85 for 85%, or 0 to \
                  turn the threshold off",
                 self.compact_at
+            )));
+        }
+        if self.handoff_chars < 200 {
+            return Err(Error::Config(format!(
+                "context.handoff_chars: {} is too small to compile a handoff; 200 is the floor \
+                 and 6000 is the default",
+                self.handoff_chars
             )));
         }
         Ok(())
@@ -1617,6 +1628,8 @@ deferred = []
 # The window to assume when the endpoint advertises none. 0 = assume nothing, so nothing is
 # dropped on a guessed window — set this for a server that will not say (e.g. 131072).
 # window_tokens = 0
+# Hard cap, in characters, on the compiled handoff that stands in for the dropped middle.
+# handoff_chars = 6000
 
 [plugins]
 # Where shared plugins live (default: <config dir>/plugins). A profile's own

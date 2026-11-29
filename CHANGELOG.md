@@ -78,6 +78,17 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Changed
 
+- **The dropped middle is compiled, not paraphrased.** Where a shortened request used to say
+  "[trimmed N older turns]" — or carry a model-written summary — it now carries a deterministic
+  handoff: the original request, the user's constraints quoted verbatim, blocked calls, fixes,
+  error names, files touched with the verb they got, commands with their outcomes (failures
+  reserve their place before recency), open threads, and a session log citing `[#N]` row numbers.
+  Nothing is summarised, so nothing can be invented, and the same transcript twice produces the
+  same bytes. It costs no provider request and no tokens to build. Bounded by
+  `[context] handoff_chars` (6000) and never more than a quarter of the request's own rail;
+  `eclipse context handoff -s <id>` prints what it would inject (`--chars`, `--json`). A failed
+  or disabled summary now falls back to this instead of a bare note.
+
 - **A long request is compacted at 85% of the model's own window, and the readout says so.**
   `[context]` is new: `compact_at` (default `0.85`, `0` turns it off), `protect_last_n`
   (default 20 turns kept verbatim at the tail) and `window_tokens` (a window to assume when the

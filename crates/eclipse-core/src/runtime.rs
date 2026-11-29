@@ -189,6 +189,8 @@ pub struct Agent {
     compact_at: f64,
     /// A window to assume when the endpoint advertises none (0 = assume nothing).
     window_tokens: usize,
+    /// Hard cap on the compiled handoff that stands in for the dropped middle.
+    handoff_chars: usize,
     /// What the endpoint said it can hold, or 0 for "it did not say". Written by whoever
     /// probed it — at startup, and again after a `/model` switch — and read by the loop, so
     /// the rail and the readout can never disagree.
@@ -461,6 +463,7 @@ impl Agent {
             protect_last_n: crate::context::DEFAULT_PROTECT_LAST_N,
             compact_at: crate::config::ContextPolicyConfig::default().compact_at,
             window_tokens: 0,
+            handoff_chars: 6_000,
             advertised_window: std::sync::atomic::AtomicUsize::new(0),
             context_summarize: false,
             lock_wait: crate::session::LOCK_WAIT,
@@ -591,6 +594,7 @@ impl Agent {
             compact_at: self.compact_at,
             protect_last_n: self.protect_last_n,
             window_tokens: self.window_tokens,
+            handoff_chars: self.handoff_chars,
         };
         policy.budget_for(self.context_window())
     }
@@ -654,11 +658,26 @@ impl Agent {
         compact_at: f64,
         protect_last_n: usize,
         window_tokens: usize,
+        handoff_chars: usize,
     ) -> Self {
         self.compact_at = compact_at;
         self.protect_last_n = protect_last_n;
         self.window_tokens = window_tokens;
+        self.handoff_chars = handoff_chars;
         self
+    }
+
+    /// The character budget for a compiled handoff: `[context] handoff_chars`, but never more
+    /// than a quarter of the request's own rail. A handoff that competes with the protected tail
+    /// for the same window is a second context problem rather than a fix for the first.
+    pub fn handoff_budget(&self) -> usize {
+        let rail_chars = self.context_budget().saturating_mul(4);
+        let share = if rail_chars == 0 {
+            self.handoff_chars
+        } else {
+            rail_chars / 4
+        };
+        self.handoff_chars.min(share).max(200)
     }
 
     /// How many turns stay verbatim at the tail when the budget is exceeded (0 is read as 1:
@@ -1146,6 +1165,7 @@ impl Agent {
             cfg.context.compact_at,
             cfg.context.protect_last_n,
             cfg.context.window_tokens,
+            cfg.context.handoff_chars,
         )
         .with_lock_wait(std::time::Duration::from_secs(cfg.sessions.lock_wait_secs))
         .with_routes(routes, chain.source)
@@ -1197,6 +1217,31 @@ impl Agent {
             history.push(msg);
         }
         Ok(())
+    }
+
+    /// Compile the dropped middle into the note that replaces it.
+    ///
+    /// Deterministic and local: the same dropped turns produce the same bytes, so this can run
+    /// on every request without costing a token or a round trip. `handoff_chars` bounds it, and
+    /// the trim note stays underneath so the count of turns left out is still stated in the same
+    /// words it always was.
+    fn compiled_note(
+        &self,
+        session_id: Option<&str>,
+        history: &[Message],
+        dropped: std::ops::Range<usize>,
+        trimmed: crate::context::Trimmed,
+    ) -> String {
+        let turns = &history[dropped];
+        let options = crate::compact::Options {
+            verbatim_users: None,
+            ..crate::compact::Options::new(session_id.unwrap_or_default(), self.handoff_budget())
+        };
+        let handoff = crate::compact::compile(turns, &options);
+        if handoff.trim().is_empty() {
+            return crate::context::trim_note(trimmed);
+        }
+        format!("{handoff}\n\n{}", crate::context::compiled_tail(trimmed))
     }
 
     /// Ask the auxiliary provider (without tools, not streamed) to summarise the dropped turns.
@@ -1515,11 +1560,15 @@ impl Agent {
                         }
                         n
                     }
+                    // A failed summary is not a reason to hand over nothing: the compiled
+                    // handoff is deterministic and needs no provider, so it ships either way.
                     Summary::Failed(reason) => {
                         summary_error = Some(reason.clone());
-                        crate::context::trim_note(trimmed)
+                        self.compiled_note(Some(session_id), &history, windows.dropped(), trimmed)
                     }
-                    Summary::Untried => crate::context::trim_note(trimmed),
+                    Summary::Untried => {
+                        self.compiled_note(Some(session_id), &history, windows.dropped(), trimmed)
+                    }
                 });
             }
             let mut messages =
@@ -2624,7 +2673,7 @@ mod tests {
 
         // A window in the config is used when the endpoint says nothing — and it beats what
         // the endpoint said, because it is what the person running this chose.
-        let stated = fresh().with_context_policy(0.85, 20, 131_072);
+        let stated = fresh().with_context_policy(0.85, 20, 131_072, 6_000);
         stated.set_advertised_window(327_680);
         assert_eq!(stated.context_window(), 131_072);
         assert_eq!(stated.context_budget(), 111_411);
@@ -2635,10 +2684,96 @@ mod tests {
         assert_eq!(pinned.context_budget(), 50_000);
         assert!(pinned.context_budget_is_configured());
 
-        let off = fresh().with_context_policy(0.0, 20, 0);
+        let off = fresh().with_context_policy(0.0, 20, 0, 6_000);
         off.set_advertised_window(327_680);
         assert_eq!(off.context_budget(), 0, "compact_at = 0 means no rail");
         assert!(!off.context_budget_is_configured());
+    }
+
+    /// What replaces the dropped middle is a compiled handoff, not a bare "trimmed" note — and
+    /// the request carries it, which is the only place it matters.
+    #[tokio::test]
+    async fn the_dropped_middle_is_replaced_by_a_compiled_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![Message::assistant("done")]);
+        let a = agent_with(p.clone(), dir.path(), 3)
+            .with_context_budget(1_500)
+            .with_context_summary(false);
+        let store = SessionStore::new(dir.path().join("sessions"));
+        store
+            .append(
+                "s",
+                &Message::user("read /etc/eclipse/config.toml and fix the port"),
+            )
+            .unwrap();
+        store
+            .append(
+                "s",
+                &Message::assistant_tool_calls(
+                    None,
+                    vec![ToolCall {
+                        id: "c1".into(),
+                        kind: "function".into(),
+                        function: crate::message::FunctionCall {
+                            name: "read_file".into(),
+                            arguments: r#"{"path":"/etc/eclipse/config.toml"}"#.into(),
+                        },
+                    }],
+                ),
+            )
+            .unwrap();
+        store
+            .append(
+                "s",
+                &Message::tool_result("c1", r#"{"output":"base_url = 8080","exit_code":0}"#),
+            )
+            .unwrap();
+        for i in 0..30 {
+            store
+                .append(
+                    "s",
+                    &Message::user(format!("filler {i} {}", "x".repeat(200))),
+                )
+                .unwrap();
+            store
+                .append("s", &Message::assistant(format!("ok {i}")))
+                .unwrap();
+        }
+        a.run(Some("s"), "next", &DenyAll, &|_| {}).await.unwrap();
+
+        let seen = p.seen.lock().unwrap();
+        let sent = seen.last().expect("one request was made");
+        let system = sent
+            .iter()
+            .find(|m| m.role == Role::System)
+            .and_then(|m| m.content.clone())
+            .unwrap_or_default();
+        assert!(
+            system.contains("## Session Log (oldest first)"),
+            "the handoff is not in the request: {system}"
+        );
+        assert!(
+            system.contains("[#") && system.contains("user: filler"),
+            "no dropped row is cited: {system}"
+        );
+        // The first turn is head, not middle: it must still be there verbatim, in the request
+        // itself rather than compiled into the handoff.
+        assert!(
+            sent.iter().any(|m| m
+                .content
+                .as_deref()
+                .is_some_and(|c| c.contains("read /etc/eclipse/config.toml"))),
+            "the head was compacted away instead of kept verbatim"
+        );
+        assert!(
+            system.contains("[compiled") && system.contains("older turn"),
+            "the count of what was left out is not stated: {system}"
+        );
+        assert!(
+            system.len() < 4_000,
+            "the handoff was not bounded: {} chars",
+            system.len()
+        );
     }
 
     /// The rail the readout prints and the rail the loop trims to are one number: a request
@@ -2648,7 +2783,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let p = Scripted::new(vec![Message::assistant("done")]);
         let a = agent_with(p.clone(), dir.path(), 3)
-            .with_context_policy(0.5, 2, 0)
+            .with_context_policy(0.5, 2, 0, 6_000)
             .with_context_summary(false);
         // A 500-token window means a 250-token rail.
         a.set_advertised_window(500);
@@ -2684,7 +2819,7 @@ mod tests {
         assert!(
             sent.iter()
                 .filter_map(|m| m.content.as_deref())
-                .any(|c| c.contains("[trimmed")),
+                .any(|c| c.contains("[compiled")),
             "the prompt says what it left out"
         );
         // And the stored session still has everything — the sixteen turns plus this prompt and
@@ -2716,7 +2851,10 @@ mod tests {
         let last = seen.last().unwrap();
         assert_eq!(last[0].role, Role::System);
         let sys = last[0].content.as_deref().unwrap();
-        assert!(sys.starts_with("sys") && sys.contains("[trimmed "), "{sys}");
+        assert!(
+            sys.starts_with("sys") && sys.contains("[compiled "),
+            "{sys}"
+        );
         assert_eq!(last.last().unwrap().role, Role::User);
         assert!(last
             .last()
@@ -3113,7 +3251,7 @@ mod tests {
             let main = p.main_seen.lock().unwrap();
             let sys = system_text(main.last().unwrap());
             assert!(
-                sys.contains("[trimmed ") && !sys.contains("[summarised"),
+                sys.contains("[compiled ") && !sys.contains("[summarised"),
                 "{sys}"
             );
             assert_eq!(a.store().load(&sid).unwrap().len(), 8);
@@ -3237,7 +3375,7 @@ mod tests {
         let (_a, _) = run_with_growing_current_turn(p.clone(), dir.path()).await;
         assert_eq!(p.summary_calls(), 1);
         let main = p.main_seen.lock().unwrap();
-        assert!(system_text(&main[1]).contains("[trimmed 2 older turns"));
+        assert!(system_text(&main[1]).contains("[compiled 2 older turns"));
     }
 
     #[tokio::test]
@@ -3505,7 +3643,7 @@ mod tests {
         .await;
         assert_eq!(p.summary_calls(), 0);
         let first = system_text(&p.main_seen.lock().unwrap()[0]).to_string();
-        assert!(first.contains("[trimmed ") && !first.contains("REMEMBERED"));
+        assert!(first.contains("[compiled ") && !first.contains("REMEMBERED"));
         assert_eq!(trims(&events)[0].1, MemoryStatus::NotUsed);
     }
 

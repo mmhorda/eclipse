@@ -1703,8 +1703,40 @@ session left whole), two on the policy (defaults and `budget_for`, and a `compac
 llama.cpp-shaped stub advertising `n_ctx = 327680`: the panel read
 `budget 279K of 328K window` and the `run` bar filled to `46/279K`.
 
-**Still open in M22:** 22b (the compiler that fills the middle instead of dropping it), 22c
-(the bounded judgement pass), 22d (the verify/compare harness). 22a is closed.
+**22b — the compiler core is in.** `crates/eclipse-core/src/compact.rs` is the port of
+`compiler.py`: classify every middle message, read what is typed (`files_modified`,
+`exit_code`, `*Error`/errno names, safe paths out of call arguments, shell commands with their
+outcomes), then render under a hard budget — Original Request, Constraints (the user's own
+words), Blocked, Errors & Fixes, Error Names Seen, Files Touched, Commands Run (failures reserve
+their place, then recency), Open Threads, and a Session Log of one line per message with `[#N]`
+refs. Nothing is paraphrased, so nothing can be invented, and the same input twice is
+byte-identical (tested on 1 000 messages).
+
+Untrusted text is handled as untrusted: ANSI and control characters go, `<|…|>`/`</s>`/`<think`
+markers become `[marker]`, `##` cannot open a heading, and `safe_path` refuses a path with a
+newline in it — a tool result cannot forge a section. Fitting goes oldest-log-lines → ledgers
+alternately → whole droppable sections → a tight one-line log header → a word-boundary cut, and
+every removal is counted in the text.
+
+**It is wired in and it is what a long session gets.** `Agent::compiled_note` compiles the
+dropped middle on every request that needs one (no provider call, no token spent), bounded by
+`[context] handoff_chars` (default 6000) *and* by a quarter of the request's own rail — a handoff
+that competes with the protected tail would be a second context problem. The `[summarised …]`
+path is untouched; a failed or disabled summary now falls back to the handoff instead of a bare
+"trimmed" note. `eclipse context handoff -s <id>` prints exactly what a compaction would inject
+(`--chars`, `--json`), and `messages.seq` now travels with a loaded message so a `[#N]` ref lands
+on a real row.
+
+Verified live: a session grown against a llama.cpp-shaped stub to 32 messages with
+`context_budget_tokens = 1200` produced a handoff in the request body — `## Blocked` naming the
+failed `read_file`, `- /etc/eclipse/config.toml — read failed`, and a log of `[#0]…[#31]` rows —
+at 1 168 chars inside a 1 200-char budget, with the protected tail still verbatim.
+
+**Still open in 22b:** digest-at-birth (Eclipse builds its own result strings, so the digest
+belongs where the result is produced, not intercepted later), `session::Memory` → `Compaction`
+schema v2 with its migration, and the `session_search` tool so a `[#N]` ref is one call away
+rather than a promise. 22c (the bounded judgement pass) and 22d (the verify/compare harness)
+after that.
 
 **Decisions this needs from Max before 22c:** whether `context_summarize` is retired or kept a
 release as the A/B reference (recommend: keep, default off), and whether the defaults are the

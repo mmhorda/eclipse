@@ -56,6 +56,19 @@ pub fn trim_note(t: Trimmed) -> String {
     )
 }
 
+/// The line under a compiled handoff: how much it stands in for, and that the handoff itself is
+/// what replaced it — "earlier conversation is not shown" would be a lie once it is.
+pub fn compiled_tail(t: Trimmed) -> String {
+    format!(
+        "[compiled {} older turn{} ({} message{}) into the handoff above; every [#N] row is still \
+         in the session and one session_search away]",
+        t.turns,
+        if t.turns == 1 { "" } else { "s" },
+        t.messages,
+        if t.messages == 1 { "" } else { "s" },
+    )
+}
+
 /// How many turns stay verbatim at the tail when a request has to be shortened. A turn is
 /// a user message and everything the agent did in answer, so twenty is a lot of live state.
 pub const DEFAULT_PROTECT_LAST_N: usize = 20;

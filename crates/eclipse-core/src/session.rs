@@ -532,8 +532,11 @@ impl SessionStore {
             let mut out = Vec::new();
             for row in rows {
                 let (seq, at, body) = row?;
-                let message: Message = serde_json::from_str(&body)
+                let mut message: Message = serde_json::from_str(&body)
                     .map_err(|e| Error::Session(format!("{id}:{seq}: {e}")))?;
+                // The row number travels with the message: a compiled handoff cites `[#N]`, and
+                // a ref that cannot be resolved to a row is a dead end dressed up as a citation.
+                message.seq = Some(seq.max(0) as u64);
                 out.push(Record {
                     ts: at.max(0) as u64,
                     message,

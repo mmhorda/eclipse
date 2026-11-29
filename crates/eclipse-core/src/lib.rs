@@ -2,6 +2,7 @@
 
 pub mod cancel;
 pub mod cassette;
+pub mod compact;
 pub mod config;
 pub mod context;
 pub mod context_files;

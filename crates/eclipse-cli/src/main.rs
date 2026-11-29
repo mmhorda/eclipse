@@ -177,6 +177,18 @@ enum Cmd {
 enum ContextCmd {
     /// Every context file layer, with character counts and anything truncated or dropped
     Show,
+    /// The handoff that would replace the dropped middle of a session, printed in full
+    Handoff {
+        /// Session to compile. Its transcript is only read.
+        #[arg(short, long)]
+        session: String,
+        /// Characters to compile to (default: `[context] handoff_chars`)
+        #[arg(long)]
+        chars: Option<usize>,
+        /// Machine-readable: the handoff and what it was built from
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1642,6 +1654,64 @@ async fn real_main() -> Result<()> {
             }
         },
         Some(Cmd::Context { action }) => match action {
+            ContextCmd::Handoff {
+                session,
+                chars,
+                json,
+            } => {
+                let cfg = load_config(&cli)?;
+                let store =
+                    eclipse_core::session::SessionStore::new(cfg.sessions_dir(&process_env)?);
+                if !store.exists(session) {
+                    anyhow::bail!("no such session {session:?}");
+                }
+                let messages: Vec<eclipse_core::message::Message> = store.load(session)?;
+                // What a request for this session would actually drop, using the same planner
+                // the loop uses. With nothing over the budget, the whole thing is compiled —
+                // which is the honest answer to "what would a handoff say".
+                let agent = Agent::from_config(&cfg)?;
+                let loaded = plugins::load(&cfg.plugins_dirs(&process_env), &cfg.plugins.enabled);
+                let ctx = context_files::for_config(&cfg, &process_env, &loaded);
+                let prompt = context_files::assemble(&cfg.agent.system_prompt, &ctx, &[]);
+                let system = eclipse_core::message::Message::system(&prompt);
+                let windows = eclipse_core::context::plan_windows(
+                    &system,
+                    &messages,
+                    agent.context_budget(),
+                    agent.tool_spec_tokens(),
+                    cfg.context.protect_last_n.max(1),
+                );
+                let dropped = if windows.drops_anything() {
+                    &messages[windows.dropped()]
+                } else {
+                    &messages[..]
+                };
+                let budget = chars.unwrap_or_else(|| agent.handoff_budget());
+                let handoff = eclipse_core::compact::compile(
+                    dropped,
+                    &eclipse_core::compact::Options::new(session, budget),
+                );
+                if *json {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "session": session,
+                            "messages_in_window": dropped.len(),
+                            "messages_dropped": if windows.drops_anything() { dropped.len() } else { 0 },
+                            "handoff_chars": handoff.len(),
+                            "budget_chars": budget,
+                            "handoff": handoff,
+                        })
+                    );
+                } else {
+                    println!(
+                        "# {} message(s) compiled to {} chars (budget {budget})",
+                        dropped.len(),
+                        handoff.len()
+                    );
+                    println!("{handoff}");
+                }
+            }
             ContextCmd::Show => {
                 let cfg = load_config(&cli)?;
                 let loaded = plugins::load(&cfg.plugins_dirs(&process_env), &cfg.plugins.enabled);
