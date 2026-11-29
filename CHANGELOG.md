@@ -6,6 +6,15 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+- **The advertised context window is read for the configured model, not the first row.** A
+  multi-model endpoint (llama-swap namespaces ids as `provider/model`) was reporting whichever
+  model the server listed first — the status line showed 131K while the configured model
+  serves 327K. `advertised_context_window` now takes the model id, tries `/props` and
+  `/props?model=<id>`, then matches `/models` rows by id (exact, then on the last path
+  segment); a multi-row list with no match yields "no budget" rather than someone else's
+  number, and only a single-row list is used unconditionally — with one candidate it cannot be
+  the wrong model. Verified against the live endpoint.
+
 - **`eclipse --profile <name> setup` writes that profile's overlay.** The wizard used to always
   write the main config; a named profile now gets its own `profiles/<name>/config.toml` and the
   base config is left untouched. New overlays start from a minimal starter

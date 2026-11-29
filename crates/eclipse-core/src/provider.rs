@@ -903,66 +903,142 @@ pub async fn list_models(
     Ok(out)
 }
 
-/// Read the context window the endpoint advertises, in one of the dialects it may speak.
-/// Returns `None` on any failure and never fabricates a number: callers fall back to their
-/// own budget, then to "no budget".
+/// Read the context window the endpoint advertises **for one model**, in one of the dialects
+/// it may speak. Returns `None` on any failure and never fabricates a number: callers fall
+/// back to their own budget, then to "no budget".
 ///
-/// Two dialects:
-/// - llama.cpp's `/props` — `default_generation_settings.n_ctx`, the server's own max context.
-///   The base URL may carry a trailing `/v1`; the props endpoint lives at the root.
-/// - OpenAI-ish `/models` entries carrying a context figure (`context_length`,
-///   `max_model_len`, `n_ctx`).
+/// The model id is not optional. An endpoint may serve several models with different windows
+/// (llama-swap does, namespaced as `provider/model`), and picking the first row that happens
+/// to carry a figure would report someone else's window — the one bug this signature exists
+/// to prevent.
+///
+/// Three dialects, tried in order:
+/// 1. `/props` at the root — llama.cpp's own `default_generation_settings.n_ctx`. A bare
+///    `/props` describes the one model that server loaded, so when a single-model server
+///    answers, its id is the one we asked about.
+/// 2. `/props?model=<id>` — routers that expose per-model props. Best effort: llama-swap
+///    answers `model not found` to the ids it lists, so this is a try, not a promise.
+/// 3. `/models` — an entry carrying `context_length`, `context_window`, `max_model_len`,
+///    `n_ctx` or `meta.n_ctx`. Matched by id: exact first, then a tolerant match on the last
+///    path segment (`x` configured, `mmnuc/x` served) so one endpoint's namespacing is not a
+///    reason to show nothing. Only when the list holds exactly **one** row and nothing
+///    matched is that row used — with one candidate the row cannot be the wrong model.
+///    A multi-row list with no match yields `None` (shown as "no budget"), because a wrong
+///    window is worse than a missing one: a too-small figure would trim real conversation if
+///    this ever feeds the loop's budget, and mislead the reader even while it does not.
 pub async fn advertised_context_window(
     base_url: &str,
     api_key: Option<&str>,
+    model: &str,
     timeout: std::time::Duration,
 ) -> Option<usize> {
     let base = base_url.trim_end_matches('/');
     let root = base.strip_suffix("/v1").unwrap_or(base);
     let client = reqwest::Client::builder().timeout(timeout).build().ok()?;
 
-    let mut props_req = client.get(format!("{root}/props"));
-    if let Some(key) = api_key {
-        props_req = props_req.bearer_auth(key);
-    }
-    if let Ok(resp) = props_req.send().await {
-        if resp.status().is_success() {
-            if let Ok(body) = resp.json::<serde_json::Value>().await {
-                if let Some(n) = body
-                    .pointer("/default_generation_settings/n_ctx")
-                    .and_then(|v| v.as_u64())
-                    .filter(|n| *n > 0)
-                {
-                    return Some(n as usize);
-                }
-            }
+    // 1 & 2: llama.cpp's props, bare and per-model.
+    for url in [
+        format!("{root}/props"),
+        format!("{root}/props?model={}", encode_query(model)),
+    ] {
+        let mut req = client.get(url);
+        if let Some(key) = api_key {
+            req = req.bearer_auth(key);
+        }
+        let Ok(resp) = req.send().await else { continue };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(body) = resp.json::<serde_json::Value>().await else {
+            continue;
+        };
+        if let Some(n) = body
+            .pointer("/default_generation_settings/n_ctx")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|n| *n > 0)
+        {
+            return Some(n as usize);
         }
     }
 
-    let mut models_req = client.get(format!("{base}/models"));
+    // 3: the model list, matched by id.
+    let mut req = client.get(format!("{base}/models"));
     if let Some(key) = api_key {
-        models_req = models_req.bearer_auth(key);
+        req = req.bearer_auth(key);
     }
-    if let Ok(resp) = models_req.send().await {
-        if resp.status().is_success() {
-            if let Ok(body) = resp.json::<serde_json::Value>().await {
-                if let Some(rows) = body.get("data").and_then(serde_json::Value::as_array) {
-                    for row in rows {
-                        for field in ["context_length", "max_model_len", "n_ctx"] {
-                            if let Some(n) = row
-                                .get(field)
-                                .and_then(serde_json::Value::as_u64)
-                                .filter(|n| *n > 0)
-                            {
-                                return Some(n as usize);
-                            }
-                        }
-                    }
-                }
+    let Ok(resp) = req.send().await else {
+        return None;
+    };
+    if !resp.status().is_success() {
+        return None;
+    }
+    let Ok(body) = resp.json::<serde_json::Value>().await else {
+        return None;
+    };
+    let rows = body
+        .get("data")
+        .and_then(serde_json::Value::as_array)?
+        .as_slice();
+
+    fn id_of(row: &serde_json::Value) -> &str {
+        row.get("id")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+    }
+    let figure_of = |row: &serde_json::Value| -> Option<usize> {
+        for pointer in [
+            "/context_length",
+            "/context_window",
+            "/max_model_len",
+            "/n_ctx",
+            "/meta/n_ctx",
+        ] {
+            if let Some(n) = row
+                .pointer(pointer)
+                .and_then(serde_json::Value::as_u64)
+                .filter(|n| *n > 0)
+            {
+                return Some(n as usize);
             }
         }
+        None
+    };
+
+    if let Some(row) = rows.iter().find(|r| id_of(r) == model) {
+        return figure_of(row);
     }
-    None
+    if let Some(row) = rows.iter().find(|r| id_matches_loosely(id_of(r), model)) {
+        return figure_of(row);
+    }
+    // One row and nothing matched: it is the only model there is.
+    match rows {
+        [only] => figure_of(only),
+        _ => None,
+    }
+}
+
+/// `mmnuc/inkling-2-mini` against `inkling-2-mini` (and the reverse): the last path segment is
+/// the model's own name, and a router's prefix is about which box serves it, not which model
+/// it is. Nothing else is tolerated — a substring match would make `qwen-3.8-27b` answer for
+/// `qwen-3.8-125b`.
+fn id_matches_loosely(served: &str, configured: &str) -> bool {
+    let tail = |s: &str| s.rsplit('/').next().unwrap_or(s).to_string();
+    !served.is_empty() && !configured.is_empty() && tail(served) == tail(configured)
+}
+
+/// Percent-encode what a model id may not carry in a query string. Ids are usually plain
+/// names, but llama-swap namespaces them with `/`, which is not.
+fn encode_query(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -1733,51 +1809,96 @@ mod tests {
         assert!(err.contains("llamacpp"), "{err}");
     }
 
+    const PROPS_404: (&str, &str, &str) = ("404 Not Found", "", r#"{"error":"no props"}"#);
+
+    /// One `/props` 404, one `/props?model=` 404, then the model list — the probe's order.
+    fn props_then_models(models: &'static str) -> Vec<(&'static str, &'static str, &'static str)> {
+        vec![PROPS_404, PROPS_404, ("200 OK", "", models)]
+    }
+
     #[tokio::test]
     async fn context_window_prefers_llama_cpp_props() {
-        let (base, h) = serve_script(vec![
-            (
-                "200 OK",
-                "",
-                r#"{"default_generation_settings":{"n_ctx":327680}}"#,
-            ),
-            (
-                "200 OK",
-                "",
-                r#"{"data":[{"id":"m","context_length":131072}]}"#,
-            ),
-        ])
+        let (base, h) = serve_script(vec![(
+            "200 OK",
+            "",
+            r#"{"default_generation_settings":{"n_ctx":327680}}"#,
+        )])
         .await;
-        let got = advertised_context_window(&base, None, Duration::from_millis(400)).await;
+        let got = advertised_context_window(&base, None, "m", Duration::from_millis(400)).await;
         assert_eq!(got, Some(327680));
         h.await.unwrap();
     }
 
+    /// The regression the first version shipped: on a multi-model endpoint the first row is
+    /// not the configured model, and its window is not ours.
     #[tokio::test]
-    async fn context_window_falls_back_to_a_models_entry_with_a_context_figure() {
-        let (base, h) = serve_script(vec![
-            ("404 Not Found", "", r#"{"error":"no props"}"#),
-            (
-                "200 OK",
-                "",
-                r#"{"data":[{"id":"m","context_length":131072}]}"#,
-            ),
-        ])
+    async fn a_multi_model_list_reports_the_configured_models_window_not_the_first_row() {
+        let rows = r#"{"data":[{"id":"mmnuc/gemma-4-12b-it-qat","context_length":131072},
+                               {"id":"mmnuc/inkling-2-mini","context_length":327680},
+                               {"id":"pc1/qwen-3.8-125b","context_length":262144}]}"#;
+        let (base, h) = serve_script(props_then_models(rows)).await;
+        let got = advertised_context_window(
+            &base,
+            None,
+            "mmnuc/inkling-2-mini",
+            Duration::from_millis(400),
+        )
         .await;
-        let got = advertised_context_window(&base, None, Duration::from_millis(400)).await;
+        assert_eq!(
+            got,
+            Some(327680),
+            "the configured model's window, not row 0's"
+        );
+        h.await.unwrap();
+    }
+
+    /// One endpoint's namespacing is not a reason to show nothing: `pc1/x` serves `x`.
+    #[tokio::test]
+    async fn a_namespaced_id_matches_on_its_last_segment() {
+        let rows = r#"{"data":[{"id":"mmnuc/gemma-4-12b-it-qat","context_length":131072},
+                               {"id":"pc1/inkling-2-mini","context_window":327680}]}"#;
+        let (base, h) = serve_script(props_then_models(rows)).await;
+        let got =
+            advertised_context_window(&base, None, "inkling-2-mini", Duration::from_millis(400))
+                .await;
+        assert_eq!(got, Some(327680));
+        h.await.unwrap();
+    }
+
+    /// A substring match would let `qwen-3.8-27b` answer for `qwen-3.8-125b`; only the last
+    /// path segment is compared.
+    #[tokio::test]
+    async fn a_similar_but_different_model_is_not_a_match() {
+        let rows = r#"{"data":[{"id":"pc1/qwen-3.8-27b","context_length":262144},
+                               {"id":"pc1/qwen-3.8-125b-model","context_length":32768}]}"#;
+        let (base, h) = serve_script(props_then_models(rows)).await;
+        let got =
+            advertised_context_window(&base, None, "qwen-3.8-125b", Duration::from_millis(400))
+                .await;
+        assert_eq!(got, None, "no row is this model, so nothing is invented");
+        h.await.unwrap();
+    }
+
+    /// A single-model server whose id we did not guess right: with one candidate the row
+    /// cannot be the wrong model, so its figure is the honest answer.
+    #[tokio::test]
+    async fn a_single_row_list_is_used_even_when_its_id_differs() {
+        let rows = r#"{"data":[{"id":"local-alias","max_model_len":131072}]}"#;
+        let (base, h) = serve_script(props_then_models(rows)).await;
+        let got = advertised_context_window(&base, None, "m", Duration::from_millis(400)).await;
         assert_eq!(got, Some(131072));
         h.await.unwrap();
     }
 
     #[tokio::test]
     async fn context_window_is_none_when_nothing_answers() {
-        let (base, h) = serve_script(vec![
-            ("404 Not Found", "", r#"{"error":"nope"}"#),
-            ("200 OK", "", r#"{"data":[{"id":"m"}]}"#),
-        ])
-        .await;
-        let got = advertised_context_window(&base, None, Duration::from_millis(400)).await;
-        assert_eq!(got, None);
+        let rows = r#"{"data":[{"id":"m"}]}"#;
+        let (base, h) = serve_script(props_then_models(rows)).await;
+        let got = advertised_context_window(&base, None, "m", Duration::from_millis(400)).await;
+        assert_eq!(
+            got, None,
+            "no figure anywhere: no budget, never an invented one"
+        );
         h.await.unwrap();
     }
 

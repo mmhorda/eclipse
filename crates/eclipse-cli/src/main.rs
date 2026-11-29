@@ -703,14 +703,17 @@ async fn resolved_budget_tokens(agent: &Agent, cfg: &Config) -> usize {
     if configured > 0 {
         return configured;
     }
+    // The model the banner shows is the model whose window we ask about: after `--model` and
+    // `/model`, not merely the configured name.
     let routes = agent.route_infos();
-    let endpoint = routes
-        .first()
-        .map(|r| r.endpoint.clone())
-        .unwrap_or_else(|| cfg.provider.base_url.clone());
+    let (model, endpoint) = match routes.first() {
+        Some(r) => (r.model.clone(), r.endpoint.clone()),
+        None => (cfg.provider.model.clone(), cfg.provider.base_url.clone()),
+    };
     eclipse_core::provider::advertised_context_window(
         &endpoint,
         cfg.provider.api_key.as_deref(),
+        &model,
         std::time::Duration::from_secs(2),
     )
     .await
