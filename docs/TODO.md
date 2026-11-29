@@ -35,7 +35,7 @@ Commit messages and `CHANGELOG.md` say what changed and when; this file says why
 
 `Order of work` · `Now` · M1 · M2 · M17 · M18 · M3 · M3b · M4 (+ state) · M5 (+ state) · M5.4 ·
 M5.5 · M6 · M16 · M7 · M8 · M9 (+ M9b state) · M10 · M11 · M12 (+ 3 state slices) · M13 · M14 ·
-M15 · M19 (+ state) · M20 · M21 · Later · Decisions · If this session is dead
+M22 · M15 · M19 (+ state) · M20 · M21 · Later · Decisions · If this session is dead
 
 ## Order of work
 
@@ -75,8 +75,12 @@ product around it). Order matters: M9 is the extension point every later milesto
 | **M14** | Streaming + tracing + cassette | reasoning and tool-argument deltas, spans you can ship, record/replay for the loop | M |
 | **M13** | Durable runs, out-of-process approvals | approval that survives a restart; scoped to pending calls, not a second state machine | L |
 | **M15** | Structured output (`prompt_typed`) | typed extraction and machine-checkable replies; smallest of the seven | S–M |
+| **M22** | Compaction: compile the handoff, then one bounded question | replaces drop-the-oldest trimming with the `nox-compact` design — deterministic compile of the middle window, one validated judgement pass on `aux`; see `## M22` | S / L / M / S–M in four slices |
 
-Recommended order is the table order. M10 can swap with M11 if a provider is flaking.
+Recommended order is the table order, with one exception: **M22 comes as soon as M14's
+remaining slice lands**, because nothing else in the table blocks it and every session long
+enough to matter hits the trim wall before it hits anything M13 adds. M10 can swap with M11
+if a provider is flaking.
 
 M1 → M2 → M4 is the spine: config decides where the files live, M2 defines what goes into
 the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved.
@@ -98,6 +102,12 @@ Next, in this order:
    `documents` / `history` in `RequestPatch` wait for M14's trace/cassette shape, and
    `repair(name, args)` waits for M13's per-run hook state. Do not start either before its
    milestone.
+3. **M22 — compaction** is the next thing after M14's remaining slice, and it is the only
+   open item that changes what a long session *is*: `## M22`. It has no dependency on M13 or
+   M15, so the four slices can be pulled forward one at a time if a session runs out of
+   room first. Slice 22a touches `context.rs`, `config.rs` and the loop's trim seam — the same
+   `runtime.rs` region M14's streaming changes sit in, which is the only reason it is not
+   already open.
 
 **State of the tree (2026-11-29, last session before the next).** M14's cassette is wired into
 `eclipse run` (`--cassette` / `--replay-cassette`, saved on a completed run only); the
@@ -1551,6 +1561,108 @@ own tool side effects, and the dashboard has no reasoning panel.
 (needs a live server + a real recorded run; unit tests cover the shape), the dashboard's
 reasoning rendering, and the aux/delegate provider paths are not covered by the cassette
 (by design).
+
+## M22 — Compaction: compile the handoff, then one bounded question
+
+**Today:** when `context_budget_tokens` is exceeded, `context::plan_trim` drops the oldest
+turns and keeps the latest one; with `context_summarize` on, one provider request per run
+writes a ≤2 000-char paraphrase of the first 20 000 characters of what was dropped. Nothing
+protects a head, nothing protects a recent tail beyond the last turn, the note is written by a
+model so it can invent, and the budget is only there if somebody set it — the advertised
+window is display-only (`resolved_budget_tokens` feeds the banner, never `with_context_budget`).
+
+**Wanted:** the design Max already runs on Hermes as `nox-compact` — reference
+implementation `~/.hermes/plugins/nox-compact/` (`compiler.py`, `harvest.py`, `polish.py`,
+`README.md` with the measurements). A conversation is *compiled* from typed facts in
+milliseconds, then one small model is asked one small question — the only thing rules cannot
+extract, **why** — and its answer is thrown away unless it can be grounded.
+
+The split is the point: the compute half is deterministic and exact, the model half is
+bounded and optional. Either half alone is worse than both.
+
+Design:
+
+1. **Threshold from the real window, not a config orphan.** `[context] compact_at = 0.85`
+   (share of the advertised window), `context_budget_tokens` still winning when set, plus
+   `window_tokens` as the fallback for an endpoint that advertises nothing. Probe once per
+   run with `Agent::advertised_context_window`, cache by model + endpoint, never invent a
+   window. The probe that landed for the readout is the input; today it has no consumer.
+2. **Three windows, not one.** Head (system + the first turns, verbatim), a protected tail
+   (`protect_last_n`, default 20 turns, verbatim), and a middle that gets compiled. Today's
+   `plan_trim` becomes the degenerate case of this — no compile, drop — so nothing else in
+   the loop has to know both shapes.
+3. **Compile, don't paraphrase (compute half).** Port `compiler.py`: classify each middle
+   message, read what is typed, render sections — Original Request, Constraints (the user's
+   own words, verbatim), Decisions, Commands Run (failures reserve budget first, then
+   recency), Files Touched, Error Names Seen, Open Threads, Session Log with `[#N]` refs —
+   then fit a hard budget: drop oldest log lines, shorten the ledgers alternately, hard-cut on
+   a word boundary and say how much was omitted. Nothing is paraphrased, so nothing can be
+   invented, and the same input twice produces the same bytes.
+4. **Harvest at birth, not before a stub — the one thing that gets easier in Rust.** The
+   plugin digests each tool result just before the host replaces it with a stub, keyed by
+   `tool_call_id` *and* `id(content)`. Eclipse builds its own result strings, so the digest is
+   produced where the result is produced (`exit_code`, files touched, error text, line count,
+   truncation) and stored with the record. No interception, no identity-matching, no
+   stale-digest hijack class of bug.
+5. **Judgement pass (model half).** One call, `aux` route through the existing `summarise()`
+   seam, no tools, not streamed, `polish_timeout`, `polish_max_tokens`, reading a digest of
+   about 7 000 characters (the real user asks plus the assistant lines that already carry
+   decision language) — not the transcript. Accepted only if it survives a repetition-loop
+   guard, a per-line identifier grounding check against the digest, and a line/length cap.
+   Timeout, loop or rejection → the deterministic body ships, reason visible in the readout.
+   `Do not repeat` is compiled from the user's own imperative quotes and never written by the
+   model; a direction the digest does not support is demoted to `UNVERIFIED claim` under Open
+   Threads rather than shipped as a decision.
+6. **The handoff has to be reusable.** `session::Memory` becomes `Compaction { sections,
+   covered_seq, digest_ledger, judgement }` with a schema bump and a migration: reused while
+   it still covers what is being dropped, replaced when stale or corrupt, never taken from
+   another session.
+7. **`[#N]` refs need somewhere to land.** They cite `messages.seq`, which `Record` currently
+   drops, and no *tool* can read the archive — `eclipse sessions search|show` exist, so the
+   agent could shell out, but `show` prints a whole transcript and there is no "read around
+   seq N". So: carry `seq` through the loaded history and add a `session_search` tool (plus a
+   bounded range read) over the FTS5 index that already exists (`SessionStore::search`).
+   Without it the claim "anything omitted is one search away" is a shell-out and a dead end.
+8. **Redaction before the digest leaves.** `redact.rs` already has the filter the host applies
+   per message; the digest goes through it, so a key in a tool result does not travel to the
+   aux model because it was being summarised instead of sent.
+
+Slices, in order — each one ships something real on its own:
+
+- **22a — the window model.** Head/tail/middle, `compact_at` from the advertised window,
+  `ContextCompacted` event, `eclipse context` showing what *would* be compiled and which turns
+  are protected. Deterministic, no model call. Replaces drop-the-oldest at the seam.
+- **22b — the compiler.** The port of `compiler.py` plus digest-at-birth harvest, `Compaction`
+  schema v2, and its tests: two runs byte-identical on a 1000-message transcript, hard budget
+  at any size, empty transcript, digest-over-stub, section forgery (`safe_path`), merge without
+  duplication, word-boundary cuts.
+- **22c — the judgement pass.** The bounded call, the validator, `/status` and `/context`
+  reporting, and the failure path.
+- **22d — the harness.** `eclipse compact verify --session <id> --determinism` (two fresh
+  compiles must be byte-identical) and `eclipse compact compare --session <id>` against the
+  current summary path: wall clock, handoff size, and mechanical fact retention (files
+  written, error names, commands with outcome). Faithfulness = every alphanumeric run of every
+  Session Log line re-read from its `[#N]` row, including the pre-prune original of anything
+  the loop stubbed.
+
+**Done when:** on a real 500+ message session the compile finishes in milliseconds with no
+provider request and the same input twice is byte-identical; the judgement pass either lands
+grounded bullets in a few seconds or leaves the deterministic body untouched; a path, port or
+dotted name that is not in the digest never reaches the handoff; the budget is hard at any
+transcript size; a failure leaves the session unchanged and says why; and the old
+whole-window summary is either retired or behind a flag, with the comparison numbers in
+`CHANGELOG.md`.
+
+**Sizing.** 22a is S, 22b is the bulk (L — `compiler.py` is 1 300 lines of judgement calls
+about classification), 22c M, 22d S–M. Not in it: a real tokenizer (chars/4 stays and is
+documented as a rail), cross-session memory (that is `MEMORY.md`), and any "restart the
+session" flow — compaction rewrites the middle of a session, it does not end it.
+
+**Decisions this needs from Max before 22c:** whether `context_summarize` is retired or kept a
+release as the A/B reference (recommend: keep, default off), and whether the defaults are the
+plugin's (`compact_at 0.85`, `protect_last_n 20`, handoff budget `0.06 × window` clamped
+1 500–8 000 tokens) or a more conservative 0.75 until the harness has numbers on Eclipse's own
+sessions.
 
 ## M15 — Structured output
 
