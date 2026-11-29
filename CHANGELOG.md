@@ -6,6 +6,29 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.3.1] — 2026-11-29
+
+The dashboard refused a browser that reports `Origin: null`, which is what an embedded pane, a
+sandboxed frame, a `file://` page or a header-rewriting extension sends. The refusal was correct
+about the header and wrong about the person: the page had loaded fine, the token was right, and
+the sign-in post was turned away before the token was ever compared.
+
+- **Writes need either this origin or the session's CSRF token.** The page carries the token in
+  `<meta name="csrf">` and sends it as `X-Eclipse-CSRF` on every request that changes something;
+  the token is minted with the session and compared in constant time. A page on another site
+  cannot read it, so the guard did not get weaker — it stopped depending on a header browsers are
+  free to leave blank.
+- **Reads are never judged by `Origin`.** A cross-site `GET` changes nothing, and the session
+  cookie is `SameSite=Strict`, so it does not even arrive with one. Refusing these only broke pages
+  that a browser renders inside a frame.
+- **The sign-in post accepts an anonymous origin.** The token in the body is the credential, so a
+  page with no origin can do nothing a guesser could not, and a named foreign origin is still
+  refused.
+- **The sign-in page says when it is inside a frame**, where the session cookie cannot be kept,
+  instead of letting a correct token look like a wrong one.
+- `Origin: null` now has its own refusal, naming the four things that produce it, for the writes
+  that still need the token.
+
 ## [0.3.0] — 2026-11-29
 
 An install made from a tarball can finally upgrade itself, which is the half that made a
