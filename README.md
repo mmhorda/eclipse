@@ -70,7 +70,7 @@ or keys. The one request it makes that is not a model call or yours is a daily u
 
 ## Where it stands
 
-**2026-11-29 · `v0.1.0` · 1 071 tests · `./verify.sh` green, and CI runs that script.** Every
+**2026-11-29 · `v0.2.0` · 1 071 tests · `./verify.sh` green, and CI runs that script.** Every
 milestone in the plan has landed, and so has every named follow-up; what is left is the `Later`
 list in `docs/TODO.md` — two requests that need a design pass before they are work, not a queue of
 features. The line to read if you are tracking progress is this one — it is updated with the code,
@@ -86,7 +86,7 @@ and `docs/TODO.md` is the long form with each milestone's acceptance criteria an
 | M5 · M5.4 | `scripts/`, `script` tool · sessions in SQLite | done |
 | M5.5 | Dashboard prints the CLI's numbers: context, cache, first token, t/s | done |
 | M5.6 | Dashboard picks a model, the way `/model` does | done |
-| M6 | `install.sh`, versions, `v0.1.0` released with binaries | done |
+| M6 | `install.sh`, versions, `v0.1.0` and `v0.2.0` released with binaries | done |
 | M7 | MCP servers as a plugin kind (stdio JSON-RPC) | done |
 | M8 | Hardening leftovers: `config check`, retries, cancellation reach | done |
 | M9 · M9b | Hook surface and per-turn request patch, made reachable | done |
@@ -162,14 +162,14 @@ disagree, the code wins; please fix the README.
 **No crate is published.** Nothing from this workspace is on crates.io or any other registry —
 `cargo publish` needs a registry, credentials and a decision on crate names, so it has not been run.
 Release **binaries** do exist: `.github/workflows/release.yml` builds `eclipse-v<version>-x86_64-
-unknown-linux-gnu.tar.gz` plus `SHA256SUMS` on a tag, and `v0.1.0` carries both (published
-2026-11-28). What follows is the *crate packaging* that has been checked to work locally, and the
+unknown-linux-gnu.tar.gz` plus `SHA256SUMS` on a tag, and `v0.1.0` (2026-11-28) and `v0.2.0`
+(2026-11-29) carry both. What follows is the *crate packaging* that has been checked to work locally, and the
 reason the binary crates cannot be verified until `eclipse-core` is in a registry:
 
 - The manifests carry no `repository`/`homepage`/`documentation` URL (an invented one
   was removed; cargo warns about the missing metadata until a real URL is added).
 - `eclipse-cli` and `eclipse-web` depend on `eclipse-core` with both a path and
-  `version = "0.1.0"`, which is what a packaged manifest needs. Bump the three versions
+  `version = "0.2.0"`, which is what a packaged manifest needs. Bump the three versions
   together (`[workspace.package] version`) and that `version` requirement with them.
 - Each crate lists a sensible file set with `cargo package --list -p <crate>`
   (sources, `Cargo.toml`, `Cargo.lock`; `eclipse-cli` also ships `tests/cli.rs`).
@@ -287,7 +287,7 @@ Done (see the documentation above):
 - [x] Release packaging: fabricated repository URL removed, `eclipse-core` version requirement
       added, packaging verified locally where it can be (`eclipse-core` verifies green; the binary
       crates package via `--no-verify` but cannot be verified offline — see
-      [Release packaging](#release-packaging)). `v0.1.0` is tagged and public with a
+      [Release packaging](#release-packaging)). `v0.2.0` is tagged and public with a
       `x86_64-unknown-linux-gnu` tarball plus `SHA256SUMS`; no crate is published to a registry.
 
 Honest list of what is **not** implemented:
@@ -301,7 +301,7 @@ Honest list of what is **not** implemented:
 - [ ] Published crates: `cargo publish` has not been run and needs a registry, credentials and a
       decision on crate names, so nothing is on crates.io. Release **binaries** are a different
       story and are done: `.github/workflows/release.yml` builds a tarball and `SHA256SUMS` on a
-      tag, and `v0.1.0` is public with both attached.
+      tag, and `v0.2.0` is public with both attached.
 - [ ] Real sandboxing for `shell`: a timeout, an output cap, a process-group kill (plus a `/proc`
       walk for descendants) and an optional allowlist are the whole of it. No filesystem or
       network isolation; a daemon that double-forks and is reparented to init survives both the

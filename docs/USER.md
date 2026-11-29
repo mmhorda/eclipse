@@ -128,8 +128,8 @@ It stops, and says why, when: the marker is missing (the message names the path 
 for); the marker's prefix has no `eclipse` in it (it will not install somewhere new); the
 checkout is gone; the checkout has no upstream; or the marker says `release`. **Release
 installs cannot be upgraded by this command:** the release *channel* is not implemented — nothing
-here downloads a tag's tarball and swaps it in. The tags themselves do exist (`v0.1.0` is public with
-one), so this is missing code, not a missing release. Only the source channel upgrades today.
+here downloads a tag's tarball and swaps it in. The tags themselves do exist (`v0.2.0` is public
+with one), so this is missing code, not a missing release. Only the source channel upgrades today.
 
 `eclipse upgrade --check` changes nothing and, on the happy path, prints one line:
 
@@ -2147,7 +2147,7 @@ Rules worth knowing:
 composer, and a readout that stays put while the answer streams in.
 
 ```
- ◐ eclipse 0.1.0 · inkling-2-mini · 1795859523909-402458-0 · ~/projects/x
+ ◐ eclipse 0.2.0 · inkling-2-mini · 1795859523909-402458-0 · ~/projects/x
 ❯ Use git_status and tell me in one short line what changed.
 
   ✓ git_status({})
@@ -2238,7 +2238,7 @@ readout line. Both are suppressed when the output is not a terminal, so a pipe o
 gets only the reply.
 
 ```
-  ◐ eclipse 0.1.0
+  ◐ eclipse 0.2.0
   inkling-2-mini · http://127.0.0.1:18045/v1 · stream · profile work
 
 ────────────────────────────────────────────────────────────────────────
@@ -2482,6 +2482,6 @@ approvals, structured output and compaction all work end to end and are covered 
 described in [TECHNICAL.md](TECHNICAL.md#test-coverage-map). What is deliberately not there:
 multi-channel gateways, non-OpenAI provider protocols, any plugin runtime other than "run a
 command" (MCP over stdio is the one protocol it speaks), a real sandbox for `shell`, TLS and
-multi-user auth, and published crates. Release binaries do exist (`v0.1.0`). The authoritative list
+multi-user auth, and published crates. Release binaries do exist (`v0.2.0`). The authoritative list
 is the [TODO section of the README](../README.md#todo); this guide describes the code as it is and
 should be updated together with it.

@@ -233,8 +233,9 @@ fn locate(setup: &Setup) -> Result<Target> {
         bail!(
             "{} says this is a release install, and `eclipse upgrade` cannot upgrade one: the \
              release channel is not implemented, so there is nothing here that downloads a tag's \
-             tarball and swaps it in. (Tags and release tarballs do exist — v0.1.0 is public with \
-             one; the download path is what is missing.) Nothing was changed. To upgrade now, run \
+             tarball and swaps it in. (Tagged releases do exist, each with a tarball attached; \
+             the download path is what is missing, so this message names no version — it would \
+             go stale at the next release.) Nothing was changed. To upgrade now, run \
              install.sh from a checkout of github.com/mmhorda/eclipse, which records a source \
              install",
             setup.marker.display()
@@ -701,8 +702,9 @@ mod tests {
         f.write_marker("release", None, None);
         let run = Recording::new();
         let msg = refusal(f.go(UPGRADE, &run).0);
-        // The refusal names the missing half. Saying "no releases exist" would be a stale fact:
-        // v0.1.0 is tagged and public, and the message says so.
+        // The refusal names the missing half. Saying "no releases exist" would be a stale fact, and
+        // naming the newest tag would go stale at the next one, so it points at the tagged
+        // releases without naming a version.
         assert!(
             msg.contains("release") && msg.contains("release channel is not implemented"),
             "{msg}"

@@ -6,6 +6,25 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.2.0] — 2026-11-29
+
+The first release since `v0.1.0` (2026-11-28): 51 commits, 836 → 1 071 tests, and four
+subsystems that did not exist in it — compaction as a compiled handoff (M22), durable
+approvals (M13), structured output (M15) and MCP as a plugin kind (M7) — plus the dashboard
+catching up with the terminal, `config check`, cancellation that reaches the work, tracing
+and cassettes, `session_search`, and `cron` accepting a schema.
+
+Two changes are not additive, which is why this is a minor version: the compaction engine was
+replaced — the oldest-turn trim is gone, `/compress` was added — and the `context_summarize` key
+under `[context]` was removed with it (a config that still sets it is named by `eclipse config
+check`). The `stats` event's `budget_tokens` also stopped echoing the config field and now
+carries the rail the request was planned against.
+
+- **`eclipse upgrade` no longer names a release version in its refusal.** A release install is
+  refused because the download-and-swap channel is not implemented, and the message used to add
+  "v0.1.0 is public with one" — a fact that goes stale at every release. It now says tagged
+  releases exist with a tarball attached, and names none.
+
 - **The dashboard picks a model.** The name under `eclipse` was a static caption of whatever the
   process started with; it is now a button that lists what the endpoint serves (`GET /api/models`,
   answered from the provider's own `GET <base_url>/models` so a name it does not serve cannot be
