@@ -50,3 +50,56 @@ pub async fn get(
     }
     request.send().await.map_err(|e| e.to_string())
 }
+
+/// Stream one `GET` into a file, refusing anything over `cap` bytes.
+///
+/// This is the only request here that follows redirects, and the reason is narrow: a release
+/// asset URL on GitHub answers `302` to a signed CDN address by design, so refusing the hop
+/// would refuse every download. What vouches for the bytes is not the host that served them —
+/// it is the SHA256 the release published, checked after this returns.
+pub async fn download(
+    raw: &str,
+    timeout: Duration,
+    cap: u64,
+    path: &std::path::Path,
+) -> Result<u64, String> {
+    use tokio::io::AsyncWriteExt;
+    let url = reqwest::Url::parse(raw).map_err(|e| format!("{raw:?}: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("only http(s) URLs are allowed".into());
+    }
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+        .map_err(|e| e.to_string())?;
+    let user_agent = format!("eclipse/{}", env!("CARGO_PKG_VERSION"));
+    let mut resp = client
+        .get(url.clone())
+        .header("User-Agent", user_agent)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("{url} answered {}", resp.status()));
+    }
+    let mut file = tokio::fs::File::create(path)
+        .await
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut written = 0u64;
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        written += chunk.len() as u64;
+        if written > cap {
+            return Err(format!(
+                "{url} sent more than the {cap} bytes a release can weigh"
+            ));
+        }
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    file.flush()
+        .await
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(written)
+}

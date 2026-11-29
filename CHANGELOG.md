@@ -6,6 +6,35 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+- **A release install can be upgraded.** `eclipse upgrade` used to refuse a `channel: "release"`
+  record outright: only a checkout could be pulled and rebuilt. It now asks for the newest tag
+  (`api.github.com/repos/mmhorda/eclipse/releases/latest`, or `[update] releases`), downloads that
+  tag's tarball and `SHA256SUMS`, and verifies the SHA256 before anything is unpacked — a mismatch
+  prints both digests and installs nothing. The unpacked `eclipse --version` then has to name the
+  tag that was just downloaded, which is what catches a wrong-platform or truncated tarball before
+  it is worth anything. Only then are the two binaries copied beside their targets and renamed
+  over them, with the previous ones kept as `<name>.old`: there is no moment with no binary, and a
+  rename back is the documented rollback. The install record is rewritten last, so a failure at
+  any earlier point leaves an install that still runs what it ran before. `--check` asks the
+  release question and downloads no assets; `--dry-run` asks it (it must, to know the tag) and
+  prints the plan instead of fetching.
+
+- **`install.sh` understands a release tarball.** Run from an unpacked tarball — the two binaries
+  beside the script and no `Cargo.toml` — it installs those binaries instead of trying to build,
+  and records `channel: "release"` with the tarball's `VERSION`. A checkout still records `source`
+  and its commit. The record gains a `version` field for both channels; a `release` record from
+  before it existed is refused with a message naming what records it. `--uninstall` now removes the
+  `.old` copies too.
+
+- **The update notice compares versions on a release install.** A source install still compares
+  commits (`a newer eclipse is available (a1b2c3d, installed 9f8e7d6)`); a release install asks for
+  the newest release and says `(v0.3.0, installed 0.2.0)`. `[update] releases` points that question
+  at a mirror, the same way `[update] remote` points the commit one.
+
+- **A major version asks first.** A tag whose major number differs from the installed one prints
+  the version pair and the release page and wants a `y`; with no terminal to ask in — a cron job,
+  a pipe — it refuses rather than assuming.
+
 ## [0.2.0] — 2026-11-29
 
 The first release since `v0.1.0` (2026-11-28): 51 commits, 836 → 1 071 tests, and four

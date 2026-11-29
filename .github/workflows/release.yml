@@ -77,6 +77,9 @@ jobs:
           mkdir -p "dist/$name"
           install -m 0755 target/release/eclipse "dist/$name/eclipse"
           install -m 0755 target/release/eclipse-web "dist/$name/eclipse-web"
+          # What install.sh reads to record a release install. The directory name carries the
+          # version too, but a name is not a file the script can trust after a rename.
+          printf '%s\n' "${GITHUB_REF_NAME#v}" > "dist/$name/VERSION"
           cp LICENSE README.md CHANGELOG.md install.sh "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           cd dist

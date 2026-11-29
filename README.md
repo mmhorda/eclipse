@@ -98,17 +98,16 @@ and `docs/TODO.md` is the long form with each milestone's acceptance criteria an
 | M15 | Structured output (`run --schema`, `run_typed`) | done |
 | M16 | First run: `eclipse setup` | done |
 | M17 | Resume and switch sessions | done |
-| M18 | Update check and `eclipse upgrade` (source channel) | done |
+| M18 | Update check and `eclipse upgrade` (source and release channels) | done |
 | M19 | Slash-command completion | done |
 | M20 | Deferred tools (`tool_search` / `tool_describe` / `tool_call`) | done |
 | M21 | `execute_code` and the tool bridge | done |
 | M22 | Compaction: compiled handoff plus one bounded judgement pass | done |
 
-**Known work that is not a milestone** (each is written up in the section that names it): the
-release channel's download-and-swap path (M18), and the gaps in the honest list below, of which
-sandboxing `shell` is the largest. The rest of the old list — dashboard model picker and session
-search (M5.4), `cron` accepting a schema (M15), `--no-mcp` / `[plugins] mcp_timeout` (M7) — is
-shipped.
+**Known work that is not a milestone** (each is written up in the section that names it): the gaps
+in the honest list below, of which sandboxing `shell` is the largest. The rest of the old list —
+dashboard model picker and session search (M5.4), `cron` accepting a schema (M15), `--no-mcp` /
+`[plugins] mcp_timeout` (M7), the release channel's download-and-swap path (M18) — is shipped.
 
 ## Install
 
@@ -129,9 +128,15 @@ Everything goes in `~/.eclipse`: `bin/`, `config.toml`, `.env`, `memory/`, `skil
 them). Nothing needs root unless the prefix does. `--upgrade` is what `eclipse upgrade` calls:
 build, then install, and never touch `config.toml` or the sessions.
 
-`install.sh` records the install in `~/.eclipse/state/install.json`, which is what makes
-`eclipse upgrade` (pull, rebuild, reinstall; `--check` for cron) work without cloning again.
-Config and sessions are never touched by it. See [Upgrading](docs/USER.md#upgrading).
+Or skip the toolchain: download a release's `eclipse-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz`,
+unpack it, and run `./install.sh` from inside — it installs the binaries the tarball ships and
+records a `release` install, which `eclipse upgrade` then follows to later tags.
+
+`install.sh` records the install in `~/.eclipse/state/install.json` — the channel, the checkout
+and commit (or, for a release, the version) — which is what makes `eclipse upgrade` work without
+cloning: a checkout is pulled and rebuilt, a release is downloaded, checksum-verified and swapped
+in (`--check` for cron). Config and sessions are never touched by it.
+See [Upgrading](docs/USER.md#upgrading).
 
 ## Documentation
 

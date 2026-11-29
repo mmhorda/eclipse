@@ -17,6 +17,7 @@ use crate::config::{state_dir, EnvFn, UpdateCheck, UpdateConfig};
 use crate::error::{Error, Result};
 use crate::http::{self, Reach};
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -28,18 +29,39 @@ pub const CACHE_FILE: &str = "update.json";
 /// understood so `[update] remote` can point at either kind of server.
 pub const DEFAULT_LATEST_URL: &str = "https://api.github.com/repos/mmhorda/eclipse/commits/main";
 
+/// The newest release. A `release` install compares a tag with a version, not a commit with a
+/// commit, so it asks a different question; the answer carries the tag and the asset URLs that
+/// `eclipse upgrade` downloads from, which is why a mirror can stand in for GitHub here too.
+pub const DEFAULT_RELEASES_URL: &str =
+    "https://api.github.com/repos/mmhorda/eclipse/releases/latest";
+
+/// The one asset a Linux install can use. Named rather than guessed from `uname`: a release with
+/// no matching asset is a refusal that lists what the release does carry.
+pub const TARBALL_SUFFIX: &str = "-x86_64-unknown-linux-gnu.tar.gz";
+
+/// The asset that says which bytes the tarball should be.
+pub const SUMS_NAME: &str = "SHA256SUMS";
+
+/// A release answer is a tag, a page and a handful of assets; a body larger than this is
+/// something else.
+const MAX_RELEASE_BYTES: usize = 64 * 1024;
+
+/// Asking for a release is two round trips' worth of latency on a bad day, not a 2 s notice.
+pub const RELEASE_TIMEOUT: Duration = Duration::from_secs(20);
+
 /// The whole budget for one check: name resolution, connect, and reading the answer.
 pub const CHECK_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// An answer longer than this is not a commit id; reading stops here.
 const MAX_ANSWER_BYTES: usize = 8 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Channel {
-    /// Built from a checkout by `install.sh`. The only channel that can be upgraded today.
+    /// Built from a checkout by `install.sh`. Upgraded by `git pull` and a rebuild.
     Source,
-    /// Installed from a tagged release. Reserved: there are no releases yet.
+    /// Installed from an unpacked release tarball. Upgraded by downloading the next tag's
+    /// tarball and swapping the binaries in place.
     Release,
 }
 
@@ -52,15 +74,131 @@ impl Channel {
     }
 }
 
+/// A release version: three numbers, no pre-release. The workflow refuses a tag that disagrees
+/// with `Cargo.toml`, and `Cargo.toml` carries no pre-release, so a fourth field would be a
+/// parser nobody can reach from a real release.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Version {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+}
+
+impl Version {
+    /// `v0.2.1` or `0.2.1`; anything else is `None` rather than a guess.
+    pub fn parse(text: &str) -> Option<Version> {
+        let text = text.trim();
+        let text = text.strip_prefix('v').unwrap_or(text);
+        let mut parts = text.split('.');
+        let major = parts.next()?.parse().ok()?;
+        let minor = parts.next()?.parse().ok()?;
+        // A suffix on the last number is dropped: it is not part of what orders two releases,
+        // and no tag that survives the release workflow carries one.
+        let patch = parts.next()?.split(['-', '+']).next()?.parse().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        Some(Version {
+            major,
+            minor,
+            patch,
+        })
+    }
+}
+
+impl fmt::Display for Version {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}.{}.{}", self.major, self.minor, self.patch)
+    }
+}
+
+/// One release, as the API describes it: enough to fetch and verify the one asset this machine
+/// can use, and nothing else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Release {
+    /// The tag, `v` included, because that is how the release is named.
+    pub tag: String,
+    pub version: Version,
+    pub tarball_url: String,
+    pub tarball_name: String,
+    pub sums_url: String,
+    /// The release page, for a message that has to say what a major jump contains.
+    pub page: Option<String>,
+}
+
+/// Read a release answer. The assets are the API's, not a URL built from a template: a tag can
+/// be republished, an asset name can change with the platform rule, and a mirror answers the
+/// same shape with its own URLs.
+pub fn parse_release(body: &str) -> std::result::Result<Release, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("not a release object: {e}"))?;
+    let tag = value
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .ok_or("the answer carries no tag_name")?
+        .trim()
+        .to_string();
+    let version =
+        Version::parse(&tag).ok_or_else(|| format!("tag {tag:?} is not vMAJOR.MINOR.PATCH"))?;
+    let assets = value
+        .get("assets")
+        .and_then(|v| v.as_array())
+        .ok_or("the answer carries no assets")?;
+    let find = |want: &dyn Fn(&str) -> bool| -> Option<(String, String)> {
+        assets.iter().find_map(|a| {
+            let name = a.get("name")?.as_str()?;
+            if !want(name) {
+                return None;
+            }
+            let url = a.get("browser_download_url")?.as_str()?.to_string();
+            Some((name.to_string(), url))
+        })
+    };
+    let (tarball_name, tarball_url) = find(&|n| n.ends_with(TARBALL_SUFFIX)).ok_or_else(|| {
+        format!(
+            "{tag} has no {TARBALL_SUFFIX} asset (it carries: {})",
+            asset_names(assets)
+        )
+    })?;
+    let sums_url = find(&|n| n == SUMS_NAME)
+        .map(|(_, url)| url)
+        .ok_or_else(|| {
+            format!("{tag} has no {SUMS_NAME} asset, so a download could not be checked")
+        })?;
+    Ok(Release {
+        tag,
+        version,
+        tarball_url,
+        tarball_name,
+        sums_url,
+        page: value
+            .get("html_url")
+            .and_then(|v| v.as_str())
+            .map(str::to_string),
+    })
+}
+
+fn asset_names(assets: &[serde_json::Value]) -> String {
+    let names: Vec<&str> = assets
+        .iter()
+        .filter_map(|a| a.get("name").and_then(|n| n.as_str()))
+        .collect();
+    if names.is_empty() {
+        "nothing".to_string()
+    } else {
+        names.join(", ")
+    }
+}
+
 /// `<state>/install.json`: what `install.sh` recorded.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 pub struct InstallMarker {
     pub channel: Channel,
     /// Where the binaries live: `<prefix>/bin/eclipse`.
     pub prefix: PathBuf,
     /// The checkout that was built. Recorded rather than derived from `prefix`, because the
     /// two have nothing to do with each other: `--prefix /usr/local` says where the binaries
-    /// went, not where the sources are.
+    /// went, not where the sources are. `None` for a release install, which has no checkout.
     #[serde(default)]
     pub workspace: Option<PathBuf>,
     /// `git rev-parse HEAD` of the checkout at install time; `None` for an install that had no
@@ -73,6 +211,11 @@ pub struct InstallMarker {
     /// the same kind rather than quietly switching.
     #[serde(default)]
     pub build: Option<String>,
+    /// The version the binaries report, without the `v`. Written for both channels: it is what
+    /// a release install compares against a newer tag, and what a refusal can name when the
+    /// marker is older than this field.
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 impl InstallMarker {
@@ -162,23 +305,23 @@ pub fn parse_latest(body: &str) -> Option<String> {
     is_id(sha).then(|| sha.to_ascii_lowercase())
 }
 
-/// Ask for the latest commit. One `GET` through [`http::get`], inside [`CHECK_TIMEOUT`].
-pub async fn fetch_latest(cfg: &UpdateConfig) -> std::result::Result<String, String> {
-    let (raw, reach) = match cfg.remote.as_deref() {
-        Some(r) => (r, Reach::Anywhere),
-        None => (DEFAULT_LATEST_URL, Reach::Public),
-    };
-    let url = reqwest::Url::parse(raw).map_err(|e| format!("[update] remote {raw:?}: {e}"))?;
+/// One `GET`, read to a cap, inside one deadline. Both questions this module asks go through
+/// here so a mirror, a proxy and a captive portal behave identically for each of them.
+async fn get_body(
+    raw: &str,
+    reach: Reach,
+    accept: &str,
+    timeout: Duration,
+    cap: usize,
+) -> std::result::Result<String, String> {
+    let url = reqwest::Url::parse(raw).map_err(|e| format!("{raw:?}: {e}"))?;
     let user_agent = format!("eclipse/{}", env!("CARGO_PKG_VERSION"));
     let ask = async {
         let mut resp = http::get(
             &url,
-            CHECK_TIMEOUT,
+            timeout,
             reach,
-            &[
-                ("Accept", "application/vnd.github.sha"),
-                ("User-Agent", &user_agent),
-            ],
+            &[("Accept", accept), ("User-Agent", &user_agent)],
         )
         .await?;
         if !resp.status().is_success() {
@@ -187,16 +330,55 @@ pub async fn fetch_latest(cfg: &UpdateConfig) -> std::result::Result<String, Str
         let mut body = Vec::new();
         while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
             body.extend_from_slice(&chunk);
-            if body.len() > MAX_ANSWER_BYTES {
+            if body.len() > cap {
                 break;
             }
         }
-        parse_latest(&String::from_utf8_lossy(&body))
-            .ok_or_else(|| format!("{url} did not answer with a commit id"))
+        Ok(String::from_utf8_lossy(&body).into_owned())
     };
-    tokio::time::timeout(CHECK_TIMEOUT, ask)
+    tokio::time::timeout(timeout, ask)
         .await
-        .unwrap_or_else(|_| Err(format!("{url} did not answer within 2 s")))
+        .unwrap_or_else(|_| {
+            Err(format!(
+                "{url} did not answer within {} s",
+                timeout.as_secs()
+            ))
+        })
+}
+
+/// Ask for the latest commit. One `GET` through [`http::get`], inside [`CHECK_TIMEOUT`].
+pub async fn fetch_latest(cfg: &UpdateConfig) -> std::result::Result<String, String> {
+    let (raw, reach) = match cfg.remote.as_deref() {
+        Some(r) => (r, Reach::Anywhere),
+        None => (DEFAULT_LATEST_URL, Reach::Public),
+    };
+    let body = get_body(
+        raw,
+        reach,
+        "application/vnd.github.sha",
+        CHECK_TIMEOUT,
+        MAX_ANSWER_BYTES,
+    )
+    .await?;
+    parse_latest(&body).ok_or_else(|| format!("{raw} did not answer with a commit id"))
+}
+
+/// Ask for the newest release, through the same `GET`. `[update] releases` is the user's URL, so
+/// it may be a host on their own network, exactly like `[update] remote`.
+pub async fn fetch_release(cfg: &UpdateConfig) -> std::result::Result<Release, String> {
+    let (raw, reach) = match cfg.releases.as_deref() {
+        Some(r) => (r, Reach::Anywhere),
+        None => (DEFAULT_RELEASES_URL, Reach::Public),
+    };
+    let body = get_body(
+        raw,
+        reach,
+        "application/vnd.github+json",
+        RELEASE_TIMEOUT,
+        MAX_RELEASE_BYTES,
+    )
+    .await?;
+    parse_release(&body).map_err(|e| format!("{raw}: {e}"))
 }
 
 /// Whether `latest` is something the install does not already contain.
@@ -222,6 +404,53 @@ fn is_news(marker: &InstallMarker, installed: &str, latest: &str) -> bool {
         .status()
         .is_ok_and(|s| s.success());
     !contains
+}
+
+/// A release install answers with a tag, and the comparison is the version, so an answer that is
+/// not a version (an older cached commit id, a captive portal) is not news rather than an error.
+fn version_is_news(installed: &Version, latest: &str) -> bool {
+    Version::parse(latest).is_some_and(|l| l > *installed)
+}
+
+/// What the marker says is installed, in the shape that channel compares. A marker that cannot
+/// answer for its own channel has nothing to check against, and the notice stays silent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Installed {
+    /// A source install: a commit id, compared with the branch's head.
+    Commit(String),
+    /// A release install: a version, compared with the newest tag.
+    Version(Version),
+}
+
+impl Installed {
+    fn of(marker: &InstallMarker) -> Option<Installed> {
+        match marker.channel {
+            Channel::Source => marker
+                .commit
+                .clone()
+                .filter(|c| !c.is_empty())
+                .map(Installed::Commit),
+            Channel::Release => marker
+                .version
+                .as_deref()
+                .and_then(Version::parse)
+                .map(Installed::Version),
+        }
+    }
+}
+
+/// The marker's `installed_at`: RFC 3339 in UTC, the same shape `install.sh` writes with
+/// `date -u`, so the two cannot disagree about what a timestamp looks like.
+pub fn rfc3339_utc(ms: u64) -> String {
+    let secs = ms / 1000;
+    let (y, m, d) = crate::cron::civil_from_days((secs / 86_400) as i64);
+    let rem = secs % 86_400;
+    format!(
+        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z",
+        rem / 3600,
+        (rem % 3600) / 60,
+        rem % 60
+    )
 }
 
 fn short(id: &str) -> &str {
@@ -256,23 +485,33 @@ impl Check {
         let Ok(Some(marker)) = InstallMarker::load(&state.join(MARKER_FILE)) else {
             return Check::idle();
         };
-        let Some(installed) = marker.commit.clone().filter(|c| !c.is_empty()) else {
+        let Some(installed) = Installed::of(&marker) else {
             return Check::idle();
         };
+        let by_tag = matches!(installed, Installed::Version(_));
         let cache_path = state.join(CACHE_FILE);
         let mut cache = UpdateCache::load(&cache_path);
 
         let mut notice = None;
         if let Some(latest) = cache.latest.clone() {
-            if cache.notified.as_deref() != Some(latest.as_str())
-                && is_news(&marker, &installed, &latest)
-            {
-                notice = Some(format!(
-                    "a newer eclipse is available ({}, installed {}): run `eclipse upgrade` \
-                     \u{2014} this notice is `[update] check`, set it to \"off\" to stop it",
-                    short(&latest),
-                    short(&installed)
-                ));
+            let news = match &installed {
+                Installed::Commit(commit) => is_news(&marker, commit, &latest),
+                Installed::Version(version) => version_is_news(version, &latest),
+            };
+            if news && cache.notified.as_deref() != Some(latest.as_str()) {
+                notice = Some(match &installed {
+                    Installed::Commit(commit) => format!(
+                        "a newer eclipse is available ({}, installed {}): run `eclipse upgrade` \
+                         \u{2014} this notice is `[update] check`, set it to \"off\" to stop it",
+                        short(&latest),
+                        short(commit)
+                    ),
+                    Installed::Version(version) => format!(
+                        "a newer eclipse is available ({latest}, installed {version}): run \
+                         `eclipse upgrade` \u{2014} this notice is `[update] check`, set it to \
+                         \"off\" to stop it"
+                    ),
+                });
                 cache.notified = Some(latest);
             }
         }
@@ -289,7 +528,12 @@ impl Check {
         let refresh = due.then(|| {
             let cfg = cfg.clone();
             tokio::spawn(async move {
-                if let Ok(latest) = fetch_latest(&cfg).await {
+                let answer = if by_tag {
+                    fetch_release(&cfg).await.map(|release| release.tag)
+                } else {
+                    fetch_latest(&cfg).await
+                };
+                if let Ok(latest) = answer {
                     // Re-read: a run that finished meanwhile may have marked the notice shown.
                     let mut cache = UpdateCache::load(&cache_path);
                     cache.latest = Some(latest);
@@ -302,10 +546,10 @@ impl Check {
 
     /// Give a refresh still in flight its chance to land before the process exits. It was
     /// started with the run, so after any real run this returns at once; the worst case is the
-    /// 2 s the request itself is limited to.
+    /// deadline the request itself is limited to.
     pub async fn finish(self) {
         if let Some(handle) = self.refresh {
-            let _ = tokio::time::timeout(CHECK_TIMEOUT, handle).await;
+            let _ = tokio::time::timeout(RELEASE_TIMEOUT, handle).await;
         }
     }
 }
@@ -364,6 +608,7 @@ mod tests {
         let cfg = UpdateConfig {
             check,
             remote: Some(remote.to_string()),
+            releases: None,
         };
         (home, cfg)
     }
@@ -448,6 +693,7 @@ mod tests {
         let cfg = UpdateConfig {
             check: UpdateCheck::Daily,
             remote: Some(url),
+            releases: None,
         };
         assert_eq!(one_run(home.path(), &cfg).await, None);
         assert_eq!(
@@ -516,6 +762,149 @@ mod tests {
     }
 
     #[test]
+    fn a_release_version_is_three_numbers_and_orders_by_them() {
+        assert_eq!(
+            Version::parse("v0.2.1"),
+            Some(Version {
+                major: 0,
+                minor: 2,
+                patch: 1
+            })
+        );
+        assert_eq!(Version::parse(" 0.10.0 ").unwrap().to_string(), "0.10.0");
+        assert!(Version::parse("v0.10.0") > Version::parse("v0.9.9"));
+        assert!(Version::parse("v1.0.0") > Version::parse("v0.99.99"));
+        for bad in [
+            "",
+            "v",
+            "1",
+            "1.2",
+            "1.2.3.4",
+            "v1.two.3",
+            "main",
+            "v0.2.1-rc1.x",
+        ] {
+            assert_eq!(Version::parse(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_release_answer_names_the_linux_tarball_and_its_sums_or_says_what_it_carries() {
+        let body = format!(
+            r#"{{
+                "tag_name": "v0.3.0",
+                "html_url": "https://example.invalid/releases/v0.3.0",
+                "assets": [
+                    {{"name": "eclipse-v0.3.0-aarch64-apple-darwin.tar.gz", "browser_download_url": "https://x/mac"}},
+                    {{"name": "eclipse-v0.3.0-x86_64-unknown-linux-gnu.tar.gz", "browser_download_url": "https://x/linux"}},
+                    {{"name": "{SUMS_NAME}", "browser_download_url": "https://x/sums"}}
+                ]
+            }}"#
+        );
+        let release = parse_release(&body).expect("a release");
+        assert_eq!(release.version.to_string(), "0.3.0");
+        assert_eq!(release.tarball_url, "https://x/linux");
+        assert_eq!(release.sums_url, "https://x/sums");
+        assert_eq!(
+            release.page.as_deref(),
+            Some("https://example.invalid/releases/v0.3.0")
+        );
+
+        // No Linux asset: the refusal lists what the release does carry, which is what makes it
+        // actionable rather than a bare "not found".
+        let missing = parse_release(
+            r#"{"tag_name":"v0.3.0","assets":[{"name":"eclipse-v0.3.0-aarch64-apple-darwin.tar.gz","browser_download_url":"https://x/mac"}]}"#,
+        )
+        .unwrap_err();
+        assert!(
+            missing.contains("no") && missing.contains("darwin"),
+            "{missing}"
+        );
+
+        // A tag that is not a version at all is refused by name, not parsed into nonsense.
+        let bad_tag = parse_release(r#"{"tag_name":"nightly","assets":[]}"#).unwrap_err();
+        assert!(bad_tag.contains("nightly"), "{bad_tag}");
+    }
+
+    /// A state directory holding a release marker, and a config whose release question points at
+    /// `url`.
+    fn installed_release(version: &str, url: &str) -> (tempfile::TempDir, UpdateConfig) {
+        let home = tempfile::tempdir().unwrap();
+        let state = home.path().join(".eclipse/state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            state.join(MARKER_FILE),
+            format!(
+                r#"{{"channel":"release","prefix":"/x","workspace":null,"commit":null,"installed_at":"2026-01-01T00:00:00Z","build":"release","version":"{version}"}}"#
+            ),
+        )
+        .unwrap();
+        let cfg = UpdateConfig {
+            check: UpdateCheck::Daily,
+            remote: None,
+            releases: Some(url.to_string()),
+        };
+        (home, cfg)
+    }
+
+    #[tokio::test]
+    async fn a_release_install_is_told_about_a_newer_tag_by_version_and_only_once() {
+        let body: &'static str = Box::leak(
+            format!(
+                r#"{{"tag_name":"v0.3.0","assets":[{{"name":"eclipse-v0.3.0{TARBALL_SUFFIX}","browser_download_url":"https://x/linux"}},{{"name":"{SUMS_NAME}","browser_download_url":"https://x/sums"}}]}}"#
+            )
+            .into_boxed_str(),
+        );
+        let (url, hits) = serve(body);
+        let (home, cfg) = installed_release("0.2.0", &url);
+
+        // The first run asks; the notice comes from the second run's cache.
+        assert_eq!(one_run(home.path(), &cfg).await, None);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let line = one_run(home.path(), &cfg).await.expect("a notice");
+        assert!(
+            line.contains("v0.3.0") && line.contains("0.2.0") && line.contains("eclipse upgrade"),
+            "{line}"
+        );
+        assert_eq!(one_run(home.path(), &cfg).await, None, "said once");
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_release_install_on_the_newest_tag_is_silent() {
+        let body: &'static str = Box::leak(
+            format!(
+                r#"{{"tag_name":"v0.2.0","assets":[{{"name":"eclipse-v0.2.0{TARBALL_SUFFIX}","browser_download_url":"https://x/linux"}},{{"name":"{SUMS_NAME}","browser_download_url":"https://x/sums"}}]}}"#
+            )
+            .into_boxed_str(),
+        );
+        let (url, _hits) = serve(body);
+        let (home, cfg) = installed_release("0.2.0", &url);
+        assert_eq!(one_run(home.path(), &cfg).await, None);
+        assert_eq!(one_run(home.path(), &cfg).await, None, "never a notice");
+    }
+
+    #[tokio::test]
+    async fn a_release_marker_with_no_version_asks_nothing() {
+        let (url, hits) = serve("{}");
+        let home = tempfile::tempdir().unwrap();
+        let state = home.path().join(".eclipse/state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            state.join(MARKER_FILE),
+            r#"{"channel":"release","prefix":"/x","installed_at":"t"}"#,
+        )
+        .unwrap();
+        let cfg = UpdateConfig {
+            check: UpdateCheck::Daily,
+            remote: None,
+            releases: Some(url),
+        };
+        assert_eq!(one_run(home.path(), &cfg).await, None);
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
     fn a_commit_the_install_already_contains_is_not_news_and_one_it_has_never_seen_is() {
         let repo = tempfile::tempdir().unwrap();
         git(repo.path(), &["init", "-q"]);
@@ -530,6 +919,7 @@ mod tests {
             commit: Some(second.clone()),
             installed_at: "t".into(),
             build: None,
+            version: None,
         };
         assert!(!is_news(&marker, &second, &second));
         assert!(
