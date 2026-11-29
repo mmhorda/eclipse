@@ -1279,11 +1279,11 @@ mod tests {
     #[test]
     fn the_pane_draws_the_mark_beside_the_name_when_there_is_room() {
         let wide = text_of(&welcome_lines(&sample_welcome(), None, 100));
-        // Half-blocks only: the mark's rows are the ones drawn with `▀`/`▄`, since its edges are
-        // now transparent instead of a painted backdrop.
+        // Dots only: the mark's rows are the ones drawn in braille, since its edges are transparent
+        // instead of a painted backdrop.
         let mark_rows = wide
             .lines()
-            .filter(|l| l.contains('\u{2580}') || l.contains('\u{2584}'))
+            .filter(|l| l.chars().any(|c| ('\u{2800}'..='\u{28FF}').contains(&c)))
             .collect::<Vec<_>>()
             .len();
         assert_eq!(

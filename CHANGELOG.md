@@ -6,6 +6,16 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### The mark is dots, not blocks
+
+The logo was drawn in half-blocks, which meant compositing it over the near-black it was designed
+against — and a tile of almost-your-background is a tile you can still see. It is braille now: a
+2x4 grid of dots in a single glyph, so there is a foreground and no background, and the terminal's
+own colour becomes the mark's dark disc. The grid is twice as fine as the old one in both
+directions, the light still runs round the rim from the upper left, and the sweep never reaches
+white or black — a rim that fades to either extreme stops being a ring on a background that matches
+it. Nothing in the mark sets a background colour any more, and a test says so.
+
 ### The transcript is the terminal's own scrollback
 
 The interface no longer takes the screen. It draws a small live region at the bottom — the turn still

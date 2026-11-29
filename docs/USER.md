@@ -1678,9 +1678,10 @@ from the tools: a skill is Markdown the agent reads, not something it calls. It 
 `Block` like any other, so it scrolls away as soon as there is a conversation — on a short
 terminal a pane that stays put would eat the screen.
 
-The mark is the logo, drawn in the terminal rather than pasted into it: a black disc, a white-hot
-corona ring, an amber bloom, in truecolor half-blocks. It is the same picture as
-`assets/logo/eclipse-mark.svg`, rendered at the resolution a terminal has.
+The mark is the logo, drawn in the terminal rather than pasted into it: a rim of amber dots with the
+light on one side, and the dark disc left to your terminal's own background. It is the same picture
+as `assets/logo/eclipse-mark.svg` reduced to what a terminal can say — no background is painted, so
+it sits on light and dark themes alike instead of carrying a tile of its own.
 
 It shows only what exists: a skills section appears with the skills it found, and an MCP
 server's tools are listed under the plugin they came from. A banner that lists features as if

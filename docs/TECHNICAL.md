@@ -918,28 +918,34 @@ Markdown files. The list comes from `skills_cli::discover`, the same discovery a
 index, and an empty list draws no section at all.
 
 **The mark is computed, not embedded.** `tui/logo.rs` renders the logo into cells from the same
-geometry as `assets/logo/build_logo.py` — no PNG, no image protocol, nothing that needs a
-terminal to support anything beyond truecolor, which the palette already assumes. One `▀` per
-cell, the upper half in the foreground and the lower half in the background, gives two subpixels
-of vertical resolution, so a 32-square grid of subpixels draws as a square 32 columns wide and 16
-rows tall. The grid is composed once (`OnceLock`) and cloned per frame; a static picture does not
-need re-deriving.
+geometry as `assets/logo/build_logo.py` — no PNG, no image protocol, nothing that needs a terminal
+to support anything beyond truecolor, which the palette already assumes. The grid is composed once
+(`OnceLock`) and cloned per frame; a static picture does not need re-deriving.
 
-Three rules in there are the result of looking at it rather than reasoning about it:
+It is drawn in **braille**, not in blocks. A braille character is a 2x4 grid of dots in one glyph,
+and the dots are square in a normal 8x16 cell font, so the grid is uniform and a 28-cell mark is 56
+dots across. The reason it is braille and not `▀` is not resolution but the background: a braille
+character is a foreground glyph, so nothing has to be painted behind it. The half-block version
+composited the mark over the near-black it was designed against — a colour that is *almost* every
+terminal's background and never quite is — so the mark carried a faint square tile that was visible
+on any background that differed. With dots, the terminal's own background is the mark's dark centre,
+which is exactly what the disc in the master is.
 
-- **The ring is drawn last**, over the disc's softened rim, and starts a subpixel inside it.
-  Drawn before the disc, or flush with it, every cell that straddles the rim renders half ring
-  and half disc — a grey bead — and the corona reads as a necklace.
-- **The glow is one-sided**, `glow()` rather than an annulus. An annulus has two edges, and its
-  inner edge leaves a dark seam between the ring and the bloom, so the corona looks like two
-  rings with a gap.
-- **The glow fades out before the last subpixel.** It is wider than the tile it sits on; without
-  the fade it stops dead on a straight line and the backdrop reads as a square behind the disc.
+Three rules came out of looking at it rather than reasoning about it:
 
-The numbers are the master's proportions except for the ring, which is about five times thicker
-than `RING_W`/`BOX` and the disc slightly smaller: 9 units of 512 is a third of a subpixel at this
-size. `assets/logo/README.md` has the same story for the ≤64 px rasters, and `optics()` there is
-the same compromise.
+- **The rim is thickened.** The master's ring is 9 units of 512, which is under two dots here, and
+  at that width it comes out as beads with gaps between them. It is drawn about 3.5 dots thick and
+  reads as one line.
+- **The light runs round the rim by angle**, brightest at the upper left, deepest opposite it,
+  which is how the master's corona is lit. One flat colour reads as a UI circle rather than a
+  logo.
+- **The sweep never reaches white or black.** A white flare disappears on a light terminal and a
+  deep one on a dark terminal, and either way the rim comes out as an arc with a gap in it. Both
+  ends stay amber, so the mark survives whatever background it is printed on. A test pins this.
+
+The scale is set so the rim's outer edge lands on the edge of the cell grid: the corona that fills
+the master's box is not drawn, so scaling to it would leave the mark in the middle of the space it
+was given.
 
 ## Structured output
 
