@@ -1021,9 +1021,9 @@ mod tests {
 
     #[async_trait]
     impl Approver for Counting {
-        async fn approve(&self, _: &str, _: &str) -> bool {
+        async fn decide(&self, _: &crate::approvals::Pending) -> crate::approvals::Decision {
             self.0.fetch_add(1, Ordering::SeqCst);
-            false
+            crate::approvals::Decision::Deny("no".to_string())
         }
     }
 

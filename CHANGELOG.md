@@ -6,6 +6,21 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+- **A run can stop on an approval and be finished by another process.** M13's durable approvals:
+  `Approver::decide` now answers `Allow`, `Deny(reason)` or **`Defer`**, and `Defer` means nobody
+  answered — the call does not run, nothing is invented for it, and the turn stops with
+  `Error::AwaitingApproval`. The calls go into one `approvals` table keyed by the message that
+  carried them, so "which calls are waiting" is a query rather than a state machine:
+  `eclipse run --approvals-out <file>` records them and exits **3**, and
+  `eclipse approve <session> --all | --index N [--deny REASON] [--no-resume]` answers them and
+  resumes — the approved call really executes through the registry (same guards, same hooks, same
+  policy), its result joins the transcript, and the model continues. A resume with no answer stops
+  again instead of denying on your behalf, a turn is all-or-nothing across its calls, an answer is
+  spent once its result is stored (so a second `approve` is a no-op, not a replay), and a second
+  process is refused with `session <id> is in use by pid <n>`. The dashboard keeps its fail-closed
+  timeout (a prompt you let lapse is a no) but a browser that vanishes now leaves the call on
+  record instead of deciding for you. Tests: the store and trait contract, the loop's pause and
+  replay, and an end-to-end CLI case that drives two separate processes.
 - **The Session Log now outlives the prose ledgers, and gets a share of the budget.** The old
   fitting order spent the log first: on a 378-message middle at the 6 000-character default the
   document kept **three** log rows while `## Blocked` alone held 1.5 K chars, so the index that

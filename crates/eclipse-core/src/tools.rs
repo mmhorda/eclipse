@@ -89,9 +89,30 @@ pub struct CallScope<'a> {
 }
 
 /// Decides whether a tool with `Policy::Ask` may run.
+///
+/// Three answers, because two is what makes an unanswered gate indistinguishable from `no`: a
+/// front-end that is not there (a scripted run, a closed dashboard) has to be able to say "nobody
+/// has answered" and have the loop stop rather than deny on the user's behalf. See
+/// [`crate::approvals`] for how that answer survives the process.
 #[async_trait]
 pub trait Approver: Send + Sync {
-    async fn approve(&self, tool: &str, summary: &str) -> bool;
+    async fn decide(&self, call: &crate::approvals::Pending) -> crate::approvals::Decision;
+
+    /// The yes/no form, for callers that have no third answer to give. A `Defer` reads as "not
+    /// approved", which is the fail-closed direction — but a caller that means to pause a run has
+    /// to implement [`decide`](Self::decide) itself, because this loses the distinction.
+    async fn approve(&self, tool: &str, summary: &str) -> bool {
+        matches!(
+            self.decide(&crate::approvals::Pending::new(
+                "",
+                tool,
+                summary.to_string(),
+                String::new()
+            ))
+            .await,
+            crate::approvals::Decision::Allow
+        )
+    }
 }
 
 pub struct DenyAll;
@@ -99,15 +120,15 @@ pub struct AllowAll;
 
 #[async_trait]
 impl Approver for DenyAll {
-    async fn approve(&self, _: &str, _: &str) -> bool {
-        false
+    async fn decide(&self, _: &crate::approvals::Pending) -> crate::approvals::Decision {
+        crate::approvals::Decision::Deny("this run approves nothing".to_string())
     }
 }
 
 #[async_trait]
 impl Approver for AllowAll {
-    async fn approve(&self, _: &str, _: &str) -> bool {
-        true
+    async fn decide(&self, _: &crate::approvals::Pending) -> crate::approvals::Decision {
+        crate::approvals::Decision::Allow
     }
 }
 
@@ -195,6 +216,10 @@ pub struct ToolOutcome {
     /// The model still reads `output`, and the loop counts these to spot a model that is
     /// looping rather than working.
     pub malformed: bool,
+    /// Nobody answered the approval gate, so the call did not run and must not be recorded as if
+    /// it had. The loop stops the turn and keeps the call as pending; a caller that ignores this
+    /// would show the model a result for work that never happened.
+    pub deferred: bool,
 }
 
 impl ToolOutcome {
@@ -203,6 +228,7 @@ impl ToolOutcome {
             output,
             is_error: false,
             malformed: false,
+            deferred: false,
         }
     }
     fn err(output: impl Into<String>) -> Self {
@@ -210,6 +236,7 @@ impl ToolOutcome {
             output: output.into(),
             is_error: true,
             malformed: false,
+            deferred: false,
         }
     }
     /// A call that could not be attempted at all, as opposed to one that ran and failed.
@@ -218,6 +245,16 @@ impl ToolOutcome {
             output: output.into(),
             is_error: true,
             malformed: true,
+            deferred: false,
+        }
+    }
+    /// A call the gate has not answered: recorded, not run, not answered in the transcript.
+    pub(crate) fn awaiting(output: impl Into<String>) -> Self {
+        Self {
+            output: output.into(),
+            is_error: true,
+            malformed: false,
+            deferred: true,
         }
     }
 }
@@ -599,6 +636,17 @@ impl ToolRegistry {
         self.dispatch_call(name, raw_args, approver, None).await
     }
 
+    /// The one-liner an approval prompt would show for this call, without asking anyone. Used by
+    /// the loop when it records a call nobody answered: the row it writes has to read like the
+    /// question a person would have been asked, months later in `eclipse approve --list`.
+    pub fn summary_of(&self, name: &str, raw_args: &str) -> String {
+        let Some(entry) = self.tools.get(name) else {
+            return format!("{name} {raw_args}");
+        };
+        let args = serde_json::from_str(raw_args).unwrap_or_else(|_| serde_json::json!({}));
+        entry.tool.describe_call(&args)
+    }
+
     /// [`dispatch`](Self::dispatch), telling the plugin hooks which tool call this is. With
     /// `[tools] concurrency` above 1 several calls are in flight at once and their
     /// `before_tool` / `after_tool` payloads interleave, so the id is how a hook tells them
@@ -655,8 +703,27 @@ impl ToolRegistry {
         }
         if entry.policy == Policy::Ask && entry.tool.needs_approval(&args) {
             let summary = entry.tool.describe_call(&args);
-            if !approver.approve(name, &summary).await {
-                return ToolOutcome::err(format!("the user declined to run `{name}`"));
+            let pending = crate::approvals::Pending::new(
+                call_id.unwrap_or_default(),
+                name,
+                summary.clone(),
+                raw_args.to_string(),
+            );
+            match approver.decide(&pending).await {
+                crate::approvals::Decision::Allow => {}
+                crate::approvals::Decision::Deny(reason) => {
+                    return ToolOutcome::err(format!(
+                        "the user declined to run `{name}`: {reason}"
+                    ));
+                }
+                crate::approvals::Decision::Defer => {
+                    // Not run, and not answered: the caller records the call and stops the turn.
+                    // Returning a normal result here would tell the model the tool ran or failed,
+                    // which is the one thing nobody knows yet.
+                    return ToolOutcome::awaiting(format!(
+                        "`{name}` is not approved yet; the call is waiting for an answer"
+                    ));
+                }
             }
         }
         let scope = CallScope {
@@ -1523,9 +1590,13 @@ mod tests {
 
     #[async_trait]
     impl Approver for CountingApprover {
-        async fn approve(&self, _: &str, _: &str) -> bool {
+        async fn decide(&self, _: &crate::approvals::Pending) -> crate::approvals::Decision {
             self.0.fetch_add(1, Ordering::SeqCst);
-            self.1
+            if self.1 {
+                crate::approvals::Decision::Allow
+            } else {
+                crate::approvals::Decision::Deny("no".to_string())
+            }
         }
     }
 

@@ -273,10 +273,14 @@ struct ChildApprover<'a> {
 
 #[async_trait]
 impl Approver for ChildApprover<'_> {
-    async fn approve(&self, tool: &str, summary: &str) -> bool {
-        self.inner
-            .approve(tool, &format!("[subagent on {}] {summary}", self.route))
-            .await
+    async fn decide(&self, call: &crate::approvals::Pending) -> crate::approvals::Decision {
+        let marked = crate::approvals::Pending::new(
+            call.call_id.clone(),
+            call.tool.clone(),
+            format!("[subagent on {}] {}", self.route, call.summary),
+            call.args.clone(),
+        );
+        self.inner.decide(&marked).await
     }
 }
 
@@ -1271,12 +1275,12 @@ mod tests {
 
     #[async_trait]
     impl Approver for Recorder {
-        async fn approve(&self, tool: &str, summary: &str) -> bool {
+        async fn decide(&self, call: &crate::approvals::Pending) -> crate::approvals::Decision {
             self.0
                 .lock()
                 .unwrap()
-                .push((tool.to_string(), summary.to_string()));
-            false
+                .push((call.tool.clone(), call.summary.clone()));
+            crate::approvals::Decision::Deny("no".to_string())
         }
     }
 

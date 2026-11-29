@@ -278,8 +278,8 @@ mod tests {
 
     #[async_trait]
     impl Approver for Allow {
-        async fn approve(&self, _: &str, _: &str) -> bool {
-            true
+        async fn decide(&self, _: &crate::approvals::Pending) -> crate::approvals::Decision {
+            crate::approvals::Decision::Allow
         }
     }
 

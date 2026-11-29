@@ -14,7 +14,7 @@ mod upgrade;
 mod approve;
 
 use anyhow::{bail, Context, Result};
-use approve::{SessionAllows, TtyApprover};
+use approve::{DeferAll, SessionAllows, TtyApprover};
 use clap::{Parser, Subcommand};
 use eclipse_core::cancel::Cancel;
 use eclipse_core::config::{self, process_env, Config, Policy};
@@ -87,6 +87,30 @@ enum Cmd {
         /// Replay this run from a cassette file instead of the network
         #[arg(long, value_name = "NAME")]
         replay_cassette: Option<String>,
+        /// Do not wait for an answer to a gated call: record it, write the waiting set to this
+        /// file, and exit (status 3) so another process can answer it with `eclipse approve`
+        #[arg(long, value_name = "FILE")]
+        approvals_out: Option<std::path::PathBuf>,
+    },
+    /// Answer the tool calls a paused run left waiting, and pick the run back up
+    Approve {
+        /// The session whose calls are waiting
+        session: String,
+        /// Approve every waiting call
+        #[arg(long)]
+        all: bool,
+        /// Approve one waiting call, counting from 1 in the order `--list` prints them
+        #[arg(long, value_name = "N", value_delimiter = ',')]
+        index: Vec<usize>,
+        /// Deny instead of approving, with the reason the model will read
+        #[arg(long, value_name = "REASON")]
+        deny: Option<String>,
+        /// Print what is waiting and change nothing
+        #[arg(long)]
+        list: bool,
+        /// Record the answer but do not continue the run
+        #[arg(long)]
+        no_resume: bool,
     },
     /// Move an install from the old XDG layout into `~/.eclipse`
     ///
@@ -514,6 +538,9 @@ enum PromptOutcome {
     /// Ctrl-C stopped the run before it finished. The prompt stays in the session, so
     /// asking again (or a follow-up) continues the same conversation.
     Cancelled,
+    /// The run stopped on a gate nobody answered. The calls are recorded in the session; a later
+    /// process answers them with `approve` and the transcript continues from there.
+    Waiting(eclipse_core::approvals::Waiting),
 }
 
 /// Cancel the current run on Ctrl-C; a second Ctrl-C exits immediately (a run whose tool
@@ -543,6 +570,7 @@ async fn run_prompt(
     prompt: &str,
     yes: bool,
     session_allows: SessionAllows,
+    defer: bool,
 ) -> Result<PromptOutcome> {
     let err_style = Style::for_stderr().with_color_pref(cfg.cli.color);
     let out_style = Style::for_stdout().with_color_pref(cfg.cli.color);
@@ -574,6 +602,12 @@ async fn run_prompt(
         agent
             .run_cancellable(session, prompt, &AllowAll, &sink, &cancel)
             .await
+    } else if defer {
+        // Nobody is going to answer here, and denying would be a decision nobody made: record the
+        // calls and stop. `--yes` still wins, because it is the user saying they answered already.
+        agent
+            .run_cancellable(session, prompt, &DeferAll, &sink, &cancel)
+            .await
     } else {
         let approver = TtyApprover::new(err_style, session_allows);
         agent
@@ -591,6 +625,7 @@ async fn run_prompt(
             children: run.children,
         }),
         Err(Error::Cancelled) => Ok(PromptOutcome::Cancelled),
+        Err(Error::AwaitingApproval(waiting)) => Ok(PromptOutcome::Waiting(waiting)),
         Err(e) => Err(e.into()),
     }
 }
@@ -720,7 +755,17 @@ async fn repl(
         let id = session
             .get_or_insert_with(|| agent.store().new_id())
             .clone();
-        match run_prompt(&agent, cfg, Some(&id), line, yes, session_allows.clone()).await {
+        match run_prompt(
+            &agent,
+            cfg,
+            Some(&id),
+            line,
+            yes,
+            session_allows.clone(),
+            false,
+        )
+        .await
+        {
             Ok(PromptOutcome::Replied {
                 session: id,
                 samples,
@@ -744,6 +789,11 @@ async fn repl(
             // thing typed continues the same conversation.
             Ok(PromptOutcome::Cancelled) => {
                 println!("{}", out.dim("[cancelled]"));
+            }
+            // The REPL has a person at the terminal, so this means the interface went away
+            // mid-question. Say what is on record rather than pretending the turn finished.
+            Ok(PromptOutcome::Waiting(waiting)) => {
+                println!("{} {}", out.yellow("waiting:"), waiting.hint());
             }
             Err(e) => eprintln!("{} {e:#}", out.red("error:")),
         }
@@ -2133,12 +2183,124 @@ async fn real_main() -> Result<()> {
                 }
             }
         }
+        Some(Cmd::Approve {
+            session,
+            all,
+            index,
+            deny,
+            list,
+            no_resume,
+        }) => {
+            let cfg = load_config(&cli)?;
+            let store = SessionStore::new(cfg.sessions_dir(&process_env)?);
+            if !store.exists(session) {
+                bail!("no session `{session}`");
+            }
+            let waiting = eclipse_core::approvals::waiting(&store, session)?;
+            let asked = *all || !index.is_empty();
+            let out = Style::for_stdout().with_color_pref(cfg.cli.color);
+            // `--list`, or a bare `approve <session>`, is the question "what is waiting?" and
+            // changes nothing: resolving calls by accident is the one failure mode this command
+            // must not have.
+            if *list || !asked {
+                if waiting.is_empty() {
+                    println!("{}", out.dim(&format!("nothing is waiting in {session}")));
+                }
+                for (n, row) in waiting.iter().enumerate() {
+                    println!(
+                        "{:>2}. {}  {}",
+                        n + 1,
+                        out.bold(&row.call.tool),
+                        row.call.summary
+                    );
+                }
+                return Ok(());
+            }
+            let decision = match deny {
+                Some(reason) => eclipse_core::approvals::Decision::Deny(reason.clone()),
+                None => eclipse_core::approvals::Decision::Allow,
+            };
+            let answered = if *all {
+                eclipse_core::approvals::answer_all(&store, session, &decision)?
+            } else {
+                // Every index is checked before any is written, so `--index 1,9` cannot leave the
+                // first one approved and the run in a state nobody asked for.
+                for n in index {
+                    if *n == 0 || *n > waiting.len() {
+                        bail!(
+                            "--index {n} does not exist: {} call(s) waiting",
+                            waiting.len()
+                        );
+                    }
+                }
+                for n in index {
+                    eclipse_core::approvals::answer(&store, session, *n, &decision)?;
+                }
+                index.len()
+            };
+            println!(
+                "{} {answered} call(s) {}",
+                out.dim("answered:"),
+                match decision {
+                    eclipse_core::approvals::Decision::Allow => "approved",
+                    _ => "denied",
+                }
+            );
+            // Resuming when nothing was waiting would ask the model a question nobody asked: the
+            // transcript is already answered, so there is no turn to continue.
+            if answered == 0 {
+                println!("{}", out.dim("nothing was waiting"));
+                return Ok(());
+            }
+            if *no_resume {
+                return Ok(());
+            }
+            // Pick the run back up from the stored transcript: the calls just answered are
+            // dispatched for real, their results join the transcript, and the model continues.
+            let agent = Agent::from_config(&cfg)?;
+            if let Some(model) = cli.model.clone() {
+                agent.set_model(Some(model))?;
+            }
+            let err_style = Style::for_stderr().with_color_pref(cfg.cli.color);
+            let printer = EventPrinter::new(err_style)
+                .with_markdown(cfg.cli.markdown.unwrap_or(err_style.color));
+            let sink = |e: AgentEvent| printer.handle(&e);
+            let cancel = Cancel::new();
+            let watcher = watch_for_interrupt(cancel.clone());
+            // A resumed turn can hit a gate of its own; those are asked as usual, because a person
+            // is running this command.
+            let approver = TtyApprover::new(err_style, SessionAllows::new());
+            let opts = eclipse_core::runtime::RunOptions {
+                resume: true,
+                ..Default::default()
+            };
+            let result = agent
+                .run_cancellable_with(Some(session), "", &approver, &sink, &cancel, &opts)
+                .await;
+            watcher.abort();
+            printer.finish();
+            match result {
+                Ok(_) => {}
+                Err(Error::Cancelled) => {
+                    eprintln!("{}", out.dim("[cancelled]"));
+                    std::process::exit(130);
+                }
+                // Still waiting: either a call nobody answered, or one the resumed turn asked
+                // afresh. The hint names the command, which is this one.
+                Err(Error::AwaitingApproval(more)) => {
+                    eprintln!("{}", out.yellow(&more.hint()));
+                    std::process::exit(3);
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
         Some(Cmd::Run {
             prompt,
             session,
             max_iterations,
             cassette,
             replay_cassette,
+            approvals_out,
         }) => {
             let text = if prompt.len() == 1 && prompt[0] == "-" {
                 let mut s = String::new();
@@ -2192,12 +2354,35 @@ async fn real_main() -> Result<()> {
                 &text,
                 allow_all(cli.yes, &cfg),
                 SessionAllows::new(),
+                approvals_out.is_some(),
             )
             .await?
             {
                 PromptOutcome::Cancelled => {
                     eprintln!("{}", style.dim("[cancelled]"));
                     std::process::exit(130);
+                }
+                // Somebody has to answer, and this run is not that somebody. Write the waiting set
+                // where the caller asked for it, say the one command that resolves it, and exit
+                // with a status a script can branch on.
+                PromptOutcome::Waiting(waiting) => {
+                    let store = SessionStore::new(cfg.sessions_dir(&process_env)?);
+                    if let Some(path) = approvals_out {
+                        let rows = store.pending_calls(&waiting.session)?;
+                        let body = serde_json::to_string_pretty(&rows).map_err(|e| {
+                            anyhow::anyhow!("could not encode the waiting set: {e}")
+                        })?;
+                        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        std::fs::write(path, body + "\n")?;
+                        eprintln!(
+                            "{}",
+                            style.dim(&format!("waiting set written to {}", path.display()))
+                        );
+                    }
+                    eprintln!("{}", style.yellow(&waiting.hint()));
+                    std::process::exit(3);
                 }
                 PromptOutcome::Replied {
                     samples,

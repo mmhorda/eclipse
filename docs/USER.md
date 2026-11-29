@@ -284,6 +284,50 @@ it means a tool whose policy is `ask` runs without showing you what it is about 
 `ask` and no terminal to prompt on (a script, a pipe), the call is **refused** rather than
 allowed — nobody was there to say yes.
 
+### When nobody can answer: pending approvals
+
+A refusal is not always what you want. A cron job, a script, a dashboard tab you closed — in
+each case the model asked for something, and neither "yes" nor "no" was ever said. `run
+--approvals-out <file>` says so explicitly: instead of deciding for you, the run records the
+calls that needed an answer, writes them to the file, and exits with **status 3**.
+
+```
+$ eclipse run -s nightly --approvals-out /tmp/waiting.json "tidy the drafts folder"
+  3 tool call(s) in nightly waiting for an answer; run `eclipse approve nightly --all` ...
+$ jq -r '.[] | "\(.call.tool)  \(.call.summary)"' /tmp/waiting.json
+```
+
+The calls are stored in the session, not in the file — the file is a convenience for a script
+that wants to look before it decides. Answer them whenever you like, from any process:
+
+```
+eclipse approve nightly                # what is waiting, and nothing else
+eclipse approve nightly --all          # approve the lot, then continue the run
+eclipse approve nightly --index 2      # approve just the second one
+eclipse approve nightly --all --deny "not that folder"   # refuse, with the reason it reads
+eclipse approve nightly --all --no-resume                # record the answer, run nothing
+```
+
+`approve` then **resumes the run**: the calls you approved really execute — same guards, same
+hooks, same workspace limits as a live turn — their results join the transcript, and the model
+carries on from there. A denial arrives as the tool result, reason included, which is the whole
+point of giving one.
+
+Three things it will not do:
+
+- **Guess.** A call nobody answered is never treated as approved, and resuming without an answer
+  simply stops again with the same hint.
+- **Half-do a turn.** If a turn asked for three calls and only two are answered, nothing runs until
+  the third is decided. "Which half ran" never depends on timing.
+- **Run twice.** An answer is spent once its result is in the transcript, so a second `approve` on
+  a finished session says `nothing was waiting` instead of replaying work. Two processes resuming
+  the same session at the same time are separated by the session lock, and the loser is told who
+  holds it.
+
+In the dashboard an unanswered modal still declines when it times out — you had the question on
+screen and let it lapse. A browser that disappears without answering is different: the call stays
+on record and `approve` is how it gets settled.
+
 `default_profile` applies to the dashboard only. `--profile` and `ECLIPSE_PROFILE` still win,
 and the CLI keeps using the `default` profile unless you name one.
 

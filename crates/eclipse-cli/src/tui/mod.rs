@@ -15,6 +15,7 @@ pub mod view;
 
 use crate::approve::{Choice, SessionAllows};
 use app::{Action, Activity, App, Approval, Block, NoteKind};
+use eclipse_core::approvals::{Decision, Pending};
 use eclipse_core::cancel::Cancel;
 use eclipse_core::runtime::{Agent, AgentEvent};
 use eclipse_core::tools::{AllowAll, Approver};
@@ -69,9 +70,10 @@ struct UiApprover {
 
 #[async_trait::async_trait]
 impl Approver for UiApprover {
-    async fn approve(&self, tool: &str, summary: &str) -> bool {
+    async fn decide(&self, call: &Pending) -> Decision {
+        let (tool, summary) = (call.tool.as_str(), call.summary.as_str());
         if self.allows.contains(tool) {
-            return true;
+            return Decision::Allow;
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
         if self
@@ -83,14 +85,18 @@ impl Approver for UiApprover {
             })
             .is_err()
         {
-            // The interface is gone; refusing is the safe answer.
-            return false;
+            // The interface is gone and nobody can answer it here: the run stops with the call
+            // on record rather than denying something the user never saw.
+            return Decision::Defer;
         }
         let choice = rx.await.unwrap_or(Choice::Deny);
         if choice == Choice::Session {
             self.allows.insert(tool);
         }
-        choice != Choice::Deny
+        match choice {
+            Choice::Deny => Decision::Deny("declined in the panel".to_string()),
+            _ => Decision::Allow,
+        }
     }
 }
 

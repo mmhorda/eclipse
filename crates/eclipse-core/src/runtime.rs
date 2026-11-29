@@ -136,6 +136,11 @@ pub struct RunOptions {
     /// (which comes from `[agent] max_iterations`). 0 is read as 1: a run allowed no request
     /// is not a run, and a silent no-op is the worst way to say that.
     pub max_iterations: Option<usize>,
+    /// Continue the stored transcript instead of starting a turn: no user message is appended, no
+    /// `run_start` hook fires, and the prompt is not used. This is what answering a pending
+    /// approval and picking the run back up looks like — the history already ends with the
+    /// model's calls, and the results of the ones that were approved are about to join it.
+    pub resume: bool,
 }
 
 impl RunOptions {
@@ -258,9 +263,9 @@ struct RunCtx<'a> {
 
 #[async_trait::async_trait]
 impl Approver for SerialApprover<'_> {
-    async fn approve(&self, tool: &str, summary: &str) -> bool {
+    async fn decide(&self, call: &crate::approvals::Pending) -> crate::approvals::Decision {
         let _held = self.gate.lock().await;
-        self.inner.approve(tool, summary).await
+        self.inner.decide(call).await
     }
 }
 
@@ -1252,13 +1257,35 @@ impl Agent {
         lock.lock_owned().await
     }
 
-    /// If a previous run was interrupted between a tool-call message and its results,
-    /// answer the unanswered calls so the provider accepts the history again.
-    fn repair_dangling_tool_calls(&self, id: &str, history: &mut Vec<Message>) -> Result<()> {
+    /// If a previous run was interrupted between a tool-call message and its results, answer the
+    /// unanswered calls so the provider accepts the history again — running the ones a durable
+    /// approval has since permitted, and stopping on the ones nobody has answered.
+    ///
+    /// Two different pasts look the same from the transcript, and they are not the same:
+    ///
+    /// - **Interrupted.** Nothing was ever recorded about the call, so nothing is known about what
+    ///   the user wanted. It is answered `interrupted before the tool finished`, as it always was;
+    ///   the model can ask again.
+    /// - **Waiting.** The call has a row in [`crate::approvals`]. A decision there means the user
+    ///   answered after the process that asked had gone: the call runs now, through the same
+    ///   registry, guards and hooks as a live one, and its result joins the transcript. No decision
+    ///   means nobody has answered — the run stops with the call still waiting rather than
+    ///   answering it on the user's behalf.
+    ///
+    /// A mixed turn is all-or-nothing on purpose: if any waiting call is unanswered the run stops
+    /// before running the others, so "did the approved half run?" never depends on which call the
+    /// loop reached first.
+    async fn resume_tool_calls(
+        &self,
+        id: &str,
+        history: &mut Vec<Message>,
+        approver: &dyn Approver,
+        on_event: &(dyn Fn(AgentEvent) + Send + Sync),
+    ) -> Result<()> {
         let Some(last_call) = history.iter().rposition(|m| !m.tool_calls.is_empty()) else {
             return Ok(());
         };
-        let missing: Vec<String> = history[last_call]
+        let missing: Vec<crate::message::ToolCall> = history[last_call]
             .tool_calls
             .iter()
             .filter(|c| {
@@ -1266,12 +1293,60 @@ impl Agent {
                     .iter()
                     .any(|m| m.tool_call_id.as_deref() == Some(c.id.as_str()))
             })
-            .map(|c| c.id.clone())
+            .cloned()
             .collect();
-        for call_id in missing {
-            let msg = Message::tool_result(call_id, "interrupted before the tool finished");
+        if missing.is_empty() {
+            return Ok(());
+        }
+        let recorded = self.store.pending_calls(id)?;
+        let mut waiting = 0usize;
+        let mut decided: Vec<crate::message::ToolCall> = Vec::new();
+        for call in missing {
+            let Some(row) = recorded.iter().find(|row| row.call.call_id == call.id) else {
+                // Never recorded: the run died before the gate saw it. The old answer still holds.
+                let msg = Message::tool_result(call.id, "interrupted before the tool finished");
+                self.store.append(id, &msg)?;
+                history.push(msg);
+                continue;
+            };
+            match &row.decision {
+                Some(_) => decided.push(call),
+                None => waiting += 1,
+            }
+        }
+        if waiting > 0 {
+            return Err(Error::AwaitingApproval(crate::approvals::Waiting {
+                session: id.to_string(),
+                calls: waiting,
+            }));
+        }
+        for call in decided {
+            let name = call.function.name.clone();
+            on_event(AgentEvent::ToolCall {
+                name: name.clone(),
+                arguments: call.function.arguments.clone(),
+            });
+            let outcome = self
+                .tools
+                .dispatch_scoped(
+                    &name,
+                    &call.function.arguments,
+                    &crate::approvals::Recorded::new(&self.store, id, approver),
+                    Some(&call.id),
+                    &crate::tools::RunScope::new(id),
+                )
+                .await;
+            on_event(AgentEvent::ToolResult {
+                name,
+                output: outcome.output.clone(),
+                is_error: outcome.is_error,
+            });
+            let msg = Message::tool_result(&call.id, outcome.output);
             self.store.append(id, &msg)?;
             history.push(msg);
+            // The answer has been spent: the transcript carries it now, and a row left behind
+            // would let a second resume replay a call that already ran twice.
+            self.store.clear_call(id, &call.id)?;
         }
         Ok(())
     }
@@ -1606,21 +1681,24 @@ Rules, and an answer that breaks them is thrown away whole:
         } else {
             Vec::new()
         };
-        self.repair_dangling_tool_calls(session_id, &mut history)?;
-        if let Some(reason) = self
-            .hooks
-            .run_start(crate::hooks::RunStart {
-                session: session_id,
-                prompt,
-            })
-            .await
-        {
-            // Nothing is stored: a run a hook refused before it began leaves no half-session.
-            return Err(Error::Stopped(reason));
+        self.resume_tool_calls(session_id, &mut history, approver, on_event)
+            .await?;
+        if !opts.resume {
+            if let Some(reason) = self
+                .hooks
+                .run_start(crate::hooks::RunStart {
+                    session: session_id,
+                    prompt,
+                })
+                .await
+            {
+                // Nothing is stored: a run a hook refused before it began leaves no half-session.
+                return Err(Error::Stopped(reason));
+            }
+            let user = Message::user(prompt);
+            self.store.append(session_id, &user)?;
+            history.push(user);
         }
-        let user = Message::user(prompt);
-        self.store.append(session_id, &user)?;
-        history.push(user);
 
         let specs = self.tools.specs();
         let spec_tokens = if self.context_budget() == 0 {
@@ -1810,6 +1888,7 @@ Rules, and an answer that breaks them is thrown away whole:
             }
             self.store.append(session_id, &reply)?;
             history.push(reply.clone());
+            let reply_seq = self.store.last_seq(session_id)?;
 
             if reply.tool_calls.is_empty() {
                 let text = reply.content.unwrap_or_default();
@@ -1921,8 +2000,21 @@ Rules, and an answer that breaks them is thrown away whole:
                 }
                 outcomes = pending => outcomes,
             };
+            let mut deferred: Vec<crate::approvals::Pending> = Vec::new();
             for (call, outcome) in calls.iter().zip(outcomes) {
                 let name = &call.function.name;
+                // Nobody answered the gate for this call: it did not run and it has no result to
+                // show. What the other calls of the turn did is still committed — they really ran —
+                // but the model never sees a half turn, and this call stays waiting for an answer.
+                if outcome.deferred {
+                    deferred.push(crate::approvals::Pending::new(
+                        call.id.clone(),
+                        name.clone(),
+                        self.tools.summary_of(name, &call.function.arguments),
+                        call.function.arguments.clone(),
+                    ));
+                    continue;
+                }
                 // A hook may rewrite what the model will read. Redaction and repair are the
                 // same mechanism, and the original is gone: a hook that wants both has to
                 // include what it wants to keep.
@@ -1970,6 +2062,17 @@ Rules, and an answer that breaks them is thrown away whole:
                 let msg = Message::tool_result(&call.id, output);
                 self.store.append(session_id, &msg)?;
                 history.push(msg);
+            }
+            // The turn stops here: the calls that ran are in the transcript, the ones nobody
+            // answered are on record, and a later process can pick them up. Nothing pretends the
+            // turn finished.
+            if !deferred.is_empty() {
+                crate::approvals::record(&self.store, session_id, reply_seq, &deferred)?;
+                *turns = turn + 1;
+                return Err(Error::AwaitingApproval(crate::approvals::Waiting {
+                    session: session_id.to_string(),
+                    calls: deferred.len(),
+                }));
             }
         }
         *turns = budget;
@@ -2039,7 +2142,6 @@ mod tests {
     struct Metered {
         usage: crate::usage::TurnUsage,
     }
-
     #[async_trait]
     impl ChatProvider for Metered {
         async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> Result<Message> {
@@ -3552,5 +3654,250 @@ mod tests {
             "{:?}",
             judgements(&events)
         );
+    }
+
+    // ---- durable approvals ----------------------------------------------------------------
+
+    /// Nobody to ask. The shape `run --approvals-out` puts in place of the prompt.
+    struct Defer;
+
+    #[async_trait]
+    impl Approver for Defer {
+        async fn decide(&self, _: &crate::approvals::Pending) -> crate::approvals::Decision {
+            crate::approvals::Decision::Defer
+        }
+    }
+
+    fn write_call(id: &str, path: &str) -> Message {
+        tool_call(
+            id,
+            "write_file",
+            &format!(r#"{{"path":"{path}","content":"written by a resumed call"}}"#),
+        )
+    }
+
+    #[tokio::test]
+    async fn a_gate_nobody_answers_stops_the_run_with_the_call_on_record_and_nothing_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![write_call("c1", "probe.txt")]);
+        let a = agent(p, dir.path(), 4);
+
+        let e = a
+            .run(Some("s1"), "write it", &Defer, &|_| {})
+            .await
+            .expect_err("nobody answered the gate");
+        match e {
+            Error::AwaitingApproval(w) => {
+                assert_eq!(w.calls, 1);
+                assert_eq!(w.session, "s1");
+                assert!(
+                    w.hint().contains("eclipse approve s1 --all"),
+                    "{}",
+                    w.hint()
+                );
+            }
+            other => panic!("expected the run to wait, got {other}"),
+        }
+        // Nothing ran, and the model was never asked for a second turn.
+        assert!(!dir.path().join("ws/probe.txt").exists());
+        // ...and the call is on record, waiting, with the arguments the model wrote.
+        let rows = a.store().pending_calls("s1").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].is_waiting());
+        assert_eq!(rows[0].call.tool, "write_file");
+        assert_eq!(rows[0].call.call_id, "c1");
+        assert!(
+            rows[0].call.args.contains("probe.txt"),
+            "{}",
+            rows[0].call.args
+        );
+        // The transcript keeps the model's call, so a resumed run can answer it.
+        let history = a.store().load("s1").unwrap();
+        assert_eq!(history[history.len() - 1].tool_calls.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_call_answered_after_the_process_is_gone_runs_when_the_next_one_resumes() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            // First process: stops on the gate, then dies.
+            let p = Scripted::new(vec![write_call("c1", "probe.txt")]);
+            let a = agent(p, dir.path(), 4);
+            assert!(a
+                .run(Some("s1"), "write it", &Defer, &|_| {})
+                .await
+                .is_err());
+        }
+        // Second process: the answer is recorded, exactly as `eclipse approve --all` records it.
+        let store = SessionStore::new(dir.path().join("sessions"));
+        assert_eq!(
+            crate::approvals::answer_all(&store, "s1", &crate::approvals::Decision::Allow).unwrap(),
+            1
+        );
+
+        let p = Scripted::new(vec![Message::assistant("done: the file is there")]);
+        let a = agent(p, dir.path(), 4);
+        let run = a
+            .run_with(
+                Some("s1"),
+                "",
+                &AllowAll,
+                &|_| {},
+                &RunOptions {
+                    resume: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(run.reply, "done: the file is there");
+
+        // The tool really ran: the approval was an answer, not a formality.
+        let written = std::fs::read_to_string(dir.path().join("ws/probe.txt")).unwrap();
+        assert_eq!(written, "written by a resumed call");
+        // Its result is the transcript's answer to the call — not "interrupted".
+        let history = a.store().load("s1").unwrap();
+        let results: Vec<&Message> = history
+            .iter()
+            .filter(|m| m.tool_call_id.as_deref() == Some("c1"))
+            .collect();
+        assert_eq!(results.len(), 1, "one answer per call");
+        assert!(
+            results[0]
+                .content
+                .as_deref()
+                .unwrap_or_default()
+                .contains("probe.txt"),
+            "the model reads what the tool said: {:?}",
+            results[0].content
+        );
+        // The answer is spent: a second resume finds nothing to replay and nothing to do.
+        assert!(a.store().pending_calls("s1").unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_denial_reaches_the_model_as_the_reason_and_runs_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![write_call("c1", "probe.txt")]);
+        let a = agent(p, dir.path(), 4);
+        assert!(a
+            .run(Some("s1"), "write it", &Defer, &|_| {})
+            .await
+            .is_err());
+        crate::approvals::answer_all(
+            &a.store().clone(),
+            "s1",
+            &crate::approvals::Decision::Deny("that file is not mine to write".into()),
+        )
+        .unwrap();
+
+        let p = Scripted::new(vec![Message::assistant("understood")]);
+        let a = agent(p, dir.path(), 4);
+        a.run_with(
+            Some("s1"),
+            "",
+            &AllowAll,
+            &|_| {},
+            &RunOptions {
+                resume: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            !dir.path().join("ws/probe.txt").exists(),
+            "a denial runs nothing"
+        );
+        let history = a.store().load("s1").unwrap();
+        let answer = history
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("c1"))
+            .expect("the call is answered");
+        let text = answer.content.as_deref().unwrap_or_default();
+        assert!(
+            text.contains("declined") && text.contains("not mine to write"),
+            "a denial carries its reason, or the model learns nothing: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn resuming_without_an_answer_stops_again_instead_of_denying_on_the_users_behalf() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![write_call("c1", "probe.txt")]);
+        let a = agent(p, dir.path(), 4);
+        assert!(a
+            .run(Some("s1"), "write it", &Defer, &|_| {})
+            .await
+            .is_err());
+
+        // A resume with no decision recorded is not an approval, and it is not a denial either:
+        // it is the same pause, reported again.
+        let p = Scripted::new(vec![]);
+        let a = agent(p, dir.path(), 4);
+        let e = a
+            .run_with(
+                Some("s1"),
+                "",
+                &AllowAll,
+                &|_| {},
+                &RunOptions {
+                    resume: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("still waiting");
+        assert!(
+            matches!(e, Error::AwaitingApproval(ref w) if w.calls == 1),
+            "{e}"
+        );
+        assert!(a.store().pending_calls("s1").unwrap()[0].is_waiting());
+    }
+
+    #[tokio::test]
+    async fn a_second_process_cannot_resume_the_same_waiting_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![write_call("c1", "probe.txt")]);
+        let a = agent(p, dir.path(), 4);
+        assert!(a
+            .run(Some("s1"), "write it", &Defer, &|_| {})
+            .await
+            .is_err());
+        crate::approvals::answer_all(&a.store().clone(), "s1", &crate::approvals::Decision::Allow)
+            .unwrap();
+
+        // Another process holds the session lock, as a live run would.
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let held = store
+            .lock("s1", std::time::Duration::from_millis(50))
+            .await
+            .expect("the first holder gets the lock");
+
+        let p = Scripted::new(vec![Message::assistant("never reached")]);
+        let a = agent_with(p, dir.path(), 4).with_lock_wait(std::time::Duration::from_millis(50));
+        let e = a
+            .run_with(
+                Some("s1"),
+                "",
+                &AllowAll,
+                &|_| {},
+                &RunOptions {
+                    resume: true,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("the session is busy");
+        let text = e.to_string();
+        // The refusal names the holder, not just "no": that is the difference between a run that
+        // must wait and one that is confused.
+        assert!(
+            text.contains("in use by pid"),
+            "the refusal has to say who holds the session: {text}"
+        );
+        assert!(!dir.path().join("ws/probe.txt").exists(), "nothing ran");
+        drop(held);
     }
 }

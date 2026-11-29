@@ -905,13 +905,35 @@ the same compromise.
 
 Two seams in this area are worth knowing about, because features hang off them.
 
-**Approvals carry three answers, not a bool.** `Approver::approve` still returns `bool`, but
-the CLI's `approve` module turns the answer into a [`Choice`]: allow once, allow this tool for
-the session, or deny. The middle answer is a side effect on `SessionAllows`, an
-`Arc<Mutex<HashSet<String>>>` shared by every turn of one interface session and consulted
-*before* any prompt is drawn. The TUI's modal carries the same `Choice` through a `oneshot`, so
-both interfaces decide the same three things. The menu is only for a terminal (`stdin` and
-`stderr` both TTYs); a pipe gets the line prompt, which is also what the tests drive.
+**Approvals carry three answers, and a durable one.** `Approver::decide(&Pending)` returns a
+[`Decision`]: `Allow`, `Deny(reason)`, or `Defer`. The first two are what the prompt has always
+meant — with a reason now attached to a denial, because "the user declined" teaches a model
+nothing. `Defer` is new in M13 and is the answer that says *nobody answered*: the call does not
+run, nothing is invented for it, and the loop stops the turn with
+`Error::AwaitingApproval`. `Approver::approve(tool, summary) -> bool` survives as a convenience
+with a default implementation, so a front-end that only has two answers can keep ignoring the
+third.
+
+**A deferred call outlives the process that asked.** `crate::approvals` is one table
+(`approvals`: session, message seq, position, call id, tool, summary, args, decision) and no
+machinery around it. The loop writes the rows when a turn defers; `eclipse approve` writes the
+decision into the same rows; the next run reads them. Because a call's row is keyed by the message
+that carried it, "which calls are waiting" is a query, not a state machine — there is no run
+registry, no daemon, and no second copy of the transcript to keep in sync.
+
+Resuming is `RunOptions.resume`, which skips the user message and the `run_start` hook: the history
+already ends with the model's calls, and `resume_tool_calls` walks the unanswered ones before the
+loop starts. A call with a recorded decision is dispatched through `dispatch_scoped` with a
+`Recorded` approver — same guards, same hooks, same policy — so an approval grants *that call*, not
+a standing licence, and a tool that asks again internally still reaches the live gate. A call with
+no recorded decision stops the run with `AwaitingApproval` again; a call with no row at all is the
+old interrupted case and is answered `interrupted before the tool finished`. The turn is
+all-or-nothing: if any waiting call is unanswered, nothing in that message runs. Once a call's
+result is in the transcript its row is deleted, which is what makes a second `approve` a no-op
+instead of a replay.
+
+The session lock does the rest: two processes resuming one session cannot both get in, and the
+loser reads `session <id> is in use by pid <n>`.
 
 **The provider is resolved per run, not read off the agent.** `RunCtx` carries
 `provider: &dyn ChatProvider`, built at the start of each run by `Agent::provider_for_run` from

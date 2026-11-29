@@ -1338,6 +1338,7 @@ mod tests {
                     output: "the secret is here".into(),
                     is_error: false,
                     malformed: false,
+                    deferred: false,
                 },
                 None,
             )
@@ -1362,6 +1363,7 @@ mod tests {
                     output: "unchanged".into(),
                     is_error: true,
                     malformed: false,
+                    deferred: false,
                 },
                 None,
             )
@@ -1426,6 +1428,7 @@ mod tests {
             output: "x".into(),
             is_error: false,
             malformed: false,
+            deferred: false,
         };
         let named = hooks
             .after("read_file", &json!({}), outcome(), Some("c7"))

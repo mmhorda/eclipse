@@ -3795,3 +3795,217 @@ fn compact_verify_and_compare_measure_a_stored_session() {
     let missing = run(home.path(), &["compact", "verify", "-s", "nope"]);
     assert!(!missing.status.success());
 }
+
+// ---- M13: durable approvals ---------------------------------------------------------------
+
+/// Any command against a temp home, with a config file and a scripted provider. Both halves of the
+/// M13 flow need this: `run` with `--approvals-out`, then `approve` after the first process is gone.
+#[cfg(unix)]
+fn run_cmd(home: &std::path::Path, config_toml: &str, base: &str, args: &[&str]) -> Output {
+    let cfg = home.join("c.toml");
+    std::fs::write(&cfg, config_toml).unwrap();
+    Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .arg("--config")
+        .arg(&cfg)
+        .args(args)
+        .current_dir(home)
+        .env_clear()
+        .env("HOME", home)
+        .env("TERM", "xterm-256color")
+        .env("ECLIPSE_BASE_URL", base)
+        .env("ECLIPSE_MODEL", "m")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap()
+}
+
+/// M13's done-when, end to end across two processes: a run that stops on a gate it cannot answer
+/// leaves the call on record, `approve` resolves it, the resumed run really executes it, and the
+/// transcript carries the approval as the tool result instead of "interrupted".
+#[cfg(unix)]
+#[test]
+fn a_run_paused_on_an_approval_is_finished_by_approve_in_another_process() {
+    let home = tempfile::tempdir().unwrap();
+    let waiting = home.path().join("waiting.json");
+    let config = "[tools]\nwrite_file = \"ask\"\n[cli]\napproval = \"ask\"\n";
+    let target = home.path().join("made.txt");
+
+    let (base, bodies, server) = serve_replies(vec![
+        tool_call_reply(
+            "c1",
+            "write_file",
+            serde_json::json!({"path": "made.txt", "content": "written after the approval"}),
+        ),
+        // The resumed turn: the call has run, so the model is asked once more for its answer.
+        text_reply("done: made.txt is written"),
+    ]);
+
+    // ---- process 1: nobody to answer, so it stops with the call on record
+    let first = run_cmd(
+        home.path(),
+        config,
+        &base,
+        &[
+            "run",
+            "-s",
+            "s1",
+            "--approvals-out",
+            waiting.to_str().unwrap(),
+            "write made.txt",
+        ],
+    );
+    assert_eq!(
+        first.status.code(),
+        Some(3),
+        "a waiting run exits 3, so a script can branch on it: {first:?}"
+    );
+    let err = String::from_utf8_lossy(&first.stderr).into_owned();
+    assert!(
+        err.contains("eclipse approve s1 --all"),
+        "the hint has to name the command that resolves it: {err}"
+    );
+    assert!(!target.exists(), "a waiting call has not run");
+    let set = std::fs::read_to_string(&waiting).expect("the waiting set is written");
+    assert!(set.contains("c1") && set.contains("write_file"), "{set}");
+    assert!(
+        set.contains("made.txt"),
+        "the arguments travel with the call: {set}"
+    );
+
+    // `--list` changes nothing, and says what is waiting.
+    let listed = run_cmd(home.path(), config, &base, &["approve", "s1", "--list"]);
+    assert!(listed.status.success(), "{listed:?}");
+    assert!(
+        stdout(&listed).contains("write_file") && stdout(&listed).contains("made.txt"),
+        "{listed:?}"
+    );
+
+    // ---- process 2: answer it, and the run picks itself back up
+    let approved = run_cmd(home.path(), config, &base, &["approve", "s1", "--all"]);
+    server.join().unwrap();
+    assert!(approved.status.success(), "{approved:?}");
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("the approved call ran"),
+        "written after the approval"
+    );
+    assert!(
+        stdout(&approved).contains("done: made.txt is written"),
+        "the resumed run finishes the turn: {approved:?}"
+    );
+    // The model read an approval, not an interruption.
+    let sent: Vec<String> = bodies.iter().collect();
+    assert_eq!(sent.len(), 2, "one call, one follow-up");
+    assert!(
+        sent[1].contains("written after the approval") && !sent[1].contains("interrupted"),
+        "the transcript's tool result is what the tool said: {}",
+        sent[1]
+    );
+
+    // ---- and the answer is spent: a second approve has nothing to do. A dead base proves it
+    // never asks the model: nothing was waiting, so there is no turn to continue.
+    let again = run_cmd(
+        home.path(),
+        config,
+        &dead_base(),
+        &["approve", "s1", "--all"],
+    );
+    assert!(again.status.success(), "{again:?}");
+    assert!(
+        stdout(&again).contains("nothing was waiting"),
+        "a resolved run is not resumed twice: {again:?}"
+    );
+}
+
+/// A denial is a decision with a reason, and it travels to the model as one.
+#[cfg(unix)]
+#[test]
+fn an_approve_deny_reaches_the_model_as_the_reason_and_runs_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let config = "[tools]\nwrite_file = \"ask\"\n[cli]\napproval = \"ask\"\n";
+    let target = home.path().join("made.txt");
+
+    let (base, bodies, server) = serve_replies(vec![
+        tool_call_reply(
+            "c1",
+            "write_file",
+            serde_json::json!({"path": "made.txt", "content": "never written"}),
+        ),
+        text_reply("understood, I will not"),
+    ]);
+    let first = run_cmd(
+        home.path(),
+        config,
+        &base,
+        &[
+            "run",
+            "-s",
+            "s2",
+            "--approvals-out",
+            "/dev/null",
+            "write made.txt",
+        ],
+    );
+    assert_eq!(first.status.code(), Some(3), "{first:?}");
+
+    let denied = run_cmd(
+        home.path(),
+        config,
+        &base,
+        &[
+            "approve",
+            "s2",
+            "--all",
+            "--deny",
+            "that file is not mine to write",
+        ],
+    );
+    server.join().unwrap();
+    assert!(denied.status.success(), "{denied:?}");
+    assert!(!target.exists(), "a denied call runs nothing");
+    let sent: Vec<String> = bodies.iter().collect();
+    assert!(
+        sent[1].contains("declined") && sent[1].contains("not mine to write"),
+        "the model reads the reason: {}",
+        sent[1]
+    );
+}
+
+/// `--index` counts from one and refuses a number that is not waiting, before writing anything.
+#[cfg(unix)]
+#[test]
+fn approve_refuses_an_index_that_is_not_waiting_and_changes_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let config = "[tools]\nwrite_file = \"ask\"\n[cli]\napproval = \"ask\"\n";
+    let (base, _bodies, server) = serve_replies(vec![tool_call_reply(
+        "c1",
+        "write_file",
+        serde_json::json!({"path": "made.txt", "content": "x"}),
+    )]);
+    let first = run_cmd(
+        home.path(),
+        config,
+        &base,
+        &["run", "-s", "s3", "--approvals-out", "/dev/null", "write"],
+    );
+    server.join().unwrap();
+    assert_eq!(first.status.code(), Some(3), "{first:?}");
+
+    let out = run_cmd(
+        home.path(),
+        config,
+        "http://127.0.0.1:9/v1",
+        &["approve", "s3", "--index", "2"],
+    );
+    assert!(!out.status.success(), "there is no second call: {out:?}");
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(err.contains("does not exist"), "{err}");
+
+    // Still waiting, with nothing answered.
+    let listed = run_cmd(
+        home.path(),
+        config,
+        "http://127.0.0.1:9/v1",
+        &["approve", "s3"],
+    );
+    assert!(stdout(&listed).contains("write_file"), "{listed:?}");
+}

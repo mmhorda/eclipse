@@ -73,7 +73,7 @@ product around it). Order matters: M9 is the extension point every later milesto
 | **M10** | Provider options + error taxonomy | **done** (`32009f9`) — `ProviderFailure` with status/body/request id/hint, a policy that retries what never got an answer and repeats a cut stream once, and typed `top_p`/`seed`/`stop`/`reasoning_effort`/`parallel_tool_calls`/`tool_choice` | M |
 | **M12** | Model routes, fallback, aux tasks, subagents | **done** (slices 1–3; see `## M12 state — slice 3` for what it did *not* deliver) — routes and fallback, the `aux` route, the role table, and the `delegate` tool | L |
 | **M14** | Streaming + tracing + cassette | **done** — `ReasoningDelta`/`ToolCallDelta` through every surface, spans with GenAI attribute names, a cassette that replays with no server running; `## M14 state` lists what it left out | M |
-| **M13** | Durable runs, out-of-process approvals | approval that survives a restart; scoped to pending calls, not a second state machine | L |
+| **M13** | Durable runs, out-of-process approvals | **done** — approval survives the process that asked; scoped to pending calls, not a second state machine. See `## M13 state` | L |
 | **M15** | Structured output (`prompt_typed`) | typed extraction and machine-checkable replies; smallest of the seven | S–M |
 | **M22** | Compaction: compile the handoff, then one bounded question | **done** (22a–22d; see `## M22 state`) — replaces drop-the-oldest trimming with the `nox-compact` design: deterministic compile of the middle window, one validated judgement pass on `aux`, and the harness that measures both | S / L / M / S–M in four slices |
 
@@ -1502,6 +1502,40 @@ lock so two processes cannot resume the same run; and `Error::Cancelled` keeps m
 Done when: a run paused on an approval survives a process restart, `eclipse approve`
 completes it, the transcript shows the denial/approval as the tool result, and a second
 resume attempt is refused by the lock.
+
+## M13 state — what shipped
+
+**Done, and narrow on purpose.** One table (`approvals`), three answers
+(`Allow`/`Deny(reason)`/`Defer`), and a resume path. The full argument is in
+`docs/TECHNICAL.md` under *Approvals and the run's provider*; the user-facing contract is in
+`docs/USER.md` under *When nobody can answer*.
+
+What is actually true now, each covered by a test:
+
+- a run whose gate nobody answers stops with `Error::AwaitingApproval`, writes one row per call it
+  could not answer, and nothing runs (`a_gate_nobody_answers_stops_the_run_with_the_call_on_record_and_nothing_written`);
+- the rows carry the arguments the model wrote, so a later process runs *that* call, not a
+  re-serialisation of it;
+- `eclipse approve <session> --all|--index N [--deny REASON]` answers them, and then resumes: the
+  approved call really executes through the registry, its result joins the transcript, and the model
+  continues (`a_call_answered_after_the_process_is_gone_runs_when_the_next_one_resumes`, plus the CLI
+  end-to-end test that drives two separate processes);
+- a denial reaches the model as the reason, and runs nothing;
+- resuming with no answer stops again instead of denying on the user's behalf;
+- the answer is spent: a second `approve` says `nothing was waiting` and asks the model nothing;
+- a second process is refused with `session <id> is in use by pid <n>`;
+- the dashboard: a lapse you let time out still declines (fail-closed, unchanged), a browser that
+  vanishes leaves the call on record instead of deciding for you.
+
+**Not in M13, deliberately:** the dashboard does not yet *show* the waiting count on the session
+list — the rows are there to read, and `GET /api/sessions` is where a count would go; a resume
+driven from the panel (it is the CLI command today); and `repair(name, args)` in the hook surface,
+which was blocked on per-run hook state and is now unblocked in principle but not attempted.
+
+**Cost of the trait change:** `Approver` gained `decide(&Pending) -> Decision` as the required
+method and kept `approve(tool, summary) -> bool` as a default, so every front-end had to say what
+it does when nobody answers. All of them did: the TTY prompt and the panel deny or allow as
+before, a browser that goes away defers, and `--approvals-out` defers by design.
 
 ## M14 — Streaming, tracing, cassette
 

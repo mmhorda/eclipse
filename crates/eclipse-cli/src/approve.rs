@@ -9,10 +9,24 @@
 //! and every CLI test drives stdin that way.
 
 use crate::ui::{self, Style};
+use eclipse_core::approvals::{Decision, Pending};
 use eclipse_core::tools::Approver;
 use std::collections::HashSet;
 use std::io::{BufRead, IsTerminal, Write};
 use std::sync::{Arc, Mutex};
+
+/// Nobody to ask, and a run that must not answer on the user's behalf: every gated call is
+/// deferred, recorded in the session, and the loop stops. This is what `run --approvals-out` puts
+/// in place of the prompt, and what a scripted run wants — the alternative, denying, would tell
+/// the model a decision was made that nobody made.
+pub struct DeferAll;
+
+#[async_trait::async_trait]
+impl Approver for DeferAll {
+    async fn decide(&self, _: &Pending) -> Decision {
+        Decision::Defer
+    }
+}
 
 /// What the person chose. `Approver` carries only a bool, so `Deny` is `false` and the middle
 /// answer is remembered as a side effect on [`SessionAllows`].
@@ -87,9 +101,10 @@ impl TtyApprover {
 
 #[async_trait::async_trait]
 impl Approver for TtyApprover {
-    async fn approve(&self, tool: &str, summary: &str) -> bool {
+    async fn decide(&self, call: &Pending) -> Decision {
+        let (tool, summary) = (call.tool.as_str(), call.summary.as_str());
         if self.session.contains(tool) {
-            return true;
+            return Decision::Allow;
         }
         let interactive = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
         let tool_owned = tool.to_string();
@@ -111,7 +126,10 @@ impl Approver for TtyApprover {
         if choice == Choice::Session {
             self.session.insert(tool);
         }
-        choice != Choice::Deny
+        match choice {
+            Choice::Deny => Decision::Deny("declined at the prompt".to_string()),
+            _ => Decision::Allow,
+        }
     }
 }
 

@@ -133,9 +133,14 @@ struct WebApprover {
 
 #[async_trait]
 impl Approver for WebApprover {
-    async fn approve(&self, tool: &str, summary: &str) -> bool {
+    async fn decide(
+        &self,
+        call: &eclipse_core::approvals::Pending,
+    ) -> eclipse_core::approvals::Decision {
+        use eclipse_core::approvals::Decision;
+        let (tool, summary) = (call.tool.as_str(), call.summary.as_str());
         let Ok(id) = eclipse_core::token::random_hex(16) else {
-            return false;
+            return Decision::Defer;
         };
         let (decide, answer) = oneshot::channel();
         // Registered before the event goes out so the answer can never beat it.
@@ -168,7 +173,15 @@ impl Approver for WebApprover {
         };
         self.state.approvals.lock().remove(&id);
         let _ = self.events.send(Out::ApprovalResolved { id, verdict });
-        verdict == Verdict::Approved
+        match verdict {
+            Verdict::Approved => Decision::Allow,
+            // A prompt somebody had in front of them and let lapse is a "no" — fail-closed, and the
+            // model reads it as one. The browser going away is different: nobody saw the question,
+            // so the call stays on record and the panel shows it waiting when someone returns.
+            Verdict::TimedOut => Decision::Deny("the approval request timed out".to_string()),
+            Verdict::Cancelled => Decision::Defer,
+            Verdict::Denied => Decision::Deny("declined in the panel".to_string()),
+        }
     }
 }
 
@@ -660,6 +673,9 @@ async fn chat(
     let budget = req.max_iterations.unwrap_or_else(|| agent.max_iterations());
     let opts = RunOptions {
         max_iterations: req.max_iterations,
+        // A dashboard turn always carries a prompt: continuing a paused transcript is what
+        // `eclipse approve` does, and it is not this path.
+        resume: false,
     };
     tokio::spawn(async move {
         let _permit = permit;

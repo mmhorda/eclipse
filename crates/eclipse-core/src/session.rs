@@ -504,8 +504,144 @@ impl SessionStore {
         .unwrap_or(false)
     }
 
+    /// Record the calls of one assistant message as waiting for an answer.
+    ///
+    /// A row that already exists keeps its decision: the same call recorded twice has the same
+    /// answer or none, and the second recording can arrive while the run that asked is already
+    /// stopping, which is exactly when overwriting a decision would lose it.
+    pub fn record_pending(
+        &self,
+        id: &str,
+        seq: i64,
+        calls: &[crate::approvals::Pending],
+    ) -> Result<()> {
+        validate_id(id)?;
+        self.with_db(|db| {
+            let tx = db.conn.transaction()?;
+            for (ord, call) in calls.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO approvals
+                         (session_id, seq, ord, call_id, tool, summary, args, decision, decided_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL, NULL)
+                     ON CONFLICT(session_id, seq, ord) DO NOTHING",
+                    params![
+                        id,
+                        seq,
+                        ord as i64,
+                        call.call_id,
+                        call.tool,
+                        call.summary,
+                        call.args
+                    ],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Every recorded call for a session, oldest message first and in the order the model made
+    /// them — the order `eclipse approve --index N` counts in.
+    pub fn pending_calls(&self, id: &str) -> Result<Vec<crate::approvals::PendingCall>> {
+        validate_id(id)?;
+        self.with_db(|db| {
+            let mut stmt = db.conn.prepare(
+                "SELECT seq, ord, call_id, tool, summary, args, decision, decided_ms
+                   FROM approvals WHERE session_id = ?1 ORDER BY seq, ord",
+            )?;
+            let rows = stmt
+                .query_map(params![id], |r| {
+                    let stored: Option<String> = r.get(6)?;
+                    Ok(crate::approvals::PendingCall {
+                        seq: r.get(0)?,
+                        ord: r.get::<_, i64>(1)? as usize,
+                        call: crate::approvals::Pending::new(
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, String>(4)?,
+                            r.get::<_, String>(5)?,
+                        ),
+                        decision: stored.as_deref().map(crate::approvals::Decision::parse),
+                        decided_ms: r.get(7)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    /// Write the answer for one recorded call. Refused if the call is not recorded: an approval
+    /// for a call that does not exist would resolve nothing, and silently accepting it would
+    /// tell the user their answer counted.
+    pub fn decide_pending(
+        &self,
+        id: &str,
+        seq: i64,
+        ord: usize,
+        decision: &crate::approvals::Decision,
+    ) -> Result<()> {
+        validate_id(id)?;
+        let stored = decision.store();
+        let now = now_ms() as i64;
+        let changed = self.with_db(|db| {
+            Ok(db.conn.execute(
+                "UPDATE approvals SET decision = ?4, decided_ms = ?5
+                  WHERE session_id = ?1 AND seq = ?2 AND ord = ?3",
+                params![id, seq, ord as i64, stored, now],
+            )?)
+        })?;
+        if changed == 0 {
+            return Err(Error::Session(format!(
+                "{id}: no tool call recorded at message {seq}, position {ord}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Forget the recorded calls of a session — the run that asked has answered them in the
+    /// transcript, or the session is gone. Returns how many rows went.
+    pub fn clear_pending(&self, id: &str) -> Result<usize> {
+        validate_id(id)?;
+        self.with_db(|db| {
+            Ok(db
+                .conn
+                .execute("DELETE FROM approvals WHERE session_id = ?1", params![id])?)
+        })
+    }
+
+    /// Forget one recorded call — its answer has been written into the transcript as the tool
+    /// result, which is the durable record a reader actually reads.
+    pub fn clear_call(&self, id: &str, call_id: &str) -> Result<usize> {
+        validate_id(id)?;
+        self.with_db(|db| {
+            Ok(db.conn.execute(
+                "DELETE FROM approvals WHERE session_id = ?1 AND call_id = ?2",
+                params![id, call_id],
+            )?)
+        })
+    }
+
+    /// The `seq` a session's transcript ends at, or -1 for an empty one.
+    pub fn last_seq(&self, id: &str) -> Result<i64> {
+        validate_id(id)?;
+        self.with_db(|db| {
+            Ok(db.conn.query_row(
+                "SELECT COALESCE(MAX(seq), -1) FROM messages WHERE session_id = ?1",
+                params![id],
+                |r| r.get(0),
+            )?)
+        })
+    }
+
     /// Append one message to the session, creating it on first use.
     pub fn append(&self, id: &str, message: &Message) -> Result<()> {
+        self.append_seq(id, message).map(|_| ())
+    }
+
+    /// [`append`](Self::append), returning the `seq` the message was stored under. A pending
+    /// approval is keyed by the message that carried the call, so the loop needs the number it
+    /// cannot compute itself: the store owns sequence allocation.
+    pub fn append_seq(&self, id: &str, message: &Message) -> Result<i64> {
         validate_id(id)?;
         let now = now_ms() as i64;
         let body = serde_json::to_string(message).map_err(|e| Error::Session(e.to_string()))?;
@@ -557,7 +693,7 @@ impl SessionStore {
                 )?;
             }
             tx.commit()?;
-            Ok(())
+            Ok(seq)
         })
     }
 
@@ -1243,6 +1379,19 @@ CREATE TABLE IF NOT EXISTS memory (
   session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
   body       TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS approvals (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  seq        INTEGER NOT NULL,
+  ord        INTEGER NOT NULL,
+  call_id    TEXT NOT NULL,
+  tool       TEXT NOT NULL,
+  summary    TEXT NOT NULL,
+  args       TEXT NOT NULL,
+  decision   TEXT,
+  decided_ms INTEGER,
+  PRIMARY KEY (session_id, seq, ord)
+);
+CREATE INDEX IF NOT EXISTS approvals_by_call ON approvals(session_id, call_id);
 ";
 
 /// A plain FTS5 table: the message rows themselves stay the source of truth, so a build
