@@ -2238,6 +2238,13 @@ async fn real_main() -> Result<()> {
                 }
                 index.len()
             };
+            // Resuming when nothing was waiting would ask the model a question nobody asked: the
+            // transcript is already answered, so there is no turn to continue. Say the one thing
+            // that is true rather than "answered 0 call(s)" and a second line about nothing.
+            if answered == 0 {
+                println!("{}", out.dim("nothing was waiting"));
+                return Ok(());
+            }
             println!(
                 "{} {answered} call(s) {}",
                 out.dim("answered:"),
@@ -2246,12 +2253,6 @@ async fn real_main() -> Result<()> {
                     _ => "denied",
                 }
             );
-            // Resuming when nothing was waiting would ask the model a question nobody asked: the
-            // transcript is already answered, so there is no turn to continue.
-            if answered == 0 {
-                println!("{}", out.dim("nothing was waiting"));
-                return Ok(());
-            }
             if *no_resume {
                 return Ok(());
             }
