@@ -64,6 +64,10 @@ struct Cli {
     /// (default: `default`, or $ECLIPSE_PROFILE)
     #[arg(long, global = true, env = "ECLIPSE_PROFILE")]
     profile: Option<String>,
+    /// Start no MCP server for this command: their tools are not offered and no process is
+    /// spawned. For a server that hangs or crashes, and for a run that must not pay for one
+    #[arg(long = "no-mcp", global = true)]
+    no_mcp: bool,
     #[command(subcommand)]
     command: Option<Cmd>,
 }
@@ -358,6 +362,10 @@ enum CronCmd {
         /// Load this skill before the prompt runs; may be repeated
         #[arg(long = "skill")]
         skills: Vec<String>,
+        /// Demand a shape: a path to a JSON schema, or the schema itself. The reply is checked
+        /// and a job whose answer misses it counts as failed
+        #[arg(long)]
+        schema: Option<String>,
     },
     /// Remove a job, leaving every other one as it was
     Remove { name: String },
@@ -597,7 +605,7 @@ pub struct Shape {
 }
 
 impl Shape {
-    fn parse_json(schema: serde_json::Value) -> Self {
+    pub(crate) fn parse_json(schema: serde_json::Value) -> Self {
         Self {
             schema,
             // A shell caller wants a document it can hand to `jq`, not a Rust type.
@@ -613,17 +621,27 @@ impl Shape {
 /// The schema this run must satisfy: the flag wins, then `[agent] output_schema`. Either may be a
 /// file path or the JSON itself, because a one-line schema in a shell command should not need a
 /// file. Resolved here rather than inside the agent so a bad path fails before a request is sent.
-fn resolve_schema(flag: Option<&str>, cfg: &Config) -> Result<Option<serde_json::Value>> {
+pub(crate) fn resolve_schema(
+    flag: Option<&str>,
+    cfg: &Config,
+) -> Result<Option<serde_json::Value>> {
     let Some(source) = flag
         .map(str::to_string)
         .or_else(|| cfg.agent.output_schema.clone())
     else {
         return Ok(None);
     };
+    read_schema(&source).map(Some)
+}
+
+/// One schema from one source: the JSON itself when it starts with `{`, else a file to read. The
+/// two are one function so `cron add --schema` can refuse a bad one at the moment it is typed,
+/// with the same words a run would use at request time.
+pub(crate) fn read_schema(source: &str) -> Result<serde_json::Value> {
     let text = if source.trim_start().starts_with('{') {
-        source
+        source.to_string()
     } else {
-        std::fs::read_to_string(&source)
+        std::fs::read_to_string(source)
             .with_context(|| format!("could not read the schema at {source}"))?
     };
     let value: serde_json::Value = serde_json::from_str(&text)
@@ -636,7 +654,7 @@ fn resolve_schema(flag: Option<&str>, cfg: &Config) -> Result<Option<serde_json:
             json_kind(&value)
         );
     }
-    Ok(Some(value))
+    Ok(value)
 }
 
 fn json_kind(v: &serde_json::Value) -> &'static str {
@@ -899,6 +917,9 @@ fn load_config(cli: &Cli) -> Result<Config> {
         Config::load_with_profile(cli.config.as_deref(), cli.profile.as_deref(), &process_env)?;
     // `--route`, else `ECLIPSE_ROUTE`: an unknown name stops here and lists the real ones.
     cfg.pin_route(cli.route.as_deref(), &process_env)?;
+    // Set here rather than at each call site, so every command that builds a registry — `run`,
+    // the interfaces, `tools list`, `context show`, `cron` — sees the same answer.
+    cfg.no_mcp = cli.no_mcp;
     Ok(cfg)
 }
 
@@ -1083,7 +1104,8 @@ fn warn_about_skills(agent: &Agent) {
 /// same function the agent uses, so neither can describe a registry that does not exist.
 fn build_registry(cfg: &Config) -> (eclipse_core::tools::ToolRegistry, Vec<String>) {
     let loaded = plugins::load(&cfg.plugins_dirs(&process_env), &cfg.plugins.enabled)
-        .with_scripts_dir(cfg.scripts_dir(&process_env));
+        .with_scripts_dir(cfg.scripts_dir(&process_env))
+        .with_mcp(plugins::McpSettings::from_config(cfg));
     let workspace = cfg.workspace_root(&process_env);
     let mut problems = loaded.problems.clone();
     let registry =
@@ -1796,6 +1818,7 @@ async fn real_main() -> Result<()> {
                     route,
                     workdir,
                     skills,
+                    schema,
                 } => cron_cli::add(
                     &root,
                     name,
@@ -1805,6 +1828,7 @@ async fn real_main() -> Result<()> {
                     route.as_deref(),
                     workdir.as_deref(),
                     skills.clone(),
+                    schema.as_deref(),
                     &style,
                 )?,
                 CronCmd::Remove { name } => cron_cli::remove(&root, name, &style)?,
@@ -1991,7 +2015,8 @@ async fn real_main() -> Result<()> {
             }
             ContextCmd::Show => {
                 let cfg = load_config(&cli)?;
-                let loaded = plugins::load(&cfg.plugins_dirs(&process_env), &cfg.plugins.enabled);
+                let loaded = plugins::load(&cfg.plugins_dirs(&process_env), &cfg.plugins.enabled)
+                    .with_mcp(plugins::McpSettings::from_config(&cfg));
                 let ctx = context_files::for_config(&cfg, &process_env, &loaded);
                 println!("# profile: {}", cfg.profile_name());
                 println!(

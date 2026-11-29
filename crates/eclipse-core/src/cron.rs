@@ -50,6 +50,10 @@ pub struct Job {
     pub skills: Vec<String>,
     /// Write the reply here too (`/abs/path` or `~/path`). `None` writes only the run log.
     pub deliver: Option<String>,
+    /// Demand a shape: a path to a JSON schema, or the schema itself. `None` falls back to
+    /// `[agent] output_schema`. The schema rides in the request as `response_format`; a reply
+    /// that is not a JSON document fails the job, which is what `run --schema` does too.
+    pub schema: Option<String>,
 }
 
 /// When a job fires.
@@ -321,6 +325,7 @@ struct RawJob {
     #[serde(default)]
     skills: Vec<String>,
     deliver: Option<String>,
+    schema: Option<String>,
 }
 
 /// Read `<root>/cron/jobs.toml`. A missing file is not an error: it is a machine with no jobs.
@@ -364,6 +369,7 @@ pub fn load(root: &Path) -> Result<Vec<Job>> {
             workdir: r.workdir,
             skills: r.skills,
             deliver: r.deliver,
+            schema: r.schema,
         });
     }
     Ok(jobs)
@@ -405,6 +411,9 @@ fn block_for(job: &Job) -> String {
     }
     if let Some(deliver) = &job.deliver {
         s.push_str(&format!("deliver = {}\n", quote(deliver)));
+    }
+    if let Some(schema) = &job.schema {
+        s.push_str(&format!("schema = {}\n", quote(schema)));
     }
     s.push_str(&format!("prompt = {}\n", quote(&job.prompt)));
     s
@@ -803,6 +812,7 @@ mod tests {
             workdir: None,
             skills: Vec::new(),
             deliver: None,
+            schema: None,
         }
     }
 
@@ -965,6 +975,29 @@ mod tests {
         let jobs = vec![j.clone()];
         assert!(due(&jobs, &state, 1_700_000_000_000).is_empty());
         assert_eq!(next_due_for(&j, &state, 1_700_000_000_000), None);
+    }
+
+    #[test]
+    fn a_jobs_schema_survives_the_file_it_is_written_to() {
+        let root = temp_root();
+        let mut shaped = job("shaped", "daily 07:30");
+        // An inline schema, TOML-quoted: the same string `--schema` and the `cronjob_manage` tool
+        // hand over, and the one the runner then hands to `resolve_schema`.
+        shaped.schema = Some(r#"{"type":"object","required":["headline"]}"#.into());
+        shaped.deliver = Some("~/notes/shaped.json".into());
+        append_job(&root, &shaped).unwrap();
+
+        let text = std::fs::read_to_string(jobs_path(&root)).unwrap();
+        assert!(
+            text.contains("schema = \"{\\\"type\\\":\\\"object\\\""),
+            "the schema is a TOML string, escaped: {text}"
+        );
+
+        let jobs = load(&root).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].schema, shaped.schema);
+        // And a block without one still reads: `schema` is optional, not a new requirement.
+        assert_eq!(job("plain", "every 1m").schema, None);
     }
 
     #[test]

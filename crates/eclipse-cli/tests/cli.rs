@@ -4206,3 +4206,107 @@ fn a_missing_schema_file_is_reported_before_any_request() {
     let err = String::from_utf8_lossy(&out.stderr).into_owned();
     assert!(err.contains("no/such/schema.json"), "{err}");
 }
+
+/// A job may demand a shape. The schema is stored in the job file, sent as `response_format`, and
+/// a backend that answers in prose fails the job — which is the whole reason to put a shape on an
+/// unattended prompt: nobody reads the log at 07:30 to notice a shrug.
+#[cfg(unix)]
+#[test]
+fn a_cron_job_with_a_schema_fails_when_the_answer_is_prose() {
+    let home = tempfile::tempdir().unwrap();
+    let config = "[tools]\nwrite_file = \"allow\"\n";
+    let (base, bodies, server) = serve_replies(vec![
+        text_reply("Sure! Here is your headline."),
+        text_reply("Still prose, sorry."),
+    ]);
+
+    let added = run_cmd(
+        home.path(),
+        config,
+        &base,
+        &[
+            "cron",
+            "add",
+            "--name",
+            "shaped",
+            "--schedule",
+            "every 1m",
+            "--prompt",
+            "summarise the news",
+            "--schema",
+            r#"{"type":"object","required":["headline"]}"#,
+        ],
+    );
+    assert!(added.status.success(), "{added:?}");
+    let jobs = std::fs::read_to_string(home.path().join(".eclipse/cron/jobs.toml")).unwrap();
+    assert!(jobs.contains("schema = "), "the schema is kept: {jobs}");
+
+    let ran = run_cmd(home.path(), config, &base, &["cron", "run", "shaped"]);
+    server.join().unwrap();
+    assert_eq!(
+        ran.status.code(),
+        Some(1),
+        "a job whose answer was prose has failed: {ran:?}"
+    );
+
+    // The job's own schema went out on the wire, not the machine-wide default.
+    let sent: Vec<String> = bodies.iter().collect();
+    assert_eq!(sent.len(), 2, "one answer and the one retry M15 promises");
+    let body: serde_json::Value = serde_json::from_str(&sent[0]).unwrap();
+    assert_eq!(body["response_format"]["type"], "json_schema");
+    assert_eq!(
+        body["response_format"]["json_schema"]["schema"]["required"][0], "headline",
+        "{body}"
+    );
+
+    // And the run log carries the failure, with the parse error, where the next reader looks.
+    let runs = home.path().join(".eclipse/cron/runs/shaped");
+    let log = std::fs::read_dir(&runs).unwrap().next().unwrap().unwrap();
+    let text = std::fs::read_to_string(log.path()).unwrap();
+    assert!(text.contains("# shaped — failed"), "{text}");
+    assert!(text.contains("schema"), "the log says why: {text}");
+}
+
+/// `--no-mcp` takes the servers out of the process, not out of a menu: with the flag nothing is
+/// spawned and nothing is reported, so a server that hangs or is missing cannot cost a startup.
+#[cfg(unix)]
+#[test]
+fn no_mcp_means_no_server_is_started_and_nothing_is_reported() {
+    let home = tempfile::tempdir().unwrap();
+    let plugins = home.path().join("plugins");
+    std::fs::create_dir_all(plugins.join("dead")).unwrap();
+    std::fs::write(
+        plugins.join("dead").join("plugin.toml"),
+        "name = \"dead\"\n\n[[mcp]]\nname = \"gone\"\ncommand = \"/nonexistent/server\"\n",
+    )
+    .unwrap();
+    let config = format!(
+        "[plugins]\ndir = \"{}\"\nenabled = [\"dead\"]\n",
+        plugins.display()
+    );
+
+    let without = run_cmd(home.path(), &config, &dead_base(), &["tools", "list"]);
+    let with = run_cmd(
+        home.path(),
+        &config,
+        &dead_base(),
+        &["--no-mcp", "tools", "list"],
+    );
+    let said = |out: &std::process::Output| {
+        format!(
+            "{}{}",
+            stdout(out),
+            String::from_utf8_lossy(&out.stderr).into_owned()
+        )
+    };
+    let a = said(&without);
+    assert!(
+        a.contains("gone") || a.contains("nonexistent"),
+        "the broken server is reported when MCP is on: {a}"
+    );
+    let b = said(&with);
+    assert!(
+        !b.contains("gone") && !b.contains("nonexistent"),
+        "--no-mcp still mentioned the server it was told to skip: {b}"
+    );
+}

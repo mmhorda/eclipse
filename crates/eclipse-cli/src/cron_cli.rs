@@ -225,6 +225,14 @@ async fn run_one(cfg: &Config, job: &Job, _style: Style) -> Result<(String, Opti
     }
     let agent = Agent::from_config(&job_cfg)?;
 
+    // A job may demand a shape, exactly as `run --schema` does: its own field wins, then the
+    // machine-wide `[agent] output_schema`. The schema rides in the request as `response_format`,
+    // and the same check M15 uses judges the reply — "is this a JSON document", not field-by-field
+    // validation. Unattended is where that matters: a job whose answer came back as prose fails
+    // and says so in its own log, rather than a consumer downstream finding out.
+    let shape =
+        crate::resolve_schema(job.schema.as_deref(), &job_cfg)?.map(crate::Shape::parse_json);
+
     let mut prompt = String::new();
     if !job.skills.is_empty() {
         let names: Vec<String> = job.skills.iter().map(|s| format!("`{s}`")).collect();
@@ -248,7 +256,18 @@ async fn run_one(cfg: &Config, job: &Job, _style: Style) -> Result<(String, Opti
         }
     };
     let run = agent
-        .run_cancellable(None, &prompt, &AllowAll, &sink, &Default::default())
+        .run_checked(
+            None,
+            &prompt,
+            &AllowAll,
+            &sink,
+            &eclipse_core::cancel::Cancel::new(),
+            &eclipse_core::runtime::RunOptions {
+                output_schema: shape.as_ref().map(|s| s.schema.clone()),
+                ..Default::default()
+            },
+            shape.as_ref().map(|s| &*s.check),
+        )
         .await?;
     drop(hop_line);
     let hops = eclipse_core::router::describe_hops(&run.hops);
@@ -273,9 +292,15 @@ pub fn add(
     route: Option<&str>,
     workdir: Option<&str>,
     skills: Vec<String>,
+    schema: Option<&str>,
     style: &Style,
 ) -> Result<()> {
     let parsed = Schedule::parse(schedule)?;
+    // Resolved here, so a schema that is a typo fails at `add` — not at 07:30 in a log nobody
+    // reads. `None` leaves the job on `[agent] output_schema`, like every other run.
+    if let Some(source) = schema {
+        crate::read_schema(source)?;
+    }
     let job = Job {
         name: name.to_string(),
         schedule: parsed,
@@ -285,6 +310,7 @@ pub fn add(
         workdir: workdir.map(|s| s.to_string()),
         skills,
         deliver: deliver.map(|s| s.to_string()),
+        schema: schema.map(|s| s.to_string()),
     };
     // Validate by round-tripping through the loader, so `add` cannot write a file `list` would
     // refuse to read.

@@ -102,6 +102,10 @@ just this conversation."
                     "type": "array",
                     "items": { "type": "string" },
                     "description": "For add: skills the job loads before it starts."
+                },
+                "schema": {
+                    "type": "object",
+                    "description": "For add: a JSON schema the reply must be shaped like. It goes into the request as `response_format`, and a reply that is not a JSON document fails the job — useful when something downstream parses the log."
                 }
             },
             "required": ["action"]
@@ -168,6 +172,12 @@ just this conversation."
                     workdir: args["workdir"].as_str().map(|s| s.to_string()),
                     skills,
                     deliver: args["deliver"].as_str().map(|s| s.to_string()),
+                    // The tool takes the schema as an object and keeps its compact JSON: the job
+                    // file is text, and this is the one form both it and `--schema` accept.
+                    schema: args
+                        .get("schema")
+                        .filter(|v| v.is_object())
+                        .map(|v| v.to_string()),
                 };
                 cron::append_job(&self.root, &job).map_err(fail)?;
                 // Read it back before claiming it: a file this tool wrote is a file `list` must
