@@ -6,6 +6,10 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+_Nothing yet._
+
+## [0.5.2] — 2026-11-29
+
 ### Copy and paste with the mouse
 
 Right-click over the transcript opens a small menu — Copy, Paste, Clear selection — and a drag
