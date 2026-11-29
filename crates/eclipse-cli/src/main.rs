@@ -29,6 +29,7 @@ use eclipse_core::tools_delegate::describe_children;
 use eclipse_core::usage::TurnUsage;
 use eclipse_core::Error;
 use std::io::{IsTerminal, Read, Write};
+use std::path::Path;
 use std::path::PathBuf;
 use ui::{clip, format_utc, sanitize, EventPrinter, Style};
 
@@ -383,6 +384,15 @@ enum ConfigCmd {
     Path,
     /// Print the effective configuration (API key redacted)
     Show,
+    /// Report config keys that nothing in this build reads
+    Check {
+        /// Exit 1 when there is something to report, for a script or a CI step
+        #[arg(long)]
+        strict: bool,
+        /// Machine-readable: one JSON object per key, with the file and the hint
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1408,6 +1418,87 @@ fn config_target(cli: &Cli) -> Result<PathBuf> {
     }
 }
 
+/// `eclipse config check`: the keys in the files a load reads that nothing reads.
+///
+/// Warning-first on purpose. A profile overlay may legitimately carry a key a given build does not
+/// know yet, and refusing to start over one would be worse than the silence this replaces — but
+/// silence is how a typo lives for a year, so it gets said, once, on request. `--strict` is for a
+/// script that wants the exit code. Nothing here is a parse error: a config that does not load is
+/// already reported by the load itself, with the file and the key.
+fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool) -> Result<i32> {
+    let base = config_target(cli)?;
+    // The default profile may have an overlay too: it is a name like any other for this.
+    let overlay =
+        config::profile_dir(&process_env, cfg.profile_name()).map(|d| d.join("config.toml"));
+    let mut files: Vec<PathBuf> = Vec::new();
+    if base.exists() {
+        files.push(base.clone());
+    } else if cli.config.is_some() {
+        bail!("no config file at {}", base.display());
+    }
+    if let Some(p) = overlay.filter(|p| p.exists() && *p != base) {
+        files.push(p);
+    }
+
+    let mut found: Vec<(PathBuf, config::UnknownKey)> = Vec::new();
+    for path in &files {
+        for key in config::unknown_keys_in_file(path, cfg)? {
+            found.push((path.clone(), key));
+        }
+    }
+
+    if json {
+        let rows: Vec<serde_json::Value> = found
+            .iter()
+            .map(|(path, key)| {
+                serde_json::json!({
+                    "file": path.display().to_string(),
+                    "table": key.table,
+                    "row": key.row,
+                    "key": key.key,
+                    "hint": key.hint,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::Value::Array(rows));
+    } else if found.is_empty() {
+        let what = match files.len() {
+            0 => "no config file to check".to_string(),
+            1 => format!("checked {}", files[0].display()),
+            n => format!("checked {n} files"),
+        };
+        println!("{} every key is read ({what})", style.green("ok:"));
+    } else {
+        let mut last: Option<&Path> = None;
+        for (path, key) in &found {
+            if last != Some(path.as_path()) {
+                println!("{}", style.dim(&path.display().to_string()));
+                last = Some(path);
+            }
+            match &key.hint {
+                Some(table) if table.is_empty() => println!(
+                    "  {} {key} — this key is read at the top level",
+                    style.yellow("unknown:")
+                ),
+                Some(table) => println!(
+                    "  {} {key} — nothing reads it here; `{}` is read under [{table}]",
+                    style.yellow("unknown:"),
+                    key.key
+                ),
+                None => println!("  {} {key} — nothing reads it", style.yellow("unknown:")),
+            }
+        }
+        println!(
+            "{} {} key(s) nothing reads in {} file(s). Not fatal: fix the spelling, or remove the line",
+            style.dim("note:"),
+            found.len(),
+            files.len()
+        );
+    }
+
+    Ok(if strict && !found.is_empty() { 1 } else { 0 })
+}
+
 /// The session `--continue` should reopen: the most recently touched one for this profile.
 ///
 /// A subagent's session is never it: the child of the last run is newer than the conversation
@@ -1794,6 +1885,13 @@ async fn real_main() -> Result<()> {
                 );
             }
             ConfigCmd::Path => println!("{}", config_target(&cli)?.display()),
+            ConfigCmd::Check { strict, json } => {
+                let cfg = load_config(&cli)?;
+                let code = check_config(&cfg, &cli, &style, *strict, *json)?;
+                if code != 0 {
+                    std::process::exit(code);
+                }
+            }
             ConfigCmd::Show => {
                 let cfg = load_config(&cli)?;
                 println!("# profile: {}", cfg.profile_name());

@@ -6,6 +6,15 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+- **`eclipse config check`: the keys nothing reads.** A typo in the config (`shell_allowist`,
+  `max_iteration`) or a key in the wrong table (`api_key` under `[web]`) loaded cleanly and did
+  nothing, which is how a config looks right and sends no key. `config check` reads the base file
+  and the profile overlay, names the table and the key, and points at the table that *does* read it.
+  The schema is the loaded config serialised back to TOML, so there is no second list of key names
+  to drift. It warns rather than refuses — an overlay may legitimately carry a key this build does
+  not know — with `--strict` for an exit code and `--json` for a script. The load itself is
+  unchanged.
+
 - **MCP servers are a plugin kind now.** `[[mcp]]` in a plugin manifest names one stdio
   JSON-RPC server (`command`, `args`, `env`, `cwd`, `timeout_secs`, `policy`, per-tool `policies`,
   `prefix`, `override`, `disabled`), and every tool it lists is registered as a normal tool with

@@ -265,6 +265,37 @@ If `base_url` or `model` is missing, commands that talk to the model fail with
 
 ## Configuration
 
+### A key nothing reads: `config check`
+
+A typo in the config is not an error. `shell_allowist = ["ls"]` loads, the file looks right, and the
+allowlist stays empty — and `api_key` under `[web]` is a key nothing reads while the request goes
+out without one. Nothing else in the readout can tell you that, because the config that came out is
+valid. `config check` compares each file against the shape this build actually has, and names what
+nothing reads:
+
+```
+$ eclipse config check
+/home/max/.eclipse/config.toml
+  unknown: [tools], `shell_allowist` — nothing reads it
+  unknown: [web], `api_key` — nothing reads it here; `api_key` is read under [provider]
+note: 2 key(s) nothing reads in 1 file(s). Not fatal: fix the spelling, or remove the line
+
+$ eclipse config check --strict    # exit 1, for a script or a CI step
+$ eclipse config check --json      # [{"file":…, "table":"tools", "key":"shell_allowist", …}]
+```
+
+It reads every file a load would read — the base config **and** the profile's `config.toml` overlay,
+which is where a profile's typo usually is — and it reports per file, so the fix is obvious.
+
+**It warns, it does not refuse**, and that is deliberate: a profile overlay or a plugin's provider
+profile may legitimately carry a key a build does not know yet, and refusing to start over one would
+be worse than the silence it replaces. `--strict` is there when you want the exit code.
+
+Two things it cannot see, both worth knowing before you trust it: a key set to nothing at all
+(`stop = []`) is invisible to the comparison and is reported, so remove the line rather than empty
+it; and inside `[hooks.<name>]` the keys belong to the hook, so `hooks` validates those itself and
+this check says nothing about them.
+
 ### Terminal and dashboard settings
 
 ```toml

@@ -1324,6 +1324,42 @@ would double its processes for nothing, so the started server and its tool list 
 tools. They are refused with a warning naming the tool and the fix (`prefix`, or `override = true`),
 which is exactly what happens to a command tool claiming `shell`.
 
+## Unknown config keys: a report, not a refusal
+
+`[serde(deny_unknown_fields)]` on every config struct would catch a typo, and it is the wrong tool:
+a profile overlay and a plugin's provider profile may legitimately carry a key a given build does
+not know yet, and a hard failure on either makes an upgrade a lockout. So the check is a separate
+read (`config/check.rs`, `eclipse config check`) and the load stays exactly as tolerant as it was.
+
+**The schema is the config itself, serialised back.** `Config::unknown_keys(value)` takes the file
+as written (a `toml::Value`), serialises the *loaded* `Config` back to TOML, and walks the two trees
+together. A key the file sets and no struct field holds is dropped by that round trip, so the
+difference *is* the answer — and a field added later needs no second list to be updated, which is the
+whole reason for not writing one. The loaded config, not the default: a key the user set is present
+in it, so `#[serde(skip_serializing_if)]` costs nothing for anything actually set.
+
+**Two blind spots, both deliberate.** A field that serialises to nothing when unset (`fallback`,
+`aux`, `delegate`, `route`) is invisible to the round trip even when the file writes it empty, so
+`KNOWN_WHEN_EMPTY` names those four by table. And `[hooks.<name>]` is a `flatten` map whose keys are
+hook names: `hooks::validate` already names the field that is wrong inside one, and a second opinion
+from a generic walker would only disagree with it.
+
+**Hints come from a JSON round trip.** `serde_json` keeps a `None` field as `null` instead of
+dropping it, so the index of "which table really reads `api_key`" is complete even in a config that
+sets no key at all. TOML still decides the walk, because TOML is what the file is written in; JSON
+only answers "is this key read anywhere else", which is the difference between `[web] api_key — nothing
+reads it` and the M1 accident's actual fix.
+
+**Arrays line up by index.** A key nobody reads is dropped from the entry it was written in, not from
+the array, so `[[provider.route]]` entries stay aligned and the report can say "entry 2". When the
+lengths disagree the array is skipped rather than misread — a route that failed to deserialize has
+already stopped the load with its own message.
+
+**Why `unknown_keys_in_file` exists separately.** The CLI needs to check the overlay too, and the
+overlay is not what `Config` merged into; reading it again as TOML is the only way to blame the right
+file. Type errors are not this check's business: a config whose types are wrong never reaches it,
+because the load that produced the shape would have failed first.
+
 ## Profiles
 
 A profile is a named overlay plus its own state. `Config::load_with_profile(explicit,

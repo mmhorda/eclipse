@@ -114,6 +114,88 @@ fn run_without_provider_config_fails_helpfully() {
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("base_url"));
 }
+/// `config check` exists because a key nothing reads is invisible: `api_key` under `[web]` loaded
+/// cleanly, sent no key, and cost an afternoon. It reports, it does not refuse — a profile overlay
+/// may carry a key this build does not know yet — and `--strict` is the exit code for a script.
+#[test]
+fn config_check_names_a_key_nothing_reads_and_strict_makes_it_fail() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".eclipse")).unwrap();
+    let cfg = home.path().join(".eclipse").join("config.toml");
+    std::fs::write(
+        &cfg,
+        "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n\
+         stream = false\n\n[tools]\nworkspace_root = \"/tmp\"\nbogus_setting = 5\n\n\
+         [web]\napi_key = \"sk-not-a-real-key\"\n",
+    )
+    .unwrap();
+
+    let out = run(home.path(), &["config", "check"]);
+    assert!(out.status.success(), "a warning is not a failure: {out:?}");
+    let text = stdout(&out);
+    assert!(text.contains("[tools], `bogus_setting`"), "{text}");
+    // The M1 shape: the key is real, it is just in the wrong table, and the report says where it
+    // belongs rather than only that it does nothing.
+    assert!(text.contains("[web], `api_key`"), "{text}");
+    assert!(text.contains("read under [provider]"), "{text}");
+    assert!(
+        !text.contains("workspace_root"),
+        "a real key was reported: {text}"
+    );
+    assert!(!text.contains("stream"), "a real key was reported: {text}");
+
+    let strict = run(home.path(), &["config", "check", "--strict"]);
+    assert_eq!(strict.status.code(), Some(1), "{strict:?}");
+
+    let json = run(home.path(), &["config", "check", "--json"]);
+    let rows: serde_json::Value = serde_json::from_str(&stdout(&json)).unwrap();
+    let found: Vec<&str> = rows
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| r["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(found, ["bogus_setting", "api_key"], "{rows}");
+
+    // A config whose keys are all read says so, and `--strict` is quiet about it.
+    std::fs::write(
+        &cfg,
+        "[provider]\nmodel = \"m\"\n[tools]\nworkspace_root = \"/tmp\"\n",
+    )
+    .unwrap();
+    let clean = run(home.path(), &["config", "check", "--strict"]);
+    assert!(clean.status.success(), "{clean:?}");
+    assert!(
+        stdout(&clean).contains("every key is read"),
+        "{:?}",
+        stdout(&clean)
+    );
+}
+
+/// The overlay is a file too, and it is the file a profile's typo is in.
+#[test]
+fn config_check_reads_the_profile_overlay_as_well_as_the_base() {
+    let home = tempfile::tempdir().unwrap();
+    let overlay = home.path().join(".eclipse").join("profiles").join("work");
+    std::fs::create_dir_all(&overlay).unwrap();
+    std::fs::write(
+        home.path().join(".eclipse").join("config.toml"),
+        "[provider]\nmodel = \"m\"\n[agent]\nmax_iterations = 4\n",
+    )
+    .unwrap();
+    std::fs::write(overlay.join("config.toml"), "[agent]\nmax_iteration = 9\n").unwrap();
+
+    let out = run(home.path(), &["config", "check", "--profile", "work"]);
+    let text = stdout(&out);
+    assert!(text.contains("profiles/work/config.toml"), "{text}");
+    assert!(text.contains("[agent], `max_iteration`"), "{text}");
+    // The base file is clean, so it contributes nothing; the count is of what was found, not of
+    // files read.
+    assert!(
+        text.contains("1 key(s) nothing reads in 2 file(s)"),
+        "{text}"
+    );
+}
 
 /// The CLI must print streamed text as it arrives, not after the reply is complete:
 /// the mock server withholds the end of the stream until the first words showed up.

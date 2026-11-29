@@ -8,7 +8,7 @@ milestone below carries the design decisions already made so they are not re-lit
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
 - **Status:** 0.1.0, alpha, **public**. Core loop, CLI, dashboard, sessions, streaming,
   cancellation, approvals, plugins, profiles, provider wire profiles, scheduled prompts all work
-  and are tested. 1 025 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
+  and are tested. 1 036 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (Apache-2.0), **public since 2026-11-28**, with
   `v0.1.0` tagged and released (binaries for x86_64 Linux, both a static-ish glibc 2.34 floor and
   the packaging guard that keeps it there). The repository is the only remote copy, so a push is
@@ -91,7 +91,7 @@ the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved
 **State:** M1, M2, M3, M4, M5, M6, M9, M9b, M10, M11, M12, M13, M14, M15, M16, M18, M19, M20, M21
 and M22 are done. `.env`, precedence and redaction, `[cli]`, `[web]`, the hook surface, the context
 files, durable approvals and structured output are all in, and every one of them drives something
-real; 1 025 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed with M2, which
+real; 1 036 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed with M2, which
 is what it was waiting for.
 
 Next, in this order:
@@ -969,21 +969,23 @@ does not explain.
   extension, not a hack in the request body.
 - **Channels:** CLI and web only; no chat-bot/email gateways.
 - **Plugin runtime:** command-only. No WASM, no embedded scripting, no signing/registry.
-- **Unknown config keys are ignored.** A typo (`bogus_setting = 5`) or a key in the wrong
-  table (`api_key` under `[web]`) loads silently and does nothing. Found while verifying M1:
-  a misplaced `${VAR}` error reported `web.api_key`, which made the mistake obvious only by
-  accident. `#[serde(deny_unknown_fields)]` would catch it, and needs care, because plugin
-  provider profiles and profile overlays may legitimately carry keys a given build does not
-  know yet. Better as a warning-first pass (`config check` listing unknown keys) than a hard
-  failure.
-- **Two tests flake under parallel load.** Seen while running `./verify.sh` back to back, both
-  unrelated to the change under test: `tools_script::tests::a_script_has_no_stdin_and_sees_its_
-  directory_first_on_path` fails with `Text file busy` when the freshly written script is exec'd
-  while a thread still holds it open, and the CLI's
-  `auto_prune_without_any_limit_never_deletes` fails with `Connection refused` when its stub
-  server's port is taken or not yet bound. Both pass alone and on a second run. They will cost a
-  CI re-run one day: the script test wants a retry on `ETXTBSY` (or a close-then-exec), and the
-  CLI test wants to bind port 0 and read back what it got rather than pick a port.
+- ~~**Unknown config keys are ignored.**~~ **Done — `eclipse config check`**, warning-first as
+  planned. The schema comes from the loaded config serialised back to TOML, so there is no second
+  list of key names to keep in step: a key no struct holds is dropped by that round trip and shows
+  up as the difference. Reads the base file *and* the profile overlay, names the table and the key,
+  and points at the table that does read it (`api_key` under `[web]` says `[provider]`) — the M1
+  accident, answered directly. `--strict` for an exit code, `--json` for a script. Two blind spots
+  are deliberate and documented: a key set to nothing at all, and `[hooks.<name>]` (which validates
+  its own keys). The load is unchanged — still tolerant, because an overlay may carry a key this
+  build does not know.
+- ~~**Two tests flake under parallel load.**~~ **Half done, half already true.** The script test
+  now retries on `Text file busy` (`call_retrying`: another thread's `fork` inherits the
+  open-for-write fd, so `ETXTBSY` is the test binary racing itself, not the tool). The CLI flake was
+  the *port*, and every stub in `cli.rs` already binds `127.0.0.1:0` and reads the address back —
+  `serve_one_reply` does it before the stub thread starts, so the prescription here had already been
+  applied. Neither reproduces in isolation (40 runs of the script test, 25 of the CLI one, 0 hits),
+  which is why the retry is a hardening rather than a reproduced fix: the failure needs load from
+  the rest of the suite, and it costs a re-run of a four-minute gate when it lands.
 
 ## M9 — Hook surface and per-turn request patch
 

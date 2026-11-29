@@ -92,6 +92,10 @@ pub fn ensure_layout(root: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+mod check;
+
+pub use check::{unknown_keys_in_file, UnknownKey};
+
 /// `$ECLIPSE_CONFIG` or `<config_dir>/config.toml`.
 pub fn config_path(env: EnvFn) -> Option<PathBuf> {
     if let Some(p) = env("ECLIPSE_CONFIG") {

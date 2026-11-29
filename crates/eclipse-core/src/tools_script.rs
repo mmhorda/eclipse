@@ -633,6 +633,25 @@ mod tests {
         tool.call(args).await
     }
 
+    /// A script written a moment ago can be exec'd too early: another thread's `fork` inherits this
+    /// thread's open-for-write fd and the exec comes back `ETXTBSY`, "Text file busy". Two
+    /// `./verify.sh` runs back to back caught it once, and it passes alone — it is the test
+    /// binary's threads racing, not the tool. Retried, because it says nothing about the tool and
+    /// a flake in the gate costs a re-run of a four-minute job.
+    async fn call_retrying(tool: &ScriptTool, args: Value) -> Result<String, ToolError> {
+        let mut last = None;
+        for attempt in 0..5 {
+            match call(tool, args.clone()).await {
+                Ok(out) if !out.contains("Text file busy") => return Ok(out),
+                Ok(out) => last = Some(Ok(out)),
+                Err(e) if !e.to_string().contains("Text file busy") => return Err(e),
+                Err(e) => last = Some(Err(e)),
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10 * (attempt + 1))).await;
+        }
+        last.unwrap()
+    }
+
     fn refused(result: Result<String, ToolError>) -> String {
         match result {
             Err(e) => e.to_string(),
@@ -859,7 +878,7 @@ mod tests {
             "#!/bin/sh\ncat | wc -c\nhelper\n",
             0o755,
         );
-        let out = call(&tool(tmp.path()), json!({"name": "main.sh"}))
+        let out = call_retrying(&tool(tmp.path()), json!({"name": "main.sh"}))
             .await
             .unwrap();
         assert!(out.contains("exit code: 0"), "{out}");
