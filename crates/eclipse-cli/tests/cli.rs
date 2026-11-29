@@ -3500,7 +3500,8 @@ fn context_handoff_prints_the_compiled_middle() {
     assert!(text.contains("## Session Log (oldest first)"), "{text}");
     assert!(text.contains("[#"), "no row is cited: {text}");
     assert!(
-        text.lines().any(|line| line.starts_with("# ") && line.contains("compiled to")),
+        text.lines()
+            .any(|line| line.starts_with("# ") && line.contains("compiled to")),
         "the header does not say what was compiled: {text}"
     );
 
@@ -3509,7 +3510,10 @@ fn context_handoff_prints_the_compiled_middle() {
         home.path(),
         &["context", "handoff", "-s", "handoff-1", "--chars", "300"],
     ));
-    assert!(small.contains("omitted") || small.contains("compiled to 3"), "{small}");
+    assert!(
+        small.contains("omitted") || small.contains("compiled to 3"),
+        "{small}"
+    );
 
     // JSON for anything that wants to read it.
     let json = stdout(&run(
@@ -3518,7 +3522,10 @@ fn context_handoff_prints_the_compiled_middle() {
     ));
     let value: serde_json::Value = serde_json::from_str(&json).expect("valid json");
     assert_eq!(value["session"], "handoff-1");
-    assert!(value["handoff"].as_str().unwrap().contains("## Session Log"));
+    assert!(value["handoff"]
+        .as_str()
+        .unwrap()
+        .contains("## Session Log"));
 
     // An unknown session is an error, not an empty handoff.
     let missing = run(home.path(), &["context", "handoff", "-s", "nope"]);
