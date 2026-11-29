@@ -99,6 +99,22 @@ Next, in this order:
    `repair(name, args)` waits for M13's per-run hook state. Do not start either before its
    milestone.
 
+**State of the tree (2026-11-29, last session before the next).** M14's cassette is wired into
+`eclipse run` (`--cassette` / `--replay-cassette`, saved on a completed run only); the
+dashboard has no reasoning panel yet. The readout's context figure is now the endpoint's
+advertised window for **the model that will answer next** — probed at startup and re-probed
+after `/model` switches model or route, with `context_budget_tokens` always winning. Verified
+live against llama-swap (`inkling-2-mini` 327680, `gemma-4-12b-it-qat` 131072) and in a pty
+against a stub for the switch path. The TUI shows the model once (bottom-left readout only),
+and `/model` says `· listing models` while its request is out.
+
+**Open question, not a plan item:** the reporter saw the model menu need two Enters. A pty run
+of the real binary showed one Enter picking (list up, cursor moved, `model: … this session
+only` note). The reproducible half — an Enter landing before the endpoint answers — is fixed
+by the `listing models` state. If it recurs, get the terminal and whether the first press moved
+the cursor; that points at escape-sequence handling, which a pty on another machine cannot
+show.
+
 **Profile-aware `setup` is done.** `eclipse --profile <name> setup` writes
 `profiles/<name>/config.toml` (the base config is untouched), starts a new overlay from
 `config::STARTER_PROFILE_CONFIG` rather than restating every default, offers the *merged*
