@@ -183,6 +183,11 @@ pub struct App {
     /// Lines scrolled up from the tail; 0 means following the conversation.
     pub scroll: usize,
     pub follow: bool,
+    /// Whether reasoning is shown at its full length. Off by default: a reasoning model can
+    /// spend a page and a half before it says anything, and the point of the block while it
+    /// streams is "still working", not the text. Ctrl+T toggles it for every block at once —
+    /// per-block toggles would need a focus the scrollback does not have.
+    pub show_thinking: bool,
     pub status: Status,
     pub activity: Activity,
     pub approval: Option<Approval>,
@@ -612,6 +617,7 @@ impl App {
             history: History::default(),
             scroll: 0,
             follow: true,
+            show_thinking: false,
             session: status.session.clone(),
             status,
             activity: Activity::Idle,
@@ -1214,6 +1220,24 @@ impl App {
             self.input = line;
             self.end();
         }
+    }
+
+    /// Show reasoning in full, or fold it back to its preview.
+    pub fn toggle_thinking(&mut self) {
+        self.show_thinking = !self.show_thinking;
+    }
+
+    /// The top of the transcript. The renderer clamps, so a number larger than the transcript is
+    /// "as far as it goes" without the caller needing to know how many lines were drawn.
+    pub fn scroll_to_top(&mut self) {
+        self.follow = false;
+        self.scroll = usize::MAX / 2;
+    }
+
+    /// Back to the tail, following it again.
+    pub fn scroll_to_bottom(&mut self) {
+        self.scroll = 0;
+        self.follow = true;
     }
 
     /// Scroll the transcript up by `n` lines and stop following the tail.

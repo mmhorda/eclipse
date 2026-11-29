@@ -876,6 +876,9 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                         app.input = keep;
                     }
                     'l' => app.blocks.clear(),
+                    // Folding reasoning lives here because this is where the control keys are
+                    // dispatched; an arm after this one would never be reached.
+                    't' => app.toggle_thinking(),
                     _ => {}
                 }
                 return Action::None;
@@ -913,11 +916,21 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
             Action::None
         }
         KeyCode::Home => {
-            app.home();
+            // Home belongs to the line under the cursor; Ctrl+Home is the top of the transcript,
+            // the way it is in every editor that has both.
+            if ctrl {
+                app.scroll_to_top();
+            } else {
+                app.home();
+            }
             Action::None
         }
         KeyCode::End => {
-            app.end();
+            if ctrl {
+                app.scroll_to_bottom();
+            } else {
+                app.end();
+            }
             Action::None
         }
         KeyCode::Up if shift => {
@@ -1913,6 +1926,94 @@ mod wheel_and_paste_tests {
         // The wheel never touches the prompt history, which is what it used to do.
         wheel(&mut app, MouseEventKind::ScrollUp);
         assert!(app.input.is_empty(), "a wheel notch typed nothing");
+    }
+
+    #[test]
+    fn ctrl_t_folds_reasoning_and_unfolds_it_again() {
+        let mut app = app();
+        assert!(
+            !app.show_thinking,
+            "folded is the default: a page of dim text is not the answer"
+        );
+        let k = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL);
+        assert_eq!(act(&mut app, k), Action::None);
+        assert!(app.show_thinking);
+        act(&mut app, k);
+        assert!(!app.show_thinking);
+        // A bare `t` is still a letter: the fold key must not eat the composer.
+        act(
+            &mut app,
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE),
+        );
+        assert_eq!(app.input, "t");
+        assert!(!app.show_thinking);
+    }
+
+    #[test]
+    fn ctrl_home_is_the_top_of_the_transcript_and_ctrl_end_the_tail() {
+        let mut app = app();
+        act(
+            &mut app,
+            KeyEvent::new(KeyCode::Home, KeyModifiers::CONTROL),
+        );
+        assert!(!app.follow, "the top is not the tail");
+        assert!(app.scroll > 10_000, "far enough that the renderer clamps");
+        act(&mut app, KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL));
+        assert_eq!(app.scroll, 0);
+        assert!(app.follow, "the tail follows again");
+        // Without ctrl they are still the line editing keys they have always been.
+        app.input = "hello".into();
+        app.cursor = 0;
+        act(&mut app, KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        assert_eq!(app.cursor, 5);
+        act(&mut app, KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
+        assert_eq!(app.cursor, 0);
+    }
+
+    #[test]
+    fn a_folded_reasoning_block_shows_a_preview_and_a_count() {
+        let mut app = app();
+        app.blocks.clear();
+        // Exactly forty lines, no trailing newline: the count under test is 40 - 5.
+        let long: String = (0..40)
+            .map(|i| format!("reasoning line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.blocks.push(Block::Reasoning {
+            text: long.clone(),
+            done: false,
+        });
+        let lines = view::lines_for_test(&app, 80, 24);
+        let text: Vec<String> = lines.iter().map(|l| format!("{l:?}")).collect();
+        let joined = text.join("\n");
+        assert!(
+            joined.contains("reasoning line 0"),
+            "the first lines are shown"
+        );
+        assert!(
+            !joined.contains("reasoning line 39"),
+            "and the rest is folded away"
+        );
+        assert!(
+            joined.contains("+35 line(s)"),
+            "the count says how much: {joined}"
+        );
+        assert!(joined.contains("thinking"), "and that it is still going");
+        assert!(joined.contains("^T"), "and says how to see the rest");
+
+        // Unfolded, everything is there and the count is gone.
+        app.toggle_thinking();
+        let all = view::lines_for_test(&app, 80, 24)
+            .iter()
+            .map(|l| format!("{l:?}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(all.contains("reasoning line 39"));
+        assert!(
+            !all.contains("+35 line(s)"),
+            "nothing is hidden, so nothing is counted"
+        );
+        assert!(!all.contains("^T"), "and there is nothing left to open");
     }
 
     #[test]

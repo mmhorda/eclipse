@@ -91,6 +91,15 @@ fn rule(f: &mut Frame, area: Rect) {
     );
 }
 
+/// How many wrapped lines of reasoning a folded block shows before the count takes over.
+const REASONING_PREVIEW: usize = 5;
+
+/// The same lines the pane is windowed from, for tests that need to see what a block renders as.
+#[cfg(test)]
+pub fn lines_for_test(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
+    build_lines(app, width, height)
+}
+
 /// Every block, wrapped to `width`, as styled lines ready to be windowed.
 fn build_lines(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
@@ -136,15 +145,50 @@ fn build_lines(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
                 }
                 out.push(Line::from(""));
             }
-            Block::Reasoning { text, .. } => {
+            Block::Reasoning { text, done } => {
                 let wrapped = wrap(text, width.saturating_sub(4));
-                for (i, l) in wrapped.iter().enumerate() {
+                // Folded, the block is a status line, not a wall of dim text: five lines and a
+                // count that grows while the model is still going, which is what tells a person
+                // the run is alive. `^T` opens it for good.
+                let shown: &[String] = if app.show_thinking {
+                    &wrapped
+                } else {
+                    &wrapped[..wrapped.len().min(REASONING_PREVIEW)]
+                };
+                for (i, l) in shown.iter().enumerate() {
                     let head = if i == 0 { "💭 " } else { "  " };
                     out.push(Line::from(vec![
                         Span::styled(format!("{indent}{head}"), Style::default().fg(FAINT)),
                         Span::styled(l.clone(), Style::default().fg(DIM)),
                     ]));
                 }
+                let hidden = wrapped.len().saturating_sub(shown.len());
+                if hidden > 0 || !done || !shown.is_empty() {
+                    let mut tail = String::new();
+                    if hidden > 0 {
+                        tail.push_str(&format!("+{hidden} line(s)"));
+                    }
+                    if !*done {
+                        if !tail.is_empty() {
+                            tail.push_str(" · ");
+                        }
+                        tail.push_str("thinking");
+                    }
+                    if !app.show_thinking && (hidden > 0 || !*done) {
+                        if !tail.is_empty() {
+                            tail.push_str(" · ");
+                        }
+                        tail.push_str("^T shows it all");
+                    }
+                    if !tail.is_empty() {
+                        let colour = if *done { FAINT } else { ACCENT };
+                        out.push(Line::from(vec![
+                            Span::styled(format!("{indent}  "), Style::default()),
+                            Span::styled(tail, Style::default().fg(colour)),
+                        ]));
+                    }
+                }
+                out.push(Line::from(""));
             }
             Block::Tool {
                 name,
@@ -838,7 +882,14 @@ fn composer(f: &mut Frame, app: &App, area: Rect) {
         );
         return;
     }
-    let hint = if app.busy() {
+    let hint = if !app.follow {
+        // Scrolled back, the one thing a person needs to know is how to leave: scrolling down
+        // resumes following at the tail, and so does the jump key.
+        Some(Span::styled(
+            "  reading back — wheel down or ⌃End returns to the tail",
+            Style::default().fg(FAINT),
+        ))
+    } else if app.busy() {
         Some(Span::styled(
             "  esc stops the run",
             Style::default().fg(FAINT),
