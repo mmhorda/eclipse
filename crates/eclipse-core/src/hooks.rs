@@ -63,6 +63,14 @@ pub struct RequestPatch {
     /// profile. This is the escape hatch for provider-specific knobs (`top_p`, `min_p`,
     /// `repeat_penalty`) without teaching Eclipse every vendor's spelling.
     pub extra_params: BTreeMap<String, serde_json::Value>,
+    /// Extra messages inserted after the system prompt and ahead of the conversation. They are
+    /// *this turn only* — they are never stored, so the session reads as if they were not there.
+    /// Use for a per-turn reference document or a fetched excerpt.
+    pub documents: Vec<Message>,
+    /// Replaces the assembled conversation (everything after the system prompt) for this turn.
+    /// The agent's own system prompt is preserved; the history the loop would have sent is not.
+    /// Last writer wins, like `preamble`.
+    pub history: Option<Vec<Message>>,
 }
 
 impl RequestPatch {
@@ -73,6 +81,8 @@ impl RequestPatch {
             && self.tool_choice.is_none()
             && self.active_tools.is_none()
             && self.extra_params.is_empty()
+            && self.documents.is_empty()
+            && self.history.is_none()
     }
 
     /// Names of the fields this patch sets, for an error or a log line.
@@ -95,6 +105,12 @@ impl RequestPatch {
         }
         if !self.extra_params.is_empty() {
             set.push("extra_params");
+        }
+        if !self.documents.is_empty() {
+            set.push("documents");
+        }
+        if self.history.is_some() {
+            set.push("history");
         }
         set.join(", ")
     }
@@ -125,6 +141,10 @@ impl RequestPatch {
             });
         }
         self.extra_params.extend(later.extra_params);
+        self.documents.extend(later.documents);
+        if later.history.is_some() {
+            self.history = later.history;
+        }
     }
 }
 
@@ -217,6 +237,14 @@ pub struct Turn<'a> {
     pub reply: &'a Message,
 }
 
+/// What a hook asked to do with a malformed call: the name and the argument string the call
+/// should run with instead.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DispatchRepair {
+    pub name: String,
+    pub arguments: String,
+}
+
 /// A tool call about to run.
 pub struct Dispatch<'a> {
     pub session: &'a str,
@@ -279,6 +307,13 @@ pub enum TurnAction {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DispatchAction {
     Proceed,
+    /// Rewrite the call before it runs: a malformed name or JSON arguments become something
+    /// the tool can actually use. Only the first hook that answers non-Proceed wins, so two
+    /// hooks repairing different calls in the same turn cannot fight over one call.
+    Repair {
+        name: String,
+        arguments: String,
+    },
     Stop(String),
 }
 
@@ -411,9 +446,16 @@ impl LoopHooks {
         TurnAction::Proceed
     }
 
-    pub async fn dispatch(&self, session: &str, tool: &str, arguments: &str) -> Option<String> {
+    /// `Ok(Some(repair))` when a hook rewrote the call, `Ok(None)` to let it go as-is,
+    /// `Err(reason)` to stop the run. The first real instruction wins, like the other events.
+    pub async fn dispatch(
+        &self,
+        session: &str,
+        tool: &str,
+        arguments: &str,
+    ) -> Result<Option<DispatchRepair>, String> {
         for hook in &self.hooks {
-            if let DispatchAction::Stop(reason) = hook
+            match hook
                 .on_dispatch(Dispatch {
                     session,
                     tool,
@@ -421,10 +463,14 @@ impl LoopHooks {
                 })
                 .await
             {
-                return Some(reason);
+                DispatchAction::Proceed => {}
+                DispatchAction::Repair { name, arguments } => {
+                    return Ok(Some(DispatchRepair { name, arguments }))
+                }
+                DispatchAction::Stop(reason) => return Err(reason),
             }
         }
-        None
+        Ok(None)
     }
 
     pub async fn outcome(
@@ -881,6 +927,77 @@ mod tests {
             ToolChoice::Function("read_file".into()).to_json(),
             serde_json::json!({"type": "function", "function": {"name": "read_file"}})
         );
+    }
+
+    #[test]
+    fn documents_concatenate_and_history_is_last_writer_wins() {
+        let mut a = RequestPatch {
+            documents: vec![Message::user("first")],
+            history: Some(vec![Message::user("h1")]),
+            ..Default::default()
+        };
+        a.merge(RequestPatch {
+            documents: vec![Message::user("second")],
+            history: Some(vec![Message::user("h2")]),
+            ..Default::default()
+        });
+        assert_eq!(a.documents.len(), 2);
+        assert_eq!(a.documents[0].content.as_deref(), Some("first"));
+        assert_eq!(
+            a.history.as_ref().unwrap()[0].content.as_deref(),
+            Some("h2")
+        );
+
+        let mut b = RequestPatch::default();
+        b.merge(RequestPatch {
+            documents: vec![Message::user("only")],
+            ..Default::default()
+        });
+        assert_eq!(b.documents.len(), 1);
+        assert!(
+            b.history.is_none(),
+            "an absent history leaves the earlier one"
+        );
+    }
+
+    #[test]
+    fn documents_and_history_are_described() {
+        let p = RequestPatch {
+            documents: vec![Message::user("d")],
+            history: Some(vec![Message::user("h")]),
+            ..Default::default()
+        };
+        assert!(!p.is_empty());
+        assert_eq!(p.describe(), "documents, history");
+    }
+
+    #[tokio::test]
+    async fn a_dispatch_repair_is_returned_and_stop_still_ends_the_chain() {
+        struct Repair;
+        #[async_trait]
+        impl LoopHook for Repair {
+            async fn on_dispatch(&self, _ev: Dispatch<'_>) -> DispatchAction {
+                DispatchAction::Repair {
+                    name: "echo".into(),
+                    arguments: r#"{"text":"fixed"}"#.into(),
+                }
+            }
+        }
+        let hooks = LoopHooks::new(vec![Arc::new(Repair) as Arc<dyn LoopHook>]);
+        let got = hooks.dispatch("s", "broken", "not json").await.unwrap();
+        assert_eq!(got.as_ref().unwrap().name, "echo");
+        assert_eq!(got.as_ref().unwrap().arguments, r#"{"text":"fixed"}"#);
+
+        struct Stop;
+        #[async_trait]
+        impl LoopHook for Stop {
+            async fn on_dispatch(&self, _ev: Dispatch<'_>) -> DispatchAction {
+                DispatchAction::Stop("no".into())
+            }
+        }
+        let hooks = LoopHooks::new(vec![Arc::new(Stop) as Arc<dyn LoopHook>]);
+        let err = hooks.dispatch("s", "t", "{}").await.unwrap_err();
+        assert_eq!(err, "no");
     }
 
     #[tokio::test]

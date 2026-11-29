@@ -6,6 +6,23 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+- **Install seeds the context files.** `eclipse config init` (and `eclipse setup`, which is the
+  front door) now writes `memory/AGENT.md`, `memory/USER.md` and an empty `memory/MEMORY.md` on
+  first install — the three files the context layer is built on, so an install whose agent knows
+  neither who it is talking to nor how to work here is not considered finished. The starter text
+  is shape, not facts: `AGENT.md` is instructions about how to work, `USER.md` is who the operator
+  is, and `MEMORY.md` starts empty — it is what the `memory` tool fills. Existing files are never
+  overwritten, and a blank file no longer prints an empty section in the system prompt.
+
+- **The hook surface's two held-back items land.** `RequestPatch` gained `documents` (extra
+  messages spliced in after the system block, never stored) and `history` (replaces the
+  conversation after the system prompt, never stored) — both are this turn only, and a hook's
+  system prompt is always kept. `DispatchAction::Repair { name, arguments }` rewrites a call in
+  the guard loop before it runs, so a malformed call can be repaired instead of spinning to the
+  malformed-call guard; the event stream reports what actually ran. Both merge by the same rules
+  as the rest of the patch (documents concatenate, history is last-writer-wins) and both are
+  covered by tests that name the sentence they prove.
+
 - **`eclipse upgrade` no longer states a stale fact.** A `release` marker was refused with "upgrading
   one needs tagged releases to download, which do not exist yet" — but `v0.1.0` is tagged and public
   with a tarball, so the sentence told the user something they could check and find false. It now

@@ -102,8 +102,7 @@ and `docs/TODO.md` is the long form with each milestone's acceptance criteria an
 | M22 | Compaction: compiled handoff plus one bounded judgement pass | done |
 
 **Known work that is not a milestone** (each is written up in the section that names it):
-dashboard model picker and session search (M5.4 leftovers); `repair(name, args)` and
-`documents`/`history` in the request patch (M9b, unblocked, not started); `cron` jobs accepting a
+dashboard model picker and session search (M5.4 leftovers); `cron` jobs accepting a
 schema (M15); `--no-mcp` / `[plugins] mcp_timeout` (M7); the release channel's download-and-swap
 path (M18); and the gaps in the honest list below, of which sandboxing `shell` is the largest.
 

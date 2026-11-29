@@ -1898,6 +1898,24 @@ Rules, and an answer that breaks them is thrown away whole:
                 ));
                 messages.insert(at, Message::system(preamble.clone()));
             }
+            // A hook's `history` replaces the conversation for this turn; the agent's own
+            // system prompt (and a preamble already inserted) are kept. `documents` are
+            // extra messages inserted right after the system block, ahead of the conversation.
+            if let Some(history) = &patch.history {
+                let sys_count = messages
+                    .iter()
+                    .take_while(|m| matches!(m.role, crate::message::Role::System))
+                    .count();
+                messages.truncate(sys_count);
+                messages.extend(history.iter().cloned());
+            }
+            if !patch.documents.is_empty() {
+                let at = messages
+                    .iter()
+                    .take_while(|m| matches!(m.role, crate::message::Role::System))
+                    .count();
+                messages.splice(at..at, patch.documents.iter().cloned());
+            }
             let turn_specs: Vec<crate::tools::ToolSpec> = match &patch.active_tools {
                 Some(names) => specs
                     .iter()
@@ -2057,25 +2075,33 @@ Rules, and an answer that breaks them is thrown away whole:
             // The guards all run first on purpose. A guard is policy about the turn, not
             // about one call, and checking them one call at a time would make "did anything
             // run?" depend on how many tools run at once.
-            let calls = &reply.tool_calls;
-            for call in calls {
+            let mut calls: Vec<crate::message::ToolCall> = reply.tool_calls.clone();
+            for call in &mut calls {
                 if cancel.is_cancelled() {
                     *turns = turn + 1;
                     return Err(Error::Cancelled);
                 }
-                let name = &call.function.name;
-                on_event(AgentEvent::ToolCall {
-                    name: name.clone(),
-                    arguments: call.function.arguments.clone(),
-                });
-                if let Some(reason) = self
+                match self
                     .hooks
-                    .dispatch(session_id, name, &call.function.arguments)
+                    .dispatch(session_id, &call.function.name, &call.function.arguments)
                     .await
                 {
-                    *turns = turn + 1;
-                    return Err(Error::Stopped(reason));
+                    Ok(Some(repair)) => {
+                        // The hook rewrote the call to something the tool can actually use;
+                        // the event below reports what actually runs.
+                        call.function.name = repair.name;
+                        call.function.arguments = repair.arguments;
+                    }
+                    Ok(None) => {}
+                    Err(reason) => {
+                        *turns = turn + 1;
+                        return Err(Error::Stopped(reason));
+                    }
                 }
+                on_event(AgentEvent::ToolCall {
+                    name: call.function.name.clone(),
+                    arguments: call.function.arguments.clone(),
+                });
             }
             // Approvals are asked one at a time whatever the gate is: two prompts on screen
             // at once is a UI bug, and the second answer would resolve the first prompt.
@@ -4205,5 +4231,110 @@ mod tests {
         );
         assert!(!dir.path().join("ws/probe.txt").exists(), "nothing ran");
         drop(held);
+    }
+
+    // ---- M9b remainder: repair(name, args) and documents/history --------------------------
+
+    /// One hook that rewrites every call to the named tool with the given args.
+    struct Repairer(String, String);
+    #[async_trait]
+    impl crate::hooks::LoopHook for Repairer {
+        async fn on_dispatch(
+            &self,
+            _ev: crate::hooks::Dispatch<'_>,
+        ) -> crate::hooks::DispatchAction {
+            crate::hooks::DispatchAction::Repair {
+                name: self.0.clone(),
+                arguments: self.1.clone(),
+            }
+        }
+    }
+
+    /// Writes a file in the workspace and returns its path in the workspace root.
+    fn workspace_file(dir: &std::path::Path, body: &str) -> String {
+        std::fs::create_dir_all(dir.join("ws")).unwrap();
+        std::fs::write(dir.join("ws").join("n.txt"), body).unwrap();
+        "n.txt".to_string()
+    }
+
+    /// A hook that injects documents and replaces the conversation on the next request.
+    struct Injector;
+    #[async_trait]
+    impl crate::hooks::LoopHook for Injector {
+        async fn on_completion_call(
+            &self,
+            _ev: crate::hooks::CallEvent<'_>,
+        ) -> crate::hooks::CallAction {
+            crate::hooks::CallAction::Patch(crate::hooks::RequestPatch {
+                documents: vec![Message::user("reference: the answer is 42")],
+                history: Some(vec![Message::user("rewritten history")]),
+                ..Default::default()
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hook_repair_runs_the_call_with_the_rewritten_name_and_args() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = workspace_file(dir.path(), "the repaired content");
+        // The model asks for a tool that does not exist; the hook rewrites it to read_file.
+        let p = Scripted::new(vec![
+            tool_call("c1", "no_such_tool", r#"{"text":"x"}"#),
+            Message::assistant("done"),
+        ]);
+        let a = agent(p.clone(), dir.path(), 5).with_hooks(crate::hooks::LoopHooks::new(vec![
+            Arc::new(Repairer(
+                "read_file".into(),
+                format!(r#"{{"path":"{path}"}}"#),
+            )),
+        ]));
+        let shown = Mutex::new(Vec::new());
+        let r = a
+            .run(None, "go", &DenyAll, &|e| {
+                if let AgentEvent::ToolResult { output, .. } = e {
+                    shown.lock().unwrap().push(output);
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(r.reply, "done");
+        assert!(
+            shown
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|o| o.contains("the repaired content")),
+            "the repaired call must actually run: {shown:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_documents_and_history_the_second_request_carries_both() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = workspace_file(dir.path(), "first content");
+        let p = Scripted::new(vec![
+            tool_call("c1", "read_file", &format!(r#"{{"path":"{path}"}}"#)),
+            Message::assistant("done"),
+        ]);
+        let a = agent(p.clone(), dir.path(), 5)
+            .with_hooks(crate::hooks::LoopHooks::new(vec![Arc::new(Injector)]));
+        a.run(None, "go", &DenyAll, &|_| {}).await.unwrap();
+        let seen = p.seen.lock().unwrap();
+        let second = &seen[1];
+        let contents: Vec<&str> = second.iter().filter_map(|m| m.content.as_deref()).collect();
+        assert!(
+            contents.iter().any(|c| c.contains("rewritten history")),
+            "history replacement must be in the request: {contents:?}"
+        );
+        assert!(
+            contents
+                .iter()
+                .any(|c| c.contains("reference: the answer is 42")),
+            "documents must be in the request: {contents:?}"
+        );
+        assert!(
+            !contents.iter().any(|c| c.contains("go")),
+            "the original user prompt must be gone once history is replaced: {contents:?}"
+        );
     }
 }

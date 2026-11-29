@@ -376,6 +376,28 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
         made_token = true;
     }
 
+    // Seed the context files (AGENT.md, USER.md, MEMORY.md) in the effective profile's memory
+    // directory: an install whose agent cannot say who it is talking to is not finished.
+    let saved = config::Config::load_with_profile(
+        target.base.as_deref(),
+        target.profile.as_deref(),
+        &config::process_env,
+    )
+    .ok();
+    if let Some(cfg) = saved
+        .as_ref()
+        .and_then(|c| c.memory_dir(&config::process_env))
+    {
+        match config::seed_context_files(&cfg) {
+            Ok(created) => {
+                for p in &created {
+                    println!("    wrote   {}", p.display());
+                }
+            }
+            Err(e) => println!("    could not seed context files ({e}); edit memory/ by hand"),
+        }
+    }
+
     println!("\n  Wrote {}", config_path.display());
     println!("    server    {base_url}");
     println!("    model     {model}");

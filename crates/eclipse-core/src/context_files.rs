@@ -226,6 +226,9 @@ fn read_layer(name: &str, path: PathBuf, budget: Budget) -> Option<Layer> {
     // `repo/sub/../../home/...` in a prompt label helps nobody: use the real path.
     let path = std::fs::canonicalize(&path).unwrap_or(path);
     let original = raw.chars().count();
+    if raw.trim().is_empty() {
+        return None; // an empty file contributes nothing; do not print an empty section
+    }
     let body = clip(&raw, budget.max_file_chars);
     let chars = body.chars().count();
     Some(Layer {
@@ -430,6 +433,39 @@ mod tests {
             user_file: "USER.md",
             memory_file: "MEMORY.md",
         }
+    }
+
+    #[test]
+    fn a_blank_or_empty_file_contributes_no_section() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profile = tmp.path().join("profile");
+        std::fs::create_dir_all(&profile).unwrap();
+        // A seeded-but-unedited MEMORY.md: empty, and no section should be printed for it.
+        std::fs::write(profile.join("MEMORY.md"), "").unwrap();
+        // A blank USER.md: whitespace-only counts as empty too.
+        std::fs::write(profile.join("USER.md"), "\n  \n\t\n").unwrap();
+        let workspace = profile.clone();
+        let sources = Sources {
+            config_dir: Some(&profile),
+            profile_dir: Some(&profile),
+            workspace: &workspace,
+            home: None,
+            user_file: "USER.md",
+            memory_file: "MEMORY.md",
+        };
+        let ctx = gather(
+            &sources,
+            Budget {
+                max_file_chars: 6000,
+                total_chars: 12000,
+            },
+        );
+        assert!(
+            ctx.user.is_none(),
+            "a whitespace-only USER.md is not a layer"
+        );
+        assert!(ctx.memory.is_none(), "an empty MEMORY.md is not a layer");
+        assert!(ctx.is_empty(), "nothing to inject: {ctx:?}");
     }
 
     #[test]

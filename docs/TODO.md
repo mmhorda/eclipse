@@ -82,8 +82,7 @@ M7 (the MCP plugin kind) and M8 (the hardening list) were the last two product-s
 work items — `config check`, the `ETXTBSY` retry, cancellation reach — are done, leaving only its
 stance entries. What is *not* closed is a short tail of follow-ups, each already itemised in the
 state section that names it: the **M5.4 leftovers** (model picker in the dashboard, session search
-in it), M9b's two unblocked-but-unstarted items (`repair(name, args)`, `documents`/`history` in
-`RequestPatch`), M15's `cron --schema`, and M7's `--no-mcp` / `[plugins] mcp_timeout` knob. None of
+in it), M15's `cron --schema`, and M7's `--no-mcp` / `[plugins] mcp_timeout` knob. None of
 them is a milestone, and none blocks daily use.
 
 M1 → M2 → M4 is the spine: config decides where the files live, M2 defines what goes into
@@ -109,10 +108,10 @@ Next, in this order:
 1. ~~**M18** (upgrade)~~ — **done**; `## M18 state` lists what it did not deliver. M5 is done;
    its section says what it left for later. **M12 is closed** (slices 1–3; `## M12 state —
    slice 3` lists what it did not deliver, so nothing in it is re-opened by mistake).
-2. ~~**M9b — make the hooks reachable.**~~ — **done**; `## M9b state` has the settings story and
-   what it did not deliver. Its two held-back items are now **unblocked but not started**:
-   `documents` / `history` in `RequestPatch` were waiting on M14's trace/cassette shape and
-   `repair(name, args)` on M13's per-run hook state, and both of those milestones are closed.
+2. ~~**M9b — make the hooks reachable.**~~ — **done**, and both held-back items have since landed
+   (`## M9b state`: `documents` / `history` in `RequestPatch`, and `repair(name, args)` on a
+   dispatch) — they were waiting on M14's trace/cassette shape and M13's per-run hook state,
+   and both of those milestones are closed.
 3. ~~**M22 — compaction**~~ — **done**, all four slices (22a–22d; `## M22 state` and `## M22 state
    — 22d` say what each one left out). It is what a long session *is* now: the oldest-turn trim
    was replaced by head + verbatim tail + a compiled handoff, and the document's own claims are
@@ -1094,12 +1093,12 @@ Left for M9b, and deliberately not faked (reachability has since landed, see `##
 - **Reachability.** No `[hooks]` config and no CLI surface yet, so the only users are
   embedders (the dashboard, tests). A `[hooks]` table naming shipped hooks — redact-secrets
   is the obvious first one — is the next step, and it needs a settings story first.
-- **`documents` / `history` in `RequestPatch`.** Both interact with context trimming and
-  summarisation; designing them before M14's trace/cassette work would guess at the wrong
-  shape.
-- **`repair(name, args)` on a malformed call.** `max_consecutive_malformed_tool_calls` fails
-  loudly, which was the safety half. Letting a hook rewrite a broken call needs per-run hook
-  state, which arrives with M13's durable runs rather than as a bolt-on.
+- ~~**`documents` / `history` in `RequestPatch`.**~~ Landed since: `documents` are spliced in
+  after the system block, `history` replaces the conversation after the system prompt. Both are
+  this turn only.
+- ~~**`repair(name, args)` on a malformed call.**~~ Landed since: `DispatchAction::Repair`
+  rewrites the call before it runs — no per-run hook state needed, the rewrite is a plain swap
+  in the guard loop. `max_consecutive_malformed_tool_calls` remains the safety half.
 
 ## M9b state
 
@@ -1132,8 +1131,9 @@ allow = []                       # literal strings that are never redacted
   a transcript; `order = []` is the off switch. The counter-argument (a fixture key in a file you
   read is mangled) is in the docs, with `allow`; it is visible because the hook reports it.
 - *At `on_outcome`.* It is the only point that can stop a secret before the model reads it:
-  `on_completion_call` cannot edit messages (no message editing in `RequestPatch` until M14) and
-  `DispatchAction` cannot rewrite arguments. So **the user's prompt and the model's tool
+  `on_completion_call` cannot rewrite the conversation in place (`RequestPatch` can add documents
+  and replace the conversation, but not edit it) and `on_dispatch` can only rewrite a call as a
+  whole. So **the user's prompt and the model's tool
   arguments are not scanned**, and the docs say so plainly.
 - *Reported once per run on stderr* (a transcript note in the TUI; once per process in the
   dashboard). A filter that quietly rewrites what the model reads is worse than none.
@@ -1141,11 +1141,14 @@ allow = []                       # literal strings that are never redacted
   since delegation would otherwise route round the filter.
 
 **Deliberately not done.**
-- **`documents` / `history` in `RequestPatch`: still blocked on M14.** Unchanged.
-- **`repair(name, args)`: still blocked on M13.** Unchanged.
+- **`documents` / `history` in `RequestPatch`: landed.** `documents` are extra messages spliced
+  in after the system block for this turn; `history` replaces the conversation after the system
+  prompt. Neither is stored, and the system prompt is kept either way.
+- **`repair(name, args)`: landed.** `DispatchAction::Repair { name, arguments }` rewrites the call
+  before it runs, and the event stream reports what actually ran.
 - Scanning the user's prompt, the model's tool arguments, the system prompt, `MEMORY.md` and the
-  `memory` tool. It needs message editing (M14) and argument rewriting, which the surface
-  deliberately lacks.
+  `memory` tool. `RequestPatch` can carry documents and replace the conversation, and
+  `on_dispatch` can rewrite a call as a whole, but neither rewrites the conversation in place.
 - A regex engine or any new dependency; the scanner is hand-written.
 - More hooks, per-hook `[hooks.<name>]` settings beyond `allow`, or hook-defined hooks from
   plugins: a policy worth sharing is a plugin, and nothing asks for them yet.
@@ -1599,8 +1602,9 @@ What is actually true now, each covered by a test:
 
 **Not in M13, deliberately:** the dashboard does not yet *show* the waiting count on the session
 list — the rows are there to read, and `GET /api/sessions` is where a count would go; a resume
-driven from the panel (it is the CLI command today); and `repair(name, args)` in the hook surface,
-which was blocked on per-run hook state and is now unblocked in principle but not attempted.
+driven from the panel (it is the CLI command today). `repair(name, args)` was held back by M13's
+per-run hook state; that state turned out to be unnecessary, and the repair landed in the M9b
+surface (`DispatchAction::Repair`) once the M13/M14 blockers were closed.
 
 **Cost of the trait change:** `Approver` gained `decide(&Pending) -> Decision` as the required
 method and kept `approve(tool, summary) -> bool` as a default, so every front-end had to say what

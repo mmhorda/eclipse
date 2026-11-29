@@ -92,6 +92,50 @@ pub fn ensure_layout(root: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The starter `AGENT.md`, written on first install. The user is expected to edit it; the
+/// content is a shape and a set of instructions, not facts about the machine.
+pub const STARTER_AGENT_MD: &str = "# How to work here
+# This file is injected into the system prompt on every run, along with USER.md and MEMORY.md.
+# Edit the lines below to describe this project: conventions, commands, gotchas.
+
+You are a direct, practical assistant. Read before acting, say what you are doing,
+and keep a reply short unless it needs to be long. Use the workspace and tools to verify
+what you are about to do, rather than describing it.
+";
+
+/// The starter `USER.md`: who the operator is. Edit it; it is the agent's standing picture of
+/// the user, injected on every run.
+pub const STARTER_USER_MD: &str = "# Who the operator is
+# This file is injected into the system prompt on every run. Describe the person who owns
+# this install — who they are, what they do, and the preferences you should follow.
+
+The operator is the person who owns this install. Edit this file with their name,
+what they do, and standing preferences. Keep it short: this is who they are,
+not a data dump.
+";
+
+/// Seed the three context files in the memory directory, creating any that are missing.
+/// Existing files are never touched. Returns the paths created, in the order AGENT, USER, MEMORY.
+pub fn seed_context_files(memory_dir: &Path) -> Result<Vec<PathBuf>> {
+    std::fs::create_dir_all(memory_dir).map_err(|e| Error::io(memory_dir, e))?;
+    let mut created = Vec::new();
+    for (name, body) in [
+        ("AGENT.md", STARTER_AGENT_MD),
+        ("USER.md", STARTER_USER_MD),
+        // MEMORY.md starts empty: it is the agent's running record, and the `memory` tool
+        // is what fills it. An empty file is valid and is not injected.
+        ("MEMORY.md", ""),
+    ] {
+        let path = memory_dir.join(name);
+        if path.exists() {
+            continue;
+        }
+        std::fs::write(&path, body).map_err(|e| Error::io(&path, e))?;
+        created.push(path);
+    }
+    Ok(created)
+}
+
 mod check;
 
 pub use check::{unknown_keys_in_file, UnknownKey};
@@ -2358,6 +2402,38 @@ mod tests {
             .unwrap();
         assert_eq!(cfg.web.auth_token.as_deref(), Some(token.as_str()));
         assert_eq!(cfg.dotenv.files, vec![written.dotenv]);
+    }
+
+    #[test]
+    fn context_files_are_seeded_and_existing_ones_are_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let memory = tmp.path().join("memory");
+        let created = seed_context_files(&memory).unwrap();
+        assert_eq!(created.len(), 3, "AGENT, USER, MEMORY: {created:?}");
+        assert!(memory.join("AGENT.md").exists());
+        assert!(memory.join("USER.md").exists());
+        assert!(memory.join("MEMORY.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(memory.join("MEMORY.md")).unwrap(),
+            ""
+        );
+
+        // Re-run: nothing is overwritten.
+        let created = seed_context_files(&memory).unwrap();
+        assert!(
+            created.is_empty(),
+            "existing files are left alone: {created:?}"
+        );
+
+        // A hand-written AGENT.md is untouched.
+        let hand = "run make, no cargo test";
+        std::fs::write(memory.join("AGENT.md"), hand).unwrap();
+        let created = seed_context_files(&memory).unwrap();
+        assert!(created.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(memory.join("AGENT.md")).unwrap(),
+            hand
+        );
     }
 
     #[test]

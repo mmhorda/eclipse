@@ -223,7 +223,10 @@ order:
 | Dashboard | whether the wizard sets up and tells you about `eclipse-web`. The login token goes to `.env` either way, because the starter config refers to it |
 
 Every answer defaults to what is already there, so running it a second time changes one thing
-and leaves the rest — including any line it never asked about. It reports what it wrote, and
+and leaves the rest — including any line it never asked about. After writing the config it
+also seeds the three context files — `memory/AGENT.md`, `memory/USER.md` (starter text to
+edit) and `memory/MEMORY.md` (empty) — and never overwrites a file you have written. It reports
+what it wrote, and
 says so if the server does not answer right now (it saves the config anyway: a server you have
 not started yet is not a reason to refuse). It never starts a server and never prints a secret
 back; secrets land in `.env` (`0600`), the config stays safe to paste into a bug report.
@@ -231,8 +234,9 @@ back; secrets land in `.env` (`0600`), the config stays safe to paste into a bug
 If you answer nothing at all (Ctrl-D, or a script that runs out of input), it writes nothing —
 a half-written config would be worse than none.
 
-Prefer files to prompts? `eclipse config init` writes the fully commented starter and
-`eclipse config path` prints where it is:
+Prefer files to prompts? `eclipse config init` writes the fully commented starter **and the three
+context files** (`memory/AGENT.md`, `memory/USER.md`, `memory/MEMORY.md`) — all three are seeded on
+first install, never overwritten after that. `eclipse config path` prints where the config is:
 
 ```sh
 eclipse config init                 # starter config (0600) + .env with a dashboard token
@@ -242,11 +246,19 @@ eclipse run "Summarise the files in this directory"
 ```
 
 `config init` writes the starter file, prints `wrote <path>` and a reminder to set
-`provider.base_url` and `provider.model`, and tells you that a freshly generated
+`provider.base_url` and `provider.model`, seeds the three context files (`memory/AGENT.md`,
+`memory/USER.md` and an empty `memory/MEMORY.md` — never overwritten, so what you have written
+survives), and tells you that a freshly generated
 dashboard token was saved (as `web.auth_token`, or in `.env` — the token itself is never
 printed). It
 refuses to overwrite an existing file: `--force` replaces the file **and generates a
 new token**.
+
+The seeded files are starter text, not facts about the machine: `USER.md` says who the operator
+is, `AGENT.md` is how to work here (it is injected into the system prompt every run, along with
+`MEMORY.md` — an empty `MEMORY.md` is not injected), and `MEMORY.md` is the agent's running
+record, filled by the `memory` tool. Edit all three; `eclipse context show` prints exactly what
+goes in.
 
 A minimal working config looks like this (the URL and model are examples for a local
 server; use your own):
@@ -1313,7 +1325,9 @@ for when you want it to be somewhere permanent.
 `memory/` is where everything said *to* the model lives: `AGENT.md` (how to work in this
 project — Eclipse also reads one from the workspace and every directory up to its repository
 root), `USER.md` (who you are), and `MEMORY.md` (what the agent has decided to remember). Three
-files, three jobs; there is no separate personality file.
+files, three jobs; there is no separate personality file. Installing seeds all three — `AGENT.md`
+and `USER.md` with starter text to edit, `MEMORY.md` empty — and never overwrites a file you
+have written.
 
 **Upgrading from an older install.** Before this layout, config lived in
 `~/.config/eclipse`, state in `~/.local/state/eclipse`, and the binaries wherever `--prefix`
@@ -1739,8 +1753,9 @@ is still redacted.
 
 **Only tool results are scanned.** That is the one place a secret enters the prompt and can still
 be stopped before the model reads it. The hook surface cannot do more: `on_completion_call`
-may patch a request but cannot edit messages (`RequestPatch` has no message editing yet), and
-`on_dispatch` cannot rewrite a tool's arguments. So:
+may patch a request — extra documents and a whole-conversation replacement land after the
+system block — but does not rewrite the conversation in place, and `on_dispatch` can only
+rewrite a call as a whole (name and arguments together). So:
 
 - **your own prompt is not scanned**: a key you type yourself still goes to the model;
 - **the model's own tool arguments are not scanned**, so a model that was handed a secret some

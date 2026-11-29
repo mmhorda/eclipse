@@ -1862,6 +1862,17 @@ async fn real_main() -> Result<()> {
                 // sibling directory still writes the config.
                 if let Some(root) = path.parent() {
                     let _ = config::ensure_layout(root);
+                    // Seed the three context files too (AGENT.md, USER.md, MEMORY.md): the
+                    // layout is not finished until the agent knows who it is talking to.
+                    let memory_dir = root.join("memory");
+                    match config::seed_context_files(&memory_dir) {
+                        Ok(created) => {
+                            for p in &created {
+                                println!("{} {}", style.green("wrote"), p.display());
+                            }
+                        }
+                        Err(e) => eprintln!("could not seed the context files ({e}); the layout is otherwise untouched"),
+                    }
                 }
                 let report = config::write_starter_config(&path, *force)?;
                 println!("{} {}", style.green("wrote"), report.config.display());

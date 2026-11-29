@@ -181,9 +181,11 @@ module did — the surface is additive, which is what makes it safe to add to a 
 
 **What each point may do.** `run_start` may stop before anything is stored.
 `completion_call` may return a [`RequestPatch`] (preamble, temperature, max_tokens,
-tool_choice, an active-tools allow-list, and arbitrary provider params) or stop.
+tool_choice, an active-tools allow-list, arbitrary provider params, extra `documents` inserted
+after the system block, and a `history` replacement for the conversation) or stop.
 `model_turn_finished` may repeat the turn, retry it with a feedback message, or stop.
-`dispatch` may stop a tool before it runs. `outcome` may replace what the model will read.
+`dispatch` may stop a tool before it runs, or return a repair — the name and arguments the call
+should run with instead — and the call runs with the rewritten call. `outcome` may replace what the model will read.
 `run_settled` is notification only.
 
 **A patch is not sticky.** The event fires every turn and produces a fresh answer, so a hook
@@ -212,6 +214,12 @@ JSON — and fails the run once the count is reached, because a model stuck in a
 otherwise spins to `max_iterations` and reports "no final answer", which points at the model
 instead of at the loop.
 
+`documents` and `history` are applied by the loop before the provider is asked (the provider
+trait does not grow new fields for them): the system prompt is kept, the conversation after it
+is replaced when a hook supplies one, and the extra documents are spliced in right after the
+system block. They are this turn only — never stored — so a transcript reads as if the turn had
+no extra context.
+
 `RequestPatch` reaches the wire through `ChatProvider::chat_stream_patched`. A provider that
 cannot express a patch **refuses** it rather than dropping it: a hook that set `tool_choice` and
 a provider that ignored it would make the model look irrational for a reason nothing in the
@@ -239,8 +247,10 @@ on by default, and `order = []` is the off switch. `order = []` registers no hoo
 agent is the one M9 shipped.
 
 **`redact-secrets` is an `on_outcome` hook returning `ReplaceOutput`.** That is the only point
-that can stop a secret before the model reads it: `on_completion_call` cannot edit messages
-(`RequestPatch` has no message editing until M14) and `DispatchAction` cannot rewrite arguments.
+that can stop a secret before the model reads it: `on_completion_call` cannot edit the messages it is given
+(`RequestPatch` adds documents and replaces the conversation, but does not rewrite it in place)
+and `on_dispatch` can only rewrite a call as a whole — name and arguments together — not pick
+one out of a call and leave the rest alone.
 The corollary is a limit, not a detail: the user's prompt and the model's own tool arguments are
 never scanned. The replacement is what the runtime stores, so the transcript and SQLite hold the
 redacted text; `runtime.rs` tests read the raw database and WAL bytes to prove it.
