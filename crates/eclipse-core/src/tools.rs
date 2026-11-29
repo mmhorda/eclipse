@@ -403,6 +403,7 @@ impl ToolRegistry {
                 allowlist: cfg.shell_allowlist.clone(),
                 max_bytes: cfg.max_output_bytes,
                 kill_grace: SHELL_KILL_GRACE,
+                ask: cfg.shell_ask,
             }),
             cfg.shell,
         );
@@ -1003,6 +1004,8 @@ pub struct Shell {
     /// What the command may reach once it runs: nothing, a private PID namespace, or that plus a
     /// read-only filesystem. See [`crate::sandbox`].
     sandbox: crate::sandbox::Sandbox,
+    /// Whether a person is asked about every command or only about the dangerous ones.
+    ask: crate::config::ShellAsk,
 }
 
 pub(crate) const SHELL_KILL_GRACE: Duration = Duration::from_secs(2);
@@ -1352,6 +1355,19 @@ impl Shell {
 impl Tool for Shell {
     fn name(&self) -> &str {
         "shell"
+    }
+    /// Only work that cannot be undone asks a person anything. `ls`, `cargo test`, a commit, a
+    /// file written inside the workspace: those are the job, and a prompt for each of them trains
+    /// the answer `y` that a `rm -rf` then arrives on top of. See [`crate::risk`] for the list.
+    fn needs_approval(&self, args: &Value) -> bool {
+        if self.ask == crate::config::ShellAsk::Always {
+            return true;
+        }
+        match args["command"].as_str() {
+            Some(command) => crate::risk::danger(command).is_some(),
+            // A malformed call is the model's mistake, not a person's decision.
+            None => false,
+        }
     }
     fn description(&self) -> &str {
         "Run a command in the workspace directory and return its exit code, stdout and stderr. \
@@ -2253,6 +2269,7 @@ mod tests {
                 max_bytes: 4096,
                 kill_grace: grace,
                 sandbox: crate::sandbox::Sandbox::off(),
+                ask: crate::config::ShellAsk::Dangerous,
             }),
             Policy::Allow,
         );
@@ -2328,6 +2345,7 @@ mod tests {
                 max_bytes: 4096,
                 kill_grace: Duration::from_secs(2),
                 sandbox: crate::sandbox::Sandbox::off(),
+                ask: crate::config::ShellAsk::Dangerous,
             }),
             Policy::Allow,
         );

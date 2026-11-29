@@ -2269,8 +2269,8 @@ fn tools_list_shows_policy_provenance_and_whether_the_model_is_offered_a_tool() 
     };
     for row in [
         "read_file allow builtin yes",
-        "write_file ask builtin yes",
-        "patch ask builtin yes",
+        "write_file allow builtin yes",
+        "patch allow builtin yes",
         "execute_code ask builtin yes",
         "fetch ask builtin yes",
         "script ask builtin yes",
@@ -2585,7 +2585,9 @@ fn the_plain_prompt_still_answers_on_a_pipe() {
     let home = tempfile::tempdir().unwrap();
     let workspace = home.path().join("ws");
     std::fs::create_dir_all(&workspace).unwrap();
-    let (base, bodies, server) = serve_tool_then_reply("shell", r#"{"command":"true"}"#, "ok");
+    // `rm` is the class of command the prompt exists for; `true` would simply run.
+    let (base, bodies, server) =
+        serve_tool_then_reply("shell", r#"{"command":"rm -rf build"}"#, "ok");
     write_config(
         home.path(),
         &format!(
@@ -2608,6 +2610,36 @@ fn the_plain_prompt_still_answers_on_a_pipe() {
         !second.contains("declined"),
         "`s` is one of the two ways to say yes: {second}"
     );
+}
+
+/// The other half of the same rule, and the reason people were declining the harness: a command
+/// that cannot destroy anything must run without a question. Without this, "only dangerous
+/// commands ask" is a claim no test holds.
+#[test]
+fn an_ordinary_command_runs_without_asking_anything() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = home.path().join("work");
+    std::fs::create_dir_all(&workspace).unwrap();
+    let (base, bodies, server) = serve_tool_then_reply("shell", r#"{"command":"ls -la"}"#, "ok");
+    write_config(
+        home.path(),
+        &format!(
+            "[provider]\nbase_url = \"{base}\"\nmodel = \"m\"\n\
+             [tools]\nworkspace_root = \"{}\"\nshell = \"ask\"\n",
+            workspace.display()
+        ),
+    );
+    let out = run_with_stdin(home.path(), &["run", "go"], "\n");
+    server.join().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let shown = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        !shown.contains("[y/s/N]"),
+        "`ls` is not a decision: {shown}"
+    );
+    let _first = bodies.recv().unwrap();
+    let second = bodies.recv().unwrap();
+    assert!(!second.contains("declined"), "it ran: {second}");
 }
 
 #[test]

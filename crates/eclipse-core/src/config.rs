@@ -231,10 +231,24 @@ impl std::fmt::Display for ShellIsolate {
 pub enum Policy {
     /// Never run.
     Deny,
-    /// Run only if the front-end approver says yes.
+    /// Run only if the front-end approver says yes. What "yes" gates depends on the tool: the
+    /// shell asks only about commands that cannot be undone, and the file tools never ask, because
+    /// they refuse anything outside the workspace themselves.
     Ask,
     /// Run without asking.
     Allow,
+}
+
+/// What the shell puts to a person when its policy is [`Policy::Ask`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ShellAsk {
+    /// Only a command that can destroy something: `rm`, `sudo`, `dd`, a forced push.
+    #[default]
+    Dangerous,
+    /// Every command, as the interface did before 0.5.1. Kept for a machine where a prompt per
+    /// call is the point — a shared box, a demonstration, a first week with an agent.
+    Always,
 }
 
 /// The `.env` files read for this profile, and what they set.
@@ -620,6 +634,8 @@ pub struct ToolsConfig {
     pub delegate: Policy,
     /// Timeout for `shell` and for `script`: they are the same kind of thing, a process the
     /// agent started, and one number keeps them honest with each other.
+    /// Whether the shell asks about every command or only about the dangerous ones.
+    pub shell_ask: ShellAsk,
     pub shell_timeout_secs: u64,
     /// If non-empty, `shell` only runs these program names, without a shell.
     pub shell_allowlist: Vec<String>,
@@ -686,13 +702,17 @@ impl Default for ToolsConfig {
         Self {
             workspace_root: None,
             read_file: Policy::Allow,
-            write_file: Policy::Ask,
-            patch: Policy::Ask,
+            // The file tools confine every path to the workspace (and the scripts directory) and
+            // refuse the rest, so the refusal — not a prompt — is what keeps them honest. Asking
+            // on top of a boundary that already holds is the noise that teaches `y`.
+            write_file: Policy::Allow,
+            patch: Policy::Allow,
             shell: Policy::Ask,
             fetch: Policy::Ask,
             script: Policy::Ask,
             execute_code: Policy::Ask,
             delegate: Policy::Ask,
+            shell_ask: ShellAsk::Dangerous,
             shell_timeout_secs: 30,
             shell_allowlist: Vec::new(),
             shell_isolate: ShellIsolate::Process,

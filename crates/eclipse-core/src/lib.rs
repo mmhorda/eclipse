@@ -23,6 +23,7 @@ pub mod netguard;
 pub mod plugins;
 pub mod provider;
 pub mod redact;
+pub mod risk;
 pub mod router;
 pub mod runtime;
 pub mod sandbox;
