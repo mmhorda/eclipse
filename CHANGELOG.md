@@ -27,6 +27,21 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   effort). `ctx` follows the CLI's rule of preferring the server's own prompt count over the
   chars/4 estimate.
 
+- **The last named follow-ups are closed: the two M5.4 leftovers, `cron --schema`, and the MCP
+  switch.** `/resume` in the interface gained a filter — every printable key narrows the list by
+  case-insensitive subsequence over the title, the preview and the id, arrows move, `esc` clears
+  the query and then closes the list, and the title counts `3 of 12 stored`. In the dashboard a
+  find box searches the *transcripts* through `GET /api/search?q=`, which is `store.search` per
+  message with the session's name joined from one `list()`; a hit draws as `session · #n role ·
+  the line that matched`, the query is debounced with a newest-answer-wins sequence number, and
+  clearing the box restores the session list from a DOM clone rather than an HTML string. A cron
+  job can now demand a shape (`cron add --schema`, `schema =` in a `[[job]]`, or the tool's
+  `schema` argument): it rides in the request as `response_format`, a reply that is not JSON
+  fails the job and the tick, and the schema is resolved when the job is added so a typo is
+  refused at the terminal instead of at 07:30. And `--no-mcp` starts no server at all — no
+  process, no tools, no warnings — with `[plugins] mcp_timeout_secs` as the machine-wide ceiling
+  for `[[mcp]]` entries that state none. `j`/`k` no longer move the picker: they type.
+
 - **Install seeds the context files.** `eclipse config init` (and `eclipse setup`, which is the
   front door) now writes `memory/AGENT.md`, `memory/USER.md` and an empty `memory/MEMORY.md` on
   first install — the three files the context layer is built on, so an install whose agent knows

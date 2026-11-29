@@ -139,8 +139,14 @@ impl Server {
         spec: &Spec,
         plugin_dir: &Path,
         workspace: &Path,
+        default_timeout: Duration,
     ) -> Result<(Arc<Self>, Vec<RemoteTool>), String> {
-        let timeout = crate::plugins::clamp_timeout(spec.timeout_secs);
+        // The server's own `timeout_secs` wins; `[plugins] mcp_timeout_secs` is the machine-wide
+        // default for the ones that do not say. Both are clamped the same way.
+        let timeout = match spec.timeout_secs {
+            Some(secs) => crate::plugins::clamp_timeout(Some(secs)),
+            None => default_timeout,
+        };
         let server = Arc::new(Self {
             spec: spec.clone(),
             plugin_dir: plugin_dir.to_path_buf(),
@@ -678,6 +684,10 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    /// The default a `[[mcp]]` entry with no `timeout_secs` would get. The tests all state their
+    /// own ceiling in the spec, so this only has to be a sane number.
+    const DEFAULT_TEST_TIMEOUT: Duration = Duration::from_secs(10);
+
     /// A server that speaks just enough of the protocol, so the client can be tested without a
     /// network or a real MCP implementation. `sleep` on a call hangs it, which is what a timeout is
     /// for; two pages of tools exercise `nextCursor`.
@@ -774,8 +784,13 @@ sys.exit(3)
         }
         let dir = tempfile::tempdir().unwrap();
         let path = script(dir.path(), "fake.py", FAKE);
-        let (server, tools) = Server::start(&spec(&path, 10), dir.path(), dir.path())
-            .expect("the fake server starts");
+        let (server, tools) = Server::start(
+            &spec(&path, 10),
+            dir.path(),
+            dir.path(),
+            DEFAULT_TEST_TIMEOUT,
+        )
+        .expect("the fake server starts");
         // Both pages: stopping at the first would have hidden `fail_tool` entirely.
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
         assert_eq!(names, ["echo_text", "fail_tool"]);
@@ -805,8 +820,13 @@ sys.exit(3)
         }
         let dir = tempfile::tempdir().unwrap();
         let path = script(dir.path(), "fake.py", FAKE);
-        let (server, _tools) =
-            Server::start(&spec(&path, 1), dir.path(), dir.path()).expect("the fake server starts");
+        let (server, _tools) = Server::start(
+            &spec(&path, 1),
+            dir.path(),
+            dir.path(),
+            DEFAULT_TEST_TIMEOUT,
+        )
+        .expect("the fake server starts");
 
         let started = std::time::Instant::now();
         let err = server
@@ -835,8 +855,13 @@ sys.exit(3)
         }
         let dir = tempfile::tempdir().unwrap();
         let path = script(dir.path(), "dies.py", DIES);
-        let err = Server::start(&spec(&path, 5), dir.path(), dir.path())
-            .expect_err("a server that exits during the handshake cannot be used");
+        let err = Server::start(
+            &spec(&path, 5),
+            dir.path(),
+            dir.path(),
+            DEFAULT_TEST_TIMEOUT,
+        )
+        .expect_err("a server that exits during the handshake cannot be used");
         assert!(
             err.contains("could not open the database"),
             "the server's own complaint is the error, not a timeout: {err}"
@@ -876,8 +901,13 @@ sys.exit(3)
         }
         let dir = tempfile::tempdir().unwrap();
         let path = script(dir.path(), "fake.py", FAKE);
-        let (server, _tools) = Server::start(&spec(&path, 60), dir.path(), dir.path())
-            .expect("the fake server starts");
+        let (server, _tools) = Server::start(
+            &spec(&path, 60),
+            dir.path(),
+            dir.path(),
+            DEFAULT_TEST_TIMEOUT,
+        )
+        .expect("the fake server starts");
         let cancel = crate::cancel::Cancel::new();
         let flag = cancel.clone();
         let canceller = std::thread::spawn(move || {

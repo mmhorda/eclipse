@@ -1206,7 +1206,8 @@ impl Agent {
     ) -> Result<Self> {
         let chain = cfg.chain()?;
         let mut loaded = plugins::load(&cfg.plugins_dirs(env), &cfg.plugins.enabled)
-            .with_scripts_dir(cfg.scripts_dir(env));
+            .with_scripts_dir(cfg.scripts_dir(env))
+            .with_mcp(plugins::McpSettings::from_config(cfg));
         let mut routes = Vec::with_capacity(chain.routes.len());
         for route in &chain.routes {
             let provider = OpenAiProvider::with_profiles(

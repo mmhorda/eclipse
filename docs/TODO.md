@@ -61,7 +61,7 @@ surface (`975318d`). Details in `CHANGELOG.md`.
 | **M21** | `execute_code` + the tool bridge | **done** — a program the agent writes can call its tools through a Unix socket; `script` gets it too | M |
 | **M7** | MCP plugin kind | **done** — a stdio JSON-RPC client; a server's tools land in the registry as `plugin:mcp:<name>`, one process per server. See `## M7 state` | M |
 | **M8** | Hardening leftovers | **done** — `config check`, the `ETXTBSY` retry and cancellation reach are closed; what remains is stance, not work. See `## M8` | M–XL |
-| — | M5.4 leftovers (picker, dashboard search) | small, and the store already answers the queries | S |
+| — | M5.4 leftovers (picker, dashboard search) | **done** — the `/resume` filter and `/api/search` | S |
 
 **Loop maturity** (from [RIG-STUDY.md](RIG-STUDY.md) — the agent loop itself, not the
 product around it). Order matters: M9 is the extension point every later milestone uses.
@@ -80,11 +80,11 @@ product around it). Order matters: M9 is the extension point every later milesto
 Recommended order is the table order. **Every milestone in both tables is closed**, M22 included:
 M7 (the MCP plugin kind) and M8 (the hardening list) were the last two product-side ones, and M8's
 work items — `config check`, the `ETXTBSY` retry, cancellation reach — are done, leaving only its
-stance entries. What is *not* closed is a short tail of follow-ups, each already itemised in the
-state section that names it: the **M5.4 leftovers** (model picker in the dashboard, session search
-in it), M15's `cron --schema`, and M7's `--no-mcp` / `[plugins] mcp_timeout` knob. None of
-them is a milestone, and none blocks daily use. **M5.5** (the dashboard's numbers, which used to
-be the third name on this list) is closed — `## M5.5 state`.
+stance entries. The follow-up tail is now closed too: **M5.4's leftovers** (the `/resume` filter and
+the dashboard's session search), **M15's `cron --schema`** (a job field, an `add` flag and a
+`cronjob_manage` argument, enforced by the same check) and **M7's `--no-mcp` and `[plugins]
+mcp_timeout_secs`**. What is left is the two *Later* requests below, neither of which has a
+design. **M5.5** (the dashboard's numbers) is closed — `## M5.5 state`.
 
 M1 → M2 → M4 is the spine: config decides where the files live, M2 defines what goes into
 the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved.
@@ -761,9 +761,14 @@ search, delete and a second open all behaved.
 
 Still open, and small:
 
-- **Session picker in the TUI** — `/sessions` listing `store.list()` with fuzzy filtering,
-  entering to resume. The store answers the query already; only the pane is missing.
-- **Search in the dashboard** — the web surface can call `store.search` as-is.
+- ~~**Session picker in the TUI**~~ — **done twice over**: `/resume` shipped the list, and the
+  filter followed (every printable key narrows by case-insensitive subsequence over title,
+  preview and id; arrows move; `esc` clears then closes; the title counts `3 of 12 stored`).
+  The store answers the query, as predicted; only the filter was missing.
+- ~~**Search in the dashboard**~~ — **done**: `GET /api/search?q=` over `store.search`, rendered
+  as `session · #n role · the snippet` rows under a find box, with a debounced query, a
+  newest-answer-wins sequence number, and the session list restored from a DOM clone (no markup
+  is ever rebuilt from data).
 
 The plan below is kept for the record.
 
@@ -1007,9 +1012,12 @@ start two.
 `list_changed` notifications (a server that adds a tool at runtime needs a restart to be noticed);
 and no per-server `max_output_bytes` (the registry's cap applies, as for every tool).
 
-**Follow-up worth doing:** a `--no-mcp` / `[plugins] mcp_timeout` knob, and a startup line saying
-which servers started and how long they took — the first `npx` call can take seconds the readout
-does not explain.
+**~~Follow-up worth doing~~ — half done:** `--no-mcp` and `[plugins] mcp_timeout_secs` are in
+(the flag is a `#[serde(skip)]` field on the config, set once in `load_config`, because
+`Agent::from_config` is the door every front end uses; `McpSettings(None)` makes `mcp_tools` return
+before it spawns anything, and a test asserts the process really is not started by watching for a
+file a canary server would have touched). Still open: a startup line saying which servers started
+and how long they took — the first `npx` call can take seconds the readout does not explain.
 
 ## M8 — Hardening leftovers
 
@@ -1743,8 +1751,10 @@ the failure": the tests pin prose-twice → `Error::Unparsed` with the reply att
 **Not done, deliberately:** no JSON Schema *validation* (no dialect support, no `jsonschema` dep —
 the caller's parser is the authority); no `schemars` derive in core (a caller can derive its own
 schema in its own crate and pass the JSON); no schema on the REPL or the dashboard (a chat pane has
-no type to parse into), so `[agent] output_schema` means "the default for `eclipse run`"; no
-per-run schema on `cron` jobs yet, which is the obvious next ask now that `--schema` exists.
+no type to parse into), so `[agent] output_schema` means "the default for `eclipse run`". ~~no
+per-run schema on `cron` jobs~~ — **since done**: `cron add --schema`, `schema =` in a `[[job]]`
+block, and a `schema` argument on the `cronjob_manage` tool; a job's schema wins over
+`[agent] output_schema`, and a reply that is not JSON fails the job and the tick's exit status.
 
 **Cost:** `RunOptions` and `AgentEvent` each gained a field/variant, so every constructor and every
 event match had to say something. That is the price of a flat event enum, and it is why the schema

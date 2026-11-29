@@ -517,6 +517,7 @@ lock_wait_secs = 30           # how long to wait for another process using the s
 [plugins]
 dir = ...                     # default: <config dir>/plugins
 enabled = []                  # allowlist; nothing loads unless named here
+# mcp_timeout_secs = 30       # ceiling for [[mcp]] servers that state no timeout_secs (1–600)
 
 [web]
 host = "127.0.0.1"
@@ -1235,8 +1236,25 @@ deliver = "~/notes/brief.md"   # optional: also write the reply here
 route = "local"                # optional: pin to one route, no fallback
 workdir = "~/src"              # optional: where the job starts
 skills = ["weekly-digest"]     # optional: loaded with skill_view before the prompt
+schema = '{"type":"object","required":["headline","items"]}'   # optional: a shape
 prompt = "..."
 ```
+
+**A shape, for work something else parses.** `--schema <file|json>` (or `schema =` in the file,
+or the `schema` argument to the `cronjob_manage` tool) puts a JSON Schema into the request as
+`response_format`, and a reply that is not a JSON document fails the run:
+
+```sh
+eclipse cron add --name digest --schedule "daily 07:30" \
+    --deliver ~/notes/digest.json --schema ~/schemas/digest.json \
+    --prompt "Summarise overnight changes as one headline and a list of items"
+```
+
+It is the same check `run --schema` uses — "is this a JSON document", not field-by-field
+validation — and the schema is resolved when you *add* the job, so a mistyped path or broken JSON
+is refused at the terminal instead of at 07:30. A job's own schema wins over `[agent]
+output_schema`, and a failure is recorded as one: the run log says `failed`, `cron list` says so,
+and the tick exits non-zero, so a `deliver` file is never quietly prose where JSON was promised.
 
 What an unattended run does **not** do: it does not ask permission. Tools are approved up front
 for a job's run, the same as `-y`, because a prompt that stops to ask a question at 07:30 has
@@ -1558,8 +1576,14 @@ A session a [`delegate`](#subagents-delegate) child ran in is listed too, marked
 
 Inside the interface, `/resume` lists the recent sessions with their age, size and id;
 arrow keys move, Enter opens one, Esc cancels, and `/new` starts a fresh session without
-leaving. The transcript is rebuilt from the database, so a resumed session shows the earlier
-turns — its tool calls paired with the results they returned, not as two unrelated lines.
+leaving. Typing narrows the list: every printable key goes into a filter line under the title,
+matched as a case-insensitive subsequence over the title, the preview and the id — so `mx` finds
+`max horda`, and a word from the middle of a conversation finds the session it is in. Spaces are
+separators, the title reads `3 of 12 stored` while a query is up, and Esc clears the query first
+and closes the list on the second press. Arrows are the movement keys here; `j` and `k` type,
+because a filter you cannot type into is not a filter. The transcript is rebuilt from the
+database, so a resumed session shows the turns — its tool calls paired with the results they
+returned, not as two unrelated lines.
 
 **A session that was interrupted says so.** Stopping a run mid-tool-call (Ctrl-C, `esc`, a closed
 connection) leaves a call the model never saw answered. That call is marked
@@ -2014,6 +2038,21 @@ What to expect:
   named (`[image content from an MCP server is not shown]`) rather than silently dropped.
 - One connection, one call at a time: `[tools] concurrency` does not parallelise calls into the
   same server, because a single stdio pipe cannot answer two questions at once.
+- **The timeout a server gets when it does not state one** is `[plugins] mcp_timeout_secs`
+  (default 30, clamped to 1–600). A server's own `timeout_secs` always wins; the config key is
+  there so a machine with ten servers can state one ceiling once.
+
+Two switches for when a server misbehaves:
+
+```sh
+eclipse --no-mcp run "..."     # no server is started at all: no process, no tools, no warnings
+eclipse --no-mcp tools list    # the registry a run would have, with MCP removed
+```
+
+`--no-mcp` is a per-invocation flag, not a config key: it is what you reach for when one server
+hangs at startup, or when a run must not pay for a process it will not use. It is honoured by
+every command that builds a registry, `cron` included — a scheduled job never spawns a server the
+flag excluded.
 
 Deliberately out of scope: MCP resources, prompts, sampling, and the HTTP/SSE transport. This build
 imports *tools*; a plugin is a process, and a process is what stdio gives you.
@@ -2158,7 +2197,7 @@ row each (the command, its argument, one line of help; at most eight rows, then 
 | Command | Effect |
 |---|---|
 | `/new` | start a new session |
-| `/resume` (also `/sessions`) | open a stored session (↑↓, enter) |
+| `/resume` (also `/sessions`) | open a stored session (↑↓ move, type to filter, enter) |
 | `/model [number\|name]` | list the models this endpoint serves, or switch to one |
 | `/id` | show the current session id |
 | `/status` | tokens, cache, timings for this process |
@@ -2312,6 +2351,12 @@ redirects to `/`; a wrong token returns the form with HTTP 401. `POST /logout` c
 - The page lists your sessions, lets you open one, and starts new chats. It shows plain
   text (no markdown rendering). It cannot rename, delete or export sessions; use the
   CLI for that.
+- **Find.** The box under the session list searches the *transcripts*, not just the titles:
+  `store.search` answers per message, so a hit is a place in a session. While a query is up the
+  rows become `session · #n role · the line that matched`, Enter (or any click) opens that
+  session at the top, and the count under the box says `N hits in M sessions` — or `no match`.
+  `esc` empties the box and gives the session list back, including any session started while it
+  had text. Twenty hits by default; `?limit=` up to 100.
 - **The read-out bar.** Above the message box the page prints the numbers the CLI prints above
   its prompt, from the `stats` event of the last model call:
   `ctx 30.0K/279K · first 1.5s · wall 2.9s · ↑48 t/s · ⚡19.0K (63%)` — the prompt the server counted

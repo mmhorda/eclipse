@@ -859,6 +859,11 @@ pub struct Config {
     /// serialised: values are exactly what must not be printed.
     #[serde(skip)]
     pub dotenv: Dotenv,
+    /// `--no-mcp`: start no MCP server for this process. Not part of the file — it is a decision
+    /// about one invocation, and it exists because a server that hangs at startup must not be
+    /// able to lock someone out of their own agent.
+    #[serde(skip)]
+    pub no_mcp: bool,
 }
 
 /// `[context]`: how a request that no longer fits is shortened. The head (first turn) and
@@ -981,6 +986,9 @@ pub struct PluginsConfig {
     pub dir: Option<PathBuf>,
     /// Allowlist. A plugin that is not listed is not loaded; an empty list loads none.
     pub enabled: Vec<String>,
+    /// Default ceiling for one MCP server call, for `[[mcp]]` entries that state no
+    /// `timeout_secs` of their own. Clamped to 1–600 s like any plugin timeout.
+    pub mcp_timeout_secs: Option<u64>,
 }
 
 impl Config {

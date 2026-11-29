@@ -233,6 +233,9 @@ pub struct Plugins {
     /// The scripts directory handed to every plugin process as `ECLIPSE_SCRIPTS_DIR`; `None`
     /// leaves the variable unset.
     scripts_dir: Option<PathBuf>,
+    /// The ceiling for a `[[mcp]]` entry that states no `timeout_secs`, or `None` when MCP is off
+    /// for this process (`--no-mcp`). Off means no server is ever started, not merely hidden.
+    mcp: Option<Duration>,
     /// MCP servers already started, by `plugin/server`. `tools()` is called more than once in a
     /// process (the startup warnings ask, then the registry asks), and starting a second copy of a
     /// server would double its processes and its memory for nothing.
@@ -244,6 +247,13 @@ impl Plugins {
     /// [`load`], before [`Self::tools`] and [`Self::hooks`] copy it into what they build.
     pub fn with_scripts_dir(mut self, dir: Option<PathBuf>) -> Self {
         self.scripts_dir = dir;
+        self
+    }
+
+    /// Say how MCP servers should be started: a default ceiling, or none at all (`--no-mcp`).
+    /// Left unset, a server that states no timeout gets [`DEFAULT_TIMEOUT`].
+    pub fn with_mcp(mut self, settings: McpSettings) -> Self {
+        self.mcp = settings.0;
         self
     }
 
@@ -396,6 +406,9 @@ impl Plugins {
         out: &mut Vec<PluginTool>,
         problems: &mut Vec<String>,
     ) {
+        let Some(default_timeout) = self.mcp else {
+            return;
+        };
         for spec in &plugin.manifest.mcp {
             if spec.disabled {
                 continue;
@@ -413,9 +426,10 @@ impl Plugins {
                 cache
                     .entry(key)
                     .or_insert_with(|| {
-                        crate::mcp::Server::start(spec, &plugin.dir, workspace).map_err(|e| {
-                            format!("plugin `{}`: mcp `{}`: {e}", plugin.name, spec.name)
-                        })
+                        crate::mcp::Server::start(spec, &plugin.dir, workspace, default_timeout)
+                            .map_err(|e| {
+                                format!("plugin `{}`: mcp `{}`: {e}", plugin.name, spec.name)
+                            })
                     })
                     .clone()
             };
@@ -485,12 +499,40 @@ pub(crate) fn clamp_timeout(secs: Option<u64>) -> Duration {
         .clamp(Duration::from_secs(1), MAX_TIMEOUT)
 }
 
+/// The ceiling for an MCP server that states no `timeout_secs` of its own. `[plugins]
+/// mcp_timeout_secs` is the machine-wide answer; the plugin default (and its clamp) applies when
+/// the config says nothing.
+pub fn mcp_timeout(cfg: &crate::config::Config) -> Duration {
+    clamp_timeout(cfg.plugins.mcp_timeout_secs)
+}
+
+/// How MCP servers are started in this process, when `[[mcp]]` entries do not say. `None` —
+/// `--no-mcp` — starts none of them at all: no process, no tools, and no problem entries for
+/// servers that would have failed anyway.
+#[derive(Debug, Clone, Copy)]
+pub struct McpSettings(pub Option<Duration>);
+
+impl McpSettings {
+    pub fn from_config(cfg: &crate::config::Config) -> Self {
+        Self(if cfg.no_mcp {
+            None
+        } else {
+            Some(mcp_timeout(cfg))
+        })
+    }
+}
+
 /// Discover and load plugins from `dirs`, in order: the first plugin with a given name wins
 /// (so a profile's copy shadows the shared one). Only names in `enabled` are considered.
 /// A missing manifest, a manifest that does not parse, a name that does not match its
 /// directory, or a newer `api` becomes a problem entry, never an error.
 pub fn load(dirs: &[PathBuf], enabled: &[String]) -> Plugins {
-    let mut out = Plugins::default();
+    let mut out = Plugins {
+        // A server that says nothing gets the plugin default; a caller that wants another
+        // ceiling (or none) says so with `with_mcp`.
+        mcp: Some(DEFAULT_TIMEOUT),
+        ..Default::default()
+    };
     let mut loaded: Vec<String> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
     for dir in dirs {
@@ -1166,6 +1208,66 @@ for line in sys.stdin:
         );
         write(&dir.join("fs"), "plugin.toml", &manifest);
         dir
+    }
+
+    #[test]
+    fn mcp_off_starts_no_server_at_all() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        // A server whose only job is to leave a mark: if it is ever started, the file exists.
+        let marker = tmp.path().join("spawned");
+        let script = dir.join("loud").join("server.sh");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, format!("#!/bin/sh\ntouch {}\n", marker.display())).unwrap();
+        write(
+            &dir.join("loud"),
+            "plugin.toml",
+            &format!(
+                "name = \"loud\"\n\n[[mcp]]\nname = \"loud\"\ncommand = \"/bin/sh\"\n\
+                 args = [\"{}\"]\n",
+                script.display()
+            ),
+        );
+
+        // With MCP on, the server is started (and is useless: it says nothing back), so the
+        // plugin is reported as a problem. That is the state `--no-mcp` has to prevent.
+        let on = load(std::slice::from_ref(&dir), &["loud".into()]);
+        let (_tools, problems) = on.tools(tmp.path(), 4096, &[]);
+        assert!(
+            !problems.is_empty(),
+            "a bad server is reported when MCP is on"
+        );
+        assert!(
+            marker.exists(),
+            "when MCP is on, the server process really ran"
+        );
+
+        // With MCP off nothing runs: no process, no problems, no tools.
+        std::fs::remove_file(&marker).unwrap();
+        let off = load(&[dir], &["loud".into()]).with_mcp(McpSettings(None));
+        let (tools, problems) = off.tools(tmp.path(), 4096, &[]);
+        assert!(
+            tools.is_empty(),
+            "no tools from a server that was never asked"
+        );
+        assert!(
+            problems.is_empty(),
+            "nothing to complain about when nothing ran: {problems:?}"
+        );
+        assert!(
+            !marker.exists(),
+            "with MCP off, no server process was spawned"
+        );
+
+        // The ceiling a server with no `timeout_secs` gets: `[plugins] mcp_timeout_secs` when it
+        // says, the plugin default when it does not.
+        assert_eq!(
+            mcp_timeout(&crate::config::Config::default()),
+            DEFAULT_TIMEOUT
+        );
+        let mut cfg = crate::config::Config::default();
+        cfg.plugins.mcp_timeout_secs = Some(5);
+        assert_eq!(mcp_timeout(&cfg), Duration::from_secs(5));
     }
 
     #[test]

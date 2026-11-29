@@ -1328,6 +1328,15 @@ once to print startup warnings, once inside `Agent::from_config` — and startin
 would double its processes for nothing, so the started server and its tool list hang off an
 `Arc<Mutex<BTreeMap<..>>>` on `Plugins`, which is cloned between those calls.
 
+**Two knobs, one of them a decision about a process.** `[[mcp]] timeout_secs` says what one server
+may take; `[plugins] mcp_timeout_secs` is the machine-wide ceiling for the servers that say
+nothing, and `plugins::McpSettings::from_config` is where both are read, so the CLI, the dashboard
+and a cron tick cannot disagree. `--no-mcp` becomes `Config::no_mcp` (a `#[serde(skip)]` field, set
+once in `load_config`) and then `McpSettings(None)`: `mcp_tools` returns before the loop, so no
+process is spawned and no problem is reported for a server that was never asked. The flag has to
+be a field on the config rather than a parameter because `Agent::from_config` is the single door
+every front end uses, and `cron` builds its own agent per job.
+
 **Names collide like anything else.** The reference filesystem server offers `read_file` and
 `write_file`; registering those over the built-ins would silently replace the agent's own file
 tools. They are refused with a warning naming the tool and the fix (`prefix`, or `override = true`),
@@ -1937,6 +1946,7 @@ config does not stop startup: the agent is absent, `/healthz` reports
 | `POST /logout` | – | Revokes the login, `Max-Age=0`, 303 |
 | `GET /healthz` | **none** | `{"status","version","configured"}` |
 | `GET /api/sessions` | login | `[{id, messages, updated_ms, preview, title}]` |
+| `GET /api/search?q=…&limit=…` | login | `[{session_id, seq, at_ms, role, snippet, title, updated_ms}]` — `SessionStore::search` per *message*, titles joined from one `list()`; empty or absent `q` is `[]`; `limit` defaults 20 and clamps at 100 |
 | `GET /api/sessions/:id` | login | Message array; 400 invalid id, 404 missing |
 | `POST /api/chat` | login | SSE stream (below) |
 | `POST /api/approvals/:id` | login | `{"approved": bool}` → `{"ok":true}`; 400 non-hex/over-64-char id, 404 unknown or already answered |
