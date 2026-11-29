@@ -6,6 +6,8 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.5.4] — 2026-11-30
+
 ### A turn is not capped at ten tool calls
 
 Ten was a chat budget wearing a build budget's clothes: read, patch, test, retry is six, and a run
