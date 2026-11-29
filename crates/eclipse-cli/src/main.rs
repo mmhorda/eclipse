@@ -393,6 +393,21 @@ enum ConfigCmd {
     Path,
     /// Print the effective configuration (API key redacted)
     Show,
+    /// List every key this build reads, with its current and default value
+    Keys {
+        /// Machine-readable: one JSON object per key
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change one key, in place: `config set provider.model qwen3.8-27b`
+    Set {
+        /// `provider.model` — `config keys` lists them
+        key: String,
+        /// Read as TOML when it parses (`3`, `true`, `["a"]`), as a string otherwise
+        value: String,
+    },
+    /// Comment a key out, so the file falls back to its default
+    Unset { key: String },
     /// Report config keys that nothing in this build reads
     Check {
         /// Exit 1 when there is something to report, for a script or a CI step
@@ -1444,6 +1459,20 @@ fn setup_target(cli: &Cli) -> Result<setup::Target> {
     })
 }
 
+/// The config file's text, for a command that edits one key in place.
+///
+/// A missing file is not created here: `config set` on an install with no config would write one
+/// containing a single key, and the next run would find an empty provider. `config init` is the
+/// door, and the refusal says so.
+fn read_config_text(path: &std::path::Path) -> Result<String> {
+    std::fs::read_to_string(path).with_context(|| {
+        format!(
+            "{} does not exist yet — run `eclipse config init` first",
+            path.display()
+        )
+    })
+}
+
 fn config_target(cli: &Cli) -> Result<PathBuf> {
     match &cli.config {
         Some(p) => Ok(p.clone()),
@@ -1987,6 +2016,76 @@ async fn real_main() -> Result<()> {
                     println!("{line}");
                 }
                 print!("{}", cfg.to_toml_redacted()?);
+            }
+            ConfigCmd::Keys { json } => {
+                let cfg = load_config(&cli)?;
+                let settings = cfg.settings();
+                if *json {
+                    let rows: Vec<serde_json::Value> = settings
+                        .iter()
+                        .map(|s| {
+                            serde_json::json!({
+                                "key": s.path(),
+                                "section": s.section,
+                                // A secret's *value* never leaves this process; that it is set,
+                                // and what it is called, is not a secret.
+                                "value": if s.secret { serde_json::Value::Null } else { serde_json::json!(s.rendered()) },
+                                "default": s.default.as_ref().map(std::string::ToString::to_string),
+                                "is_default": s.is_default(),
+                                "secret": s.secret,
+                                "applies": s.applies.as_str(),
+                            })
+                        })
+                        .collect();
+                    println!("{}", serde_json::to_string_pretty(&rows)?);
+                } else {
+                    for s in settings {
+                        println!("{s}");
+                    }
+                }
+            }
+            ConfigCmd::Set { key, value } => {
+                let path = config_target(&cli)?;
+                let text = read_config_text(&path)?;
+                // TOML first, string second: `config set provider.model qwen3.8-27b` has to do
+                // what it says, and `config set web.port 9000` has to be a number.
+                let typed = eclipse_core::config::parse_value(value);
+                let edited = eclipse_core::config::set_in_text(&text, key, &typed)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                config::save_config_text(&path, &edited)?;
+                // Read back from disk rather than trusting the string just written: the proof is
+                // that a fresh load agrees, which is what the next run will do.
+                let after = load_config(&cli)?;
+                println!(
+                    "{} {} = {} in {}",
+                    style.green("set"),
+                    key,
+                    after.setting(key).map_or_else(|| "(?)".into(), |s| s.rendered()),
+                    path.display()
+                );
+                if after.setting(key).map(|s| s.applies) == Some(config::Applies::RestartProcess) {
+                    println!(
+                        "{} this key is read when the dashboard starts; restart eclipse-web to use it",
+                        style.dim("note:")
+                    );
+                }
+            }
+            ConfigCmd::Unset { key } => {
+                let path = config_target(&cli)?;
+                let text = read_config_text(&path)?;
+                let edited = eclipse_core::config::unset_in_text(&text, key)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                config::save_config_text(&path, &edited)?;
+                match load_config(&cli)?.setting(key) {
+                    Some(s) => println!(
+                        "{} {} (now {}), commented out in {}",
+                        style.green("unset"),
+                        key,
+                        s.rendered(),
+                        path.display()
+                    ),
+                    None => println!("{} {} in {}", style.green("unset"), key, path.display()),
+                }
             }
         },
         Some(Cmd::Compact { action }) => {

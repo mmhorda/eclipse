@@ -137,8 +137,10 @@ pub fn seed_context_files(memory_dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 mod check;
+mod settings;
 
 pub use check::{unknown_keys_in_file, UnknownKey};
+pub use settings::{parse_value, set_in_text, unset_in_text, Applies, Setting};
 
 /// `$ECLIPSE_CONFIG` or `<config_dir>/config.toml`.
 pub fn config_path(env: EnvFn) -> Option<PathBuf> {
@@ -1580,9 +1582,18 @@ fn redact(value: &mut toml::Value) {
 /// A key that holds a secret. `_env` keys are the *name* of a variable, not its value, so
 /// they are printed as they are — hiding `api_key_env = "MY_KEY"` would make the output
 /// less useful without making it safer.
-fn is_secret_key(key: &str) -> bool {
+pub(crate) fn is_secret_key(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
     if k.ends_with("_env") {
+        return false;
+    }
+    // A unit suffix says "a count of these", not "one of these": `window_tokens` is how big the
+    // context window is, and redacting it hid a number a person needs to set.
+    const COUNTS: &[&str] = &[
+        "_tokens", "_chars", "_secs", "_ms", "_count", "_size", "_hours", "_days", "_bytes",
+        "_iterations", "_call",
+    ];
+    if COUNTS.iter().any(|suffix| k.ends_with(suffix)) {
         return false;
     }
     k == "api_key"
@@ -1938,7 +1949,13 @@ pub fn toml_value(text: &str, section: &str, key: &str) -> Option<String> {
 /// the real one; otherwise the key is added under the section header, and the section itself
 /// is appended if it was missing.
 pub fn toml_set_string(text: &str, section: &str, key: &str, value: &str) -> String {
-    let quoted = format!("{key} = \"{}\"", escape_toml(value));
+    toml_set_value(text, section, key, &format!("\"{}\"", escape_toml(value)))
+}
+
+/// Set `[section] key = <value>` where `value` is already TOML — `9000`, `true`, `["a", "b"]`,
+/// `"text"` with its quotes. The line-editing rules are [`toml_set_string`]'s.
+pub fn toml_set_value(text: &str, section: &str, key: &str, value: &str) -> String {
+    let quoted = format!("{key} = {value}");
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     let mut in_section = false;
     let mut header_at: Option<usize> = None;
@@ -1976,6 +1993,34 @@ pub fn toml_set_string(text: &str, section: &str, key: &str, value: &str) -> Str
             lines.push(String::new());
             lines.push(format!("[{section}]"));
             lines.push(quoted);
+        }
+    }
+    join_lines(lines)
+}
+
+/// Comment `[section] key = …` out of this TOML text, so the file falls back to the default.
+///
+/// Commented, not deleted: the neighbours of that line explain the key, and a person who unsets
+/// `web.port` should still be able to see what it is called. A key that is not there at all is
+/// left alone — unsetting what is already unset is not an error.
+pub fn toml_comment_out(text: &str, section: &str, key: &str) -> String {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let mut in_section = false;
+    for line in lines.iter_mut() {
+        let trimmed = line.trim();
+        if let Some(name) = section_header(trimmed) {
+            in_section = name == section;
+            continue;
+        }
+        if !in_section || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, _)) = key_value(trimmed) {
+            if k == key {
+                let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+                *line = format!("{indent}# {trimmed}");
+                return join_lines(lines);
+            }
         }
     }
     join_lines(lines)

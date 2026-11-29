@@ -3474,6 +3474,76 @@ fn a_run_that_delegated_says_what_its_child_cost_and_the_child_session_is_listed
 }
 
 #[test]
+fn config_set_changes_one_key_and_leaves_the_rest_of_the_file_alone() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join(".eclipse/config.toml");
+    assert!(run(home.path(), &["config", "init"]).status.success());
+    let before = std::fs::read_to_string(&path).unwrap();
+
+    let out = run(
+        home.path(),
+        &["config", "set", "provider.model", "qwen3.8-27b"],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert!(after.contains("model = \"qwen3.8-27b\""), "{after}");
+    assert_eq!(
+        after.lines().count(),
+        before.lines().count(),
+        "one line changed in place: no line added, none lost"
+    );
+    assert!(
+        after.starts_with("# eclipse configuration"),
+        "the header comment survived: {after}"
+    );
+
+    // A fresh load — which is what the next run does — reads the value back.
+    let shown = stdout(&run(home.path(), &["config", "show"]));
+    assert!(shown.contains("qwen3.8-27b"), "{shown}");
+    let keys = stdout(&run(home.path(), &["config", "keys"]));
+    assert!(
+        keys.contains("provider.model = \"qwen3.8-27b\""),
+        "{keys}"
+    );
+    assert!(
+        keys.contains("provider.api_key = «redacted»"),
+        "a secret is listed, never printed: {keys}"
+    );
+
+    // A wrong type, and a key that lives elsewhere, are both refused with the file untouched.
+    for (key, value, want) in [
+        ("web.port", "nine", "an integer"),
+        ("web.model", "x", "read under [provider]"),
+        ("provider.modl", "x", "not a setting"),
+    ] {
+        let out = run(home.path(), &["config", "set", key, value]);
+        assert!(!out.status.success(), "{key} was accepted");
+        let said = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(said.contains(want), "{key}: {said}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), after, "{key} edited the file");
+    }
+
+    // The dashboard's own keys say when they take effect.
+    let out = run(home.path(), &["config", "set", "web.port", "9000"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        stdout(&out).contains("restart eclipse-web"),
+        "{}",
+        stdout(&out)
+    );
+
+    // Unsetting comments the line out and the default comes back.
+    let out = run(home.path(), &["config", "unset", "web.port"]);
+    assert!(out.status.success(), "{out:?}");
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert!(after.contains("# port = 9000"), "{after}");
+    assert!(
+        stdout(&run(home.path(), &["config", "keys"])).contains("web.port = 8787 (default)"),
+        "the default is back"
+    );
+}
+
+#[test]
 fn config_show_says_which_hooks_run_and_where_they_are_wired() {
     let home = tempfile::tempdir().unwrap();
     let shown = stdout(&run(home.path(), &["config", "show"]));
