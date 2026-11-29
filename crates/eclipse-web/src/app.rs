@@ -291,6 +291,11 @@ pub struct AppState {
     /// or the browser holds a cookie the server has already forgotten.
     login_ttl: Duration,
     logins: Logins,
+    /// The config file this process was started with, and the profile overlay in force. The
+    /// settings endpoints read and write that file rather than a copy in memory: what the next
+    /// run loads is the file, so what a page shows has to be the file too.
+    pub config_path: Option<std::path::PathBuf>,
+    pub profile: Option<String>,
 }
 
 impl AppState {
@@ -314,7 +319,34 @@ impl AppState {
             auth_token,
             login_ttl,
             logins: Logins::new(login_ttl),
+            config_path: None,
+            profile: None,
         }
+    }
+
+    /// Where this process reads its config from, for the settings page.
+    pub fn with_config_path(
+        mut self,
+        path: Option<std::path::PathBuf>,
+        profile: Option<String>,
+    ) -> Self {
+        self.config_path = path;
+        self.profile = profile;
+        self
+    }
+
+    /// The config as the file says *now*.
+    fn reload_config(&self) -> Result<eclipse_core::config::Config, String> {
+        let path = self
+            .config_path
+            .as_ref()
+            .ok_or_else(|| "this dashboard was started without a config file".to_string())?;
+        eclipse_core::config::Config::load_with_profile(
+            Some(path),
+            self.profile.as_deref(),
+            &eclipse_core::config::process_env,
+        )
+        .map_err(|e| e.to_string())
     }
 
     /// What the next turn will be asked for. A model chosen in the picker wins over the one the
@@ -366,6 +398,7 @@ pub fn router(state: Shared) -> Router {
         .route("/api/sessions/:id/pin", post(pin_session))
         .route("/api/sessions/:id/delete", post(delete_session))
         .route("/api/search", get(search_sessions))
+        .route("/api/settings", get(list_settings).post(write_setting))
         .route("/api/models", get(list_models))
         .route("/api/model", post(choose_model))
         .route("/api/chat", post(chat))
@@ -839,6 +872,85 @@ where
     D: serde::Deserializer<'de>,
 {
     Option::<String>::deserialize(d).map(Some)
+}
+
+/// `GET /api/settings` — every key this build reads, its value, and whether it is the default.
+///
+/// Read from the file on each request, not from a copy taken at startup: the point of the page is
+/// to change the file, and a page that shows yesterday's answer to that is worse than none.
+async fn list_settings(State(st): State<Shared>) -> Response {
+    match st.reload_config() {
+        Ok(cfg) => Json(json!({
+            "profile": cfg.profile_name(),
+            "settings": cfg.settings().iter().map(setting_json).collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+/// A setting as the page may see it: a secret's value is never in the answer, only whether it is
+/// set. Everything else is the TOML rendering a person would type.
+fn setting_json(s: &eclipse_core::config::Setting) -> serde_json::Value {
+    json!({
+        "key": s.path(),
+        "section": s.section,
+        "value": if s.secret { serde_json::Value::Null } else { json!(s.rendered()) },
+        "default": s.default.as_ref().map(std::string::ToString::to_string),
+        "is_default": s.is_default(),
+        "secret": s.secret,
+        "set": s.value.is_some(),
+        "applies": s.applies.as_str(),
+    })
+}
+
+#[derive(Deserialize)]
+struct SettingWrite {
+    key: String,
+    /// What the person typed. Read as TOML when it parses and as a string when it does not, the
+    /// same rule `config set` follows, so the two cannot disagree about `9000` or `gemma-4-12b`.
+    value: String,
+}
+
+/// `POST /api/settings` `{"key": "provider.model", "value": "qwen"}` — one key, proved before it
+/// is written, then read back from disk to answer with what the file now says.
+async fn write_setting(State(st): State<Shared>, Json(body): Json<SettingWrite>) -> Response {
+    let Some(path) = st.config_path.clone() else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "this dashboard was started without a config file",
+        )
+        .into_response();
+    };
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("{}: {e}", path.display()),
+            )
+            .into_response()
+        }
+    };
+    let typed = eclipse_core::config::parse_value(&body.value);
+    let edited = match eclipse_core::config::set_in_text(&text, &body.key, &typed) {
+        Ok(edited) => edited,
+        Err(why) => return error(StatusCode::BAD_REQUEST, why).into_response(),
+    };
+    if let Err(e) = eclipse_core::config::save_config_text(&path, &edited) {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+    }
+    match st.reload_config() {
+        Ok(cfg) => match cfg.setting(&body.key) {
+            Some(setting) => Json(setting_json(&setting)).into_response(),
+            None => error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("`{}` is not in the file it was just written to", body.key),
+            )
+            .into_response(),
+        },
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
 }
 
 /// `POST /api/model` `{"model": "name"}` picks the model for the next turn, `{"model": null}`
@@ -1472,6 +1584,15 @@ mod tests {
     }
 
     fn state(dir: &std::path::Path, configured: bool) -> Shared {
+        state_with(dir, configured, None)
+    }
+
+    /// The same router state, with a config file the settings endpoints can read and write.
+    fn state_with(
+        dir: &std::path::Path,
+        configured: bool,
+        config: Option<std::path::PathBuf>,
+    ) -> Shared {
         let store = SessionStore::new(dir.join("sessions"));
         let agent = configured.then(|| {
             Arc::new(Agent::new(
@@ -1482,12 +1603,15 @@ mod tests {
                 3,
             ))
         });
-        Arc::new(authed(
-            agent,
-            store,
-            "test-<model>",
-            (!configured).then(|| "provider.base_url is not set".into()),
-        ))
+        Arc::new(
+            authed(
+                agent,
+                store,
+                "test-<model>",
+                (!configured).then(|| "provider.base_url is not set".into()),
+            )
+            .with_config_path(config, None),
+        )
     }
 
     /// The response body as text: the refusals are read by a person, so what they say is tested.
@@ -1580,6 +1704,159 @@ mod tests {
         assert!(at("null", Some(&other_csrf), &id).is_some());
     }
 
+    /// A signed-in cookie jar and the page's CSRF token, for a router built on `dir`.
+    async fn sign_in(app: &axum::Router) -> (String, String) {
+        let r = app
+            .clone()
+            .oneshot(
+                HttpRequest::post("/login")
+                    .header("host", "127.0.0.1:8787")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("token={TOKEN}")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::SEE_OTHER, "signed in");
+        let cookie = r
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("a session cookie")
+            .to_string();
+        let jar = cookie.split(';').next().unwrap().to_string();
+        let page = body_text(
+            app.clone()
+                .oneshot(
+                    HttpRequest::get("/")
+                        .header("host", "127.0.0.1:8787")
+                        .header("cookie", &jar)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let csrf = csrf_of(&page);
+        (jar, csrf)
+    }
+
+    #[tokio::test]
+    async fn the_settings_endpoints_read_the_file_write_it_and_never_show_a_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"seed\"\n",
+        )
+        .unwrap();
+        let app = router(state_with(dir.path(), true, Some(config_path.clone())));
+        let (jar, csrf) = sign_in(&app).await;
+
+        // GET: the catalogue `/settings` prints and `config keys` lists.
+        let body = body_text(
+            app.clone()
+                .oneshot(
+                    HttpRequest::get("/api/settings")
+                        .header("host", "127.0.0.1:8787")
+                        .header("cookie", &jar)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("json");
+        let keys: Vec<&str> = parsed["settings"]
+            .as_array()
+            .expect("a settings array")
+            .iter()
+            .filter_map(|s| s["key"].as_str())
+            .collect();
+        assert!(keys.contains(&"provider.model"), "{keys:?}");
+
+        // POST: one key, typed the way a person types it — the same parse `config set` uses.
+        let written = body_text(
+            app.clone()
+                .oneshot(
+                    HttpRequest::post("/api/settings")
+                        .header("host", "127.0.0.1:8787")
+                        .header("cookie", &jar)
+                        .header("x-eclipse-csrf", &csrf)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"key":"provider.model","value":"qwen3-coder"}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let parsed: serde_json::Value = serde_json::from_str(&written).expect("json");
+        assert_eq!(parsed["key"], "provider.model");
+        assert_eq!(parsed["value"], "\"qwen3-coder\"");
+        assert_eq!(parsed["is_default"], false);
+        // The file, not a copy in memory: this is what the next run loads.
+        let on_disk = std::fs::read_to_string(&config_path).unwrap();
+        assert!(on_disk.contains("qwen3-coder"), "{on_disk}");
+    }
+
+    #[tokio::test]
+    async fn a_key_nothing_reads_is_refused_rather_than_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[provider]\nmodel = \"seed\"\n").unwrap();
+        let app = router(state_with(dir.path(), true, Some(path.clone())));
+        let (jar, csrf) = sign_in(&app).await;
+        let r = app
+            .clone()
+            .oneshot(
+                HttpRequest::post("/api/settings")
+                    .header("host", "127.0.0.1:8787")
+                    .header("cookie", &jar)
+                    .header("x-eclipse-csrf", &csrf)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"key":"nope.nope","value":"1"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(!on_disk.contains("nope"), "{on_disk}");
+    }
+
+    #[tokio::test]
+    async fn a_secret_setting_is_listed_without_its_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[provider]\napi_key = \"sk-live-0123456789abcdef\"\n",
+        )
+        .unwrap();
+        let app = router(state_with(dir.path(), true, Some(path)));
+        let (jar, _csrf) = sign_in(&app).await;
+        let page = body_text(
+            app.clone()
+                .oneshot(
+                    HttpRequest::get("/api/settings")
+                        .header("host", "127.0.0.1:8787")
+                        .header("cookie", &jar)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(!page.contains("sk-live"), "the key leaked: {page}");
+        assert!(page.contains("\"secret\":true"), "{page}");
+        assert!(page.contains("\"set\":true"), "{page}");
+    }
     #[tokio::test]
     async fn a_browser_that_reports_no_origin_can_sign_in_and_then_act() {
         let dir = tempfile::tempdir().unwrap();
@@ -1705,8 +1982,8 @@ mod tests {
         // chat, cancel, sign-out, and the session writes (rename, pin, delete).
         assert_eq!(
             page.matches("await post(").count(),
-            6,
-            "model, approval, chat, cancel, logout and the session writes"
+            7,
+            "model, settings, approval, chat, cancel, logout and the session writes"
         );
         assert!(page.contains("'X-Eclipse-CSRF': CSRF"), "{page:.0}");
         assert!(page.contains("id=\"logout\""), "sign-out is a fetch too");
@@ -2979,6 +3256,15 @@ mod tests {
         // A model name is endpoint- and config-written text; rows are built as text, never markup.
         assert!(INDEX_HTML.contains("b.textContent = text"));
         assert!(!INDEX_HTML.contains("innerHTML"));
+        // The settings panel goes through the same rules: `/api/settings` both ways, rows as text.
+        assert!(
+            INDEX_HTML.contains("/api/settings"),
+            "the catalogue is asked for"
+        );
+        assert!(
+            INDEX_HTML.contains("b.textContent = row.key"),
+            "a value is text, not markup"
+        );
     }
 
     #[tokio::test]

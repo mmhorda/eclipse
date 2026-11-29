@@ -341,7 +341,16 @@ mod tests {
         let shown: Vec<String> = answers("/").into_iter().map(|(d, _)| d).collect();
         assert_eq!(
             shown,
-            ["/new", "/id", "/status", "/compress", "/help", "/exit"]
+            [
+                "/new",
+                "/id",
+                "/settings",
+                "/set",
+                "/status",
+                "/compress",
+                "/help",
+                "/exit"
+            ]
         );
         assert!(answers("/cl").is_empty());
         assert!(answers("/mo").is_empty());

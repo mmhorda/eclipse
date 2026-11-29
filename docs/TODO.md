@@ -6,12 +6,12 @@ milestone below carries the design decisions already made so they are not re-lit
 
 - **Name:** Eclipse (repo, binaries, config/state directories, `ECLIPSE_*` env vars).
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
-- **Status:** 0.4.1, alpha, **public**. M1–M23 and M26 are done: the core loop, the CLI, the full-screen
+- **Status:** 0.5.0, alpha, **public**. M1–M24 and M26 are done: the core loop, the CLI, the full-screen
   TUI, the loopback dashboard, sessions in SQLite with search, streaming, cancellation,
   approvals (in and out of process), plugins (command and MCP), profiles, skills, scripts,
   `execute_code`, deferred tools, compaction, provider routes and fallback, structured output,
-  scheduled prompts and upgrades on both channels (a checkout, or a release tarball). **1 102
-  tests** at 0.4.1, `fmt` + `clippy -D warnings` clean, CI green on every push. **No open
+  scheduled prompts and upgrades on both channels (a checkout, or a release tarball). **1 151
+  tests** at 0.5.0, `fmt` + `clippy -D warnings` clean, CI green on every push. **No open
   issue:** M8 was the last one and closed with 0.4.1.
 - **Repo:** https://github.com/mmhorda/eclipse (Apache-2.0), **public since 2026-11-28**, with
   `v0.1.0`, `v0.2.0`, `v0.3.0`, `v0.3.1`, `v0.4.0` and `v0.4.1` tagged and released as x86_64
@@ -114,7 +114,7 @@ session-recall and self-knowledge requests; none of those has a design yet.
 M1 → M2 → M4 is the spine: config decides where the files live, M2 defines what goes into
 the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved.
 
-## Now — M24 and M25, in that order
+## Now — M25, then the release
 
 **State:** every milestone through **M23** is done. M23 landed after 0.4.1 and is unreleased; the
 plan for the three was agreed with Max on 2026-11-29, in the order he set: the two small
@@ -2468,6 +2468,59 @@ What it needs:
   `doctor`, disabled by `doctor --fix`, and the following run starts without it and names it; and
   `doctor` on a healthy install prints one line and exits 0. Size **L**.
 
+### M24 state — what landed
+
+**Done, on `feat/m24-settings-and-doctor`, five commits.**
+
+- **24a — one catalogue, and `config set`.** `Config::settings()` derives the list of keys, their
+  values, their defaults and whether a key holds a secret from the config itself, so `config keys`,
+  `config set key value`, `config unset key`, `/settings`, `/set`, the dashboard's `/api/settings`
+  and `doctor` all read one list. A write is **proved before it lands**: the edited text is parsed
+  again and refused if the loader would reject it, and the key is refused by name with a
+  did-you-mean list when nothing reads it. Comments in the file survive, because the write edits text
+  rather than re-serialising the document. `unset` comments the line out, so the default comes back
+  and the value is still there to read.
+- **24a, the bug it found:** `is_secret_key` matched any key containing `token`, so
+  `context.window_tokens` — a count — was redacted. A secret is a credential, not a word.
+- **24b — `eclipse doctor`.** Probes: config loads, provider answers (`--offline` skips it), layout,
+  permissions, the session database and full-text search, stale locks, plugins, skills, and whether
+  the shell isolation the config asks for is available on this machine. Every finding carries the
+  command that fixes it; `--fix` applies the repairs that need no judgement (create a directory,
+  restore `0600`, clear a lock whose holder is gone, disable a plugin whose directory is missing) and
+  then re-reads, so the summary describes the state it leaves. `--strict` exits 1 on warnings,
+  `--json` is one object, `--enable NAME` puts a plugin back. A config that does not load is the first
+  finding rather than a refusal to run — a doctor that will not diagnose the thing it exists for is
+  useless. A broken *skill* is named and left alone: there is no `[skills] disabled` list, and
+  inventing one would be a key with one reader. `session::stale_locks` is the counterpart of
+  `held_locks`: a lock file whose flock is free is one whose holder died.
+- **24c — two terminal bugs, one class.** `ratatui::init()` does not enable mouse capture or
+  bracketed paste, and both omissions were visible bugs. Without capture the wheel arrives as an
+  arrow key, and ↑/↓ walk the prompt history — so the wheel scrolled the command line instead of the
+  transcript. Without bracketed paste every newline in a paste arrives as `Enter`, and `Enter`
+  submits — so pasting a prompt with a blank line in it produced a dozen "a run is in flight"
+  refusals. Both modes are on now, unset before `restore()`; the wheel scrolls three lines a notch
+  and stops following the tail; a short single-line paste goes into the line and anything longer or
+  multi-line becomes `[Pasted #1: 4 line(s), 96 chars]`, kept aside, put back on submit, and deleted
+  whole by backspace.
+- **24d — `/settings` and `/set` in both interfaces.** One module (`settings_cli`) so the full-screen
+  interface and the plain REPL answer with the same words. A secret shows as `(set)`/`(not set)`.
+- **24e — the dashboard.** `GET`/`POST /api/settings` behind the login and CSRF guard, reading and
+  writing the file on every request (the file is what the next run loads), with a panel that filters
+  and edits one key at a time; rows are built as text, never as markup, and a secret's value is
+  `null` in the answer.
+
+**Not done, on purpose:** a broken plugin is disabled by `doctor --fix`, but a *malformed state file*
+is not rewritten from a backup, and there is no `--repair-json`-style recovery — the finding says the
+transcripts are still on disk and stops. Restart notices are per-key text (`setting.applies`), not a
+prompt.
+
+**Done when (from the plan), checked:** every key in the sample config is readable from `/settings`,
+`config keys` and `/api/settings` (63 keys), and writable from all three; a value the loader would
+reject cannot be saved (the write re-parses before it lands); a deliberately broken plugin is found,
+disabled by `--fix`, and the next run starts without it; `doctor --offline` on a healthy install is
+quiet and exits 0.
+
+
 ## M25 — The gateway: one process that stays up
 
 **Decided (19 below): one process, one systemd user unit, `eclipse-gateway.service`, and the same pid
@@ -2704,7 +2757,7 @@ is a request rather than a plan: kept so it is not lost in a chat log.
 ```sh
 cd ~/src/eclipse
 git pull                              # repo: github.com/mmhorda/eclipse
-CARGO_NET_OFFLINE=1 ./verify.sh      # 1 102 tests, fmt + clippy, must be green
+CARGO_NET_OFFLINE=1 ./verify.sh      # 1 151 tests, fmt + clippy, must be green
 ./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why
 ```
 

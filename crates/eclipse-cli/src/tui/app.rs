@@ -207,7 +207,26 @@ pub struct App {
     pub ticks: u64,
     /// Set when the last run failed, so the composer keeps the text that failed.
     pub last_error: Option<String>,
+    /// The config file this interface was started with. `/settings` lists it, `/set` writes it.
+    /// A field rather than an argument because `act` is called from tests all over the tree and
+    /// threading a path through every one of them would be churn for one command.
+    pub config_path: Option<std::path::PathBuf>,
+    /// Pastes that were too big, or too multi-line, to sit in a one-line composer. The line shows
+    /// a chip and this keeps the text, which goes back in on submit.
+    pub pastes: Vec<Paste>,
 }
+
+/// A paste held aside. `chip` is what the composer shows, and is what the line is searched for
+/// when the text is put back — so a chip someone deleted stays deleted instead of coming back.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Paste {
+    pub chip: String,
+    pub text: String,
+}
+
+/// A paste up to this many characters on one line goes straight into the composer: a path, a
+/// model name, a sentence quoted from a page. Longer, or with a newline in it, becomes a chip.
+pub const PASTE_INLINE_LIMIT: usize = 160;
 
 /// What the opening pane says. Every field is something the agent actually knows — a banner
 /// that lists skills nobody wrote is a lie on the first screen, so an empty `skills` draws
@@ -608,6 +627,8 @@ impl App {
             quit: false,
             ticks: 0,
             last_error: None,
+            config_path: None,
+            pastes: Vec::new(),
         }
     }
 
@@ -994,6 +1015,52 @@ impl App {
         self.history.reset();
     }
 
+    /// Take a paste from the terminal.
+    ///
+    /// Short single-line text goes into the line, because that is what a person pasting a path or
+    /// a word means. Anything else becomes a numbered chip and is kept for `expand_pastes`: a
+    /// composer is one line, so prose pasted into it would either be unreadable or — before
+    /// bracketed paste was enabled — a submission per newline.
+    pub fn take_paste(&mut self, text: &str) {
+        // Terminals disagree about `\r`; a paste is text, so flatten it here rather than making
+        // every reader below think about it.
+        let text = text.replace("\r\n", "\n").replace('\r', "\n");
+        let lines = text.lines().count().max(1);
+        if lines == 1 && text.chars().count() <= PASTE_INLINE_LIMIT {
+            self.insert_str(&text);
+            return;
+        }
+        let chip = format!(
+            "[Pasted #{}: {lines} line(s), {} chars]",
+            self.pastes.len() + 1,
+            text.chars().count()
+        );
+        self.insert_str(&chip);
+        self.pastes.push(Paste { chip, text });
+    }
+
+    /// The line with its chips put back. A chip that is no longer in the line (deleted, or
+    /// backspaced away as a unit) is not resurrected: the text was dropped with it.
+    pub fn expand_pastes(&self, line: &str) -> String {
+        let mut out = line.to_string();
+        for paste in &self.pastes {
+            if out.contains(&paste.chip) {
+                out = out.replacen(&paste.chip, &paste.text, 1);
+            }
+        }
+        out
+    }
+
+    /// The chip that ends exactly at the cursor, if any. `backspace` deletes it whole: a chip is
+    /// one thing a person put there, and deleting it a character at a time was how you ended up
+    /// with `[Pasted #1: 1,9` and a paste you could no longer see.
+    fn chip_before_cursor(&self) -> Option<usize> {
+        let at = self.byte_at(self.cursor);
+        self.pastes
+            .iter()
+            .position(|p| self.input[..at].ends_with(&p.chip))
+    }
+
     pub fn insert_str(&mut self, s: &str) {
         let at = self.byte_at(self.cursor);
         self.input.insert_str(at, s);
@@ -1084,6 +1151,15 @@ impl App {
 
     pub fn backspace(&mut self) {
         if self.cursor == 0 {
+            return;
+        }
+        if let Some(idx) = self.chip_before_cursor() {
+            let chip = self.pastes.remove(idx).chip;
+            let at = self.byte_at(self.cursor);
+            let start = at - chip.len();
+            self.input.replace_range(start..at, "");
+            self.cursor -= chip.chars().count();
+            self.history.reset();
             return;
         }
         let end = self.byte_at(self.cursor);

@@ -1546,6 +1546,74 @@ argument.
   being cheap — the candidates need the endpoint or the store, which the key handler may not
   call — and `complete` returning `None` after the command word is the deliberate edge.
 
+## One catalogue of settings, and one writer
+
+`Config::settings()` walks the loaded config and returns a `Setting` per key: the dotted path, the
+section, the value in TOML, the default it would fall back to, whether it holds a secret, and when it
+applies (now, the next run, the next process). It is a projection of the config, not a second table —
+which is what makes `config check`, `config set`, `/settings`, `/set`, `POST /api/settings` and
+`doctor` incapable of disagreeing about what exists.
+
+Two rules hold the writer:
+
+- **Read the text, edit the text, prove the result.** `config::set_in_text` edits the document
+  (creating the section or the key if needed) and re-parses the result; `save_config_text` writes it
+  atomically. A value the loader would reject never reaches the disk, and comments survive because
+  nothing is re-serialised. `unset_in_text` comments the line out instead of deleting it.
+- **A name is proved too.** A key that no reader in this build names is refused with the closest
+  names that are read, so a typo is a message rather than a key that sits in the file doing nothing.
+
+`is_secret_key` decides what is redacted in `config show` and null in `POST /api/settings`. It matches
+credentials — `_key`, `_token`, `_secret`, `_password` and friends — and *not* a count that happens to
+contain the word: `context.window_tokens` is a number, and hiding it taught nobody anything.
+
+## `doctor`: probes, findings, and the repairs that are safe
+
+`eclipse_core::doctor::check` returns `Vec<Finding>`, each with a level (`ok`, `note`, `warn`,
+`problem`), an area, a sentence, the command that fixes it, and optionally a `Repair` the tool may
+apply unasked:
+
+| Repair | Applied when |
+| --- | --- |
+| `MakeDir` | a state, session or memory directory an install is supposed to have is missing |
+| `Chmod(_, 0o600)` | a file holding a secret or the session database is readable by others |
+| `ClearLock` | a `<session>.lock` whose `flock` is free: its holder died and the kernel released it |
+| `DisablePlugin(name)` | `[plugins] enabled` names a plugin whose directory is not on disk |
+
+Everything else is a human decision and is only described. The probes are the agent's own code paths
+— `plugins::load`, `skills::discover`, `SessionStore::open`, `Sandbox::status` — because a doctor with
+a second opinion about what loads reports green while the run fails.
+
+`--fix` applies, prints what it did, and then **re-reads the config** before printing the summary: a
+report of the state that motivated a repair is a report of a state that no longer exists. `check`
+takes an `EnvFn` and a config, never the process environment directly, so a test can point it at a
+temporary `HOME`.
+
+Two absences are deliberate. A config that does not parse is a finding, not a repair target. And
+there is no `[skills] disabled` list to repair a broken skill into — adding one for the doctor's
+benefit would be a config key with a single reader.
+
+## The interface: the two terminal modes it needs
+
+`ratatui::init()` puts the terminal in raw mode and the alternate screen. It does **not** enable
+mouse capture or bracketed paste, and both omissions are user-visible bugs rather than refinements:
+
+- **Without mouse capture**, a terminal translates a wheel notch into an arrow key, and ↑/↓ walk the
+  prompt history here — so the wheel scrolled the composer's history instead of the transcript.
+  `EnableMouseCapture` makes the wheel a `Mouse` event; `wheel()` maps it to `scroll_up(3)` /
+  `scroll_down(3)`, the same step `⇧↑`/`⇧↓` take, and either stops `follow`. The cost is text
+  selection, which needs shift held; the hint line says so.
+- **Without bracketed paste**, every newline inside a paste arrives as `Enter`, and `Enter` submits —
+  a paste with a blank line in it becomes a queue of submitted prompts, each refused while a run is
+  in flight. `EnableBracketedPaste` delivers `Event::Paste(text)` once.
+
+`App::take_paste` decides: one line and under `PASTE_INLINE_LIMIT` characters goes into the composer,
+anything else becomes a numbered chip (`[Pasted #1: 4 line(s), 96 chars]`) with the text held in
+`App::pastes`. `expand_pastes` substitutes the chips back on submit, so the model receives what was
+pasted, and `backspace` deletes a chip whole — a paste is one thing a person put there. Both modes are
+disabled in `Terminal::drop` before `ratatui::restore()`, or the shell prompt after the interface
+would paste escape sequences.
+
 ## The interface (`tui/`)
 
 Two interfaces over one agent. `tui/` is the full-screen one, used when stdin and stdout are

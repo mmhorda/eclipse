@@ -1,0 +1,574 @@
+//! The settings catalogue, and the one setter all three surfaces use.
+//!
+//! M24 exists because every setting was a file edit: `config` could write a starter file, show
+//! the result and check the keys nothing reads, but it could not change *one key*, so the answer
+//! to "how do I change this" was a document. This module is the missing half.
+//!
+//! # Where the list of keys comes from
+//!
+//! Not from a list written by hand. `Config::default()` serialised to TOML *is* the schema: every
+//! table and key a struct holds, with the value a build uses when the file says nothing. The
+//! loaded config serialised the same way is the effective value. So the catalogue is derived, and
+//! a field added later is settable the moment it exists — the same rule [`crate::config::check`]
+//! already follows for unknown keys, which is why the setter and the checker cannot disagree
+//! about what a key is called.
+//!
+//! Two shapes are deliberately **not** in the catalogue: a nested table (`provider.route` is a
+//! list of routes, `[hooks.<name>]` belongs to its hook) and an array of tables. They are
+//! structures, not values; a settings page that offers to "set" one has misunderstood it.
+//!
+//! # The one hand-written list, and why it is a test
+//!
+//! A field of type `Option<T>` that is `None` by default is *absent* from the serialised config,
+//! so the derivation cannot see it — and `provider.api_key` is exactly that. [`ABSENT_BY_DEFAULT`]
+//! declares those keys and their types, and
+//! `every_key_that_is_absent_by_default_is_real_and_settable` proves each one by setting it,
+//! parsing the result and reading the value back: an entry for a field that does not exist would
+//! be refused by the setter's own round-trip check.
+//!
+//! # Why the setter edits text instead of re-serialising
+//!
+//! Re-serialising would be simpler and would delete every comment the user wrote. `toml_set_value`
+//! replaces one line — or turns a commented `# key = …` into the real thing, or inserts the key
+//! under its section header — so ordering, comments and unrelated lines survive exactly. What is
+//! written is then **proved**: the edited text is parsed as a [`Config`] and the key is read back
+//! to equal what was asked for. A setter that can leave an unloadable config behind is worse than
+//! no setter.
+
+use super::{is_secret_key, Config};
+use std::fmt;
+
+/// When a changed key takes effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Applies {
+    /// The next run reads it. Every key the agent is built from: the provider, the tools, the
+    /// context files, the hooks.
+    NextRun,
+    /// The process that is serving reads it once, at startup: `[web]`, which is the address, the
+    /// token and the session lifetime of an `eclipse-web` that is already running.
+    RestartProcess,
+}
+
+impl Applies {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Applies::NextRun => "next run",
+            Applies::RestartProcess => "restart the dashboard",
+        }
+    }
+}
+
+/// The type a key holds, used both to validate what was typed and to say what went wrong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Str,
+    Integer,
+    Float,
+    Bool,
+    List,
+    Datetime,
+}
+
+impl Kind {
+    fn of(value: &toml::Value) -> Kind {
+        match value {
+            toml::Value::String(_) => Kind::Str,
+            toml::Value::Integer(_) => Kind::Integer,
+            toml::Value::Float(_) => Kind::Float,
+            toml::Value::Boolean(_) => Kind::Bool,
+            toml::Value::Array(_) => Kind::List,
+            toml::Value::Datetime(_) => Kind::Datetime,
+            // A table is not a setting; the catalogue skips them, so this is unreachable in
+            // practice and named anyway rather than guessed at.
+            toml::Value::Table(_) => Kind::List,
+        }
+    }
+}
+
+impl fmt::Display for Kind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Kind::Str => "a string",
+            Kind::Integer => "an integer",
+            Kind::Float => "a number",
+            Kind::Bool => "true or false",
+            Kind::List => "a list",
+            Kind::Datetime => "a date",
+        })
+    }
+}
+
+/// One key a person can read and write: `[section] key`, its default and its current value.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Setting {
+    pub section: String,
+    pub key: String,
+    /// What this build uses when the file does not set it. `None` for a key that is simply absent
+    /// until somebody sets it (`provider.api_key`), which is not the same as an empty string.
+    pub default: Option<toml::Value>,
+    /// What the loaded config holds now. `None` when the key is unset.
+    pub value: Option<toml::Value>,
+    pub kind: Kind,
+    /// A secret: never printed, never rendered to a page, only set.
+    pub secret: bool,
+    pub applies: Applies,
+}
+
+impl Setting {
+    /// `provider.model` — the spelling `config set` takes and the surfaces show.
+    pub fn path(&self) -> String {
+        format!("{}.{}", self.section, self.key)
+    }
+
+    /// Whether the loaded value is the default, so a surface can say "not set here".
+    pub fn is_default(&self) -> bool {
+        self.value == self.default
+    }
+
+    /// The value as a person should see it: the TOML rendering, a redaction for a secret, or
+    /// `(not set)` for a key the file leaves alone.
+    pub fn rendered(&self) -> String {
+        if self.secret {
+            return "«redacted»".to_string();
+        }
+        match &self.value {
+            Some(value) => render(value),
+            None => "(not set)".to_string(),
+        }
+    }
+}
+
+impl fmt::Display for Setting {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} = {}", self.path(), self.rendered())?;
+        if self.is_default() {
+            write!(f, " (default)")?;
+        }
+        if self.applies == Applies::RestartProcess {
+            write!(f, " [{}]", self.applies.as_str())?;
+        }
+        Ok(())
+    }
+}
+
+/// Keys that exist, are read, and serialise to nothing when unset: `(table, key, type)`.
+///
+/// A field of type `Option<T>` that is `None` by default has no TOML representation, so the
+/// derived catalogue cannot see it. This list is the exception, and the test below is what keeps
+/// it honest.
+const ABSENT_BY_DEFAULT: &[(&str, &str, Kind)] = &[
+    ("provider", "api_key", Kind::Str),
+    ("provider", "api_key_env", Kind::Str),
+    ("provider", "aux", Kind::Str),
+    ("provider", "delegate", Kind::Str),
+    ("provider", "fallback", Kind::List),
+];
+
+/// A TOML value as one line: strings quoted and escaped, everything else as TOML writes it.
+fn render(value: &toml::Value) -> String {
+    match value {
+        toml::Value::String(s) => toml::Value::String(s.clone()).to_string(),
+        other => other.to_string(),
+    }
+}
+
+impl Config {
+    /// Every scalar key this build knows, defaults and current values included, sorted by path.
+    ///
+    /// Nested tables and arrays of tables are skipped: they are structures, not settings (see the
+    /// module doc). Arrays of scalars are settings and are included.
+    pub fn settings(&self) -> Vec<Setting> {
+        let Ok(defaults) = toml::Value::try_from(Config::default()) else {
+            return Vec::new();
+        };
+        let Ok(current) = toml::Value::try_from(self) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for (section, table) in defaults.as_table().into_iter().flatten() {
+            let loaded = current.get(section).and_then(toml::Value::as_table);
+            for (key, default) in table.as_table().into_iter().flatten() {
+                if matches!(default, toml::Value::Table(_)) {
+                    continue;
+                }
+                if default
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(toml::Value::is_table))
+                {
+                    continue;
+                }
+                let value = loaded.and_then(|t| t.get(key)).cloned();
+                out.push(Setting {
+                    section: section.clone(),
+                    key: key.clone(),
+                    kind: Kind::of(default),
+                    default: Some(default.clone()),
+                    value,
+                    secret: is_secret_key(key),
+                    applies: if section == "web" {
+                        Applies::RestartProcess
+                    } else {
+                        Applies::NextRun
+                    },
+                });
+            }
+        }
+        for (section, key, kind) in ABSENT_BY_DEFAULT {
+            let value = current
+                .get(section)
+                .and_then(toml::Value::as_table)
+                .and_then(|t| t.get(*key))
+                .cloned();
+            out.push(Setting {
+                section: (*section).to_string(),
+                key: (*key).to_string(),
+                kind: *kind,
+                default: None,
+                value,
+                secret: is_secret_key(key),
+                applies: if *section == "web" {
+                    Applies::RestartProcess
+                } else {
+                    Applies::NextRun
+                },
+            });
+        }
+        out.sort_by_key(Setting::path);
+        out.dedup_by(|a, b| a.path() == b.path());
+        out
+    }
+
+    /// The setting `path` names (`provider.model`), if this build has it.
+    pub fn setting(&self, path: &str) -> Option<Setting> {
+        self.settings()
+            .into_iter()
+            .find(|s| s.path() == path.trim())
+    }
+}
+
+/// Parse one value as a person typed it.
+///
+/// TOML first — so `3`, `true`, `["a", "b"]` and `0.5` mean what they look like — and a bare word
+/// that is not valid TOML is a **string**, so `config set provider.model gemma-4-12b` does what it
+/// says instead of failing on a missing quote. That is the one ambiguity here, and it is settled
+/// in the direction a person typing a value expects.
+pub fn parse_value(raw: &str) -> toml::Value {
+    let raw = raw.trim();
+    if let Ok(value) = format!("v = {raw}").parse::<toml::Value>() {
+        if let Some(inner) = value.get("v") {
+            return inner.clone();
+        }
+    }
+    toml::Value::String(raw.to_string())
+}
+
+/// Set `path` to `value` in this config text, returning the new text.
+///
+/// Refuses, with a reason, when the key is not one this build reads, when the value has the wrong
+/// type for it, or when the edited text does not load back with that value. Nothing is written to
+/// disk here: the caller decides where the text goes, which is what lets the same function serve
+/// the CLI, the dashboard and the interface.
+pub fn set_in_text(
+    text: &str,
+    path: &str,
+    value: &toml::Value,
+) -> std::result::Result<String, String> {
+    let schema = Config::default();
+    let Some(setting) = schema.setting(path) else {
+        return Err(unknown_setting(&schema, path));
+    };
+    let typed = Kind::of(value);
+    if typed != setting.kind {
+        return Err(format!(
+            "`{}` holds {} — {} is {}",
+            setting.path(),
+            setting.kind,
+            render(value),
+            typed
+        ));
+    }
+    let edited = super::toml_set_value(text, &setting.section, &setting.key, &render(value));
+    let checked = super::parse_text(&edited).map_err(|e| {
+        format!(
+            "that would not load, so nothing was saved: {}",
+            one_line(&e.to_string())
+        )
+    })?;
+    match checked.setting(&setting.path()) {
+        Some(after) if after.value.as_ref() == Some(value) => Ok(edited),
+        Some(after) => Err(format!(
+            "the file would read `{}` back as {}, not {}; nothing was saved",
+            setting.path(),
+            after.rendered(),
+            render(value)
+        )),
+        None => Err(format!(
+            "`{}` disappeared from the file when it was edited; nothing was saved",
+            setting.path()
+        )),
+    }
+}
+
+/// Set a list-valued key from `items` — `plugins.enabled = ["a", "b"]`.
+///
+/// The same proof as [`set_in_text`], and the reason it exists as its own function: a caller that
+/// has `Vec<String>` should not have to build a `toml::Value` to say so, and the CLI does not
+/// otherwise depend on the `toml` crate.
+pub fn set_list_in_text(
+    text: &str,
+    path: &str,
+    items: &[String],
+) -> std::result::Result<String, String> {
+    let value = toml::Value::Array(items.iter().cloned().map(toml::Value::String).collect());
+    set_in_text(text, path, &value)
+}
+
+/// Comment `path` out of this config text, so the file falls back to its default.
+///
+/// Commented rather than deleted: the line's neighbours explain it, and a person who unsets
+/// `web.port` should still be able to see what the key is called.
+pub fn unset_in_text(text: &str, path: &str) -> std::result::Result<String, String> {
+    let schema = Config::default();
+    let Some(setting) = schema.setting(path) else {
+        return Err(unknown_setting(&schema, path));
+    };
+    let edited = super::toml_comment_out(text, &setting.section, &setting.key);
+    let checked = super::parse_text(&edited).map_err(|e| {
+        format!(
+            "that would not load, so nothing was saved: {}",
+            one_line(&e.to_string())
+        )
+    })?;
+    match checked.setting(&setting.path()) {
+        Some(after) if after.value == setting.default => Ok(edited),
+        Some(after) => Err(format!(
+            "the file would still read `{}` as {}; nothing was saved",
+            setting.path(),
+            after.rendered()
+        )),
+        None => Err(format!(
+            "`{}` disappeared from the file when it was edited; nothing was saved",
+            setting.path()
+        )),
+    }
+}
+
+/// The refusal for a path this build does not have, naming what does exist and — the mistake that
+/// started `config check` — the table that *does* read a key of that name.
+fn unknown_setting(schema: &Config, path: &str) -> String {
+    let path = path.trim();
+    let (section, key) = path.split_once('.').unwrap_or(("", path));
+    let settings = schema.settings();
+    if let Some(elsewhere) = settings.iter().find(|s| s.key == key) {
+        return format!(
+            "`{path}` is not a setting: `{key}` is read under [{}]. Write `{}`.",
+            elsewhere.section,
+            elsewhere.path()
+        );
+    }
+    let mut near: Vec<String> = settings
+        .iter()
+        .filter(|s| s.key.contains(key) || key.contains(&s.key) || s.section == section)
+        .map(Setting::path)
+        .take(8)
+        .collect();
+    if near.is_empty() {
+        near = settings.iter().take(8).map(Setting::path).collect();
+    }
+    format!(
+        "`{path}` is not a setting in this build. `eclipse config keys` lists all of them; \
+         close to what you wrote: {}",
+        near.join(", ")
+    )
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paths() -> Vec<String> {
+        Config::default()
+            .settings()
+            .into_iter()
+            .map(|s| s.path())
+            .collect()
+    }
+
+    #[test]
+    fn the_catalogue_is_derived_from_the_config_itself() {
+        let paths = paths();
+        assert!(paths.contains(&"provider.model".to_string()), "{paths:?}");
+        assert!(paths.contains(&"tools.shell".to_string()), "{paths:?}");
+        assert!(paths.contains(&"web.port".to_string()), "{paths:?}");
+        // Structures are not settings.
+        assert!(
+            !paths.iter().any(|k| k.starts_with("provider.route")),
+            "a route is a table to edit, not a value: {paths:?}"
+        );
+        assert!(
+            paths.iter().all(|k| k.matches('.').count() == 1),
+            "{paths:?}"
+        );
+        // Sorted, so three surfaces cannot list them in three orders.
+        let mut sorted = paths.clone();
+        sorted.sort();
+        assert_eq!(paths, sorted);
+    }
+
+    /// The hand-written list earns its place: every entry must be a real field, settable, and
+    /// readable back. An entry for a field that does not exist fails here rather than in the
+    /// middle of somebody's config edit.
+    #[test]
+    fn every_key_that_is_absent_by_default_is_real_and_settable() {
+        for (section, key, kind) in ABSENT_BY_DEFAULT {
+            let path = format!("{section}.{key}");
+            let sample = match kind {
+                Kind::Str => toml::Value::String("probe".into()),
+                Kind::Integer => toml::Value::Integer(7),
+                Kind::Float => toml::Value::Float(0.5),
+                Kind::Bool => toml::Value::Boolean(true),
+                Kind::List => toml::Value::Array(vec![toml::Value::String("probe".into())]),
+                Kind::Datetime => continue,
+            };
+            let edited = set_in_text("", &path, &sample).unwrap_or_else(|e| panic!("{path}: {e}"));
+            let cfg = super::super::parse_text(&edited).unwrap_or_else(|e| panic!("{path}: {e}"));
+            assert_eq!(
+                cfg.setting(&path).and_then(|s| s.value),
+                Some(sample),
+                "{path} did not read back — is it a real field?"
+            );
+        }
+    }
+
+    #[test]
+    fn an_absent_key_reports_itself_as_unset_and_is_not_the_default() {
+        let schema = Config::default();
+        let key = schema
+            .setting("provider.api_key")
+            .expect("api_key is a setting");
+        assert!(key.secret, "a key by that name is a secret");
+        assert_eq!(
+            key.rendered(),
+            "«redacted»",
+            "never printed, even when unset"
+        );
+        assert_eq!(key.value, None, "absent is not the empty string");
+        let plain = schema
+            .setting("provider.model")
+            .expect("model is a setting");
+        assert!(!plain.secret);
+    }
+
+    /// Found by running `config keys` on a real install: `window_tokens` was `«redacted»`
+    /// because it contains "token", which hid a number a person has to be able to set.
+    #[test]
+    fn a_count_is_not_a_credential() {
+        let schema = Config::default();
+        let window = schema
+            .setting("context.window_tokens")
+            .expect("window_tokens is a setting");
+        assert!(!window.secret, "a token count is not a token");
+        assert_eq!(window.rendered(), "0", "and its value is readable");
+        assert!(schema.setting("provider.api_key").unwrap().secret);
+        assert!(
+            !schema.setting("provider.api_key_env").unwrap().secret,
+            "the name of a variable is not the variable"
+        );
+    }
+
+    #[test]
+    fn setting_a_key_edits_one_line_and_everything_else_survives() {
+        let text = "# my provider\n[provider]\n# the name the endpoint serves\nmodel = \"old\"\n\n[web]\nport = 8787\n";
+        let edited =
+            set_in_text(text, "provider.model", &toml::Value::String("new".into())).unwrap();
+        assert!(edited.contains("model = \"new\""), "{edited}");
+        assert!(
+            edited.contains("# my provider") && edited.contains("# the name"),
+            "{edited}"
+        );
+        assert!(edited.contains("port = 8787"), "{edited}");
+        assert!(!edited.contains("\"old\""), "{edited}");
+    }
+
+    #[test]
+    fn a_typed_value_is_written_as_toml_and_read_back() {
+        let text = "[web]\nport = 8787\n";
+        let edited = set_in_text(text, "web.port", &toml::Value::Integer(9000)).unwrap();
+        assert!(edited.contains("port = 9000"), "{edited}");
+        let cfg = super::super::parse_text(&edited).unwrap();
+        assert_eq!(cfg.web.port, 9000);
+    }
+
+    #[test]
+    fn a_value_of_the_wrong_shape_is_refused_with_the_shape_it_wants() {
+        let text = "[web]\nport = 8787\n";
+        let err = set_in_text(text, "web.port", &toml::Value::String("nine".into())).unwrap_err();
+        assert!(err.contains("`web.port` holds an integer"), "{err}");
+        assert!(err.contains("\"nine\" is a string"), "{err}");
+
+        let err =
+            set_in_text(text, "web.session_ttl_hours", &toml::Value::Boolean(true)).unwrap_err();
+        assert!(err.contains("an integer"), "{err}");
+    }
+
+    #[test]
+    fn a_key_this_build_does_not_read_is_refused_and_the_right_table_is_named() {
+        let text = "[web]\n";
+        let err = set_in_text(text, "web.model", &toml::Value::String("m".into())).unwrap_err();
+        assert!(err.contains("`model` is read under [provider]"), "{err}");
+        assert!(err.contains("provider.model"), "{err}");
+
+        let err = set_in_text(text, "provider.modl", &toml::Value::String("m".into())).unwrap_err();
+        assert!(err.contains("is not a setting"), "{err}");
+        assert!(err.contains("config keys"), "where to look: {err}");
+    }
+
+    #[test]
+    fn a_key_the_config_does_not_have_yet_is_inserted_under_its_section() {
+        let text = "[provider]\nbase_url = \"http://x/v1\"\n";
+        let edited = set_in_text(
+            text,
+            "provider.api_key_env",
+            &toml::Value::String("MY_KEY".into()),
+        )
+        .unwrap();
+        assert!(edited.contains("api_key_env = \"MY_KEY\""), "{edited}");
+        let cfg = super::super::parse_text(&edited).unwrap();
+        assert_eq!(cfg.provider.api_key_env.as_deref(), Some("MY_KEY"));
+    }
+
+    #[test]
+    fn unsetting_a_key_comments_it_out_and_the_default_comes_back() {
+        let text = "[web]\nport = 9000\n";
+        let edited = unset_in_text(text, "web.port").unwrap();
+        assert!(
+            edited.contains("# port = 9000"),
+            "the line is kept as documentation: {edited}"
+        );
+        let cfg = super::super::parse_text(&edited).unwrap();
+        assert_eq!(cfg.web.port, Config::default().web.port);
+    }
+
+    #[test]
+    fn a_bare_word_is_a_string_and_toml_literals_keep_their_type() {
+        assert_eq!(
+            parse_value("gemma-4-12b"),
+            toml::Value::String("gemma-4-12b".into())
+        );
+        assert_eq!(parse_value("3"), toml::Value::Integer(3));
+        assert_eq!(parse_value("true"), toml::Value::Boolean(true));
+        assert_eq!(parse_value("0.5"), toml::Value::Float(0.5));
+        assert_eq!(
+            parse_value(r#"["a", "b"]"#),
+            toml::Value::Array(vec![
+                toml::Value::String("a".into()),
+                toml::Value::String("b".into())
+            ])
+        );
+        assert_eq!(parse_value(""), toml::Value::String(String::new()));
+    }
+}
