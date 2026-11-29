@@ -78,6 +78,18 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Changed
 
+- **A long request is compacted at 85% of the model's own window, and the readout says so.**
+  `[context]` is new: `compact_at` (default `0.85`, `0` turns it off), `protect_last_n`
+  (default 20 turns kept verbatim at the tail) and `window_tokens` (a window to assume when the
+  server will not say; `0` assumes nothing). The window is what the endpoint advertises —
+  probed at startup and again after a `/model` switch — so the rail follows the model instead
+  of being a config number nobody remembers to update. An explicit
+  `provider.context_budget_tokens` still wins, a window nobody stated is never guessed, and the
+  probe is skipped when it could not change anything. The readout reads
+  `budget 279K of 328K window`, because a rail mistaken for the model's capacity is how people
+  conclude their model shrank. `eclipse context show` prints the policy, plus — with `-s <id>`
+  — exactly which turns the next request would keep and drop.
+
 - **A request over the budget now loses its *middle*, not its oldest turns.** The first turn
   stays verbatim — it is the goal, and a summary of a goal is a guess — and the newest
   `protect_last_n` turns stay verbatim, because that is the live state. What does not fit is

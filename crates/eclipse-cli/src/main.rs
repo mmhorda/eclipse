@@ -695,13 +695,16 @@ fn load_config(cli: &Cli) -> Result<Config> {
     Ok(cfg)
 }
 
-/// The budget to display: what the config set, else what the endpoint advertised (the
-/// endpoint's own max context — never invented), else `0` = "no budget".
+/// Ask the endpoint what the model can hold, hand it to the agent, and return the budget that
+/// follows from it.
+///
+/// Nothing is asked when the answer cannot change anything: an explicit
+/// `provider.context_budget_tokens`, a `[context] window_tokens`, or `compact_at = 0` all make
+/// the probe pointless, and a pointless request at every startup is a tax on the server.
 /// The probe is one best-effort request, capped at 2 s, and never fails the startup.
 async fn resolved_budget_tokens(agent: &Agent, cfg: &Config) -> usize {
-    let configured = agent.context_budget();
-    if configured > 0 {
-        return configured;
+    if agent.context_budget() > 0 || agent.context_window() > 0 || cfg.context.compact_at <= 0.0 {
+        return agent.context_budget();
     }
     // The model the banner shows is the model whose window we ask about: after `--model` and
     // `/model`, not merely the configured name.
@@ -710,14 +713,16 @@ async fn resolved_budget_tokens(agent: &Agent, cfg: &Config) -> usize {
         Some(r) => (r.model.clone(), r.endpoint.clone()),
         None => (cfg.provider.model.clone(), cfg.provider.base_url.clone()),
     };
-    eclipse_core::provider::advertised_context_window(
+    let window = eclipse_core::provider::advertised_context_window(
         &endpoint,
         cfg.provider.api_key.as_deref(),
         &model,
         std::time::Duration::from_secs(2),
     )
     .await
-    .unwrap_or(0)
+    .unwrap_or(0);
+    agent.set_advertised_window(window);
+    agent.context_budget()
 }
 
 /// What the banner and the status line need, read from the config this run loaded.
@@ -736,12 +741,61 @@ fn build_status(agent: &Agent, cfg: &Config, budget: usize) -> status::Status {
         cfg.workspace_root(&process_env).display().to_string(),
     );
     s.profile = cfg.profile.clone();
+    s.window = agent.context_window();
     s.max_iterations = agent.max_iterations();
     s.concurrency = agent.tool_concurrency();
     s.pinned = agent.chain_source() == eclipse_core::config::ChainSource::Pinned;
     s.routes = routes;
     s.roles = agent.roles();
     s
+}
+
+/// What the next request for `id` would keep, using the same planner the loop uses. The tool
+/// definitions are charged to the budget exactly as the loop charges them, so the numbers here
+/// match what the run does rather than approximating it.
+fn windows_for(
+    cfg: &Config,
+    ctx: &context_files::Context,
+    id: &str,
+    budget: usize,
+) -> Result<String> {
+    let store = eclipse_core::session::SessionStore::new(cfg.sessions_dir(&process_env)?);
+    if !store.exists(id) {
+        anyhow::bail!("no such session");
+    }
+    let history = store.load(id)?;
+    let prompt = context_files::assemble(&cfg.agent.system_prompt, ctx, &[]);
+    let system = eclipse_core::message::Message::system(&prompt);
+    let fixed = Agent::from_config(cfg)
+        .map(|a| a.tool_spec_tokens())
+        .unwrap_or(0);
+    let w = eclipse_core::context::plan_windows(
+        &system,
+        &history,
+        budget,
+        fixed,
+        cfg.context.protect_last_n.max(1),
+    );
+    let total: usize = history
+        .iter()
+        .map(eclipse_core::context::estimate_message_tokens)
+        .sum();
+    if !w.drops_anything() {
+        return Ok(format!(
+            "{} message(s), ~{} estimated tokens: everything fits",
+            history.len(),
+            total + fixed + eclipse_core::context::estimate_message_tokens(&system)
+        ));
+    }
+    Ok(format!(
+        "{} message(s); head {} verbatim, middle {} turn(s) / {} message(s) dropped, \
+         tail {} verbatim",
+        history.len(),
+        w.head_end,
+        w.dropped.turns,
+        w.dropped.messages,
+        history.len() - w.tail_start
+    ))
 }
 
 /// `https://host:port/v1` → `host:port`: the scheme and path are noise in a one-line readout.
@@ -773,6 +827,7 @@ fn build_panel(agent: &Agent, cfg: &Config, budget: usize) -> status::Panel {
         workspace: cfg.workspace_root(&process_env).display().to_string(),
         session: None,
         budget,
+        window: agent.context_window(),
         max_iterations: agent.max_iterations(),
         concurrency: agent.tool_concurrency(),
         stream: agent
@@ -1600,6 +1655,47 @@ async fn real_main() -> Result<()> {
                     "# skills index budget: {} chars",
                     cfg.skills.index_budget_chars
                 );
+                // What a request over the window does. No probe here: `context show` reads the
+                // configuration, it does not talk to a server.
+                let window = cfg.context.window_tokens;
+                let budget = if cfg.provider.context_budget_tokens > 0 {
+                    cfg.provider.context_budget_tokens
+                } else {
+                    cfg.context.budget_for(window)
+                };
+                println!(
+                    "# window: {}",
+                    match (window, cfg.context.compact_at > 0.0) {
+                        (0, false) => "compaction off (context.compact_at = 0)".to_string(),
+                        (0, true) => "unknown; set [context] window_tokens, or run a prompt to \
+                                      ask the endpoint"
+                            .to_string(),
+                        (w, _) => format!(
+                            "{} ({})",
+                            w,
+                            if cfg.context.compact_at > 0.0 {
+                                format!("compact_at {}", cfg.context.compact_at)
+                            } else {
+                                "compaction off".to_string()
+                            }
+                        ),
+                    }
+                );
+                println!(
+                    "# budget: {} (protect_last_n {} turns verbatim at the tail)",
+                    match budget {
+                        0 => "none: a request is never shortened".to_string(),
+                        b => format!("{b} estimated tokens"),
+                    },
+                    cfg.context.protect_last_n.max(1)
+                );
+                // With a session named (`-s <id>`), what the next request would keep.
+                if let Some(id) = cli.session.as_deref() {
+                    match windows_for(&cfg, &ctx, id, budget) {
+                        Ok(line) => println!("# session {id}: {line}"),
+                        Err(why) => println!("# session {id}: {why}"),
+                    }
+                }
                 if ctx.is_empty() {
                     println!("  (no context files or skills: nothing to inject)");
                 }

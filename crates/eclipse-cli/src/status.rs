@@ -22,6 +22,9 @@ pub struct Status {
     pub workspace: String,
     pub session: Option<String>,
     pub budget: usize,
+    /// The model's own window when it is known and different from the budget — the rail is
+    /// a share of it, and `budget 278k` deserves to say it is 85% of 327k. 0 = unknown.
+    pub window: usize,
     /// The model's last reported cost for one request.
     pub last: Option<TurnUsage>,
     /// The runtime's estimate of the prompt it assembled last. A fallback for the bar when
@@ -77,6 +80,7 @@ impl Status {
             workspace,
             session: None,
             budget,
+            window: 0,
             last: None,
             context_tokens: None,
             totals: UsageTotals::default(),
@@ -180,6 +184,19 @@ pub fn short_tokens(n: u64) -> String {
                 format!("{v:.0}M")
             }
         }
+    }
+}
+
+/// `budget 278k of 327k window`, or `budget 278k` when the window is unknown or identical.
+pub fn budget_line(budget: usize, window: usize) -> String {
+    match (budget, window) {
+        (0, _) => "no budget set".to_string(),
+        (b, w) if w > b => format!(
+            "budget {} of {} window",
+            short_tokens(b as u64),
+            short_tokens(w as u64)
+        ),
+        (b, _) => format!("budget {}", short_tokens(b as u64)),
     }
 }
 
@@ -317,14 +334,7 @@ impl Status {
             "profile",
             self.profile.clone().unwrap_or_else(|| "default".into()),
         );
-        row(
-            "context",
-            if self.budget > 0 {
-                format!("budget {}", short_tokens(self.budget as u64))
-            } else {
-                "no budget set".to_string()
-            },
-        );
+        row("context", budget_line(self.budget, self.window));
         if self.max_iterations > 0 {
             row("loop", loop_line(self.max_iterations, self.concurrency));
         }
@@ -430,6 +440,9 @@ pub struct Panel {
     pub workspace: String,
     pub session: Option<String>,
     pub budget: usize,
+    /// The model's own window when it is known and different from the budget — the rail is
+    /// a share of it, and `budget 278k` deserves to say it is 85% of 327k. 0 = unknown.
+    pub window: usize,
     /// The loop's own two numbers: how many turns a run gets and how many tool calls may
     /// run at once (0 turns = not known, and the row is omitted).
     pub max_iterations: usize,
@@ -502,10 +515,7 @@ impl Panel {
             &mut out,
             style,
             "context",
-            &match self.budget {
-                0 => "no budget set".to_string(),
-                b => format!("budget {}", short_tokens(b as u64)),
-            },
+            &budget_line(self.budget, self.window),
         );
         if self.max_iterations > 0 {
             emit(
@@ -638,6 +648,7 @@ mod tests {
             workspace: "/w".into(),
             session: None,
             budget: 0,
+            window: 0,
             max_iterations: 10,
             concurrency: 1,
             stream: true,
@@ -691,6 +702,7 @@ mod tests {
             workspace: "/w".into(),
             session: None,
             budget: 0,
+            window: 0,
             max_iterations: 10,
             concurrency: 1,
             stream: true,
@@ -841,6 +853,7 @@ mod tests {
             workspace: "/w".into(),
             session: None,
             budget: 327_680,
+            window: 0,
             max_iterations: 10,
             concurrency: 3,
             stream: true,
@@ -874,6 +887,7 @@ mod tests {
             workspace: "/w".into(),
             session: Some("s1".into()),
             budget: 0,
+            window: 0,
             max_iterations: 0,
             concurrency: 1,
             stream: false,

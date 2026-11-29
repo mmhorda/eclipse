@@ -1665,29 +1665,46 @@ about classification), 22c M, 22d S–M. Not in it: a real tokenizer (chars/4 st
 documented as a rail), cross-session memory (that is `MEMORY.md`), and any "restart the
 session" flow — compaction rewrites the middle of a session, it does not end it.
 
-### M22 state — 22a, first half (window model)
+### M22 state — 22a done (the window model and the threshold)
 
-**Done.** `context::plan_windows` replaces `plan_trim`: a request is now the head (the first
-turn, verbatim), the tail (at most `protect_last_n` turns, verbatim, `[context]`-configurable
-through `Agent::with_protect_last_n`) and a middle that does not fit. The tail has priority and
-the ask is reserved first — but only when it costs no more than half the budget, so an enormous
-pasted first prompt cannot starve the live state. `assemble` takes the window struct, so a
-request can no longer begin or resume mid-turn in two different ways. `trim_to_budget` is a
-thin wrapper over the same code with `DEFAULT_PROTECT_LAST_N`.
+**Done.** `context::plan_windows` replaces `plan_trim`: a request is the head (the first turn,
+verbatim), the tail (at most `protect_last_n` turns, verbatim) and a middle that does not fit.
+`assemble` takes the window struct, so nothing can build a request that begins or resumes
+mid-turn. `trim_to_budget` is a thin wrapper over the same planner.
 
-Behaviour change, deliberate and in `CHANGELOG.md`: past the budget the *middle* goes, not the
-oldest prefix — the ask and the newest turn survive. `context_summarize` now summarises the
-dumped middle instead of the prefix; everything else about it (one request per run, aux route,
-stored memory reused while it still covers) is unchanged.
+**The threshold is real, and it comes from the model.** `[context]` now exists —
+`compact_at` (default 0.85), `protect_last_n` (20), `window_tokens` (0 = assume nothing) — and
+`Agent::context_budget()` returns the rail: an explicit `provider.context_budget_tokens` if one
+was written, else `compact_at × window`, else 0. The window is what the endpoint advertises
+(`Agent::set_advertised_window`, written by the startup probe and again after a `/model`
+switch), else `[context] window_tokens`. A window nobody stated is never guessed, and
+`compact_at = 0` turns the rail off. The probe is skipped entirely when it cannot change
+anything (an explicit budget, a configured window, or the threshold off) — a pointless request
+at every startup is a tax on the server.
 
-Five tests: the middle is dropped and named; the ask is kept when the tail leaves room for it;
-the tail is at most `protect_last_n` turns even under a budget that would pay for more; the ask
-gives way rather than a turn being split; calls stay paired with results at every budget.
+**The readout shows both numbers.** `context  budget 279K of 328K window` (one
+`status::budget_line`, used by the panel, `/status` and the TUI), so a rail is never mistaken
+for the model's capacity. The `run` readout keeps `used/rail` because that is what the bar
+fills to. `eclipse context show` prints the policy — window, share, rail, `protect_last_n` —
+and, with `-s <id>`, what the next request for that session would keep and drop, using the same
+planner and the same tool-definition charge (`Agent::tool_spec_tokens`, which the loop now also
+uses) so the printed numbers match what a run does.
 
-**Still open in 22a:** the threshold. `[context] compact_at` / `window_tokens` do not exist yet,
-so a budget is still only whatever `context_budget_tokens` says — the window model is wired but
-a default run has no number to use it with. That and the `eclipse context` window readout are
-the rest of 22a; 22b then fills the middle with the compiler instead of a summary.
+Behaviour change, deliberate and in `CHANGELOG.md`: past the rail the *middle* goes, not the
+oldest prefix, and with a probe-capable endpoint that rail now exists by default.
+`context_summarize` covers the dropped middle; everything else about it is unchanged.
+
+Tests: five on the planner (the middle is dropped and named; the ask is kept when the tail
+leaves room; the tail is at most `protect_last_n` turns; the ask gives way rather than a turn
+being split; calls stay paired at every budget), two on the rail (share of the window, explicit
+budget wins, off means off; and the derived rail is the one the loop trims to, with the stored
+session left whole), two on the policy (defaults and `budget_for`, and a `compact_at` outside
+0..1 naming its key), and three CLI tests for `eclipse context show`. Verified live against a
+llama.cpp-shaped stub advertising `n_ctx = 327680`: the panel read
+`budget 279K of 328K window` and the `run` bar filled to `46/279K`.
+
+**Still open in M22:** 22b (the compiler that fills the middle instead of dropping it), 22c
+(the bounded judgement pass), 22d (the verify/compare harness). 22a is closed.
 
 **Decisions this needs from Max before 22c:** whether `context_summarize` is retired or kept a
 release as the A/B reference (recommend: keep, default off), and whether the defaults are the

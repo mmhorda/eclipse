@@ -509,8 +509,9 @@ fn ask_models_from(l: &Loop, app: &mut App, route: Option<String>) {
 
 /// Ask the endpoint what the model now in use can hold. A configured budget wins, so the
 /// probe is skipped entirely then — the readout is not allowed to disagree with the config.
+/// What the readout shows is the rail the loop will use, which is a share of that window.
 fn reprobe_budget(l: &Loop) {
-    if l.agent.context_budget() > 0 {
+    if l.agent.context_budget_is_configured() {
         return;
     }
     let agent = Arc::clone(&l.agent);
@@ -519,7 +520,11 @@ fn reprobe_budget(l: &Loop) {
         let window = agent
             .advertised_context_window(std::time::Duration::from_secs(2))
             .await;
-        let _ = tx.send(UiEvent::Budget(window));
+        // A failed probe leaves the budget alone rather than inventing a window.
+        if let Some(w) = window {
+            agent.set_advertised_window(w);
+        }
+        let _ = tx.send(UiEvent::Budget(window.map(|_| agent.context_budget())));
     });
 }
 

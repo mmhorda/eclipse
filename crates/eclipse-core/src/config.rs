@@ -797,6 +797,7 @@ pub struct Config {
     pub cli: CliConfig,
     pub update: UpdateConfig,
     pub hooks: HooksConfig,
+    pub context: ContextPolicyConfig,
     pub user: UserConfig,
     pub skills: SkillsConfig,
     /// Which profile this was loaded as. Not part of the file: it comes from `--profile` /
@@ -811,6 +812,54 @@ pub struct Config {
     /// serialised: values are exactly what must not be printed.
     #[serde(skip)]
     pub dotenv: Dotenv,
+}
+
+/// `[context]`: how a request that no longer fits is shortened. The head (first turn) and
+/// the tail (newest turns) stay verbatim; what pays is the middle.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ContextPolicyConfig {
+    /// Share of the model's window at which a request is compacted, e.g. `0.85`. `0` turns the
+    /// threshold off, which leaves only an explicit `provider.context_budget_tokens` as a rail.
+    pub compact_at: f64,
+    /// Turns kept verbatim at the tail. `0` is read as `1`: the newest turn is never dropped.
+    pub protect_last_n: usize,
+    /// The window to assume when the endpoint advertises none (`/props`, `/v1/models`). `0`
+    /// means assume nothing: a request is never shortened on a guessed window.
+    pub window_tokens: usize,
+}
+
+impl Default for ContextPolicyConfig {
+    fn default() -> Self {
+        Self {
+            compact_at: 0.85,
+            protect_last_n: crate::context::DEFAULT_PROTECT_LAST_N,
+            window_tokens: 0,
+        }
+    }
+}
+
+impl ContextPolicyConfig {
+    /// The budget this policy derives from a window, or 0 when the policy is off.
+    pub fn budget_for(&self, window_tokens: usize) -> usize {
+        if window_tokens == 0 || self.compact_at.is_nan() || self.compact_at <= 0.0 {
+            return 0;
+        }
+        (window_tokens as f64 * self.compact_at) as usize
+    }
+
+    /// `compact_at` is a share of a window, so anything outside (0, 1] is a mistake worth
+    /// naming rather than a silently useless rail.
+    pub fn validate(&self) -> Result<()> {
+        if !(0.0..=1.0).contains(&self.compact_at) {
+            return Err(Error::Config(format!(
+                "context.compact_at: {} is not a share of the window; use 0.85 for 85%, or 0 to \
+                 turn the threshold off",
+                self.compact_at
+            )));
+        }
+        Ok(())
+    }
 }
 
 /// `[user]`: the user model and the agent's memory file.
@@ -948,6 +997,7 @@ impl Config {
         // At load, so a typo in the route table is the first thing said and not the thing a
         // run trips over once it has already started talking to a server.
         cfg.validate_routes()?;
+        cfg.context.validate()?;
         crate::hooks::validate(&cfg.hooks).map_err(|message| Error::Parse {
             path: hooks_path.unwrap_or_else(|| PathBuf::from("<defaults>")),
             message,
@@ -1555,6 +1605,19 @@ deferred = []
 # same session before failing. 0 = fail immediately instead of waiting.
 # lock_wait_secs = 30
 
+[context]
+# What a request does when it no longer fits the model's window. The first turn and the newest
+# turns stay verbatim; what does not fit is dropped from the middle and named in the system
+# prompt (and summarised, if `provider.context_summarize` is on).
+# Share of the window at which that happens: 0.85 = 85%. 0 turns the threshold off, leaving
+# only `provider.context_budget_tokens` (and `window_tokens` below does nothing).
+# compact_at = 0.85
+# Turns kept verbatim at the tail. 0 is read as 1: the newest turn is never dropped.
+# protect_last_n = 20
+# The window to assume when the endpoint advertises none. 0 = assume nothing, so nothing is
+# dropped on a guessed window — set this for a server that will not say (e.g. 131072).
+# window_tokens = 0
+
 [plugins]
 # Where shared plugins live (default: <config dir>/plugins). A profile's own
 # profiles/<name>/plugins directory is always searched first and wins on a name clash.
@@ -1988,6 +2051,11 @@ mod tests {
 
     #[test]
     fn the_starter_config_writes_the_hooks_block_and_it_loads_as_the_default() {
+        assert!(
+            STARTER_CONFIG.contains("[context]"),
+            "the section that decides what a long request drops is documented in the file"
+        );
+        assert!(STARTER_CONFIG.contains("protect_last_n"));
         assert!(STARTER_CONFIG.contains("[hooks]"));
         assert!(STARTER_CONFIG.contains("ON BY DEFAULT"));
         assert!(STARTER_CONFIG.contains("order = []"));
@@ -3169,5 +3237,45 @@ model = \"cm\"
             .unwrap_err()
             .to_string();
         assert!(e.contains("`ghost`"), "{e}");
+    }
+
+    #[test]
+    fn context_policy_defaults_and_the_rail_it_derives() {
+        let c = ContextPolicyConfig::default();
+        assert_eq!(c.compact_at, 0.85);
+        assert_eq!(c.protect_last_n, 20, "the tail keeps twenty turns");
+        assert_eq!(c.window_tokens, 0, "no window is invented");
+        assert_eq!(c.budget_for(0), 0, "no window, no rail");
+        assert_eq!(c.budget_for(327_680), 278_528);
+        let off = ContextPolicyConfig {
+            compact_at: 0.0,
+            ..c.clone()
+        };
+        assert_eq!(off.budget_for(327_680), 0, "compact_at = 0 is off");
+        let half = ContextPolicyConfig {
+            compact_at: 0.5,
+            ..c
+        };
+        assert_eq!(half.budget_for(131_072), 65_536);
+    }
+
+    #[test]
+    fn a_compact_at_outside_the_window_is_a_config_error_naming_the_key() {
+        for bad in ["1.5", "-0.2"] {
+            let c = parse(&format!("[context]\ncompact_at = {bad}\n"));
+            let err = c.context.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("context.compact_at"),
+                "{bad} must be named in the error: {err}"
+            );
+        }
+        assert!(parse("[context]\ncompact_at = 0.6\n")
+            .context
+            .validate()
+            .is_ok());
+        assert!(parse("[context]\ncompact_at = 0\n")
+            .context
+            .validate()
+            .is_ok());
     }
 }

@@ -3394,3 +3394,61 @@ fn a_recorded_run_replays_with_no_server_running() {
         "the replay answers from the cassette, not from a server that is not there"
     );
 }
+
+/// `eclipse context show` is a configuration readout: it names the window policy and the rail it
+/// implies, and it says plainly when it cannot know the window rather than inventing one.
+#[test]
+fn context_show_names_the_window_policy_and_the_rail() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".eclipse");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\n\
+         [context]\ncompact_at = 0.5\nprotect_last_n = 7\nwindow_tokens = 131072\n",
+    )
+    .unwrap();
+
+    let out = run(home.path(), &["context", "show"]);
+    let text = stdout(&out);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        text.contains("# window: 131072 (compact_at 0.5)"),
+        "the window and the share are named: {text}"
+    );
+    assert!(
+        text.contains("# budget: 65536 estimated tokens (protect_last_n 7 turns verbatim"),
+        "the rail and the tail are named: {text}"
+    );
+
+    // Off is off: no threshold, and a budget only from an explicit one.
+    std::fs::write(
+        dir.join("config.toml"),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\n\
+         [context]\ncompact_at = 0\n",
+    )
+    .unwrap();
+    let text = stdout(&run(home.path(), &["context", "show"]));
+    assert!(
+        text.contains("compaction off (context.compact_at = 0)")
+            && text.contains("# budget: none: a request is never shortened"),
+        "{text}"
+    );
+}
+
+/// With no window stated anywhere, the readout says so — a guessed window would be a rail
+/// nobody can explain.
+#[test]
+fn context_show_does_not_invent_a_window() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".eclipse");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n",
+    )
+    .unwrap();
+    let text = stdout(&run(home.path(), &["context", "show"]));
+    assert!(text.contains("# window: unknown"), "{text}");
+    assert!(text.contains("# budget: none"), "{text}");
+}

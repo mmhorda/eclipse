@@ -184,6 +184,15 @@ pub struct Agent {
     /// Turns kept verbatim at the tail when a request no longer fits; the first turn is kept
     /// whole as well when what is left can pay for it.
     protect_last_n: usize,
+    /// Share of the window at which a request is compacted when no explicit budget is set.
+    /// 0 turns the threshold off.
+    compact_at: f64,
+    /// A window to assume when the endpoint advertises none (0 = assume nothing).
+    window_tokens: usize,
+    /// What the endpoint said it can hold, or 0 for "it did not say". Written by whoever
+    /// probed it — at startup, and again after a `/model` switch — and read by the loop, so
+    /// the rail and the readout can never disagree.
+    advertised_window: std::sync::atomic::AtomicUsize,
     lock_wait: std::time::Duration,
     /// What loaded for this configuration; empty unless `[plugins] enabled` names some.
     plugins: Plugins,
@@ -450,6 +459,9 @@ impl Agent {
             max_iterations: max_iterations.max(1),
             context_budget_tokens: 0,
             protect_last_n: crate::context::DEFAULT_PROTECT_LAST_N,
+            compact_at: crate::config::ContextPolicyConfig::default().compact_at,
+            window_tokens: 0,
+            advertised_window: std::sync::atomic::AtomicUsize::new(0),
             context_summarize: false,
             lock_wait: crate::session::LOCK_WAIT,
             plugins: Plugins::default(),
@@ -566,8 +578,52 @@ impl Agent {
     }
 
     /// The context budget this agent trims to (0 = no budget set).
+    ///
+    /// An explicit `provider.context_budget_tokens` wins, because a person who wrote a number
+    /// meant it. Otherwise it is `[context] compact_at` of the model's window — advertised by
+    /// the endpoint, else `window_tokens`, else nothing. A window nobody stated is never
+    /// guessed at: a request is not shortened on a fiction.
     pub fn context_budget(&self) -> usize {
-        self.context_budget_tokens
+        if self.context_budget_tokens > 0 {
+            return self.context_budget_tokens;
+        }
+        let policy = crate::config::ContextPolicyConfig {
+            compact_at: self.compact_at,
+            protect_last_n: self.protect_last_n,
+            window_tokens: self.window_tokens,
+        };
+        policy.budget_for(self.context_window())
+    }
+
+    /// True when a number was written in `provider.context_budget_tokens`, which wins over
+    /// anything a window implies — a person who wrote a rail meant that rail.
+    pub fn context_budget_is_configured(&self) -> bool {
+        self.context_budget_tokens > 0
+    }
+
+    /// The model's window as this process understands it: what the endpoint advertised, else
+    /// what `[context] window_tokens` says, else 0 = unknown.
+    pub fn context_window(&self) -> usize {
+        if self.window_tokens > 0 {
+            return self.window_tokens;
+        }
+        self.advertised_window
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Estimated tokens the tool definitions cost in every request. The loop charges this to
+    /// the budget before it plans the windows, and `eclipse context` prints it, so the two
+    /// numbers cannot drift apart.
+    pub fn tool_spec_tokens(&self) -> usize {
+        let specs = serde_json::to_string(&self.tools.specs()).unwrap_or_default();
+        crate::context::estimate_text_tokens(&specs)
+    }
+
+    /// Record what the endpoint says it can hold. Called by whoever probes it — startup, and
+    /// again after a model switch — so a rail derived from a window follows the model.
+    pub fn set_advertised_window(&self, tokens: usize) {
+        self.advertised_window
+            .store(tokens, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Record the plugin set this agent was built with (used by
@@ -588,6 +644,20 @@ impl Agent {
     /// [`crate::context`].
     pub fn with_context_budget(mut self, tokens: usize) -> Self {
         self.context_budget_tokens = tokens;
+        self
+    }
+
+    /// `[context]`: the share of the model's window at which a request is compacted, the
+    /// turns kept verbatim at the tail, and a window to assume when nobody advertises one.
+    pub fn with_context_policy(
+        mut self,
+        compact_at: f64,
+        protect_last_n: usize,
+        window_tokens: usize,
+    ) -> Self {
+        self.compact_at = compact_at;
+        self.protect_last_n = protect_last_n;
+        self.window_tokens = window_tokens;
         self
     }
 
@@ -1072,6 +1142,11 @@ impl Agent {
         .with_tool_concurrency(cfg.tools.concurrency)
         .with_context_budget(selected.context_budget_tokens)
         .with_context_summary(selected.context_summarize)
+        .with_context_policy(
+            cfg.context.compact_at,
+            cfg.context.protect_last_n,
+            cfg.context.window_tokens,
+        )
         .with_lock_wait(std::time::Duration::from_secs(cfg.sessions.lock_wait_secs))
         .with_routes(routes, chain.source)
         .with_model_cell(model_cell)
@@ -1344,10 +1419,10 @@ impl Agent {
         history.push(user);
 
         let specs = self.tools.specs();
-        let spec_tokens = if self.context_budget_tokens == 0 {
+        let spec_tokens = if self.context_budget() == 0 {
             0
         } else {
-            crate::context::estimate_text_tokens(&serde_json::to_string(&specs).unwrap_or_default())
+            self.tool_spec_tokens()
         };
         let system = Message::system(&self.system_prompt);
         let mut last_trimmed = crate::context::Trimmed::default();
@@ -1367,7 +1442,7 @@ impl Agent {
             let windows = crate::context::plan_windows(
                 &system,
                 &history,
-                self.context_budget_tokens,
+                self.context_budget(),
                 spec_tokens,
                 self.protect_last_n,
             );
@@ -2533,6 +2608,88 @@ mod tests {
         let second = &p.seen.lock().unwrap()[1];
         assert_eq!(second.len(), 4); // system, q1, a1, q2
         assert_eq!(a.store().load(&r1.session_id).unwrap().len(), 4);
+    }
+
+    /// The rail is a share of the window the endpoint states, and an explicit budget beats it.
+    #[test]
+    fn the_context_rail_is_a_share_of_the_window_unless_a_budget_is_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh = || agent_with(Scripted::new(vec![]), dir.path(), 3);
+
+        let a = fresh();
+        assert_eq!(a.context_budget(), 0, "no window known, no rail invented");
+        a.set_advertised_window(327_680);
+        assert_eq!(a.context_window(), 327_680);
+        assert_eq!(a.context_budget(), 278_528, "0.85 of 327680, rounded down");
+
+        // A window in the config is used when the endpoint says nothing — and it beats what
+        // the endpoint said, because it is what the person running this chose.
+        let stated = fresh().with_context_policy(0.85, 20, 131_072);
+        stated.set_advertised_window(327_680);
+        assert_eq!(stated.context_window(), 131_072);
+        assert_eq!(stated.context_budget(), 111_411);
+
+        // An explicit budget wins over both, and the threshold can be turned off entirely.
+        let pinned = fresh().with_context_budget(50_000);
+        pinned.set_advertised_window(327_680);
+        assert_eq!(pinned.context_budget(), 50_000);
+        assert!(pinned.context_budget_is_configured());
+
+        let off = fresh().with_context_policy(0.0, 20, 0);
+        off.set_advertised_window(327_680);
+        assert_eq!(off.context_budget(), 0, "compact_at = 0 means no rail");
+        assert!(!off.context_budget_is_configured());
+    }
+
+    /// The rail the readout prints and the rail the loop trims to are one number: a request
+    /// past the derived budget loses its middle and keeps its turns whole.
+    #[tokio::test]
+    async fn a_derived_budget_is_the_budget_the_loop_uses() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![Message::assistant("done")]);
+        let a = agent_with(p.clone(), dir.path(), 3)
+            .with_context_policy(0.5, 2, 0)
+            .with_context_summary(false);
+        // A 500-token window means a 250-token rail.
+        a.set_advertised_window(500);
+        assert_eq!(a.context_budget(), 250);
+
+        let store = SessionStore::new(dir.path().join("sessions"));
+        for i in 0..8 {
+            store
+                .append("s", &Message::user(format!("q{i} {}", "x".repeat(400))))
+                .unwrap();
+            store
+                .append(
+                    "s",
+                    &Message::assistant(format!("a{i} {}", "y".repeat(400))),
+                )
+                .unwrap();
+        }
+        a.run(Some("s"), "next", &DenyAll, &|_| {}).await.unwrap();
+
+        let seen = p.seen.lock().unwrap();
+        let sent = seen.last().expect("one request was made");
+        assert!(
+            sent.len() < 17,
+            "the request was shortened: {} messages",
+            sent.len()
+        );
+        let calls: Vec<_> = sent
+            .iter()
+            .flat_map(|m| m.tool_calls.iter().map(|c| c.id.clone()))
+            .collect();
+        let results: Vec<_> = sent.iter().filter_map(|m| m.tool_call_id.clone()).collect();
+        assert_eq!(calls, results, "turns stay whole");
+        assert!(
+            sent.iter()
+                .filter_map(|m| m.content.as_deref())
+                .any(|c| c.contains("[trimmed")),
+            "the prompt says what it left out"
+        );
+        // And the stored session still has everything — the sixteen turns plus this prompt and
+        // its reply — because only the request is shortened.
+        assert_eq!(store.load("s").unwrap().len(), 18);
     }
 
     #[tokio::test]
