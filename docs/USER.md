@@ -2490,6 +2490,18 @@ only here (see [The REPL](#the-repl)).
 same panel and readout, but printed above the prompt rather than painted. Piping the agent
 into a file still produces only the answer.
 
+### A new session is a new session
+
+Nothing from earlier sessions is put in front of the model automatically. A fresh session starts
+empty apart from what you have written down deliberately: `AGENTS.md`, `USER.md` and `MEMORY.md`,
+plus the skill index. If an old session would help, the agent has to reach for it —
+`session_search(query="…")` is the tool, and it decides when the archive is worth a look.
+
+`[hooks.recall-sessions]` can put the last few matching sessions in front of the first request
+instead, by matching your prompt against the archive. It is **off**: a keyword match on one
+sentence is a poor guess at what is relevant, and an agent handed "## Recalled from earlier
+sessions" anchors on it. Turn it on by naming it in `[hooks] order` if you like the trade.
+
 ### Long runs, and what the interface shows while it waits
 
 A reasoning model can think for minutes. The interface shows that work as a **folded** block — five
