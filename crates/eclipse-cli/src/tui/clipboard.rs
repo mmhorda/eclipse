@@ -258,10 +258,18 @@ mod tests {
              that may have been executed (ETXTBSY)",
             path.display()
         );
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n"))
-            .unwrap_or_else(|why| panic!("could not write {}: {why}", path.display()));
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-            .unwrap_or_else(|why| panic!("could not chmod {}: {why}", path.display()));
+        // Written beside the name and renamed into it, never written *as* the name. A test thread
+        // that forks (`Command::spawn`, which every other test does) duplicates every descriptor
+        // open for writing in the process, so a script written in place can be "Text file busy"
+        // when its own test executes it — the child still holds the handle. A rename leaves the
+        // open descriptor on a path nobody executes.
+        let staging = path.with_extension("staging");
+        std::fs::write(&staging, format!("#!/bin/sh\n{body}\n"))
+            .unwrap_or_else(|why| panic!("could not write {}: {why}", staging.display()));
+        std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))
+            .unwrap_or_else(|why| panic!("could not chmod {}: {why}", staging.display()));
+        std::fs::rename(&staging, &path)
+            .unwrap_or_else(|why| panic!("could not rename to {}: {why}", path.display()));
     }
 
     #[test]

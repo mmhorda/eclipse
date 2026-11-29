@@ -2342,11 +2342,17 @@ mod wheel_and_paste_tests {
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir = crate::tui::clipboard::tests_fixture(&format!("menu-{n}"));
         for (name, body) in tools {
+            // Written beside the name and renamed into it: a concurrent fork in another test
+            // duplicates every write descriptor in the process, and the script would then be
+            // ETXTBSY when this test executes it. `clipboard::tests` has the long version.
             let path = dir.join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n"))
-                .unwrap_or_else(|why| panic!("could not write {}: {why}", path.display()));
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-                .unwrap_or_else(|why| panic!("could not chmod {}: {why}", path.display()));
+            let staging = path.with_extension("staging");
+            std::fs::write(&staging, format!("#!/bin/sh\n{body}\n"))
+                .unwrap_or_else(|why| panic!("could not write {}: {why}", staging.display()));
+            std::fs::set_permissions(&staging, std::fs::Permissions::from_mode(0o755))
+                .unwrap_or_else(|why| panic!("could not chmod {}: {why}", staging.display()));
+            std::fs::rename(&staging, &path)
+                .unwrap_or_else(|why| panic!("could not rename to {}: {why}", path.display()));
         }
         app.clipboard_path = std::ffi::OsString::from(dir.clone());
         dir
