@@ -944,9 +944,14 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
 /// the watermark in `App` says where printing left off.
 fn paint(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Result<()> {
     let width = terminal.size()?.width as usize;
-    let stable = view::stable_line_count(app, width, LIVE_HEIGHT as usize);
+    // What the pane may occupy above the window, with one row for the header printed under it. A
+    // pane that asked for more would still be printed, and its top would scroll off the screen.
+    let room = (terminal.size()?.height as usize)
+        .saturating_sub(LIVE_HEIGHT as usize)
+        .saturating_sub(1);
+    let stable = view::stable_line_count(app, width, room);
     if stable > app.committed {
-        let lines = view::transcript_lines(app, width, LIVE_HEIGHT as usize);
+        let lines = view::transcript_lines(app, width, room);
         let chunk: Vec<_> = lines
             .into_iter()
             .skip(app.committed)
@@ -959,7 +964,7 @@ fn paint(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Resu
         })?;
         app.committed = stable;
     }
-    terminal.draw(|f| view::draw(f, app, app.committed))?;
+    terminal.draw(|f| view::draw(f, app, app.committed, room))?;
     Ok(())
 }
 

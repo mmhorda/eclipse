@@ -15,6 +15,12 @@ had to invent, the scrollback can be selected and copied like any other output, 
 no view of its own to scroll: `⇧↑`/`⇧↓`, `PageUp`/`PageDown`, `⌃Home`/`⌃End` and the `scroll` field
 behind them are gone, and `↑`/`↓` walk the prompt history again.
 
+The pane is told how much room it has. It used to be told the window's height, which is ten, so the
+splash quietly demoted itself to its letters-beside-the-facts arrangement and the mark vanished; it is
+now given the terminal's height less the window and the header — what a printed pane can actually
+occupy — and the letters sit against the mark's bottom instead of hanging off its top, where they
+crowded the curve and read as level with the facts column.
+
 The screen is cleared on entry — `ESC[2J`, home, `ESC[3J`, scrollback included — the way Hermes does
 it: without the third sequence the banner starts under whatever the last command printed and the two
 read as one document. It is also the anchor the inline viewport needs, since after a clear-home the

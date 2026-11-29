@@ -28,7 +28,10 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 /// interface has to say about the turn. Everything above this region has already been printed
 /// into the terminal's own scrollback, which is where the transcript lives and where the reader
 /// scrolls and selects with the terminal's own mouse.
-pub fn draw(f: &mut Frame, app: &App, committed: usize) {
+/// `room` is how many lines the pane may occupy above the live region: the terminal's height less
+/// the window and the header. A block that asked for more would be printed anyway and its top would
+/// scroll off, so the pane is told the truth and picks a shape that fits.
+pub fn draw(f: &mut Frame, app: &App, committed: usize, room: usize) {
     let area = f.area();
     let rows = Layout::vertical([
         Constraint::Min(0),    // the running turn, as far as it fits
@@ -38,7 +41,7 @@ pub fn draw(f: &mut Frame, app: &App, committed: usize) {
     ])
     .split(area);
 
-    transcript(f, app, rows[0], committed);
+    transcript(f, app, rows[0], committed, room);
     rule(f, rows[1]);
     composer(f, app, rows[2]);
     readout(f, app, rows[3]);
@@ -456,11 +459,12 @@ fn pane(
                 ]);
             }
 
-            // The facts column is shorter than the mark, so it is centred against it rather than
-            // hanging off the top — the mark is the tall thing here, not the text.
+            // The right-hand column sits against the mark's bottom rather than hanging off its top:
+            // the mark is the tall thing here, and text centred beside it reads as floating, with
+            // the name crowding the first row of the mark's curve.
             let mark = logo::mark();
             let rows = mark.len().max(right.len());
-            let pad = rows.saturating_sub(right.len()) / 2;
+            let pad = rows.saturating_sub(right.len());
             for i in 0..rows {
                 let mut spans: Vec<Span<'static>> = Vec::new();
                 match mark.get(i) {
@@ -630,8 +634,11 @@ fn colour_for(label: &str) -> Color {
     }
 }
 
-fn transcript(f: &mut Frame, app: &App, area: Rect, committed: usize) {
-    let lines = build_lines_of(&app.blocks, app, area.width as usize, area.height as usize);
+fn transcript(f: &mut Frame, app: &App, area: Rect, committed: usize, room: usize) {
+    // The same budget the printer used: a block built against a different one comes out a different
+    // shape, and then `committed` counts lines the window never saw. Only the window is short, and
+    // the window takes a tail of the same list.
+    let lines = build_lines_of(&app.blocks, app, area.width as usize, room);
     // Whatever is before `committed` is already in the terminal's scrollback. What is left is the
     // turn in flight, and only its tail can be on screen at once.
     let rest: Vec<Line> = lines.into_iter().skip(committed).collect();
@@ -1544,11 +1551,11 @@ mod tests {
         assert!(app.menu.is_some());
         for (w, h) in [(80, 24), (30, 12), (20, 6), (8, 5), (80, 4), (3, 3)] {
             let mut term = ratatui::Terminal::new(TestBackend::new(w, h)).expect("test terminal");
-            term.draw(|f| draw(f, &app, 0))
+            term.draw(|f| draw(f, &app, 0, usize::MAX))
                 .expect("the draw must not panic");
         }
         let mut term = ratatui::Terminal::new(TestBackend::new(80, 24)).expect("test terminal");
-        term.draw(|f| draw(f, &app, 0)).expect("draw");
+        term.draw(|f| draw(f, &app, 0, usize::MAX)).expect("draw");
         let screen: String = term
             .backend()
             .buffer()
@@ -1587,7 +1594,7 @@ mod tests {
         ];
         app.open_providers(&routes, Some("local"));
         let mut term = ratatui::Terminal::new(TestBackend::new(80, 22)).expect("test terminal");
-        term.draw(|f| draw(f, &app, 0)).expect("draw");
+        term.draw(|f| draw(f, &app, 0, usize::MAX)).expect("draw");
         let screen: String = term
             .backend()
             .buffer()
@@ -1640,7 +1647,7 @@ mod tests {
         assert_eq!(picker.items[0].note, "");
 
         let mut term = ratatui::Terminal::new(TestBackend::new(72, 20)).expect("test terminal");
-        term.draw(|f| draw(f, &app, 0)).expect("draw");
+        term.draw(|f| draw(f, &app, 0, usize::MAX)).expect("draw");
         let screen: String = term
             .backend()
             .buffer()
