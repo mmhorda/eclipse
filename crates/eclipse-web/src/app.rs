@@ -1584,6 +1584,15 @@ mod tests {
     }
 
     fn state(dir: &std::path::Path, configured: bool) -> Shared {
+        state_with(dir, configured, None)
+    }
+
+    /// The same router state, with a config file the settings endpoints can read and write.
+    fn state_with(
+        dir: &std::path::Path,
+        configured: bool,
+        config: Option<std::path::PathBuf>,
+    ) -> Shared {
         let store = SessionStore::new(dir.join("sessions"));
         let agent = configured.then(|| {
             Arc::new(Agent::new(
@@ -1594,12 +1603,15 @@ mod tests {
                 3,
             ))
         });
-        Arc::new(authed(
-            agent,
-            store,
-            "test-<model>",
-            (!configured).then(|| "provider.base_url is not set".into()),
-        ))
+        Arc::new(
+            authed(
+                agent,
+                store,
+                "test-<model>",
+                (!configured).then(|| "provider.base_url is not set".into()),
+            )
+            .with_config_path(config, None),
+        )
     }
 
     /// The response body as text: the refusals are read by a person, so what they say is tested.
@@ -1692,6 +1704,159 @@ mod tests {
         assert!(at("null", Some(&other_csrf), &id).is_some());
     }
 
+    /// A signed-in cookie jar and the page's CSRF token, for a router built on `dir`.
+    async fn sign_in(app: &axum::Router) -> (String, String) {
+        let r = app
+            .clone()
+            .oneshot(
+                HttpRequest::post("/login")
+                    .header("host", "127.0.0.1:8787")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("token={TOKEN}")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::SEE_OTHER, "signed in");
+        let cookie = r
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("a session cookie")
+            .to_string();
+        let jar = cookie.split(';').next().unwrap().to_string();
+        let page = body_text(
+            app.clone()
+                .oneshot(
+                    HttpRequest::get("/")
+                        .header("host", "127.0.0.1:8787")
+                        .header("cookie", &jar)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let csrf = csrf_of(&page);
+        (jar, csrf)
+    }
+
+    #[tokio::test]
+    async fn the_settings_endpoints_read_the_file_write_it_and_never_show_a_secret() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"seed\"\n",
+        )
+        .unwrap();
+        let app = router(state_with(dir.path(), true, Some(config_path.clone())));
+        let (jar, csrf) = sign_in(&app).await;
+
+        // GET: the catalogue `/settings` prints and `config keys` lists.
+        let body = body_text(
+            app.clone()
+                .oneshot(
+                    HttpRequest::get("/api/settings")
+                        .header("host", "127.0.0.1:8787")
+                        .header("cookie", &jar)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("json");
+        let keys: Vec<&str> = parsed["settings"]
+            .as_array()
+            .expect("a settings array")
+            .iter()
+            .filter_map(|s| s["key"].as_str())
+            .collect();
+        assert!(keys.contains(&"provider.model"), "{keys:?}");
+
+        // POST: one key, typed the way a person types it — the same parse `config set` uses.
+        let written = body_text(
+            app.clone()
+                .oneshot(
+                    HttpRequest::post("/api/settings")
+                        .header("host", "127.0.0.1:8787")
+                        .header("cookie", &jar)
+                        .header("x-eclipse-csrf", &csrf)
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            r#"{"key":"provider.model","value":"qwen3-coder"}"#,
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let parsed: serde_json::Value = serde_json::from_str(&written).expect("json");
+        assert_eq!(parsed["key"], "provider.model");
+        assert_eq!(parsed["value"], "\"qwen3-coder\"");
+        assert_eq!(parsed["is_default"], false);
+        // The file, not a copy in memory: this is what the next run loads.
+        let on_disk = std::fs::read_to_string(&config_path).unwrap();
+        assert!(on_disk.contains("qwen3-coder"), "{on_disk}");
+    }
+
+    #[tokio::test]
+    async fn a_key_nothing_reads_is_refused_rather_than_written() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[provider]\nmodel = \"seed\"\n").unwrap();
+        let app = router(state_with(dir.path(), true, Some(path.clone())));
+        let (jar, csrf) = sign_in(&app).await;
+        let r = app
+            .clone()
+            .oneshot(
+                HttpRequest::post("/api/settings")
+                    .header("host", "127.0.0.1:8787")
+                    .header("cookie", &jar)
+                    .header("x-eclipse-csrf", &csrf)
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"key":"nope.nope","value":"1"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(!on_disk.contains("nope"), "{on_disk}");
+    }
+
+    #[tokio::test]
+    async fn a_secret_setting_is_listed_without_its_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[provider]\napi_key = \"sk-live-0123456789abcdef\"\n",
+        )
+        .unwrap();
+        let app = router(state_with(dir.path(), true, Some(path)));
+        let (jar, _csrf) = sign_in(&app).await;
+        let page = body_text(
+            app.clone()
+                .oneshot(
+                    HttpRequest::get("/api/settings")
+                        .header("host", "127.0.0.1:8787")
+                        .header("cookie", &jar)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(!page.contains("sk-live"), "the key leaked: {page}");
+        assert!(page.contains("\"secret\":true"), "{page}");
+        assert!(page.contains("\"set\":true"), "{page}");
+    }
     #[tokio::test]
     async fn a_browser_that_reports_no_origin_can_sign_in_and_then_act() {
         let dir = tempfile::tempdir().unwrap();
@@ -1817,8 +1982,8 @@ mod tests {
         // chat, cancel, sign-out, and the session writes (rename, pin, delete).
         assert_eq!(
             page.matches("await post(").count(),
-            6,
-            "model, approval, chat, cancel, logout and the session writes"
+            7,
+            "model, settings, approval, chat, cancel, logout and the session writes"
         );
         assert!(page.contains("'X-Eclipse-CSRF': CSRF"), "{page:.0}");
         assert!(page.contains("id=\"logout\""), "sign-out is a fetch too");
@@ -3091,6 +3256,15 @@ mod tests {
         // A model name is endpoint- and config-written text; rows are built as text, never markup.
         assert!(INDEX_HTML.contains("b.textContent = text"));
         assert!(!INDEX_HTML.contains("innerHTML"));
+        // The settings panel goes through the same rules: `/api/settings` both ways, rows as text.
+        assert!(
+            INDEX_HTML.contains("/api/settings"),
+            "the catalogue is asked for"
+        );
+        assert!(
+            INDEX_HTML.contains("b.textContent = row.key"),
+            "a value is text, not markup"
+        );
     }
 
     #[tokio::test]

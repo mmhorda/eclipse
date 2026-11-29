@@ -20,6 +20,18 @@
   #modellist button:hover:not(:disabled) { background:#222a34; }
   #modellist button.current { border-left-color:var(--accent); color:var(--accent); }
   #modellist button.dim { color:var(--dim); }
+  #settings { display:block; width:100%; margin:8px 0; background:transparent; color:var(--dim);
+    border:1px solid var(--line); border-radius:8px; padding:5px 0; cursor:pointer; }
+  #settingspanel { border:1px solid var(--line); border-radius:8px; margin-bottom:8px; }
+  #setfind { width:100%; box-sizing:border-box; background:transparent; color:var(--fg);
+    border:0; border-bottom:1px solid var(--line); padding:5px 10px; font:12px ui-monospace, monospace; }
+  #settingslist { max-height:40vh; overflow:auto; }
+  #settingslist button { display:block; width:100%; text-align:left; background:transparent; border:0;
+    color:var(--fg); font:12px/1.5 ui-monospace, monospace; padding:3px 10px; cursor:pointer;
+    overflow-wrap:anywhere; }
+  #settingslist button:hover { background:#222a34; }
+  #settingslist button.dim { color:var(--dim); }
+  #settingsnote { color:var(--dim); font-size:11px; padding:5px 10px; }
   #modelnote { color:var(--dim); font-size:11px; line-height:1.4; padding:4px 13px 8px; }
   #new { margin:10px; padding:8px; background:transparent; color:var(--accent); border:1px solid var(--line); border-radius:6px; cursor:pointer; }
   #logout { margin:10px; }
@@ -73,6 +85,14 @@
          aria-label="search the transcripts">
   <div id="findinfo"></div>
   <ul id="sessions">{{SESSIONS}}</ul>
+  <button id="settings" type="button" aria-expanded="false"
+          title="every key this build reads, as the file says it">settings</button>
+  <div id="settingspanel" hidden>
+    <input id="setfind" type="search" placeholder="filter keys…" autocomplete="off"
+           aria-label="filter the settings list">
+    <div id="settingslist"></div>
+    <div id="settingsnote">click a key to change it; `/set` does the same in the terminal</div>
+  </div>
   <form id="logout"><button type="submit">Sign out</button></form>
 </aside>
 <main>
@@ -469,7 +489,97 @@
   });
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape' && !models.hidden) { e.preventDefault(); closeModels(); }
+    if (e.key === 'Escape' && !setPanel.hidden) { e.preventDefault(); closeSettings(); }
   });
+  document.addEventListener('click', e => {
+    if (setPanel.hidden) return;
+    if (setPanel.contains(e.target) || setLabel.contains(e.target)) return;
+    // A `prompt` is outside the document: closing on the click that follows it would undo the
+    // list the person just changed a row in.
+    if (e.target === setList || setList.contains(e.target)) return;
+    closeSettings();
+  });
+
+  // The settings panel: the same key catalogue `/settings` prints and `eclipse config keys` lists,
+  // read from and written to the config file on every opening — the file is what the next run
+  // loads, so the file is what this shows.
+  const setLabel = document.getElementById('settings');
+  const setPanel = document.getElementById('settingspanel');
+  const setList = document.getElementById('settingslist');
+  const setFind = document.getElementById('setfind');
+  const setNote = document.getElementById('settingsnote');
+  let setRows = [];
+  let setSeq = 0;
+
+  function closeSettings() {
+    setSeq++;
+    setPanel.hidden = true;
+    setLabel.setAttribute('aria-expanded', 'false');
+    setList.textContent = '';
+    setFind.value = '';
+    setNote.textContent = '';
+  }
+
+  function showSettings() {
+    const q = setFind.value.trim().toLowerCase();
+    setList.textContent = '';
+    let shown = 0;
+    for (const row of setRows) {
+      if (q && !row.k.toLowerCase().includes(q)) continue;
+      shown++;
+      // A key, its value, and where the value came from. Rows are built as text, never as
+      // markup: a value in a config file is a string somebody typed.
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = row.is_default ? 'dim' : '';
+      b.textContent = row.key + ' = ' + row.value + (row.is_default ? '  (default)' : '');
+      b.title = row.secret
+        ? 'a secret: type a new value, or ${ENV} to read it from the environment'
+        : row.applies;
+      b.addEventListener('click', () => editSetting(row));
+      setList.appendChild(b);
+    }
+    if (shown === 0) setNote.textContent = 'no key matches that';
+  }
+
+  async function editSetting(row) {
+    // `prompt` rather than an inline editor: the composer already owns the keyboard, and a key
+    // that takes a free-text value has no shape to validate against beyond the parse below.
+    const current = row.secret ? '' : row.value;
+    const value = window.prompt(row.key + '\n\n' + (row.secret ? '(a secret: the value is not shown)' : 'now: ' + current), current);
+    if (value === null) return;
+    try {
+      const r = await post('/api/settings', { key: row.key, value });
+      if (r.status === 401) return location.reload();
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) { setNote.textContent = data.error || ('HTTP ' + r.status); return; }
+      const i = setRows.findIndex(x => x.key === data.key);
+      if (i >= 0) setRows[i] = data; else setRows.push(data);
+      setNote.textContent = data.key + ' = ' + data.value + ' · written to the file; ' + data.applies;
+      showSettings();
+    } catch (e) { setNote.textContent = String(e); }
+  }
+
+  setLabel.addEventListener('click', async () => {
+    if (!setPanel.hidden) return closeSettings();
+    const mine = ++setSeq;
+    setPanel.hidden = false;
+    setLabel.setAttribute('aria-expanded', 'true');
+    setList.textContent = '';
+    setNote.textContent = 'reading the config…';
+    let r;
+    try { r = await fetch('/api/settings'); }
+    catch (e) { if (mine === setSeq) setNote.textContent = String(e); return; }
+    if (r.status === 401) return location.reload();
+    const data = await r.json().catch(() => ({}));
+    if (mine !== setSeq) return;
+    if (!r.ok) { setNote.textContent = data.error || ('HTTP ' + r.status); return; }
+    setRows = data.settings || [];
+    setNote.textContent = setRows.length + ' key(s) in ' + (data.profile || 'default') +
+      ' · click a key to change it; the next run uses it';
+    showSettings();
+  });
+  setFind.addEventListener('input', showSettings);
 
   const pendingApprovals = new Map();
   const outcomes = { approved: 'Approved', denied: 'Denied', timeout: 'No answer: declined', cancelled: 'Cancelled' };
