@@ -408,6 +408,21 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// How long ago a stored timestamp is, in the words a person would use. `0` says nothing
+/// rather than claiming 1970: a session imported with no readable record has no time.
+pub fn ago_words(at_ms: u64) -> String {
+    if at_ms == 0 {
+        return String::new();
+    }
+    let secs = now_ms().saturating_sub(at_ms) / 1000;
+    match secs {
+        0..=59 => "just now".to_string(),
+        60..=3_599 => format!("{}m ago", secs / 60),
+        3_600..=86_399 => format!("{}h ago", secs / 3_600),
+        _ => format!("{}d ago", secs / 86_400),
+    }
+}
+
 /// Ids become file names, so only a conservative character set is accepted.
 pub fn validate_id(id: &str) -> Result<()> {
     let ok = !id.is_empty()

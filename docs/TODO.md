@@ -6,7 +6,7 @@ milestone below carries the design decisions already made so they are not re-lit
 
 - **Name:** Eclipse (repo, binaries, config/state directories, `ECLIPSE_*` env vars).
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
-- **Status:** 0.4.1, alpha, **public**. M1–M23 are done: the core loop, the CLI, the full-screen
+- **Status:** 0.4.1, alpha, **public**. M1–M23 and M26 are done: the core loop, the CLI, the full-screen
   TUI, the loopback dashboard, sessions in SQLite with search, streaming, cancellation,
   approvals (in and out of process), plugins (command and MCP), profiles, skills, scripts,
   `execute_code`, deferred tools, compaction, provider routes and fallback, structured output,
@@ -20,8 +20,9 @@ milestone below carries the design decisions already made so they are not re-lit
 - **Since 0.3.0:** the dashboard takes a CSRF token for writes and no longer locks out a
   browser reporting `Origin: null` (0.3.1); `shell` runs commands in a namespace through
   bubblewrap — `process` by default, `fs` for a read-only machine (0.4.0–0.4.1). **Since 0.4.1
-  and unreleased:** M23 — sessions pinned, renamed and deleted from the dashboard. **Next:**
-  M24 settings and `eclipse doctor`, M25 the gateway, then the auxiliaries.
+  and unreleased:** M23 — sessions pinned, renamed and deleted from the dashboard — and M26 — the
+  archive injected as memory, on by default. **Next:** M24 settings and `eclipse doctor`, M25 the
+  gateway, then the auxiliaries.
 - **Read next:** [docs/USER.md](USER.md) for how it behaves today,
   [docs/TECHNICAL.md](TECHNICAL.md) for how it is built, [docs/RIG-STUDY.md](RIG-STUDY.md)
   for the gap analysis against rig.rs that M9–M15 come from.
@@ -44,7 +45,7 @@ Commit messages and `CHANGELOG.md` say what changed and when; this file says why
 
 `Order of work` · `Now` · M1 · M2 · M17 · M18 · M3 · M3b · M4 (+ state) · M5 (+ state) · M5.4 ·
 M5.5 · M6 · M16 · M7 · M8 · M9 (+ M9b state) · M10 · M11 · M12 (+ 3 state slices) · M13 · M14 ·
-M22 · M15 · M19 (+ state) · M20 · M21 · M23 · M24 · M25 · Later · Decisions · If this session is dead
+M22 · M15 · M19 (+ state) · M20 · M21 · M23 · M26 · M24 · M25 · Later · Decisions · If this session is dead
 
 ## Order of work
 
@@ -98,7 +99,8 @@ gap, so nothing in M8 is open. The follow-up tail closed with it: **M5.4's lefto
 
 **The next two are new, and neither is started.** M24 and M25 below — settings you can change
 without editing TOML, and the gateway that keeps the whole thing running. **M23 is done**
-(`## M23 state`). The *Later* list keeps the auxiliaries (search, sight, hands) and the
+(`## M23 state`), and so is **M26** (`## M26 state`), which was the gap Max found between the two:
+cross-session search existed as a tool and never as a memory. The *Later* list keeps the auxiliaries (search, sight, hands) and the
 session-recall and self-knowledge requests; none of those has a design yet.
 
 **Still to build** — the whole of it, in the order above:
@@ -121,10 +123,10 @@ since a service that stays up is only worth having once there is something to co
 up.
 
 **State:** every milestone the tables below name is **done** — M1, M2, M3, M3b, M4, M5, M5.4, M5.5,
-M5.6, M6, M7, M8, M9, M9b, M10, M11, M12, M13, M14, M15, M16, M17, M18, M19, M20, M21, M22, M23. `.env`, precedence
+M5.6, M6, M7, M8, M9, M9b, M10, M11, M12, M13, M14, M15, M16, M17, M18, M19, M20, M21, M22, M23, M26. `.env`, precedence
 and redaction, `[cli]`, `[web]`, the hook surface, the context files, skills, MCP, durable
 approvals, structured output and compaction are all in, and every one of them drives something
-real; 1 110 tests, `fmt` + `clippy -D warnings` clean, CI green on every push. M1's `[user]` section
+real; 1 119 tests, `fmt` + `clippy -D warnings` clean, CI green on every push. M1's `[user]` section
 landed with M2, which is what it was waiting for.
 
 **What "done" does not mean.** It means the milestone's own acceptance criteria are met and pinned
@@ -2501,6 +2503,75 @@ What it needs:
 model endpoint is reported by health and by `doctor` rather than by a timeout in the middle of a
 conversation; and a scheduled upgrade check logs what it found without changing anything. Size **L**.
 
+## M26 — Cross-session recall: the archive as memory
+
+**Why it exists.** Max, 2026-11-29: *"cross sessions should feel like memory the way Hermes does
+it. computational search cross sessions."* He was right that it was not there, and the reason is
+worth keeping: `session_search` already searched every session, but only when the model chose to
+ask, and its `query` shape without a session answered from the *current* session — so "3 other
+sessions had matches" named none of them and the pointer was a dead end. The mechanism existed;
+the reach did not.
+
+**What it is.** Two halves, both computed, neither one a model call:
+
+1. **`recall-sessions`, an `on_completion_call` hook, on by default.** Before the first model
+   request of each prompt it searches this profile's archive for the prompt's content words and
+   injects the closest earlier sessions as a labelled document ahead of the conversation. One
+   row per session, scored by how many of the prompt's terms the row holds, capped by
+   `results` and `budget_chars`, silent when there is nothing. The gate is that the newest
+   message is the user's: once per prompt, never again for that prompt's tool round-trips.
+2. **`session_search` with an archive shape.** A `query` with no `session` searches every session
+   and answers with the sessions that matched — id, title, age, row — so the model can follow a
+   pointer instead of being told one exists. Naming a session narrows it, and a miss still lists
+   which other sessions matched.
+
+**Done when:** a fact that exists only in an earlier session's transcript is in the first request
+of a new session, with the session named and the way to read around it; the hook fires once per
+prompt; a prompt with no match, or one shorter than `min_query_chars`, changes nothing; the
+injected text never exceeds `budget_chars` with its pointer included; the archive search names
+every session it matched; and a run with the hook off cannot answer from an earlier session when
+the lookup tools are disabled too. Size **M**.
+
+### M26 state — what landed
+
+**Done, and verified twice: by test and by hand against the local model.**
+
+- `hooks::RecallSessions` with `RecallSettings { results, budget_chars, min_query_chars,
+  include_this_session }`, `SHIPPED` and `DEFAULT_ORDER` carrying it, `describe()` naming both
+  hooks in `config show`, and the starter config documenting the table. `hooks::from_config`
+  now takes `&SessionStore` — the one builder, so a hook cannot invent its own state directory.
+- `recall_terms` (content words, stopwords, dedupe, ten max) is a public function with its own
+  test: it is the part that decides what the archive is asked, and it must be the same answer
+  twice for the same sentence.
+- A shared `session::ago_words` renders "3d ago" for both the hook and the tool, so the two
+  surfaces cannot spell an age differently.
+- `session_search`: `query` without `session` is archive-wide (at most three rows per session, so
+  one chatty conversation cannot fill the list), names each session with its title and age,
+  marks a hit in the running session `this session`, and closes with the way to read around a
+  row. A named session that misses lists the sessions that matched instead of counting them.
+- **Tests.** Hook: injects an earlier session and not the current one; `include_this_session`
+  brings it back; a short prompt and a tool round-trip both proceed untouched; no match is
+  silent; a budget that cannot fit the heading and the pointer injects nothing, one that can
+  never exceeds it; a setting out of range is refused with its bounds. Tool: archive-wide search
+  names every session it found; a narrowed search still names the others. End to end
+  (`tests/hooks_wiring.rs`): a real `Agent` from a real config puts an earlier session in the
+  **first** request and injects it exactly once.
+- **By hand, on the local model** (`inkling-2-mini` on `:18045`, two scratch profiles): with
+  `shell`, `memory`, `session_search`, `script`, `fetch` and `execute_code` all disabled, a
+  prompt asking for a code that only exists in an earlier transcript is answered correctly, and
+  stderr carries `note: recall-sessions added 2 excerpts from 2 earlier session(s)`. The same
+  blind setup with `order = ["redact-secrets"]` answers *"I don't have a vault or its unlock
+  code"* — which is what makes the first run mean something.
+
+**Deliberately not done.** The rest of Hermes' shape set: lineage dedup (two compressions of the
+same conversation are not two conversations), demotion of automation sources so a busy `cron`
+job cannot crowd out the user's own sessions, adaptive hydration (only the top hit carrying a
+full bookend window), and a browse-recents shape. Also not done: recalling memories *written* by
+the `memory` tool rather than rows of transcripts (different store, different budget), and any
+ranking by embeddings — FTS plus term overlap is what fits inside a hook that runs on every
+prompt. `recall-sessions` has no per-turn "why" in the transcript: its note is on stderr, and the
+injected block itself says which session and row each line came from.
+
 ## Later — asked for, not scheduled
 
 Not milestones. Nothing here has a design yet, none of it blocks the order above, and all of it
@@ -2522,24 +2593,12 @@ is a request rather than a plan: kept so it is not lost in a chat log.
   mid-task. Order: search first (cheapest, biggest unlock), then vision, then the browser
   (heaviest, and the one that needs a container). Not scheduled.
 
-- **session_search, Hermes-shaped.** Eclipse ships a `session_search` tool (three shapes:
-  the window a `[#N]` names, a keyword search, the newest rows; session-scoped by default).
-  Hermes' is bigger and deliberately not LLM-driven: FTS5 discovery over the archive deduped
-  by compression lineage, with a demotion pass so automation sources (cron) cannot starve the
-  user's own interactive sessions, adaptive detail hydration (only the top result carries a
-  full bookend window; the rest get the anchor row), scroll-around-a-message, in-session
-  search, a whole-session read, and a browse-recents shape. Two differences, both worth
-  closing, in order of value: (a) **inject the recall rather than only letting the model
-  ask for it** — Hermes' memory providers prefetch keyed on the user's text (computed, no
-  model call) and put the result in the system prompt, so the agent knows the facts before
-  the first model request; the tool remains the escape hatch for detail. Eclipse has the
-  store and the FTS to do the same (`store.search`), and the compiled handoff already cites
-  `[#N]` refs — an auto-injected prefetch of the top matches plus a one-line "use
-  session_search for detail" pointer would cover both. (b) **The full shape set** (discovery
-  with lineage dedup and demotion, scroll, read, browse) — the current three-shape tool
-  covers the handoff's needs but not "what did we do earlier" for long sessions.
-  Max, 2026-11-29: "check how it is done and do the same way on eclipse. i like how it works."
-  Not scheduled; needs a design pass (a prefetch gate and its failure mode first).
+- **The rest of `session_search`, Hermes-shaped.** M26 closed the two halves that mattered —
+  the injected recall and archive-wide discovery. What remains of Hermes' shape set is lineage
+  dedup (a session compressed twice is one conversation, not two), demotion so an automation
+  source cannot starve the user's own sessions, adaptive hydration (only the top hit carrying a
+  full bookend window), and a browse-recents shape. Each is a ranking refinement on a mechanism
+  that now exists; none is scheduled.
 
 - **Eclipse knows how to use and extend Eclipse.** The user should be able to ask the agent
   how to use or extend Eclipse — its features, configuration and plugins — and get a real
