@@ -207,6 +207,10 @@ pub struct App {
     pub ticks: u64,
     /// Set when the last run failed, so the composer keeps the text that failed.
     pub last_error: Option<String>,
+    /// The config file this interface was started with. `/settings` lists it, `/set` writes it.
+    /// A field rather than an argument because `act` is called from tests all over the tree and
+    /// threading a path through every one of them would be churn for one command.
+    pub config_path: Option<std::path::PathBuf>,
     /// Pastes that were too big, or too multi-line, to sit in a one-line composer. The line shows
     /// a chip and this keeps the text, which goes back in on submit.
     pub pastes: Vec<Paste>,
@@ -623,6 +627,7 @@ impl App {
             quit: false,
             ticks: 0,
             last_error: None,
+            config_path: None,
             pastes: Vec::new(),
         }
     }

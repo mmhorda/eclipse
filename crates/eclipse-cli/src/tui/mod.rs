@@ -156,6 +156,8 @@ pub struct Setup {
     /// bool says whether that conversation was cut off mid-tool-call.
     pub history: Option<(Vec<Block>, bool)>,
     pub yes: bool,
+    /// The config file this process read, for `/settings` and `/set`.
+    pub config_path: Option<std::path::PathBuf>,
     /// The update notice, if there is one to say: shown once as a note, because a line printed
     /// to the terminal before the screen is taken over would be gone before anyone read it.
     pub notice: Option<String>,
@@ -178,6 +180,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
         session,
         history,
         yes,
+        config_path,
         notice,
         hook_notes,
     } = setup;
@@ -216,6 +219,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     }
     app.session = session;
     app.status.session = app.session.clone();
+    app.config_path = config_path.clone();
     let agent = Arc::new(agent);
     // One set for the whole interface session: "allow shell for this session" has to answer
     // the next `shell` without a modal, including the one in the next turn.
@@ -1022,6 +1026,22 @@ enum Command {
 const KEY_HINTS: &str =
     "keys: / menu · tab complete · ↑↓ choose · esc stop · wheel or ⇧↑/⇧↓ scroll (⇧drag to select) · ⌃U clear line · ⌃D quit";
 
+/// The list and the write live in `settings_cli` so the REPL answers with the same words.
+fn settings_table(app: &App) -> String {
+    match &app.config_path {
+        Some(path) => crate::settings_cli::table(path, app.profile.as_deref()),
+        None => "this interface was started without a config file: nothing to list".to_string(),
+    }
+}
+
+fn set_one(app: &App, key: &str, value: &str) -> Result<String, String> {
+    let path = app
+        .config_path
+        .clone()
+        .ok_or_else(|| "this interface was started without a config file".to_string())?;
+    crate::settings_cli::set_one(&path, app.profile.as_deref(), key, value)
+}
+
 /// The words come from `commands::COMMANDS`; the `match` stays a `match` because the handlers
 /// need the interface's own state, and the drift test below holds it to the table.
 fn command(app: &mut App, cmd: &str, running_cancel: &mut Option<Cancel>) -> Command {
@@ -1052,6 +1072,20 @@ fn command(app: &mut App, cmd: &str, running_cancel: &mut Option<Cancel>) -> Com
         "/status" => {
             let detail = app.status.detail(&crate::ui::Style::plain());
             app.note(NoteKind::Info, detail.trim_start().to_string());
+        }
+        "/settings" => app.note(NoteKind::Info, settings_table(app)),
+        "/set" => {
+            let words: Vec<&str> = arg.split_whitespace().collect();
+            match words.split_first() {
+                Some((key, rest)) if !rest.is_empty() => match set_one(app, key, &rest.join(" ")) {
+                    Ok(said) => app.note(NoteKind::Info, said),
+                    Err(why) => app.note(NoteKind::Warn, why),
+                },
+                _ => app.note(
+                    NoteKind::Warn,
+                    "usage: /set <key> <value> — the keys are in /settings",
+                ),
+            }
         }
         "/clear" => app.blocks.clear(),
         "/compress" => return Command::Compress,
@@ -1374,6 +1408,8 @@ mod tests {
                 "/resume",
                 "/model",
                 "/id",
+                "/settings",
+                "/set",
                 "/status",
                 "/compress",
                 "/clear",
@@ -1456,13 +1492,13 @@ mod tests {
     fn a_typed_letter_refilters_and_no_match_closes_the_menu() {
         let mut a = app();
         typed(&mut a, "/s");
-        assert_eq!(menu_names(&a), ["/resume", "/status"]);
+        assert_eq!(menu_names(&a), ["/resume", "/settings", "/set", "/status"]);
         typed(&mut a, "t");
-        assert_eq!(menu_names(&a), ["/status"]);
+        assert_eq!(menu_names(&a), ["/status"], "`/st` matches one command");
         act(&mut a, key(KeyCode::Backspace));
-        assert_eq!(menu_names(&a), ["/resume", "/status"]);
+        assert_eq!(menu_names(&a), ["/resume", "/settings", "/set", "/status"]);
         act(&mut a, key(KeyCode::Backspace));
-        assert_eq!(menu_names(&a).len(), 9, "back to the bare slash");
+        assert_eq!(menu_names(&a).len(), 11, "back to the bare slash");
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "an empty line has no menu");
 
@@ -1518,7 +1554,7 @@ mod tests {
         act(&mut a, key(KeyCode::Esc));
         assert!(a.menu.is_none());
         act(&mut a, key(KeyCode::Tab));
-        assert_eq!(menu_names(&a), ["/resume", "/status"]);
+        assert_eq!(menu_names(&a), ["/resume", "/settings", "/set", "/status"]);
         assert_eq!(a.input, "/s", "opening it does not touch the line");
     }
 

@@ -5,6 +5,7 @@ mod markdown;
 mod release;
 mod repl;
 mod scripts_cli;
+mod settings_cli;
 mod setup;
 mod skills_cli;
 mod status;
@@ -814,6 +815,7 @@ fn repl_command(
     session: &mut Option<String>,
     status: &status::Status,
     out: &Style,
+    settings: Option<(&std::path::Path, Option<&str>)>,
 ) -> Option<ReplStep> {
     use commands::{Front, Parsed};
     if !line.starts_with('/') {
@@ -838,6 +840,27 @@ fn repl_command(
             ReplStep::Say(out.dim("new session"))
         }
         "/id" => ReplStep::Say(session.as_deref().unwrap_or("(none yet)").to_string()),
+        "/settings" => ReplStep::Say(match settings {
+            Some((path, profile)) => settings_cli::table(path, profile),
+            None => "this session was started without a config file: nothing to list".to_string(),
+        }),
+        "/set" => {
+            let Some((path, profile)) = settings else {
+                return Some(ReplStep::Refused(
+                    "this session was started without a config file".into(),
+                ));
+            };
+            let words: Vec<&str> = line.split_whitespace().skip(1).collect();
+            match words.split_first() {
+                Some((key, rest)) if !rest.is_empty() => {
+                    match settings_cli::set_one(path, profile, key, &rest.join(" ")) {
+                        Ok(said) => ReplStep::Say(out.dim(&said)),
+                        Err(why) => ReplStep::Refused(why),
+                    }
+                }
+                _ => ReplStep::Refused("usage: /set <key> <value>".into()),
+            }
+        }
         "/compress" => ReplStep::Compress,
         _ => ReplStep::Refused("unknown command; try /help".into()),
     })
@@ -846,6 +869,7 @@ fn repl_command(
 async fn repl(
     agent: Agent,
     cfg: &Config,
+    config_path: Option<std::path::PathBuf>,
     mut session: Option<String>,
     yes: bool,
     history: Option<PathBuf>,
@@ -889,7 +913,10 @@ async fn repl(
         if line.is_empty() {
             continue;
         }
-        match repl_command(line, &mut session, &status, &out) {
+        let settings = config_path
+            .as_deref()
+            .map(|path| (path, cfg.profile.as_deref()));
+        match repl_command(line, &mut session, &status, &out, settings) {
             None => {}
             Some(ReplStep::Quit) => break,
             Some(ReplStep::Say(text)) => {
@@ -3157,6 +3184,9 @@ async fn real_main() -> Result<()> {
                     profile: cfg.profile.clone(),
                     session: cli.session.clone(),
                     yes: allow_all(cli.yes, &cfg),
+                    // `/settings` reads this file and `/set` writes it, so it has to be the file
+                    // this process actually read, not the default one.
+                    config_path: config_target(&cli).ok(),
                     notice: update_check.notice.clone(),
                     hook_notes,
                 };
@@ -3165,6 +3195,7 @@ async fn real_main() -> Result<()> {
                 repl(
                     agent,
                     &cfg,
+                    config_target(&cli).ok(),
                     cli.session.clone(),
                     allow_all(cli.yes, &cfg),
                     history,
@@ -3286,13 +3317,18 @@ mod tests {
         for c in COMMANDS {
             for word in std::iter::once(c.name).chain(c.aliases.iter().copied()) {
                 let mut session = Some("s1".to_string());
-                let got = repl_command(word, &mut session, &status, &Style::plain());
+                let got = repl_command(word, &mut session, &status, &Style::plain(), None);
                 if c.front.serves(Front::Repl) {
+                    // `/set` with no argument is handled and says how to use it, which is not the
+                    // same thing as unimplemented.
+                    let handled = matches!(
+                        got,
+                        Some(ReplStep::Quit | ReplStep::Say(_) | ReplStep::Compress)
+                    ) || matches!(&got, Some(ReplStep::Refused(why))
+                        if why.starts_with("usage:") || why.contains("config file"));
+                    let _ = c;
                     assert!(
-                        matches!(
-                            got,
-                            Some(ReplStep::Quit | ReplStep::Say(_) | ReplStep::Compress)
-                        ),
+                        handled,
                         "{word} is in the table but the REPL does not run it"
                     );
                 } else {
@@ -3327,7 +3363,7 @@ mod tests {
             "/exit now",
         ] {
             let mut session = None;
-            match repl_command(word, &mut session, &status, &Style::plain()) {
+            match repl_command(word, &mut session, &status, &Style::plain(), None) {
                 Some(ReplStep::Refused(why)) => assert!(why.contains("unknown"), "{word}: {why}"),
                 _ => panic!("{word:?} ran"),
             }
@@ -3339,7 +3375,7 @@ mod tests {
         let mut session = None;
         let status = repl_status();
         for line in ["hello", "hello /new", "what does /new do"] {
-            assert!(repl_command(line, &mut session, &status, &Style::plain()).is_none());
+            assert!(repl_command(line, &mut session, &status, &Style::plain(), None).is_none());
         }
     }
 
@@ -3347,7 +3383,7 @@ mod tests {
     fn the_repl_help_is_the_table_for_the_repl_and_names_no_full_screen_command() {
         let mut session = None;
         let Some(ReplStep::Say(help)) =
-            repl_command("/help", &mut session, &repl_status(), &Style::plain())
+            repl_command("/help", &mut session, &repl_status(), &Style::plain(), None)
         else {
             panic!("/help did not print");
         };
@@ -3363,13 +3399,14 @@ mod tests {
     fn new_forgets_the_session_and_id_reports_it() {
         let status = repl_status();
         let mut session = Some("abc".to_string());
-        let Some(ReplStep::Say(id)) = repl_command("/id", &mut session, &status, &Style::plain())
+        let Some(ReplStep::Say(id)) =
+            repl_command("/id", &mut session, &status, &Style::plain(), None)
         else {
             panic!("/id did not print");
         };
         assert_eq!(id, "abc");
         assert!(matches!(
-            repl_command("/new", &mut session, &status, &Style::plain()),
+            repl_command("/new", &mut session, &status, &Style::plain(), None),
             Some(ReplStep::Say(_))
         ));
         assert!(session.is_none());
