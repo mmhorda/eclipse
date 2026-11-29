@@ -383,6 +383,54 @@ pub fn held_locks(dir: &Path) -> Vec<HeldLock> {
 }
 
 #[cfg(unix)]
+/// A lock file nobody is holding: its holder is gone, so the kernel released the lock and the
+/// file is left behind. `eclipse doctor --fix` removes these.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleLock {
+    pub path: PathBuf,
+    /// What the file says held it, for the message: `pid 1234`, or `another process`.
+    pub holder: String,
+}
+
+/// The `<id>.lock` files in `dir` that are *not* held by a live process.
+///
+/// The counterpart of [`held_locks`]: that one answers "which sessions are in use", this one
+/// answers "which leftovers can be cleaned up". A file whose `flock` is free is a file whose
+/// holder died, because the kernel releases the lock then and nothing removes the file.
+pub fn stale_locks(dir: &Path) -> Vec<StaleLock> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut stale = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(id) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(".lock"))
+        else {
+            continue;
+        };
+        if validate_id(id).is_err() {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        if is_locked_by_another(&file) {
+            continue;
+        }
+        let holder = std::fs::read_to_string(&path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "another process".to_string());
+        stale.push(StaleLock { path, holder });
+    }
+    stale.sort_by(|a, b| a.path.cmp(&b.path));
+    stale
+}
+
 fn is_locked_by_another(file: &std::fs::File) -> bool {
     use std::os::unix::io::AsRawFd;
     // SAFETY: `file` owns a valid descriptor for the duration of the call.

@@ -1,0 +1,575 @@
+//! `eclipse doctor`: reach for each thing that can be wrong, and say what to do about it.
+//!
+//! The point is not a health score. It is that every finding carries **the command that fixes
+//! it**, and that the repairs which are safe to make unattended are made unattended: create a
+//! directory an install is supposed to have, restore a permission, clear a lock whose holder is
+//! gone, and drop a plugin that will not load from `[plugins] enabled` — that last one because an
+//! operator who has to remove a broken plugin by hand before the agent will start has been given
+//! a service that limps.
+//!
+//! Nothing here is a policy of its own. The probes read the same config, the same store, the same
+//! plugin and skill loaders the agent uses; a doctor with a second opinion about what "loads" is a
+//! doctor that reports green while the run fails.
+//!
+//! **What is deliberately not repaired.** A broken *skill* is named and left alone: there is no
+//! `[skills] disabled` list, and inventing one here would be a config key with one reader. A
+//! config that does not parse is not repaired at all — a guessed fix to somebody's file is worse
+//! than a sentence saying which line is wrong.
+
+use crate::config::{Config, EnvFn};
+use std::path::PathBuf;
+
+/// How bad a finding is. `Note` is information worth printing on a healthy install; `Problem` is
+/// something that will stop a run working.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Level {
+    Ok,
+    Note,
+    Warn,
+    Problem,
+}
+
+impl Level {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Level::Ok => "ok",
+            Level::Note => "note",
+            Level::Warn => "warn",
+            Level::Problem => "problem",
+        }
+    }
+}
+
+/// A repair that is safe to apply without asking.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Repair {
+    /// `mkdir -p`
+    MakeDir(PathBuf),
+    /// `chmod <mode>`, for a file that holds something private.
+    Chmod(PathBuf, u32),
+    /// Remove a session lock file whose holder is not running.
+    ClearLock(PathBuf),
+    /// Take a plugin out of `[plugins] enabled`, which is what makes the next run start clean.
+    DisablePlugin(String),
+}
+
+impl Repair {
+    /// One line saying what was done, for `--fix`'s output.
+    pub fn describe(&self) -> String {
+        match self {
+            Repair::MakeDir(p) => format!("created {}", p.display()),
+            Repair::Chmod(p, mode) => format!("set {} to {mode:o}", p.display()),
+            Repair::ClearLock(p) => format!("removed the stale lock {}", p.display()),
+            Repair::DisablePlugin(name) => {
+                format!("removed `{name}` from [plugins] enabled (the directory stays)")
+            }
+        }
+    }
+}
+
+/// One thing the doctor looked at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Finding {
+    pub level: Level,
+    /// The area, printed first: `config`, `provider`, `layout`, `permissions`, `sessions`,
+    /// `plugins`, `skills`, `shell`.
+    pub area: &'static str,
+    pub detail: String,
+    /// What a person should run, or change, when this is not `Ok`.
+    pub fix: Option<String>,
+    /// A repair `--fix` may apply. `None` means a human decision.
+    pub repair: Option<Repair>,
+}
+
+impl Finding {
+    pub fn ok(area: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            level: Level::Ok,
+            area,
+            detail: detail.into(),
+            fix: None,
+            repair: None,
+        }
+    }
+
+    pub fn new(level: Level, area: &'static str, detail: impl Into<String>) -> Self {
+        Self {
+            level,
+            area,
+            detail: detail.into(),
+            fix: None,
+            repair: None,
+        }
+    }
+
+    pub fn fix(mut self, what: impl Into<String>) -> Self {
+        self.fix = Some(what.into());
+        self
+    }
+
+    pub fn repair(mut self, repair: Repair) -> Self {
+        self.repair = Some(repair);
+        self
+    }
+}
+
+/// Whether anything is wrong, and how wrong.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Tally {
+    pub problems: usize,
+    pub warnings: usize,
+    pub repairable: usize,
+}
+
+impl Tally {
+    pub fn of(findings: &[Finding]) -> Tally {
+        let mut t = Tally::default();
+        for f in findings {
+            match f.level {
+                Level::Problem => t.problems += 1,
+                Level::Warn => t.warnings += 1,
+                _ => {}
+            }
+            if f.repair.is_some() {
+                t.repairable += 1;
+            }
+        }
+        t
+    }
+
+    /// `1 problem, 2 warnings` — or `nothing to fix` when there is nothing to say.
+    pub fn summary(&self) -> String {
+        if self.problems == 0 && self.warnings == 0 {
+            return "nothing to fix".to_string();
+        }
+        let mut parts = Vec::new();
+        if self.problems > 0 {
+            parts.push(format!("{} problem(s)", self.problems));
+        }
+        if self.warnings > 0 {
+            parts.push(format!("{} warning(s)", self.warnings));
+        }
+        parts.join(", ")
+    }
+}
+
+/// Everything that can be checked without a network.
+///
+/// `cfg` is the config that actually loaded — if it did not load, the caller says so and stops,
+/// because every probe below would then be guessing.
+pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
+    let mut found = Vec::new();
+    check_layout(cfg, env, &mut found);
+    check_permissions(cfg, env, &mut found);
+    check_sessions(cfg, env, &mut found);
+    check_plugins(cfg, env, &mut found);
+    check_skills(cfg, env, &mut found);
+    check_shell(cfg, env, &mut found);
+    found
+}
+
+/// The directories an install is supposed to have. A missing `skills/` is harmless; a missing
+/// state directory is a run that will fail on its first write, which is why it is a problem.
+fn check_layout(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
+    let mut made_note = Vec::new();
+    if let Some(dir) = cfg.global_context_dir(env) {
+        for name in ["memory", "skills", "plugins", "scripts"] {
+            let path = dir.join(name);
+            if path.is_dir() {
+                continue;
+            }
+            // `skills/`, `plugins/` and `scripts/` are created on demand by the thing that
+            // writes them; only `memory/` is expected from an install, and even that is created
+            // on first write. So these are notes, not problems.
+            made_note.push(name);
+            found.push(
+                Finding::new(
+                    Level::Note,
+                    "layout",
+                    format!(
+                        "{} does not exist yet (it is created on first use)",
+                        path.display()
+                    ),
+                )
+                .fix("nothing to do: `eclipse config init` creates the layout")
+                .repair(Repair::MakeDir(path.clone())),
+            );
+        }
+    }
+    if let Ok(dir) = cfg.sessions_dir(env) {
+        if !dir.is_dir() {
+            found.push(
+                Finding::new(
+                    Level::Warn,
+                    "layout",
+                    format!(
+                        "{} does not exist: the first run will create it",
+                        dir.display()
+                    ),
+                )
+                .fix("`eclipse sessions list` creates it, or `eclipse doctor --fix`")
+                .repair(Repair::MakeDir(dir.clone())),
+            );
+        }
+    }
+    if made_note.is_empty() {
+        found.push(Finding::ok(
+            "layout",
+            "the config, state and session directories exist",
+        ));
+    }
+}
+
+/// A file that holds a secret, or a session database, belongs to one user and to nobody else.
+#[cfg(unix)]
+fn check_permissions(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut checked = 0;
+    let mut bad = 0;
+    let mut wanted: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = cfg.global_context_dir(env) {
+        wanted.push(dir.join(".env"));
+        if let Some(profile) = cfg.global_context_dir(env) {
+            if cfg.profile_name() != "default" {
+                wanted.push(
+                    profile
+                        .join("profiles")
+                        .join(cfg.profile_name())
+                        .join(".env"),
+                );
+            }
+        }
+    }
+    if let Ok(dir) = cfg.sessions_dir(env) {
+        wanted.push(dir.join("sessions.db"));
+    }
+    for path in wanted {
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        checked += 1;
+        let mode = meta.permissions().mode() & 0o777;
+        if mode & 0o077 == 0 {
+            continue;
+        }
+        bad += 1;
+        found.push(
+            Finding::new(
+                Level::Warn,
+                "permissions",
+                format!(
+                    "{} is {mode:o}; only its owner should be able to read it",
+                    path.display()
+                ),
+            )
+            .fix(format!("chmod 600 {}", path.display()))
+            .repair(Repair::Chmod(path.clone(), 0o600)),
+        );
+    }
+    // One line per area: an `ok` under a warning about the same files reads as a contradiction.
+    if checked > 0 && bad == 0 {
+        found.push(Finding::ok("permissions", "private files are owner-only"));
+    }
+}
+
+#[cfg(not(unix))]
+fn check_permissions(_: &Config, _: EnvFn<'_>, _: &mut Vec<Finding>) {}
+
+/// The archive: it opens, it has full-text search, and no lock outlived the process that took it.
+fn check_sessions(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
+    let Ok(dir) = cfg.sessions_dir(env) else {
+        found.push(
+            Finding::new(
+                Level::Problem,
+                "sessions",
+                "no session directory can be resolved (HOME is not set)",
+            )
+            .fix("set HOME"),
+        );
+        return;
+    };
+    let store = crate::session::SessionStore::new(dir.clone());
+    match store.list() {
+        Ok(list) => {
+            let mut detail = format!("{} session(s) in {}", list.len(), dir.display());
+            if !store.has_fts() {
+                detail.push_str("; full-text search is unavailable in this build (LIKE is used instead)");
+            }
+            found.push(Finding::ok("sessions", detail));
+        }
+        Err(e) => found.push(
+            Finding::new(Level::Problem, "sessions", format!("the session database will not open: {e}"))
+                .fix("check the disk, then the permissions on sessions.db; the transcripts are still on disk"),
+        ),
+    }
+
+    // A lock file left behind by a process that no longer exists blocks the session until the
+    // kernel releases it — which it did, when the process died. The file is then just a file.
+    for lock in crate::session::stale_locks(&dir) {
+        found.push(
+            Finding::new(
+                Level::Warn,
+                "sessions",
+                format!(
+                    "{} is held by {}, which is not running",
+                    lock.path.display(),
+                    lock.holder
+                ),
+            )
+            .fix(format!("rm {}", lock.path.display()))
+            .repair(Repair::ClearLock(lock.path.clone())),
+        );
+    }
+}
+
+/// Plugins: what loaded, what did not, and what the config names but the disk does not have.
+fn check_plugins(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
+    let dirs = cfg.plugins_dirs(env);
+    let loaded = crate::plugins::load(&dirs, &cfg.plugins.enabled);
+    for problem in &loaded.problems {
+        found.push(
+            Finding::new(Level::Warn, "plugins", problem.clone())
+                .fix("fix the manifest, or remove the plugin from [plugins] enabled"),
+        );
+    }
+    for name in &cfg.plugins.enabled {
+        if !dirs.iter().any(|d| d.join(name).is_dir()) {
+            found.push(
+                Finding::new(
+                    Level::Problem,
+                    "plugins",
+                    format!("`{name}` is enabled but its directory is not there"),
+                )
+                .fix("remove it from [plugins] enabled, or restore the directory")
+                .repair(Repair::DisablePlugin(name.clone())),
+            );
+        }
+    }
+    // The tool count is what a listing would show, so the doctor and `eclipse tools list` agree
+    // about whether a plugin contributes anything.
+    let workspace = cfg.workspace_root(env);
+    let (tools, _skipped) = loaded.tools(&workspace, 1024, &[]);
+    let tools = tools.len();
+    if loaded.problems.is_empty() && !cfg.plugins.enabled.is_empty() {
+        found.push(Finding::ok(
+            "plugins",
+            format!("{} enabled, {tools} tool(s)", cfg.plugins.enabled.len()),
+        ));
+    }
+}
+
+/// Skills: a broken one is named with its reason and left alone — there is no `disabled` list for
+/// skills, and inventing one here would be a config key with a single reader.
+fn check_skills(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
+    let plugins = crate::plugins::load(&cfg.plugins_dirs(env), &cfg.plugins.enabled);
+    let workspace = cfg.workspace_root(env);
+    let roots = crate::skills::roots_for(cfg, env, &plugins, &workspace);
+    let report = crate::skills::discover(&roots);
+    for problem in &report.problems {
+        found.push(
+            Finding::new(Level::Warn, "skills", problem.clone())
+                .fix("check the directory's permissions"),
+        );
+    }
+    for broken in report.broken() {
+        let why = broken
+            .state
+            .as_ref()
+            .err()
+            .cloned()
+            .unwrap_or_else(|| "it did not load".into());
+        found.push(
+            Finding::new(
+                Level::Warn,
+                "skills",
+                format!("`{}` cannot be used: {why}", broken.name),
+            )
+            .fix(format!(
+                "fix {}; the agent is running without it",
+                broken.path.display()
+            )),
+        );
+    }
+    let active = report.active().count();
+    if report.problems.is_empty() && report.broken().next().is_none() {
+        found.push(Finding::ok("skills", format!("{active} load(s)")));
+    }
+}
+
+/// `shell`: the isolation the config asks for, and whether this machine can provide it.
+fn check_shell(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
+    use crate::config::ShellIsolate;
+    let sandbox = crate::sandbox::Sandbox::new(&cfg.tools, &cfg.workspace_root(env), None);
+    match cfg.tools.shell_isolate {
+        ShellIsolate::Off => found.push(Finding::ok(
+            "shell",
+            "shell_isolate = \"off\": commands run uncontained by request",
+        )),
+        ShellIsolate::Process => {
+            if !sandbox.degraded() && !sandbox.refuses() {
+                found.push(Finding::ok(
+                    "shell",
+                    format!("shell_isolate = \"process\" through {}", sandbox.status()),
+                ));
+            } else {
+                found.push(
+                    Finding::new(
+                        Level::Warn,
+                        "shell",
+                        "shell_isolate = \"process\" but bubblewrap is not on PATH: commands run uncontained",
+                    )
+                    .fix("install bubblewrap (apt install bubblewrap), or set [tools] shell_isolate = \"off\" to stop the warning"),
+                );
+            }
+        }
+        ShellIsolate::Fs => {
+            if !sandbox.degraded() && !sandbox.refuses() {
+                found.push(Finding::ok(
+                    "shell",
+                    format!("shell_isolate = \"fs\" through {}", sandbox.status()),
+                ));
+            } else {
+                found.push(
+                    Finding::new(
+                        Level::Problem,
+                        "shell",
+                        "shell_isolate = \"fs\" refuses every command: bubblewrap is not on PATH",
+                    )
+                    .fix("install bubblewrap (apt install bubblewrap), or set [tools] shell_isolate = \"process\""),
+                );
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn env_of(home: &std::path::Path) -> impl Fn(&str) -> Option<String> {
+        let home = home.display().to_string();
+        move |k: &str| (k == "HOME").then(|| home.clone())
+    }
+
+    fn temp() -> (tempfile::TempDir, impl Fn(&str) -> Option<String>) {
+        let dir = tempfile::tempdir().unwrap();
+        let env = env_of(dir.path());
+        (dir, env)
+    }
+
+    fn areas<'a>(findings: &'a [Finding], area: &str) -> Vec<&'a Finding> {
+        findings.iter().filter(|f| f.area == area).collect()
+    }
+
+    #[test]
+    fn a_healthy_install_has_nothing_to_report() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".eclipse/state/sessions")).unwrap();
+        let cfg = Config::default();
+        let findings = check(&cfg, &env);
+        let tally = Tally::of(&findings);
+        assert_eq!((tally.problems, tally.warnings), (0, 0), "{findings:#?}");
+        assert!(tally.summary().contains("nothing to fix"));
+    }
+
+    #[test]
+    fn a_missing_session_directory_is_offered_as_a_repair() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse")).unwrap();
+        let findings = check(&Config::default(), &env);
+        let layout: Vec<&Finding> = areas(&findings, "layout");
+        let sessions = layout.iter().find_map(|f| match &f.repair {
+            Some(Repair::MakeDir(p)) if p.ends_with("sessions") => Some(p.clone()),
+            _ => None,
+        });
+        let path =
+            sessions.unwrap_or_else(|| panic!("no MakeDir for sessions offered: {layout:#?}"));
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(path.is_dir());
+        // And the second run is quiet about it.
+        let again = check(&Config::default(), &env);
+        assert!(!areas(&again, "layout")
+            .iter()
+            .any(|f| f.level >= Level::Warn && f.detail.contains("does not exist")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_world_readable_dotenv_is_a_warning_with_a_chmod_repair() {
+        use std::os::unix::fs::PermissionsExt;
+        let (dir, env) = temp();
+        let cfg_dir = dir.path().join(".eclipse");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        let dotenv = cfg_dir.join(".env");
+        std::fs::write(&dotenv, "ECLIPSE_WEB_AUTH_TOKEN=secret\n").unwrap();
+        std::fs::set_permissions(&dotenv, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let findings = check(&Config::default(), &env);
+        let perms: Vec<&Finding> = areas(&findings, "permissions");
+        let bad = perms
+            .iter()
+            .find(|f| f.level == Level::Warn)
+            .unwrap_or_else(|| panic!("no warning: {perms:#?}"));
+        assert!(bad.detail.contains(".env"), "{:?}", bad.detail);
+        assert!(matches!(bad.repair, Some(Repair::Chmod(_, 0o600))));
+        assert!(bad
+            .fix
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("chmod 600"));
+    }
+
+    #[test]
+    fn a_plugin_named_but_missing_is_a_problem_with_a_repair() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/plugins")).unwrap();
+        let mut cfg = Config::default();
+        cfg.plugins.enabled = vec!["gone".into()];
+        let findings = check(&cfg, &env);
+        let plugins: Vec<&Finding> = areas(&findings, "plugins");
+        let problem = plugins
+            .iter()
+            .find(|f| f.level == Level::Problem)
+            .unwrap_or_else(|| panic!("no problem: {plugins:#?}"));
+        assert!(problem.detail.contains("gone"), "{:?}", problem.detail);
+        assert_eq!(problem.repair, Some(Repair::DisablePlugin("gone".into())));
+    }
+
+    #[test]
+    fn a_broken_skill_is_named_and_not_touched() {
+        let (dir, env) = temp();
+        let skills = dir.path().join(".eclipse/skills/broken");
+        std::fs::create_dir_all(&skills).unwrap();
+        std::fs::write(
+            skills.join("SKILL.md"),
+            "---\ndescription: no name\n---\nbody\n",
+        )
+        .unwrap();
+        let findings = check(&Config::default(), &env);
+        let named: Vec<&Finding> = areas(&findings, "skills")
+            .into_iter()
+            .filter(|f| f.level == Level::Warn)
+            .collect();
+        assert!(!named.is_empty(), "{findings:#?}");
+        assert!(
+            named.iter().all(|f| f.repair.is_none()),
+            "a skill has no disabled list to repair into: {named:#?}"
+        );
+    }
+
+    #[test]
+    fn the_summary_counts_what_a_person_has_to_decide() {
+        let findings = vec![
+            Finding::ok("a", "fine"),
+            Finding::new(Level::Warn, "b", "meh"),
+            Finding::new(Level::Problem, "c", "broken").repair(Repair::MakeDir("/tmp/x".into())),
+        ];
+        let tally = Tally::of(&findings);
+        assert_eq!(
+            (tally.problems, tally.warnings, tally.repairable),
+            (1, 1, 1)
+        );
+        assert_eq!(tally.summary(), "1 problem(s), 1 warning(s)");
+    }
+}

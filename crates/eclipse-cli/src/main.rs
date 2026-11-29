@@ -142,6 +142,28 @@ enum Cmd {
         #[command(subcommand)]
         action: ConfigCmd,
     },
+    /// Reach for each thing that can be wrong, and say what to do about it
+    #[command(after_help = "EXAMPLES:\n  \
+        eclipse doctor\n  \
+        eclipse doctor --fix          # create what is missing, fix permissions, clear stale locks\n  \
+        eclipse doctor --enable my-plugin")]
+    Doctor {
+        /// Apply the repairs that are safe to make unattended
+        #[arg(long)]
+        fix: bool,
+        /// Exit 1 on warnings too, for a script or a CI step
+        #[arg(long)]
+        strict: bool,
+        /// Machine-readable: one JSON object per finding
+        #[arg(long)]
+        json: bool,
+        /// Do not ask the provider endpoint anything
+        #[arg(long)]
+        offline: bool,
+        /// Put a plugin back into [plugins] enabled
+        #[arg(long, value_name = "PLUGIN")]
+        enable: Option<String>,
+    },
     /// Inspect stored sessions
     Sessions {
         #[command(subcommand)]
@@ -1271,15 +1293,6 @@ fn print_tools(cfg: &Config, style: &Style, json: bool) {
 }
 
 /// The first line only: a description is prose, and a table wants one row.
-fn first_line(text: &str) -> String {
-    let line = text.lines().next().unwrap_or("").trim();
-    if line.chars().count() > 96 {
-        format!("{}…", line.chars().take(95).collect::<String>())
-    } else {
-        line.to_string()
-    }
-}
-
 fn print_plugins(cfg: &Config, style: &Style) {
     let dirs = cfg.plugins_dirs(&process_env);
     let loaded = plugins::load(&dirs, &cfg.plugins.enabled);
@@ -1464,6 +1477,250 @@ fn setup_target(cli: &Cli) -> Result<setup::Target> {
 /// A missing file is not created here: `config set` on an install with no config would write one
 /// containing a single key, and the next run would find an empty provider. `config init` is the
 /// door, and the refusal says so.
+/// `eclipse doctor`: the probes in `eclipse_core::doctor`, the repairs that are safe to make, and
+/// an exit code a script can use.
+///
+/// The config is loaded *tolerantly* here: a doctor that refuses to run on the broken config it
+/// exists to diagnose is useless, so a load failure is the first finding rather than an early
+/// return.
+fn doctor_command(
+    cli: &Cli,
+    fix: bool,
+    strict: bool,
+    json: bool,
+    offline: bool,
+    enable: Option<&str>,
+) -> Result<i32> {
+    use eclipse_core::doctor::{Finding, Level, Repair, Tally};
+
+    let style = Style::for_stdout();
+    let path = config_target(cli)?;
+
+    if let Some(name) = enable {
+        let text = read_config_text(&path)?;
+        let cfg = eclipse_core::config::parse_text(&text)?;
+        let mut enabled = cfg.plugins.enabled.clone();
+        if enabled.iter().any(|p| p == name) {
+            println!("{} `{name}` is already enabled", style.dim("note:"));
+        } else {
+            enabled.push(name.to_string());
+            let edited = eclipse_core::config::set_list_in_text(&text, "plugins.enabled", &enabled)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            config::save_config_text(&path, &edited)?;
+            println!("{} `{name}` in [plugins] enabled", style.green("enabled"));
+        }
+        return Ok(0);
+    }
+
+    let mut findings: Vec<Finding> = Vec::new();
+    let loaded = load_config(cli);
+    let cfg = match &loaded {
+        Ok(cfg) => {
+            findings.push(Finding::ok("config", format!("{} loads", path.display())));
+            Some(cfg.clone())
+        }
+        Err(e) => {
+            findings.push(
+                Finding::new(
+                    Level::Problem,
+                    "config",
+                    format!("{} does not load: {}", path.display(), first_line(&e.to_string())),
+                )
+                .fix("fix that line, or `eclipse config init` into a scratch directory and copy what you need"),
+            );
+            None
+        }
+    };
+    if let Some(cfg) = &cfg {
+        findings.extend(eclipse_core::doctor::check(cfg, &process_env));
+        if !offline {
+            if let Ok(chain) = cfg.chain() {
+                let route = &chain.routes[0];
+                let key = route.config.api_key.clone();
+                let asked = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(eclipse_core::provider::list_models(
+                        &route.config.base_url,
+                        key.as_deref(),
+                        std::time::Duration::from_secs(3),
+                    ))
+                });
+                findings.push(match asked {
+                    Ok(models) => Finding::ok(
+                        "provider",
+                        format!(
+                            "{} answers: {} model(s) at {}",
+                            route.config.model,
+                            models.len(),
+                            route.config.base_url
+                        ),
+                    ),
+                    Err(e) => Finding::new(
+                        Level::Problem,
+                        "provider",
+                        format!(
+                            "{} cannot be reached: {}",
+                            route.config.base_url,
+                            first_line(&e.to_string())
+                        ),
+                    )
+                    .fix("start the server, or correct provider.base_url; `[route]` fallbacks are tried next"),
+                });
+            } else {
+                findings.push(
+                    Finding::new(
+                        Level::Problem,
+                        "provider",
+                        "no provider route is configured",
+                    )
+                    .fix("`eclipse setup` asks for the endpoint and the model"),
+                );
+            }
+        }
+    }
+
+    // Apply the safe repairs, then say which ones were applied so the summary is honest about
+    // what the run below was measured on.
+    let mut done = 0;
+    if fix {
+        for finding in &findings {
+            let Some(repair) = finding.repair.clone() else {
+                continue;
+            };
+            let said_now = repair.describe();
+            let applied = match repair {
+                Repair::MakeDir(p) => std::fs::create_dir_all(&p)
+                    .map(|()| said_now)
+                    .map_err(|e| format!("{}: {e}", p.display())),
+                Repair::Chmod(ref p, mode) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode))
+                            .map(|()| said_now)
+                            .map_err(|e| format!("{}: {e}", p.display()))
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        Err("permissions are not a Unix concept here".to_string())
+                    }
+                }
+                Repair::ClearLock(ref p) => std::fs::remove_file(p)
+                    .map(|()| said_now)
+                    .map_err(|e| format!("{}: {e}", p.display())),
+                Repair::DisablePlugin(ref name) => {
+                    let text = read_config_text(&path)?;
+                    let cfg = eclipse_core::config::parse_text(&text)?;
+                    let remaining: Vec<String> = cfg
+                        .plugins
+                        .enabled
+                        .iter()
+                        .filter(|p| *p != name)
+                        .cloned()
+                        .collect();
+                    let edited = eclipse_core::config::set_list_in_text(
+                        &text,
+                        "plugins.enabled",
+                        &remaining,
+                    )
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    config::save_config_text(&path, &edited)
+                        .map(|()| said_now)
+                        .map_err(|e| e.to_string())
+                }
+            };
+            match applied {
+                Ok(said) => {
+                    done += 1;
+                    if !json {
+                        println!("{} {said}", style.green("fixed:"));
+                    }
+                }
+                Err(why) => eprintln!("{} {why}", style.yellow("could not fix:")),
+            }
+        }
+        if done > 0 && !json {
+            println!();
+            // Re-read, so what is printed next is the state after the repairs rather than the
+            // state that motivated them.
+            if let Ok(cfg) = load_config(cli) {
+                findings = vec![Finding::ok("config", format!("{} loads", path.display()))];
+                findings.extend(eclipse_core::doctor::check(&cfg, &process_env));
+            }
+        }
+    }
+
+    let tally = Tally::of(&findings);
+    if json {
+        let rows: Vec<serde_json::Value> = findings
+            .iter()
+            .map(|f| {
+                serde_json::json!({
+                    "level": f.level.label(),
+                    "area": f.area,
+                    "detail": f.detail,
+                    "fix": f.fix,
+                    "repairable": f.repair.is_some(),
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "profile": cfg.as_ref().map(eclipse_core::config::Config::profile_name),
+                "config": path.display().to_string(),
+                "findings": rows,
+                "problems": tally.problems,
+                "warnings": tally.warnings,
+            }))?
+        );
+    } else {
+        if let Some(cfg) = &cfg {
+            println!(
+                "{} — profile {}, config {}",
+                style.cyan("eclipse doctor"),
+                cfg.profile_name(),
+                path.display()
+            );
+        } else {
+            println!("{}", style.cyan("eclipse doctor"));
+        }
+        for f in &findings {
+            let label = match f.level {
+                Level::Ok => style.green("ok"),
+                Level::Note => style.dim("note"),
+                Level::Warn => style.yellow("warn"),
+                Level::Problem => style.red("problem"),
+            };
+            println!("{label:<7} {:<11} {}", f.area, f.detail);
+            if let Some(fix) = &f.fix {
+                if f.level >= Level::Warn {
+                    println!("        {}{fix}", style.dim("fix: "));
+                }
+            }
+        }
+        println!();
+        if tally.repairable > 0 && !fix {
+            println!(
+                "{} {} (run `eclipse doctor --fix`)",
+                tally.summary(),
+                style.dim(&format!("· {} repairable", tally.repairable))
+            );
+        } else {
+            println!("{}", tally.summary());
+        }
+    }
+
+    Ok(if tally.problems > 0 || (strict && tally.warnings > 0) {
+        1
+    } else {
+        0
+    })
+}
+
+fn first_line(text: &str) -> String {
+    text.lines().next().unwrap_or(text).trim().to_string()
+}
+
 fn read_config_text(path: &std::path::Path) -> Result<String> {
     std::fs::read_to_string(path).with_context(|| {
         format!(
@@ -1921,6 +2178,18 @@ async fn real_main() -> Result<()> {
                 setup::Outcome::Cancelled => bail!("setup cancelled; nothing was written"),
             }
         }
+        Some(Cmd::Doctor {
+            fix,
+            strict,
+            json,
+            offline,
+            enable,
+        }) => {
+            let code = doctor_command(&cli, *fix, *strict, *json, *offline, enable.as_deref())?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
         Some(Cmd::Config { action }) => match action {
             ConfigCmd::Init { force } => {
                 let path = config_target(&cli)?;
@@ -2060,7 +2329,9 @@ async fn real_main() -> Result<()> {
                     "{} {} = {} in {}",
                     style.green("set"),
                     key,
-                    after.setting(key).map_or_else(|| "(?)".into(), |s| s.rendered()),
+                    after
+                        .setting(key)
+                        .map_or_else(|| "(?)".into(), |s| s.rendered()),
                     path.display()
                 );
                 if after.setting(key).map(|s| s.applies) == Some(config::Applies::RestartProcess) {

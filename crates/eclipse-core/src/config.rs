@@ -140,7 +140,7 @@ mod check;
 mod settings;
 
 pub use check::{unknown_keys_in_file, UnknownKey};
-pub use settings::{parse_value, set_in_text, unset_in_text, Applies, Setting};
+pub use settings::{parse_value, set_in_text, set_list_in_text, unset_in_text, Applies, Setting};
 
 /// `$ECLIPSE_CONFIG` or `<config_dir>/config.toml`.
 pub fn config_path(env: EnvFn) -> Option<PathBuf> {
@@ -1590,8 +1590,17 @@ pub(crate) fn is_secret_key(key: &str) -> bool {
     // A unit suffix says "a count of these", not "one of these": `window_tokens` is how big the
     // context window is, and redacting it hid a number a person needs to set.
     const COUNTS: &[&str] = &[
-        "_tokens", "_chars", "_secs", "_ms", "_count", "_size", "_hours", "_days", "_bytes",
-        "_iterations", "_call",
+        "_tokens",
+        "_chars",
+        "_secs",
+        "_ms",
+        "_count",
+        "_size",
+        "_hours",
+        "_days",
+        "_bytes",
+        "_iterations",
+        "_call",
     ];
     if COUNTS.iter().any(|suffix| k.ends_with(suffix)) {
         return false;

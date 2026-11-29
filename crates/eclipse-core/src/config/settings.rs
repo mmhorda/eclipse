@@ -233,7 +233,7 @@ impl Config {
                 },
             });
         }
-        out.sort_by(|a, b| a.path().cmp(&b.path()));
+        out.sort_by_key(Setting::path);
         out.dedup_by(|a, b| a.path() == b.path());
         out
     }
@@ -307,6 +307,20 @@ pub fn set_in_text(
             setting.path()
         )),
     }
+}
+
+/// Set a list-valued key from `items` — `plugins.enabled = ["a", "b"]`.
+///
+/// The same proof as [`set_in_text`], and the reason it exists as its own function: a caller that
+/// has `Vec<String>` should not have to build a `toml::Value` to say so, and the CLI does not
+/// otherwise depend on the `toml` crate.
+pub fn set_list_in_text(
+    text: &str,
+    path: &str,
+    items: &[String],
+) -> std::result::Result<String, String> {
+    let value = toml::Value::Array(items.iter().cloned().map(toml::Value::String).collect());
+    set_in_text(text, path, &value)
 }
 
 /// Comment `path` out of this config text, so the file falls back to its default.
@@ -395,7 +409,10 @@ mod tests {
             !paths.iter().any(|k| k.starts_with("provider.route")),
             "a route is a table to edit, not a value: {paths:?}"
         );
-        assert!(paths.iter().all(|k| k.matches('.').count() == 1), "{paths:?}");
+        assert!(
+            paths.iter().all(|k| k.matches('.').count() == 1),
+            "{paths:?}"
+        );
         // Sorted, so three surfaces cannot list them in three orders.
         let mut sorted = paths.clone();
         sorted.sort();
@@ -417,8 +434,7 @@ mod tests {
                 Kind::List => toml::Value::Array(vec![toml::Value::String("probe".into())]),
                 Kind::Datetime => continue,
             };
-            let edited = set_in_text("", &path, &sample)
-                .unwrap_or_else(|e| panic!("{path}: {e}"));
+            let edited = set_in_text("", &path, &sample).unwrap_or_else(|e| panic!("{path}: {e}"));
             let cfg = super::super::parse_text(&edited).unwrap_or_else(|e| panic!("{path}: {e}"));
             assert_eq!(
                 cfg.setting(&path).and_then(|s| s.value),
@@ -431,11 +447,19 @@ mod tests {
     #[test]
     fn an_absent_key_reports_itself_as_unset_and_is_not_the_default() {
         let schema = Config::default();
-        let key = schema.setting("provider.api_key").expect("api_key is a setting");
+        let key = schema
+            .setting("provider.api_key")
+            .expect("api_key is a setting");
         assert!(key.secret, "a key by that name is a secret");
-        assert_eq!(key.rendered(), "«redacted»", "never printed, even when unset");
+        assert_eq!(
+            key.rendered(),
+            "«redacted»",
+            "never printed, even when unset"
+        );
         assert_eq!(key.value, None, "absent is not the empty string");
-        let plain = schema.setting("provider.model").expect("model is a setting");
+        let plain = schema
+            .setting("provider.model")
+            .expect("model is a setting");
         assert!(!plain.secret);
     }
 
@@ -486,7 +510,8 @@ mod tests {
         assert!(err.contains("`web.port` holds an integer"), "{err}");
         assert!(err.contains("\"nine\" is a string"), "{err}");
 
-        let err = set_in_text(text, "web.session_ttl_hours", &toml::Value::Boolean(true)).unwrap_err();
+        let err =
+            set_in_text(text, "web.session_ttl_hours", &toml::Value::Boolean(true)).unwrap_err();
         assert!(err.contains("an integer"), "{err}");
     }
 
