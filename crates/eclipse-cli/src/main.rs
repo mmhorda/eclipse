@@ -1,4 +1,5 @@
 mod commands;
+mod compact_cli;
 mod cron_cli;
 mod markdown;
 mod repl;
@@ -126,6 +127,11 @@ enum Cmd {
         #[command(subcommand)]
         action: ContextCmd,
     },
+    /// Compile a session's dropped middle, and measure the document that comes out
+    Compact {
+        #[command(subcommand)]
+        action: CompactCmd,
+    },
     /// Read and edit what the agent remembers between sessions
     Memory {
         #[command(subcommand)]
@@ -186,6 +192,37 @@ enum ContextCmd {
         #[arg(long)]
         chars: Option<usize>,
         /// Machine-readable: the handoff and what it was built from
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CompactCmd {
+    /// Compile a session's dropped middle twice and re-read every `[#N]` from its row
+    Verify {
+        /// Session to compile. Its transcript is only read.
+        #[arg(short, long)]
+        session: String,
+        /// Characters to compile to (default: `[context] handoff_chars`)
+        #[arg(long)]
+        chars: Option<usize>,
+        /// Compile twice and compare the bytes: the determinism claim, checked
+        #[arg(long)]
+        determinism: bool,
+        /// Machine-readable: what was measured and what did not check out
+        #[arg(long)]
+        json: bool,
+    },
+    /// Measure a compile against the transcript: wall clock, size, and the facts it did not keep
+    Compare {
+        /// Session to compile. Its transcript is only read.
+        #[arg(short, long)]
+        session: String,
+        /// Characters to compile to (default: `[context] handoff_chars`)
+        #[arg(long)]
+        chars: Option<usize>,
+        /// Machine-readable: the tallies, the ratios, and every log line that failed
         #[arg(long)]
         json: bool,
     },
@@ -1673,6 +1710,22 @@ async fn real_main() -> Result<()> {
                 print!("{}", cfg.to_toml_redacted()?);
             }
         },
+        Some(Cmd::Compact { action }) => {
+            let cfg = load_config(&cli)?;
+            match action {
+                CompactCmd::Verify {
+                    session,
+                    chars,
+                    determinism,
+                    json,
+                } => compact_cli::verify(&cfg, session, *chars, *determinism, *json)?,
+                CompactCmd::Compare {
+                    session,
+                    chars,
+                    json,
+                } => compact_cli::compare(&cfg, session, *chars, *json)?,
+            }
+        }
         Some(Cmd::Context { action }) => match action {
             ContextCmd::Handoff {
                 session,
@@ -1680,44 +1733,23 @@ async fn real_main() -> Result<()> {
                 json,
             } => {
                 let cfg = load_config(&cli)?;
-                let store =
-                    eclipse_core::session::SessionStore::new(cfg.sessions_dir(&process_env)?);
-                if !store.exists(session) {
-                    anyhow::bail!("no such session {session:?}");
-                }
-                let messages: Vec<eclipse_core::message::Message> = store.load(session)?;
                 // What a request for this session would actually drop, using the same planner
                 // the loop uses. With nothing over the budget, the whole thing is compiled —
                 // which is the honest answer to "what would a handoff say".
-                let agent = Agent::from_config(&cfg)?;
-                let loaded = plugins::load(&cfg.plugins_dirs(&process_env), &cfg.plugins.enabled);
-                let ctx = context_files::for_config(&cfg, &process_env, &loaded);
-                let prompt = context_files::assemble(&cfg.agent.system_prompt, &ctx, &[]);
-                let system = eclipse_core::message::Message::system(&prompt);
-                let windows = eclipse_core::context::plan_windows(
-                    &system,
-                    &messages,
-                    agent.context_budget(),
-                    agent.tool_spec_tokens(),
-                    cfg.context.protect_last_n.max(1),
-                );
-                let dropped = if windows.drops_anything() {
-                    &messages[windows.dropped()]
-                } else {
-                    &messages[..]
-                };
-                let budget = chars.unwrap_or_else(|| agent.handoff_budget());
+                let window = compact_cli::window(&cfg, session, *chars)?;
+                let dropped = &window.rows[window.dropped.clone()];
+                let budget = window.budget;
                 let handoff = eclipse_core::compact::compile(
                     dropped,
                     &eclipse_core::compact::Options::new(session, budget),
                 );
                 if *json {
                     println!(
-                        "{}",
-                        serde_json::json!({
+                        "{json}",
+                        json = serde_json::json!({
                             "session": session,
                             "messages_in_window": dropped.len(),
-                            "messages_dropped": if windows.drops_anything() { dropped.len() } else { 0 },
+                            "messages_dropped": if window.drops { dropped.len() } else { 0 },
                             "handoff_chars": handoff.len(),
                             "budget_chars": budget,
                             "handoff": handoff,

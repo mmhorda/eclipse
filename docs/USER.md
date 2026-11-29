@@ -1702,6 +1702,57 @@ or `judgement failed (…)`. The panel, the dashboard (`judgement` / `judgement_
 `judgement_error` on the `context_trimmed` event) and `eclipse context show` all report the same
 policy: `# judgement: off …` or `# judgement: on: one bounded call …`.
 
+### Measuring a compaction: `eclipse compact`
+
+The compiler's claims are checkable without a model, and two commands do exactly that on a
+session you already have:
+
+```sh
+eclipse compact verify  -s <session> [--determinism] [--chars N] [--json]
+eclipse compact compare -s <session> [--chars N] [--json]
+```
+
+Both plan the window the way a run does — same planner, same tool-definition charge, same
+handoff budget — so they measure the document the loop would actually inject. `--chars` pins the
+budget so a number can be repeated while everything else varies. Neither command calls a provider,
+and neither writes to the session.
+
+`verify` compiles the middle and re-reads it. With `--determinism` it compiles **twice** and
+compares the bytes: `2 passes: byte-identical`, or a failure that names the divergence, because a
+compiler that is stable by accident is a compiler nobody can test. It then walks the Session Log
+and checks every alphanumeric fragment of every `[#N]` line against the row that line cites —
+content for a `user:`/`assistant:` line, the call's own name and target for a `→` line, the
+quoted excerpt for a `←` line, and the tool name against the call the row answers. A fragment
+that is not in its row is a **violation**, printed with the ref, and the command exits non-zero:
+
+```text
+# session 1795… — 6 of 6 message(s) compiled to 1164 chars of 6000 budget in 0.39 ms
+# 2 passes: byte-identical
+# session log: 6 line(s), 40 fragment(s) re-read from their row, 0 violation(s)
+```
+
+That check is the point of the whole document: the handoff tells the model that
+`session_search(around_message_id=N)` recovers what was omitted, so a ref that lands on a row
+which does not say that turns the document's own recovery instructions into a dead end.
+
+`compare` answers what compaction cost and what it kept, against the transcript — there is no
+second description of the middle to compare with any more:
+
+```text
+# session 1795… — middle of 240 message(s), 41204 chars → 3961 chars (10% of the middle) in 1.83 ms, budget 4000
+files     24/24
+commands  11/24
+  not named: `systemctl status unit-3`, `systemctl status unit-4`
+errors    8/8
+blocked   2/2
+# retained 45/56 fact(s)
+# session log: 240 line(s), 2104 fragment(s) re-read from their row, 0 violation(s)
+```
+
+Retention below 100% is the budget doing its job and is **not** an error — it is the number this
+command exists to produce, and the missing entries are named so you can see what a tighter or
+looser `handoff_chars` would buy. A violation in the log, on the other hand, fails the command.
+
 ## Plugins
 
 A plugin is a directory containing `plugin.toml`. That file is the whole interface: it

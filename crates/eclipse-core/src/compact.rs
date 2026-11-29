@@ -36,6 +36,8 @@ use std::collections::HashSet;
 
 use crate::message::{Message, Role};
 
+pub mod verify;
+
 /// Bumped when the rendered text changes shape: a handoff written by another version is
 /// recompiled rather than reused.
 pub const VERSION: &str = "2.0.0";
@@ -1514,6 +1516,59 @@ fn project(messages: &[Message], limits: &Limits, focus: Option<&str>) -> Projec
     let mut walker = Walker::new(limits);
     walker.walk(messages, &terms);
     walker.proj
+}
+
+// ---------------------------------------------------------------------------------------
+// Facts: what the transcript holds, as the compiler reads it
+// ---------------------------------------------------------------------------------------
+
+/// The ledgers a compile would render, before any character budget touches them.
+///
+/// Deliberately the compiler's own projection and not a second extractor: the harness asks
+/// whether the handoff kept what the transcript had, and a second reader of the transcript
+/// would answer a question about itself.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Facts {
+    /// Path, and every verb recorded for it — including the failed forms.
+    pub files: Vec<(String, Vec<String>)>,
+    /// Every shell command the agent ran, in order of first appearance.
+    pub commands: Vec<String>,
+    /// Error name, and the ref of the row it was first seen in.
+    pub errors: Vec<(String, String)>,
+    /// One rendered entry per failed call that no later call of the same kind fixed.
+    pub blocked: Vec<String>,
+}
+
+impl Facts {
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+            && self.commands.is_empty()
+            && self.errors.is_empty()
+            && self.blocked.is_empty()
+    }
+}
+
+/// The facts `messages` holds, uncapped.
+pub fn facts(messages: &[Message], limits: &Limits) -> Facts {
+    let proj = project(messages, limits, None);
+    Facts {
+        files: proj.files,
+        commands: proj.commands,
+        errors: proj.error_names,
+        blocked: proj.blocked.into_iter().map(|(_, entry)| entry).collect(),
+    }
+}
+
+/// A tool call's name and target exactly as the renderer writes them into a log line.
+///
+/// Public because the harness re-reads a `→ tool: target` line from the row it cites, and it
+/// has to read that row the way the renderer did — a different reading would make every call
+/// line look invented.
+pub fn call_summary(tc: &crate::message::ToolCall, limits: &Limits) -> (String, String) {
+    match Call::from(tc) {
+        Some(call) => (call.name, clean(&call.target, limits.call_chars)),
+        None => (tc.function.name.trim().to_string(), String::new()),
+    }
 }
 
 // ---------------------------------------------------------------------------------------

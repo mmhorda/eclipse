@@ -8,7 +8,7 @@ milestone below carries the design decisions already made so they are not re-lit
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
 - **Status:** 0.1.0, alpha, **public**. Core loop, CLI, dashboard, sessions, streaming,
   cancellation, approvals, plugins, profiles, provider wire profiles, scheduled prompts all work
-  and are tested. 978 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
+  and are tested. 992 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (Apache-2.0), **public since 2026-11-28**, with
   `v0.1.0` tagged and released (binaries for x86_64 Linux, both a static-ish glibc 2.34 floor and
   the packaging guard that keeps it there). The repository is the only remote copy, so a push is
@@ -75,21 +75,20 @@ product around it). Order matters: M9 is the extension point every later milesto
 | **M14** | Streaming + tracing + cassette | **done** — `ReasoningDelta`/`ToolCallDelta` through every surface, spans with GenAI attribute names, a cassette that replays with no server running; `## M14 state` lists what it left out | M |
 | **M13** | Durable runs, out-of-process approvals | approval that survives a restart; scoped to pending calls, not a second state machine | L |
 | **M15** | Structured output (`prompt_typed`) | typed extraction and machine-checkable replies; smallest of the seven | S–M |
-| **M22** | Compaction: compile the handoff, then one bounded question | replaces drop-the-oldest trimming with the `nox-compact` design — deterministic compile of the middle window, one validated judgement pass on `aux`; see `## M22` | S / L / M / S–M in four slices |
+| **M22** | Compaction: compile the handoff, then one bounded question | **done** (22a–22d; see `## M22 state`) — replaces drop-the-oldest trimming with the `nox-compact` design: deterministic compile of the middle window, one validated judgement pass on `aux`, and the harness that measures both | S / L / M / S–M in four slices |
 
-Recommended order is the table order, with one exception: **M22 comes as soon as M14's
-remaining slice lands**, because nothing else in the table blocks it and every session long
-enough to matter hits the trim wall before it hits anything M13 adds. M10 can swap with M11
-if a provider is flaking.
+Recommended order is the table order. M22 is closed and no longer gates anything; **M13 is next**,
+then M15.
 
 M1 → M2 → M4 is the spine: config decides where the files live, M2 defines what goes into
 the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved.
 
-## Now — M1, M2, M3, M4, M5, M6, M9, M9b, M10, M11, M12, M16, M18, M19, M20 and M21 landed
+## Now — M1, M2, M3, M4, M5, M6, M9, M9b, M10, M11, M12, M14, M16, M18, M19, M20, M21 and M22 landed
 
-**State:** M1, M2, M3, M4, M5, M6, M9, M9b, M10, M11, M12, M16, M18, M19, M20 and M21 are done. `.env`, precedence and redaction, `[cli]`,
+**State:** M1, M2, M3, M4, M5, M6, M9, M9b, M10, M11, M12, M14, M16, M18, M19, M20, M21 and M22 are
+done. `.env`, precedence and redaction, `[cli]`,
 `[web]`, the hook surface and the context files are all in, and every one of them drives
-something real; 996 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
+something real; 992 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
 with M2, which is what it was waiting for.
 
 Next, in this order:
@@ -102,12 +101,13 @@ Next, in this order:
    `documents` / `history` in `RequestPatch` wait for M14's trace/cassette shape, and
    `repair(name, args)` waits for M13's per-run hook state. Do not start either before its
    milestone.
-3. **M22 — compaction** is the next thing after M14's remaining slice, and it is the only
-   open item that changes what a long session *is*: `## M22`. It has no dependency on M13 or
-   M15, so the four slices can be pulled forward one at a time if a session runs out of
-   room first. Slice 22a touches `context.rs`, `config.rs` and the loop's trim seam — the same
-   `runtime.rs` region M14's streaming changes sit in, which is the only reason it is not
-   already open.
+3. ~~**M22 — compaction**~~ — **done**, all four slices (22a–22d; `## M22 state` and `## M22 state
+   — 22d` say what each one left out). It is what a long session *is* now: the oldest-turn trim
+   was replaced by head + verbatim tail + a compiled handoff, and the document's own claims are
+   checkable with `eclipse compact verify|compare`.
+4. **M13 — durable runs and out-of-process approvals** is the next open milestone, and the only
+   one that blocks an M9b item (`repair(name, args)`): approval that survives a restart. Then
+   **M15** (structured output), which `delegate` and any planning step would rather have.
 
 **State of the tree (2026-11-29, last session before the next).** M14 is closed: the cassette
 is wired into `eclipse run` (`--cassette` / `--replay-cassette`, saved on a completed run
@@ -1821,10 +1821,69 @@ own bullet, nothing grounded is a rejection with the count in the reason, an exa
 collapsed and a shingle loop refused, length and count are capped, ANSI and `…` reasoning
 stripped) and three end-to-end (grounded bullets land in the handoff and in `Handoff::judgement`
 with `Used{1}` twice for two ranges; an ungrounded answer leaves no section, no stored judgement
-and a `Rejected` event; pass off makes no request). Workspace at 1 010 tests.
+and a `Rejected` event; pass off makes no request). Workspace at 992 tests.
 
-**Next: 22d — the harness** (`compact verify --determinism`, `compact compare` vs the summary
-path).
+### M22 state — 22d done (the harness)
+
+**Done, and it is the slice that makes the rest checkable.** `crates/eclipse-core/src/compact/verify.rs`
+measures a compiled handoff; `crates/eclipse-cli/src/compact_cli.rs` prints it twice, as text and
+as JSON.
+
+```sh
+eclipse compact verify  -s <id> [--determinism] [--chars N] [--json]
+eclipse compact compare -s <id> [--chars N] [--json]
+```
+
+- **The window is planned the same way a run plans it.** `compact_cli::window` is now the one
+  place that resolves config → store → `Agent::from_config` → plugins/context files → the system
+  prompt → `plan_windows` → handoff budget, and `eclipse context handoff` calls it too. The
+  command therefore measures the document the loop would inject, not a document built by the
+  harness for the occasion. `--chars` pins the budget so a number is repeatable.
+- **`verify` compiles twice and compares bytes.** Two passes, a *fresh* `Options` each time, so
+  nothing carried over from the first compile can be what makes the second agree. One pass is the
+  default (the flag is the claim being checked, not the default workload).
+- **The Session Log is re-read row by row — this is the real content of the slice.** For every
+  `[#N]` line: a `user:`/`assistant:` line's alphanumeric fragments (≥3 chars, `clean`ed on both
+  sides so quotation and whitespace cannot look like invention) must appear in that row's own
+  content; a `→ tool: target` line must match a call the row actually carries, compared with
+  `compact::call_summary`, which is the renderer's own reading of the call — the check cannot
+  disagree with what was written, because it uses the same reader; a `← tool status: excerpt`
+  line's excerpt fragments must appear in that row, and its tool *name* — which is never on a
+  result row — is resolved through `tool_call_id` to the call it answers. A row that is JSON is
+  also searched through its decoded string values, or an escaped `\n` in a tool result would read
+  as a fabricated sentence. Anything not found is a `Violation` and `verify` exits non-zero.
+  `[tN]` refs (an in-memory transcript) are counted as `unreferenced`, not blamed.
+- **`compare` measures cost and retention against the transcript.** Compile wall clock,
+  `middle_chars` (content plus tool-call arguments) versus the document, and its `share()` of the
+  middle; then four tallies — files (paths), commands, error names, blocked entries — from
+  `compact::facts`, which is `project()`'s own ledgers uncapped, not a second extractor. A
+  missing fact is *reported* and does not fail: retention below 100% is the budget working, and
+  it is the number `handoff_chars` has been waiting on since #13. Up to eight misses are named per
+  ledger; a 1 000-fact ledger would otherwise print a second transcript.
+- **What it does not do.** No provider call, no judgement pass, no write to the session, no
+  attempt to compare against the old summary (there is none — #12 deleted it), and no opinion on
+  whether a *good* handoff is good: it checks what the document says against what the transcript
+  says, which is the part that can be mechanical.
+
+Verified live on the lab install (mmNUC, `eclipse` 0.1.0 built from `7ff0fb9`): `verify
+--determinism` on a real stored session reported `2 passes: byte-identical` and `40 fragment(s)
+re-read from their row, 0 violation(s)` in 0.39 ms; `compare` reported `337 chars → 1164 chars
+(345% of the middle)` for a 6-message session — the document has a floor, and the number said so
+instead of hiding it. The negative path is covered by tests, not by hope: a fabricated word, a
+ref moved to the wrong row, a call line naming a tool that was never called, and a result line
+naming the wrong tool each produce their own violation (`11` tests in `compact::verify::tests`),
+and a JSON-encoded tool result is checked without a single false alarm.
+
+One caveat, on record: the two things `--determinism` exists to catch — a compiler that drifts
+between runs, and a log line that cites a row it does not match — cannot be produced by this
+build, so the CLI's non-zero exit paths are exercised by the unit tests' tampered documents rather
+than by a live failing run. That is the honest description of the coverage.
+
+**Not delivered, and why.** The comparison numbers against the *old* summary path are not
+produced, because that path no longer exists; #12 replaced the A/B with "against the transcript".
+Nothing in 22d changes the defaults (#13): the numbers needed to argue for a different
+`handoff_chars` now exist to be collected on Eclipse's own long sessions, which is a usage
+question, not a code one.
 
 **Decisions this needed from Max before 22c (answered then, superseded by #12):** `context_summarize` is kept, default
 off, as the A/B reference; the defaults stay `compact_at 0.85`, `protect_last_n 20`, handoff budget
@@ -2034,7 +2093,7 @@ Nothing is waiting here right now.
 ```sh
 cd ~/src/eclipse
 git pull                              # repo: github.com/mmhorda/eclipse
-CARGO_NET_OFFLINE=1 ./verify.sh      # 978 tests, fmt + clippy, must be green
+CARGO_NET_OFFLINE=1 ./verify.sh      # 992 tests, fmt + clippy, must be green
 ./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why
 ```
 

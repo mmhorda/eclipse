@@ -1008,6 +1008,24 @@ Disabled unless `provider.context_budget_tokens > 0`.
 - **Manual compaction**: `/compress` (alias `/compact`) sets a process-wide flag, and from the
   next request on `plan_trim` plans the head plus `protect_last_n` turns verbatim and the middle
   as the handoff, whatever the budget says. It changes what is *sent*, never the transcript.
+- **Measuring it (`compact::verify`, `eclipse compact verify|compare`)**: the compiler's claims
+  are checked mechanically, with no provider call and no write to the session.
+  `verify::measure` compiles the middle once (`--determinism`: twice, from a fresh `Options` each
+  pass, compared byte for byte) and then re-reads the document's Session Log against the rows it
+  cites: each `user:`/`assistant:` line's fragments against that row's `clean`ed content, each
+  `→ tool: target` line against the row's own `compact::call_summary` (the renderer's own reading,
+  so the check cannot disagree with what was written), each `← tool status: excerpt` line's
+  fragments against that row, and the tool name against the call the row answers by
+  `tool_call_id` — the name is never on the result row, so it is resolved by pairing rather than
+  assumed. A row that is JSON is also searched through its decoded string values, or an escaped
+  newline in a tool result would look like a fabricated sentence. A fragment that is not there is
+  a `Violation` and the command exits non-zero. `compare` adds `retention`: the four ledgers
+  `compact::facts` extracts (files with their verbs, commands, error names, blocked entries) each
+  counted present/absent in the rendered document, against the transcript — there is no other
+  description of the middle to use as a baseline any more. Retention misses are reported and do
+  **not** fail the command; they are the reason the budget exists. `verify::Measurement` also
+  reports the middle's raw characters (content plus tool-call arguments) and the compile's wall
+  clock, so `share()` and ms per compile are numbers rather than adjectives.
 - `ContextTrimmed` is emitted only when the trimmed amount changes and `turns > 0`. Its
   fields: `turns`, `messages`, `memory`
   (`MemoryStatus`: `NotUsed`, `Reused`, `Saved`, `SaveFailed(msg)`), and `judgement`
@@ -1885,6 +1903,7 @@ script CI runs. Numbers move; the shape does not. What the tests actually exerci
 | Streaming | `stream.rs` (7) | SSE parser edge cases, accumulator (tool-call assembly, usage-only chunks, errors) |
 | Provider | `provider.rs` (41) | local mock HTTP and SSE servers: bearer header, error mapping, incremental delivery (gated by a `Notify`), tool-call assembly, cut stream, JSON fallback, retry/backoff/`Retry-After`; the failure taxonomy (status/body/request id kept, unauthorized and invalid-request classified, a dropped connection retried and then succeeding, a dead server giving up with the attempt count, an unreadable reply not retried, the option-naming hint, word-boundary field matching); the typed options (absent until set, on the wire when set, an out-of-range `top_p`, `tool_choice` overriding the profile, `extra_body` and a patch winning over it); and a cut stream retried once only when nothing was shown |
 | Context | `context.rs` (8) | token estimate, trimming plan (oldest whole turns, latest turn and tool-call pairing kept, tool specs counted), and the plain trim note (its exact wording is asserted in the runtime tests) |
+| Compaction harness | `compact/verify.rs` (11), `eclipse-cli/tests/cli.rs`, `eclipse-cli/src/compact_cli.rs` | determinism (two fresh compiles, byte-compared), the Session Log re-read row by row — a fabricated word, a ref moved to the wrong row, a call line naming a tool that was never called, and a result line naming the wrong tool each produce their own violation — a JSON tool result read through its encoding without a false alarm, `[tN]` refs counted as unreferenced rather than blamed, retention tallies that drop facts under a brutal budget and keep them all when there is room, the document measured against the middle's raw characters, an empty transcript answering zero instead of dividing by zero, and the two CLI commands end to end (text, JSON, unknown session) |
 | Usage | `usage.rs` (8) | the OpenAI shape, cached-token details, llama.cpp `timings` with `prompt_n + cache_n`, `usage` winning over `timings`, a silent server, decode speed falling back to wall time, totals and cache ratio, garbage fields |
 | Runtime | `runtime.rs` (46) | scripted provider: tool loop, policy gating, trimming, the judgement pass (one bounded call per dropped range, validation, failure fallback), handoff reuse/save/invalid/corrupt/save-failed/per-session, per-session serialisation, dangling-call repair, max iterations, invalid id; cancellation: mid-request stop with the prompt kept and no reply written, an already-cancelled token writing nothing, and a cancelled tool call repaired on the next run; plugins: a plugin tool running through the loop, a guard refusing `shell` from a manifest, a guard pre-empting the approval prompt, prompt fragments appended, and `from_config_with_env` loading only enabled plugins while reporting a broken one; a run reporting one `TurnStats` per request with the measured prompt size, budget, and time-to-first-delta; the loop knobs: a per-run budget below the agent's (and the error naming it), a budget of 0 read as 1 turn, an agent gate of 0 read as 1, `[agent]`/`[tools]` values reaching the agent from the config, three 250 ms calls finishing in about one call's time at gate 3, results committed in the model's order when completion order is the reverse, approvals never overlapping, a cancelled concurrent turn writing no partial results (and both dangling calls repaired next run), and a one-call turn still emitting call-then-result |
 | Redaction | `eclipse-core/src/redact.rs` (33) | every pattern firing and its near-miss not firing, `allow` as a literal, idempotence, labels never re-matched, ordinary prose and logs byte-identical, a fuzz round, and pathological runs that must stay linear |

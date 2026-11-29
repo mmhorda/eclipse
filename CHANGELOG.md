@@ -6,6 +6,24 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+- **The compaction harness: `eclipse compact verify` and `eclipse compact compare`.** M22's last
+  slice, and the first time the handoff's claims are measured rather than asserted. `verify -s
+  <id>` compiles the middle the way a run would — same planner, same tool-definition charge, same
+  budget — and then re-reads the document's Session Log against the rows it cites: every
+  alphanumeric fragment of every `[#N]` line against that row's own `clean`ed content, a
+  `→ tool: target` line against the call the row really carries (read by the renderer's own
+  `call_summary`, so the check cannot disagree with what was written), a `← …` line's tool name
+  against the call it answers via `tool_call_id` — the name is never on the result row, so it is
+  resolved by pairing rather than assumed. A fragment its row does not contain is a violation,
+  printed with the ref, and the command **exits non-zero**. `--determinism` compiles twice from a
+  fresh `Options` each pass and compares the bytes. `compare -s <id>` reports what compaction cost
+  and what it kept: wall clock, the document's share of the middle's raw characters, and
+  per-ledger retention (files, commands, error names, blocked calls) counted against the
+  transcript. There is no A/B partner any more, so retention misses are reported and do **not**
+  fail: they are the numbers `handoff_chars` has been waiting on. Both commands read the session,
+  never write it, and spend no provider request. `eclipse context handoff` now plans its window
+  through the same helper, so the two commands and the printer cannot drift apart.
+
 - **One compaction, compute plus model. The model-written summary is gone.**
   `provider.context_summarize` no longer exists — key, code, schema field and wire field all
   removed — because keeping two descriptions of the same dropped middle meant two chances to

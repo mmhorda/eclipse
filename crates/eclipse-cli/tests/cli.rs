@@ -3705,3 +3705,93 @@ fn context_handoff_prints_the_compiled_middle() {
     let missing = run(home.path(), &["context", "handoff", "-s", "nope"]);
     assert!(!missing.status.success());
 }
+
+/// `eclipse compact verify` and `compare`: the harness measures a stored session, reports the
+/// numbers a person can read, and stays green only while the log's refs actually resolve.
+#[test]
+fn compact_verify_and_compare_measure_a_stored_session() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".eclipse");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.toml"),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\n\
+         [context]\nprotect_last_n = 2\nhandoff_chars = 4000\n",
+    )
+    .unwrap();
+
+    let store = eclipse_core::session::SessionStore::new(dir.join("state/sessions"));
+    store
+        .append(
+            "compact-1",
+            &eclipse_core::message::Message::user(
+                "why is the port in /etc/eclipse/config.toml wrong",
+            ),
+        )
+        .unwrap();
+    for index in 0..8 {
+        store
+            .append(
+                "compact-1",
+                &eclipse_core::message::Message::assistant_tool_calls(
+                    None,
+                    vec![eclipse_core::message::ToolCall {
+                        id: format!("c{index}"),
+                        kind: "function".into(),
+                        function: eclipse_core::message::FunctionCall {
+                            name: "read_file".into(),
+                            arguments: format!(r#"{{"path":"/etc/eclipse/conf.d/{index}.toml"}}"#),
+                        },
+                    }],
+                ),
+            )
+            .unwrap();
+        store
+            .append(
+                "compact-1",
+                &eclipse_core::message::Message::tool_result(
+                    format!("c{index}"),
+                    format!(r#"{{"resolved_path":"/etc/eclipse/conf.d/{index}.toml"}}"#),
+                ),
+            )
+            .unwrap();
+    }
+
+    let verify = run(
+        home.path(),
+        &["compact", "verify", "-s", "compact-1", "--determinism"],
+    );
+    let text = stdout(&verify);
+    assert!(verify.status.success(), "{text}");
+    assert!(text.contains("byte-identical"), "{text}");
+    assert!(text.contains("0 violation(s)"), "{text}");
+    assert!(
+        text.lines()
+            .any(|line| line.starts_with("# session compact-1")),
+        "the header does not name the session: {text}"
+    );
+
+    let compare = run(home.path(), &["compact", "compare", "-s", "compact-1"]);
+    let text = stdout(&compare);
+    assert!(compare.status.success(), "{text}");
+    assert!(text.contains("files"), "{text}");
+    assert!(text.contains("retained"), "{text}");
+
+    // The tallies are what a script reads, so they have to be in the JSON.
+    let json = stdout(&run(
+        home.path(),
+        &["compact", "compare", "-s", "compact-1", "--json"],
+    ));
+    let value: serde_json::Value = serde_json::from_str(&json).expect("valid json");
+    assert_eq!(value["session"], "compact-1");
+    assert!(
+        value["retention"]["total"].as_u64().unwrap() >= 8,
+        "{value}"
+    );
+    assert!(value["log_lines"].as_u64().unwrap() > 0);
+    assert_eq!(value["violations"].as_array().unwrap().len(), 0);
+
+    // An unknown session is an error here too, not a measurement of nothing.
+    let missing = run(home.path(), &["compact", "verify", "-s", "nope"]);
+    assert!(!missing.status.success());
+}
