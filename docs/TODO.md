@@ -2207,7 +2207,37 @@ Behaviour in `docs/USER.md` → "The REPL" and the interface's *Commands*; desig
 Not milestones. Nothing here has a design yet, none of it blocks the order above, and all of it
 is a request rather than a plan: kept so it is not lost in a chat log.
 
-Nothing is waiting here right now.
+- **session_search, Hermes-shaped.** Eclipse ships a `session_search` tool (three shapes:
+  the window a `[#N]` names, a keyword search, the newest rows; session-scoped by default).
+  Hermes' is bigger and deliberately not LLM-driven: FTS5 discovery over the archive deduped
+  by compression lineage, with a demotion pass so automation sources (cron) cannot starve the
+  user's own interactive sessions, adaptive detail hydration (only the top result carries a
+  full bookend window; the rest get the anchor row), scroll-around-a-message, in-session
+  search, a whole-session read, and a browse-recents shape. Two differences, both worth
+  closing, in order of value: (a) **inject the recall rather than only letting the model
+  ask for it** — Hermes' memory providers prefetch keyed on the user's text (computed, no
+  model call) and put the result in the system prompt, so the agent knows the facts before
+  the first model request; the tool remains the escape hatch for detail. Eclipse has the
+  store and the FTS to do the same (`store.search`), and the compiled handoff already cites
+  `[#N]` refs — an auto-injected prefetch of the top matches plus a one-line "use
+  session_search for detail" pointer would cover both. (b) **The full shape set** (discovery
+  with lineage dedup and demotion, scroll, read, browse) — the current three-shape tool
+  covers the handoff's needs but not "what did we do earlier" for long sessions.
+  Max, 2026-11-29: "check how it is done and do the same way on eclipse. i like how it works."
+  Not scheduled; needs a design pass (a prefetch gate and its failure mode first).
+
+- **Eclipse knows how to use and extend Eclipse.** The user should be able to ask the agent
+  how to use or extend Eclipse — its features, configuration and plugins — and get a real
+  answer, not a hallucination. Hermes does this with its skills (a `SKILL.md` per tool/topic,
+  loaded by name, injected as an index) plus a docs-adjacent tool and guidance sentence.
+  Eclipse already has the skills mechanism and a docs tree; what it lacks is an in-repo
+  entry point a model can use: a `docs` tool (or a skills index over the docs tree) that
+  answers "how does X work here" against the shipped tree — features (`eclipse tools list`,
+  `eclipse context show`, `eclipse scripts`), configuration reference, the MCP and plugin
+  kinds, hook authors' guide. The docs must also be **checked against the tree** rather than
+  trusted: an answer that says `eclipse setup` writes files it does not write is worse than
+  silence. Not scheduled; needs a shape decision (tool vs skill index) first.
+  Max, 2026-11-29.
 
 ## Decisions already made (do not re-litigate)
 
