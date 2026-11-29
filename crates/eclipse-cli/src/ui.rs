@@ -230,6 +230,20 @@ impl EventPrinter {
                 );
                 let _ = writeln!(err, "{}", style.dim(&line));
             }
+            AgentEvent::SchemaRejected { error, retrying } => {
+                state.close_line(out);
+                *state = PrintState::default();
+                let what = if *retrying {
+                    "did not match the schema; asking once more with the error"
+                } else {
+                    "still does not match the schema"
+                };
+                let _ = writeln!(
+                    err,
+                    "{}",
+                    style.dim(&format!("[reply {what}: {}]", clip(error, 160)))
+                );
+            }
             // Reasoning and tool-call argument fragments are for the TUI; the REPL reply
             // is prose, and printing fragments here would garble it.
             AgentEvent::ReasoningDelta(_) | AgentEvent::ToolCallDelta { .. } => {}

@@ -4009,3 +4009,118 @@ fn approve_refuses_an_index_that_is_not_waiting_and_changes_nothing() {
     );
     assert!(stdout(&listed).contains("write_file"), "{listed:?}");
 }
+
+// ---- M15: structured output ---------------------------------------------------------------
+
+/// A schema on the command line shapes the request and judges the reply; what comes back on
+/// stdout is the document, because that is what a shell can hand to `jq`.
+#[cfg(unix)]
+#[test]
+fn a_schema_run_sends_the_schema_and_prints_the_json_reply() {
+    let home = tempfile::tempdir().unwrap();
+    let config = "[tools]\nwrite_file = \"allow\"\n";
+    let (base, bodies, server) = serve_replies(vec![text_reply(
+        r#"{"goal": "ship M15", "steps": ["ask", "parse"]}"#,
+    )]);
+
+    let out = run_cmd(
+        home.path(),
+        config,
+        &base,
+        &[
+            "run",
+            "-s",
+            "s1",
+            "--schema",
+            r#"{"type":"object","required":["goal","steps"]}"#,
+            "plan it",
+        ],
+    );
+    server.join().unwrap();
+    assert!(
+        out.status.success(),
+        "a JSON reply is not a failure: {out:?}"
+    );
+    // The reply is printed as it came, so a pipe can read it.
+    let doc: serde_json::Value = serde_json::from_str(stdout(&out).trim())
+        .expect("stdout is the JSON document, not prose about it");
+    assert_eq!(doc["goal"], "ship M15");
+
+    // ...and the request asked for that shape, in the wire's own spelling.
+    let sent: Vec<String> = bodies.iter().collect();
+    assert_eq!(sent.len(), 1);
+    let body: serde_json::Value = serde_json::from_str(&sent[0]).unwrap();
+    assert_eq!(body["response_format"]["type"], "json_schema");
+    assert_eq!(
+        body["response_format"]["json_schema"]["schema"]["required"][0],
+        "goal"
+    );
+}
+
+/// A backend that ignores `response_format` gets one retry carrying the parse error, and then a
+/// status of its own — not a silent empty value, and not a success with prose in it.
+#[cfg(unix)]
+#[test]
+fn a_prose_reply_is_retried_once_with_the_error_then_exits_4() {
+    let home = tempfile::tempdir().unwrap();
+    let config = "[tools]\nwrite_file = \"allow\"\n";
+    let (base, bodies, server) = serve_replies(vec![
+        text_reply("Sure! Here is your plan: ship it."),
+        text_reply("Still prose, I am afraid."),
+    ]);
+
+    let out = run_cmd(
+        home.path(),
+        config,
+        &base,
+        &[
+            "run",
+            "-s",
+            "s2",
+            "--schema",
+            r#"{"type":"object"}"#,
+            "plan it",
+        ],
+    );
+    server.join().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(4),
+        "a parse failure has its own status: {out:?}"
+    );
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(
+        err.contains("did not match the schema") && err.contains("Still prose"),
+        "the refusal says what was expected and what it said instead: {err}"
+    );
+
+    // Exactly two requests, and the second one carried the error back to the model.
+    let sent: Vec<String> = bodies.iter().collect();
+    assert_eq!(sent.len(), 2, "one answer and one retry, no more");
+    let second: serde_json::Value = serde_json::from_str(&sent[1]).unwrap();
+    let last = second["messages"].as_array().unwrap().last().unwrap();
+    assert_eq!(last["role"], "user");
+    assert!(
+        last["content"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("does not match the JSON schema"),
+        "the retry's feedback is the parse error: {last}"
+    );
+}
+
+/// A schema path that does not exist fails before a request is sent, and says which path.
+#[cfg(unix)]
+#[test]
+fn a_missing_schema_file_is_reported_before_any_request() {
+    let home = tempfile::tempdir().unwrap();
+    let out = run_cmd(
+        home.path(),
+        "[tools]\nwrite_file = \"allow\"\n",
+        &dead_base(),
+        &["run", "--schema", "no/such/schema.json", "plan it"],
+    );
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(err.contains("no/such/schema.json"), "{err}");
+}

@@ -22,15 +22,15 @@ use eclipse_core::context_files;
 use eclipse_core::message::Role;
 use eclipse_core::plugins;
 use eclipse_core::router::describe_hops;
-use eclipse_core::runtime::{Agent, AgentEvent};
+use eclipse_core::runtime::{Agent, AgentEvent, RunOptions, Validator};
 use eclipse_core::session::{now_ms, AutoPrune, ExportFormat, SessionStore, PRUNE_CONFIRM_ABOVE};
-use eclipse_core::tools::{AllowAll, ToolRegistry};
+use eclipse_core::tools::{AllowAll, Approver, ToolRegistry};
 use eclipse_core::tools_delegate::describe_children;
 use eclipse_core::usage::TurnUsage;
 use eclipse_core::Error;
 use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
-use ui::{format_utc, sanitize, EventPrinter, Style};
+use ui::{clip, format_utc, sanitize, EventPrinter, Style};
 
 #[derive(Parser)]
 #[command(name = "eclipse", version, about = "Self-hosted personal AI assistant")]
@@ -91,6 +91,11 @@ enum Cmd {
         /// file, and exit (status 3) so another process can answer it with `eclipse approve`
         #[arg(long, value_name = "FILE")]
         approvals_out: Option<std::path::PathBuf>,
+        /// Require the reply to be JSON matching this schema: a file path, or the schema inline.
+        /// Sent as `response_format`; a reply that does not parse gets one retry carrying the
+        /// error, then exit status 4. Defaults to [agent] output_schema.
+        #[arg(long, value_name = "FILE|JSON")]
+        schema: Option<String>,
     },
     /// Answer the tool calls a paused run left waiting, and pick the run back up
     Approve {
@@ -563,14 +568,87 @@ fn allow_all(cli_yes: bool, cfg: &Config) -> bool {
     cli_yes || cfg.cli.approval == eclipse_core::config::Approval::Auto
 }
 
+/// Who answers this run's approval gate. Three cases that were three arguments, and that share one
+/// consequence: what `run_prompt` selects before it runs anything.
+pub enum Gate {
+    /// `--yes`, or `[cli] approval = "auto"`: the user answered in advance.
+    Everything,
+    /// Nobody can answer (a script, a cron job): record the calls and stop.
+    Nobody,
+    /// Somebody is at the terminal, and may have already allowed a tool for this session.
+    Terminal(SessionAllows),
+}
+
+/// What this run must reply with, when it must: the schema that shapes the request and the check
+/// that judges the answer. They travel together because a schema nobody checks is a wish.
+pub struct Shape {
+    pub schema: serde_json::Value,
+    pub check: Box<Validator>,
+}
+
+impl Shape {
+    fn parse_json(schema: serde_json::Value) -> Self {
+        Self {
+            schema,
+            // A shell caller wants a document it can hand to `jq`, not a Rust type.
+            check: Box::new(|text: &str| {
+                serde_json::from_str::<serde_json::Value>(text)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }),
+        }
+    }
+}
+
+/// The schema this run must satisfy: the flag wins, then `[agent] output_schema`. Either may be a
+/// file path or the JSON itself, because a one-line schema in a shell command should not need a
+/// file. Resolved here rather than inside the agent so a bad path fails before a request is sent.
+fn resolve_schema(flag: Option<&str>, cfg: &Config) -> Result<Option<serde_json::Value>> {
+    let Some(source) = flag
+        .map(str::to_string)
+        .or_else(|| cfg.agent.output_schema.clone())
+    else {
+        return Ok(None);
+    };
+    let text = if source.trim_start().starts_with('{') {
+        source
+    } else {
+        std::fs::read_to_string(&source)
+            .with_context(|| format!("could not read the schema at {source}"))?
+    };
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .with_context(|| format!("the schema is not valid JSON ({})", clip(&text, 80)))?;
+    // A schema is an object; `true` is legal JSON Schema and useless as a contract, so say what
+    // was probably meant instead of sending it.
+    if !value.is_object() {
+        bail!(
+            "a JSON schema is an object, and that is a {}",
+            json_kind(&value)
+        );
+    }
+    Ok(Some(value))
+}
+
+fn json_kind(v: &serde_json::Value) -> &'static str {
+    match v {
+        serde_json::Value::Null => "null",
+        serde_json::Value::Bool(_) => "boolean",
+        serde_json::Value::Number(_) => "number",
+        serde_json::Value::String(_) => "string",
+        serde_json::Value::Array(_) => "array",
+        serde_json::Value::Object(_) => "object",
+    }
+}
+
+/// `schema` shapes the request (`response_format`) and `check` judges the reply; both come from
+/// `--schema` or `[agent] output_schema`, and both are `None` for an ordinary run.
 async fn run_prompt(
     agent: &Agent,
     cfg: &Config,
     session: Option<&str>,
     prompt: &str,
-    yes: bool,
-    session_allows: SessionAllows,
-    defer: bool,
+    gate: Gate,
+    shape: Option<Shape>,
 ) -> Result<PromptOutcome> {
     let err_style = Style::for_stderr().with_color_pref(cfg.cli.color);
     let out_style = Style::for_stdout().with_color_pref(cfg.cli.color);
@@ -598,22 +676,29 @@ async fn run_prompt(
     };
     let cancel = Cancel::new();
     let watcher = watch_for_interrupt(cancel.clone());
-    let result = if yes {
-        agent
-            .run_cancellable(session, prompt, &AllowAll, &sink, &cancel)
-            .await
-    } else if defer {
+    // Who answers the gate is the only thing the three cases change, so it is chosen first and
+    // the run is made once: otherwise every future run option would be written three times.
+    let allow_everything = AllowAll;
+    let defer_everything = DeferAll;
+    let tty;
+    let approver: &dyn Approver = match gate {
+        Gate::Everything => &allow_everything,
         // Nobody is going to answer here, and denying would be a decision nobody made: record the
         // calls and stop. `--yes` still wins, because it is the user saying they answered already.
-        agent
-            .run_cancellable(session, prompt, &DeferAll, &sink, &cancel)
-            .await
-    } else {
-        let approver = TtyApprover::new(err_style, session_allows);
-        agent
-            .run_cancellable(session, prompt, &approver, &sink, &cancel)
-            .await
+        Gate::Nobody => &defer_everything,
+        Gate::Terminal(allows) => {
+            tty = TtyApprover::new(err_style, allows);
+            &tty
+        }
     };
+    let opts = RunOptions {
+        output_schema: shape.as_ref().map(|s| s.schema.clone()),
+        ..Default::default()
+    };
+    let check: Option<&Validator> = shape.as_ref().map(|s| &*s.check);
+    let result = agent
+        .run_checked(session, prompt, approver, &sink, &cancel, &opts, check)
+        .await;
     watcher.abort();
     printer.finish();
     let samples = samples.into_inner().unwrap_or_default();
@@ -755,17 +840,14 @@ async fn repl(
         let id = session
             .get_or_insert_with(|| agent.store().new_id())
             .clone();
-        match run_prompt(
-            &agent,
-            cfg,
-            Some(&id),
-            line,
-            yes,
-            session_allows.clone(),
-            false,
-        )
-        .await
-        {
+        // The REPL has no schema: a conversation whose every answer must be JSON is not a
+        // conversation. `eclipse run --schema` is the typed door.
+        let gate = if yes {
+            Gate::Everything
+        } else {
+            Gate::Terminal(session_allows.clone())
+        };
+        match run_prompt(&agent, cfg, Some(&id), line, gate, None).await {
             Ok(PromptOutcome::Replied {
                 session: id,
                 samples,
@@ -2302,6 +2384,7 @@ async fn real_main() -> Result<()> {
             cassette,
             replay_cassette,
             approvals_out,
+            schema,
         }) => {
             let text = if prompt.len() == 1 && prompt[0] == "-" {
                 let mut s = String::new();
@@ -2348,17 +2431,41 @@ async fn real_main() -> Result<()> {
             warn_about_skills(&agent);
             startup_auto_prune(&cfg, session.as_deref());
             let started = std::time::Instant::now();
-            match run_prompt(
-                &agent,
-                &cfg,
-                session.as_deref(),
-                &text,
-                allow_all(cli.yes, &cfg),
-                SessionAllows::new(),
-                approvals_out.is_some(),
-            )
-            .await?
-            {
+            let shape = resolve_schema(schema.as_deref(), &cfg)?.map(Shape::parse_json);
+            let gate = if allow_all(cli.yes, &cfg) {
+                Gate::Everything
+            } else if approvals_out.is_some() {
+                Gate::Nobody
+            } else {
+                Gate::Terminal(SessionAllows::new())
+            };
+            let prompt_result =
+                run_prompt(&agent, &cfg, session.as_deref(), &text, gate, shape).await;
+            // `run_prompt` speaks `anyhow` (its own errors and the core's both), so the one core
+            // error with a status of its own is dug back out here.
+            let prompt_result = match prompt_result {
+                Ok(outcome) => Ok(outcome),
+                Err(e) => match e.downcast::<Error>() {
+                    Ok(core) => Err(core),
+                    Err(e) => return Err(e),
+                },
+            };
+            let outcome = match prompt_result {
+                Ok(outcome) => outcome,
+                // The shape was asked for twice and not given. Its own status, because a script
+                // distinguishing "the model failed" from "the model answered prose" is the whole
+                // point of asking for a shape.
+                Err(Error::Unparsed { error, reply }) => {
+                    eprintln!(
+                        "{}",
+                        style.yellow(&format!("the reply did not match the schema: {error}"))
+                    );
+                    eprintln!("{}", style.dim(&format!("it said: {}", clip(&reply, 400))));
+                    std::process::exit(4);
+                }
+                Err(e) => return Err(e.into()),
+            };
+            match outcome {
                 PromptOutcome::Cancelled => {
                     eprintln!("{}", style.dim("[cancelled]"));
                     std::process::exit(130);

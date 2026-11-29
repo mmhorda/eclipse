@@ -52,6 +52,13 @@ pub enum AgentEvent {
     },
     /// What one provider request cost, sent once per request (so a turn with tool calls
     /// reports each request, which is what the numbers are actually about).
+    /// A reply that was not the shape the caller asked for. Sent before the single retry
+    /// (`retrying: true`) and again if the retry missed too (`false`), so the readout shows a
+    /// schema being argued with rather than a run that mysteriously took two turns.
+    SchemaRejected {
+        error: String,
+        retrying: bool,
+    },
     TurnStats {
         usage: crate::usage::TurnUsage,
         /// Estimated size of the prompt that was assembled: the conversation, the system
@@ -99,6 +106,16 @@ pub enum JudgementStatus {
 /// characters, never the transcript.
 pub const JUDGEMENT_DIGEST_CHARS: usize = 7_000;
 
+/// What a typed run produced: the parsed value, and the reply it came from. The reply is kept
+/// because "what did it actually say" is the first question when a parse surprises you, and
+/// re-running the prompt to find out costs a request.
+#[derive(Debug, Clone)]
+pub struct Typed<T> {
+    pub value: T,
+    pub session_id: String,
+    pub reply: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct RunResult {
     pub session_id: String,
@@ -141,6 +158,11 @@ pub struct RunOptions {
     /// approval and picking the run back up looks like — the history already ends with the
     /// model's calls, and the results of the ones that were approved are about to join it.
     pub resume: bool,
+    /// A JSON Schema every reply from this run must satisfy, sent as `response_format`. Set by
+    /// `run_typed` and by `eclipse run --schema`; `None` is an ordinary conversational run. It
+    /// shapes the request only — rejecting a reply is the validator's job, because only the
+    /// caller knows what it is parsing into.
+    pub output_schema: Option<serde_json::Value>,
 }
 
 impl RunOptions {
@@ -259,7 +281,15 @@ struct RunCtx<'a> {
     scope: &'a crate::tools::RunScope,
     /// Which route this run is talking through (for the chat span).
     route_name: &'a str,
+    /// The caller's parse check, when this run promised a shape. Only `run_typed` and
+    /// `eclipse run --schema` set it: the loop cannot know what a reply is being parsed into,
+    /// and a schema is not a parser.
+    validate: Option<&'a Validator>,
 }
+
+/// What a typed run checks a reply with: `Ok(())` when it is the shape the caller wants, `Err`
+/// carrying the sentence the model is about to be told.
+pub type Validator = dyn Fn(&str) -> std::result::Result<(), String> + Send + Sync;
 
 #[async_trait::async_trait]
 impl Approver for SerialApprover<'_> {
@@ -1552,6 +1582,55 @@ Rules, and an answer that breaks them is thrown away whole:
         .await
     }
 
+    /// Run one prompt whose reply must parse into `T`, against a JSON Schema sent as
+    /// `response_format`. The schema is the caller's promise to the model; `T` is the caller's
+    /// promise to itself, and the two are checked separately on purpose — the schema shapes the
+    /// request, the parse judges the answer, so a backend that ignores `response_format` still
+    /// gets you either a value or an error that says why not.
+    ///
+    /// One retry, with the parse error as the feedback. Not two: a schema that argues is a
+    /// schema that gets negotiated down.
+    pub async fn run_typed<T: serde::de::DeserializeOwned>(
+        &self,
+        session_id: Option<&str>,
+        prompt: &str,
+        schema: serde_json::Value,
+        approver: &dyn Approver,
+        on_event: &(dyn Fn(AgentEvent) + Send + Sync),
+        opts: &RunOptions,
+    ) -> Result<Typed<T>> {
+        let mut opts = opts.clone();
+        opts.output_schema = Some(schema);
+        let check = |text: &str| match serde_json::from_str::<T>(text) {
+            Ok(_) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        };
+        let out = self
+            .run_checked(
+                session_id,
+                prompt,
+                approver,
+                on_event,
+                &crate::cancel::Cancel::new(),
+                &opts,
+                Some(&check),
+            )
+            .await?;
+        match serde_json::from_str::<T>(&out.reply) {
+            Ok(value) => Ok(Typed {
+                value,
+                session_id: out.session_id,
+                reply: out.reply,
+            }),
+            // The validator already refused this once; reaching here means it parsed for the
+            // check and not for the caller, which can only happen if they disagree about `T`.
+            Err(e) => Err(Error::Unparsed {
+                error: e.to_string(),
+                reply: out.reply,
+            }),
+        }
+    }
+
     /// [`run`](Self::run) with a cancellation signal. The flag is checked before the run
     /// starts, before every provider request, before every tool call and between
     /// iterations; when it is set the run stops and returns [`Error::Cancelled`].
@@ -1594,6 +1673,27 @@ Rules, and an answer that breaks them is thrown away whole:
         cancel: &crate::cancel::Cancel,
         opts: &RunOptions,
     ) -> Result<RunResult> {
+        self.run_checked(session_id, prompt, approver, on_event, cancel, opts, None)
+            .await
+    }
+
+    /// The run, with an optional parse check for the reply. Every other entry point is this one
+    /// plus a decision: an ordinary run passes no check, `run_typed` passes a `Deserialize`, and
+    /// `eclipse run --schema` passes "is this JSON" — so there is exactly one loop.
+    // Eight arguments is the honest count: a session, a prompt, and the four things that watch the
+    // run (approver, event sink, cancellation, parse check), then the per-run knobs. Bundling
+    // those four into a struct would be a struct that exists to satisfy a lint.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run_checked(
+        &self,
+        session_id: Option<&str>,
+        prompt: &str,
+        approver: &dyn Approver,
+        on_event: &(dyn Fn(AgentEvent) + Send + Sync),
+        cancel: &crate::cancel::Cancel,
+        opts: &RunOptions,
+        validate: Option<&Validator>,
+    ) -> Result<RunResult> {
         let session_id = match session_id {
             Some(id) => {
                 crate::session::validate_id(id)?;
@@ -1627,6 +1727,7 @@ Rules, and an answer that breaks them is thrown away whole:
             opts,
             scope: &scope,
             route_name: &route_name,
+            validate,
         };
         let invoke = tracing::info_span!(
             "invoke_agent",
@@ -1675,6 +1776,7 @@ Rules, and an answer that breaks them is thrown away whole:
             opts,
             scope,
             route_name: _,
+            validate,
         } = *ctx;
         let mut history = if self.store.exists(session_id) {
             self.store.load(session_id)?
@@ -1710,6 +1812,8 @@ Rules, and an answer that breaks them is thrown away whole:
         let mut last_trimmed = crate::context::Trimmed::default();
         // Consecutive unusable tool calls; reset by any call that parses.
         let mut malformed_in_a_row = 0usize;
+        // Whether this run already spent its one retry on a reply that was not the right shape.
+        let mut schema_refused = false;
         // The budget this run was given, not the agent's default: `run --max-iterations 3`
         // and the dashboard's POST body are per run, and the error has to name the number
         // that actually applied.
@@ -1762,7 +1866,7 @@ Rules, and an answer that breaks them is thrown away whole:
             // Let the hooks shape this turn's request. A patch is not sticky: this fires again
             // on the next turn and produces a fresh answer, which is why a hook that sets
             // `tool_choice: required` every time has built a loop rather than a policy.
-            let patch = match self
+            let mut patch = match self
                 .hooks
                 .completion_call(session_id, turn + 1, &messages, &specs)
                 .await
@@ -1773,6 +1877,18 @@ Rules, and an answer that breaks them is thrown away whole:
                     return Err(Error::Stopped(reason));
                 }
             };
+            // The run's shape goes in after the hook's patch: a schema is a promise the caller
+            // made, and a hook that rewrote it would be promising something else on its behalf.
+            // It rides in `extra_params` because that is already the one path into the body.
+            if let Some(schema) = &opts.output_schema {
+                patch.extra_params.insert(
+                    "response_format".to_string(),
+                    serde_json::json!({
+                        "type": "json_schema",
+                        "json_schema": { "name": "reply", "schema": schema, "strict": true },
+                    }),
+                );
+            }
             if let Some(preamble) = &patch.preamble {
                 // A second system message directly after the agent's own, so the model reads
                 // its standing instructions first and this turn's note second.
@@ -1892,6 +2008,36 @@ Rules, and an answer that breaks them is thrown away whole:
 
             if reply.tool_calls.is_empty() {
                 let text = reply.content.unwrap_or_default();
+                if let Some(validate) = validate {
+                    if let Err(error) = validate(&text) {
+                        // One retry, and the parse error is the feedback: a model that is told
+                        // what was wrong with its JSON can fix it, and one that is told "invalid"
+                        // guesses. A second miss is the answer — retrying twice turns a schema
+                        // into a negotiation.
+                        if !schema_refused {
+                            schema_refused = true;
+                            on_event(AgentEvent::SchemaRejected {
+                                error: error.clone(),
+                                retrying: true,
+                            });
+                            let note = Message::user(format!(
+                                "That reply does not match the JSON schema you were given: {error}
+\
+                                 Reply again with only the JSON value — no prose, no code fence."
+                            ));
+                            self.store.append(session_id, &note)?;
+                            history.push(note);
+                            *turns = turn + 1;
+                            continue;
+                        }
+                        on_event(AgentEvent::SchemaRejected {
+                            error: error.clone(),
+                            retrying: false,
+                        });
+                        *turns = turn + 1;
+                        return Err(Error::Unparsed { error, reply: text });
+                    }
+                }
                 on_event(AgentEvent::Message(text.clone()));
                 *turns = turn + 1;
                 return Ok(RunResult {
@@ -3773,6 +3919,166 @@ mod tests {
         );
         // The answer is spent: a second resume finds nothing to replay and nothing to do.
         assert!(a.store().pending_calls("s1").unwrap().is_empty());
+    }
+
+    // ---- M15: structured output ------------------------------------------------------------
+
+    #[derive(serde::Deserialize, Debug, PartialEq)]
+    struct Plan {
+        goal: String,
+        steps: Vec<String>,
+    }
+
+    fn plan_schema() -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "required": ["goal", "steps"],
+            "properties": {
+                "goal": { "type": "string" },
+                "steps": { "type": "array", "items": { "type": "string" } }
+            }
+        })
+    }
+
+    #[tokio::test]
+    async fn a_typed_prompt_sends_the_schema_and_returns_the_parsed_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![Message::assistant(
+            r#"{"goal": "ship M15", "steps": ["send the schema", "parse the reply"]}"#,
+        )]);
+        let a = agent(p.clone(), dir.path(), 4);
+
+        let typed: Typed<Plan> = a
+            .run_typed(
+                Some("t1"),
+                "plan it",
+                plan_schema(),
+                &AllowAll,
+                &|_| {},
+                &RunOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(typed.value.goal, "ship M15");
+        assert_eq!(typed.value.steps.len(), 2);
+        // The reply is kept: it is what the parse came from, and asking again to see it costs a
+        // request.
+        assert!(typed.reply.contains("send the schema"));
+        // The schema went out as `response_format`, in the one shape the wire understands.
+        let patches = p.patches.lock().unwrap();
+        let rf = patches[0]
+            .extra_params
+            .get("response_format")
+            .expect("the run asked for a shape");
+        assert_eq!(rf["type"], "json_schema");
+        assert_eq!(rf["json_schema"]["schema"]["required"][0], "goal");
+        assert_eq!(rf["json_schema"]["strict"], true);
+    }
+
+    #[tokio::test]
+    async fn a_backend_that_ignores_the_schema_still_gets_a_value_or_a_clear_error() {
+        let dir = tempfile::tempdir().unwrap();
+        // Prose, twice: this is what a backend that drops `response_format` answers. No retry can
+        // fix it, and the error has to carry what the model actually said.
+        let p = Scripted::new(vec![
+            Message::assistant("Sure! Here is a plan: ship it."),
+            Message::assistant("I'm afraid I can only write prose."),
+        ]);
+        let a = agent(p.clone(), dir.path(), 4);
+        let e = a
+            .run_typed::<Plan>(
+                Some("t1"),
+                "plan it",
+                plan_schema(),
+                &AllowAll,
+                &|_| {},
+                &RunOptions::default(),
+            )
+            .await
+            .expect_err("neither reply was the shape asked for");
+        match e {
+            Error::Unparsed { error, reply } => {
+                assert_eq!(reply, "I'm afraid I can only write prose.");
+                assert!(!error.is_empty(), "the parse error is the point");
+            }
+            other => panic!("expected a parse failure, got {other}"),
+        }
+        // Exactly two requests: the first answer, and the one retry. A third would be a loop.
+        assert_eq!(p.seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn the_retry_happens_once_and_the_model_is_told_what_was_wrong() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![
+            // Missing `steps`: a real serde error naming the field.
+            Message::assistant(r#"{"goal": "ship M15"}"#),
+            Message::assistant(r#"{"goal": "ship M15", "steps": ["retry once"]}"#),
+        ]);
+        let a = agent(p.clone(), dir.path(), 4);
+        let events = std::sync::Mutex::new(Vec::new());
+        let typed: Typed<Plan> = a
+            .run_typed(
+                Some("t1"),
+                "plan it",
+                plan_schema(),
+                &AllowAll,
+                &|e| events.lock().unwrap().push(e),
+                &RunOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(typed.value.steps, vec!["retry once".to_string()]);
+
+        // The readout said why it took two turns, and said "asking once more" exactly once.
+        let events = events.into_inner().unwrap();
+        let rejections: Vec<bool> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::SchemaRejected { retrying, .. } => Some(*retrying),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rejections, vec![true], "one refusal, then the answer");
+
+        // What the model read: the feedback quotes the serde error and names the missing field.
+        let seen = p.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        let feedback = seen[1]
+            .iter()
+            .rev()
+            .find(|m| matches!(m.role, crate::message::Role::User))
+            .and_then(|m| m.content.clone())
+            .expect("the retry carries a note");
+        assert!(
+            feedback.contains("missing field `steps`") && feedback.contains("does not match"),
+            "the model is told what was wrong, not just that something was: {feedback}"
+        );
+        // ...and the transcript is honest: the failed reply is there, then the note, then the good
+        // one. Nothing was swapped out behind the model's back.
+        let history = a.store().load("t1").unwrap();
+        let roles: Vec<String> = history
+            .iter()
+            .map(|m| format!("{:?}", m.role).to_lowercase())
+            .collect();
+        // The system prompt is assembled per request, never stored, so it is not in here.
+        assert_eq!(roles, ["user", "assistant", "user", "assistant"]);
+    }
+
+    #[tokio::test]
+    async fn an_ordinary_run_never_asks_for_a_shape() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![Message::assistant("just prose")]);
+        let a = agent(p.clone(), dir.path(), 4);
+        a.run(Some("t1"), "say hi", &AllowAll, &|_| {})
+            .await
+            .unwrap();
+        let patches = p.patches.lock().unwrap();
+        assert!(
+            !patches[0].extra_params.contains_key("response_format"),
+            "a conversational run must not send a schema it is not going to check"
+        );
     }
 
     #[tokio::test]

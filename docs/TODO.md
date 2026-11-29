@@ -8,7 +8,7 @@ milestone below carries the design decisions already made so they are not re-lit
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
 - **Status:** 0.1.0, alpha, **public**. Core loop, CLI, dashboard, sessions, streaming,
   cancellation, approvals, plugins, profiles, provider wire profiles, scheduled prompts all work
-  and are tested. 994 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
+  and are tested. 1 017 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (Apache-2.0), **public since 2026-11-28**, with
   `v0.1.0` tagged and released (binaries for x86_64 Linux, both a static-ish glibc 2.34 floor and
   the packaging guard that keeps it there). The repository is the only remote copy, so a push is
@@ -74,22 +74,25 @@ product around it). Order matters: M9 is the extension point every later milesto
 | **M12** | Model routes, fallback, aux tasks, subagents | **done** (slices 1–3; see `## M12 state — slice 3` for what it did *not* deliver) — routes and fallback, the `aux` route, the role table, and the `delegate` tool | L |
 | **M14** | Streaming + tracing + cassette | **done** — `ReasoningDelta`/`ToolCallDelta` through every surface, spans with GenAI attribute names, a cassette that replays with no server running; `## M14 state` lists what it left out | M |
 | **M13** | Durable runs, out-of-process approvals | **done** — approval survives the process that asked; scoped to pending calls, not a second state machine. See `## M13 state` | L |
-| **M15** | Structured output (`prompt_typed`) | typed extraction and machine-checkable replies; smallest of the seven | S–M |
+| **M15** | Structured output (`prompt_typed`) | **done** — `--schema`/`[agent] output_schema`, `run_typed`, one retry carrying the parse error. See `## M15 state` | S–M |
 | **M22** | Compaction: compile the handoff, then one bounded question | **done** (22a–22d; see `## M22 state`) — replaces drop-the-oldest trimming with the `nox-compact` design: deterministic compile of the middle window, one validated judgement pass on `aux`, and the harness that measures both | S / L / M / S–M in four slices |
 
-Recommended order is the table order. M22 is closed and no longer gates anything; **M13 is next**,
-then M15.
+Recommended order is the table order. Every loop-maturity milestone through M22 is now closed;
+**M13 and M15 landed together at the end of November**. What is left is the product side: **M7**
+(MCP plugin kind, the cheapest capability jump), **M8** (hardening leftovers) and the **M5.4**
+leftovers. M9b's two blocked items are unblocked in principle — `repair(name, args)` waited on M13's
+per-run state and `documents`/`history` on M14's shape — but neither is started.
 
 M1 → M2 → M4 is the spine: config decides where the files live, M2 defines what goes into
 the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved.
 
-## Now — M1, M2, M3, M4, M5, M6, M9, M9b, M10, M11, M12, M14, M16, M18, M19, M20, M21 and M22 landed
+## Now — every milestone through M22 has landed
 
-**State:** M1, M2, M3, M4, M5, M6, M9, M9b, M10, M11, M12, M14, M16, M18, M19, M20, M21 and M22 are
-done. `.env`, precedence and redaction, `[cli]`,
-`[web]`, the hook surface and the context files are all in, and every one of them drives
-something real; 994 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
-with M2, which is what it was waiting for.
+**State:** M1, M2, M3, M4, M5, M6, M9, M9b, M10, M11, M12, M13, M14, M15, M16, M18, M19, M20, M21
+and M22 are done. `.env`, precedence and redaction, `[cli]`, `[web]`, the hook surface, the context
+files, durable approvals and structured output are all in, and every one of them drives something
+real; 1 017 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed with M2, which
+is what it was waiting for.
 
 Next, in this order:
 
@@ -97,21 +100,27 @@ Next, in this order:
    its section says what it left for later. **M12 is closed** (slices 1–3; `## M12 state —
    slice 3` lists what it did not deliver, so nothing in it is re-opened by mistake).
 2. ~~**M9b — make the hooks reachable.**~~ — **done**; `## M9b state` has the settings story and
-   what it did not deliver. Two M9b items are **blocked, not skipped**, and stay so:
-   `documents` / `history` in `RequestPatch` wait for M14's trace/cassette shape, and
-   `repair(name, args)` waits for M13's per-run hook state. Do not start either before its
-   milestone.
+   what it did not deliver. Its two held-back items are now **unblocked but not started**:
+   `documents` / `history` in `RequestPatch` were waiting on M14's trace/cassette shape and
+   `repair(name, args)` on M13's per-run hook state, and both of those milestones are closed.
 3. ~~**M22 — compaction**~~ — **done**, all four slices (22a–22d; `## M22 state` and `## M22 state
    — 22d` say what each one left out). It is what a long session *is* now: the oldest-turn trim
    was replaced by head + verbatim tail + a compiled handoff, and the document's own claims are
    checkable with `eclipse compact verify|compare`.
-4. **M13 — durable runs and out-of-process approvals** is the next open milestone, and the only
-   one that blocks an M9b item (`repair(name, args)`): approval that survives a restart. Then
-   **M15** (structured output), which `delegate` and any planning step would rather have.
+4. ~~**M13 — durable runs and out-of-process approvals**~~ — **done** (`## M13 state`), and
+   **M15 — structured output** with it (`## M15 state`). Nothing in the loop-maturity table is
+   open. The next work is the product side, in this order: **M7** (MCP plugin kind) — the cheapest
+   capability jump, and the thing `defer` was built for; **M8** (hardening leftovers, a list, none
+   blocking daily use); the **M5.4 leftovers** (model picker, dashboard search) which the store
+   already answers. `cron` jobs gaining `--schema` is the one small follow-up M15 left on the
+   table.
 
-**State of the tree (2026-11-29, last session before the next).** M14 is closed: the cassette
-is wired into `eclipse run` (`--cassette` / `--replay-cassette`, saved on a completed run
-only), a recorded run replays against a dead port, and the dashboard renders reasoning and a
+**State of the tree (2026-11-29, last session before the next).** M13 and M15 are closed: an
+approval survives the process that asked (`run --approvals-out` exits 3, `eclipse approve` answers
+and resumes), and a run can demand a shape (`run --schema`, `run_typed`, one retry carrying the
+parse error, exit 4). Both are pinned by tests at the store, the loop and the CLI. M14 is closed:
+the cassette is wired into `eclipse run` (`--cassette` / `--replay-cassette`, saved on a completed
+run only), a recorded run replays against a dead port, and the dashboard renders reasoning and a
 call being composed. The readout's context figure is now the endpoint's
 advertised window for **the model that will answer next** — probed at startup and re-probed
 after `/model` switches model or route, with `context_budget_tokens` always winning. Verified
@@ -1605,6 +1614,33 @@ traffic only; the transcript and hooks own tool side effects.
 **Not done:** the aux and delegate provider paths are not covered by the cassette (by design —
 they are not the loop's traffic). Everything else in this milestone's done-when line is a test
 named as a sentence; M14 is closed.
+
+## M15 state — what shipped
+
+**Done.** `RunOptions.output_schema` puts a JSON Schema into the request as `response_format`
+(OpenAI's `json_schema`, `strict: true`), riding in `RequestPatch::extra_params` so the provider
+trait gained nothing. `run_typed::<T>` sends a schema and parses the reply into `T`, returning
+`Typed { value, session_id, reply }`; `Agent::run_checked` is the one loop every entry point shares,
+taking an optional `&Validator` (`Fn(&str) -> Result<(), String>`) so the parse belongs to whoever
+promised the shape. `eclipse run --schema <file|json>` plus `[agent] output_schema` are the CLI
+side: the schema shapes the request, "is this JSON" judges the reply, a bad path fails before any
+request goes out, and a second failure exits **4** with the parse error and what the model said.
+
+**The retry is exactly one**, and it carries the serde error as a user message — the failed reply
+stays in the transcript, so nothing is swapped out behind the model's back. `SchemaRejected` is
+reported on every surface (CLI readout, TUI note, dashboard `schema_rejected` event) so a run that
+took two turns says why. A backend that ignores `response_format` degrades to "parse anyway, report
+the failure": the tests pin prose-twice → `Error::Unparsed` with the reply attached.
+
+**Not done, deliberately:** no JSON Schema *validation* (no dialect support, no `jsonschema` dep —
+the caller's parser is the authority); no `schemars` derive in core (a caller can derive its own
+schema in its own crate and pass the JSON); no schema on the REPL or the dashboard (a chat pane has
+no type to parse into), so `[agent] output_schema` means "the default for `eclipse run`"; no
+per-run schema on `cron` jobs yet, which is the obvious next ask now that `--schema` exists.
+
+**Cost:** `RunOptions` and `AgentEvent` each gained a field/variant, so every constructor and every
+event match had to say something. That is the price of a flat event enum, and it is why the schema
+check lives in one place (`run_checked`) rather than in each front end.
 
 ## M22 — Compaction: compile the handoff, then one bounded question
 

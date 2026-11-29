@@ -1086,6 +1086,39 @@ eclipse run --max-iterations 3 "what changed today?"  # this run gets 3 turns, n
   that cross lines; numbered lists are passed through unchanged. Treat it as a
   readability aid, not a faithful renderer.
 
+### Asking for a shape: `--schema`
+
+A run that has to *do* something with the answer — feed a script, a queue, another program —
+should not have to parse prose:
+
+```sh
+eclipse run --schema schemas/plan.json "plan the release"   | jq .steps
+eclipse run --schema '{"type":"object","required":["title","body"]}' "write the changelog entry"
+```
+
+`--schema` takes a file path or the JSON itself. It goes out as `response_format` (OpenAI's
+`json_schema` shape, `strict: true`), so a backend that supports it is told what to produce rather
+than asked nicely. `[agent] output_schema = "schemas/plan.json"` is the same thing as a default for
+`eclipse run`; the flag overrides it. A bad path or invalid JSON fails **before** any request goes
+out, and says which.
+
+A reply that does not parse gets **one** retry: the model is shown the parse error (`missing field
+steps at line 1 column 18`) and told to answer with the JSON value alone. Nothing is swapped out —
+the failed reply, the note and the second answer are all in the transcript, so an inspection later
+shows what happened. A second failure is the answer of the run: the error names the parse problem,
+prints what it said instead, and the exit status is `4` — so a script can tell "the model failed"
+from "the model answered prose".
+
+Two things `--schema` deliberately does not do. It does not **validate the schema itself**: the
+shape is the model's instruction and your parser's yardstick, and a JSON Schema dialect this build
+does not implement would be a third opinion nobody asked for. And it does not apply to the
+dashboard or the REPL: a conversation whose every answer must be JSON is not a conversation —
+`eclipse run` is the typed door.
+
+If the backend ignores `response_format` entirely (some local servers do), nothing breaks: the
+reply arrives as prose, the retry happens, and you get either a parsed document or the error above.
+That is the whole point of the retry carrying the error rather than a bare "invalid JSON".
+
 ### Resuming a session with `-s`
 
 Each `run` is a new session unless you name one:

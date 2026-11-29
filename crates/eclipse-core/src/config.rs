@@ -486,6 +486,10 @@ pub struct AgentConfig {
     pub max_consecutive_malformed_tool_calls: usize,
     pub system_prompt: String,
     pub max_iterations: usize,
+    /// A JSON Schema every reply must satisfy, as a path (relative to the working directory, like
+    /// `workspace_root`) or an inline JSON document. A default for `eclipse run`; a schema is a
+    /// contract, not a chat setting, so the interactive surfaces ignore it.
+    pub output_schema: Option<String>,
     /// Truncate a single context file past this many characters (head and tail kept, with a
     /// visible marker). 0 = no per-file cap.
     pub context_file_max_chars: usize,
@@ -505,6 +509,7 @@ impl Default for AgentConfig {
 Use tools only when they are needed, and explain briefly what you did."
                     .into(),
             max_iterations: 10,
+            output_schema: None,
             max_consecutive_malformed_tool_calls: 0,
             context_file_max_chars: crate::context_files::DEFAULT_MAX_FILE_CHARS,
             context_files_budget_chars: crate::context_files::DEFAULT_BUDGET_CHARS,
@@ -2609,6 +2614,23 @@ trace_content = true
         )
         .unwrap();
         assert!(cfg.agent.trace_content);
+    }
+
+    #[test]
+    fn an_output_schema_is_absent_until_somebody_asks_for_one() {
+        // A default schema would make every reply in a conversation have to be JSON, so there is
+        // no default at all: it is opt-in, per install or per run.
+        assert_eq!(Config::default().agent.output_schema, None);
+        let cfg = Config::from_toml_str(
+            "[agent]
+output_schema = \"schemas/plan.json\"
+",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.agent.output_schema.as_deref(),
+            Some("schemas/plan.json")
+        );
     }
 
     #[test]

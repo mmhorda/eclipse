@@ -32,6 +32,12 @@ pub enum Error {
     /// purpose — and not a denial, which would be a decision made on the user's behalf.
     #[error("{}", .0.hint())]
     AwaitingApproval(crate::approvals::Waiting),
+    /// The model answered, and the answer was not the shape the caller asked for — twice: once
+    /// as it came, and once after a retry that carried the parse error back to it. The reply is
+    /// kept because the failure is about what it wrote, and a caller that only gets "invalid
+    /// JSON" has to re-run the whole thing to find out what.
+    #[error("the reply did not match the requested schema: {error}")]
+    Unparsed { error: String, reply: String },
 }
 
 /// A database failure is a failure to store a session — the one thing the caller was

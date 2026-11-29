@@ -676,6 +676,10 @@ async fn chat(
         // A dashboard turn always carries a prompt: continuing a paused transcript is what
         // `eclipse approve` does, and it is not this path.
         resume: false,
+        // No schema: a chat pane has no type to parse into, so asking for a shape here would be a
+        // promise nobody checks. `[agent] output_schema` and `run --schema` are the typed door,
+        // and both judge what they ask for.
+        output_schema: None,
     };
     tokio::spawn(async move {
         let _permit = permit;
@@ -759,6 +763,12 @@ async fn chat(
                     "context_tokens": context_tokens,
                     "budget_tokens": budget_tokens,
                 }),
+            ),
+            // The dashboard reports the refusal so a run that took two turns says why it did.
+            // There is no schema input here yet, so this can only arrive from a config default.
+            Out::Event(AgentEvent::SchemaRejected { error, retrying }) => sse(
+                "schema_rejected",
+                json!({ "error": error, "retrying": retrying }),
             ),
             Out::Event(AgentEvent::ContextTrimmed {
                 turns,

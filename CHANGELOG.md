@@ -6,6 +6,22 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+- **A run can ask for a shape, and check it.** M15's structured output: `RunOptions.output_schema`
+  sends a JSON Schema as `response_format` (`json_schema`, `strict: true`), riding in
+  `RequestPatch::extra_params` so the provider trait gained nothing; `Agent::run_typed::<T>` sends a
+  schema and parses the reply into `T`, returning `Typed { value, session_id, reply }`; and
+  `Agent::run_checked` is the one loop every entry point now shares, taking an optional
+  `&Validator` so the parse belongs to whoever promised the shape rather than to the loop, which
+  cannot know what it is parsing into. On the command line that is `eclipse run --schema
+  <file|json>` (or `[agent] output_schema` as the default): the schema shapes the request, "is this
+  JSON" judges the reply, a bad path fails before a request goes out, and a reply that does not
+  parse gets **exactly one** retry carrying the serde error, then `Error::Unparsed { error, reply }`
+  and exit status **4** — the reply is kept, because "invalid JSON" alone makes you re-run the
+  prompt to see what it said. The failed reply stays in the transcript (nothing is swapped out
+  behind the model's back) and `AgentEvent::SchemaRejected` reports both attempts, so the CLI
+  readout, the TUI note and the dashboard's `schema_rejected` event say why a run took two turns.
+  A backend that ignores `response_format` degrades to "parse anyway, report the failure". No JSON
+  Schema validation and no `schemars` in core, deliberately: the caller's parser is the authority.
 - **A run can stop on an approval and be finished by another process.** M13's durable approvals:
   `Approver::decide` now answers `Allow`, `Deny(reason)` or **`Defer`**, and `Defer` means nobody
   answered — the call does not run, nothing is invented for it, and the turn stops with

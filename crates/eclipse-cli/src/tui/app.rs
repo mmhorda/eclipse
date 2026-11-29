@@ -794,6 +794,14 @@ impl App {
                 self.status
                     .record_with_context(usage, context_tokens, budget_tokens);
             }
+            AgentEvent::SchemaRejected { error, retrying } => {
+                let what = if retrying {
+                    "reply did not match the schema; asking once more with the error"
+                } else {
+                    "reply still does not match the schema"
+                };
+                self.note(NoteKind::Warn, format!("{what}: {error}"));
+            }
             AgentEvent::ContextTrimmed {
                 turns,
                 messages,

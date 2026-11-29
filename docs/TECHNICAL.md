@@ -901,6 +901,41 @@ than `RING_W`/`BOX` and the disc slightly smaller: 9 units of 512 is a third of 
 size. `assets/logo/README.md` has the same story for the ≤64 px rasters, and `optics()` there is
 the same compromise.
 
+## Structured output
+
+A reply that will be parsed is a request, not a wish: `RunOptions.output_schema` shapes the turn,
+and the caller's validator judges it. The two are separate on purpose.
+
+**The schema rides in `RequestPatch::extra_params`.** That map already exists as the one path from
+a decision to the request body, so `response_format` needs no new plumbing in the provider trait,
+no second body builder, and no dialect knowledge in `eclipse-core`. The loop inserts it *after* the
+hook's patch, because a schema is a promise the caller made — a hook that rewrote it would be
+promising something else on the caller's behalf — and the provider merges `extra_params` last, so
+nothing can quietly drop it. The wire shape is OpenAI's `json_schema` with `strict: true`; a backend
+that ignores the field is not an error, just a model that answers prose.
+
+**The parse is the caller's, not the loop's.** The loop cannot know what a reply is being parsed
+into, so `run_checked` takes an optional `&Validator` — `Fn(&str) -> Result<(), String>` — and only
+the entry points that promised a shape pass one: `run_typed::<T>` passes `serde_json::from_str::<T>`,
+`eclipse run --schema` passes "is this a JSON value". Everything else is the same loop. That is also
+what keeps `schemars` out of the dependency tree: deriving a schema from a Rust type is a
+convenience a caller can have in its own crate, and a build that never asks for a shape pays
+nothing.
+
+**One retry, with the error as feedback.** When the validator says no, the reply has already been
+stored — it is real, the model wrote it — so the loop appends a user message quoting the parse
+error and continues, which spends one turn of the run's budget. A second failure returns
+`Error::Unparsed { error, reply }`: the reply is carried because "invalid JSON" alone sends you
+re-running the whole prompt to find out what it said. `AgentEvent::SchemaRejected` reports both
+attempts (`retrying: true` then `false`) so the CLI readout, the TUI note and the dashboard's
+`schema_rejected` event all say why a run took two turns.
+
+**Two deliberate omissions.** No schema *validation* — the build does not implement JSON Schema
+dialects, and a half-implementation would be a third opinion between the model and the parser. And
+no schema on the interactive surfaces: the dashboard's run passes `output_schema: None` and the
+REPL passes no validator, because a chat pane has no type to parse into. `[agent] output_schema`
+therefore means "the default for `eclipse run`", not "every reply in this install".
+
 ## Approvals and the run's provider
 
 Two seams in this area are worth knowing about, because features hang off them.

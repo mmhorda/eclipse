@@ -42,4 +42,4 @@ pub mod update;
 pub mod usage;
 
 pub use error::{Error, Result};
-pub use runtime::{Agent, AgentEvent, JudgementStatus, MemoryStatus, RunResult};
+pub use runtime::{Agent, AgentEvent, JudgementStatus, MemoryStatus, RunResult, Typed, Validator};
