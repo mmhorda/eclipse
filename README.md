@@ -205,6 +205,24 @@ per-crate README, and the MSRV (`rust-version = 1.75`) is declared but not check
 `cargo publish` would need a registry, credentials and a decision on crate names, and it
 has **not** been run; publishing stays open (see [TODO](#todo)).
 
+## Working on it
+
+Two long-lived branches, and nothing else:
+
+- **`main`** is what is released. It only ever moves by a pull request from `develop`, and the
+  tag is cut on `main` once the release workflow has built and attached the artefacts.
+- **`develop`** is where work lands. Every change is a short-lived branch — `feat/…`, `fix/…`,
+  `docs/…`, `chore/…` — pulled into `develop` through a pull request. Small, reviewable, one
+  topic each.
+
+Both are protected: a pull request is required, `verify` has to be green, force pushes and
+deletions are refused. The one exception is the repository owner, who can still push in an
+emergency — an unmergeable `main` during a broken CI run is its own outage. Never do that for a
+feature; do it only to restore the gate.
+
+A feature branch is deleted when it merges. `eclipse upgrade` follows whatever the checkout's
+upstream is, so a lab checkout can sit on `develop` without any special handling.
+
 ## Testing
 
 `./verify.sh` is the check: format, clippy (warnings are errors), build, then the whole test

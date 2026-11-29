@@ -9,8 +9,13 @@ name: CI
 
 on:
   push:
-    branches: [main, master]
+    # Both long-lived branches: `develop` is where work lands, `main` is what is released, and a
+    # commit on either has to be a commit that passed the gate.
+    branches: [main, develop, master]
   pull_request:
+    # Every pull request, including one into `develop`: a feature branch is merged on a green
+    # run, not on the promise of one.
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
