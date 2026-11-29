@@ -2333,15 +2333,22 @@ mod wheel_and_paste_tests {
     }
 
     /// A directory of stand-in clipboard tools, and an app that looks there and nowhere else.
-    fn with_tools(app: &mut App, tools: &[(&str, &str)]) -> tempfile::TempDir {
+    ///
+    /// Under `target/`, not `/tmp`: these are shell scripts, so they have to be written and
+    /// executed, and `clipboard::tests` documents the CI run where `/tmp` refused both.
+    fn with_tools(app: &mut App, tools: &[(&str, &str)]) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = crate::tui::clipboard::tests_fixture(&format!("menu-{n}"));
         for (name, body) in tools {
-            let path = dir.path().join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let path = dir.join(name);
+            std::fs::write(&path, format!("#!/bin/sh\n{body}\n"))
+                .unwrap_or_else(|why| panic!("could not write {}: {why}", path.display()));
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+                .unwrap_or_else(|why| panic!("could not chmod {}: {why}", path.display()));
         }
-        app.clipboard_path = std::ffi::OsString::from(dir.path());
+        app.clipboard_path = std::ffi::OsString::from(dir.clone());
         dir
     }
 
@@ -2457,7 +2464,7 @@ mod wheel_and_paste_tests {
         assert_eq!(click, Some(Click::Copy));
         clicked(&mut app, click.unwrap());
         assert_eq!(
-            std::fs::read_to_string(dir.path().join("wl-copy.copied")).unwrap(),
+            std::fs::read_to_string(dir.join("wl-copy.copied")).unwrap(),
             "lpha",
             "the stand-in tool received the selection"
         );
@@ -2558,7 +2565,7 @@ mod wheel_and_paste_tests {
             Action::None
         );
         assert_eq!(
-            std::fs::read_to_string(dir.path().join("wl-copy.copied")).unwrap(),
+            std::fs::read_to_string(dir.join("wl-copy.copied")).unwrap(),
             "alpha\nbravo"
         );
 
