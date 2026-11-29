@@ -1221,6 +1221,22 @@ fn print_tools(cfg: &Config, style: &Style, json: bool) {
         }
     }
     println!();
+    println!("{} {}", style.dim("shell isolation:"), {
+        let sandbox = eclipse_core::sandbox::Sandbox::new(
+            &cfg.tools,
+            &cfg.workspace_root(&process_env),
+            cfg.scripts_dir(&process_env).as_deref(),
+        );
+        let text = sandbox.status();
+        // A mode that promised containment and cannot deliver it is the one line worth
+        // colouring: it is the difference between "protected" and "believed protected".
+        if sandbox.degraded() || sandbox.refuses() {
+            style.yellow(&text)
+        } else {
+            text
+        }
+    });
+    println!();
     println!(
         "{} {}",
         style.dim("schema:"),
