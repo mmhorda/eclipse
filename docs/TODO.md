@@ -1865,14 +1865,38 @@ eclipse compact compare -s <id> [--chars N] [--json]
   whether a *good* handoff is good: it checks what the document says against what the transcript
   says, which is the part that can be mechanical.
 
-Verified live on the lab install (mmNUC, `eclipse` 0.1.0 built from `7ff0fb9`): `verify
---determinism` on a real stored session reported `2 passes: byte-identical` and `40 fragment(s)
-re-read from their row, 0 violation(s)` in 0.39 ms; `compare` reported `337 chars → 1164 chars
-(345% of the middle)` for a 6-message session — the document has a floor, and the number said so
-instead of hiding it. The negative path is covered by tests, not by hope: a fabricated word, a
-ref moved to the wrong row, a call line naming a tool that was never called, and a result line
-naming the wrong tool each produce their own violation (`11` tests in `compact::verify::tests`),
-and a JSON-encoded tool result is checked without a single false alarm.
+Verified live on the lab install (mmNUC, `eclipse` 0.1.0 built from `7ff0fb9`, then upgraded to the
+commit that added this): `verify --determinism` on a real stored session reported `2 passes:
+byte-identical` and `40 fragment(s) re-read from their row, 0 violation(s)` in 0.39 ms; `compare`
+reported `337 chars → 1164 chars (345% of the middle)` for a 6-message session — the document has
+a floor, and the number said so instead of hiding it. The negative path is covered by tests, not
+by hope: a fabricated word, a ref moved to the wrong row, a call line naming a tool that was never
+called, and a result line naming the wrong tool each produce their own violation (`11` tests in
+`compact::verify::tests`), and a JSON-encoded tool result is checked without a single false alarm.
+
+**At scale, first numbers (504-row fixture session, 84 turns of file+shell work, seeded through
+`SessionStore::append` so `seq` and the FTS index are the real thing).** The middle is 378
+messages / 33 102 chars:
+
+| budget | document | compile | log lines kept | retention |
+|---|---|---|---|---|
+| 4 000 | 3 878 (12% of the middle) | 7.49 ms | 1 | 52/189 |
+| 6 000 (default) | 5 725 (17%) | 0.78 ms | 3 | 98/189 |
+| 8 000 | 7 709 (23%) | 1.96 ms | 19 | 98/189 |
+
+Byte-identical on two passes at 4 000; zero log violations at all three budgets (16, 48 and 304
+fragments re-read). Two things fall out of the table, and the second one is a question for the
+next session rather than a defect:
+
+1. **The compile is free**: under 8 ms for a 378-message middle, and the whole command including
+   process start is 0.24 s. No provider request, no token spent.
+2. **At a realistic budget the Session Log is what the budget eats first.** 378 dropped messages,
+   3 log lines. `## Blocked` took 1 515 of the 3 878 chars at the 4 000 budget (15 calls, all the
+   same shape) while the index that makes `[#N]` recoverable collapsed to one line. That is 22b's
+   documented fitting order working as designed — oldest log lines go first — and it is worth a
+   decision now that there is a number: a handoff whose ledgers survive and whose index does not
+   is a document that says "search for the rest" about 375 rows it does not name. Not changed in
+   22d; recorded here so it is decided with numbers, not taste.
 
 One caveat, on record: the two things `--determinism` exists to catch — a compiler that drifts
 between runs, and a log line that cites a row it does not match — cannot be produced by this
