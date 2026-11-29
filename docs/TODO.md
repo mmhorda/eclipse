@@ -8,7 +8,7 @@ milestone below carries the design decisions already made so they are not re-lit
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
 - **Status:** 0.1.0, alpha, **public**. Core loop, CLI, dashboard, sessions, streaming,
   cancellation, approvals, plugins, profiles, provider wire profiles, scheduled prompts all work
-  and are tested. 932 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
+  and are tested. 996 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (Apache-2.0), **public since 2026-11-28**, with
   `v0.1.0` tagged and released (binaries for x86_64 Linux, both a static-ish glibc 2.34 floor and
   the packaging guard that keeps it there). The repository is the only remote copy, so a push is
@@ -89,7 +89,7 @@ the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved
 
 **State:** M1, M2, M3, M4, M5, M6, M9, M9b, M10, M11, M12, M16, M18, M19, M20 and M21 are done. `.env`, precedence and redaction, `[cli]`,
 `[web]`, the hook surface and the context files are all in, and every one of them drives
-something real; 932 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
+something real; 996 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
 with M2, which is what it was waiting for.
 
 Next, in this order:
@@ -117,7 +117,10 @@ advertised window for **the model that will answer next** — probed at startup 
 after `/model` switches model or route, with `context_budget_tokens` always winning. Verified
 live against llama-swap (`inkling-2-mini` 327680, `gemma-4-12b-it-qat` 131072) and in a pty
 against a stub for the switch path. The TUI shows the model once (bottom-left readout only),
-and `/model` says `· listing models` while its request is out.
+and `/model` says `· listing models` while its request is out. The readout's *bar* was the last
+surface still lying: it filled against the compaction rail, so a 327K model was drawn as a 279K
+one. It now fills against the window with the threshold marked (commit `0821aa1`, and `docs/USER.md`
+says what the shape means).
 
 **Open question, not a plan item:** the reporter saw the model menu need two Enters. A pty run
 of the real binary showed one Enter picking (list up, cursor moved, `model: … this session
@@ -1679,16 +1682,24 @@ was written, else `compact_at × window`, else 0. The window is what the endpoin
 (`Agent::set_advertised_window`, written by the startup probe and again after a `/model`
 switch), else `[context] window_tokens`. A window nobody stated is never guessed, and
 `compact_at = 0` turns the rail off. The probe is skipped entirely when it cannot change
-anything (an explicit budget, a configured window, or the threshold off) — a pointless request
-at every startup is a tax on the server.
+anything (an explicit budget or a configured window) — a pointless request at every startup is
+a tax on the server. `compact_at = 0` does *not* skip it: the threshold being off does not make
+the window unknown, and the bar needs a window to be a bar (see the next paragraph).
 
-**The readout shows both numbers.** `context  budget 279K of 328K window` (one
-`status::budget_line`, used by the panel, `/status` and the TUI), so a rail is never mistaken
-for the model's capacity. The `run` readout keeps `used/rail` because that is what the bar
-fills to. `eclipse context show` prints the policy — window, share, rail, `protect_last_n` —
-and, with `-s <id>`, what the next request for that session would keep and drop, using the same
-planner and the same tool-definition charge (`Agent::tool_spec_tokens`, which the loop now also
-uses) so the printed numbers match what a run does.
+**The readout shows both numbers, and the bar is drawn against the window.** `context  budget
+279K of 328K window · compacts at 85% · keeps last 20 turns verbatim` (one
+`status::budget_line`, used by the panel, `/status` and the readout), so a rail is never mistaken
+for the model's capacity. The bar's denominator is the window, never the rail: a gauge that
+filled at 85% claimed a 327K model was a 279K one and rendered the last 49K invisible, which is
+exactly what a person reads off the screen. The threshold is a mark on the bar instead —
+`12.3K/328K ██░░░░░░│░ 4%`, `│` in red, drawn from the empty bar so it can be predicted before
+it trips, with the fill turning to `▓` once the prompt reaches it and no marker at all when
+`compact_at = 0`. `Status::denominator()`/`marker_share()` are the single place that decides
+both, and `status::bar_marked` is the only bar with a tripwire. `eclipse context show` prints
+the policy — window, share, rail, `protect_last_n` — and, with `-s <id>`, what the next request
+for that session would keep and drop, using the same planner and the same tool-definition charge
+(`Agent::tool_spec_tokens`, which the loop now also uses) so the printed numbers match what a
+run does.
 
 Behaviour change, deliberate and in `CHANGELOG.md`: past the rail the *middle* goes, not the
 oldest prefix, and with a probe-capable endpoint that rail now exists by default.
@@ -1945,7 +1956,7 @@ Nothing is waiting here right now.
 ```sh
 cd ~/src/eclipse
 git pull                              # repo: github.com/mmhorda/eclipse
-CARGO_NET_OFFLINE=1 ./verify.sh      # 932 tests, fmt + clippy, must be green
+CARGO_NET_OFFLINE=1 ./verify.sh      # 996 tests, fmt + clippy, must be green
 ./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why
 ```
 
