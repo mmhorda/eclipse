@@ -122,6 +122,12 @@ async fn main() -> Result<()> {
             if let Some(first) = a.route_infos().into_iter().next() {
                 model_name = first.model;
             }
+            // One probe for the life of the process: without a window `compact_at` has no share
+            // to take, and a long conversation in the browser would never be compacted while the
+            // same conversation in the terminal would be. Capped at 2 s and best effort, so a
+            // server that is down costs startup one timeout and nothing else.
+            a.probe_advertised_window(&cfg, std::time::Duration::from_secs(2))
+                .await;
             (Some(Arc::new(a)), None)
         }
         Err(e) => {

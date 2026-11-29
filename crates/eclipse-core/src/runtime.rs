@@ -64,7 +64,10 @@ pub enum AgentEvent {
         /// Estimated size of the prompt that was assembled: the conversation, the system
         /// prompt and any trim note. Compare with [`Self::TurnStats::budget_tokens`].
         context_tokens: usize,
-        /// The configured budget; 0 when no budget is set.
+        /// The rail this request was planned against: an explicit
+        /// `provider.context_budget_tokens`, else `[context] compact_at` of the model's window,
+        /// else 0 when no window is known and no rail is in force. It is the number
+        /// [`Agent::context_budget`] returns, so a front end that shows it shows what was used.
         budget_tokens: usize,
     },
 }
@@ -698,6 +701,43 @@ impl Agent {
     pub fn set_advertised_window(&self, tokens: usize) {
         self.advertised_window
             .store(tokens, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Ask the endpoint what this model can hold, once, and keep the answer.
+    ///
+    /// Best effort and bounded, so a front end can call it at startup without a server
+    /// holding the door open: a server that does not answer leaves the window unknown, and a
+    /// window nobody stated is never guessed at. Nothing is asked when the answer cannot change
+    /// anything — an explicit `provider.context_budget_tokens` or a `[context] window_tokens`
+    /// already say what the rail is. Returns [`Self::context_budget`] afterwards.
+    ///
+    /// Without this a process has no window, so `compact_at` has nothing to take a share of and
+    /// a long conversation is never compacted — which is why both front ends call it before
+    /// their first prompt rather than only the one that prints a meter.
+    pub async fn probe_advertised_window(
+        &self,
+        cfg: &crate::config::Config,
+        timeout: std::time::Duration,
+    ) -> usize {
+        if self.context_budget_tokens > 0 || self.window_tokens > 0 {
+            return self.context_budget();
+        }
+        // The model whose window is asked about is the one this agent will send to: after
+        // `--model` and `/model`, not merely the configured name.
+        let (model, endpoint) = match self.route_infos().into_iter().next() {
+            Some(r) => (r.model, r.endpoint),
+            None => (cfg.provider.model.clone(), cfg.provider.base_url.clone()),
+        };
+        let window = crate::provider::advertised_context_window(
+            &endpoint,
+            cfg.provider.api_key.as_deref(),
+            &model,
+            timeout,
+        )
+        .await
+        .unwrap_or(0);
+        self.set_advertised_window(window);
+        self.context_budget()
     }
 
     /// Record the plugin set this agent was built with (used by
@@ -1992,7 +2032,7 @@ Rules, and an answer that breaks them is thrown away whole:
                     .iter()
                     .map(crate::context::estimate_message_tokens)
                     .sum(),
-                budget_tokens: self.context_budget_tokens,
+                budget_tokens: self.context_budget(),
             });
             match self
                 .hooks
@@ -2376,6 +2416,68 @@ mod tests {
             "the prompt estimate is measured, not zero"
         );
         assert!(got.ttft_ms.is_some(), "the first delta was timed");
+    }
+
+    /// The event carries the rail the request was *planned against*, not merely a number someone
+    /// typed into `provider.context_budget_tokens`. The dashboard's read-out bar takes this field
+    /// as its denominator, so a 0 here would say "no rail" to a reader while `compact_at` was in
+    /// fact watching one.
+    #[tokio::test]
+    async fn the_turn_stats_budget_is_the_rail_the_request_was_planned_against() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = agent_with(
+            Arc::new(Metered {
+                usage: crate::usage::TurnUsage::default(),
+            }),
+            dir.path(),
+            5,
+        )
+        .with_context_policy(0.85, 20, 131_072, 6_000);
+        let events = Mutex::new(Vec::new());
+        a.run(None, "go", &DenyAll, &|e| events.lock().unwrap().push(e))
+            .await
+            .unwrap();
+        let budget = events
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .find_map(|e| match e {
+                AgentEvent::TurnStats { budget_tokens, .. } => Some(budget_tokens),
+                _ => None,
+            })
+            .expect("one request, one cost event");
+        assert_eq!(budget, 111_411, "0.85 of the 131072 the config states");
+        assert_eq!(
+            budget,
+            a.context_budget(),
+            "the number the loop planned with"
+        );
+    }
+
+    /// The probe asks at most once and never invents a window: an explicit budget or a stated
+    /// window answers without a request at all, and a server that is not there leaves 0 — which is
+    /// what keeps a request from being shortened on a fiction.
+    #[tokio::test]
+    async fn the_window_probe_asks_only_when_the_answer_can_change_the_rail() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::default();
+        cfg.provider.base_url = "http://127.0.0.1:1/v1".into();
+        cfg.provider.model = "m".into();
+        let short = std::time::Duration::from_millis(120);
+
+        let pinned = agent_with(Scripted::new(vec![]), dir.path(), 3).with_context_budget(50_000);
+        assert_eq!(pinned.probe_advertised_window(&cfg, short).await, 50_000);
+
+        let stated = agent_with(Scripted::new(vec![]), dir.path(), 3)
+            .with_context_policy(0.85, 20, 131_072, 6_000);
+        assert_eq!(stated.probe_advertised_window(&cfg, short).await, 111_411);
+
+        let unknown = agent_with(Scripted::new(vec![]), dir.path(), 3);
+        assert_eq!(
+            unknown.probe_advertised_window(&cfg, short).await,
+            0,
+            "a server that does not answer states no window, and none is guessed"
+        );
     }
 
     /// Streams its reply in word-sized deltas.

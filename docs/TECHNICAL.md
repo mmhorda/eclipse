@@ -1980,9 +1980,13 @@ that emits events over a channel, streamed as SSE. Event names and payloads:
 |-------|---------|
 | `session` | `{session_id, run_id}` (first; `run_id` is what `POST /api/runs/:id/cancel` takes) |
 | `delta` | `{text}` |
+| `reasoning` | `{text}` |
+| `tool_call_delta` | `{index, json}` |
 | `tool_call` | `{name, arguments}` |
 | `tool_result` | `{name, output, is_error}` |
+| `stats` | `{prompt_tokens, completion_tokens, total_tokens, cached_tokens, prompt_ms, completion_ms, latency_ms, ttft_ms, tokens_per_sec, context_tokens, budget_tokens}` — once per model call; every usage field is `null` when the server did not report it, `budget_tokens` is `Agent::context_budget()` (0 when no window is known and no rail is in force), and `ttft_ms` is the runtime's own first-delta measurement |
 | `context_trimmed` | `{turns, messages, memory, memory_error, judgement, judgement_bullets, judgement_error}` |
+| `schema_rejected` | `{error, retrying}` |
 | `approval_request` | `{id, tool, summary, timeout_secs}` |
 | `approval_resolved` | `{id, outcome}` (`approved`/`denied`/`timeout`/`cancelled`) |
 | `message` | `{text}` (final text; always sent) |

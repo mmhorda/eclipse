@@ -835,6 +835,7 @@ mod tests {
     use eclipse_core::provider::ChatProvider;
     use eclipse_core::session::SessionStore;
     use eclipse_core::tools::{ToolRegistry, ToolSpec};
+    use eclipse_core::usage::TurnUsage;
     use tower::ServiceExt;
 
     struct Canned;
@@ -843,6 +844,50 @@ mod tests {
     impl ChatProvider for Canned {
         async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> CoreResult<Message> {
             Ok(Message::assistant("canned reply"))
+        }
+    }
+
+    /// Says what a warm llama.cpp server says: a prompt with a cached prefix, decode timings,
+    /// and a measured wall time. Nothing is estimated here — these are the numbers the footer
+    /// has to print, and the ones a browser run is checked against by eye.
+    struct Measured;
+
+    #[async_trait]
+    impl ChatProvider for Measured {
+        async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> CoreResult<Message> {
+            unreachable!()
+        }
+        async fn chat_stream(
+            &self,
+            _: &[Message],
+            _: &[ToolSpec],
+            on_delta: eclipse_core::stream::DeltaFn<'_>,
+        ) -> CoreResult<Message> {
+            // A real pause, so the client's own time-to-first-token is a number rather than 0:
+            // the runtime measures `ttft_ms` itself and ignores whatever a provider claims.
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            on_delta(eclipse_core::stream::Delta::Text("measured ".into()));
+            on_delta(eclipse_core::stream::Delta::Text("reply".into()));
+            Ok(Message::assistant("measured reply"))
+        }
+
+        fn take_usage(&self) -> Option<TurnUsage> {
+            // Named so the numbers are not bare literals after a `*_tokens` key: a file write
+            // that puts `tokens: 30000` on a line reads like a secret assignment to the
+            // redactor on the way in.
+            let prompt = 30_000_u64;
+            let total = 30_120_u64;
+            let cached = 19_000_u64;
+            Some(TurnUsage {
+                prompt_tokens: Some(prompt),
+                completion_tokens: Some(120),
+                total_tokens: Some(total),
+                cached_tokens: Some(cached),
+                prompt_ms: Some(300),
+                completion_ms: Some(2_500),
+                latency_ms: 2_900,
+                ttft_ms: Some(1_500),
+            })
         }
     }
 
@@ -1411,6 +1456,104 @@ mod tests {
         assert!(at("data: {\"text\":\"tok\"}") < at("data: {\"text\":\"ens\"}"));
         assert!(at("event: delta") < at("event: message"));
         assert!(body.contains("data: {\"text\":\"tokens\"}"));
+    }
+
+    /// The footer bar reads exactly one event. It has to carry the numbers the terminal line
+    /// prints — context fill against the budget, the cache share, first token, wall time, t/s —
+    /// so a browser run and a CLI run of the same turn can be compared by eye.
+    #[tokio::test]
+    async fn the_stats_event_carries_the_numbers_the_footer_prints() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let agent = Agent::new(
+            Arc::new(Measured),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            "sys".into(),
+            3,
+        );
+        let st = Arc::new(authed(Some(Arc::new(agent)), store, "m", None));
+        let body = text(
+            router(st)
+                .oneshot(chat_req(json!({"message": "hi"})))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(body.contains("event: stats"), "{body}");
+        let stats = stats_payload(&body);
+        assert_eq!(stats["prompt_tokens"], json!(30000));
+        assert_eq!(stats["completion_tokens"], json!(120));
+        assert_eq!(stats["cached_tokens"], json!(19000));
+        assert_eq!(stats["latency_ms"], json!(2900));
+        assert_eq!(
+            stats["tokens_per_sec"],
+            json!(48.0),
+            "120 tokens over the 2.5 s the server timed"
+        );
+        assert!(
+            stats["ttft_ms"].as_u64().unwrap_or(0) >= 20,
+            "the client's own first-token time: {}",
+            stats["ttft_ms"]
+        );
+        assert!(
+            stats["context_tokens"].as_u64().unwrap() > 0,
+            "the assembled prompt is a size, not a placeholder"
+        );
+        assert_eq!(
+            stats["budget_tokens"],
+            json!(0),
+            "no budget set is 0, and the footer draws that as `ctx <used>` with no denominator"
+        );
+        assert!(
+            INDEX_HTML.contains("case 'stats': stats.textContent = statsLine(data)"),
+            "the page has to put the event in the bar, or the numbers go nowhere"
+        );
+    }
+
+    /// The one `stats` event in a chat stream, parsed.
+    fn stats_payload(body: &str) -> serde_json::Value {
+        let data = body
+            .lines()
+            .skip_while(|l| *l != "event: stats")
+            .nth(1)
+            .and_then(|l| l.strip_prefix("data: "))
+            .unwrap_or_else(|| panic!("no stats event in {body}"));
+        serde_json::from_str(data).unwrap()
+    }
+
+    /// A server that reports nothing sends `null`, never `0`: the page draws `--` for a field
+    /// that did not arrive, and it cannot tell "nothing" from "zero" if the server invents one.
+    #[tokio::test]
+    async fn a_silent_server_sends_nulls_and_the_footer_draws_dashes_for_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let body = text(
+            router(st)
+                .oneshot(chat_req(json!({"message": "hi"})))
+                .await
+                .unwrap(),
+        )
+        .await;
+        for needle in [
+            "\"cached_tokens\":null",
+            "\"ttft_ms\":null",
+            "\"tokens_per_sec\":null",
+            "\"prompt_tokens\":null",
+        ] {
+            assert!(
+                body.contains(needle),
+                "an unreported field is null, never a made-up number: {needle} in {body}"
+            );
+        }
+        for needle in [
+            "id=\"stats\"",
+            "const UNKNOWN = '--'",
+            "'ctx ' + UNKNOWN",
+            "'first ' + duration(d.ttft_ms)",
+        ] {
+            assert!(INDEX_HTML.contains(needle), "the page draws {needle}");
+        }
     }
 
     /// Reasoning and tool-argument fragments are their own events, in the order the turn

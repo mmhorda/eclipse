@@ -8,7 +8,7 @@ milestone below carries the design decisions already made so they are not re-lit
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
 - **Status:** 0.1.0, alpha, **public**. Core loop, CLI, dashboard, sessions, streaming,
   cancellation, approvals, plugins, profiles, provider wire profiles, scheduled prompts all work
-  and are tested. 1 041 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
+  and are tested. 1 052 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (Apache-2.0), **public since 2026-11-28**, with
   `v0.1.0` tagged and released (binaries for x86_64 Linux, both a static-ish glibc 2.34 floor and
   the packaging guard that keeps it there). The repository is the only remote copy, so a push is
@@ -83,18 +83,19 @@ work items — `config check`, the `ETXTBSY` retry, cancellation reach — are d
 stance entries. What is *not* closed is a short tail of follow-ups, each already itemised in the
 state section that names it: the **M5.4 leftovers** (model picker in the dashboard, session search
 in it), M15's `cron --schema`, and M7's `--no-mcp` / `[plugins] mcp_timeout` knob. None of
-them is a milestone, and none blocks daily use.
+them is a milestone, and none blocks daily use. **M5.5** (the dashboard's numbers, which used to
+be the third name on this list) is closed — `## M5.5 state`.
 
 M1 → M2 → M4 is the spine: config decides where the files live, M2 defines what goes into
 the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved.
 
 ## Now — every milestone through M22 has landed
 
-**State:** every milestone the tables below name is **done** — M1, M2, M3, M3b, M4, M5, M5.4, M6,
+**State:** every milestone the tables below name is **done** — M1, M2, M3, M3b, M4, M5, M5.4, M5.5, M6,
 M7, M8, M9, M9b, M10, M11, M12, M13, M14, M15, M16, M17, M18, M19, M20, M21, M22. `.env`, precedence
 and redaction, `[cli]`, `[web]`, the hook surface, the context files, skills, MCP, durable
 approvals, structured output and compaction are all in, and every one of them drives something
-real; 1 041 tests, `fmt` + `clippy -D warnings` clean, CI green on every push. M1's `[user]` section
+real; 1 052 tests, `fmt` + `clippy -D warnings` clean, CI green on every push. M1's `[user]` section
 landed with M2, which is what it was waiting for.
 
 **What "done" does not mean.** It means the milestone's own acceptance criteria are met and pinned
@@ -795,7 +796,7 @@ Done when: the existing session tests pass against the new store, the import is 
 a copy of a real `~/.local/state/eclipse/sessions`, and search returns hits with the session
 and the message ordinal.
 
-## M5.5 — Dashboard parity for the CLI readout
+## M5.5 — Dashboard parity for the CLI readout — DONE
 
 The CLI shows context fill, cache hits, prefill/decode and tokens/s; the dashboard receives
 the same numbers as an SSE `stats` event but renders none of them. Small job: a footer bar in
@@ -804,6 +805,48 @@ vocabulary and the same rule — an unreported field is `--`, never a zero.
 
 Done when: a run in the browser shows the same numbers a terminal would, and a silent server
 shows `--` in both.
+
+### M5.5 state — what shipped
+
+The event already existed; what was missing was the bar — and the bar found two numbers that were
+not what a terminal would have shown.
+
+The page now has `#stats` between the log and the message box, filled by `statsLine()`: `ctx
+30.0K/279K · first 1.5s · wall 2.9s · ↑48 t/s · ⚡19.0K (63%)`. `tokens()` and `duration()` are
+ports of the CLI's `short_tokens`/`short_duration`, so `1m35s` and `30.0K` read the same in both
+surfaces, and every field falls back to `--` — including `latency_ms == 0`, which is what a
+provider that reports nothing leaves behind. Two Rust tests pin it: one drives a streaming
+provider that reports llama.cpp-shaped timings and asserts the parsed `stats` payload field by
+field; the other drives a silent one and asserts the payload carries `null`, not `0`, and that
+the page has the fallback.
+
+What the bar exposed, and what changed with it:
+
+- **`TurnStats.budget_tokens` was the config field, not the rail.** It carried
+  `provider.context_budget_tokens` verbatim, so a session governed by `compact_at` of the window
+  reported `0` — "no budget" to any reader, while the loop was in fact watching a rail. The CLI hid
+  this by recording the budget it had resolved at startup and ignoring a 0 from the event
+  (`Status::record_with_context`). The event now carries `Agent::context_budget()`, the number the
+  request was actually planned against, and the CLI's guard stays as a no-op.
+- **The dashboard never asked the endpoint for the model's window.** `eclipse-web` built its agent
+  and started serving, so with only `[context] compact_at` configured the browser process had
+  *no* budget at all: nothing to draw, and — worse — nothing for compaction to trigger on, while
+  the same conversation in the terminal would have been compacted at 85% of a probed 328K. The
+  probe moved into core (`Agent::probe_advertised_window`) and both front ends call it once at
+  startup, capped at 2 s and best effort.
+- **`ctx` prefers the server's own prompt count**, falling back to the chars/4 estimate only when
+  the server said nothing — the CLI's `line()` rule. Before that the bar read `ctx 51` where the
+  terminal read `3.9K`, because the estimate does not include the tokenizer, the chat template or
+  the tool schemas.
+
+Not done, deliberately:
+
+- **The bar has no meter.** The CLI draws context fill as 12 columns with the compaction threshold
+  marked; the dashboard prints text. A meter is a second implementation of the same judgement.
+- **The denominator is the rail, not the window.** The CLI draws `used/window` and marks the rail
+  inside it (328K, marked at 85%); the browser has no meter to put a mark in, so it prints
+  `used/budget` — the number compaction actually watches. Adding `window_tokens` to the event is
+  what closing that would take.
 
 ## M6 — Install, versioning, releases
 

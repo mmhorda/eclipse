@@ -910,28 +910,12 @@ fn load_config(cli: &Cli) -> Result<Config> {
 /// `compact_at = 0` does *not* skip the probe — the threshold being off does not make the window
 /// unknown, and the readout draws its bar against the window, so asking is how it can show real
 /// headroom instead of `no budget`. The probe is one best-effort request, capped at 2 s, and
-/// never fails the startup.
+/// never fails the startup. The dashboard calls the same method, so both front ends plan against
+/// the same rail.
 async fn resolved_budget_tokens(agent: &Agent, cfg: &Config) -> usize {
-    if agent.context_budget() > 0 || agent.context_window() > 0 {
-        return agent.context_budget();
-    }
-    // The model the banner shows is the model whose window we ask about: after `--model` and
-    // `/model`, not merely the configured name.
-    let routes = agent.route_infos();
-    let (model, endpoint) = match routes.first() {
-        Some(r) => (r.model.clone(), r.endpoint.clone()),
-        None => (cfg.provider.model.clone(), cfg.provider.base_url.clone()),
-    };
-    let window = eclipse_core::provider::advertised_context_window(
-        &endpoint,
-        cfg.provider.api_key.as_deref(),
-        &model,
-        std::time::Duration::from_secs(2),
-    )
-    .await
-    .unwrap_or(0);
-    agent.set_advertised_window(window);
-    agent.context_budget()
+    agent
+        .probe_advertised_window(cfg, std::time::Duration::from_secs(2))
+        .await
 }
 
 /// What the banner and the status line need, read from the config this run loaded.

@@ -2312,6 +2312,16 @@ redirects to `/`; a wrong token returns the form with HTTP 401. `POST /logout` c
 - The page lists your sessions, lets you open one, and starts new chats. It shows plain
   text (no markdown rendering). It cannot rename, delete or export sessions; use the
   CLI for that.
+- **The read-out bar.** Above the message box the page prints the numbers the CLI prints above
+  its prompt, from the `stats` event of the last model call:
+  `ctx 30.0K/279K · first 1.5s · wall 2.9s · ↑48 t/s · ⚡19.0K (63%)` — the prompt the server counted
+  (the assembled estimate only when it reported nothing) against the rail the request was planned
+  with, time to the first streamed character, wall time of the call, decode speed, and how many
+  prompt tokens the server served from its cache. The suffixes and spellings are the terminal's
+  (`30.0K`, `1m35s`); a field the server never reported is `--`, never `0`, so "not measured" and
+  "measured zero" cannot be confused. The bar clears when you start or open a chat — stored
+  messages carry no usage, so a reloaded session shows `--` rather than the last numbers you
+  happened to see.
 - **Request body.** `POST /api/chat` takes `{"message": "...", "session_id": "..."}`; an
   optional `"max_iterations": N` gives that one run its own turn budget (the same rule as
   `run --max-iterations`, and `0` is refused with a 400 rather than corrected).
@@ -2323,9 +2333,13 @@ redirects to `/`; a wrong token returns the form with HTTP 401. `POST /logout` c
   |-------|---------|
   | `session` | `{session_id, run_id, max_iterations}`: first event; a new id is generated if none was sent, and `max_iterations` is the budget this run got |
   | `delta` | `{text}`: a fragment of the reply |
+  | `reasoning` | `{text}`: a fragment of what the model thought before answering (`reasoning_content` on the wire) |
+  | `tool_call_delta` | `{index, json}`: argument bytes for a call that is still being composed |
   | `tool_call` | `{name, arguments}` |
   | `tool_result` | `{name, output, is_error}` |
+  | `stats` | `{prompt_tokens, completion_tokens, total_tokens, cached_tokens, prompt_ms, completion_ms, latency_ms, ttft_ms, tokens_per_sec, context_tokens, budget_tokens}`: what the turn cost, once per model call; a usage field the server did not report is `null`, and `ttft_ms` is measured by this client, not claimed by the provider |
   | `context_trimmed` | `{turns, messages, memory, memory_error, judgement, judgement_bullets, judgement_error}`; `memory` is `not_used`, `reused`, `saved` or `save_failed` |
+  | `schema_rejected` | `{error, retrying}`: the reply did not parse, and whether a second request is being made |
   | `approval_request` | `{id, tool, summary, timeout_secs}` |
   | `approval_resolved` | `{id, outcome}`; outcome is `approved`, `denied`, `timeout` or `cancelled` |
   | `cancelled` | `{}`; the run was stopped, followed by `done` |

@@ -70,7 +70,7 @@ or keys. The one request it makes that is not a model call or yours is a daily u
 
 ## Where it stands
 
-**2026-11-29 · `v0.1.0` · 1 041 tests · `./verify.sh` green, and CI runs that script.** Every
+**2026-11-29 · `v0.1.0` · 1 052 tests · `./verify.sh` green, and CI runs that script.** Every
 milestone in the plan has landed; what is left is a named list of follow-ups, not a queue of
 features. The line to read if you are tracking progress is this one — it is updated with the code,
 and `docs/TODO.md` is the long form with each milestone's acceptance criteria and its own
@@ -83,6 +83,7 @@ and `docs/TODO.md` is the long form with each milestone's acceptance criteria an
 | M3 · M3b | Tools schema from one descriptor · approvals and model selection | done |
 | M4 | Skills (`SKILL.md`, Hermes/Pi format) | done |
 | M5 · M5.4 | `scripts/`, `script` tool · sessions in SQLite | done |
+| M5.5 | Dashboard prints the CLI's numbers: context, cache, first token, t/s | done |
 | M6 | `install.sh`, versions, `v0.1.0` released with binaries | done |
 | M7 | MCP servers as a plugin kind (stdio JSON-RPC) | done |
 | M8 | Hardening leftovers: `config check`, retries, cancellation reach | done |

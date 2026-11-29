@@ -6,6 +6,27 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+- **The dashboard prints the numbers the terminal prints.** A read-out bar above the message box
+  is filled from the `stats` event of each model call: `ctx 30.0K/279K · first 1.5s · wall 2.9s ·
+  ↑48 t/s · ⚡19.0K (63%)` — the prompt the server counted against the rail the request was planned
+  with, time to the first streamed character, wall time, decode speed, and the prompt tokens the
+  server served from its cache. `tokens()` and `duration()` are ports of the CLI's
+  `short_tokens`/`short_duration`, so `30.0K` and `1m35s` spell the same in both surfaces, and a
+  field the server did not report is `--` — never `0`, and `latency_ms` of 0 counts as unreported.
+  The bar clears when a chat is opened or started, because stored messages carry no usage. The
+  event's own documentation was three events behind (it never listed `stats`, `reasoning`,
+  `tool_call_delta` or `schema_rejected`); both event tables now do.
+
+- **Two numbers the bar exposed are fixed.** `TurnStats.budget_tokens` carried
+  `provider.context_budget_tokens` verbatim, so a session governed by `compact_at` of the window
+  reported `0` while the loop was watching a real rail; it now carries `Agent::context_budget()`.
+  And `eclipse-web` never asked the endpoint for the model's window, so a browser process with only
+  `[context] compact_at` configured had no budget at all — nothing for compaction to trigger on,
+  where the terminal would have compacted at 85% of a probed 328K. The probe is now
+  `Agent::probe_advertised_window`, called once at startup by both front ends (bounded at 2 s, best
+  effort). `ctx` follows the CLI's rule of preferring the server's own prompt count over the
+  chars/4 estimate.
+
 - **Install seeds the context files.** `eclipse config init` (and `eclipse setup`, which is the
   front door) now writes `memory/AGENT.md`, `memory/USER.md` and an empty `memory/MEMORY.md` on
   first install — the three files the context layer is built on, so an install whose agent knows
