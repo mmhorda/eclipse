@@ -6,7 +6,48 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
-_Nothing yet._
+### The transcript is the terminal's own scrollback
+
+The interface no longer takes the screen. It draws a small live region at the bottom — the turn still
+being written, the composer, the readout — and *prints* everything that has finished above it, into
+the terminal's ordinary buffer. So the wheel scrolls real history instead of a viewport this program
+had to invent, the scrollback can be selected and copied like any other output, and the interface has
+no view of its own to scroll: `⇧↑`/`⇧↓`, `PageUp`/`PageDown`, `⌃Home`/`⌃End` and the `scroll` field
+behind them are gone, and `↑`/`↓` walk the prompt history again.
+
+Printing and drawing cannot both be true of one cell, so the transcript is append-only:
+`stable_line_count` marks where the finished lines end, the last block is held back until it stops
+changing, and a watermark in `App` stops anything being printed twice.
+
+### The pointer goes back to the terminal
+
+The full-screen interface no longer asks for the mouse, and with that goes the whole layer that
+asking for it required: the selection drawn over the pane's own lines, the right-click menu of Copy
+/ Paste / Clear selection, `shift+ctrl+c` and `ctrl+v` bound to a clipboard of this program's
+making, and `tui/clipboard.rs`, which shelled out to `wl-copy`, `xclip` or `xsel` and fell back to
+an OSC 52 write. All of it existed because mouse reporting was the only way to get the wheel, and
+mouse reporting is also what takes a terminal's selection, its own menu and its own clipboard away
+from it. What that bought in practice, on a machine with none of those three tools installed, was a
+copy that announced "copied 41 character(s) via osc 52" — a send, so unverifiable, and refused in
+silence by a great many terminals — and a paste that answered "no clipboard tool found", while the
+terminal next door had been able to do both the whole time.
+
+So drag, the menu, copy and paste are the terminal's again, and whatever it binds `Ctrl+Shift+C`,
+`Ctrl+Shift+V`, `Ctrl+Shift+Insert` or right-click → Paste to is what they do; none of them reaches
+Eclipse. The interface still reads the *result* of a paste, through bracketed paste, because that is
+the only door a terminal's own paste comes through — long or multi-line pastes still become a
+numbered chip, and the model still gets the text behind it. `tests/native_terminal.rs` now fails the
+build if the `tui/` sources name mouse reporting or a clipboard tool again.
+
+Keys are otherwise unchanged: `↑`/`↓` remain the prompt history, `⇧↑`/`⇧↓` and `PageUp`/`PageDown`
+remain the scroll keys. One honest cost: while the interface is still on the alternate screen, a
+terminal with nothing reporting to it turns a wheel notch into an arrow key, so the wheel walks the
+history rather than scrolling the transcript. Moving the interface into the normal buffer — the
+transcript as real scrollback, which is where this is going — is what returns the wheel, and that
+follows next rather than being smuggled in here.
+
+The two sections below that describe selecting and copying with the mouse — under 0.5.2 and 0.5.1 —
+are kept as what those releases did. They are not what this program does now.
 
 ## [0.5.2] — 2026-11-29
 

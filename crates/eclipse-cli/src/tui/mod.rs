@@ -10,7 +10,6 @@
 //! forces it on one. That keeps piping and scripting exactly as they were.
 
 pub mod app;
-pub mod clipboard;
 pub mod logo;
 pub mod view;
 
@@ -22,10 +21,11 @@ use eclipse_core::runtime::{Agent, AgentEvent};
 use eclipse_core::tools::{AllowAll, Approver};
 use eclipse_core::Error;
 use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent,
+    self, DisableBracketedPaste, EnableBracketedPaste, KeyCode, KeyEvent, KeyEventKind,
+    KeyModifiers,
 };
 use ratatui::crossterm::execute;
+use ratatui::widgets::Widget as _;
 use std::sync::mpsc::{RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,12 +34,6 @@ use std::time::Duration;
 pub enum UiEvent {
     Key(KeyEvent),
     Paste(String),
-    /// A wheel notch, a drag, or a click on the right-click menu.
-    ///
-    /// The capture that buys the wheel also takes the terminal's own selection and its context
-    /// menu, so both are this interface's job — the pointer only exists here because the wheel
-    /// does.
-    Mouse(MouseEvent),
     Agent(AgentEvent),
     /// A run ended: the session id, or a message for the transcript.
     Done(Result<String, String>),
@@ -114,24 +108,27 @@ impl Approver for UiApprover {
 /// Restores the terminal however this function is left, panics included.
 struct Terminal;
 
+/// The live region at the bottom of the screen. The transcript is not drawn in it: the transcript
+/// is printed above it, into the terminal's own scrollback, the way a command's output is. So this
+/// is only as tall as the turn still being written plus the two lines that belong to the reader.
+pub const LIVE_HEIGHT: u16 = 10;
+
 impl Terminal {
-    fn enter() -> Self {
-        ratatui::init();
-        // Two things raw mode does not give you, and both of them were bugs until they were
-        // asked for:
-        //
-        // * mouse capture, because without it a wheel notch arrives as an arrow key, and an
-        //   arrow key is "the previous command" here. The wheel then walked the history instead
-        //   of scrolling the transcript. With capture on, the wheel is a `Mouse` event and the
-        //   transcript gets it. Capture also takes the terminal's selection and its right-click
-        //   menu, so both are this program's: a drag selects, button 2 offers copy and paste, and
-        //   ⇧drag still goes to the terminal for anyone who wants the screen as text.
-        // * bracketed paste, because without it every newline inside a paste arrives as `Enter`,
-        //   and this interface reads `Enter` as "submit". A 2 kB paste became a dozen attempts
-        //   to start a run, each one refused with "a run is in flight".
+    fn enter() -> anyhow::Result<(Self, ratatui::DefaultTerminal)> {
+        // No alternate screen, and no mouse reporting, which is what makes the wheel, the text
+        // selection, the right-click menu and the clipboard the terminal's own — the same bargain
+        // Hermes makes, and the one a reader already knows how to use. The transcript lives in the
+        // ordinary buffer, so a wheel notch scrolls real history instead of a viewport this program
+        // would have to invent.
+        let terminal = ratatui::init_with_options(ratatui::TerminalOptions {
+            viewport: ratatui::Viewport::Inline(LIVE_HEIGHT),
+        });
+        // Bracketed paste, because without it every newline inside a paste arrives as `Enter`,
+        // and this interface reads `Enter` as "submit". A 2 kB paste became a dozen attempts to
+        // start a run, each one refused with "a run is in flight".
         let mut out = std::io::stdout();
-        let _ = execute!(out, EnableMouseCapture, EnableBracketedPaste);
-        Self
+        let _ = execute!(out, EnableBracketedPaste);
+        Ok((Self, terminal))
     }
 }
 
@@ -140,7 +137,7 @@ impl Drop for Terminal {
         let mut out = std::io::stdout();
         // Before `restore()`: a terminal left in bracketed-paste mode pastes escape sequences
         // into the shell prompt after the interface has exited.
-        let _ = execute!(out, DisableBracketedPaste, DisableMouseCapture);
+        let _ = execute!(out, DisableBracketedPaste);
         ratatui::restore();
     }
 }
@@ -236,14 +233,21 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
         allows: SessionAllows::new(),
     };
 
-    let _terminal = Terminal::enter();
-    let mut terminal =
-        ratatui::Terminal::new(ratatui::backend::CrosstermBackend::new(std::io::stdout()))?;
+    let (_terminal, mut terminal) = Terminal::enter()?;
 
     let mut running_cancel: Option<Cancel> = None;
 
+    // The header is printed once, above the live region, and then scrolls away like any other
+    // line: a fact about the session does not need repainting, and the readout still names the
+    // model on every frame.
+    let width = terminal.size()?.width as usize;
+    let head = view::header_line(&app, width);
+    terminal.insert_before(1, |buf| {
+        ratatui::widgets::Paragraph::new(head).render(buf.area, buf);
+    })?;
+
     // First paint before the first keystroke: an empty terminal is not an interface.
-    terminal.draw(|f| view::draw(f, &app))?;
+    paint(&mut terminal, &mut app)?;
 
     while !app.quit {
         let event = rx.recv_timeout(Duration::from_millis(90));
@@ -328,12 +332,6 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
             }
             Ok(UiEvent::Paste(text)) => {
                 app.take_paste(&text);
-                redraw = true;
-            }
-            Ok(UiEvent::Mouse(m)) => {
-                if let Some(click) = mouse(&mut app, m) {
-                    clicked(&mut app, click);
-                }
                 redraw = true;
             }
             Ok(UiEvent::Key(key)) => {
@@ -422,7 +420,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
             Err(RecvTimeoutError::Disconnected) => break,
         }
         if redraw {
-            terminal.draw(|f| view::draw(f, &app))?;
+            paint(&mut terminal, &mut app)?;
         }
     }
     Ok(())
@@ -611,11 +609,8 @@ fn spawn_input(tx: Sender<UiEvent>) {
                         break;
                     }
                 }
-                Ok(event::Event::Mouse(m)) => {
-                    if tx.send(UiEvent::Mouse(m)).is_err() {
-                        break;
-                    }
-                }
+                // A mouse report can still arrive — a terminal that re-enabled reporting itself,
+                // say — and there is nothing for it to mean here: the pointer is the terminal's.
                 // Resize is handled by the next draw: the layout is recomputed anyway.
                 Ok(_) => {}
                 Err(_) => break,
@@ -630,183 +625,10 @@ fn spawn_input(tx: Sender<UiEvent>) {
     });
 }
 
-/// What a wheel notch means here: the transcript, three lines a notch — the same step ⇧↑/⇧↓ take,
-/// and it stops following the tail so the next token arriving from the model cannot undo the
-/// scroll.
-fn wheel(app: &mut App, kind: event::MouseEventKind) {
-    match kind {
-        event::MouseEventKind::ScrollUp => app.scroll_up(3),
-        event::MouseEventKind::ScrollDown => app.scroll_down(3),
-        _ => {}
-    }
-}
-
-/// What a click on the right-click menu asked for.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Click {
-    Copy,
-    Paste,
-    Clear,
-}
-
-impl Click {
-    /// The item at `index`, when it can act at all. Copy with nothing selected is offered and
-    /// does nothing, which is why this returns an `Option` and not a `Click`.
-    fn from_item(index: usize, has_selection: bool) -> Option<Self> {
-        match index {
-            0 if has_selection => Some(Click::Copy),
-            1 => Some(Click::Paste),
-            2 => Some(Click::Clear),
-            _ => None,
-        }
-    }
-}
-
-/// What a click does. One place, because three things ask for it: the mouse, the menu's Enter,
-/// and the tests.
-pub fn clicked(app: &mut App, click: Click) {
-    match click {
-        Click::Copy => {
-            if let Some(text) = selected(app) {
-                copy(app, &text);
-            }
-        }
-        Click::Paste => paste(app),
-        Click::Clear => app.selection = None,
-    }
-}
-
-/// A mouse event, in full: a wheel notch, a drag over the transcript, or a click on the menu.
-///
-/// Capture is what buys the wheel, and it also takes the terminal's own selection and its
-/// right-click menu away — so both have to live here. Selection is over what is *on screen*: the
-/// pane records each line it drew and how far down the transcript it was scrolled, and this maps
-/// a reported row and column back through that. Dragging past the edge scrolls, because a
-/// selection that cannot reach beyond one screen is not a selection.
-///
-/// A drag does not copy. It selects, and the selection stays lit until something is done with it:
-/// a copy that happens on mouse-up is invisible in a terminal that refuses OSC 52, and the text
-/// lands wherever the pointer happened to be released.
-///
-/// Returns what a click on the menu asked for, if one was clicked.
-pub fn mouse(app: &mut App, m: event::MouseEvent) -> Option<Click> {
-    let (top, left) = app.pane_at.get();
-    let lines = app.shown.borrow().len();
-    let on_pane = m.row >= top && ((m.row - top) as usize) < lines.max(1);
-    let line = app.shown_top.get() + (m.row.saturating_sub(top)) as usize;
-    let col = m.column.saturating_sub(left) as usize;
-    match m.kind {
-        event::MouseEventKind::ScrollUp | event::MouseEventKind::ScrollDown => {
-            wheel(app, m.kind);
-            None
-        }
-        // Button 2 is the terminal's menu everywhere else. Here it opens this one.
-        event::MouseEventKind::Down(event::MouseButton::Right) => {
-            let frame = app.frame.get();
-            if frame.0 > 0 && frame.1 > 0 {
-                app.context = Some(app::ContextMenu::new(
-                    (m.row, m.column),
-                    frame,
-                    app.selection.is_some(),
-                ));
-            }
-            None
-        }
-        event::MouseEventKind::Down(event::MouseButton::Left) => {
-            if let Some(menu) = app.context.take() {
-                // A click anywhere else closes the menu and is not a click on the text: the first
-                // click after a menu is spent on dismissing it, the way a menu behaves.
-                return menu
-                    .item_at(m.row, m.column)
-                    .and_then(|index| Click::from_item(index, menu.has_selection));
-            }
-            if on_pane {
-                app.selection = Some(app::Selection::new(line, col));
-            }
-            None
-        }
-        event::MouseEventKind::Drag(event::MouseButton::Left) => {
-            if let Some(sel) = app.selection.as_mut() {
-                sel.drag_to(line, col);
-                // Past the edge of the pane the view moves, so a drag can run off the screen.
-                if m.row < top {
-                    app.scroll_up(1);
-                } else if (m.row - top) as usize >= lines {
-                    app.scroll_down(1);
-                }
-            }
-            None
-        }
-        event::MouseEventKind::Up(event::MouseButton::Left) => {
-            if let Some(sel) = app.selection.as_mut() {
-                sel.drag_to(line, col);
-                sel.finished = true;
-                // A click, not a drag: nothing was selected, so nothing is left lit.
-                if sel.anchor == sel.head {
-                    app.selection = None;
-                }
-            }
-            None
-        }
-        _ => None,
-    }
-}
-
-/// The selection as text, if there is one.
-pub fn selected(app: &App) -> Option<String> {
-    let sel = app.selection.as_ref()?;
-    let text = sel.text(&app.shown.borrow());
-    (!text.is_empty()).then_some(text)
-}
-
-/// Copy through a tool if one works, else through the terminal — and say which, because OSC 52
-/// can be refused in silence and "copied" would then be a lie.
-fn copy(app: &mut App, text: &str) {
-    let chars = text.chars().count();
-    // The fallback is a write to stdout, which needs a terminal to receive it: a run whose stdout
-    // is piped has no clipboard to ask, and then the copy genuinely failed.
-    let through_terminal = || {
-        use std::io::Write;
-        let mut out = std::io::stdout();
-        write!(out, "{}", clipboard::osc52(text)).and_then(|()| out.flush())
-    };
-    let (method, refused) = match clipboard::write(text, &app.clipboard_path) {
-        Ok(method) => (method, String::new()),
-        Err(why) => match through_terminal() {
-            Ok(()) => (clipboard::Method::Osc52, why),
-            Err(gone) => {
-                app.note(NoteKind::Warn, format!("could not copy: {gone}"));
-                return;
-            }
-        },
-    };
-    let mut note = format!("copied {chars} character(s) to {}", method.describe());
-    if !refused.is_empty() {
-        // Naming the tools that were tried is the difference between "it did not work" and a
-        // bug report somebody can act on.
-        note.push_str(&format!("; no clipboard tool worked ({refused})"));
-    }
-    app.note(NoteKind::Info, note);
-}
-
-/// Paste from the clipboard into the composer. The terminal's own paste arrives as an event with
-/// the text already in it; this is the route for the menu and for the key, which do not.
-fn paste(app: &mut App) {
-    match clipboard::read(&app.clipboard_path) {
-        Ok(text) if text.is_empty() => app.note(NoteKind::Warn, "the clipboard is empty"),
-        Ok(text) => app.take_paste(&text),
-        Err(why) => app.note(
-            NoteKind::Warn,
-            format!("could not read the clipboard: {why} — the terminal's own paste (⇧insert) still works"),
-        ),
-    }
-}
-
 /// One key, one decision. Anything that needs the loop (sending, cancelling) comes back
 /// as an [`Action`] rather than being done here.
 pub fn act(app: &mut App, key: KeyEvent) -> Action {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
     // An approval owns the keyboard while it is up: a stray key must not answer it. It comes
     // before the session list and the command list, and neither opens over it.
@@ -983,57 +805,7 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
         }
     }
 
-    // The right-click menu takes the arrows, Enter and Esc while it is up. Anything else closes
-    // it and is handled as usual: a menu that swallows typing is a menu that has taken the line.
-    if app.context.is_some() {
-        match key.code {
-            KeyCode::Up => {
-                if let Some(menu) = app.context.as_mut() {
-                    menu.move_by(-1);
-                }
-                return Action::None;
-            }
-            KeyCode::Down => {
-                if let Some(menu) = app.context.as_mut() {
-                    menu.move_by(1);
-                }
-                return Action::None;
-            }
-            KeyCode::Esc => {
-                app.context = None;
-                return Action::None;
-            }
-            KeyCode::Enter => {
-                let menu = app.context.take().expect("checked just above");
-                if let Some(click) = Click::from_item(menu.pick, menu.has_selection) {
-                    clicked(app, click);
-                }
-                return Action::None;
-            }
-            _ => app.context = None,
-        }
-    }
-
     match key.code {
-        // The clipboard keys a terminal would own if it owned the selection. Here they are the
-        // application's, so they behave the same everywhere — next to ⇧insert, which the terminal
-        // still handles itself and which still works.
-        KeyCode::Char('c' | 'C') if ctrl && shift => {
-            match selected(app) {
-                Some(text) => copy(app, &text),
-                None => app.note(
-                    NoteKind::Warn,
-                    "nothing selected: drag over the text first, then shift+ctrl+c",
-                ),
-            }
-            Action::None
-        }
-        // Ctrl+V as well as shift+ctrl+v: a terminal with the legacy keyboard protocol sends the
-        // same `\x16` for both, and Ctrl+V has no other meaning here, so the pair is free.
-        KeyCode::Char('v' | 'V') if ctrl => {
-            paste(app);
-            Action::None
-        }
         KeyCode::Char('c') if ctrl => {
             if app.busy() {
                 Action::CancelRun
@@ -1133,30 +905,15 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
             }
             Action::None
         }
+        // Home and End belong to the line under the cursor. The transcript above has no viewport
+        // to jump around in any more: it is the terminal's scrollback, and the terminal's own keys
+        // move through it.
         KeyCode::Home => {
-            // Home belongs to the line under the cursor; Ctrl+Home is the top of the transcript,
-            // the way it is in every editor that has both.
-            if ctrl {
-                app.scroll_to_top();
-            } else {
-                app.home();
-            }
+            app.home();
             Action::None
         }
         KeyCode::End => {
-            if ctrl {
-                app.scroll_to_bottom();
-            } else {
-                app.end();
-            }
-            Action::None
-        }
-        KeyCode::Up if shift => {
-            app.scroll_up(3);
-            Action::None
-        }
-        KeyCode::Down if shift => {
-            app.scroll_down(3);
+            app.end();
             Action::None
         }
         KeyCode::Up => {
@@ -1167,16 +924,34 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
             app.later();
             Action::None
         }
-        KeyCode::PageUp => {
-            app.scroll_up(15);
-            Action::None
-        }
-        KeyCode::PageDown => {
-            app.scroll_down(15);
-            Action::None
-        }
         _ => Action::None,
     }
+}
+
+/// Print what has finished, then draw the live region.
+///
+/// A terminal's scrollback is append-only, so nothing here may be printed twice and nothing may be
+/// printed while it is still changing. `stable_line_count` says where the finished lines end, and
+/// the watermark in `App` says where printing left off.
+fn paint(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Result<()> {
+    let width = terminal.size()?.width as usize;
+    let stable = view::stable_line_count(app, width, LIVE_HEIGHT as usize);
+    if stable > app.committed {
+        let lines = view::transcript_lines(app, width, LIVE_HEIGHT as usize);
+        let chunk: Vec<_> = lines
+            .into_iter()
+            .skip(app.committed)
+            .take(stable - app.committed)
+            .collect();
+        let height = chunk.len() as u16;
+        terminal.insert_before(height, move |buf| {
+            ratatui::widgets::Paragraph::new(ratatui::text::Text::from(chunk))
+                .render(buf.area, buf);
+        })?;
+        app.committed = stable;
+    }
+    terminal.draw(|f| view::draw(f, app, app.committed))?;
+    Ok(())
 }
 
 fn submit(l: &Loop, app: &mut App, running_cancel: &mut Option<Cancel>, text: String, yes: bool) {
@@ -1185,8 +960,6 @@ fn submit(l: &Loop, app: &mut App, running_cancel: &mut Option<Cancel>, text: St
     app.pastes.clear();
     app.history.push(&text);
     app.blocks.push(Block::User(text.clone()));
-    app.follow = true;
-    app.scroll = 0;
     app.running = true;
     app.activity = Activity::Requesting;
     app.ticks = 0;
@@ -1255,8 +1028,8 @@ enum Command {
 
 /// Keys the `/help` footer names; the commands above it come from `commands::help`.
 const KEY_HINTS: &str =
-    "keys: / menu · tab complete · ↑↓ choose · esc stop · wheel or ⇧↑/⇧↓ scroll · \
-     drag to select, then ⇧⌃C or right-click to copy · ⇧⌃V paste · ⌃U clear line · ⌃D quit";
+    "keys: / menu · tab complete · ↑↓ choose · esc stop · the wheel scrolls your terminal · \
+     ⌃U clear line · ⌃D quit";
 
 /// The list and the write live in `settings_cli` so the REPL answers with the same words.
 fn settings_table(app: &App) -> String {
@@ -2068,7 +1841,6 @@ mod tests {
 mod wheel_and_paste_tests {
     use super::*;
     use crate::tui::app::{App, PASTE_INLINE_LIMIT};
-    use ratatui::crossterm::event::MouseEventKind;
 
     fn app() -> App {
         let mut app = App::new(
@@ -2087,64 +1859,100 @@ mod wheel_and_paste_tests {
         app
     }
 
+    fn key(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    /// The one mode `ratatui::init()` does not set, and the modes that must never be set.
+    ///
+    /// Without `?2004h` a pasted newline arrives as `Enter`, and `Enter` submits. The mouse modes
+    /// are the absence being pinned here: any one of them takes the terminal's own selection, its
+    /// own menu and its own copy and hands them to this program, which is precisely the trade that
+    /// ended in "copied via osc 52" on a machine with no clipboard tool to fall back on.
     #[test]
-    fn the_terminal_is_told_about_the_wheel_and_about_pastes() {
-        // The two modes `ratatui::init()` does not set, and whose absence was the bug: without
-        // `?1000h` the wheel arrives as an arrow key (which walks the history), and without
-        // `?2004h` a pasted newline arrives as `Enter` (which submits).
+    fn the_terminal_is_told_about_pastes_and_about_nothing_else() {
         use ratatui::crossterm::execute;
         let mut on = Vec::new();
-        execute!(on, EnableMouseCapture, EnableBracketedPaste).unwrap();
-        let on = String::from_utf8_lossy(&on).to_string();
-        assert!(
-            on.contains("\x1b[?1000h"),
-            "mouse capture is not enabled: {on:?}"
-        );
+        execute!(on, EnableBracketedPaste).unwrap();
+        let on = String::from_utf8(on).unwrap();
         assert!(
             on.contains("\x1b[?2004h"),
             "bracketed paste is not enabled: {on:?}"
         );
 
         let mut off = Vec::new();
-        execute!(off, DisableBracketedPaste, DisableMouseCapture).unwrap();
-        let off = String::from_utf8_lossy(&off).to_string();
+        execute!(off, DisableBracketedPaste).unwrap();
+        let off = String::from_utf8(off).unwrap();
         assert!(
             off.contains("\x1b[?2004l"),
             "bracketed paste would outlive the interface: {off:?}"
         );
-        assert!(
-            off.contains("\x1b[?1000l"),
-            "mouse capture would outlive the interface: {off:?}"
-        );
+
+        // The five mouse modes crossterm knows: clicks, drags, motion, and the two encodings.
+        for mouse in ["1000", "1002", "1003", "1006", "1015"] {
+            let mode = format!("?{mouse}");
+            assert!(
+                !on.contains(&mode) && !off.contains(&mode),
+                "the pointer was taken back from the terminal: {on:?} / {off:?}"
+            );
+        }
     }
 
+    /// `↑`/`↓` walk the prompt history. There is no view for them to move: the transcript is the
+    /// terminal's scrollback, so a key in this program cannot scroll it.
     #[test]
-    fn the_wheel_scrolls_the_transcript_and_stops_following_the_tail() {
+    fn the_arrows_walk_the_prompt_history() {
         let mut app = app();
-        assert_eq!(app.scroll, 0);
-        assert!(app.follow);
+        app.history.push("first");
+        app.history.push("second");
 
-        wheel(&mut app, MouseEventKind::ScrollUp);
-        assert_eq!(app.scroll, 3, "a notch is three lines");
-        assert!(
-            !app.follow,
-            "scrolling back must stop the tail from following"
+        act(&mut app, key(KeyCode::Up));
+        assert_eq!(app.input, "second", "older");
+        act(&mut app, key(KeyCode::Up));
+        assert_eq!(app.input, "first");
+        act(&mut app, key(KeyCode::Down));
+        assert_eq!(app.input, "second", "newer");
+
+        // A shifted arrow is the arrow: there is no viewport for the modifier to reach for.
+        act(&mut app, KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT));
+        assert_eq!(
+            app.input, "first",
+            "shift does not change what an arrow means"
         );
+        // And a key that used to page a viewport now does nothing at all.
+        act(&mut app, key(KeyCode::PageUp));
+        assert_eq!(app.input, "first");
+    }
 
-        wheel(&mut app, MouseEventKind::ScrollUp);
-        assert_eq!(app.scroll, 6);
-
-        wheel(&mut app, MouseEventKind::ScrollDown);
-        assert_eq!(app.scroll, 3);
-
-        // Back at the tail, following resumes: the next token should scroll again.
-        wheel(&mut app, MouseEventKind::ScrollDown);
-        assert_eq!(app.scroll, 0);
-        assert!(app.follow);
-
-        // The wheel never touches the prompt history, which is what it used to do.
-        wheel(&mut app, MouseEventKind::ScrollUp);
-        assert!(app.input.is_empty(), "a wheel notch typed nothing");
+    /// The keys that used to reach a clipboard tool or write OSC 52 are only keys now. There is no
+    /// menu of this program's to open either — `App` has no field to hold one — so what is left to
+    /// assert is that these keys stay quiet: no note about a clipboard, and nothing that could be
+    /// mistaken for a menu.
+    #[test]
+    fn no_key_reaches_for_a_menu_or_a_clipboard() {
+        let shift_ctrl = KeyModifiers::CONTROL | KeyModifiers::SHIFT;
+        for (code, modifiers) in [
+            (KeyCode::Char('c'), shift_ctrl),
+            (KeyCode::Char('C'), shift_ctrl),
+            (KeyCode::Char('v'), shift_ctrl),
+            (KeyCode::Char('v'), KeyModifiers::CONTROL),
+            (KeyCode::Char('V'), KeyModifiers::CONTROL),
+            (KeyCode::Insert, KeyModifiers::NONE),
+            (KeyCode::Insert, KeyModifiers::SHIFT),
+        ] {
+            let mut app = app();
+            let blocks = app.blocks.len();
+            assert_eq!(
+                act(&mut app, KeyEvent::new(code, modifiers)),
+                Action::None,
+                "{code:?}"
+            );
+            assert_eq!(app.blocks.len(), blocks, "{code:?} said something");
+            assert!(
+                app.menu.is_none() && app.picker.is_none(),
+                "{code:?} opened a list"
+            );
+        }
     }
 
     #[test]
@@ -2169,24 +1977,23 @@ mod wheel_and_paste_tests {
     }
 
     #[test]
-    fn ctrl_home_is_the_top_of_the_transcript_and_ctrl_end_the_tail() {
+    fn home_and_end_are_the_line_and_ctrl_does_not_reach_for_a_view() {
         let mut app = app();
-        act(
-            &mut app,
-            KeyEvent::new(KeyCode::Home, KeyModifiers::CONTROL),
-        );
-        assert!(!app.follow, "the top is not the tail");
-        assert!(app.scroll > 10_000, "far enough that the renderer clamps");
-        act(&mut app, KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL));
-        assert_eq!(app.scroll, 0);
-        assert!(app.follow, "the tail follows again");
-        // Without ctrl they are still the line editing keys they have always been.
         app.input = "hello".into();
         app.cursor = 0;
         act(&mut app, KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
         assert_eq!(app.cursor, 5);
         act(&mut app, KeyEvent::new(KeyCode::Home, KeyModifiers::NONE));
         assert_eq!(app.cursor, 0);
+
+        // With ctrl they are the same keys: the transcript above has no viewport to jump to.
+        act(
+            &mut app,
+            KeyEvent::new(KeyCode::Home, KeyModifiers::CONTROL),
+        );
+        assert_eq!(app.cursor, 0);
+        act(&mut app, KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        assert_eq!(app.cursor, 5);
     }
 
     #[test]
@@ -2233,443 +2040,6 @@ mod wheel_and_paste_tests {
             "nothing is hidden, so nothing is counted"
         );
         assert!(!all.contains("^T"), "and there is nothing left to open");
-    }
-
-    /// A drag over the transcript selects what it crossed; a click selects nothing, and nothing
-    /// on the clipboard is the right answer for "I meant to click".
-    #[test]
-    fn a_drag_selects_what_it_crossed_and_a_click_selects_nothing() {
-        let mut app = app();
-        app.blocks.clear();
-        app.blocks.push(Block::Reply {
-            text: "first line\nsecond line\nthird line".into(),
-            done: true,
-        });
-        // Pretend the pane drew three lines at the top of the screen.
-        *app.shown.borrow_mut() = vec![
-            "first line".into(),
-            "second line".into(),
-            "third line".into(),
-        ];
-        app.shown_top.set(0);
-        app.pane_at.set((0, 0));
-
-        let at = |kind, row: u16, column: u16| event::MouseEvent {
-            kind,
-            column,
-            row,
-            modifiers: event::KeyModifiers::NONE,
-        };
-
-        // A click: press and release in one place.
-        assert_eq!(
-            mouse(
-                &mut app,
-                at(event::MouseEventKind::Down(event::MouseButton::Left), 0, 3)
-            ),
-            None
-        );
-        assert_eq!(
-            mouse(
-                &mut app,
-                at(event::MouseEventKind::Up(event::MouseButton::Left), 0, 3)
-            ),
-            None
-        );
-        assert!(app.selection.is_none(), "a click is not a selection");
-
-        // A drag from the middle of the first line into the second.
-        mouse(
-            &mut app,
-            at(event::MouseEventKind::Down(event::MouseButton::Left), 0, 6),
-        );
-        mouse(
-            &mut app,
-            at(event::MouseEventKind::Drag(event::MouseButton::Left), 1, 4),
-        );
-        assert_eq!(
-            mouse(
-                &mut app,
-                at(event::MouseEventKind::Up(event::MouseButton::Left), 1, 4)
-            ),
-            None,
-            "letting go of the button copies nothing: the selection is what a copy acts on"
-        );
-        // The end of a selection is exclusive, the way a cursor is: column 4 means up to "seco".
-        assert_eq!(
-            selected(&app).as_deref(),
-            Some("line\nseco"),
-            "first line from column 6, then `seco`"
-        );
-        assert!(app.selection.as_ref().unwrap().finished);
-    }
-
-    /// Dragging upwards selects the same text as dragging downwards over the same span.
-    #[test]
-    fn a_backwards_drag_selects_the_same_span() {
-        let mut app = app();
-        *app.shown.borrow_mut() = vec!["alpha".into(), "beta".into()];
-        app.shown_top.set(0);
-        app.pane_at.set((0, 0));
-        let at = |kind, row: u16, column: u16| event::MouseEvent {
-            kind,
-            column,
-            row,
-            modifiers: event::KeyModifiers::NONE,
-        };
-        mouse(
-            &mut app,
-            at(event::MouseEventKind::Down(event::MouseButton::Left), 1, 2),
-        );
-        mouse(
-            &mut app,
-            at(event::MouseEventKind::Drag(event::MouseButton::Left), 0, 1),
-        );
-        mouse(
-            &mut app,
-            at(event::MouseEventKind::Up(event::MouseButton::Left), 0, 1),
-        );
-        assert_eq!(selected(&app).as_deref(), Some("lpha\nbe"));
-    }
-
-    /// A directory of stand-in clipboard tools, and an app that looks there and nowhere else.
-    ///
-    /// Under `target/`, not `/tmp`: these are shell scripts, so they have to be written and
-    /// executed, and `clipboard::tests` documents the CI run where `/tmp` refused both.
-    fn with_tools(app: &mut App, tools: &[(&str, &str)]) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = crate::tui::clipboard::tests_fixture(&format!("menu-{n}"));
-        for (name, body) in tools {
-            let path = dir.join(name);
-            std::fs::write(&path, format!("#!/bin/sh\n{body}\n"))
-                .unwrap_or_else(|why| panic!("could not write {}: {why}", path.display()));
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-                .unwrap_or_else(|why| panic!("could not chmod {}: {why}", path.display()));
-        }
-        app.clipboard_path = std::ffi::OsString::from(dir.clone());
-        dir
-    }
-
-    /// Do something that touches the clipboard, and give the kernel a moment if it says the
-    /// stand-in script is busy: a `fork` in a sibling test thread can hold it open for writing
-    /// for a few milliseconds. `clipboard::retrying` has the long version.
-    fn until_settled(app: &mut App, mut step: impl FnMut(&mut App)) {
-        for _ in 0..100 {
-            step(app);
-            if !last_note(app).contains("Text file busy") {
-                return;
-            }
-            app.blocks.retain(|b| !matches!(b, Block::Note { .. }));
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-    }
-
-    /// The last thing the interface said, which is where a copy or a failed paste reports itself.
-    fn last_note(app: &App) -> String {
-        app.blocks
-            .iter()
-            .rev()
-            .find_map(|b| match b {
-                Block::Note { text, .. } => Some(text.clone()),
-                _ => None,
-            })
-            .unwrap_or_default()
-    }
-
-    fn selected_app() -> App {
-        let app = app();
-        *app.shown.borrow_mut() = vec!["alpha".into(), "bravo".into()];
-        app.shown_top.set(0);
-        app.pane_at.set((0, 0));
-        app.frame.set((80, 24));
-        app
-    }
-
-    /// Button 2 opens a menu where the terminal's own would be, and a click on Copy copies the
-    /// selection through the first tool that works.
-    #[test]
-    fn the_right_button_offers_copy_and_paste() {
-        let mut app = selected_app();
-        let dir = with_tools(
-            &mut app,
-            &[
-                ("wl-copy", "cat > \"$0.copied\""),
-                ("wl-paste", "printf 'pasted text'"),
-            ],
-        );
-        let at = |kind, row: u16, column: u16| event::MouseEvent {
-            kind,
-            column,
-            row,
-            modifiers: event::KeyModifiers::NONE,
-        };
-
-        // Select `lpha` on the first line.
-        mouse(
-            &mut app,
-            at(event::MouseEventKind::Down(event::MouseButton::Left), 0, 1),
-        );
-        mouse(
-            &mut app,
-            at(event::MouseEventKind::Drag(event::MouseButton::Left), 0, 5),
-        );
-        mouse(
-            &mut app,
-            at(event::MouseEventKind::Up(event::MouseButton::Left), 0, 5),
-        );
-
-        // Right-click: the menu opens, Copy is picked because there is something to copy.
-        assert_eq!(
-            mouse(
-                &mut app,
-                at(event::MouseEventKind::Down(event::MouseButton::Right), 0, 6)
-            ),
-            None
-        );
-        let menu = app.context.as_ref().expect("button 2 opens the menu");
-        assert_eq!(menu.pick, 0);
-        let (x, y, ..) = menu.rect();
-
-        // Click the second item: Paste. The menu closes and the clipboard comes in.
-        let click = mouse(
-            &mut app,
-            at(
-                event::MouseEventKind::Down(event::MouseButton::Left),
-                y + 2,
-                x + 2,
-            ),
-        );
-        assert_eq!(click, Some(Click::Paste));
-        assert!(app.context.is_none(), "a click on an item closes the menu");
-        until_settled(&mut app, |app| clicked(app, click.unwrap()));
-        assert_eq!(app.input, "pasted text");
-        drop(dir);
-
-        // And Copy, through the tool: what it was given is what was selected.
-        let mut app = selected_app();
-        let dir = with_tools(&mut app, &[("wl-copy", "cat > \"$0.copied\"")]);
-        mouse(
-            &mut app,
-            at(event::MouseEventKind::Down(event::MouseButton::Left), 0, 1),
-        );
-        mouse(
-            &mut app,
-            at(event::MouseEventKind::Drag(event::MouseButton::Left), 0, 5),
-        );
-        mouse(
-            &mut app,
-            at(event::MouseEventKind::Up(event::MouseButton::Left), 0, 5),
-        );
-        mouse(
-            &mut app,
-            at(event::MouseEventKind::Down(event::MouseButton::Right), 0, 6),
-        );
-        let (x, y, ..) = app.context.as_ref().unwrap().rect();
-        let click = mouse(
-            &mut app,
-            at(
-                event::MouseEventKind::Down(event::MouseButton::Left),
-                y + 1,
-                x + 2,
-            ),
-        );
-        assert_eq!(click, Some(Click::Copy));
-        until_settled(&mut app, |app| clicked(app, click.unwrap()));
-        assert_eq!(
-            std::fs::read_to_string(dir.join("wl-copy.copied")).unwrap(),
-            "lpha",
-            "the stand-in tool received the selection"
-        );
-        assert!(
-            last_note(&app).contains("wl-clipboard"),
-            "{last_note:?}",
-            last_note = last_note(&app)
-        );
-    }
-
-    /// A click that misses every item closes the menu and is spent on closing it.
-    #[test]
-    fn a_click_outside_the_menu_closes_it_and_does_nothing_else() {
-        let mut app = selected_app();
-        let at = |kind, row: u16, column: u16| event::MouseEvent {
-            kind,
-            column,
-            row,
-            modifiers: event::KeyModifiers::NONE,
-        };
-        mouse(
-            &mut app,
-            at(event::MouseEventKind::Down(event::MouseButton::Right), 0, 6),
-        );
-        assert!(app.context.is_some());
-        let sel_before = selected(&app);
-        assert_eq!(
-            mouse(
-                &mut app,
-                at(
-                    event::MouseEventKind::Down(event::MouseButton::Left),
-                    20,
-                    70
-                )
-            ),
-            None
-        );
-        assert!(app.context.is_none());
-        assert_eq!(
-            selected(&app),
-            sel_before,
-            "the selection survives the menu"
-        );
-        // With nothing selected, Copy is offered greyed out and does nothing.
-        app.selection = None;
-        mouse(
-            &mut app,
-            at(event::MouseEventKind::Down(event::MouseButton::Right), 0, 6),
-        );
-        assert_eq!(
-            app.context.as_ref().unwrap().pick,
-            1,
-            "Paste is picked: Copy has no text"
-        );
-    }
-
-    /// The keys do what the menu does: shift+ctrl+c copies the selection, shift+ctrl+v pastes.
-    #[test]
-    fn the_clipboard_keys_copy_and_paste() {
-        let mut app = selected_app();
-        let dir = with_tools(
-            &mut app,
-            &[
-                ("wl-copy", "cat > \"$0.copied\""),
-                ("wl-paste", "printf 'from the clipboard'"),
-            ],
-        );
-        mouse(
-            &mut app,
-            event::MouseEvent {
-                kind: event::MouseEventKind::Down(event::MouseButton::Left),
-                column: 0,
-                row: 0,
-                modifiers: event::KeyModifiers::NONE,
-            },
-        );
-        mouse(
-            &mut app,
-            event::MouseEvent {
-                kind: event::MouseEventKind::Drag(event::MouseButton::Left),
-                column: 5,
-                row: 1,
-                modifiers: event::KeyModifiers::NONE,
-            },
-        );
-        let text = selected(&app).expect("a selection");
-        assert_eq!(text, "alpha\nbravo");
-
-        let keys = |code, modifiers| KeyEvent::new(code, modifiers);
-        assert_eq!(
-            act(
-                &mut app,
-                keys(
-                    KeyCode::Char('C'),
-                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
-                )
-            ),
-            Action::None
-        );
-        assert_eq!(
-            std::fs::read_to_string(dir.join("wl-copy.copied")).unwrap(),
-            "alpha\nbravo"
-        );
-
-        app.input.clear();
-        assert_eq!(
-            act(
-                &mut app,
-                keys(
-                    KeyCode::Char('V'),
-                    KeyModifiers::CONTROL | KeyModifiers::SHIFT
-                )
-            ),
-            Action::None
-        );
-        assert_eq!(app.input, "from the clipboard");
-        drop(dir);
-
-        // Without a selection the copy key says so instead of copying an empty string.
-        let mut app = selected_app();
-        let _dir = with_tools(&mut app, &[("wl-copy", "cat > /dev/null")]);
-        act(
-            &mut app,
-            keys(
-                KeyCode::Char('c'),
-                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-            ),
-        );
-        assert!(
-            last_note(&app).contains("nothing selected"),
-            "{last_note:?}",
-            last_note = last_note(&app)
-        );
-        // And plain ctrl+c is still "stop the run", not a copy.
-        app.input = "half a line".into();
-        assert_eq!(
-            act(&mut app, keys(KeyCode::Char('c'), KeyModifiers::CONTROL)),
-            Action::None
-        );
-        assert!(app.input.is_empty(), "ctrl+c still kills the line");
-    }
-
-    /// No tool and no terminal support is a note, not a panic: the keyboard paste still works.
-    #[test]
-    fn a_clipboard_that_cannot_be_reached_says_so() {
-        let mut app = selected_app();
-        let _dir = with_tools(&mut app, &[]);
-        act(
-            &mut app,
-            KeyEvent::new(
-                KeyCode::Char('v'),
-                KeyModifiers::CONTROL | KeyModifiers::SHIFT,
-            ),
-        );
-        let note = last_note(&app);
-        assert!(note.contains("could not read the clipboard"), "{note}");
-        // The route that still works is named: the terminal's own paste is not this program's.
-        assert!(note.contains("insert"), "{note}");
-    }
-
-    /// The clipboard sequence is an escape sequence, so the encoder has to be exactly right —
-    /// a wrong character puts the wrong text on somebody's clipboard.
-    #[test]
-    fn base64_matches_the_reference_vectors() {
-        use crate::tui::clipboard::base64;
-        for (input, want) in [
-            ("", ""),
-            ("f", "Zg=="),
-            ("fo", "Zm8="),
-            ("foo", "Zm9v"),
-            ("foob", "Zm9vYg=="),
-            ("fooba", "Zm9vYmE="),
-            ("foobar", "Zm9vYmFy"),
-            (
-                "copied text\nwith a newline",
-                "Y29waWVkIHRleHQKd2l0aCBhIG5ld2xpbmU=",
-            ),
-        ] {
-            assert_eq!(base64(input.as_bytes()), want, "for {input:?}");
-        }
-    }
-
-    #[test]
-    fn a_click_is_not_a_scroll() {
-        let mut app = app();
-        wheel(
-            &mut app,
-            MouseEventKind::Down(ratatui::crossterm::event::MouseButton::Left),
-        );
-        assert_eq!(app.scroll, 0);
-        assert!(app.follow);
     }
 
     #[test]

@@ -24,78 +24,37 @@ const FAINT: Color = Color::Rgb(96, 96, 96);
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-pub fn draw(f: &mut Frame, app: &App) {
+/// Draw the live region: the tail of anything still being written, the composer, and what the
+/// interface has to say about the turn. Everything above this region has already been printed
+/// into the terminal's own scrollback, which is where the transcript lives and where the reader
+/// scrolls and selects with the terminal's own mouse.
+pub fn draw(f: &mut Frame, app: &App, committed: usize) {
     let area = f.area();
-    // Recorded before anything is drawn: a click can arrive between frames, and a menu opened
-    // then has to be placed in the frame that is about to be drawn, not in one of unknown size.
-    app.frame.set((area.width, area.height));
     let rows = Layout::vertical([
-        Constraint::Length(1), // header
-        Constraint::Min(3),    // transcript
+        Constraint::Min(0),    // the running turn, as far as it fits
         Constraint::Length(1), // rule
         Constraint::Length(1), // composer
         Constraint::Length(1), // readout
     ])
     .split(area);
 
-    header(f, app, rows[0]);
-    transcript(f, app, rows[1]);
-    rule(f, rows[2]);
-    composer(f, app, rows[3]);
-    readout(f, app, rows[4]);
+    transcript(f, app, rows[0], committed);
+    rule(f, rows[1]);
+    composer(f, app, rows[2]);
+    readout(f, app, rows[3]);
 
     if let Some(p) = &app.picker {
         picker(f, area, p);
     } else if let Some(a) = &app.approval {
         approval(f, area, &a.tool, &a.summary, a.choice);
     } else if let Some(m) = &app.menu {
-        menu(f, area, rows[3], m);
-    }
-
-    // Last, so it sits over the transcript it is about: the right-click menu is the terminal's
-    // menu, rehomed.
-    if let Some(menu) = &app.context {
-        context(f, menu);
+        menu(f, area, rows[2], m);
     }
 }
 
-/// The right-click menu: Copy, Paste, Clear selection.
-fn context(f: &mut Frame, menu: &crate::tui::app::ContextMenu) {
-    let (x, y, w, h) = menu.rect();
-    let rect = Rect {
-        x,
-        y,
-        width: w,
-        height: h,
-    };
-    f.render_widget(Clear, rect);
-    let mut lines = Vec::with_capacity(crate::tui::app::ContextMenu::ITEMS.len());
-    for (index, label) in crate::tui::app::ContextMenu::ITEMS.iter().enumerate() {
-        // Copy on an empty selection is drawn greyed: the item is there so the menu has the shape
-        // people expect, and it says why it will not act.
-        let dead = index == 0 && !menu.has_selection;
-        let picked = index == menu.pick;
-        let style = match (dead, picked) {
-            (true, _) => Style::default().fg(FAINT),
-            (false, true) => Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-            (false, false) => Style::default(),
-        };
-        lines.push(Line::from(Span::styled(
-            format!(" {}{label} ", if picked { "›" } else { " " }),
-            style,
-        )));
-    }
-    f.render_widget(
-        Paragraph::new(Text::from(lines)).block(
-            Box_::bordered()
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(ACCENT)),
-        ),
-        rect,
-    );
-}
-
-fn header(f: &mut Frame, app: &App, area: Rect) {
+/// The header's line: the version, the profile, the session and the workspace. Printed once above
+/// the first frame, because it is a fact about the session and facts belong in the transcript.
+pub fn header_line(app: &App, width: usize) -> Line<'static> {
     let mut spans = vec![
         Span::styled(" ◐ ", Style::default().fg(ACCENT)),
         Span::styled(
@@ -118,14 +77,14 @@ fn header(f: &mut Frame, app: &App, area: Rect) {
     spans.push(Span::styled(" · ", Style::default().fg(FAINT)));
     // Keep the head of the line intact and let the workspace shrink into what is left.
     let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-    let room = (area.width as usize).saturating_sub(used + 1);
+    let room = width.saturating_sub(used + 1);
     if room > 8 {
         spans.push(Span::styled(
             super::app::short_path(&app.workspace, room),
             Style::default().fg(FAINT),
         ));
     }
-    f.render_widget(Paragraph::new(Line::from(spans)), area);
+    Line::from(spans)
 }
 
 fn rule(f: &mut Frame, area: Rect) {
@@ -142,14 +101,36 @@ const REASONING_PREVIEW: usize = 5;
 /// The same lines the pane is windowed from, for tests that need to see what a block renders as.
 #[cfg(test)]
 pub fn lines_for_test(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
-    build_lines(app, width, height)
+    build_lines_of(&app.blocks, app, width, height)
+}
+
+/// The transcript as the terminal will hold it: every block, wrapped to `width`.
+pub fn transcript_lines(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
+    build_lines_of(&app.blocks, app, width, height)
+}
+
+/// How many of those lines are finished, and so may be printed.
+///
+/// The last block stays back while it is still being written: a line that is still growing
+/// would be printed once and then disagree with the next frame. Everything before it is final.
+pub fn stable_line_count(app: &App, width: usize, height: usize) -> usize {
+    let finished = match app.blocks.last() {
+        Some(Block::Reply { done: false, .. })
+        | Some(Block::Reasoning { done: false, .. })
+        | Some(Block::Tool {
+            state: ToolState::Running,
+            ..
+        }) => app.blocks.len().saturating_sub(1),
+        _ => app.blocks.len(),
+    };
+    build_lines_of(&app.blocks[..finished], app, width, height).len()
 }
 
 /// Every block, wrapped to `width`, as styled lines ready to be windowed.
-fn build_lines(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
+fn build_lines_of(blocks: &[Block], app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
     let indent = "  ";
-    for block in &app.blocks {
+    for block in blocks {
         match block {
             Block::Welcome(welcome) => out.extend(welcome_fitted(
                 welcome,
@@ -649,80 +630,18 @@ fn colour_for(label: &str) -> Color {
     }
 }
 
-fn transcript(f: &mut Frame, app: &App, area: Rect) {
-    let lines = build_lines(app, area.width as usize, area.height as usize);
-    let height = area.height as usize;
-    let total = lines.len();
-    // Window: the tail by default, or `scroll` lines above it when the reader has scrolled.
-    let offset = if app.follow {
-        total.saturating_sub(height)
+fn transcript(f: &mut Frame, app: &App, area: Rect, committed: usize) {
+    let lines = build_lines_of(&app.blocks, app, area.width as usize, area.height as usize);
+    // Whatever is before `committed` is already in the terminal's scrollback. What is left is the
+    // turn in flight, and only its tail can be on screen at once.
+    let rest: Vec<Line> = lines.into_iter().skip(committed).collect();
+    let (height, total) = (area.height as usize, rest.len());
+    let visible = if total > height {
+        rest.into_iter().skip(total - height).collect()
     } else {
-        total.saturating_sub(height).saturating_sub(app.scroll)
+        rest
     };
-    // A mouse reports a row on the screen; the selection is stored in transcript coordinates. The
-    // two are related by this offset, which only this function knows, so it is left here for the
-    // event loop to read on the next click.
-    *app.shown.borrow_mut() = lines
-        .iter()
-        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
-        .collect();
-    app.shown_top.set(offset);
-    app.pane_at.set((area.y, area.x));
-    let mut visible: Vec<Line> = lines.into_iter().skip(offset).take(height).collect();
-    if let Some(sel) = &app.selection {
-        paint_selection(&mut visible, offset, sel);
-    }
     f.render_widget(Paragraph::new(Text::from(visible)), area);
-}
-
-/// Draw the selection by splitting each visible line's spans at its ends and giving the middle
-/// the reverse video a terminal uses for a selection. Spans are rebuilt rather than styled
-/// wholesale so a line keeps its own colours outside the selection.
-fn paint_selection(visible: &mut [Line<'static>], offset: usize, sel: &crate::tui::app::Selection) {
-    let ((sl, sc), (el, ec)) = sel.ordered();
-    let highlight = Style::default().add_modifier(Modifier::REVERSED);
-    for (row, line) in visible.iter_mut().enumerate() {
-        let abs = offset + row;
-        if abs < sl || abs > el {
-            continue;
-        }
-        let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-        let len = plain.chars().count();
-        let from = if abs == sl { sc.min(len) } else { 0 };
-        let to = if abs == el { ec.min(len) } else { len };
-        if from >= to {
-            continue;
-        }
-        let mut built: Vec<Span<'static>> = Vec::new();
-        let mut at = 0usize;
-        for span in &line.spans {
-            let content = span.content.to_string();
-            let style = span.style;
-            let n = content.chars().count();
-            let (s_from, s_to) = (at, at + n);
-            at = s_to;
-            // Every overlap of [s_from, s_to) with [from, to) is emitted as its own span.
-            let cut_from = s_from.max(from);
-            let cut_to = s_to.min(to);
-            if cut_from >= cut_to {
-                built.push(Span::styled(content, style));
-                continue;
-            }
-            let chars: Vec<char> = content.chars().collect();
-            let (a, b, c) = (cut_from - s_from, cut_to - s_from, n);
-            if a > 0 {
-                built.push(Span::styled(chars[..a].iter().collect::<String>(), style));
-            }
-            built.push(Span::styled(
-                chars[a..b].iter().collect::<String>(),
-                style.patch(highlight),
-            ));
-            if b < c {
-                built.push(Span::styled(chars[b..].iter().collect::<String>(), style));
-            }
-        }
-        *line = Line::from(built);
-    }
 }
 
 /// The `/resume` list: a modal over the transcript, built the same way as the approval modal —
@@ -989,14 +908,7 @@ fn composer(f: &mut Frame, app: &App, area: Rect) {
         );
         return;
     }
-    let hint = if !app.follow {
-        // Scrolled back, the one thing a person needs to know is how to leave: scrolling down
-        // resumes following at the tail, and so does the jump key.
-        Some(Span::styled(
-            "  reading back — wheel down or ⌃End returns to the tail",
-            Style::default().fg(FAINT),
-        ))
-    } else if app.busy() {
+    let hint = if app.busy() {
         Some(Span::styled(
             "  esc stops the run",
             Style::default().fg(FAINT),
@@ -1592,11 +1504,11 @@ mod tests {
         assert!(app.menu.is_some());
         for (w, h) in [(80, 24), (30, 12), (20, 6), (8, 5), (80, 4), (3, 3)] {
             let mut term = ratatui::Terminal::new(TestBackend::new(w, h)).expect("test terminal");
-            term.draw(|f| draw(f, &app))
+            term.draw(|f| draw(f, &app, 0))
                 .expect("the draw must not panic");
         }
         let mut term = ratatui::Terminal::new(TestBackend::new(80, 24)).expect("test terminal");
-        term.draw(|f| draw(f, &app)).expect("draw");
+        term.draw(|f| draw(f, &app, 0)).expect("draw");
         let screen: String = term
             .backend()
             .buffer()
@@ -1635,7 +1547,7 @@ mod tests {
         ];
         app.open_providers(&routes, Some("local"));
         let mut term = ratatui::Terminal::new(TestBackend::new(80, 22)).expect("test terminal");
-        term.draw(|f| draw(f, &app)).expect("draw");
+        term.draw(|f| draw(f, &app, 0)).expect("draw");
         let screen: String = term
             .backend()
             .buffer()
@@ -1688,7 +1600,7 @@ mod tests {
         assert_eq!(picker.items[0].note, "");
 
         let mut term = ratatui::Terminal::new(TestBackend::new(72, 20)).expect("test terminal");
-        term.draw(|f| draw(f, &app)).expect("draw");
+        term.draw(|f| draw(f, &app, 0)).expect("draw");
         let screen: String = term
             .backend()
             .buffer()

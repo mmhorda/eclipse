@@ -10,124 +10,6 @@ use crate::status::{self, Status};
 use eclipse_core::usage::TurnUsage;
 use eclipse_core::AgentEvent;
 
-/// A selection over the rendered transcript, so it is a range of *what is on screen* — the lines
-/// the reader can see and point at — rather than a range of the model's text, which wraps
-/// differently at every width.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-/// What the right-click menu offers. The terminal's own menu is unavailable while mouse capture
-/// is on — capture is what buys the wheel — so the two things that menu is used for live here,
-/// which also makes them the same keys on every terminal.
-pub struct ContextMenu {
-    /// Where the click landed, in screen cells, and the frame it landed in.
-    pub at: (u16, u16),
-    pub frame: (u16, u16),
-    /// The highlighted item, and whether Copy has anything to act on.
-    pub pick: usize,
-    pub has_selection: bool,
-}
-
-impl ContextMenu {
-    pub const ITEMS: [&'static str; 3] = ["Copy", "Paste", "Clear selection"];
-    /// Wide enough for the longest label and one cell of padding either side of the border.
-    pub const WIDTH: u16 = 21;
-
-    pub fn new(at: (u16, u16), frame: (u16, u16), has_selection: bool) -> Self {
-        Self {
-            at,
-            frame,
-            // Copy first, and highlighted when it can do something: a menu that opens on
-            // something greyed out is a menu that opens on a dead end.
-            pick: if has_selection { 0 } else { 1 },
-            has_selection,
-        }
-    }
-
-    /// Where the box is drawn: right of the click and below it, kept inside the frame. Clamping
-    /// matters at the edge, where the click itself is the last cell of the screen.
-    pub fn rect(&self) -> (u16, u16, u16, u16) {
-        let (fw, fh) = self.frame;
-        let h = Self::ITEMS.len() as u16 + 2;
-        let x = self.at.1.min(fw.saturating_sub(Self::WIDTH + 1));
-        let y = self.at.0.min(fh.saturating_sub(h + 1));
-        (x, y, Self::WIDTH, h)
-    }
-
-    /// Which item a click at `(row, column)` landed on, if any.
-    pub fn item_at(&self, row: u16, column: u16) -> Option<usize> {
-        let (x, y, w, h) = self.rect();
-        if row <= y || row >= y + h - 1 || column <= x || column >= x + w {
-            return None;
-        }
-        // Rows start after the top border.
-        let index = (row - y - 1) as usize;
-        (index < Self::ITEMS.len()).then_some(index)
-    }
-
-    pub fn move_by(&mut self, by: isize) {
-        let n = Self::ITEMS.len() as isize;
-        self.pick = ((self.pick as isize + by).rem_euclid(n)) as usize;
-    }
-}
-
-pub struct Selection {
-    pub anchor: (usize, usize),
-    pub head: (usize, usize),
-    /// True once the button has been let go: a live selection is still being dragged.
-    pub finished: bool,
-}
-
-impl Selection {
-    pub fn new(line: usize, col: usize) -> Self {
-        Self {
-            anchor: (line, col),
-            head: (line, col),
-            finished: false,
-        }
-    }
-
-    pub fn drag_to(&mut self, line: usize, col: usize) {
-        self.head = (line, col);
-    }
-
-    /// The two ends in reading order, whichever way the drag went.
-    pub fn ordered(&self) -> ((usize, usize), (usize, usize)) {
-        if self.anchor <= self.head {
-            (self.anchor, self.head)
-        } else {
-            (self.head, self.anchor)
-        }
-    }
-
-    /// The selected text, given the lines that were on screen when it was made.
-    ///
-    /// A selection that ends where it started is empty: a click is not a one-character copy, and
-    /// copying a stray letter onto the clipboard is the kind of surprise that makes a person stop
-    /// trusting the mouse.
-    pub fn text(&self, lines: &[String]) -> String {
-        let ((sl, sc), (el, ec)) = self.ordered();
-        if (sl, sc) == (el, ec) {
-            return String::new();
-        }
-        let mut out = String::new();
-        for (i, line) in lines.iter().enumerate().take(el + 1).skip(sl) {
-            let chars: Vec<char> = line.chars().collect();
-            let from = if i == sl { sc.min(chars.len()) } else { 0 };
-            let to = if i == el {
-                ec.min(chars.len())
-            } else {
-                chars.len()
-            };
-            if from < to {
-                out.extend(&chars[from..to]);
-            }
-            if i < el {
-                out.push('\n');
-            }
-        }
-        out
-    }
-}
-
 /// One entry in the scrollback.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Block {
@@ -294,33 +176,15 @@ impl History {
 
 pub struct App {
     pub blocks: Vec<Block>,
+    /// How many transcript lines have already been printed into the terminal's own scrollback.
+    /// The screen shows only the lines after this one; everything before is history the terminal
+    /// owns, which is why scrolling, selecting and copying are the terminal's business and not
+    /// this program's.
+    pub committed: usize,
     pub input: String,
     /// Cursor position in `input`, as a character index.
     pub cursor: usize,
     pub history: History,
-    /// Lines scrolled up from the tail; 0 means following the conversation.
-    pub scroll: usize,
-    pub follow: bool,
-    /// What the pane drew last frame, as plain text per line, and which line was at the top.
-    /// A mouse cannot be mapped to a character without knowing both: the terminal reports a row
-    /// on the screen, and the transcript is a window over lines that were wrapped for this width.
-    pub shown: std::cell::RefCell<Vec<String>>,
-    pub shown_top: std::cell::Cell<usize>,
-    /// The transcript pane's top row and left column on screen, so a click can be turned into a
-    /// line and a character.
-    pub pane_at: std::cell::Cell<(u16, u16)>,
-    /// A selection in transcript coordinates: (line, character), in the order they were made.
-    pub selection: Option<Selection>,
-    /// The right-click menu, when it is up. It carries its own rectangle: only the frame knows
-    /// where the box landed, and hit-testing a click has to agree with it exactly.
-    pub context: Option<ContextMenu>,
-    /// The size of the last frame, so a click can be turned into a menu rectangle before the
-    /// next draw. Zero until something has been painted, and no menu opens until then.
-    pub frame: std::cell::Cell<(u16, u16)>,
-    /// The `PATH` the clipboard tools are looked up in. A field rather than a global read at the
-    /// point of use, so the tests can hand it a directory of stand-ins and never touch the
-    /// clipboard of whoever runs them.
-    pub clipboard_path: std::ffi::OsString,
     /// Whether reasoning is shown at its full length. Off by default: a reasoning model can
     /// spend a page and a half before it says anything, and the point of the block while it
     /// streams is "still working", not the text. Ctrl+T toggles it for every block at once —
@@ -753,15 +617,7 @@ impl App {
             input: String::new(),
             cursor: 0,
             history: History::default(),
-            scroll: 0,
-            follow: true,
-            shown: std::cell::RefCell::new(Vec::new()),
-            shown_top: std::cell::Cell::new(0),
-            pane_at: std::cell::Cell::new((0, 0)),
-            selection: None,
-            context: None,
-            frame: std::cell::Cell::new((0, 0)),
-            clipboard_path: crate::tui::clipboard::path(),
+            committed: 0,
             show_thinking: false,
             session: status.session.clone(),
             status,
@@ -875,8 +731,6 @@ impl App {
         self.blocks = blocks;
         self.session = Some(id.clone());
         self.status.session = Some(id);
-        self.follow = true;
-        self.scroll = 0;
         if interrupted {
             self.note(
                 NoteKind::Warn,
@@ -895,8 +749,6 @@ impl App {
         if let Some(welcome) = welcome {
             self.blocks.push(Block::Welcome(welcome));
         }
-        self.follow = true;
-        self.scroll = 0;
     }
 
     /// What the endpoint said it serves, kept so `/model 2` means something.
@@ -953,19 +805,12 @@ impl App {
             kind,
             text: text.into(),
         });
-        self.tail();
     }
 
     /// True while a run is in flight: the composer refuses new prompts then, because the
     /// session is being written to by the run.
     pub fn busy(&self) -> bool {
         self.running
-    }
-
-    fn tail(&mut self) {
-        if self.follow {
-            self.scroll = 0;
-        }
     }
 
     /// Fold a runtime event into state. Every arm must be quiet: a run emits hundreds of
@@ -982,18 +827,14 @@ impl App {
                     }) => t.push_str(&text),
                     _ => self.blocks.push(Block::Reply { text, done: false }),
                 }
-                self.tail();
             }
-            AgentEvent::ReasoningDelta(text) => {
-                match self.blocks.last_mut() {
-                    Some(Block::Reasoning {
-                        text: t,
-                        done: false,
-                    }) => t.push_str(&text),
-                    _ => self.blocks.push(Block::Reasoning { text, done: false }),
-                }
-                self.tail();
-            }
+            AgentEvent::ReasoningDelta(text) => match self.blocks.last_mut() {
+                Some(Block::Reasoning {
+                    text: t,
+                    done: false,
+                }) => t.push_str(&text),
+                _ => self.blocks.push(Block::Reasoning { text, done: false }),
+            },
             AgentEvent::ToolCallDelta { json, .. } => {
                 // Partial arguments for the call currently being composed. Attach only to a
                 // running Tool block; a fragment with no call waiting for it is noise.
@@ -1005,7 +846,6 @@ impl App {
                 {
                     args.push_str(&json);
                 }
-                self.tail();
             }
             AgentEvent::Message(text) => {
                 if let Some(Block::Reasoning { done, .. }) = self.blocks.last_mut() {
@@ -1020,7 +860,6 @@ impl App {
                     _ => self.blocks.push(Block::Reply { text, done: true }),
                 }
                 self.activity = Activity::Requesting;
-                self.tail();
             }
             AgentEvent::ToolCall { name, arguments } => {
                 if let Some(Block::Reasoning { done, .. }) = self.blocks.last_mut() {
@@ -1033,7 +872,6 @@ impl App {
                     state: ToolState::Running,
                     output: String::new(),
                 });
-                self.tail();
             }
             AgentEvent::ToolResult {
                 name,
@@ -1058,7 +896,6 @@ impl App {
                     }
                 }
                 self.activity = Activity::Requesting;
-                self.tail();
             }
             AgentEvent::TurnStats {
                 usage,
@@ -1142,7 +979,6 @@ impl App {
                 self.last_error = Some(e);
             }
         }
-        self.tail();
     }
 
     pub fn answer_approval(&mut self, choice: Choice) {
@@ -1370,32 +1206,6 @@ impl App {
     /// Show reasoning in full, or fold it back to its preview.
     pub fn toggle_thinking(&mut self) {
         self.show_thinking = !self.show_thinking;
-    }
-
-    /// The top of the transcript. The renderer clamps, so a number larger than the transcript is
-    /// "as far as it goes" without the caller needing to know how many lines were drawn.
-    pub fn scroll_to_top(&mut self) {
-        self.follow = false;
-        self.scroll = usize::MAX / 2;
-    }
-
-    /// Back to the tail, following it again.
-    pub fn scroll_to_bottom(&mut self) {
-        self.scroll = 0;
-        self.follow = true;
-    }
-
-    /// Scroll the transcript up by `n` lines and stop following the tail.
-    pub fn scroll_up(&mut self, n: usize) {
-        self.follow = false;
-        self.scroll = self.scroll.saturating_add(n);
-    }
-
-    pub fn scroll_down(&mut self, n: usize) {
-        self.scroll = self.scroll.saturating_sub(n);
-        if self.scroll == 0 {
-            self.follow = true;
-        }
     }
 }
 

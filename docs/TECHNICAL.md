@@ -1593,36 +1593,29 @@ Two absences are deliberate. A config that does not parse is a finding, not a re
 there is no `[skills] disabled` list to repair a broken skill into — adding one for the doctor's
 benefit would be a config key with a single reader.
 
-## Mouse capture is why the clipboard is our problem
+## The terminal keeps the pointer
 
-`EnableMouseCapture` is what makes the wheel a `Mouse` event instead of an arrow key, and it is
-also what takes the terminal's own selection and right-click menu away: with mouse reporting on, a
-terminal sends the press to the program and does not start a selection (⇧ is the escape hatch, and
-terminals implement it themselves). So the two things people actually do with the mouse — select
-text, and copy or paste it — have to be here.
+0.5.2 turned mouse reporting on to buy the wheel, and the change it paid with was everything else
+the pointer is for: with reporting on, the terminal sends the press to the program and keeps neither
+its selection nor its right-click menu, so both had to be rebuilt here — a selection over the lines
+the pane drew, a button-2 menu, and `tui/clipboard.rs` reaching for `wl-copy`/`xclip`/`xsel` with
+OSC 52 behind it. On a machine with none of those tools that is what people got: a copy that
+reported "copied 41 character(s) via osc 52" (a send, so unverifiable, and refused in silence by
+plenty of terminals) and a paste that said "no clipboard tool found". Meanwhile the terminal, which
+had been perfectly capable of both, was locked out of its own window.
 
-What is here is deliberately small:
+So mouse reporting is never enabled, and there is no selection, no context menu and no clipboard in
+this program. The terminal keeps all three, which means it keeps the keys for them too:
+`Ctrl+Shift+C`, `Ctrl+Shift+V`, `Ctrl+Shift+Insert`, middle-click, the right-click menu — whatever the
+terminal binds them to are what they are, and none of them reaches Eclipse. (The menus that remain
+here are the ones that were always the interface's: the `/` command list and the model and session
+pickers.) The one thing the interface does take is the *result* of a paste, through bracketed paste,
+because that is the only door a terminal's own paste can come through and the only one that can say
+"this is one block, not forty Enter keys".
 
-- A drag selects over `App::shown`, the lines the pane actually drew, so the selection is what is
-  on the screen and not a guess at the transcript's layout. Dragging past the top or bottom edge
-  scrolls, because a selection that cannot leave one screen is not a selection.
-- The selection does **not** copy on mouse-up. A copy you did not ask for, to a clipboard you
-  cannot see, is a copy whose success you have to discover later — and in a terminal that refuses
-  OSC 52, it silently does nothing at all.
-- Button 2 opens a menu (Copy / Paste / Clear), and the clipboard keys are `shift+ctrl+c` and
-  `ctrl+v` (with `shift+ctrl+v` as the same binding). Those are the keys a terminal would own if it
-  owned the selection, so they are taken here rather than left dead; `shift+insert` is untouched and
-  still the terminal's paste. Plain `ctrl+v` is bound because the legacy keyboard protocol encodes
-  shift+ctrl+v and ctrl+v identically — a shift-only binding is dead on most terminals. Plain
-  `ctrl+c` is *not* touched: it stays "stop the run", so a terminal that folds shift+ctrl+c into
-  ctrl+c cancels rather than copies, which is why the menu is the route that always works.
-
-`tui/clipboard.rs` prefers a real tool — `wl-copy`/`wl-paste` on Wayland, then `xclip`, then
-`xsel` — because a tool either works or exits non-zero, and that is observable. OSC 52 is the
-fallback, and it is a *send*: nothing in this program can learn whether the terminal honoured it.
-Hence `Method`, and hence the note that says which route ran. The `PATH` searched is a field on
-`App`, not a global read at the point of use, so the tests hand it a directory of stand-in scripts
-and never touch the clipboard of whoever runs the suite.
+`tests/native_terminal.rs` holds the line: it reads the `tui/` sources and fails if any of them
+names mouse reporting or a clipboard tool again. A handler is invisible to a behavioural test until
+the day it comes back, and the day it comes back is the day the terminal loses its selection.
 
 ## Why recall is not a default
 
@@ -1693,51 +1686,44 @@ outside the workspace and the scripts directory. Ask-on-top-of-refusal was a pro
 and its cost was the habit of answering `y`. `[tools] shell_ask = "always"` keeps the old
 ask-about-everything mode for a machine where that is the point.
 
-## Selection over the rendered pane
+## The interface: the one terminal mode it needs
 
-The interface captures the mouse, which the wheel needs and which the terminal's own selection
-cannot survive, so selection is drawn and copied here.
+The interface is an **inline viewport**, not a full-screen one: `init_with_options` with
+`Viewport::Inline(LIVE_HEIGHT)` puts the terminal in raw mode and leaves the screen where it is. The
+transcript is *printed* above that region as it finishes, into the terminal's ordinary scrollback —
+the same place a command's output goes — and the live region holds only the turn still being written
+plus the composer and the readout. That is what makes the wheel real: a notch scrolls the terminal's
+history, because the history is the terminal's.
 
-A selection is stored in **transcript coordinates** — (line, character) over the lines
-`build_lines` produced — because those are what a row and column on screen refer to after
-wrapping. `transcript()` records the drawn lines as plain text (`App::shown`, behind a `RefCell`
-because drawing takes `&Frame` and `&App`) and the window offset (`shown_top`) plus the pane origin
-(`pane_at`, two `Cell`s); `mouse()` maps a reported row and column back through them.
+One terminal mode is enabled and one is deliberately not:
 
-The highlight is painted by splitting each visible line's spans at the selection's ends and
-`patch`ing the middle with `Modifier::REVERSED`; spans outside the selection keep their own
-colours. The end of a selection is exclusive, the way a cursor is, and a selection whose ends
-coincide is empty — a click must not copy a letter.
-
-Copying is **OSC 52** (`ESC ] 52 ; c ; base64 BEL`) written to stdout: the only route out of the
-alternate screen that works over ssh, where a local clipboard helper knows nothing about the
-remote session. The interface reports how many characters it sent rather than that they landed,
-because a terminal may be configured to ignore the sequence.
-
-## The interface: the two terminal modes it needs
-
-`ratatui::init()` puts the terminal in raw mode and the alternate screen. It does **not** enable
-mouse capture or bracketed paste, and both omissions are user-visible bugs rather than refinements:
-
-- **Without mouse capture**, a terminal translates a wheel notch into an arrow key, and ↑/↓ walk the
-  prompt history here — so the wheel scrolled the composer's history instead of the transcript.
-  `EnableMouseCapture` makes the wheel a `Mouse` event; `wheel()` maps it to `scroll_up(3)` /
-  `scroll_down(3)`, the same step `⇧↑`/`⇧↓` take, and either stops `follow`. The cost is text
-  selection, which needs shift held; the hint line says so.
 - **Without bracketed paste**, every newline inside a paste arrives as `Enter`, and `Enter` submits —
   a paste with a blank line in it becomes a queue of submitted prompts, each refused while a run is
-  in flight. `EnableBracketedPaste` delivers `Event::Paste(text)` once.
+  in flight. `EnableBracketedPaste` delivers `Event::Paste(text)` once, which is also the only way
+  the terminal's own paste — `Ctrl+Shift+V`, `Ctrl+Shift+Insert`, right-click → Paste, whatever the
+  terminal binds — can reach the composer.
+- **Mouse reporting stays off** on purpose. It is the one switch that would take the terminal's
+  selection, its menu and its clipboard away and make them this program's problem again; see
+  [The terminal keeps the pointer](#the-terminal-keeps-the-pointer).
 
-`App::take_paste` decides: one line and under `PASTE_INLINE_LIMIT` characters goes into the composer,
-anything else becomes a numbered chip (`[Pasted #1: 4 line(s), 96 chars]`) with the text held in
-`App::pastes`. `expand_pastes` substitutes the chips back on submit, so the model receives what was
-pasted, and `backspace` deletes a chip whole — a paste is one thing a person put there. Both modes are
-disabled in `Terminal::drop` before `ratatui::restore()`, or the shell prompt after the interface
-would paste escape sequences.
+Printing and drawing cannot both be true of the same cell, so the transcript is append-only:
+`view::stable_line_count` says where the finished lines end — the last block is held back while it is
+still being written, because a line that is still growing would be printed once and then disagree
+with the next frame — and `paint` prints everything between that point and the `App::committed`
+watermark with `insert_before`, once. Nothing is ever reprinted, which is also why there are no
+scroll keys left: the transcript above the composer is the terminal's, and its own keys move through
+it. ↑/↓ are the **prompt history** again, which is what they were before any of this.
+
+`App::take_paste` decides what a paste becomes: one line and under `PASTE_INLINE_LIMIT` characters
+goes into the composer, anything else becomes a numbered chip (`[Pasted #1: 4 line(s), 96 chars]`)
+with the text held in `App::pastes`. `expand_pastes` substitutes the chips back on submit, so the
+model receives what was pasted, and `backspace` deletes a chip whole — a paste is one thing a person
+put there. The mode is unset in `Terminal::drop` before `ratatui::restore()`, or the shell prompt
+after the interface would paste escape sequences.
 
 ## The interface (`tui/`)
 
-Two interfaces over one agent. `tui/` is the full-screen one, used when stdin and stdout are
+Two interfaces over one agent. `tui/` is the drawn one, used when stdin and stdout are
 both terminals; `repl.rs` is the line-based one, used for pipes, scripts and `--plain`. They
 share `status.rs` for the numbers and `commands.rs` for the slash commands, and every test drives
 the REPL — so the TUI can be rebuilt without touching what CI verifies.
