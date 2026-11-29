@@ -666,8 +666,8 @@ An auxiliary task is work the agent does on its own behalf, never for the user. 
 one: the judgement pass over a dropped range. It is **one request, no tools, no session, no
 approval**, and it never reaches the transcript: `Agent::judge` calls `aux.chat(&request, &[])` and
 the accepted bullets become the handoff's `## Decisions & Rationale` section — the only part of a
-compiled handoff a model wrote. (The document itself is stored in the session's
-`<id>.memory.json`, which is the existing memory feature and belongs to the user's session, not to
+compiled handoff a model wrote. (The document itself is stored as the session's `memory` row,
+which is the existing memory feature and belongs to the user's session, not to
 the aux call: the aux call has no session id of its own, and a failed call leaves no trace there.)
 If a task needs tools, a transcript or approvals it is a subagent
 ([`delegate`](#subagents-the-delegate-tool)), not an aux task.
@@ -1037,7 +1037,7 @@ Disabled unless `provider.context_budget_tokens > 0`.
   message (`session_search(session='<id>', around_message_id=N)`), so the document is an index with
   prose, not a replacement transcript. `compact::VERSION` is part of the document's header; a
   stored handoff built by another compiler version is never reused.
-- **Reuse**: the document is saved to `<id>.memory.json` (schema v3: `{version, handoff}`) with
+- **Reuse**: the document is saved as the session's `memory` row (schema v3: `{version, handoff}`) with
   its exact coverage. `Handoff::covers(turns, messages)` demands the same counts and the same
   compiler version — a handoff compiled from a larger middle is a re-render of the same sections,
   not a prefix of them, and reusing it would describe messages that are still in the tail
@@ -1115,9 +1115,9 @@ State directory `<state>` = `$XDG_STATE_HOME/eclipse` (default
     sessions.db            SQLite: sessions, messages, memory, FTS index      0600
     sessions.db-wal        write-ahead log (transient)
     <id>.lock              cross-process run lock: the holder's `pid <n>`, flocked  0600
-    <id>.jsonl             legacy transcripts, kept after import (never re-read
-    <id>.meta.json         unless the session is not in the database)
-    <id>.memory.json
+    <id>.jsonl             legacy transcripts, kept after import and imported once
+    <id>.meta.json         with their title and memory sidecars; never re-read
+    <id>.memory.json       unless the session is not in the database
 ```
 
 Config directory `<config>` = `$XDG_CONFIG_HOME/eclipse` (default `~/.config/eclipse`). The
@@ -1865,7 +1865,8 @@ old binaries untouched. `--upgrade` additionally skips creating a config (otherw
 `config init`) and the PATH/next-step hints, and rewrites the marker.
 
 **The path** (`upgrade::run`). `locate` turns the marker into a checkout or a refusal: missing
-marker (names the path), `release` channel (tagged releases do not exist), no
+marker (names the path), `release` channel (the download-and-swap path is not implemented; tags
+exist and the refusal says so), no
 `<prefix>/bin/eclipse`, no `workspace` key, no `install.sh` in it. Then, in order: not a git
 checkout; **dirty tree** (`git status --porcelain -z --untracked-files=no`; files named; for
 `--check` a stderr warning instead); **held lock**; the upstream (`@{u}`, with a hint when there

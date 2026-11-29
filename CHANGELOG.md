@@ -6,7 +6,20 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
-- **Docs caught up with the code.** `README.md` still called MCP "parsed and reported as
+- **`eclipse upgrade` no longer states a stale fact.** A `release` marker was refused with "upgrading
+  one needs tagged releases to download, which do not exist yet" — but `v0.1.0` is tagged and public
+  with a tarball, so the sentence told the user something they could check and find false. It now
+  names the half that really is missing: there is no download-and-swap path. Two tests changed with
+  it (one asserted the old wording, one asserted the message names `v0.1.0`).
+
+- **Docs caught up with the code, pass two.** The first pass fixed the honest list; a second read
+  against the tree found the parts that had drifted earlier and stayed wrong: `README.md` called the
+  conversation store "plain JSONL files" (it is `sessions.db`, with FTS5, and the JSONL files are
+  imported once and left behind), described context as dropped oldest turns (M22 keeps a head and a
+  verbatim tail around a compiled handoff), said the handoff lives in `<id>.memory.json` (it is a
+  `memory` row), and claimed three crates with "four built-in tools" in the guide (thirteen).
+
+- **Docs caught up with the code, pass one.** `README.md` still called MCP "parsed and reported as
   unsupported", said no release binaries were built (they are: `v0.1.0` ships a tarball plus
   `SHA256SUMS`), and described a `shell` child escaping the process-group kill — all three were
   true when written and none of them is true now. The "Done" list also never gained entries for

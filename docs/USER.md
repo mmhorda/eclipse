@@ -19,7 +19,7 @@ repository; where something is approximate or missing, it says so.
 - [What the CLI shows you](#what-the-cli-shows-you)
 - [Sessions](#sessions)
 - [Redacting secrets](#redacting-secrets)
-- [Context trimming and per-session memory](#context-trimming-and-per-session-memory)
+- [Context compaction and per-session memory](#context-compaction-and-per-session-memory)
 - [Plugins](#plugins)
 - [Profiles](#profiles)
 - [The web dashboard (`eclipse-web`)](#the-web-dashboard-eclipse-web)
@@ -35,11 +35,14 @@ repository; where something is approximate or missing, it says so.
 - a client for **any OpenAI-compatible `/chat/completions` endpoint that you
   configure**: a local server or a hosted one. Nothing is baked in: there is no default
   endpoint, model or key;
-- an agent loop that lets the model call four built-in tools: `read_file`,
-  `write_file`, `shell`, `fetch`, each governed by a policy you set (`deny`, `ask` or
-  `allow`);
-- a conversation store: every session is a plain JSONL file under your XDG state
-  directory.
+- an agent loop with thirteen built-in tools, each with a policy you set (`deny`, `ask` or
+  `allow`): `read_file`, `write_file`, `patch`, `shell`, `fetch`, `script`, `execute_code`,
+  `delegate`, `memory`, `skill_view`, `skill_manage`, `session_search`, `cronjob_manage` (the last
+  four appear only when there is something for them to do — `skills` when skills exist, the cron
+  tool when `[cron]` is on);
+- a conversation store: one SQLite database under your state directory
+  (`<state>/sessions/sessions.db`, WAL, `0600`), with full-text search over transcripts. Sessions
+  written by older builds as `<id>.jsonl` are imported once and left on disk.
 
 **It is not**:
 
@@ -124,8 +127,9 @@ or `eclipse-web` keeps the old version until restarted.
 It stops, and says why, when: the marker is missing (the message names the path it looked
 for); the marker's prefix has no `eclipse` in it (it will not install somewhere new); the
 checkout is gone; the checkout has no upstream; or the marker says `release`. **Release
-installs cannot be upgraded yet:** they need tagged releases, which do not exist, so only the
-source channel works.
+installs cannot be upgraded by this command:** the release *channel* is not implemented — nothing
+here downloads a tag's tarball and swaps it in. The tags themselves do exist (`v0.1.0` is public with
+one), so this is missing code, not a missing release. Only the source channel upgrades today.
 
 `eclipse upgrade --check` changes nothing and, on the happy path, prints one line:
 
@@ -451,7 +455,7 @@ timeout_secs = 120            # whole-request timeout, including a streamed repl
 stream = true                 # token streaming
 max_retries = 3               # what is worth repeating (see Provider failures below)
 retry_base_delay_ms = 2000    # backoff base: 2 s, 4 s, 8 s ...
-context_budget_tokens = 0     # 0 = never trim (see Context trimming)
+context_budget_tokens = 0     # 0 = never compact (see Context compaction)
 context_file_max_chars = 6000 # truncate a single AGENT/USER/MEMORY file past this
 context_files_budget_chars = 12000  # drop whole files past this total
 judge = true                  # in [context], not here: one bounded call for the handoff
@@ -1612,21 +1616,24 @@ dashboard.
 
 ### Storage and privacy
 
-Each session is up to four files in the sessions directory, all created with mode
-`0600` (the directory itself is created with default permissions; the files are
-owner-only):
+Everything about a session lives in `<state>/sessions/sessions.db`, created `0600` in a directory
+that is yours alone (WAL, so a reader never blocks a run):
 
-- `<id>.jsonl`: the transcript, one `{ts, message}` JSON object per line;
-- `<id>.meta.json`: the title, if you set one;
-- `<id>.memory.json`: the compiled handoff for this session, if one was built;
-- `<id>.lock`: present while a run holds the session (it contains that process's pid).
-  It is a kernel lock, not data: the lock is released when the process exits or dies,
-  and the file is removed with the session.
+- `sessions`: one row per session — id, created/updated, title, preview, message count, origin.
+- `messages`: one row per message (`session_id`, `seq`, `at_ms`, `role`, `body`), cascading when the
+  session is deleted.
+- `messages_fts`: an FTS5 index over message bodies, which is what `sessions search` queries.
+- `memory`: the compiled handoff for a session, if one was built.
+- `approvals`: a pending `ask`, so `run --approvals-out` and `eclipse approve` can hand it across
+  processes.
+- `<id>.lock` beside the database: present while a run holds the session (it contains that
+  process's pid). It is a kernel lock, not data: released when the process exits or dies, removed
+  with the session.
 
-Transcripts contain everything the model and tools said, including file contents and
-command output. There is no encryption at rest. If the process dies mid-write, a
-truncated final line is tolerated (with a warning) rather than failing the session;
-corruption anywhere else is reported as an error.
+Transcripts contain everything the model and tools said, including file contents and command
+output. There is no encryption at rest. A session written by an older build as `<id>.jsonl` is
+imported once, in one transaction, and left on disk; a truncated final line in one is tolerated with
+a warning rather than failing the import, and corruption anywhere else is reported as an error.
 
 Only one thing may run a session at a time. Within one process that is an internal
 lock; across processes (the CLI and the dashboard, or two shells) it is a lock file,
@@ -1753,23 +1760,24 @@ and later runs are not reported.
 A `delegate` subagent inherits the parent's hooks, so its tool output is redacted too; it reports
 on its own run.
 
-## Context trimming and per-session memory
+## Context compaction and per-session memory
 
 Models have finite context windows. By default (`provider.context_budget_tokens = 0`)
-nothing is trimmed and the whole transcript is sent every time. If you set a budget
+nothing is compacted and the whole transcript is sent every time. If you set a budget
 (in estimated tokens, using a rough *characters ÷ 4* heuristic plus a few tokens per
-message, so it is only approximate), then before each model call the **oldest whole
-turns** are dropped from what is *sent* until it fits; the newest turn and the system
-prompt are always kept, and the transcript on disk is never changed. The model is told,
-in its system prompt, that earlier conversation is missing.
+message, so it is only approximate), then a request that would not fit is sent in three
+windows instead of whole: the **head** (the system prompt and the opening turns), a verbatim
+**tail** of the last `[context] protect_last_n` messages (20), and — replacing everything between
+them — a **compiled handoff**. The transcript on disk is never changed, and the model is told, in
+its system prompt, that earlier conversation is only in the handoff.
 
-When the window is short, the dropped turns are replaced by a **compiled handoff** — deterministic,
-local, no provider request: the user's own asks, the assistant lines that carried decision
-language, files and commands touched, and a log of `[#N]` rows pointing back at the transcript.
+The handoff is deterministic, local, no provider request: the user's own asks, the assistant lines
+that carried decision language, files and commands touched, and a log of `[#N]` rows pointing back
+at the transcript.
 It is bounded by `[context] handoff_chars` (6000) and stamped with the compiler version, so the
 same dropped turns always produce the same bytes. `eclipse sessions show <id>` prints it.
 
-That handoff is stored as the session's **memory** (`<id>.memory.json`) and reused in later runs
+That handoff is stored as the session's **memory** (the `memory` row in `sessions.db`) and reused in later runs
 of the same session without recompiling, as long as it still covers the turns that need dropping.
 It is:
 
@@ -2388,11 +2396,11 @@ redirects to `/`; a wrong token returns the form with HTTP 401. `POST /logout` c
 
 ## Honest state of the project
 
-eclipse is **early / alpha**: the core loop, the CLI and the local dashboard work
-end to end and are covered by the tests described in
-[TECHNICAL.md](TECHNICAL.md#test-coverage-map), but many things are deliberately not
-there yet (multi-channel gateways, non-OpenAI providers, extension/MCP support, real
-shell sandboxing, TLS and multi-user auth, published releases). The authoritative list
-of what is done and what is **not** implemented is the
-[TODO section of the README](../README.md#todo); this guide describes the code as it
-is and should be updated together with it.
+eclipse is **alpha**: the core loop, the CLI, the dashboard, skills, MCP, subagents, durable
+approvals, structured output and compaction all work end to end and are covered by the tests
+described in [TECHNICAL.md](TECHNICAL.md#test-coverage-map). What is deliberately not there:
+multi-channel gateways, non-OpenAI provider protocols, any plugin runtime other than "run a
+command" (MCP over stdio is the one protocol it speaks), a real sandbox for `shell`, TLS and
+multi-user auth, and published crates. Release binaries do exist (`v0.1.0`). The authoritative list
+is the [TODO section of the README](../README.md#todo); this guide describes the code as it is and
+should be updated together with it.

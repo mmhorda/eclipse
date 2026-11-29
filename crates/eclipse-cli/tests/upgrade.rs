@@ -165,7 +165,7 @@ fn check_without_a_marker_is_an_error_exit_two() {
 }
 
 #[test]
-fn a_release_marker_is_refused_because_tagged_releases_do_not_exist_yet() {
+fn a_release_marker_is_refused_because_the_release_channel_is_not_implemented() {
     let i = Install::new();
     i.write_marker("release", None);
     i.publish("second");
@@ -173,7 +173,10 @@ fn a_release_marker_is_refused_because_tagged_releases_do_not_exist_yet() {
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     let err = text(&out.stderr);
     assert!(err.contains("release"), "{err}");
-    assert!(err.contains("tagged releases"), "{err}");
+    assert!(err.contains("release channel is not implemented"), "{err}");
+    // The reason must not be a stale fact: tags exist, so saying otherwise would be a lie the
+    // user cannot check.
+    assert!(err.contains("v0.1.0"), "{err}");
     assert_eq!(i.install_calls(), "", "nothing was run");
 }
 

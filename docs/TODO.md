@@ -55,7 +55,7 @@ surface (`975318d`). Details in `CHANGELOG.md`.
 | **M16** | First run: `eclipse setup` | **done** — the door: no install should need a hand-edited TOML to start | M |
 | **M3b** | Approvals and model selection | **done** — the two things felt within an hour of installing: a y/N prompt for everything, and one model with no way to see what the server serves | S |
 | ~~M17~~ | ~~Resume and switch sessions~~ | **done** — `-c`, `/resume`, `/new`, `--last`; workspace scoping deliberately left out | S |
-| **M18** | Update check and `eclipse upgrade` | **done** — source installs upgrade with one command and `--check` for cron; the release channel waits for M6's tags | S–M |
+| **M18** | Update check and `eclipse upgrade` | **done** — source installs upgrade with one command and `--check` for cron; the source channel works and the release channel is unimplemented (M6's tags exist, so it is missing code) | S–M |
 | **M19** | Slash-command completion | **done** — one command table behind both front ends and `/help`; Tab in the REPL, a `/` menu in the TUI; `## M19 state` lists what it did not deliver | S |
 | **M20** | Deferred tools (`tool_search`/`tool_describe`/`tool_call`) | **done** — `[tools] deferred`; the three are registered only when something is deferred, and `tool_call` routes through the same funnel as a direct call | M |
 | **M21** | `execute_code` + the tool bridge | **done** — a program the agent writes can call its tools through a Unix socket; `script` gets it too | M |
@@ -95,7 +95,7 @@ the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved
 M7, M8, M9, M9b, M10, M11, M12, M13, M14, M15, M16, M17, M18, M19, M20, M21, M22. `.env`, precedence
 and redaction, `[cli]`, `[web]`, the hook surface, the context files, skills, MCP, durable
 approvals, structured output and compaction are all in, and every one of them drives something
-real; 1 041 tests, `fmt` + `clippy -D warnings` clean, CI green on `8e1edb7`. M1's `[user]` section
+real; 1 041 tests, `fmt` + `clippy -D warnings` clean, CI green on every push. M1's `[user]` section
 landed with M2, which is what it was waiting for.
 
 **What "done" does not mean.** It means the milestone's own acceptance criteria are met and pinned
@@ -382,10 +382,11 @@ Wanted:
 
 Decisions:
 
-- **Release installs need M6's tags to exist first.** A `release` channel upgrade downloads a
-  binary and its checksum from GitHub Releases, verifies, and replaces the binary atomically
-  (keeping `.old` for one rollback). Until there are releases, only `source` can be upgraded —
-  and `upgrade` should say exactly that rather than half-working.
+- **Release installs need a release channel, which is not written.** A `release` channel upgrade
+  downloads a binary and its checksum from GitHub Releases, verifies, and replaces the binary
+  atomically (keeping `.old` for one rollback). None of that exists: only `source` can be upgraded,
+  and `upgrade` says so — and since M6 landed its tags, it says the *channel* is missing rather
+  than the releases.
 - **Never upgrade during a run.** A run holds the binary; replacing it mid-turn is a way to
   lose a session.
 - **No silent major-version jumps.** A `release` upgrade that crosses a semver major prints
@@ -409,12 +410,13 @@ and `[update]` in `config show` and the starter config; one HTTP GET path shared
 
 **Not delivered — and why.**
 
-- **The `release` channel.** Needs GitHub Releases with binaries and checksums, which is M6. A
-  `release` marker is refused with that reason; nothing of the checksum/`.old` rollback or the
-  major-version prompt exists. `install.sh` never writes `release` today.
-- **M6's tagging and versions.** No tags, so "latest" is the head of `main`, and the notice
-  compares commits, not versions. When M6 lands, `[update] remote` and `Check` are where tags
-  plug in.
+- **The `release` channel.** Still not written: nothing of the checksum/`.old` rollback or the
+  major-version prompt exists, and `install.sh` never writes `release`. A `release` marker is
+  refused with that reason. M6 has since published `v0.1.0` with a tarball and `SHA256SUMS`, so the
+  releases it would download now exist — the missing half is the download path.
+- **M6's tagging and versions.** *Closed by M6:* `v0.1.0` is tagged and released, so a version is
+  something you can name. The update notice still compares commits rather than versions — plugging
+  tags into `[update] remote` and `Check` is the part that was never done.
 - **Windows.** Held-run detection is a unix `flock` probe; elsewhere it reports nothing.
 - **A dry run that shows what is new.** It cannot without fetching, which it does not do.
 - **A fresh-run guarantee.** The held-run check is a snapshot; a run that starts after it is
@@ -767,8 +769,8 @@ The plan below is kept for the record.
 
 
 
-Today a session is one `.jsonl` file plus sidecars (`<id>.memory.json`, plus renames kept
-in a header record), and `list`/`prune` walk the directory. That is simple and greppable,
+*(As it was before M5.4.)* A session was one `.jsonl` file plus sidecars (`<id>.memory.json`, plus
+renames kept in a header record), and `list`/`prune` walked the directory. That is simple and greppable,
 and it is the wrong shape for what is coming: a session list with titles and timestamps, a
 picker in the TUI, `eclipse sessions search`, and a dashboard reading the same store.
 

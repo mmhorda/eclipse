@@ -6,7 +6,7 @@
 
 A self-hosted, sovereign personal AI assistant, written in Rust. It talks to **any
 OpenAI-compatible chat-completions endpoint you configure** (a local server or a hosted
-one), keeps your conversations as plain JSONL files on your machine, and gates every
+one), keeps your conversations in a single SQLite file on your machine, and gates every
 dangerous tool behind an explicit policy. Inspired by multi-channel assistants such as
 Hermes, but with no proprietary SaaS runtime, no telemetry, and no baked-in endpoints
 or keys. The one request it makes that is not a model call or yours is a daily update check
@@ -67,6 +67,45 @@ or keys. The one request it makes that is not a model call or yours is a daily u
 <p align="center">
   <img src="docs/img/tui-splash.png" alt="The Eclipse full-screen interface" width="900">
 </p>
+
+## Where it stands
+
+**2026-11-29 · `v0.1.0` · 1 041 tests · `./verify.sh` green, and CI runs that script.** Every
+milestone in the plan has landed; what is left is a named list of follow-ups, not a queue of
+features. The line to read if you are tracking progress is this one — it is updated with the code,
+and `docs/TODO.md` is the long form with each milestone's acceptance criteria and its own
+"what it did not deliver" section.
+
+| | Milestone | State |
+|---|---|---|
+| M1 | `.env`, precedence, redaction, `[user]` | done |
+| M2 | Context files: `AGENT.md`, `USER.md`, `MEMORY.md` | done |
+| M3 · M3b | Tools schema from one descriptor · approvals and model selection | done |
+| M4 | Skills (`SKILL.md`, Hermes/Pi format) | done |
+| M5 · M5.4 | `scripts/`, `script` tool · sessions in SQLite | done |
+| M6 | `install.sh`, versions, `v0.1.0` released with binaries | done |
+| M7 | MCP servers as a plugin kind (stdio JSON-RPC) | done |
+| M8 | Hardening leftovers: `config check`, retries, cancellation reach | done |
+| M9 · M9b | Hook surface and per-turn request patch, made reachable | done |
+| M10 | Provider options and an error taxonomy | done |
+| M11 | Per-run budget and tool concurrency | done |
+| M12 | Model routes, fallback, `aux` tasks, `delegate` subagents | done |
+| M13 | Durable runs and out-of-process approvals | done |
+| M14 | Streaming, tracing, cassette replay | done |
+| M15 | Structured output (`run --schema`, `run_typed`) | done |
+| M16 | First run: `eclipse setup` | done |
+| M17 | Resume and switch sessions | done |
+| M18 | Update check and `eclipse upgrade` (source channel) | done |
+| M19 | Slash-command completion | done |
+| M20 | Deferred tools (`tool_search` / `tool_describe` / `tool_call`) | done |
+| M21 | `execute_code` and the tool bridge | done |
+| M22 | Compaction: compiled handoff plus one bounded judgement pass | done |
+
+**Known work that is not a milestone** (each is written up in the section that names it):
+dashboard model picker and session search (M5.4 leftovers); `repair(name, args)` and
+`documents`/`history` in the request patch (M9b, unblocked, not started); `cron` jobs accepting a
+schema (M15); `--no-mcp` / `[plugins] mcp_timeout` (M7); the release channel's download-and-swap
+path (M18); and the gaps in the honest list below, of which sandboxing `shell` is the largest.
 
 ## Install
 
@@ -186,17 +225,18 @@ Done (see the documentation above):
 - [x] Retries with exponential backoff for provider 429/5xx.
 - [x] HTML-to-text for `fetch` (approximate; raw HTML on request).
 - [x] REPL line editing and persistent history.
-- [x] Context-window management by trimming oldest turns to
-      `provider.context_budget_tokens` (heuristic chars/4).
+- [x] Context-window management: a request that would not fit keeps the head, a verbatim tail and
+      a compiled handoff for everything between (`provider.context_budget_tokens` still caps the
+      whole request; the estimate is chars/4). The old drop-the-oldest-turns trimming is gone.
 - [x] Compaction that is **compute plus model**, and nothing else: trimmed turns are compiled
       into a deterministic handoff (no provider call), and one bounded **judgement pass**
       (`[context] judge`, on by default) adds *why* the dropped work went the way it did. Its
       bullets are kept only where every path, port, number and dotted name in them appears in the
       digest the model read: it may explain a decision, it may not invent one.
 - [x] Compaction is **automatic** (it happens when a request would not fit) and **manual**
-      (`/compress`, alias `/compact`). The handoff is stored in `<id>.memory.json` and reused
-      without a provider request while it still covers the drop; it is removed with the session,
-      never shared across sessions, and never a substitute for the transcript.
+      (`/compress`, alias `/compact`). The handoff is stored as the session's `memory` row in the
+      database and reused without a provider request while it still covers the drop; it is removed
+      with the session, never shared across sessions, and never a substitute for the transcript.
 - [x] Approximate markdown rendering in the CLI on a terminal (plain text otherwise).
 - [x] Cancelling a run: Ctrl-C in the CLI (a second Ctrl-C exits at once) and a Stop
       button / closed connection in the dashboard (`POST /api/runs/<id>/cancel`). The prompt is
@@ -241,10 +281,11 @@ Done (see the documentation above):
       built-in, problems reported instead of fatal. Examples in `examples/plugins/`.
 - [x] Profiles: `--profile` / `ECLIPSE_PROFILE` selecting a config overlay, its own
       sessions, history and plugins; `eclipse profiles list`, `plugins list`.
-- [x] Release packaging prep: fabricated repository URL removed, `eclipse-core` version
-      requirement added, packaging verified locally where it can be: `eclipse-core`
-      verifies green; binary crates package via `--no-verify` but cannot be verified
-      offline (see [Release packaging](#release-packaging)). Nothing published.
+- [x] Release packaging: fabricated repository URL removed, `eclipse-core` version requirement
+      added, packaging verified locally where it can be (`eclipse-core` verifies green; the binary
+      crates package via `--no-verify` but cannot be verified offline — see
+      [Release packaging](#release-packaging)). `v0.1.0` is tagged and public with a
+      `x86_64-unknown-linux-gnu` tarball plus `SHA256SUMS`; no crate is published to a registry.
 
 Honest list of what is **not** implemented:
 
