@@ -2385,18 +2385,29 @@ redirects to `/`; a wrong token returns the form with HTTP 401. `POST /logout` c
 
 ### Every request is checked for where it came from
 
-Two headers decide whether a request is served, and the check runs before the login form, the
-API and the event stream alike:
+**`Host` must be loopback** — `127.0.0.1`, `::1` or `localhost` (a trailing dot is the same name),
+with or without a port, on every request. This is what stops DNS rebinding: a page on
+`evil.example.com` that resolves to 127.0.0.1 still sends *its own* name in `Host`.
 
-- **`Host`** must be `127.0.0.1`, `::1` or `localhost` (a trailing dot is the same name), with or
-  without a port. This is what stops DNS rebinding: a page on `evil.example.com` that resolves to
-  127.0.0.1 still sends *its own* name in `Host`.
-- **`Origin`**, when the browser sends one (every form post and every fetch does), must be this
-  dashboard's own address — same host **and** same port. Another local app on a different port is
-  refused, because it could otherwise post to your dashboard with your browser's cookie.
+**`Origin` decides only for requests that change something** (a form post or a `fetch`), and there
+are three ways through:
 
-A refusal is `403` with a sentence naming what arrived and what was expected, so the answer is on
-the screen rather than in a guess:
+1. the request changes nothing (a `GET`), or its `Origin` is this dashboard's own address — same
+   host and same port;
+2. it is the sign-in post, where the token in the body *is* the credential, so a page on another
+   site gains nothing by submitting it that guessing the token would not;
+3. it carries the session's **CSRF token** — the `<meta name="csrf">` value the page sends as
+   `X-Eclipse-CSRF` on every write. Only a page served from here can read it, so a cross-site post
+   cannot produce it.
+
+Rule 3 is why a browser that reports `Origin: null` can still use the dashboard. `null` is what a
+browser sends when the page that submitted the form has no origin at all: a sandboxed frame, an
+embedded preview pane, a `file://` page, or an extension that rewrites headers. That is not
+necessarily an attack, and refusing it only locked people out. A named foreign origin still needs
+the token, so the guard was not loosened — it stopped trusting one header that browsers are free
+to leave blank.
+
+A refusal is `403` with a sentence naming what arrived and why it was not enough:
 
 ```
 forbidden: Host "192.168.3.100:8787" is not 127.0.0.1, ::1 or localhost. Open the dashboard on
@@ -2404,6 +2415,19 @@ this machine's own address, http://127.0.0.1:<port>; from another machine use an
 keeps the header local. A reverse proxy or a LAN name in front of the dashboard is refused by
 design, because the token is the only thing guarding it
 ```
+
+```
+forbidden: Origin "null" means the browser would not name the page that sent this request: a
+sandboxed frame, an embedded preview pane, a file:// page, or an extension that rewrites headers
+all look like this. This request also carried no valid x-eclipse-csrf token for its session, and a
+page served from here always does. Open the dashboard in a normal browser tab at
+http://127.0.0.1:<port>: a frame that cannot name its origin cannot keep the session cookie either,
+so signing in from one would bounce straight back to the form
+```
+
+The sign-in page says so too, when it can tell: if the page is inside a frame it warns that the
+session cookie will not be kept there, which is the difference between "the token is wrong" and
+"this pane cannot hold a login".
 
 **Reaching it from another machine** is an SSH tunnel, not a proxy — the tunnel forwards the port
 and leaves the header alone:

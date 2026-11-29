@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="csrf" content="{{CSRF}}">
 <title>eclipse</title>
 <style>
   :root { color-scheme: dark; --bg:#111418; --panel:#1a1f26; --line:#2a313b; --fg:#e6e9ee; --dim:#8b95a3; --accent:#5aa9ff; --user:#24344a; --err:#ff7b72; }
@@ -63,7 +64,7 @@
          aria-label="search the transcripts">
   <div id="findinfo"></div>
   <ul id="sessions">{{SESSIONS}}</ul>
-  <form id="logout" method="post" action="/logout"><button type="submit">Sign out</button></form>
+  <form id="logout"><button type="submit">Sign out</button></form>
 </aside>
 <main>
   <div id="log"></div>
@@ -77,6 +78,18 @@
 </main>
 <script>
 (() => {
+  // Anything that changes something carries the session's CSRF token. The guard accepts a browser
+  // that will not name its origin — an embedded pane reports `Origin: null` — only when the request
+  // proves it read this page, and this token is that proof. It is in the page, not in the cookie,
+  // so a page on another site cannot produce it.
+  const CSRF = (document.querySelector('meta[name=csrf]') || {}).content || '';
+  const post = (url, body) => fetch(url, {
+    method: 'POST',
+    headers: body === undefined
+      ? { 'X-Eclipse-CSRF': CSRF }
+      : { 'X-Eclipse-CSRF': CSRF, 'content-type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
   const log = document.getElementById('log');
   const input = document.getElementById('input');
   const send = document.getElementById('send');
@@ -294,11 +307,7 @@
 
   async function pickModel(name) {
     try {
-      const r = await fetch('/api/model', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ model: name }),
-      });
+      const r = await post('/api/model', { model: name });
       if (r.status === 401) return location.reload();
       const data = await r.json().catch(() => ({}));
       if (!r.ok) { modelNote.textContent = data.error || ('HTTP ' + r.status); return; }
@@ -369,11 +378,7 @@
     const decide = async approved => {
       for (const b of actions.children) b.disabled = true;
       try {
-        const r = await fetch('/api/approvals/' + encodeURIComponent(d.id), {
-          method: 'POST',
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ approved }),
-        });
+        const r = await post('/api/approvals/' + encodeURIComponent(d.id), { approved });
         if (r.status === 401) location.reload();
         else if (!r.ok) note.textContent = 'The decision could not be delivered (already answered or expired).';
       } catch (e) { note.textContent = String(e); }
@@ -480,11 +485,7 @@
     add('user', text);
     send.disabled = true; stop.disabled = false; status.textContent = 'thinking…';
     try {
-      const resp = await fetch('/api/chat', {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ message: text, session_id: sessionId }),
-      });
+      const resp = await post('/api/chat', { message: text, session_id: sessionId });
       if (resp.status === 401) { location.reload(); return; }
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({}));
@@ -525,10 +526,14 @@
     stop.disabled = true;
     status.textContent = 'cancelling…';
     try {
-      await fetch('/api/runs/' + encodeURIComponent(runId) + '/cancel', { method: 'POST' });
+      await post('/api/runs/' + encodeURIComponent(runId) + '/cancel');
     } catch (e) {
       add('error', String(e));
     }
+  });
+  document.getElementById('logout').addEventListener('submit', async e => {
+    e.preventDefault();
+    try { await post('/logout'); } finally { location.href = '/login'; }
   });
   document.getElementById('form').addEventListener('submit', e => { e.preventDefault(); submit(); });
   input.addEventListener('keydown', e => {
