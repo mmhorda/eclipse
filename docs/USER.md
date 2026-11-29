@@ -1779,6 +1779,11 @@ model = "qwen3-coder"
 Rules worth knowing:
 
 - `--profile` beats `ECLIPSE_PROFILE`; both beat nothing.
+- `eclipse --profile work setup` writes **that profile's overlay**, not the base config, and
+  the defaults it offers are the merged ones (base + overlay), so Enter keeps what the
+  program would actually use. A new overlay starts from a three-key starter, not the whole
+  config: restating every default would pin it, and a later change to the base would stop
+  reaching the profile. The dashboard question is skipped — it reads the base config.
 - The profile named `default` is the default profile: it may have an overlay and plugins of
   its own, but its state lives in the plain state directory, so an existing install keeps
   working untouched.

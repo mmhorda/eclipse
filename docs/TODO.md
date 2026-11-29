@@ -99,8 +99,12 @@ Next, in this order:
    `repair(name, args)` waits for M13's per-run hook state. Do not start either before its
    milestone.
 
-A profile-aware `setup` (writing a profile overlay instead of the main config) is the
-obvious next slice of M16, and belongs with M2's `[user]` file rather than on its own.
+**Profile-aware `setup` is done.** `eclipse --profile <name> setup` writes
+`profiles/<name>/config.toml` (the base config is untouched), starts a new overlay from
+`config::STARTER_PROFILE_CONFIG` rather than restating every default, offers the *merged*
+values as defaults, and skips the dashboard question (which reads the base config). Covered by
+an integration test that then runs a prompt through the profile. M16's remaining slice is a
+`[user]` file, which belongs with M2 and is not started.
 
 ### M1 slice record (closed)
 

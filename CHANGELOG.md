@@ -6,6 +6,15 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+- **`eclipse --profile <name> setup` writes that profile's overlay.** The wizard used to always
+  write the main config; a named profile now gets its own `profiles/<name>/config.toml` and the
+  base config is left untouched. New overlays start from a minimal starter
+  (`config::STARTER_PROFILE_CONFIG`) rather than the whole annotated config, because a profile
+  that restates every default pins it. The defaults offered are the merged ones, the dashboard
+  question is skipped (it reads the base config), and an integration test covers overlay +
+  base-untouched + `--profile work run`.
+
+
 ### Added
 
 - **Reasoning and tool-argument deltas.** `AgentEvent` now carries `ReasoningDelta` and

@@ -18,6 +18,24 @@ use eclipse_core::config::{self, STARTER_CONFIG};
 use std::io::{BufRead, Write};
 use std::path::Path;
 
+/// The file the wizard writes. The main config by default; a named profile's overlay when
+/// `--profile` names one, in which case the base config is untouched and the overlay is what
+/// the loader merges on top of it.
+pub struct Target {
+    /// The file written.
+    pub path: std::path::PathBuf,
+    /// The base config this overlay is merged over; `None` writes the main config.
+    pub base: Option<std::path::PathBuf>,
+    /// The profile this overlay belongs to.
+    pub profile: Option<String>,
+}
+
+impl Target {
+    fn overlay(&self) -> bool {
+        self.profile.is_some()
+    }
+}
+
 /// Enough for the caller to say what to do next. Everything the wizard wants to tell the
 /// user it has already printed — this is not a second summary.
 pub struct Done {
@@ -142,27 +160,62 @@ fn valid_url(url: &str) -> bool {
 }
 
 /// Run the wizard. Writes only once every answer is in and the result parses as a config.
-pub async fn run(config_path: &Path, verbose: bool) -> Result<Outcome> {
+pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
+    let config_path = &target.path;
     let dotenv = config_path.parent().unwrap_or(Path::new(".")).join(".env");
     let existing = std::fs::read_to_string(config_path).ok();
     // A first run starts from the starter config, comments and all: the file the user ends up
-    // reading should be the documented one, not a three-line minimum.
-    let base = existing
-        .clone()
-        .unwrap_or_else(|| STARTER_CONFIG.to_string());
+    // reading should be the documented one, not a three-line minimum. A profile gets the
+    // overlay starter instead — restating the base's every default would pin them.
+    let base = existing.clone().unwrap_or_else(|| {
+        if target.overlay() {
+            config::STARTER_PROFILE_CONFIG.to_string()
+        } else {
+            STARTER_CONFIG.to_string()
+        }
+    });
+    // The defaults are the *effective* values: for a profile that means base + overlay, so
+    // Enter keeps what the program would actually use rather than what this file repeats.
+    let effective = config::Config::load_with_profile(
+        target.base.as_deref(),
+        target.profile.as_deref(),
+        &config::process_env,
+    )
+    .ok();
     let current = |section: &str, key: &str| -> Option<String> {
-        config::toml_value(&base, section, key).filter(|v| !v.is_empty())
+        match (&effective, section, key) {
+            (Some(c), "provider", "base_url") => Some(c.provider.base_url.clone()),
+            (Some(c), "provider", "model") => Some(c.provider.model.clone()),
+            (Some(c), "provider", "profile") => c.provider.profile.clone(),
+            (Some(c), "tools", "shell") => Some(
+                match c.tools.shell {
+                    config::Policy::Deny => "deny",
+                    config::Policy::Ask => "ask",
+                    config::Policy::Allow => "allow",
+                }
+                .to_string(),
+            ),
+            _ => config::toml_value(&base, section, key),
+        }
+        .filter(|v| !v.is_empty())
     };
     let saved_key = config::dotenv_var(&dotenv, "ECLIPSE_API_KEY").filter(|k| !k.is_empty());
 
     println!();
-    if existing.is_none() {
-        println!("  eclipse is installed. A few questions and it runs.");
-    } else {
-        println!(
+    match (&target.profile, existing.is_none()) {
+        (Some(name), _) if target.overlay() => println!(
+            "  Configuring profile `{name}` — written as an overlay, {} stays as it is.",
+            target
+                .base
+                .as_deref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "the base config".to_string())
+        ),
+        (_, true) => println!("  eclipse is installed. A few questions and it runs."),
+        _ => println!(
             "  Reconfiguring {}. Enter keeps what is there.",
             config_path.display()
-        );
+        ),
     }
 
     // 1. Where the model lives.
@@ -271,9 +324,15 @@ pub async fn run(config_path: &Path, verbose: bool) -> Result<Outcome> {
     };
     let preset = presets[pi];
 
-    // 6. The dashboard is a second binary; this only decides whether it is set up.
-    let Some(dashboard) = ask_yes_no("\nSet up the local dashboard (eclipse-web)?", true)? else {
-        return Ok(Outcome::Cancelled);
+    // 6. The dashboard is a second binary; this only decides whether it is set up. It reads
+    // the base config, so a profile has nothing to say about it.
+    let dashboard = if target.overlay() {
+        false
+    } else {
+        let Some(answer) = ask_yes_no("\nSet up the local dashboard (eclipse-web)?", true)? else {
+            return Ok(Outcome::Cancelled);
+        };
+        answer
     };
 
     // Nothing is written until the whole result loads the way the real loader loads it.
@@ -289,6 +348,9 @@ pub async fn run(config_path: &Path, verbose: bool) -> Result<Outcome> {
     for (name, policy) in preset.policies() {
         text = config::toml_set_string(&text, "tools", name, policy);
     }
+    // Nothing is written until the result parses the way the loader parses a file. For a
+    // profile the overlay wins over the base, so a key the overlay carries is the key the
+    // merged view ends up with — this check is the whole guarantee.
     let parsed = config::parse_text(&text).context("the setup result does not parse")?;
     if parsed.provider.base_url != base_url || parsed.provider.model != model {
         bail!("the edited config does not read back as what was asked; nothing was written");
@@ -307,7 +369,7 @@ pub async fn run(config_path: &Path, verbose: bool) -> Result<Outcome> {
     // whole config unloadable — "no dashboard" must not mean "eclipse refuses to start". The
     // token is written either way; the answer only decides what the wizard sets up and says.
     let mut made_token = false;
-    if config::dotenv_var(&dotenv, "ECLIPSE_WEB_AUTH_TOKEN").is_none() {
+    if !target.overlay() && config::dotenv_var(&dotenv, "ECLIPSE_WEB_AUTH_TOKEN").is_none() {
         let token = eclipse_core::token::generate()?;
         config::save_dotenv_var(&dotenv, "ECLIPSE_WEB_AUTH_TOKEN", &token)
             .with_context(|| format!("writing {}", dotenv.display()))?;
@@ -336,6 +398,8 @@ pub async fn run(config_path: &Path, verbose: bool) -> Result<Outcome> {
                 ""
             }
         );
+    } else if target.overlay() {
+        println!("    dashboard not set up here: it reads the base config, not a profile");
     } else {
         println!("    dashboard left alone (start it with `eclipse-web` if you change your mind)");
     }

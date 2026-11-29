@@ -1107,6 +1107,40 @@ fn print_profiles(cfg: &Config, style: &Style) {
     );
 }
 
+/// Where `setup` writes: the main config, or a named profile's overlay.
+///
+/// A profile's setup writes only its own file. The base config is what a person edits once
+/// for the whole install; a profile is the exception, and an exception that rewrote the rule
+/// would be the wrong way round.
+fn setup_target(cli: &Cli) -> Result<setup::Target> {
+    // The same order the loader uses: the flag, then ECLIPSE_PROFILE.
+    let profile = cli
+        .profile
+        .clone()
+        .or_else(|| process_env("ECLIPSE_PROFILE"));
+    if let Some(name) = profile.filter(|p| !p.trim().is_empty()) {
+        if name != "default" {
+            // The loader only reads a base file that exists; a missing one means defaults.
+            let base = match &cli.config {
+                Some(p) => Some(p.clone()),
+                None => config::config_path(&process_env).filter(|p| p.exists()),
+            };
+            let dir = config::profile_dir(&process_env, &name)
+                .context("cannot determine the profile directory: HOME is not set")?;
+            return Ok(setup::Target {
+                path: dir.join("config.toml"),
+                base,
+                profile: Some(name),
+            });
+        }
+    }
+    Ok(setup::Target {
+        path: config_target(cli)?,
+        base: None,
+        profile: None,
+    })
+}
+
 fn config_target(cli: &Cli) -> Result<PathBuf> {
     match &cli.config {
         Some(p) => Ok(p.clone()),
@@ -1452,8 +1486,8 @@ async fn real_main() -> Result<()> {
             }
         },
         Some(Cmd::Setup) => {
-            let path = config_target(&cli)?;
-            match setup::run(&path, true).await? {
+            let target = setup_target(&cli)?;
+            match setup::run(&target, true).await? {
                 setup::Outcome::Wrote(done) => {
                     println!();
                     if done.dashboard {
@@ -1968,7 +2002,7 @@ async fn real_main() -> Result<()> {
                 // on stdin the question reads EOF and this bails below instead of hanging.
                 println!("\n  eclipse is installed, but no model server is configured yet.");
                 match setup::confirm("Set it up now?", true)? {
-                    Some(true) => match setup::run(&config_target(&cli)?, false).await? {
+                    Some(true) => match setup::run(&setup_target(&cli)?, false).await? {
                         setup::Outcome::Wrote(_) => cfg = load_config(&cli)?,
                         setup::Outcome::Cancelled => {
                             bail!("setup cancelled; nothing was written")

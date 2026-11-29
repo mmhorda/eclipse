@@ -1609,6 +1609,23 @@ order = ["redact-secrets"]
 allow = []
 "#;
 
+/// The file a named profile starts from: an overlay, not a whole config. Only the keys a
+/// profile usually changes are here, uncommented examples included — a profile that restated
+/// every default would pin them, and then a change to the base config would stop reaching it.
+pub const STARTER_PROFILE_CONFIG: &str = r#"# A profile overlay
+#
+# Keys here replace the base config's; anything not mentioned follows the base file.
+# This is the file `eclipse --profile <name> setup` writes.
+
+[provider]
+# base_url = "http://127.0.0.1:8080/v1"
+# model = "qwen3-coder:30b"
+# profile = "llamacpp"
+
+[tools]
+# shell = "ask"
+"#;
+
 /// What `config init` did, so the caller can report it without re-deriving paths.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InitReport {

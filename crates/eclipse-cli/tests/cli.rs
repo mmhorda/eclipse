@@ -1306,6 +1306,39 @@ fn setup_turns_a_fresh_install_into_a_working_one() {
 }
 
 #[test]
+fn setup_with_a_profile_writes_its_overlay_and_leaves_the_base_alone() {
+    let home = tempfile::tempdir().unwrap();
+    let (base, server) = serve_models_and_replies(&["work-model"], "hello from the profile", 2);
+
+    // url, key (none), model by its number, wire profile, tools. No dashboard question: the
+    // dashboard reads the base config, so a profile has nothing to say about it.
+    let answers = format!("{base}\n\n1\n1\n1\n");
+    let out = run_with_stdin(home.path(), &["--profile", "work", "setup"], &answers);
+    assert!(out.status.success(), "{out:?}");
+
+    let overlay = home.path().join(".eclipse/profiles/work/config.toml");
+    let text = std::fs::read_to_string(&overlay).unwrap();
+    assert!(text.contains(&format!("base_url = \"{base}\"")), "{text}");
+    assert!(text.contains("model = \"work-model\""), "{text}");
+    assert!(
+        text.contains("A profile overlay"),
+        "a profile starts from the overlay starter: {text}"
+    );
+    assert!(
+        !text.contains("# eclipse configuration"),
+        "a profile must not restate the whole config: {text}"
+    );
+    // The base config was never touched: a profile is the exception, not the rule.
+    assert!(!home.path().join(".eclipse/config.toml").exists());
+
+    // ...and the profile it wrote is one the real program can run a prompt with.
+    let run = run_with_stdin(home.path(), &["--profile", "work", "run", "hi"], "");
+    server.join().unwrap();
+    assert!(run.status.success(), "{run:?}");
+    assert!(stdout(&run).contains("hello from the profile"), "{run:?}");
+}
+
+#[test]
 fn setup_keeps_the_token_and_everything_it_was_not_asked_about() {
     let home = tempfile::tempdir().unwrap();
     let (base, server) = serve_models_and_replies(&["small"], "ok", 1);
