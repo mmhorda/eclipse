@@ -78,6 +78,12 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Changed
 
+- **A `[#N]` in a handoff can be read.** The new `session_search` tool follows a ref — the row
+  it names plus a window either side — searches the archive for words with a ref on every match,
+  or reads the newest rows. It defaults to the session the run is already writing to, so a ref
+  needs nothing typed. `allow`: it reads the agent's own archive and writes nothing. The handoff
+  marker now names the parameter the tool actually has (`session=`, not `session_id=`).
+
 - **The dropped middle is compiled, not paraphrased.** Where a shortened request used to say
   "[trimmed N older turns]" — or carry a model-written summary — it now carries a deterministic
   handoff: the original request, the user's constraints quoted verbatim, blocked calls, fixes,

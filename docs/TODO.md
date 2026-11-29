@@ -1732,11 +1732,20 @@ Verified live: a session grown against a llama.cpp-shaped stub to 32 messages wi
 failed `read_file`, `- /etc/eclipse/config.toml — read failed`, and a log of `[#0]…[#31]` rows —
 at 1 168 chars inside a 1 200-char budget, with the protected tail still verbatim.
 
+**The refs are followable.** `session_search` is the third tool that reads something the agent
+was already given: `around_message_id` reads the window a `[#N]` names (the shape the handoff
+tells the model to use), `query` is FTS over the archive with a row ref on every match, and with
+neither it reads the newest rows. `allow`, because reading the session it is already in writes
+nothing and reveals nothing — and `CallScope` gives it the current session, so a ref needs no
+session id typed. The handoff's marker now says `session_search(session='…', around_message_id=N)`,
+matching the parameter the tool actually has; it used to name `session_id`, which was the same
+class of lie as citing a row nobody could read. Verified live: the model called the tool and got
+`[#0] user: read the config and check the port` back into the transcript.
+
 **Still open in 22b:** digest-at-birth (Eclipse builds its own result strings, so the digest
-belongs where the result is produced, not intercepted later), `session::Memory` → `Compaction`
-schema v2 with its migration, and the `session_search` tool so a `[#N]` ref is one call away
-rather than a promise. 22c (the bounded judgement pass) and 22d (the verify/compare harness)
-after that.
+belongs where the result is produced, not intercepted later) and `session::Memory` →
+`Compaction` schema v2 with its migration. 22c (the bounded judgement pass) and 22d (the
+verify/compare harness) after that.
 
 **Decisions this needs from Max before 22c:** whether `context_summarize` is retired or kept a
 release as the A/B reference (recommend: keep, default off), and whether the defaults are the

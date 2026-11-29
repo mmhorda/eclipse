@@ -386,6 +386,18 @@ fn base_registry(
         );
     }
 
+    // `session_search` reads the session archive this run is already writing: a compiled
+    // handoff cites rows as `[#N]`, and a citation nobody can follow is worse than no citation.
+    // Reading is `allow`; it writes nothing and shows the model nothing it was not just given.
+    if let Ok(dir) = cfg.sessions_dir(env) {
+        registry.register(
+            Arc::new(crate::tools_session::SessionSearchTool::new(
+                SessionStore::new(dir),
+            )),
+            crate::config::Policy::Allow,
+        );
+    }
+
     // `cronjob_manage` writes `cron/jobs.toml`, the same file `eclipse cron` reads and the timer
     // executes. Scheduling work is not the agent's own file the way MEMORY.md is: it is the
     // user's time and the user's model budget, spent later without them there to say no. `ask`.

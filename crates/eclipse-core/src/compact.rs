@@ -1953,7 +1953,7 @@ fn render_with(
     let lookup = if session_id.is_empty() {
         "session_search(around_message_id=N)".to_string()
     } else {
-        format!("session_search(session_id='{session_id}', around_message_id=N)")
+        format!("session_search(session='{session_id}', around_message_id=N)")
     };
     out.push(LOG_HEADING.to_string());
     out.push(if tight {

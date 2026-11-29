@@ -440,15 +440,12 @@ fn the_log_marker_names_the_session_and_how_to_read_a_ref() {
     let text = compile(&transcript(), &Options::new("sess-42", 20_000));
     assert!(text.contains(LOG_MARKER), "{text}");
     assert!(
-        text.contains("session_search(session_id='sess-42', around_message_id=N)"),
+        text.contains("session_search(session='sess-42', around_message_id=N)"),
         "{text}"
     );
     // A session id is filtered to something that cannot break the sentence it sits in.
     let weird = compile(&transcript(), &Options::new("a b'c\nd", 20_000));
-    assert!(
-        weird.contains("session_search(session_id='abcd'"),
-        "{weird}"
-    );
+    assert!(weird.contains("session_search(session='abcd'"), "{weird}");
 }
 
 #[test]
