@@ -246,8 +246,18 @@ mod tests {
     }
 
     /// A directory of stand-in tools: `name` runs `body`, and is executable.
+    ///
+    /// Writing a path this process has already executed is `ETXTBSY` — "Text file busy" — so a
+    /// test that wants a tool to behave differently gets its own fixture, not a rewrite. The
+    /// assertion below says so at the point where somebody would try it.
     fn tools(dir: &std::path::Path, name: &str, body: &str) {
         let path = dir.join(name);
+        assert!(
+            !path.exists(),
+            "{} already exists: give the test its own fixture instead of rewriting a script \
+             that may have been executed (ETXTBSY)",
+            path.display()
+        );
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n"))
             .unwrap_or_else(|why| panic!("could not write {}: {why}", path.display()));
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
@@ -307,11 +317,16 @@ mod tests {
     fn a_read_strips_the_newline_the_tool_adds_and_keeps_the_rest() {
         let dir = fixture("read");
         tools(&dir, "wl-paste", "printf 'two\\nlines\\n'");
-        let found = dir.as_os_str();
-        assert_eq!(read(found).unwrap(), "two\nlines");
-        // An empty clipboard is a real answer: pasting nothing is what should happen.
+        assert_eq!(read(dir.as_os_str()).unwrap(), "two\nlines");
+    }
+
+    /// An empty clipboard is a real answer: pasting nothing is what should happen. Its own
+    /// fixture, because rewriting a script this process has just executed is `ETXTBSY`.
+    #[test]
+    fn an_empty_clipboard_is_an_empty_string_not_an_error() {
+        let dir = fixture("read-empty");
         tools(&dir, "wl-paste", "printf ''");
-        assert_eq!(read(found).unwrap(), "");
+        assert_eq!(read(dir.as_os_str()).unwrap(), "");
     }
 
     /// The sequence is the protocol: an introducer, the selection, base64, and a terminator the
