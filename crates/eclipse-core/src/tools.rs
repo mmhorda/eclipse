@@ -10,6 +10,7 @@ use async_trait::async_trait;
 use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -397,6 +398,7 @@ impl ToolRegistry {
                 root: root.clone(),
                 skill_roots,
                 scripts_dir: scripts_dir.clone(),
+                sandbox: crate::sandbox::Sandbox::new(cfg, &root, scripts_dir.as_deref()),
                 timeout: Duration::from_secs(cfg.shell_timeout_secs),
                 allowlist: cfg.shell_allowlist.clone(),
                 max_bytes: cfg.max_output_bytes,
@@ -998,6 +1000,9 @@ pub struct Shell {
     max_bytes: usize,
     /// Time between SIGTERM and SIGKILL when a timed-out command's process group is stopped.
     kill_grace: Duration,
+    /// What the command may reach once it runs: nothing, a private PID namespace, or that plus a
+    /// read-only filesystem. See [`crate::sandbox`].
+    sandbox: crate::sandbox::Sandbox,
 }
 
 pub(crate) const SHELL_KILL_GRACE: Duration = Duration::from_secs(2);
@@ -1193,9 +1198,44 @@ const SHELL_META: &[char] = &[
     ';', '&', '|', '<', '>', '$', '`', '\n', '(', ')', '\\', '"', '\'', '*', '?',
 ];
 
+/// Whether a command text looks like it puts work in the background.
+///
+/// An approximation, and deliberately a cheap one: its only job is to decide whether to print
+/// one sentence about containment. A false positive is a harmless note; a false negative is
+/// silence about a server that is no longer running.
+fn looks_backgrounded(command: &str) -> bool {
+    if ["nohup", "setsid", "disown"]
+        .iter()
+        .any(|word| command.contains(word))
+    {
+        return true;
+    }
+    let bytes = command.as_bytes();
+    for (i, &c) in bytes.iter().enumerate() {
+        if c != b'&' {
+            continue;
+        }
+        let next = bytes.get(i + 1).copied().unwrap_or(b' ');
+        let prev = if i == 0 { b' ' } else { bytes[i - 1] };
+        // `&&` joins, `&>` and `>&` are redirections; neither backgrounds anything.
+        if next == b'&' || prev == b'&' || next == b'>' || prev == b'>' {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
 impl Shell {
-    fn build_command(&self, command: &str) -> Result<tokio::process::Command, ToolError> {
-        let mut c = self.build_program(command)?;
+    fn build_command(
+        &self,
+        command: &str,
+        dir: &Path,
+    ) -> Result<tokio::process::Command, ToolError> {
+        let (program, args) = self.program_argv(command)?;
+        let plan = self.sandbox.plan(&program, &args, dir)?;
+        let mut c = tokio::process::Command::new(plan.program);
+        c.args(plan.args);
         if let Some(dir) = &self.scripts_dir {
             c.env(crate::tools_script::ENV_SCRIPTS_DIR, dir);
             // With an allowlist, a script named after an allowed program would run in its
@@ -1209,11 +1249,10 @@ impl Shell {
         Ok(c)
     }
 
-    fn build_program(&self, command: &str) -> Result<tokio::process::Command, ToolError> {
+    /// The intended command as (program, arguments), before anything is wrapped around it.
+    fn program_argv(&self, command: &str) -> Result<(OsString, Vec<OsString>), ToolError> {
         if self.allowlist.is_empty() {
-            let mut c = tokio::process::Command::new("sh");
-            c.arg("-c").arg(command);
-            return Ok(c);
+            return Ok((OsString::from("sh"), vec!["-c".into(), command.into()]));
         }
         if command.contains(SHELL_META) {
             return Err(ToolError::Failed(
@@ -1229,9 +1268,10 @@ impl Shell {
                 "`{prog}` is not in shell_allowlist"
             )));
         }
-        let mut c = tokio::process::Command::new(prog);
-        c.args(parts);
-        Ok(c)
+        Ok((
+            OsString::from(prog),
+            parts.map(OsString::from).collect::<Vec<_>>(),
+        ))
     }
 
     /// The directory a command runs in: the workspace root by default, or the requested `cwd`
@@ -1282,6 +1322,30 @@ impl Shell {
             self.root.display()
         )))
     }
+
+    /// A run under isolation cannot leave a daemon behind, which is the point — but it also
+    /// means a deliberate `nohup server &` is stopped when the call returns. Saying so beats
+    /// letting someone discover it, so a command that looks like it backgrounds something gets
+    /// one sentence after its output.
+    fn afterwards(&self, command: &str, out: String) -> String {
+        if self.sandbox.degraded() {
+            return format!(
+                "{out}\n\n[shell_isolate = \"process\": bubblewrap (`bwrap`) is not on PATH, so this \
+                 command ran uncontained — with your files, your network, and anything it started \
+                 still running after it returned. Installing bubblewrap contains it.]"
+            );
+        }
+        if !self.sandbox.is_on() || !looks_backgrounded(command) {
+            return out;
+        }
+        format!(
+            "{out}\n\n[shell_isolate = \"{}\": anything this command started in the background \
+             was stopped when it returned, because the run's PID namespace dies with it. Set \
+             [tools] shell_isolate = \"off\" for this profile if a process has to outlive the \
+             call.]",
+            self.sandbox.mode()
+        )
+    }
 }
 
 #[async_trait]
@@ -1324,9 +1388,12 @@ and named in `ECLIPSE_SCRIPTS_DIR`, so a script there runs as a bare command."
             Some(_) => return Err(ToolError::InvalidArgs("`cwd` must be a string".into())),
         };
         let dir = self.working_dir(cwd)?;
-        let mut cmd = self.build_command(command)?;
+        let mut cmd = self.build_command(command, &dir)?;
+        // The outer process needs a directory too: bubblewrap inherits it and then lands in the
+        // one it was told to `--chdir` to.
         cmd.current_dir(&dir);
-        run_to_completion(cmd, self.timeout, self.max_bytes, self.kill_grace).await
+        let out = run_to_completion(cmd, self.timeout, self.max_bytes, self.kill_grace).await?;
+        Ok(self.afterwards(command, out))
     }
 }
 
@@ -1628,6 +1695,7 @@ impl Tool for Fetch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::ShellIsolate;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     struct Echo;
@@ -2184,6 +2252,7 @@ mod tests {
                 allowlist: Vec::new(),
                 max_bytes: 4096,
                 kill_grace: grace,
+                sandbox: crate::sandbox::Sandbox::off(),
             }),
             Policy::Allow,
         );
@@ -2258,6 +2327,7 @@ mod tests {
                 allowlist: Vec::new(),
                 max_bytes: 4096,
                 kill_grace: Duration::from_secs(2),
+                sandbox: crate::sandbox::Sandbox::off(),
             }),
             Policy::Allow,
         );
@@ -2847,6 +2917,118 @@ mod tests {
             out.output
         );
         assert!(!out.output.contains("note:"));
+    }
+
+    /// Whether bubblewrap is on this box. The tests below are the *behaviour* of isolation, so
+    /// they mean nothing without the mechanism; a box without it skips them and the argv tests in
+    /// `sandbox` still cover the shape.
+    #[cfg(unix)]
+    fn bwrap_present() -> bool {
+        std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+            .any(|d| d.join("bwrap").is_file())
+    }
+
+    /// A process whose command line contains `marker`, by way of `pgrep -f`.
+    #[cfg(unix)]
+    fn any_process(marker: &str) -> bool {
+        std::process::Command::new("pgrep")
+            .arg("-f")
+            .arg(marker)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn isolation_stops_a_daemon_that_leaves_the_process_group() {
+        if !bwrap_present() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let r = builtin(dir.path(), |c| c.shell_isolate = ShellIsolate::Process);
+        let marker = "sleep 297.41";
+        let started =
+            json!({ "command": format!("setsid {marker} >/dev/null 2>&1 & echo ok") }).to_string();
+        let out = r.dispatch("shell", &started, &DenyAll).await;
+        assert!(!out.is_error, "{}", out.output);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!any_process(marker), "a daemon outlived the run");
+        // The run says so, rather than letting someone wonder where their server went.
+        assert!(out.output.contains("shell_isolate"), "{}", out.output);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fs_mode_writes_inside_the_workspace_and_nowhere_else() {
+        if !bwrap_present() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let r = builtin(dir.path(), |c| {
+            c.shell_isolate = ShellIsolate::Fs;
+            // This test is about mounts, not about the default hide list, which may well cover
+            // the directory `tempfile` chose.
+            c.shell_isolate_hide = Vec::new();
+        });
+        let command = "touch made-here && echo inside=$(test -f made-here && echo ok) \
+                       etc=$(test -w /etc && echo writable || echo read-only) \
+                       tmp=$(touch /tmp/x && echo writable || echo read-only)";
+        let args = json!({ "command": command }).to_string();
+        let out = r.dispatch("shell", &args, &DenyAll).await;
+        assert!(!out.is_error, "{}", out.output);
+        assert!(
+            dir.path().join("made-here").exists(),
+            "workspace write was lost"
+        );
+        assert!(out.output.contains("inside=ok"), "{}", out.output);
+        assert!(out.output.contains("etc=read-only"), "{}", out.output);
+        assert!(out.output.contains("tmp=writable"), "{}", out.output);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fs_mode_hides_a_path_even_inside_the_workspace() {
+        if !bwrap_present() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("secret")).unwrap();
+        std::fs::write(dir.path().join("secret/key"), "TOPSECRET").unwrap();
+        let secret = dir.path().join("secret");
+        let r = builtin(dir.path(), move |c| {
+            c.shell_isolate = ShellIsolate::Fs;
+            c.shell_isolate_hide = vec![secret];
+        });
+        let args = json!({ "command": "ls -A secret | wc -l" }).to_string();
+        let out = r.dispatch("shell", &args, &DenyAll).await;
+        assert!(!out.is_error, "{}", out.output);
+        // `ls -A` of an emptied directory prints nothing, so the count is a bare `0`.
+        assert!(out.output.contains("\n0\n"), "{}", out.output);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_hide_that_would_erase_the_workspace_is_skipped_and_said_so() {
+        if !bwrap_present() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        // A workspace living inside something a profile hid: emptying the parent would delete
+        // the run's own directory, so the hide is dropped — and named, rather than believed.
+        let parent = dir.path().parent().unwrap().to_path_buf();
+        let r = builtin(dir.path(), move |c| {
+            c.shell_isolate = ShellIsolate::Fs;
+            c.shell_isolate_hide = vec![parent];
+        });
+        let args = json!({ "command": "touch kept && ls -A | wc -l" }).to_string();
+        let out = r.dispatch("shell", &args, &DenyAll).await;
+        assert!(!out.is_error, "{}", out.output);
+        assert!(
+            dir.path().join("kept").exists(),
+            "the workspace was erased: {}",
+            out.output
+        );
     }
 
     #[test]

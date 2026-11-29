@@ -24,6 +24,7 @@ pub mod provider;
 pub mod redact;
 pub mod router;
 pub mod runtime;
+pub mod sandbox;
 pub mod session;
 pub mod skills;
 pub mod stream;
