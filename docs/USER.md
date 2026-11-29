@@ -2383,6 +2383,40 @@ redirects to `/`; a wrong token returns the form with HTTP 401. `POST /logout` c
   long random token and loopback-only binding.
 - This is the **only** authentication: one shared token, no users, no roles.
 
+### Every request is checked for where it came from
+
+Two headers decide whether a request is served, and the check runs before the login form, the
+API and the event stream alike:
+
+- **`Host`** must be `127.0.0.1`, `::1` or `localhost` (a trailing dot is the same name), with or
+  without a port. This is what stops DNS rebinding: a page on `evil.example.com` that resolves to
+  127.0.0.1 still sends *its own* name in `Host`.
+- **`Origin`**, when the browser sends one (every form post and every fetch does), must be this
+  dashboard's own address — same host **and** same port. Another local app on a different port is
+  refused, because it could otherwise post to your dashboard with your browser's cookie.
+
+A refusal is `403` with a sentence naming what arrived and what was expected, so the answer is on
+the screen rather than in a guess:
+
+```
+forbidden: Host "192.168.3.100:8787" is not 127.0.0.1, ::1 or localhost. Open the dashboard on
+this machine's own address, http://127.0.0.1:<port>; from another machine use an SSH tunnel, which
+keeps the header local. A reverse proxy or a LAN name in front of the dashboard is refused by
+design, because the token is the only thing guarding it
+```
+
+**Reaching it from another machine** is an SSH tunnel, not a proxy — the tunnel forwards the port
+and leaves the header alone:
+
+```sh
+ssh -N -L 8787:127.0.0.1:8787 you@that-machine    # then open http://127.0.0.1:8787 here
+```
+
+Putting a reverse proxy in front (Traefik, nginx) rewrites or forwards a different `Host` and is
+refused by design: it would turn a single-token loopback dashboard into a network service, which
+is a decision about TLS, users and rate limiting that has not been made (see the honest list at
+the top of this file).
+
 ### Using it
 
 - The page lists your sessions, lets you open one, and starts new chats. It shows plain
