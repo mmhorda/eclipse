@@ -207,48 +207,79 @@ pub(crate) fn base64(bytes: &[u8]) -> String {
     out
 }
 
+/// A fixture directory for tests in this module and its siblings. Test-only: the program never
+/// writes a shell script.
+#[cfg(test)]
+pub(crate) fn tests_fixture(tag: &str) -> std::path::PathBuf {
+    static TREE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    let root = TREE.get_or_init(|| {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fixtures");
+        // Emptied once, before anything is created: `OnceLock` makes the first caller a barrier for
+        // every later one, so no fixture predates the wipe and none outlives the run.
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root)
+            .unwrap_or_else(|why| panic!("could not create {}: {why}", root.display()));
+        root
+    });
+    let dir = root.join(tag);
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)
+        .unwrap_or_else(|why| panic!("could not create {}: {why}", dir.display()));
+    dir
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
+    /// A scratch directory inside the build tree, not in `/tmp`.
+    ///
+    /// A stand-in tool is a shell script, so it has to be written *and executed*, and `/tmp` is
+    /// not guaranteed to allow either wherever this suite runs: one CI run failed the four
+    /// fixture tests with `PermissionDenied` on the write, on the same commit that passed on a
+    /// different runner. The build tree is where the compiler already writes and executes, so a
+    /// fixture there inherits an environment known to work. It is also left behind on a panic,
+    /// which is where somebody needs to look.
+    fn fixture(tag: &str) -> std::path::PathBuf {
+        super::tests_fixture(tag)
+    }
+
     /// A directory of stand-in tools: `name` runs `body`, and is executable.
     fn tools(dir: &std::path::Path, name: &str, body: &str) {
         let path = dir.join(name);
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    fn empty_dir() -> tempfile::TempDir {
-        tempfile::tempdir().unwrap()
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n"))
+            .unwrap_or_else(|why| panic!("could not write {}: {why}", path.display()));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .unwrap_or_else(|why| panic!("could not chmod {}: {why}", path.display()));
     }
 
     #[test]
     fn a_copy_goes_through_the_tool_that_exists() {
-        let dir = empty_dir();
+        let dir = fixture("copy");
         // The stand-in records both the argument it was given and what came on stdin, which is
         // the whole contract: `-selection clipboard`, then the text.
         tools(
-            dir.path(),
+            &dir,
             "xclip",
             "printf '%s\\n' \"$*\" > \"$0.args\"; cat >> \"$0.args\"",
         );
-        let found = dir.path().as_os_str();
+        let found = dir.as_os_str();
         assert_eq!(
             write("héllo", found).unwrap(),
             Method::Tool("xclip"),
             "xclip is the only tool here, so it is the one that runs"
         );
-        let recorded = std::fs::read_to_string(dir.path().join("xclip.args")).unwrap();
+        let recorded = std::fs::read_to_string(dir.join("xclip.args")).unwrap();
         assert_eq!(recorded, "-selection clipboard\nhéllo");
     }
 
     #[test]
     fn wayland_is_preferred_over_x11_when_both_are_installed() {
-        let dir = empty_dir();
-        tools(dir.path(), "wl-copy", "cat > /dev/null");
-        tools(dir.path(), "xclip", "exit 1");
-        let found = dir.path().as_os_str();
+        let dir = fixture("wayland");
+        tools(&dir, "wl-copy", "cat > /dev/null");
+        tools(&dir, "xclip", "exit 1");
+        let found = dir.as_os_str();
         assert_eq!(write("x", found).unwrap(), Method::Tool("wl-clipboard"));
     }
 
@@ -256,17 +287,17 @@ mod tests {
     fn a_tool_that_fails_hands_over_to_the_next_one() {
         // An `xclip` on a Wayland session: installed, and useless. The next tool gets its chance
         // rather than the copy reporting a failure that a different tool would not have had.
-        let dir = empty_dir();
-        tools(dir.path(), "wl-copy", "cat > /dev/null; exit 3");
-        tools(dir.path(), "xsel", "cat > /dev/null");
-        let found = dir.path().as_os_str();
+        let dir = fixture("handover");
+        tools(&dir, "wl-copy", "cat > /dev/null; exit 3");
+        tools(&dir, "xsel", "cat > /dev/null");
+        let found = dir.as_os_str();
         assert_eq!(write("x", found).unwrap(), Method::Tool("xsel"));
     }
 
     #[test]
     fn no_tool_at_all_is_an_error_the_caller_can_fall_back_from() {
-        let dir = empty_dir();
-        let found = dir.path().as_os_str();
+        let dir = fixture("nothing");
+        let found = dir.as_os_str();
         let why = write("x", found).unwrap_err();
         assert!(why.contains("no clipboard tool"), "{why}");
         assert!(read(found).unwrap_err().contains("no clipboard tool"));
@@ -274,12 +305,12 @@ mod tests {
 
     #[test]
     fn a_read_strips_the_newline_the_tool_adds_and_keeps_the_rest() {
-        let dir = empty_dir();
-        tools(dir.path(), "wl-paste", "printf 'two\\nlines\\n'");
-        let found = dir.path().as_os_str();
+        let dir = fixture("read");
+        tools(&dir, "wl-paste", "printf 'two\\nlines\\n'");
+        let found = dir.as_os_str();
         assert_eq!(read(found).unwrap(), "two\nlines");
         // An empty clipboard is a real answer: pasting nothing is what should happen.
-        tools(dir.path(), "wl-paste", "printf ''");
+        tools(&dir, "wl-paste", "printf ''");
         assert_eq!(read(found).unwrap(), "");
     }
 
