@@ -1156,7 +1156,7 @@ directory outside the workspace `write_file` may write.
 
 | table | holds |
 |---|---|
-| `sessions(id PK, created_ms, updated_ms, title, preview, messages, origin)` | one row per session: everything a listing needs, without touching a transcript |
+| `sessions(id PK, created_ms, updated_ms, title, preview, messages, origin, pinned)` | one row per session: everything a listing needs, without touching a transcript |
 | `messages(session_id, seq, at_ms, role, body, PK(session_id, seq))` | the transcript, one row per message, `body` the message JSON verbatim |
 | `memory(session_id PK, body)` | the compiled handoff (schema v3), one per session, cascaded with it |
 | `messages_fts(session_id, seq, content)` | a plain FTS5 table for search; message rows stay the source of truth |
@@ -1210,7 +1210,21 @@ directory outside the workspace `write_file` may write.
   `covered_turns ≥ 1`, `covered_messages ≥ covered_turns`. `usable_memory` treats any
   invalid or corrupt row as absent; `save_memory` requires the session to exist.
 - **Listing**: label = title, else the first user message (one line, 60 characters), else
-  the id.
+  the id. `list()` orders `pinned DESC, updated_ms DESC, id DESC`, and every surface lists
+  through it (`sessions list`, the `/resume` picker, the dashboard), so the pin is one ordering
+  rule in one place rather than three.
+- **`pinned` is a column, not a title prefix or a sidecar**: it survives a rename, a title that
+  is never set, and a delete of every other file. It is `INTEGER NOT NULL DEFAULT 0`, and
+  `Db::open` adds it with a `PRAGMA table_info`-guarded `ALTER TABLE` — `CREATE TABLE IF NOT
+  EXISTS` says nothing about a table that already exists, so a database from before this
+  column would otherwise keep opening and fail later with "no such column". The same step is
+  where any future column goes.
+- **A pin outranks a retention policy, and the policy still counts it.** `prune_candidates`
+  returns a `PrunePlan` — the ids it would delete plus `pinned_kept`, how many matched and were
+  spared — so both `prune` and `auto_prune` say what they left alone instead of it looking like
+  the limits did nothing. A pinned session holds its place in the ageing ranking rather than
+  being removed from it, which is exactly what `auto_prune`'s `protect` has always done for the
+  session a run is about to resume.
 - **Lock file**: `<id>.lock` is created (with its pid) when a run takes it. The lock is
   advisory `flock` state, released by the kernel on drop or process death; the file goes
   when the session is deleted.
@@ -1995,7 +2009,10 @@ config does not stop startup: the agent is absent, `/healthz` reports
 | `POST /login` | – | Form field `token`, trimmed, constant-time compare; 303 to `/` + cookie, or 401 + form |
 | `POST /logout` | – | Revokes the login, `Max-Age=0`, 303 |
 | `GET /healthz` | **none** | `{"status","version","configured"}` |
-| `GET /api/sessions` | login | `[{id, messages, updated_ms, preview, title}]` |
+| `GET /api/sessions` | login | `[{id, messages, updated_ms, preview, title, pinned, subagent}]`, pinned first |
+| `POST /api/sessions/:id/rename` | login + CSRF | `{"title": "…"}` → the store's `rename`; 400 on the store's own refusal (empty, over 200 chars, control characters), 404 unknown id |
+| `POST /api/sessions/:id/pin` | login + CSRF | `{"pinned": bool}` → `set_pinned`; 404 unknown id |
+| `POST /api/sessions/:id/delete` | login + CSRF | `delete` — transcript, title, memory and lock file; 404 unknown id |
 | `GET /api/search?q=…&limit=…` | login | `[{session_id, seq, at_ms, role, snippet, title, updated_ms}]` — `SessionStore::search` per *message*, titles joined from one `list()`; empty or absent `q` is `[]`; `limit` defaults 20 and clamps at 100 |
 | `GET /api/sessions/:id` | login | Message array; 400 invalid id, 404 missing |
 | `GET /api/models` | login | `{model, configured, models: [name]}` — the list comes from the provider's `GET <base_url>/models` (a name the server does not serve cannot be asked for); `model` is what the next turn would use, `configured` what the file names; an unreachable endpoint is **502** with the reason, an endpoint listing nothing is a 200 with `[]` |

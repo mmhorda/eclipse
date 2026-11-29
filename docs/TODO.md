@@ -6,21 +6,22 @@ milestone below carries the design decisions already made so they are not re-lit
 
 - **Name:** Eclipse (repo, binaries, config/state directories, `ECLIPSE_*` env vars).
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
-- **Status:** 0.4.1, alpha, **public**. M1–M22 are done: the core loop, the CLI, the full-screen
+- **Status:** 0.4.1, alpha, **public**. M1–M23 are done: the core loop, the CLI, the full-screen
   TUI, the loopback dashboard, sessions in SQLite with search, streaming, cancellation,
   approvals (in and out of process), plugins (command and MCP), profiles, skills, scripts,
   `execute_code`, deferred tools, compaction, provider routes and fallback, structured output,
   scheduled prompts and upgrades on both channels (a checkout, or a release tarball). **1 102
-  tests**, `fmt` + `clippy -D warnings` clean, CI green on every push. **No open issue:** M8 was
-  the last one and closed with 0.4.1.
+  tests** at 0.4.1, `fmt` + `clippy -D warnings` clean, CI green on every push. **No open
+  issue:** M8 was the last one and closed with 0.4.1.
 - **Repo:** https://github.com/mmhorda/eclipse (Apache-2.0), **public since 2026-11-28**, with
   `v0.1.0`, `v0.2.0`, `v0.3.0`, `v0.3.1`, `v0.4.0` and `v0.4.1` tagged and released as x86_64
   Linux tarballs with `SHA256SUMS`. The repository is the only remote copy, so a push is the
   backup. The update notice works because the URL answers without a token.
 - **Since 0.3.0:** the dashboard takes a CSRF token for writes and no longer locks out a
   browser reporting `Origin: null` (0.3.1); `shell` runs commands in a namespace through
-  bubblewrap — `process` by default, `fs` for a read-only machine (0.4.0–0.4.1). **Next:**
-  M23 sessions, M24 settings and `eclipse doctor`, M25 the gateway, then the auxiliaries.
+  bubblewrap — `process` by default, `fs` for a read-only machine (0.4.0–0.4.1). **Since 0.4.1
+  and unreleased:** M23 — sessions pinned, renamed and deleted from the dashboard. **Next:**
+  M24 settings and `eclipse doctor`, M25 the gateway, then the auxiliaries.
 - **Read next:** [docs/USER.md](USER.md) for how it behaves today,
   [docs/TECHNICAL.md](TECHNICAL.md) for how it is built, [docs/RIG-STUDY.md](RIG-STUDY.md)
   for the gap analysis against rig.rs that M9–M15 come from.
@@ -95,16 +96,15 @@ stance entries are decisions 15–18 below; 0.4.0 added the shell isolation it c
 gap, so nothing in M8 is open. The follow-up tail closed with it: **M5.4's leftovers**, **M15's
 `cron --schema`**, **M7's `--no-mcp` and `[plugins] mcp_timeout_secs`**, and **M5.5**.
 
-**The next three are new, and none of them is started.** M23, M24 and M25 below — sessions you
-can manage from the web, settings you can change without editing TOML, and the gateway that keeps
-the whole thing running. The *Later* list keeps the auxiliaries (search, sight, hands) and the
+**The next two are new, and neither is started.** M24 and M25 below — settings you can change
+without editing TOML, and the gateway that keeps the whole thing running. **M23 is done**
+(`## M23 state`). The *Later* list keeps the auxiliaries (search, sight, hands) and the
 session-recall and self-knowledge requests; none of those has a design yet.
 
 **Still to build** — the whole of it, in the order above:
 
 | # | Milestone | Why it is there | Size |
 |---|---|---|---|
-| **M23** | Sessions you can manage: delete, rename, pin, copy the id in the web | the CLI can tidy sessions; the dashboard — where they are actually read — cannot | S–M |
 | **M24** | Settings in the TUI and the web, and `eclipse doctor` | every setting is still a file edit, and a typo is found by a command nobody runs | L |
 | **M25** | The gateway: one process, one unit, the API and the web on one pid | cron, the dashboard and the upgrade check are three things a person must remember to start | L |
 | — | The auxiliaries — search, sight, hands — behind a setup wizard | after installing, three senses are missing; each is a client for something already running locally | L |
@@ -112,18 +112,19 @@ session-recall and self-knowledge requests; none of those has a design yet.
 M1 → M2 → M4 is the spine: config decides where the files live, M2 defines what goes into
 the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved.
 
-## Now — M23, M24 and M25, in that order
+## Now — M24 and M25, in that order
 
-**State:** every milestone through M22 is done and released (0.4.1). The three below are the
-plan, agreed with Max on 2026-11-29, in the order he set: the two small user-facing ones first,
-the gateway after — it is the one that wants the other two already there, since a service that
-stays up is only worth having once there is something to configure and clean up.
+**State:** every milestone through **M23** is done. M23 landed after 0.4.1 and is unreleased; the
+plan for the three was agreed with Max on 2026-11-29, in the order he set: the two small
+user-facing ones first, the gateway after — it is the one that wants the other two already there,
+since a service that stays up is only worth having once there is something to configure and clean
+up.
 
 **State:** every milestone the tables below name is **done** — M1, M2, M3, M3b, M4, M5, M5.4, M5.5,
-M5.6, M6, M7, M8, M9, M9b, M10, M11, M12, M13, M14, M15, M16, M17, M18, M19, M20, M21, M22. `.env`, precedence
+M5.6, M6, M7, M8, M9, M9b, M10, M11, M12, M13, M14, M15, M16, M17, M18, M19, M20, M21, M22, M23. `.env`, precedence
 and redaction, `[cli]`, `[web]`, the hook surface, the context files, skills, MCP, durable
 approvals, structured output and compaction are all in, and every one of them drives something
-real; 1 102 tests, `fmt` + `clippy -D warnings` clean, CI green on every push. M1's `[user]` section
+real; 1 110 tests, `fmt` + `clippy -D warnings` clean, CI green on every push. M1's `[user]` section
 landed with M2, which is what it was waiting for.
 
 **What "done" does not mean.** It means the milestone's own acceptance criteria are met and pinned
@@ -150,8 +151,9 @@ Next, in this order:
    **M15 — structured output** with it (`## M15 state`). Nothing in the loop-maturity table is
    open. ~~**M7** (MCP plugin kind)~~ and ~~**M8** (hardening leftovers)~~ are **done** as well;
    the **M5.4 leftovers** are closed too, as is `cron --schema`.
-5. **M23 — sessions you can manage.** Delete and rename already exist in the CLI; the web has
-   neither, and nothing pins anything. Small, and it removes a reason to open a terminal.
+5. ~~**M23 — sessions you can manage.**~~ — **done** (`## M23 state`). Pinned is a column, all
+   three write actions are in the dashboard behind the CSRF token, and every surface lists
+   through the one ordering rule.
 6. **M24 — settings in both surfaces, and `eclipse doctor`.** `config` can write a starter file,
    show the result and check it; it cannot change one key. A settings pane in the TUI, a page in
    the web, one `config set` behind both, and a doctor that finds and fixes what is broken —
@@ -2383,6 +2385,52 @@ What it needs:
 `/resume`; a pinned one is first in all three surfaces and untouched by a `prune` that would
 otherwise take it; delete removes all three records; and every one of those writes is refused
 without the CSRF token, pinned by a test. Size **S–M**.
+
+### M23 state — what landed
+
+**Done.** Pinning exists in one column and one ordering rule; the three writes are in the
+dashboard on the guard that already protects `/api/model`, and each calls the store function the
+terminal calls.
+
+- **`pinned` is a column on `sessions`** (`INTEGER NOT NULL DEFAULT 0`), not a title prefix and not
+  a sidecar. `SessionInfo.pinned`, `SessionStore::set_pinned(id, bool)`. `list()` orders
+  `pinned DESC, updated_ms DESC, id DESC` — and because `sessions list`, the `/resume` picker and
+  the dashboard all list through `list()`, that is one rule in one place. `-c` sorts by
+  `updated_ms` on purpose: "the most recently used", not "the top of the row".
+- **The migration.** `Db::open` adds the column with a `PRAGMA table_info`-guarded `ALTER TABLE`.
+  `CREATE TABLE IF NOT EXISTS` says nothing about a table that already exists, so a database from
+  0.4.1 would have kept opening and failed later with "no such column" on somebody's real state
+  directory. `a_database_from_before_pinning_gains_the_column_in_place` writes the release schema
+  by hand and then pins the row it finds.
+- **A pin outranks retention, and a prune says so.** `prune_candidates` returns a `PrunePlan`
+  (`candidates`, `pinned_kept`); `AutoPrune::Pruned` carries `pinned_kept` too. `sessions prune`
+  prints `N pinned session(s) were out of reach`, auto-prune appends `; N pinned kept`. The pin
+  sits *inside* the ageing ranking rather than being lifted out of it, which is what `-s` and
+  `auto_prune`'s `protect` have always done: `keep-count 1` with two sessions keeps one session,
+  and if that one is pinned the prune removes nothing rather than removing two.
+- **CLI:** `sessions pin <id>` / `sessions unpin <id>`, and `sessions list` marks a pinned row
+  `★`. **TUI:** the `/resume` detail line says `pinned` after the message count, so an old
+  session above a newer one is explained rather than looking like a bug.
+- **Web:** `POST /api/sessions/:id/rename|pin|delete`, each 404 on an unknown id and 400 with the
+  store's own wording for a title it refuses. The page shows the actions on hover (pin/unpin,
+  rename, copy id, delete), the row carries `★`, and the list is rebuilt from `GET /api/sessions`
+  after every write and at the end of every run — built with `createElement`/`textContent`, so a
+  title a person typed is never markup. `rename` uses the browser's own prompt; `delete` asks
+  first; `copy id` uses the clipboard and needs no token because it changes nothing.
+- **Tests:** the store (`a_pinned_session_sorts_first_and_is_never_a_prune_candidate`, the
+  migration test), the CLI end to end (`sessions_pin_puts_a_session_first_and_out_of_a_prune_s_reach`
+  — pin, prune, unpin, prune), and the dashboard (`a_rename_in_the_dashboard_is_the_rename_the_terminal_reads`,
+  `a_pin_in_the_dashboard_puts_a_session_first_and_keeps_a_prune_off_it`,
+  `deleting_from_the_dashboard_takes_the_transcript_title_and_memory`,
+  `every_session_write_is_refused_without_the_csrf_token`,
+  `a_session_write_names_an_unknown_session_rather_than_creating_one`).
+
+**Deliberately not done.** No export from the web (a binary download is a different job), no
+multi-select or bulk delete, no tags or folders, no "archived" flag — pin is the whole ordering
+story. `rename` and `delete` are not keyboard shortcuts; they are buttons on a row that already
+does one thing on click. There is no undo: delete is the whole session, because a soft delete is a
+query every later reader has to remember to exclude. A web title is not marked as web-written, and
+nothing records which surface last touched a session.
 
 ## M24 — Settings in both surfaces, and `eclipse doctor`
 

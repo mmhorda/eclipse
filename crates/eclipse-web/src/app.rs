@@ -362,6 +362,9 @@ pub fn router(state: Shared) -> Router {
         .route("/healthz", get(health))
         .route("/api/sessions", get(list_sessions))
         .route("/api/sessions/:id", get(get_session))
+        .route("/api/sessions/:id/rename", post(rename_session))
+        .route("/api/sessions/:id/pin", post(pin_session))
+        .route("/api/sessions/:id/delete", post(delete_session))
         .route("/api/search", get(search_sessions))
         .route("/api/models", get(list_models))
         .route("/api/model", post(choose_model))
@@ -703,8 +706,9 @@ async fn index(State(st): State<Shared>, headers: HeaderMap) -> Html<String> {
         .into_iter()
         .map(|s| {
             format!(
-                "<li data-id=\"{}\">{}</li>",
+                "<li data-id=\"{}\"><div class=\"name\">{}{}</div></li>",
                 escape_html(&s.id),
+                if s.pinned { "\u{2605} " } else { "" },
                 escape_html(&s.tagged_label())
             )
         })
@@ -736,7 +740,7 @@ async fn list_sessions(State(st): State<Shared>) -> Response {
                 .map(|s| {
                     json!({
                         "id": s.id, "messages": s.messages, "updated_ms": s.updated_ms,
-                        "preview": s.preview, "title": s.title,
+                        "preview": s.preview, "title": s.title, "pinned": s.pinned,
                         "subagent": s.subagent().map(|o| json!({"parent": o.parent, "route": o.route})),
                     })
                 })
@@ -907,6 +911,72 @@ async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Respon
 }
 
 type ApiError = (StatusCode, Json<serde_json::Value>);
+
+/// The three writes the dashboard makes on a session, all through the store method the CLI
+/// calls: a rename here is the rename `eclipse sessions rename` performs, and there is no
+/// second code path that could drift from it. A pinned one sorts first in every listing and no
+/// prune deletes it. Nothing here touches the transcript except `delete`, which is the whole
+/// session — transcript, title and memory — because a soft delete is a query that every later
+/// reader has to remember to exclude.
+fn session_id_ok(id: &str, st: &AppState) -> Option<ApiError> {
+    if eclipse_core::session::validate_id(id).is_err() {
+        return Some(error(StatusCode::BAD_REQUEST, "invalid session id"));
+    }
+    if !st.store.exists(id) {
+        return Some(error(StatusCode::NOT_FOUND, "no such session"));
+    }
+    None
+}
+
+#[derive(Deserialize)]
+struct RenameBody {
+    title: String,
+}
+
+async fn rename_session(
+    State(st): State<Shared>,
+    Path(id): Path<String>,
+    Json(body): Json<RenameBody>,
+) -> Response {
+    if let Some(refusal) = session_id_ok(&id, &st) {
+        return refusal.into_response();
+    }
+    match st.store.rename(&id, &body.title) {
+        Ok(()) => Json(json!({ "id": id, "title": body.title.trim() })).into_response(),
+        // An empty title, one that is too long or one with control characters is the store's
+        // rule, so it is reported in the store's words rather than restated here.
+        Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct PinBody {
+    pinned: bool,
+}
+
+async fn pin_session(
+    State(st): State<Shared>,
+    Path(id): Path<String>,
+    Json(body): Json<PinBody>,
+) -> Response {
+    if let Some(refusal) = session_id_ok(&id, &st) {
+        return refusal.into_response();
+    }
+    match st.store.set_pinned(&id, body.pinned) {
+        Ok(()) => Json(json!({ "id": id, "pinned": body.pinned })).into_response(),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn delete_session(State(st): State<Shared>, Path(id): Path<String>) -> Response {
+    if let Some(refusal) = session_id_ok(&id, &st) {
+        return refusal.into_response();
+    }
+    match st.store.delete(&id) {
+        Ok(()) => Json(json!({ "id": id, "deleted": true })).into_response(),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
 
 fn error(status: StatusCode, msg: impl Into<String>) -> ApiError {
     (status, Json(json!({"error": msg.into()})))
@@ -1632,11 +1702,11 @@ mod tests {
             "the meta tag the script reads"
         );
         // Every POST in the page goes through the helper that adds the header: model, approval,
-        // chat, cancel and sign-out.
+        // chat, cancel, sign-out, and the session writes (rename, pin, delete).
         assert_eq!(
             page.matches("await post(").count(),
-            5,
-            "model, approval, chat, cancel and logout"
+            6,
+            "model, approval, chat, cancel, logout and the session writes"
         );
         assert!(page.contains("'X-Eclipse-CSRF': CSRF"), "{page:.0}");
         assert!(page.contains("id=\"logout\""), "sign-out is a fetch too");
@@ -2035,7 +2105,11 @@ mod tests {
         )
         .await;
         assert!(html.contains("test-&lt;model&gt;"));
-        assert!(html.contains("data-id=\"s1\">&lt;b&gt;hi&lt;/b&gt;"));
+        assert!(html.contains("data-id=\"s1\""));
+        assert!(
+            html.contains("class=\"name\">&lt;b&gt;hi&lt;/b&gt;"),
+            "the label is escaped text, not markup"
+        );
         assert!(!html.contains("{{"));
     }
 
@@ -2642,7 +2716,7 @@ mod tests {
         )
         .await;
         assert!(
-            html.contains("data-id=\"s1\">Trip &lt;plan&gt;</li>"),
+            html.contains("data-id=\"s1\"") && html.contains("class=\"name\">Trip &lt;plan&gt;"),
             "{html}"
         );
         let r = app
@@ -3085,5 +3159,183 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// A write on a session, as the page sends it: the session cookie, the CSRF token, and an
+    /// `Origin: null` that only the token can rescue (a request with no origin at all is
+    /// treated as same-origin, so it proves nothing about the guard).
+    fn write_session(
+        id: &str,
+        act: &str,
+        csrf: Option<&str>,
+        body: Option<serde_json::Value>,
+    ) -> HttpRequest<Body> {
+        let mut b = HttpRequest::post(format!("/api/sessions/{id}/{act}"))
+            .header("host", "127.0.0.1:8787")
+            .header("origin", "null")
+            .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"));
+        if let Some(token) = csrf {
+            b = b.header(CSRF_HEADER, token);
+        }
+        match body {
+            Some(v) => b
+                .header("content-type", "application/json")
+                .body(Body::from(v.to_string()))
+                .unwrap(),
+            None => b.body(Body::empty()).unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rename_in_the_dashboard_is_the_rename_the_terminal_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent.as_ref().unwrap().store().clone();
+        let id = store.new_id();
+        store.append(&id, &Message::user("the question")).unwrap();
+        let app = router(st);
+
+        let r = app
+            .clone()
+            .oneshot(write_session(
+                &id,
+                "rename",
+                Some(TEST_CSRF),
+                Some(json!({"title": "named in the browser"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{}", body_text(r).await);
+
+        // One store function behind both surfaces: what the terminal would print is there.
+        assert_eq!(
+            store.title(&id).unwrap().as_deref(),
+            Some("named in the browser")
+        );
+        let listed = body_text(
+            app.oneshot(get_req("/api/sessions", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(listed.contains("named in the browser"), "{listed}");
+        assert!(listed.contains(&format!("\"id\":\"{id}\"")), "{listed}");
+    }
+
+    #[tokio::test]
+    async fn a_pin_in_the_dashboard_puts_a_session_first_and_keeps_a_prune_off_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent.as_ref().unwrap().store().clone();
+        let older = store.new_id();
+        store
+            .append(&older, &Message::user("the older one"))
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let newer = store.new_id();
+        store
+            .append(&newer, &Message::user("the newer one"))
+            .unwrap();
+        let app = router(st);
+
+        let r = app
+            .clone()
+            .oneshot(write_session(
+                &older,
+                "pin",
+                Some(TEST_CSRF),
+                Some(json!({"pinned": true})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{}", body_text(r).await);
+
+        let listed = body_text(
+            app.oneshot(get_req("/api/sessions", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&listed).unwrap();
+        assert_eq!(rows[0]["id"], json!(older), "pinned first: {listed}");
+        assert_eq!(rows[0]["pinned"], json!(true));
+        assert_eq!(rows[1]["id"], json!(newer));
+
+        // `keep only the newest one` would take the pinned one on age alone; the pin wins.
+        let now = eclipse_core::session::now_ms();
+        let plan = store.prune_candidates(0, 1, now).unwrap();
+        assert!(!plan.candidates.contains(&older), "{:?}", plan.candidates);
+        assert_eq!(plan.pinned_kept, 1);
+    }
+
+    #[tokio::test]
+    async fn deleting_from_the_dashboard_takes_the_transcript_title_and_memory() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent.as_ref().unwrap().store().clone();
+        let id = store.new_id();
+        store.append(&id, &Message::user("doomed")).unwrap();
+        store.rename(&id, "a name").unwrap();
+        let app = router(st);
+
+        let r = app
+            .clone()
+            .oneshot(write_session(&id, "delete", Some(TEST_CSRF), None))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{}", body_text(r).await);
+        assert!(!store.exists(&id), "the whole session, not just the row");
+        assert!(store.load(&id).is_err(), "the transcript went with it");
+
+        let r = app
+            .oneshot(get_req(&format!("/api/sessions/{id}"), "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn every_session_write_is_refused_without_the_csrf_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent.as_ref().unwrap().store().clone();
+        let id = store.new_id();
+        store.append(&id, &Message::user("untouched")).unwrap();
+        let app = router(st);
+
+        for (act, body) in [
+            ("rename", Some(json!({"title": "should not land"}))),
+            ("pin", Some(json!({"pinned": true}))),
+            ("delete", None),
+        ] {
+            let r = app
+                .clone()
+                .oneshot(write_session(&id, act, None, body))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::FORBIDDEN, "{act}");
+            let said = body_text(r).await;
+            assert!(said.contains(CSRF_HEADER), "{act}: {said}");
+        }
+        // Nothing ran: the title is unset, the pin is off, the transcript is still there.
+        assert_eq!(store.title(&id).unwrap(), None);
+        assert!(!store.list().unwrap()[0].pinned);
+        assert!(store.exists(&id));
+    }
+
+    #[tokio::test]
+    async fn a_session_write_names_an_unknown_session_rather_than_creating_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(state(dir.path(), true));
+        let r = app
+            .oneshot(write_session(
+                "no-such-session",
+                "pin",
+                Some(TEST_CSRF),
+                Some(json!({"pinned": true})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
     }
 }

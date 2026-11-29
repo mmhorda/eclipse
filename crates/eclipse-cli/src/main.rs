@@ -427,6 +427,10 @@ enum SessionsCmd {
     Delete { id: String },
     /// Give a session a title, shown by `sessions list` and the dashboard
     Rename { id: String, title: String },
+    /// Keep a session at the top of every listing and out of reach of every prune
+    Pin { id: String },
+    /// Undo `pin`
+    Unpin { id: String },
     /// Delete old sessions (and their titles and memory) by age and/or count. Limits default to
     /// `sessions.retention_keep_days` / `retention_keep_count`; 0 disables a limit.
     Prune {
@@ -496,10 +500,17 @@ fn auto_prune_report(outcome: &AutoPrune, style: Style) -> Option<String> {
              retention_keep_count is set; nothing was pruned",
             style.yellow("auto-prune:")
         )),
-        AutoPrune::Pruned { removed, failed } => {
+        AutoPrune::Pruned {
+            removed,
+            failed,
+            pinned_kept,
+        } => {
             let mut line = format!("{} removed {removed} old session(s)", style.dim("auto-prune:"));
             if *failed > 0 {
                 line.push_str(&format!(" ({failed} could not be deleted)"));
+            }
+            if *pinned_kept > 0 {
+                line.push_str(&format!("; {pinned_kept} pinned kept"));
             }
             Some(line)
         }
@@ -2255,8 +2266,15 @@ async fn real_main() -> Result<()> {
                                 )
                             })
                             .unwrap_or_default();
+                        // Pinned sessions come first and say so, so the order is explained
+                        // rather than looking like a bug in the timestamps.
+                        let pin = if s.pinned {
+                            style.amber("\u{2605} ")
+                        } else {
+                            "  ".to_string()
+                        };
                         println!(
-                            "{}  {}  {:>3} msgs  {origin}{}",
+                            "{pin}{}  {}  {:>3} msgs  {origin}{}",
                             style.cyan(&s.id),
                             style.dim(&format_utc(s.updated_ms)),
                             s.messages,
@@ -2281,26 +2299,43 @@ async fn real_main() -> Result<()> {
                              sessions.retention_keep_days / retention_keep_count in the config"
                         );
                     }
-                    let doomed = store.prune_candidates(days, count, now_ms())?;
-                    if doomed.len() > PRUNE_CONFIRM_ABOVE && !*force {
+                    let plan = store.prune_candidates(days, count, now_ms())?;
+                    if plan.candidates.len() > PRUNE_CONFIRM_ABOVE && !*force {
                         bail!(
                             "{} sessions would be deleted; nothing was removed \
                              (re-run with --force to confirm)",
-                            doomed.len()
+                            plan.candidates.len()
                         );
                     }
                     let mut removed = 0;
-                    for id in &doomed {
+                    for id in &plan.candidates {
                         match store.delete(id) {
                             Ok(()) => removed += 1,
                             Err(e) => eprintln!("{} {id}: {e}", style.yellow("skipped")),
                         }
                     }
                     println!("{} {removed} session(s)", style.green("pruned"));
+                    if plan.pinned_kept > 0 {
+                        println!(
+                            "{} pinned session(s) were out of reach (unpin to let a prune take one)",
+                            plan.pinned_kept
+                        );
+                    }
                 }
                 SessionsCmd::Rename { id, title } => {
                     store.rename(id, title)?;
                     println!("{} session {id}", style.green("renamed"));
+                }
+                SessionsCmd::Pin { id } => {
+                    store.set_pinned(id, true)?;
+                    println!(
+                        "{} session {id} (first in every listing, and no prune will take it)",
+                        style.green("pinned")
+                    );
+                }
+                SessionsCmd::Unpin { id } => {
+                    store.set_pinned(id, false)?;
+                    println!("{} session {id}", style.green("unpinned"));
                 }
                 SessionsCmd::Export {
                     id,
@@ -2829,11 +2864,13 @@ mod tests {
             &AutoPrune::Pruned {
                 removed: 3,
                 failed: 1,
+                pinned_kept: 2,
             },
             plain,
         )
         .unwrap();
         assert!(pruned.contains("removed 3 old session(s)") && pruned.contains("1 could not"));
+        assert!(pruned.contains("2 pinned kept"), "{pruned}");
         let skipped = auto_prune_report(&AutoPrune::Skipped { would_remove: 11 }, plain).unwrap();
         assert!(
             skipped.contains("11 sessions") && skipped.contains("nothing was deleted"),

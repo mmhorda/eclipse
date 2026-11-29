@@ -368,7 +368,7 @@ pub struct Picked {
     pub id: String,
     pub title: Option<String>,
     /// A short remark shown beside the label when the list has one — `current` for the model in
-    /// use. Empty for a session, whose detail line says more useful things.
+    /// use, `pinned` for a session no prune can take. Empty when there is nothing to add.
     pub note: String,
     /// When it was last touched, already formatted for display.
     pub ago: String,
