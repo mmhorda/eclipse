@@ -1479,6 +1479,46 @@ mod tests {
         assert_eq!(text.matches("› ").count(), 1, "{text}");
     }
 
+    /// A line that is still growing must not be printed: the terminal cannot take it back. So the
+    /// last block is held out of the count until it stops changing, and everything before it is
+    /// final the moment it is drawn.
+    #[test]
+    fn a_block_is_only_finished_once_it_stops_changing() {
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.blocks.clear();
+        app.blocks.push(Block::User("hi".into()));
+        app.blocks.push(Block::Reply {
+            text: "one\ntwo".into(),
+            done: false,
+        });
+
+        let everything = lines_for_test(&app, 40, 12).len();
+        let stable = stable_line_count(&app, 40, 12);
+        assert!(
+            stable < everything,
+            "an unfinished reply is held back: {stable} of {everything}"
+        );
+        // The finished user line is part of the stable prefix: it is printed while the reply runs.
+        assert!(
+            stable >= 2,
+            "the prompt above it is already final: {stable}"
+        );
+
+        if let Some(Block::Reply { done, .. }) = app.blocks.last_mut() {
+            *done = true;
+        }
+        assert_eq!(
+            stable_line_count(&app, 40, 12),
+            lines_for_test(&app, 40, 12).len(),
+            "once it stops changing, all of it may be printed"
+        );
+    }
+
     #[test]
     fn no_menu_line_is_wider_than_the_width_it_was_given() {
         for width in [4, 12, 30, 80] {
