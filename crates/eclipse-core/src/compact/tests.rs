@@ -633,3 +633,125 @@ fn a_judgement_becomes_a_section_of_the_document_and_is_given_up_last() {
         "what survives is either the reasoning or the way back to it: {squeezed}"
     );
 }
+
+// ---------------------------------------------------------------------------------------
+// What the budget eats first. The order is a decision (2026-11-29): the Session Log is the index
+// that makes every other line recoverable, so the prose ledgers are spent before it — the same
+// judgement Hermes makes, where the detailed log and the anchor index have their own budgets and
+// the prose around them is told to stay concise.
+// ---------------------------------------------------------------------------------------
+
+/// A conversation with more ledgers than any tight budget can hold, and a log long enough that a
+/// log-first trim would be visible: 24 turns of one read, one failing command and one answer.
+fn ledger_heavy() -> Vec<Message> {
+    let mut out = Vec::new();
+    let mut seq = 0u64;
+    let mut push = |message: Message| {
+        seq += 1;
+        let mut message = message;
+        message.seq = Some(seq);
+        out.push(message);
+    };
+    for index in 0..24 {
+        let path = format!("/etc/eclipse/conf.d/{index}.toml");
+        let unit = format!("unit-{index}");
+        push(Message::user(format!(
+            "step {index}: read {path} and check whether {unit} is running"
+        )));
+        push(Message::assistant_tool_calls(
+            None,
+            vec![call(
+                &format!("r{index}"),
+                "read_file",
+                &format!(r#"{{"path":"{path}"}}"#),
+            )],
+        ));
+        push(Message::tool_result(
+            format!("r{index}"),
+            format!(r#"{{"resolved_path":"{path}"}}"#),
+        ));
+        push(Message::assistant_tool_calls(
+            None,
+            vec![call(
+                &format!("s{index}"),
+                "shell",
+                &format!(r#"{{"command":"systemctl status {unit}"}}"#),
+            )],
+        ));
+        push(Message::tool_result(
+            format!("s{index}"),
+            format!("Unit {unit}.service could not be found.\nError: no unit named {unit}\n"),
+        ));
+    }
+    out
+}
+
+/// Characters of the document that are not the Session Log — the same split the compiler uses.
+fn prose_chars(doc: &str) -> usize {
+    match doc.find(LOG_HEADING) {
+        Some(at) => at,
+        None => doc.len(),
+    }
+}
+
+fn log_rows(doc: &str) -> usize {
+    doc.lines()
+        .filter(|line| line.starts_with("[#") || line.starts_with("[t"))
+        .count()
+}
+
+#[test]
+fn the_log_outlives_the_ledgers_when_the_budget_is_tight() {
+    let turns = ledger_heavy();
+    let doc = compile(&turns, &Options::new("s", 2_000));
+
+    assert!(
+        doc.len() <= 2_000,
+        "the budget is hard: {} chars",
+        doc.len()
+    );
+    let rows = log_rows(&doc);
+    assert!(
+        rows >= 2,
+        "{rows} log row(s) survived a 2 000-char budget: the index went before the prose:\n{doc}"
+    );
+    // The decision, stated as a number: the prose may not spend the log's share of a tight budget.
+    let prose = prose_chars(&doc);
+    assert!(
+        prose <= 1_400,
+        "the prose kept {prose} of a 2 000-char budget — the log is entitled to its share:\n{doc}"
+    );
+
+    // With room, the index is what grows, and the ledgers stay whole.
+    let roomy = compile(&turns, &Options::new("s", 6_000));
+    let roomy_rows = log_rows(&roomy);
+    assert!(
+        roomy_rows > rows * 3,
+        "{roomy_rows} rows at 6 000 versus {rows} at 2 000: the budget did not buy index"
+    );
+    assert!(
+        roomy.contains(FILES_HEADING),
+        "the ledger was lost with room to spare"
+    );
+}
+
+#[test]
+fn a_failure_that_no_longer_fits_is_counted_not_silently_dropped() {
+    let turns = ledger_heavy();
+    let doc = compile(&turns, &Options::new("s", 2_000));
+    let heading = doc
+        .find(BLOCKED_HEADING)
+        .unwrap_or_else(|| panic!("the blocked ledger is gone entirely:\n{doc}"));
+    let section = &doc[heading..];
+    let body = section.split_once('\n').map(|(_, rest)| rest).unwrap_or("");
+    let body = body.split("\n## ").next().unwrap_or(body);
+    assert!(
+        section.contains("older omitted)"),
+        "a shortened blocked ledger has to say how many it lost:\n{doc}"
+    );
+    let bullets = body.lines().filter(|line| line.starts_with("- ")).count();
+    assert!(
+        (1..=12).contains(&bullets),
+        "{bullets} blocked bullets: the shrink floor is 1 and the cap is 12"
+    );
+}

@@ -1876,27 +1876,26 @@ called, and a result line naming the wrong tool each produce their own violation
 
 **At scale, first numbers (504-row fixture session, 84 turns of file+shell work, seeded through
 `SessionStore::append` so `seq` and the FTS index are the real thing).** The middle is 378
-messages / 33 102 chars:
+messages / 33 102 chars. *Before* the fitting-order decision below, and after it:
 
-| budget | document | compile | log lines kept | retention |
+| budget | document | compile | log rows before → after | retention before → after |
 |---|---|---|---|---|
-| 4 000 | 3 878 (12% of the middle) | 7.49 ms | 1 | 52/189 |
-| 6 000 (default) | 5 725 (17%) | 0.78 ms | 3 | 98/189 |
-| 8 000 | 7 709 (23%) | 1.96 ms | 19 | 98/189 |
+| 4 000 | 3 790 (11% of the middle) | 27 ms | 1 → 8 | 52/189 → 35/189 |
+| 6 000 (default) | 5 783 (17%) | 16 ms | 3 → 15 | 98/189 → 56/189 |
+| 8 000 | 7 690 (23%) | 28 ms | 19 → 21 | 98/189 → 89/189 |
 
-Byte-identical on two passes at 4 000; zero log violations at all three budgets (16, 48 and 304
-fragments re-read). Two things fall out of the table, and the second one is a question for the
-next session rather than a defect:
+Byte-identical on two passes; zero log violations at every budget (128/240/336 fragments re-read
+from their rows). The compile is no longer free in the "sub-millisecond" sense — it is 16–28 ms for
+a 378-message middle, because the fitting loop re-renders the document once per entry it gives up —
+but it is still no provider request and no token, and a stored handoff is reused rather than
+recompiled.
 
-1. **The compile is free**: under 8 ms for a 378-message middle, and the whole command including
-   process start is 0.24 s. No provider request, no token spent.
-2. **At a realistic budget the Session Log is what the budget eats first.** 378 dropped messages,
-   3 log lines. `## Blocked` took 1 515 of the 3 878 chars at the 4 000 budget (15 calls, all the
-   same shape) while the index that makes `[#N]` recoverable collapsed to one line. That is 22b's
-   documented fitting order working as designed — oldest log lines go first — and it is worth a
-   decision now that there is a number: a handoff whose ledgers survive and whose index does not
-   is a document that says "search for the rest" about 375 rows it does not name. Not changed in
-   22d; recorded here so it is decided with numbers, not taste.
+**Read the retention column carefully: it went down, and that is not the same thing as the document
+getting worse.** The metric counts identifiers found in the text, and this fixture's identifiers are
+nearly interchangeable (63 files, 63 commands that differ only by a number). Enumerating 45 of them
+scores well and helps a reader barely at all; 15 indexed rows tell a model *where* it can look for
+everything. A single number cannot settle index-versus-enumeration, which is why the order was
+decided by precedent (below) and the numbers are reported together rather than cherry-picked.
 
 One caveat, on record: the two things `--determinism` exists to catch — a compiler that drifts
 between runs, and a log line that cites a row it does not match — cannot be produced by this
@@ -2111,6 +2110,30 @@ Nothing is waiting here right now.
     transcript, which is the honest baseline.
 13. **Compaction defaults stay at 0.85 / 20 turns / 6000 chars** until 22d has numbers on Eclipse's
     own sessions. Max, 2026-11-29: no pre-emptive tightening to 0.75.
+14. **The Session Log outranks the ledgers, and gets 40% of the budget.** Decided 2026-11-29 on
+    precedent plus a number, not taste. In the old order the log was the first thing the budget
+    ate (378 dropped messages → 3 rows at the 6 000 default) while `## Blocked` kept 1.5 K chars.
+    Now: the prose shrinks to `budget − 40%` (three entries per ledger kept, then one, then the
+    droppable sections and the verbatim block), the log's marker paragraph under pressure becomes
+    one line, and **only then** are log rows given up. The prose is never given less than half the
+    document either, so the split cannot run away in the other direction.
+    - **Hermes, read from its source** (`agent/context_compressor.py`): `## Detailed Session Log`
+      carries its own ~4 000-token output budget ("this section is the detailed record; the
+      sections above stay concise"), `## Anchor Index` is a mechanically extracted, LLM-free
+      identifier list with its own 7 000-character budget ("exact needle facts cannot be
+      paraphrased away… also a session_search map"), and a comment records recall collapsing to
+      ~33% when that detail shrank to make room for prose. Its anchors are capped per category at
+      80 files / 40 errors — generous caps, not a starvation diet.
+    - **Rig** has no equivalent index: `CompactingMemory` puts a compressed view where the evicted
+      turns were, and `TemplateCompactor` is the no-model-call version of the same idea. Silent on
+      ordering, consistent with `compile` replacing the middle in place.
+    - **What it cost, measured**: log rows at the 6 000 default went 3 → 15 on the 504-row fixture;
+      the identifier-retention tally fell 98/189 → 56/189 because 45 near-identical command lines
+      stopped being enumerated. Both numbers are in `## M22 state — 22d`; the second one is a
+      metric that rewards enumeration, not a document that got worse.
+    - **Not done**: shrinking `## Blocked` entries' length (each carries up to 240 chars of excerpt)
+      or splitting the log into a fixed per-category cap like Hermes' anchor index. Both are
+      follow-ups with numbers now.
 
 ## If this session is dead
 

@@ -22,10 +22,12 @@
 //! ## Session Log (oldest first)   one line per message, each with a [#N] ref
 //! ```
 //!
-//! Every section is capped and the whole document has a hard character budget: the oldest log
-//! lines go first, then the ledgers shorten alternately, then the least load-bearing sections
-//! drop whole, and only then is the text cut on a word boundary. Each removal says how much it
-//! removed, because "anything omitted is one `[#N]` search away" has to stay true.
+//! Every section is capped and the whole document has a hard character budget. What gives way,
+//! in order: the ledgers shorten alternately (three entries each, then one), the least
+//! load-bearing sections drop whole, the verbatim block elides, and **only then** are log lines
+//! given up — the log is the index that makes every other line recoverable, so it is not what a
+//! tight budget spends first. Each removal says how much it removed, because "anything omitted is
+//! one `[#N]` search away" has to stay true.
 //!
 //! Untrusted text is treated as untrusted: tool output can contain `## A Heading`, an escape
 //! sequence, or a model turn marker, and a path can contain a newline. `clean` neutralises all
@@ -1013,6 +1015,7 @@ struct Projection {
     seen_lines: HashSet<String>,
     files_omitted: usize,
     commands_omitted: usize,
+    blocked_omitted: usize,
     dropped_sections: Vec<&'static str>,
 }
 
@@ -1913,7 +1916,15 @@ fn render_with(
     }
     if !proj.blocked.is_empty() {
         out.push(BLOCKED_HEADING.to_string());
-        out.push("Failed calls with no later successful retry of the same call:".to_string());
+        let omitted = proj.blocked.len().saturating_sub(limits.max_blocked) + proj.blocked_omitted;
+        out.push(if omitted == 0 {
+            "Failed calls with no later successful retry of the same call:".to_string()
+        } else {
+            format!(
+                "Failed calls with no later successful retry of the same call ({omitted} older \
+                 omitted)."
+            )
+        });
         let start = proj.blocked.len().saturating_sub(limits.max_blocked);
         for (_, entry) in &proj.blocked[start..] {
             out.push(format!("- {entry}"));
@@ -2083,30 +2094,42 @@ fn has_section(proj: &Projection, name: &str) -> bool {
     }
 }
 
-/// Fit by shortening sections, never by cutting the document in half: the oldest bullets go
-/// first with a count of what was dropped, then the least load-bearing sections, and the log is
-/// untouched.
+/// Squeeze the prose until it fits `prose_target` characters, oldest entries first, alternating so
+/// no single ledger is spent before the others are touched; then drop the least load-bearing
+/// sections; then elide the verbatim block; and give up the judgement section only as a last
+/// resort. The log is not touched here — it is the caller's business, and the caller spends it
+/// last.
+///
+/// The target is a *prose* budget rather than the whole document's, because the two halves are
+/// separate budgets by design: the log is entitled to its share whether or not the prose could
+/// use the room, and the prose stops shrinking once it is inside its own. Returns the shrunken
+/// projection as well as the text, because the caller may still have to give up log lines and
+/// needs to re-render the leaner document rather than the original.
 fn trim_sections(
     proj: &Projection,
     session_id: &str,
     limits: &Limits,
-    budget: usize,
+    prose_target: usize,
     lines: &[Line],
-) -> String {
+    floor: usize,
+) -> (Projection, String) {
     let mut work = proj.clone();
     let mut text = render(&work, session_id, limits, lines);
-    if text.len() <= budget {
-        return text;
+    if prose_len(&text) <= prose_target {
+        return (work, text);
     }
     let mut take_file = work.files.len() >= work.commands.len();
-    while text.len() > budget {
-        if take_file && work.files.len() > 3 {
+    while prose_len(&text) > prose_target {
+        if take_file && work.files.len() > floor {
             work.files.remove(0);
             work.files_omitted += 1;
-        } else if work.commands.len() > 3 {
+        } else if work.commands.len() > floor {
             work.commands.remove(0);
             work.commands_omitted += 1;
-        } else if work.files.len() > 3 {
+        } else if work.blocked.len() > floor {
+            work.blocked.remove(0);
+            work.blocked_omitted += 1;
+        } else if work.files.len() > floor {
             work.files.remove(0);
             work.files_omitted += 1;
         } else {
@@ -2116,7 +2139,7 @@ fn trim_sections(
         text = render(&work, session_id, limits, lines);
     }
     for name in DROPPABLE_SECTIONS {
-        if text.len() <= budget {
+        if prose_len(&text) <= prose_target {
             break;
         }
         if has_section(&work, name) {
@@ -2124,7 +2147,7 @@ fn trim_sections(
             text = render(&work, session_id, limits, lines);
         }
     }
-    while text.len() > budget && work.verbatim.len() > 400 {
+    while prose_len(&text) > prose_target && work.verbatim.len() > 400 {
         let next = (work.verbatim.len() * 2 / 3).max(400);
         work.verbatim = elide(&work.verbatim, next);
         text = render(&work, session_id, limits, lines);
@@ -2132,24 +2155,74 @@ fn trim_sections(
     // Last resort, after the log, the files, the sections and the verbatim block have all been
     // squeezed. It is still possible for a document to be elided to fit with this section inside
     // the cut; that is why the caller checks for the heading before it claims the bullets shipped.
-    if text.len() > budget && has_section(&work, "judgement") {
+    if prose_len(&text) > prose_target && has_section(&work, "judgement") {
         drop_section(&mut work, "judgement");
         text = render(&work, session_id, limits, lines);
     }
-    text
+    (work, text)
+}
+
+/// One note for however many log lines went, so a tight document says what it lost instead of
+/// stacking a marker per line.
+fn omission_note(dropped: usize) -> Line {
+    Line {
+        text: format!("… {dropped} older log line(s) omitted; use session_search to read them."),
+        kind: Kind::Note,
+        keep: false,
+    }
+}
+
+/// How much of a tight budget the Session Log is entitled to before the prose may spend it: the
+/// log is the index, so a document that keeps its ledgers and loses its index has kept the wrong
+/// half. Only a floor — a document whose prose is already at its absolute minimum keeps whatever
+/// room is left, because there is nothing to buy the index with.
+const LOG_SHARE_PERCENT: usize = 40;
+
+/// Characters of the document that are not the Session Log. The log is rendered last, so this is
+/// the offset of its heading — one scan, no allocation, which matters because the fitting loop asks
+/// this question once per entry it gives up.
+fn prose_len(text: &str) -> usize {
+    text.find(LOG_HEADING).unwrap_or(text.len())
 }
 
 fn fit(proj: &Projection, session_id: &str, limits: &Limits, budget: usize) -> String {
-    let lines = proj.lines.clone();
-    let mut text = render(proj, session_id, limits, &lines);
+    let reserve = (budget * LOG_SHARE_PERCENT / 100).max(400);
+    // The prose never gets less than half the document, and never more than all of it but the
+    // log's share: a one-sided split either starves the index or throws away ledgers that were
+    // affordable.
+    let prose_target = budget.saturating_sub(reserve).max(budget / 2);
+
+    // 1. The prose yields to its own budget, three entries at a time kept.
+    let (mut working, mut text) =
+        trim_sections(proj, session_id, limits, prose_target, &proj.lines, 3);
     if text.len() <= budget {
         return text;
     }
 
-    let mut overflow = text.len() as i64 - budget as i64 + omitted_room(&lines) as i64;
+    // 2. Its absolute floor, if it is still over its share.
+    if prose_len(&text) > prose_target {
+        let (squeezed, squeezed_text) =
+            trim_sections(proj, session_id, limits, prose_target, &proj.lines, 1);
+        working = squeezed;
+        text = squeezed_text;
+        if text.len() <= budget {
+            return text;
+        }
+    }
+
+    // 3. The marker paragraph is prose about the document, not the document: under pressure it
+    // becomes one line, which buys the log several rows before a single row is dropped.
+    let tight = render_with(&working, session_id, limits, &working.lines, true);
+    if tight.len() <= budget {
+        return tight;
+    }
+    text = tight;
+
+    // 4. Then the oldest log lines, which is the pass that used to run first.
+    let mut overflow = text.len() as i64 - budget as i64 + omitted_room(&working.lines) as i64;
     let mut dropped = 0;
     let mut kept: Vec<Line> = Vec::new();
-    for line in &lines {
+    for line in &working.lines {
         if overflow > 0 && !line.keep {
             overflow -= line.text.len() as i64 + 1;
             dropped += 1;
@@ -2158,23 +2231,16 @@ fn fit(proj: &Projection, session_id: &str, limits: &Limits, budget: usize) -> S
         kept.push(line.clone());
     }
     if dropped > 0 {
-        kept.insert(
-            0,
-            Line {
-                text: format!(
-                    "… {dropped} older log line(s) omitted; use session_search to read them."
-                ),
-                kind: Kind::Note,
-                keep: false,
-            },
-        );
+        kept.insert(0, omission_note(dropped));
     }
-    text = render(proj, session_id, limits, &kept);
+    working.lines = kept;
+    let mut text = render(&working, session_id, limits, &working.lines);
     if text.len() <= budget {
         return text;
     }
 
-    let shortened: Vec<Line> = kept
+    working.lines = working
+        .lines
         .iter()
         .map(|line| {
             if line.keep {
@@ -2188,19 +2254,20 @@ fn fit(proj: &Projection, session_id: &str, limits: &Limits, budget: usize) -> S
             }
         })
         .collect();
-    text = render(proj, session_id, limits, &shortened);
+    text = render(&working, session_id, limits, &working.lines);
     if text.len() <= budget {
         return text;
     }
 
-    let mut overflow = text.len() as i64 - budget as i64 + omitted_room(&shortened) as i64;
-    let newest_user = shortened
+    let mut overflow = text.len() as i64 - budget as i64 + omitted_room(&working.lines) as i64;
+    let newest_user = working
+        .lines
         .iter()
         .rposition(|line| line.kind == Kind::User)
         .unwrap_or(usize::MAX);
     let mut final_lines: Vec<Line> = Vec::new();
     let mut removed = 0;
-    for (index, line) in shortened.iter().enumerate() {
+    for (index, line) in working.lines.iter().enumerate() {
         if overflow > 0 && index != newest_user && line.kind != Kind::Note {
             overflow -= line.text.len() as i64 + 1;
             removed += 1;
@@ -2219,27 +2286,19 @@ fn fit(proj: &Projection, session_id: &str, limits: &Limits, budget: usize) -> S
         if already > 0 {
             final_lines.remove(0);
         }
-        final_lines.insert(
-            0,
-            Line {
-                text: format!(
-                    "… {} older log line(s) omitted; use session_search to read them.",
-                    already + removed
-                ),
-                kind: Kind::Note,
-                keep: false,
-            },
-        );
+        final_lines.insert(0, omission_note(already + removed));
     }
-    text = render(proj, session_id, limits, &final_lines);
+    working.lines = final_lines;
+    text = render(&working, session_id, limits, &working.lines);
     if text.len() <= budget {
         return text;
     }
-    let trimmed = trim_sections(proj, session_id, limits, budget, &final_lines);
+
+    let (_, trimmed) = trim_sections(&working, session_id, limits, budget, &working.lines, 1);
     if trimmed.len() <= budget {
         return trimmed;
     }
-    let tight = render_with(proj, session_id, limits, &final_lines, true);
+    let tight = render_with(&working, session_id, limits, &working.lines, true);
     if tight.len() <= budget {
         return tight;
     }

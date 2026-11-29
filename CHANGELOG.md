@@ -6,6 +6,21 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+- **The Session Log now outlives the prose ledgers, and gets a share of the budget.** The old
+  fitting order spent the log first: on a 378-message middle at the 6 000-character default the
+  document kept **three** log rows while `## Blocked` alone held 1.5 K chars, so the index that
+  makes `[#N]` recoverable disappeared exactly when it was needed. Now the prose shrinks to
+  `budget − 40%` (files, commands and blocked calls lose entries three at a time, then one at a
+  time), the droppable sections and the verbatim block follow, the log's marker paragraph collapses
+  to a single line under pressure — and **only then** are log rows given up, oldest first, with one
+  `… N older log line(s) omitted` note. The prose is never given less than half the document either,
+  so the split cannot run away the other way. Same session, same budget: 3 → 15 indexed rows. The
+  identifier-retention tally falls (98/189 → 56/189) because 45 near-identical command lines stop
+  being enumerated — a metric that rewards enumeration, recorded next to the gain rather than
+  instead of it. `## Blocked` now says how many entries it lost (`(N older omitted)`), the way the
+  file and command ledgers already did. Rationale and the precedent it follows (Hermes gives its
+  `## Detailed Session Log` a 4 000-token budget and its mechanically extracted `## Anchor Index` a
+  7 000-char one; Rig has no index concept at all) are in `docs/TODO.md`, decision 14.
 - **The compaction harness: `eclipse compact verify` and `eclipse compact compare`.** M22's last
   slice, and the first time the handoff's claims are measured rather than asserted. `verify -s
   <id>` compiles the middle the way a run would — same planner, same tool-definition charge, same

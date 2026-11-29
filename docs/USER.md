@@ -1673,6 +1673,14 @@ the transcript on disk: every `[#N]` row of the handoff still points at a messag
 One honest edge: if the rail is so tight that the document has no room for the judgement section,
 the section is not included — and neither the status line nor the stored record claims it was.
 
+**What a tight budget spends first.** The Session Log is the index that makes everything else
+recoverable, so it is the last thing given up rather than the first: the ledgers lose entries (and
+say how many), optional sections go whole, the verbatim block elides — and only then do log rows
+go, oldest first, with one `… N older log line(s) omitted` note. The log keeps at least ~40% of the
+budget while there is prose left to spend, and the prose never gets less than half, so neither half
+can starve the other. `eclipse compact compare -s <id>` prints the split for one of your own
+sessions.
+
 ### The judgement pass: compaction's model half
 
 `[context] judge` (on by default) is what makes compaction *compute plus model* rather than compute

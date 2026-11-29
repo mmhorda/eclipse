@@ -1000,11 +1000,18 @@ Disabled unless `provider.context_budget_tokens > 0`.
   into `compact::Options::judgement` and are the ONLY model-written bytes in the document;
   `Handoff::judgement` records them, the model that wrote them, and when, so reuse can report
   it without re-parsing the text. An empty result is `Err`, not an empty section.
-- **The document is honest about its own losses.** If the rail is so tight that the compiled
-  document cannot hold the decision section, the section is dropped (last, after the log, the
-  files and the verbatim block, because it is the only part no reader can re-derive) and the
-  status becomes `Rejected("the handoff had no room for the section")` with no judgement stored:
-  nothing reports bullets a document does not carry.
+- **The document is honest about its own losses, and the log outlives the prose.** What gives way
+  when the budget is tight, in order: the ledgers lose entries (three kept per ledger, then one),
+  the droppable sections go whole, the verbatim block elides, the log's marker paragraph collapses
+  to one line — and **then** log rows. The Session Log is the index that makes every other line
+  recoverable (`[#N]` → `session_search`), so it is not what a budget spends first; the prose is
+  also never given less than half the document, so the split cannot run away the other way. Both
+  halves are counted when they lose: `(N older entries omitted)`, `(… N older command(s) omitted)`,
+  `(N older omitted)` on `## Blocked`, and one `… N older log line(s) omitted` note. If the rail is
+  so tight that the compiled document cannot hold the decision section at all, that section is
+  dropped last of everything, because it is the only part no reader can re-derive, and the status
+  becomes `Rejected("the handoff had no room for the section")` with no judgement stored: nothing
+  reports bullets a document does not carry.
 - **Manual compaction**: `/compress` (alias `/compact`) sets a process-wide flag, and from the
   next request on `plan_trim` plans the head plus `protect_last_n` turns verbatim and the middle
   as the handoff, whatever the budget says. It changes what is *sent*, never the transcript.
