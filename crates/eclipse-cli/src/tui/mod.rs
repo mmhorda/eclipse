@@ -2352,6 +2352,20 @@ mod wheel_and_paste_tests {
         dir
     }
 
+    /// Do something that touches the clipboard, and give the kernel a moment if it says the
+    /// stand-in script is busy: a `fork` in a sibling test thread can hold it open for writing
+    /// for a few milliseconds. `clipboard::retrying` has the long version.
+    fn until_settled(app: &mut App, mut step: impl FnMut(&mut App)) {
+        for _ in 0..100 {
+            step(app);
+            if !last_note(app).contains("Text file busy") {
+                return;
+            }
+            app.blocks.retain(|b| !matches!(b, Block::Note { .. }));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
     /// The last thing the interface said, which is where a copy or a failed paste reports itself.
     fn last_note(app: &App) -> String {
         app.blocks
@@ -2429,7 +2443,7 @@ mod wheel_and_paste_tests {
         );
         assert_eq!(click, Some(Click::Paste));
         assert!(app.context.is_none(), "a click on an item closes the menu");
-        clicked(&mut app, click.unwrap());
+        until_settled(&mut app, |app| clicked(app, click.unwrap()));
         assert_eq!(app.input, "pasted text");
         drop(dir);
 
@@ -2462,7 +2476,7 @@ mod wheel_and_paste_tests {
             ),
         );
         assert_eq!(click, Some(Click::Copy));
-        clicked(&mut app, click.unwrap());
+        until_settled(&mut app, |app| clicked(app, click.unwrap()));
         assert_eq!(
             std::fs::read_to_string(dir.join("wl-copy.copied")).unwrap(),
             "lpha",
