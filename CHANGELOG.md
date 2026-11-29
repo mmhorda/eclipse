@@ -6,6 +6,21 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.4.1] — 2026-11-29
+
+Two corrections to 0.4.0, both found by reading what the installed binary actually printed.
+
+- **`eclipse tools list` now reports the shell isolation in force** — the mode, the path to
+  `bwrap` when it was found, and, in yellow, the two cases that matter: `process` running
+  uncontained because the package is missing, and `fs` refusing for the same reason. 0.4.0
+  documented this line and did not print it, which is the exact failure mode the documentation
+  exists to avoid.
+- **The state directory left the default hide list.** `~/.eclipse` contains the scripts
+  directory every run writes into, so a hide over it could never be applied — the status line
+  carried a "not hiding" warning on a default install that never meant anything. The list is
+  now `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.hermes`; a profile that keeps its state elsewhere can
+  add its own.
+
 ## [0.4.0] — 2026-11-29
 
 M8 was the last open milestone and it was mostly honest about itself: one piece of work and a

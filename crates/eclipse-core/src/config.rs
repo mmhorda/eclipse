@@ -668,8 +668,12 @@ pub struct ToolsConfig {
 
 /// The secrets under `$HOME` that `fs` mode empties by default: what an injected command would
 /// look for first, and none of which a build needs.
+///
+/// The state directory is deliberately absent: it holds the scripts directory, which every run
+/// writes into, so a hide over it would be dropped every time and the status line would carry a
+/// warning that never means anything. A profile that keeps its own state elsewhere can add it.
 fn default_hidden_paths() -> Vec<PathBuf> {
-    ["~/.ssh", "~/.gnupg", "~/.aws", "~/.hermes", "~/.eclipse"]
+    ["~/.ssh", "~/.gnupg", "~/.aws", "~/.hermes"]
         .iter()
         .map(PathBuf::from)
         .collect()
@@ -1708,7 +1712,7 @@ shell_timeout_secs = 30
 # `~` is $HOME; a cargo build needs ~/.cargo here.
 # shell_isolate_writable = ["~/.cargo"]
 # Paths emptied in "fs" mode, so their contents cannot be read. `~` is $HOME.
-# shell_isolate_hide = ["~/.ssh", "~/.gnupg", "~/.aws", "~/.hermes", "~/.eclipse"]
+# shell_isolate_hide = ["~/.ssh", "~/.gnupg", "~/.aws", "~/.hermes"]
 # Whether "fs" mode keeps the network. A build needs it; a task that only edits files does not.
 # shell_isolate_network = true
 fetch_timeout_secs = 20
