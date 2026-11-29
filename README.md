@@ -70,7 +70,7 @@ or keys. The one request it makes that is not a model call or yours is a daily u
 
 ## Where it stands
 
-**2026-11-29 · `v0.1.0` · 1 052 tests · `./verify.sh` green, and CI runs that script.** Every
+**2026-11-29 · `v0.1.0` · 1 064 tests · `./verify.sh` green, and CI runs that script.** Every
 milestone in the plan has landed; what is left is a named list of follow-ups, not a queue of
 features. The line to read if you are tracking progress is this one — it is updated with the code,
 and `docs/TODO.md` is the long form with each milestone's acceptance criteria and its own
