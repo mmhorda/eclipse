@@ -2133,15 +2133,34 @@ mod tests {
             r.names(),
             ["fetch", "patch", "read_file", "shell", "write_file"]
         );
+        // `echo hi` runs; a command that cannot be undone is the one a front-end is asked about.
         let out = r
-            .dispatch("shell", r#"{"command":"echo hi"}"#, &DenyAll)
+            .dispatch("shell", r#"{"command":"rm -rf everything"}"#, &DenyAll)
             .await;
         assert!(out.is_error && out.output.contains("declined"));
         let out = r
+            .dispatch("shell", r#"{"command":"echo hi"}"#, &DenyAll)
+            .await;
+        assert!(!out.is_error, "ordinary work is not gated: {}", out.output);
+        // The file tools are confined, not gated: a write inside the workspace happens without a
+        // question, and one outside it is refused by the tool itself.
+        let out = r
             .dispatch("write_file", r#"{"path":"a","content":"b"}"#, &DenyAll)
             .await;
-        assert!(out.is_error);
-        assert!(!dir.path().join("a").exists());
+        assert!(!out.is_error, "{}", out.output);
+        assert!(dir.path().join("a").exists());
+        let out = r
+            .dispatch(
+                "write_file",
+                r#"{"path":"/tmp/escape","content":"b"}"#,
+                &DenyAll,
+            )
+            .await;
+        assert!(
+            out.is_error && out.output.contains("outside the workspace"),
+            "{}",
+            out.output
+        );
     }
 
     #[tokio::test]

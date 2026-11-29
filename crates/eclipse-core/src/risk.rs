@@ -59,8 +59,29 @@ pub fn danger(command: &str) -> Option<&'static str> {
         ("docker rm", "removes containers"),
         ("docker rmi", "removes images"),
         ("docker prune", "removes containers and images"),
+        // The real spellings: `docker system prune` does not contain `docker prune`.
+        (
+            "docker system prune",
+            "removes every stopped container and unused image",
+        ),
+        ("docker image prune", "removes images"),
+        ("docker volume prune", "removes volumes and their data"),
+        ("docker builder prune", "removes the build cache"),
         ("docker stop", "stops containers"),
         ("docker kill", "stops containers"),
+        ("systemctl stop", "stops a system service"),
+        ("systemctl start", "starts a system service"),
+        ("systemctl restart", "restarts a system service"),
+        ("systemctl enable", "makes a service start with the machine"),
+        (
+            "systemctl disable",
+            "stops a service starting with the machine",
+        ),
+        ("systemctl mask", "makes a service impossible to start"),
+        ("systemctl daemon-reload", "reloads every unit"),
+        ("systemctl isolate", "switches the whole machine's target"),
+        ("systemctl reboot", "reboots the machine"),
+        ("systemctl poweroff", "powers the machine off"),
         ("kubectl delete", "deletes cluster resources"),
         ("oc delete", "deletes cluster resources"),
     ];
@@ -92,7 +113,15 @@ fn programs(lower: &str) -> Vec<String> {
             if word.contains('=') && !word.starts_with('-') {
                 continue; // VAR=value
             }
-            if matches!(word, "nohup" | "time" | "command" | "exec" | "env" | "nice") {
+            if matches!(
+                word,
+                "nohup" | "time" | "command" | "exec" | "env" | "nice" | "xargs"
+            ) {
+                // A wrapper runs the word after it, so the program is still ahead.
+                continue;
+            }
+            if word.starts_with('-') {
+                // A wrapper's flag: `xargs -0 /bin/rm` is `rm`.
                 continue;
             }
             let name = word.rsplit('/').next().unwrap_or(word);
@@ -112,10 +141,11 @@ fn program_danger(word: &str) -> Option<&'static str> {
         "rm" | "rmdir" | "unlink" => "deletes files",
         "shred" | "wipe" => "overwrites files beyond recovery",
         "dd" => "writes raw blocks",
-        "mkfs" | "mke2fs" | "mkswap" => "formats a filesystem",
+        // `mkfs.ext4`, `mkfs.xfs`, `mkfs.vfat`: one family, many names.
+        w if w.starts_with("mkfs") || w == "mke2fs" || w == "mkswap" => "formats a filesystem",
         "fdisk" | "parted" | "sgdisk" | "wipefs" => "edits partition tables",
         "sudo" | "doas" | "su" => "runs as another user",
-        "systemctl" | "service" | "shutdown" | "reboot" | "poweroff" | "halt" => {
+        "service" | "shutdown" | "reboot" | "poweroff" | "halt" => {
             "changes system services or power"
         }
         "kill" | "killall" | "pkill" => "kills processes",

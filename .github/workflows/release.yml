@@ -26,7 +26,7 @@ jobs:
     # was built for. 22.04 gives a 2.35 floor, which covers Debian 12+, Ubuntu 22.04+ and RHEL 9.
     runs-on: ubuntu-22.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -118,7 +118,7 @@ jobs:
           fi
           head -20 notes.md
 
-      - uses: softprops/action-gh-release@v2
+      - uses: softprops/action-gh-release@v3
         with:
           body_path: notes.md
           files: |

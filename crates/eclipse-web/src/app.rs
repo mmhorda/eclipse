@@ -2774,12 +2774,15 @@ mod tests {
                 },
             }],
         );
+        // These tests are about the approval plumbing, not about which calls are worth asking
+        // about, so they set a policy that asks rather than relying on the shell's risk list.
+        let cfg = ToolsConfig {
+            write_file: eclipse_core::config::Policy::Ask,
+            ..ToolsConfig::default()
+        };
         let agent = Agent::new(
             Scripted::new(vec![call, Message::assistant("finished")]),
-            Arc::new(ToolRegistry::from_config(
-                &ToolsConfig::default(),
-                dir.join("ws"),
-            )),
+            Arc::new(ToolRegistry::from_config(&cfg, dir.join("ws"))),
             store.clone(),
             "sys".into(),
             4,

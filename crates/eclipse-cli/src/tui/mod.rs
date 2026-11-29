@@ -325,24 +325,21 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 redraw = true;
             }
             Ok(UiEvent::Mouse(m)) => {
-                match mouse(&mut app, m) {
-                    Some(text) => {
-                        let chars = text.chars().count();
-                        match copy_to_clipboard(&text) {
-                            // The terminal owns the clipboard: the sequence either works silently
-                            // or is ignored, so the note says what was sent rather than claiming
-                            // it landed.
-                            Ok(()) => app.note(
-                                NoteKind::Info,
-                                format!("copied {chars} character(s) to the clipboard"),
-                            ),
-                            Err(why) => app.note(
-                                NoteKind::Warn,
-                                format!("could not reach the clipboard: {why}"),
-                            ),
-                        }
+                if let Some(text) = mouse(&mut app, m) {
+                    let chars = text.chars().count();
+                    match copy_to_clipboard(&text) {
+                        // The terminal owns the clipboard: the sequence either works silently or
+                        // is ignored, so the note says what was sent rather than claiming it
+                        // landed.
+                        Ok(()) => app.note(
+                            NoteKind::Info,
+                            format!("copied {chars} character(s) to the clipboard"),
+                        ),
+                        Err(why) => app.note(
+                            NoteKind::Warn,
+                            format!("could not reach the clipboard: {why}"),
+                        ),
                     }
-                    None => {}
                 }
                 redraw = true;
             }
@@ -667,12 +664,8 @@ pub fn mouse(app: &mut App, m: event::MouseEvent) -> Option<String> {
     let line = app.shown_top.get() + (m.row.saturating_sub(top)) as usize;
     let col = m.column.saturating_sub(left) as usize;
     match m.kind {
-        event::MouseEventKind::ScrollUp => {
-            app.scroll_up(3);
-            None
-        }
-        event::MouseEventKind::ScrollDown => {
-            app.scroll_down(3);
+        event::MouseEventKind::ScrollUp | event::MouseEventKind::ScrollDown => {
+            wheel(app, m.kind);
             None
         }
         event::MouseEventKind::Down(event::MouseButton::Left) if on_pane => {

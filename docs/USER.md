@@ -359,6 +359,27 @@ provider.model = "qwen3-coder"
 next run
 ```
 
+### What asks before it runs
+
+A tool does not need permission; a **risk** does. Ordinary work — `ls`, `grep`, `cargo test`,
+`git commit`, writing a file inside the workspace — runs without a question. What stops and asks
+is the class of command that cannot be undone:
+
+```
+! shell  run `rm -rf build` — deletes files
+  allow? [y/s/N]
+```
+
+`rm`, `dd`, `sudo`, service and power changes, formatting and partitioning tools, `mkfs`-style
+writes to a device, a forced push, `curl … | sh`, a pipe into a shell, package managers, account
+and permission changes. The prompt names **why**, not just that something looked wrong. It reads
+the command segment by segment, so `cat x | xargs /bin/rm` is caught while
+`grep -rn 'rm -rf' docs/` — which only mentions it — is not.
+
+`write_file` and `patch` do not ask at all: they refuse every path outside the workspace, so a
+refusal is what a mistake meets. `[tools] shell_ask = "always"` restores a prompt for every
+command, and `shell = "allow"` removes them entirely, for a machine you do not mind losing.
+
 ### When something is wrong: `eclipse doctor`
 
 `doctor` reaches for each thing that can be wrong and prints one line per finding, each with the
@@ -2468,6 +2489,33 @@ only here (see [The REPL](#the-repl)).
 **When it is not a terminal**, or with `--plain`, you get the line-based REPL instead: the
 same panel and readout, but printed above the prompt rather than painted. Piping the agent
 into a file still produces only the answer.
+
+### Long runs, and what the interface shows while it waits
+
+A reasoning model can think for minutes. The interface shows that work as a **folded** block — five
+lines, then `+36 line(s) · thinking · ^T shows it all` — with the count growing as text arrives, so
+a long turn reads as "still working" rather than as a wall of dim prose that has buried the answer.
+`^T` opens every reasoning block at once; press it again to fold them back.
+
+A reply is allowed to take as long as it takes. `provider.timeout_secs` is **how long a silent
+connection is tolerated**, not how long a reply may run: a model producing 12 000 tokens of
+reasoning at 100 tokens/s is working, not hung, and is no longer cut off at the two-minute mark
+with an error blaming the server. If an endpoint really does stop talking, the error says
+`the endpoint sent nothing for 120 s` — which is a different sentence from "the connection dropped
+mid-reply", and now means it.
+
+### Scrolling, and selecting with the mouse
+
+The **wheel** scrolls the transcript three lines a notch; `PageUp`/`PageDown` move fifteen;
+`^Home` is the top and `^End` the tail, following it again. Any scroll stops the view following, so
+incoming tokens cannot undo what you are reading, and the hint line tells you how to get back.
+Plain `Home`/`End` stay on the line under the cursor, where they belong.
+
+**Dragging with the mouse selects** and copies on release — through the terminal, so it works over
+ssh too. The note says how many characters were sent. A click selects nothing. Dragging past the
+top or bottom edge scrolls, so a selection can span more than a screen. Because the interface
+holds the mouse, the terminal's own menu is not available while it runs; selection and copying
+happen in the pane instead.
 
 ### Scrolling, and pasting something long
 

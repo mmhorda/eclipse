@@ -6,6 +6,53 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.5.1] — 2026-11-29
+
+Four things found by using it, and one of them was not what it looked like.
+
+### A long reply is not a hung reply
+
+`provider.timeout_secs` was applied as reqwest's `.timeout()`, which bounds the **whole**
+request including the body — so it was a wall-clock deadline on the reply. A reasoning model
+producing 11 885 tokens at 99 tokens/s takes 120 s, and the default was 120: the client hung up
+one token before the model finished and reported "the connection dropped mid-reply", blaming the
+server for a drop it caused itself. The server's own log said so — `end=cancelled` — while it had
+been streaming smoothly the whole time.
+
+The budget now means what a person means by it: **seconds of silence tolerated**. `connect_timeout`
+covers the head; every body read is bounded by it, so a reply that keeps arriving can take as long
+as it takes, and a genuinely wedged endpoint still fails inside one budget with a message that
+says which rule broke. Both doors had the bug: the streaming read and `chat`'s whole-body read.
+
+### Reasoning folds
+
+A reasoning block now shows five lines and a count that grows while the text arrives —
+`+36 line(s) · thinking · ^T shows it all` — so it reads as proof the run is alive instead of
+burying the answer a screen further down. `^T` opens every block; `^Home`/`^End` jump to the top and
+back to the tail, and while the view is held back the hint line says how to return.
+
+### The mouse can select
+
+Dragging over the transcript selects what it crossed and copies it on release through **OSC 52**,
+which also works over ssh. A click selects nothing. Dragging past the edge scrolls. This is the
+half of mouse capture that was missing: turning capture on bought the wheel and took the
+terminal's own selection away.
+
+### Approvals are about risk, not about tools
+
+Every tool call used to ask, which is how a run that wanted to build a Tetris game was stopped at
+`ls -la && pwd` and would have been stopped at every step after it. A prompt per call teaches a
+person to press `y` without reading, and the one prompt that matters then arrives in a stream of
+them.
+
+`risk::danger(command)` now decides: `rm`, `dd`, `sudo`, service and power changes, filesystem and
+partition tools, a forced push, `curl | sh`, a pipe into a shell, a redirect at a block device,
+package managers, account and permission changes — each with the *reason*, which the prompt shows.
+It reads the command segment by segment, so `cat x | xargs /bin/rm` is caught and
+`grep -rn 'rm -rf' docs/` is not. `write_file` and `patch` no longer ask at all: they refuse
+everything outside the workspace already, and the refusal is the gate. The old behaviour is still
+available — `write_file = "ask"`, and the new `[tools] shell_ask = "always"`.
+
 ## [0.5.0] — 2026-11-29
 
 Settings you can change, a doctor, and the archive as memory.

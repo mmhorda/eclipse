@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/eclipse-core", "crates/eclipse-cli", "crates/eclipse-web"]
 
 [workspace.package]
-version = "0.5.0"
+version = "0.5.1"
 edition = "2021"
 license = "Apache-2.0"
 rust-version = "1.75"

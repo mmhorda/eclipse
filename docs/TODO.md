@@ -6,12 +6,12 @@ milestone below carries the design decisions already made so they are not re-lit
 
 - **Name:** Eclipse (repo, binaries, config/state directories, `ECLIPSE_*` env vars).
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
-- **Status:** 0.5.0, alpha, **public**. M1–M24 and M26 are done: the core loop, the CLI, the full-screen
+- **Status:** 0.5.1, alpha, **public**. M1–M24 and M26 are done: the core loop, the CLI, the full-screen
   TUI, the loopback dashboard, sessions in SQLite with search, streaming, cancellation,
   approvals (in and out of process), plugins (command and MCP), profiles, skills, scripts,
   `execute_code`, deferred tools, compaction, provider routes and fallback, structured output,
-  scheduled prompts and upgrades on both channels (a checkout, or a release tarball). **1 151
-  tests** at 0.5.0, `fmt` + `clippy -D warnings` clean, CI green on every push. **No open
+  scheduled prompts and upgrades on both channels (a checkout, or a release tarball). **1 164
+  tests** at 0.5.1, `fmt` + `clippy -D warnings` clean, CI green on every push. **No open
   issue:** M8 was the last one and closed with 0.4.1.
 - **Repo:** https://github.com/mmhorda/eclipse (Apache-2.0), **public since 2026-11-28**, with
   `v0.1.0`, `v0.2.0`, `v0.3.0`, `v0.3.1`, `v0.4.0` and `v0.4.1` tagged and released as x86_64
@@ -2757,7 +2757,7 @@ is a request rather than a plan: kept so it is not lost in a chat log.
 ```sh
 cd ~/src/eclipse
 git pull                              # repo: github.com/mmhorda/eclipse
-CARGO_NET_OFFLINE=1 ./verify.sh      # 1 151 tests, fmt + clippy, must be green
+CARGO_NET_OFFLINE=1 ./verify.sh      # 1 164 tests, fmt + clippy, must be green
 ./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why
 ```
 

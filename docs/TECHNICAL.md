@@ -1593,6 +1593,73 @@ Two absences are deliberate. A config that does not parse is a finding, not a re
 there is no `[skills] disabled` list to repair a broken skill into — adding one for the doctor's
 benefit would be a config key with a single reader.
 
+## A timeout is a silence budget, not a deadline
+
+`provider.timeout_secs` is applied as reqwest's `connect_timeout` plus a per-read idle timeout, and
+**never** as `.timeout()` on the client. `.timeout()` bounds the whole request including the body,
+which turns "give up if the endpoint is dead" into "cut the reply off after N seconds" — and a
+reasoning model on a local GPU produces 12 000 tokens in two minutes, so the two readings differ by
+exactly one working feature.
+
+Three places read the budget, and all three are per-read:
+
+- `send`, wrapped in `tokio::time::timeout(self.idle, …)` — a server that accepts the connection
+  and says nothing;
+- the streaming loop's `resp.chunk()` — each chunk, so a reply that keeps arriving is never cut;
+- `read_json_reply_timed`'s chunk loop, for a server that ignored `stream: true`. Reading the whole
+  body with `resp.text()` under one timeout put the wall clock back, which is how the second door
+  was found: the test that streams through `chat` failed after the first fix.
+
+Silence is reported as silence — `the endpoint sent nothing for 120 s mid-reply` — because the
+message is what a person acts on, and "the connection dropped" sends them to look at the network.
+
+## Risk, and why the prompt is not about tools
+
+`risk::danger(command) -> Option<&'static str>` is the single place that decides whether a shell
+call stops for a person. It returns the *reason*, which the approval prompt prints: "destructive"
+alone tells nobody where to look.
+
+It is a word classifier, not a shell parser — a parser here would be a second implementation of
+bash to get wrong, and a false positive costs one question while a false negative costs a
+directory. Two rules make it usable:
+
+- **Segment, not command.** A pipeline runs every segment, so each segment's first word is checked;
+  `cat x | xargs /bin/rm` is caught, `echo done; rm -rf out` is caught, and a path does not hide a
+  name because the last component is what is compared.
+- **Program position only.** A word is a program at the start of a segment and nowhere else, so
+  `grep -rn 'rm -rf' docs/` mentions the pattern without running it.
+
+Whole-command shapes catch what a program name cannot: `git push --force`, `curl … | sh`,
+`of=/dev/sda`, `chmod -R 777 /`. Deliberately absent: `cargo`, `npm`, `git status`, and a plain
+`>` redirect — building, inspecting and writing inside the workspace are the job, and redirect
+targets are what `shell_isolate = "fs"` is for.
+
+`write_file` and `patch` default to `Policy::Allow` because `confine()` already refuses every path
+outside the workspace and the scripts directory. Ask-on-top-of-refusal was a prompt nobody needed,
+and its cost was the habit of answering `y`. `[tools] shell_ask = "always"` keeps the old
+ask-about-everything mode for a machine where that is the point.
+
+## Selection over the rendered pane
+
+The interface captures the mouse, which the wheel needs and which the terminal's own selection
+cannot survive, so selection is drawn and copied here.
+
+A selection is stored in **transcript coordinates** — (line, character) over the lines
+`build_lines` produced — because those are what a row and column on screen refer to after
+wrapping. `transcript()` records the drawn lines as plain text (`App::shown`, behind a `RefCell`
+because drawing takes `&Frame` and `&App`) and the window offset (`shown_top`) plus the pane origin
+(`pane_at`, two `Cell`s); `mouse()` maps a reported row and column back through them.
+
+The highlight is painted by splitting each visible line's spans at the selection's ends and
+`patch`ing the middle with `Modifier::REVERSED`; spans outside the selection keep their own
+colours. The end of a selection is exclusive, the way a cursor is, and a selection whose ends
+coincide is empty — a click must not copy a letter.
+
+Copying is **OSC 52** (`ESC ] 52 ; c ; base64 BEL`) written to stdout: the only route out of the
+alternate screen that works over ssh, where a local clipboard helper knows nothing about the
+remote session. The interface reports how many characters it sent rather than that they landed,
+because a terminal may be configured to ignore the sequence.
+
 ## The interface: the two terminal modes it needs
 
 `ratatui::init()` puts the terminal in raw mode and the alternate screen. It does **not** enable

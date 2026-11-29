@@ -2354,8 +2354,11 @@ mod tests {
         assert!(c.provider.base_url.is_empty());
         assert!(c.provider.api_key.is_none());
         assert!(c.require_provider().is_err());
-        assert_eq!(c.tools.write_file, Policy::Ask);
+        // The file tools confine every path themselves, so the default is not to ask; the shell
+        // asks, but only about commands that cannot be undone.
+        assert_eq!(c.tools.write_file, Policy::Allow);
         assert_eq!(c.tools.shell, Policy::Ask);
+        assert_eq!(c.tools.shell_ask, ShellAsk::Dangerous);
     }
 
     #[test]
@@ -2417,7 +2420,7 @@ mod tests {
         .unwrap();
         assert_eq!(c.provider.base_url, "http://x/v1");
         assert_eq!(c.tools.shell, Policy::Deny);
-        assert_eq!(c.tools.write_file, Policy::Ask);
+        assert_eq!(c.tools.write_file, Policy::Allow);
         assert_eq!(c.agent.max_iterations, 10);
         assert!(c.require_provider().is_ok());
     }

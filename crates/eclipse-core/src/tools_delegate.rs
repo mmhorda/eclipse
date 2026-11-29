@@ -1378,7 +1378,13 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let big = Recording::new(
             vec![
-                Ok(assistant_calling("shell", r#"{"command":"echo hi"}"#)),
+                // A command the shell is actually asked about: `echo hi` would simply run, and a
+                // test that watched it reach the approver would be watching a prompt that no
+                // longer exists.
+                Ok(assistant_calling(
+                    "shell",
+                    r#"{"command":"rm -rf the-build"}"#,
+                )),
                 Ok(Message::assistant("it was declined")),
             ],
             None,
