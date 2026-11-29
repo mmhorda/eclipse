@@ -15,6 +15,18 @@ had to invent, the scrollback can be selected and copied like any other output, 
 no view of its own to scroll: `⇧↑`/`⇧↓`, `PageUp`/`PageDown`, `⌃Home`/`⌃End` and the `scroll` field
 behind them are gone, and `↑`/`↓` walk the prompt history again.
 
+An answer is no longer withheld until it is finished. A reply only ever grows at its end, so every
+line but the one still filling is already final: those print as they complete, and the answer scrolls
+up the way a command's output does instead of landing in one lump when the turn ends. A folded block
+still waits whole — its `+N line(s)` count moves with every line under it, and a printed count would
+be a lie the moment it changed.
+
+The live region takes what the pane leaves, rather than a fixed ten rows, so the composer sits at the
+bottom of the terminal instead of floating under the pane with a void below it, and the streaming
+answer has the height of the screen to arrive in rather than five or six lines to roll up in. The
+window hugs its own bottom edge for the same reason: text belongs next to the composer the reader is
+looking at.
+
 The pane is told how much room it has. It used to be told the window's height, which is ten, so the
 splash quietly demoted itself to its letters-beside-the-facts arrangement and the mark vanished; it is
 now given the terminal's height less the window and the header — what a printed pane can actually

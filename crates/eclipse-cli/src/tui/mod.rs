@@ -109,13 +109,14 @@ impl Approver for UiApprover {
 /// Restores the terminal however this function is left, panics included.
 struct Terminal;
 
-/// The live region at the bottom of the screen. The transcript is not drawn in it: the transcript
-/// is printed above it, into the terminal's own scrollback, the way a command's output is. So this
-/// is only as tall as the turn still being written plus the two lines that belong to the reader.
+/// The smallest the live region may be: the turn being written, the turn being typed, and the two
+/// lines that belong to the reader. The transcript is not drawn in it — it is printed above it, into
+/// the terminal's own scrollback — so anything the region is given beyond this is room to watch the
+/// answer arrive in.
 pub const LIVE_HEIGHT: u16 = 10;
 
 impl Terminal {
-    fn enter() -> anyhow::Result<(Self, ratatui::DefaultTerminal)> {
+    fn enter(app: &App) -> anyhow::Result<(Self, ratatui::DefaultTerminal, usize)> {
         // A clean slate before the first line: `2J` clears the screen, `H` puts the cursor at the
         // top of it, and `3J` clears the scrollback the shell left behind. Without the third one the
         // banner starts under whatever the last command printed, and the two read as one document.
@@ -130,14 +131,34 @@ impl Terminal {
         // Hermes makes, and the one a reader already knows how to use. The transcript lives in the
         // ordinary buffer, so a wheel notch scrolls real history instead of a viewport this program
         // would have to invent.
+        // How tall the live region gets: everything the opening pane does not need, so the composer
+        // sits at the bottom of the terminal instead of floating under the pane with a void below
+        // it. The pane is measured at the width it will be printed at, first with all the room the
+        // floor leaves it, and then the region takes exactly what is left.
+        let (cols, rows) = ratatui::crossterm::terminal::size()?;
+        let (cols, rows) = (cols as usize, rows as usize);
+        let floor = LIVE_HEIGHT as usize;
+        let budget = rows.saturating_sub(floor + 1);
+        let pane = match app.blocks.first() {
+            Some(app::Block::Welcome(welcome)) => {
+                view::welcome_height(welcome, app.session.as_deref(), cols, budget)
+            }
+            _ => 0,
+        };
+        let live = rows
+            .saturating_sub(1 + pane)
+            .max(floor)
+            .min(rows.saturating_sub(2)) as u16;
+        let room = rows.saturating_sub(live as usize + 1);
+
         let terminal = ratatui::init_with_options(ratatui::TerminalOptions {
-            viewport: ratatui::Viewport::Inline(LIVE_HEIGHT),
+            viewport: ratatui::Viewport::Inline(live),
         });
         // Bracketed paste, because without it every newline inside a paste arrives as `Enter`,
         // and this interface reads `Enter` as "submit". A 2 kB paste became a dozen attempts to
         // start a run, each one refused with "a run is in flight".
         let _ = execute!(out, EnableBracketedPaste);
-        Ok((Self, terminal))
+        Ok((Self, terminal, room))
     }
 }
 
@@ -242,7 +263,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
         allows: SessionAllows::new(),
     };
 
-    let (_terminal, mut terminal) = Terminal::enter()?;
+    let (_terminal, mut terminal, room) = Terminal::enter(&app)?;
 
     let mut running_cancel: Option<Cancel> = None;
 
@@ -256,7 +277,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     })?;
 
     // First paint before the first keystroke: an empty terminal is not an interface.
-    paint(&mut terminal, &mut app)?;
+    paint(&mut terminal, &mut app, room)?;
 
     while !app.quit {
         let event = rx.recv_timeout(Duration::from_millis(90));
@@ -429,7 +450,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
             Err(RecvTimeoutError::Disconnected) => break,
         }
         if redraw {
-            paint(&mut terminal, &mut app)?;
+            paint(&mut terminal, &mut app, room)?;
         }
     }
     Ok(())
@@ -942,13 +963,12 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
 /// A terminal's scrollback is append-only, so nothing here may be printed twice and nothing may be
 /// printed while it is still changing. `stable_line_count` says where the finished lines end, and
 /// the watermark in `App` says where printing left off.
-fn paint(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Result<()> {
+fn paint(
+    terminal: &mut ratatui::DefaultTerminal,
+    app: &mut App,
+    room: usize,
+) -> anyhow::Result<()> {
     let width = terminal.size()?.width as usize;
-    // What the pane may occupy above the window, with one row for the header printed under it. A
-    // pane that asked for more would still be printed, and its top would scroll off the screen.
-    let room = (terminal.size()?.height as usize)
-        .saturating_sub(LIVE_HEIGHT as usize)
-        .saturating_sub(1);
     let stable = view::stable_line_count(app, width, room);
     if stable > app.committed {
         let lines = view::transcript_lines(app, width, room);
