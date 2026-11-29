@@ -49,6 +49,9 @@ pub enum UiEvent {
     /// A session that has been read back: its id, its transcript, and whether it was cut off
     /// mid-tool-call.
     Resumed(Result<(String, Vec<Block>, bool), String>),
+    /// What the endpoint advertises for the model now in use, after a switch. `None` leaves
+    /// the budget alone: a missing window is not a reason to invent one.
+    Budget(Option<usize>),
     /// Nothing happened; exists so the spinner turns and the elapsed time moves.
     Tick,
 }
@@ -242,7 +245,14 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 redraw = true;
             }
             Ok(UiEvent::Models(route, Ok(models))) => {
+                app.listing_models = false;
                 app.set_models_from(route, models);
+                redraw = true;
+            }
+            Ok(UiEvent::Budget(budget)) => {
+                if let Some(b) = budget {
+                    app.set_budget(b);
+                }
                 redraw = true;
             }
             Ok(UiEvent::Sessions(Ok(items))) => {
@@ -265,6 +275,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 redraw = true;
             }
             Ok(UiEvent::Models(route, Err(why))) => {
+                app.listing_models = false;
                 app.note(
                     NoteKind::Warn,
                     match &route {
@@ -311,7 +322,13 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                         });
                     }
                     Action::PickModel(name, route) => {
+                        // The old name, so "did it change" is a real question: `apply_model`
+                        // updates both copies on success.
+                        let before = app.model.clone();
                         apply_model(&l, &mut app, name, route.as_deref(), &mut model);
+                        if app.model != before {
+                            reprobe_budget(&l);
+                        }
                     }
                     Action::PickProvider(route) => {
                         ask_models_from(&l, &mut app, Some(route));
@@ -478,6 +495,7 @@ fn ask_models_from(l: &Loop, app: &mut App, route: Option<String>) {
             None => "asking the endpoint which models it serves…".to_string(),
         },
     );
+    app.listing_models = true;
     let agent = Arc::clone(&l.agent);
     let tx = l.tx.clone();
     l.handle.spawn(async move {
@@ -486,6 +504,22 @@ fn ask_models_from(l: &Loop, app: &mut App, route: Option<String>) {
             .await
             .map_err(|e| format!("{e:#}"));
         let _ = tx.send(UiEvent::Models(route, listed));
+    });
+}
+
+/// Ask the endpoint what the model now in use can hold. A configured budget wins, so the
+/// probe is skipped entirely then — the readout is not allowed to disagree with the config.
+fn reprobe_budget(l: &Loop) {
+    if l.agent.context_budget() > 0 {
+        return;
+    }
+    let agent = Arc::clone(&l.agent);
+    let tx = l.tx.clone();
+    l.handle.spawn(async move {
+        let window = agent
+            .advertised_context_window(std::time::Duration::from_secs(2))
+            .await;
+        let _ = tx.send(UiEvent::Budget(window));
     });
 }
 
@@ -694,6 +728,13 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
             let text = app.take();
             let trimmed = text.trim().to_string();
             if trimmed.is_empty() {
+                // A list that is still on its way is not a keystroke that did nothing.
+                if app.listing_models {
+                    app.note(
+                        NoteKind::Info,
+                        "still asking the endpoint which models it serves…",
+                    );
+                }
                 return Action::None;
             }
             if let Some(cmd) = trimmed.strip_prefix('/') {
@@ -1433,6 +1474,24 @@ mod tests {
         let mut a = app();
         a.set_models_from(None, vec![]);
         assert!(a.picker.is_none());
+    }
+
+    #[test]
+    fn enter_while_the_model_list_is_on_its_way_says_so() {
+        let mut a = app();
+        a.listing_models = true;
+        // Enter with nothing typed: the old behaviour was silence, which reads as a lost key.
+        assert!(matches!(act(&mut a, key(KeyCode::Enter)), Action::None));
+        assert!(
+            matches!(a.blocks.last(), Some(Block::Note { text, .. }) if text.contains("still asking")),
+            "the wait is named: {:?}",
+            a.blocks.last()
+        );
+        // Once the answer is in, silence is back to meaning "nothing to send".
+        a.listing_models = false;
+        let before = a.blocks.len();
+        act(&mut a, key(KeyCode::Enter));
+        assert_eq!(a.blocks.len(), before);
     }
 
     #[test]

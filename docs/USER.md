@@ -1002,6 +1002,11 @@ eclipse run --max-iterations 3 "what changed today?"  # this run gets 3 turns, n
 - Reasoning-capable backends stream `reasoning_content`: the TUI shows it as a dim block above
   the reply, and the dashboard emits it as a `reasoning` event. It is carried structurally and
   is skipped from the request body unless the wire profile says the backend wants it.
+- **The context figure is the model's own window.** When `provider.context_budget_tokens` is
+  untouched (0), the readout shows what the endpoint advertises for the model that will answer
+  next — and re-asks after `/model` switches to a different model or route, because the window
+  belongs to the model, not to the process. A configured budget always wins; an endpoint that
+  advertises nothing leaves the figure as a plain token count.
 - **Cassettes.** `eclipse run --cassette <name>` records the run's provider traffic to
   `<state>/cassettes/<name>.json` and saves on a completed run (a half-recorded cassette
   would read as a real one, so a failed run records nothing). `eclipse run --replay-cassette

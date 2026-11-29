@@ -197,6 +197,10 @@ pub struct App {
     pub menu: Option<Menu>,
     /// What the endpoint last said it serves; empty until `/model` asks.
     pub models: Vec<String>,
+    /// True while `/model` is waiting on the endpoint's answer. Visible in the readout and
+    /// named if a key is pressed in the meantime: a list that is one second away must not look
+    /// like a keystroke that did nothing.
+    pub listing_models: bool,
     pub workspace: String,
     pub quit: bool,
     /// Increments on every event, so the spinner has something to turn with.
@@ -483,6 +487,7 @@ impl App {
             profile,
             model: model.to_string(),
             models: Vec::new(),
+            listing_models: false,
             picker: None,
             menu: None,
             workspace: workspace.to_string(),
@@ -649,6 +654,14 @@ impl App {
             }
         }
         self.models.iter().find(|m| *m == arg).cloned()
+    }
+
+    /// The budget the endpoint advertised for the model now in use. A configured
+    /// `context_budget_tokens` always wins, so this is only called when there is none.
+    pub fn set_budget(&mut self, budget: usize) {
+        if budget > 0 {
+            self.status.budget = budget;
+        }
     }
 
     /// The name in the header is the model that will answer next; keep it honest.
@@ -1094,6 +1107,19 @@ mod tests {
 
     fn app() -> App {
         App::new(Status::new("m", "h:1", 1000, "/w".into()), "m", "/w", None)
+    }
+
+    #[test]
+    fn a_probed_budget_replaces_the_readout_and_zero_leaves_it_alone() {
+        let mut a = app();
+        assert_eq!(a.status.budget, 1000);
+        a.set_budget(0);
+        assert_eq!(
+            a.status.budget, 1000,
+            "a missing window is not a budget of zero"
+        );
+        a.set_budget(327_680);
+        assert_eq!(a.status.budget, 327_680, "the model's own window wins");
     }
 
     #[test]

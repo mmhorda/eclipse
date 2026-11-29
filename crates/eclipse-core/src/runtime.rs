@@ -631,6 +631,21 @@ impl Agent {
         self.provider_cfg.as_ref()
     }
 
+    /// What the selected route says the model that will answer next can hold. `None` when it
+    /// says nothing usable, which is not an error: the caller keeps whatever budget it had.
+    /// Asked after a model switch, because the window belongs to the model, not to the process.
+    pub async fn advertised_context_window(&self, timeout: std::time::Duration) -> Option<usize> {
+        let cfg = self.selected_config()?;
+        let model = self.model().unwrap_or_else(|| cfg.model.clone());
+        crate::provider::advertised_context_window(
+            &cfg.base_url,
+            cfg.api_key.as_deref(),
+            &model,
+            timeout,
+        )
+        .await
+    }
+
     /// Where the route chain came from.
     pub fn chain_source(&self) -> crate::config::ChainSource {
         self.chain_source

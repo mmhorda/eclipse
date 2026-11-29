@@ -874,6 +874,12 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(FAINT),
         ));
     }
+    if app.listing_models {
+        left.push(Span::styled(
+            " · listing models",
+            Style::default().fg(FAINT),
+        ));
+    }
 
     let mut right: Vec<Span> = Vec::new();
     right.push(Span::styled(

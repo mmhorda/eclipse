@@ -6,6 +6,16 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+- **The context budget follows the model, not the process.** Switching to a model with a
+  different window (or a different route) left the readout showing the window the process
+  started with — 328K stayed on screen after moving to a model that serves 131K, and the other
+  way round. A successful switch now asks the endpoint again (`Agent::advertised_context_window`)
+  and the readout adopts the answer; a configured `context_budget_tokens` still wins, and a
+  failed probe leaves the budget alone rather than inventing one.
+- **`/model` says it is waiting.** The endpoint's model list is a request, not a keystroke: the
+  readout shows `· listing models` while it is out, and Enter during that window says "still
+  asking the endpoint which models it serves…" instead of doing nothing silently.
+
 - **The advertised context window is read for the configured model, not the first row.** A
   multi-model endpoint (llama-swap namespaces ids as `provider/model`) was reporting whichever
   model the server listed first — the status line showed 131K while the configured model
