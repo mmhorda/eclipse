@@ -1858,26 +1858,21 @@ check = "daily"
 # releases = "https://api.github.com/repos/mmhorda/eclipse/releases/latest"
 
 [hooks]
-# In-process hooks on the agent loop. BOTH ON BY DEFAULT, and for the same reason: what the
-# agent does not know it will get wrong.
-#   recall-sessions  puts the closest earlier sessions in front of the model before its first
-#                    request — a computed full-text search over this profile's archive, no
-#                    model call. A tool the model may call only helps a model that suspects
-#                    it should ask; a memory is knowing before you answer.
+# In-process hooks on the agent loop. ONE IS ON BY DEFAULT: what the agent does not know it will
+# get wrong.
 #   redact-secrets   keeps a secret out of a tool result (a `.env` you read, a command that
 #                    prints a key) before it reaches the model or the stored session.
+#   recall-sessions  searches this profile's archive with your prompt and puts up to `results`
+#                    earlier sessions in front of the model before its first request. It is NOT
+#                    in the default order and has no table here: a new session is a new session,
+#                    and a keyword match on the first prompt is a poor guess at what is relevant —
+#                    it puts the previous topic in front of a model asked about a different one.
+#                    The agent has `session_search` and can choose to use it. To turn recall on,
+#                    add "recall-sessions" to `order`; its settings are `results` (3),
+#                    `budget_chars` (1200), `min_query_chars` (24, so "yes" is not a query) and
+#                    `include_this_session` (false — the current transcript is already sent).
 # This list is the run order. `order = []` turns every hook off.
-order = ["recall-sessions", "redact-secrets"]
-
-[hooks.recall-sessions]
-# How many earlier sessions one prompt may recall, and the hard cap on the text that adds.
-# A prompt shorter than `min_query_chars` is not searched: "yes" is not a query.
-results = 3
-budget_chars = 1200
-min_query_chars = 24
-# Off, because this is a memory of *earlier* sessions and the current transcript is already in
-# the request. Turn it on to search the session being written too.
-include_this_session = false
+order = ["redact-secrets"]
 
 [hooks.redact-secrets]
 # Literal strings that must never be redacted (a fixture key you use in tests, say). Matched
@@ -2208,8 +2203,9 @@ mod tests {
         let c = load_hooks("").unwrap();
         assert_eq!(c.hooks.order, want);
         assert!(
-            want.contains(&"recall-sessions"),
-            "a memory that has to be switched on is one nobody has"
+            !want.contains(&"recall-sessions"),
+            "a new session is a new session: recall is opt-in, and `session_search` is how the \
+             agent reaches the archive"
         );
     }
 
@@ -2324,14 +2320,28 @@ mod tests {
             "the starter config writes the order it ships with"
         );
         assert_eq!(c.hooks.order, Config::default().hooks.order);
-        let recall = match c.hooks.settings.get("recall-sessions") {
-            Some(toml::Value::Table(t)) => t,
-            other => panic!("[hooks.recall-sessions] is missing from the starter: {other:?}"),
-        };
-        assert_eq!(
-            recall.get("results").and_then(toml::Value::as_integer),
-            Some(3),
-            "the value in the file is the value in the struct"
+        // A settings table for a hook that is not in `order` would be a table that can never
+        // run — the config parser refuses it, correctly. So the starter documents the knob in
+        // the `[hooks]` comment and configures nothing.
+        assert!(
+            !c.hooks.settings.contains_key("recall-sessions"),
+            "recall-sessions is off, so the starter must not configure it"
+        );
+        let text = STARTER_CONFIG;
+        for knob in [
+            "results",
+            "budget_chars",
+            "min_query_chars",
+            "include_this_session",
+        ] {
+            assert!(
+                text.contains(knob),
+                "the starter should name `{knob}` somewhere"
+            );
+        }
+        assert!(
+            text.contains("session_search"),
+            "the starter should say what the agent uses instead"
         );
         assert!(c.hooks.settings.contains_key("redact-secrets"));
         crate::hooks::validate(&c.hooks).expect("the starter config's hooks validate");

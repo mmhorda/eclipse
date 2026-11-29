@@ -6,6 +6,33 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+_Nothing yet._
+
+## [0.5.2] — 2026-11-29
+
+### Copy and paste with the mouse
+
+Right-click over the transcript opens a small menu — Copy, Paste, Clear selection — and a drag
+selects without copying anything by itself. `shift+ctrl+c` copies the selection, `shift+ctrl+v`
+pastes (`ctrl+v` too — the legacy keyboard protocol gives both the same byte), and `shift+insert`
+and `shift+drag` still reach the terminal for anyone who wants the screen as plain text.
+
+Copy goes through `wl-copy`, `xclip` or `xsel` when one is installed and falls back to OSC 52, and
+the note says which route ran: OSC 52 is a send, and a terminal configured to refuse it refuses it
+in silence, which is what "mouse copy does nothing" looked like. The wheel, the selection and the
+menu all exist here for the same reason — mouse capture is what buys the wheel, and it is also
+what takes the terminal's own selection and menu away.
+
+### A new session is a new session
+
+`recall-sessions` is no longer on by default. It searched the archive with the first prompt of a
+new session and pasted up to three earlier matches into the request before the model had said
+anything — so a new topic started out carrying the previous one, chosen by keyword overlap, and an
+agent that reads "## Recalled from earlier sessions" anchors on it. The archive is reachable the
+way it should be: `session_search`, when the agent decides it needs history, with a query it wrote
+itself. The hook is still there; name it in `[hooks] order` to turn it back on, and `config show`
+now prints off hooks as `- recall-sessions @ on_completion_call (off)`.
+
 ## [0.5.1] — 2026-11-29
 
 Four things found by using it, and one of them was not what it looked like.

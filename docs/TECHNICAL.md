@@ -1593,6 +1593,60 @@ Two absences are deliberate. A config that does not parse is a finding, not a re
 there is no `[skills] disabled` list to repair a broken skill into — adding one for the doctor's
 benefit would be a config key with a single reader.
 
+## Mouse capture is why the clipboard is our problem
+
+`EnableMouseCapture` is what makes the wheel a `Mouse` event instead of an arrow key, and it is
+also what takes the terminal's own selection and right-click menu away: with mouse reporting on, a
+terminal sends the press to the program and does not start a selection (⇧ is the escape hatch, and
+terminals implement it themselves). So the two things people actually do with the mouse — select
+text, and copy or paste it — have to be here.
+
+What is here is deliberately small:
+
+- A drag selects over `App::shown`, the lines the pane actually drew, so the selection is what is
+  on the screen and not a guess at the transcript's layout. Dragging past the top or bottom edge
+  scrolls, because a selection that cannot leave one screen is not a selection.
+- The selection does **not** copy on mouse-up. A copy you did not ask for, to a clipboard you
+  cannot see, is a copy whose success you have to discover later — and in a terminal that refuses
+  OSC 52, it silently does nothing at all.
+- Button 2 opens a menu (Copy / Paste / Clear), and the clipboard keys are `shift+ctrl+c` and
+  `ctrl+v` (with `shift+ctrl+v` as the same binding). Those are the keys a terminal would own if it
+  owned the selection, so they are taken here rather than left dead; `shift+insert` is untouched and
+  still the terminal's paste. Plain `ctrl+v` is bound because the legacy keyboard protocol encodes
+  shift+ctrl+v and ctrl+v identically — a shift-only binding is dead on most terminals. Plain
+  `ctrl+c` is *not* touched: it stays "stop the run", so a terminal that folds shift+ctrl+c into
+  ctrl+c cancels rather than copies, which is why the menu is the route that always works.
+
+`tui/clipboard.rs` prefers a real tool — `wl-copy`/`wl-paste` on Wayland, then `xclip`, then
+`xsel` — because a tool either works or exits non-zero, and that is observable. OSC 52 is the
+fallback, and it is a *send*: nothing in this program can learn whether the terminal honoured it.
+Hence `Method`, and hence the note that says which route ran. The `PATH` searched is a field on
+`App`, not a global read at the point of use, so the tests hand it a directory of stand-in scripts
+and never touch the clipboard of whoever runs the suite.
+
+## Why recall is not a default
+
+`hooks::DEFAULT_ORDER` is `["redact-secrets"]`. `recall-sessions` is shipped, tested and available,
+and deliberately not in it.
+
+The argument for having it on was that a tool only helps a model that suspects it should look, so
+knowing before you answer beats searching. The argument against is what actually happened: the
+hook runs a full-text query built from the *first prompt* of a new session, so a new topic arrives
+with the previous topic's three sessions stapled to it — a recency-weighted guess, chosen by
+keyword overlap, presented as context. An LLM does not treat that as a maybe; it anchors. And the
+first prompt is the worst possible query, because the user has not said enough yet.
+
+So the archive is reached the way every other durable store is: by a tool the model may call, with
+a query the model writes, at the moment it decides the answer needs history. `session_search`
+already exists and already reads the same store, including the compiled handoffs that cite rows.
+
+The hook stays implemented because "put the team's last three sessions in front of me" is a real
+want for a standup bot. Naming it in `order` turns it on; `describe()` prints it as
+`- recall-sessions @ on_completion_call (off)` so `eclipse config show` answers the question
+without reading code. A `[hooks.recall-sessions]` table with the hook *not* in `order` is a parse
+error rather than a silent no-op, which is why the starter documents its knobs in the comment and
+configures nothing.
+
 ## A timeout is a silence budget, not a deadline
 
 `provider.timeout_secs` is applied as reqwest's `connect_timeout` plus a per-read idle timeout, and

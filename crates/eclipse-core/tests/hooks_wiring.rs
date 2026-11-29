@@ -202,10 +202,9 @@ async fn without_the_hook_a_subagent_reads_the_secret_which_is_why_the_test_abov
     assert!(has(&r.stored, KEY));
 }
 
-/// The memory half of `[hooks]`: a session that came before this one is in the *first* request,
-/// before the model has had any chance to ask for it.
-#[tokio::test]
-async fn an_earlier_session_is_in_the_first_request_of_a_new_one() {
+/// Run one new session against an archive that already holds a relevant one, with the hooks
+/// section spelled by the caller, and return the first request the model received.
+async fn run_against_archive(hooks: &str) -> (Vec<String>, Vec<String>) {
     let (base, seen) = serve(false).await;
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
@@ -217,7 +216,7 @@ async fn an_earlier_session_is_in_the_first_request_of_a_new_one() {
         home.join(".eclipse/config.toml"),
         format!(
             "[provider]\nbase_url = \"{base}\"\nmodel = \"m\"\nstream = false\nmax_retries = 0\n\
-             [tools]\nworkspace_root = \"{}\"\n",
+             [tools]\nworkspace_root = \"{}\"\n{hooks}",
             ws.display()
         ),
     )
@@ -251,10 +250,42 @@ async fn an_earlier_session_is_in_the_first_request_of_a_new_one() {
         .expect("the run finishes");
 
     let requests = seen.lock().unwrap().clone();
-    let first = requests.first().expect("at least one request");
+    assert!(!requests.is_empty(), "at least one request");
+    let reported = notes.lock().unwrap().clone();
+    (requests, reported)
+}
+
+/// A new session is a new session: nothing from the archive is in front of the model until the
+/// model asks for it. This is the rule the default order exists to state.
+#[tokio::test]
+async fn a_new_session_carries_no_earlier_session_unless_asked() {
+    let (requests, _reported) = run_against_archive("").await;
+    let first = &requests[0];
+    assert!(
+        !first.contains("## Recalled from earlier sessions"),
+        "the first request of a new session carries earlier work: {first}"
+    );
+    assert!(
+        !first.contains("rotate the deploy token every Monday"),
+        "the earlier session's text reached the model: {first}"
+    );
+    // The route to the archive is still there, and still a tool the model chooses to call.
+    assert!(
+        first.contains("session_search"),
+        "the tool is offered: {first}"
+    );
+}
+
+/// The hook is not gone, it is opt-in: named in `order`, it puts an earlier session in the first
+/// request again, which is what a standup bot would want.
+#[tokio::test]
+async fn naming_recall_in_the_order_puts_an_earlier_session_in_the_first_request() {
+    let (requests, reported) =
+        run_against_archive("[hooks]\norder = [\"recall-sessions\", \"redact-secrets\"]\n").await;
+    let first = &requests[0];
     assert!(
         first.contains("## Recalled from earlier sessions"),
-        "the first request carries no memory: {first}"
+        "the first request carries no memory though recall was asked for: {first}"
     );
     assert!(
         first.contains("session `earlier-deploy`") || first.contains("deploy notes"),
@@ -275,9 +306,8 @@ async fn an_earlier_session_is_in_the_first_request_of_a_new_one() {
         .count();
     assert_eq!(recalled, 1, "the memory was injected {recalled} times");
 
-    let notes = notes.lock().unwrap().clone();
     assert!(
-        notes.iter().any(|n| n.contains("recall-sessions added")),
-        "the injection was not reported: {notes:?}"
+        reported.iter().any(|n| n.contains("recall-sessions added")),
+        "the injection was not reported: {reported:?}"
     );
 }

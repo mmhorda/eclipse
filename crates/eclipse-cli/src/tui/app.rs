@@ -14,6 +14,61 @@ use eclipse_core::AgentEvent;
 /// the reader can see and point at — rather than a range of the model's text, which wraps
 /// differently at every width.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What the right-click menu offers. The terminal's own menu is unavailable while mouse capture
+/// is on — capture is what buys the wheel — so the two things that menu is used for live here,
+/// which also makes them the same keys on every terminal.
+pub struct ContextMenu {
+    /// Where the click landed, in screen cells, and the frame it landed in.
+    pub at: (u16, u16),
+    pub frame: (u16, u16),
+    /// The highlighted item, and whether Copy has anything to act on.
+    pub pick: usize,
+    pub has_selection: bool,
+}
+
+impl ContextMenu {
+    pub const ITEMS: [&'static str; 3] = ["Copy", "Paste", "Clear selection"];
+    /// Wide enough for the longest label and one cell of padding either side of the border.
+    pub const WIDTH: u16 = 21;
+
+    pub fn new(at: (u16, u16), frame: (u16, u16), has_selection: bool) -> Self {
+        Self {
+            at,
+            frame,
+            // Copy first, and highlighted when it can do something: a menu that opens on
+            // something greyed out is a menu that opens on a dead end.
+            pick: if has_selection { 0 } else { 1 },
+            has_selection,
+        }
+    }
+
+    /// Where the box is drawn: right of the click and below it, kept inside the frame. Clamping
+    /// matters at the edge, where the click itself is the last cell of the screen.
+    pub fn rect(&self) -> (u16, u16, u16, u16) {
+        let (fw, fh) = self.frame;
+        let h = Self::ITEMS.len() as u16 + 2;
+        let x = self.at.1.min(fw.saturating_sub(Self::WIDTH + 1));
+        let y = self.at.0.min(fh.saturating_sub(h + 1));
+        (x, y, Self::WIDTH, h)
+    }
+
+    /// Which item a click at `(row, column)` landed on, if any.
+    pub fn item_at(&self, row: u16, column: u16) -> Option<usize> {
+        let (x, y, w, h) = self.rect();
+        if row <= y || row >= y + h - 1 || column <= x || column >= x + w {
+            return None;
+        }
+        // Rows start after the top border.
+        let index = (row - y - 1) as usize;
+        (index < Self::ITEMS.len()).then_some(index)
+    }
+
+    pub fn move_by(&mut self, by: isize) {
+        let n = Self::ITEMS.len() as isize;
+        self.pick = ((self.pick as isize + by).rem_euclid(n)) as usize;
+    }
+}
+
 pub struct Selection {
     pub anchor: (usize, usize),
     pub head: (usize, usize),
@@ -256,6 +311,16 @@ pub struct App {
     pub pane_at: std::cell::Cell<(u16, u16)>,
     /// A selection in transcript coordinates: (line, character), in the order they were made.
     pub selection: Option<Selection>,
+    /// The right-click menu, when it is up. It carries its own rectangle: only the frame knows
+    /// where the box landed, and hit-testing a click has to agree with it exactly.
+    pub context: Option<ContextMenu>,
+    /// The size of the last frame, so a click can be turned into a menu rectangle before the
+    /// next draw. Zero until something has been painted, and no menu opens until then.
+    pub frame: std::cell::Cell<(u16, u16)>,
+    /// The `PATH` the clipboard tools are looked up in. A field rather than a global read at the
+    /// point of use, so the tests can hand it a directory of stand-ins and never touch the
+    /// clipboard of whoever runs them.
+    pub clipboard_path: std::ffi::OsString,
     /// Whether reasoning is shown at its full length. Off by default: a reasoning model can
     /// spend a page and a half before it says anything, and the point of the block while it
     /// streams is "still working", not the text. Ctrl+T toggles it for every block at once —
@@ -694,6 +759,9 @@ impl App {
             shown_top: std::cell::Cell::new(0),
             pane_at: std::cell::Cell::new((0, 0)),
             selection: None,
+            context: None,
+            frame: std::cell::Cell::new((0, 0)),
+            clipboard_path: crate::tui::clipboard::path(),
             show_thinking: false,
             session: status.session.clone(),
             status,

@@ -572,11 +572,15 @@ pub const SHIPPED: &[HookInfo] = &[
 
 /// What `[hooks] order` is when the section is absent.
 ///
-/// Recall is on by default for the same reason redaction is: it is the difference between an
-/// agent that knows what was decided last week and one that asks again. It is local, computed,
-/// bounded and silent unless it fires, and `order = []` or a line removed from the list turns
-/// it off.
-pub const DEFAULT_ORDER: &[&str] = &["recall-sessions", "redact-secrets"];
+/// Redaction only. Recall used to be here too, on the argument that "a memory is knowing before
+/// you answer" — and that argument was wrong in a way that is easy to see from the outside: a new
+/// session is not new if the first request already carries the last three, chosen by a keyword
+/// match on the prompt. A person who wanted last week's decision to count would say so; a person
+/// starting a fresh topic gets their previous topic pushed at the model, and an agent that reads
+/// `## Recalled from earlier sessions` will anchor on it. `session_search` is the honest form of
+/// the same feature: the model decides it needs the archive, and chooses the query. Recall stays
+/// implemented and stays available — naming it in `order` turns it back on.
+pub const DEFAULT_ORDER: &[&str] = &["redact-secrets"];
 
 /// The `allow` list of `[hooks.redact-secrets]`, validated.
 fn redact_allow(table: &toml::value::Table) -> Result<Vec<String>, String> {
@@ -1024,8 +1028,9 @@ pub fn describe(section: &HooksConfig) -> Vec<String> {
         )];
     }
     let mut lines = vec![
-        "# hooks, in run order (recall-sessions and redact-secrets are on by default; \
-         `order = []` turns every hook off):"
+        "# hooks, in run order (redact-secrets is on by default; recall-sessions is available and \
+         off, because a new session is a new session — the agent reaches the archive through \
+         `session_search`. `order = []` turns every hook off):"
             .to_string(),
     ];
     for (n, name) in section.order.iter().enumerate() {
@@ -1034,6 +1039,13 @@ pub fn describe(section: &HooksConfig) -> Vec<String> {
             .find(|h| h.name == name)
             .map_or("(unknown)", |h| h.point);
         lines.push(format!("#   {}. {name} @ {point}", n + 1));
+    }
+    // A hook that is shipped but not in the order is the one people ask about: it has settings in
+    // their config and no effect. Naming it here is cheaper than reading hooks.rs.
+    for hook in SHIPPED {
+        if !section.order.iter().any(|n| n == hook.name) {
+            lines.push(format!("#   - {} @ {} (off)", hook.name, hook.point));
+        }
     }
     lines
 }
@@ -1753,18 +1765,24 @@ mod tests {
 
     #[test]
     fn config_show_names_the_order_and_the_point_each_hook_is_wired_at() {
+        // Recall is available but not default: the header says which hooks are on and which
+        // are merely known, so `config show` answers "why did a new session have old text in
+        // it" without reading this file.
         let on = describe(&Config::default().hooks);
         assert!(
-            on[0].contains("recall-sessions and redact-secrets are on by default"),
+            on[0].contains("redact-secrets is on by default") && on[0].contains("recall-sessions"),
             "{on:?}"
         );
-        assert_eq!(on[1], "#   1. recall-sessions @ on_completion_call");
-        assert_eq!(on[2], "#   2. redact-secrets @ on_outcome");
+        assert_eq!(on[1], "#   1. redact-secrets @ on_outcome");
+        assert_eq!(on[2], "#   - recall-sessions @ on_completion_call (off)");
+        // Naming it in `order` turns it on, and the describe line stops saying `(off)`.
+        let back_on = describe(&config("[hooks]\norder = [\"recall-sessions\"]\n").hooks);
+        assert_eq!(back_on[1], "#   1. recall-sessions @ on_completion_call");
         let off = describe(&config("[hooks]\norder = []\n").hooks);
         assert_eq!(off.len(), 1);
         assert!(off[0].starts_with("# hooks: none"), "{off:?}");
         assert!(
-            off[0].contains("[\"recall-sessions\", \"redact-secrets\"]"),
+            off[0].contains("the default is [\"redact-secrets\"]"),
             "{off:?}"
         );
     }
