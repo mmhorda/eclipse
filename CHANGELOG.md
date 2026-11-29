@@ -6,7 +6,9 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
-## [0.5.0] — settings you can change, a doctor, and the archive as memory
+## [0.5.0] — 2026-11-29
+
+Settings you can change, a doctor, and the archive as memory.
 
 Three milestones: M23 (sessions you can manage), M24 (settings in both surfaces and
 `eclipse doctor`), M26 (the archive as memory).
