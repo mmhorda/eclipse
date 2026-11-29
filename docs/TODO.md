@@ -2590,8 +2590,10 @@ the lookup tools are disabled too. Size **M**.
 **Done, and verified twice: by test and by hand against the local model.**
 
 - `hooks::RecallSessions` with `RecallSettings { results, budget_chars, min_query_chars,
-  include_this_session }`, `SHIPPED` and `DEFAULT_ORDER` carrying it, `describe()` naming both
-  hooks in `config show`, and the starter config documenting the table. `hooks::from_config`
+  include_this_session }`, `SHIPPED` carrying it, `describe()` naming both hooks in `config show`,
+  and the starter config documenting the knobs. It is **not** in `DEFAULT_ORDER`: the section above
+  was written when it was, and a new session carrying the previous topic turned out to be the
+  wrong trade — see "Why recall is not a default" in `docs/TECHNICAL.md`. `hooks::from_config`
   now takes `&SessionStore` — the one builder, so a hook cannot invent its own state directory.
 - `recall_terms` (content words, stopwords, dedupe, ten max) is a public function with its own
   test: it is the part that decides what the archive is asked, and it must be the same answer
@@ -2773,3 +2775,28 @@ neither takes a direct push. A change is a short-lived branch (`feat/…`, `fix/
 `main` moves only by a pull request from `develop`, and the tag is cut on `main` after the
 release workflow has attached the artefacts. Both branches are protected: a pull request is
 required, `verify` must pass, force pushes and deletions are refused.
+## M27 — The mouse owns what capture took
+
+**Why this exists.** `EnableMouseCapture` bought the wheel and silently took two other things:
+selection and the right-click menu. The user's report was exactly that — *"mouse copy and paste is
+super weird"*, with the terminal's own paste (`shift+insert`) the only route that worked.
+
+**Done.** Drag-select over the drawn lines, with edge scrolling; a button-2 menu (Copy / Paste /
+Clear selection) placed at the click and clamped inside the frame; `shift+ctrl+c` to copy and
+`ctrl+v`/`shift+ctrl+v` to paste; `tui/clipboard.rs` reading and writing through `wl-copy`/`wl-paste`,
+`xclip`, then `xsel`, and falling back to OSC 52 with a note that says which route ran. A drag no
+longer copies on mouse-up: the selection stays lit until something is done with it. `shift+drag` and
+`shift+insert` are untouched, so the terminal's own selection and paste still work.
+
+**Verified by hand, in a pty** (`xterm-256color`, 100×30, fake provider): a drag over the echoed line
+selected 14 characters, button 2 drew the box, a click on Copy emitted
+`ESC ]52;c;ICAgICAg4paE4paE4paE4paE4paE4paEICA= BEL` and noted *"copied 14 character(s) to the
+terminal's clipboard (osc 52; the terminal may refuse it); no clipboard tool worked (xclip: exited
+with exit status: 1)"* — which is the shape of the bug it replaces: on a headless box `xclip` exists
+and has no X server, and a terminal that refuses OSC 52 does so in silence.
+
+**Deliberately not done.** No app-side scrollback of the selection beyond the screen; no clipboard
+history; no middle-click paste (that is the terminal's, and it stays the terminal's); plain `ctrl+c`
+is not a copy — a terminal that folds `shift+ctrl+c` into `ctrl+c` cancels rather than copies, which
+is why the menu is the route that always works. `ctrl+v` is bound as well as `shift+ctrl+v` because
+the legacy keyboard protocol encodes them identically.

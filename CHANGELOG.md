@@ -6,6 +6,19 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Copy and paste with the mouse
+
+Right-click over the transcript opens a small menu — Copy, Paste, Clear selection — and a drag
+selects without copying anything by itself. `shift+ctrl+c` copies the selection, `shift+ctrl+v`
+pastes (`ctrl+v` too — the legacy keyboard protocol gives both the same byte), and `shift+insert`
+and `shift+drag` still reach the terminal for anyone who wants the screen as plain text.
+
+Copy goes through `wl-copy`, `xclip` or `xsel` when one is installed and falls back to OSC 52, and
+the note says which route ran: OSC 52 is a send, and a terminal configured to refuse it refuses it
+in silence, which is what "mouse copy does nothing" looked like. The wheel, the selection and the
+menu all exist here for the same reason — mouse capture is what buys the wheel, and it is also
+what takes the terminal's own selection and menu away.
+
 ### A new session is a new session
 
 `recall-sessions` is no longer on by default. It searched the archive with the first prompt of a

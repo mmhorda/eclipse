@@ -26,6 +26,9 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 
 pub fn draw(f: &mut Frame, app: &App) {
     let area = f.area();
+    // Recorded before anything is drawn: a click can arrive between frames, and a menu opened
+    // then has to be placed in the frame that is about to be drawn, not in one of unknown size.
+    app.frame.set((area.width, area.height));
     let rows = Layout::vertical([
         Constraint::Length(1), // header
         Constraint::Min(3),    // transcript
@@ -48,6 +51,48 @@ pub fn draw(f: &mut Frame, app: &App) {
     } else if let Some(m) = &app.menu {
         menu(f, area, rows[3], m);
     }
+
+    // Last, so it sits over the transcript it is about: the right-click menu is the terminal's
+    // menu, rehomed.
+    if let Some(menu) = &app.context {
+        context(f, menu);
+    }
+}
+
+/// The right-click menu: Copy, Paste, Clear selection.
+fn context(f: &mut Frame, menu: &crate::tui::app::ContextMenu) {
+    let (x, y, w, h) = menu.rect();
+    let rect = Rect {
+        x,
+        y,
+        width: w,
+        height: h,
+    };
+    f.render_widget(Clear, rect);
+    let mut lines = Vec::with_capacity(crate::tui::app::ContextMenu::ITEMS.len());
+    for (index, label) in crate::tui::app::ContextMenu::ITEMS.iter().enumerate() {
+        // Copy on an empty selection is drawn greyed: the item is there so the menu has the shape
+        // people expect, and it says why it will not act.
+        let dead = index == 0 && !menu.has_selection;
+        let picked = index == menu.pick;
+        let style = match (dead, picked) {
+            (true, _) => Style::default().fg(FAINT),
+            (false, true) => Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            (false, false) => Style::default(),
+        };
+        lines.push(Line::from(Span::styled(
+            format!(" {}{label} ", if picked { "›" } else { " " }),
+            style,
+        )));
+    }
+    f.render_widget(
+        Paragraph::new(Text::from(lines)).block(
+            Box_::bordered()
+                .border_type(BorderType::Rounded)
+                .border_style(Style::default().fg(ACCENT)),
+        ),
+        rect,
+    );
 }
 
 fn header(f: &mut Frame, app: &App, area: Rect) {
