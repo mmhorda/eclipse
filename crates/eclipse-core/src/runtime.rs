@@ -181,6 +181,9 @@ pub struct Agent {
     max_iterations: usize,
     context_budget_tokens: usize,
     context_summarize: bool,
+    /// Turns kept verbatim at the tail when a request no longer fits; the first turn is kept
+    /// whole as well when what is left can pay for it.
+    protect_last_n: usize,
     lock_wait: std::time::Duration,
     /// What loaded for this configuration; empty unless `[plugins] enabled` names some.
     plugins: Plugins,
@@ -446,6 +449,7 @@ impl Agent {
             system_prompt,
             max_iterations: max_iterations.max(1),
             context_budget_tokens: 0,
+            protect_last_n: crate::context::DEFAULT_PROTECT_LAST_N,
             context_summarize: false,
             lock_wait: crate::session::LOCK_WAIT,
             plugins: Plugins::default(),
@@ -584,6 +588,13 @@ impl Agent {
     /// [`crate::context`].
     pub fn with_context_budget(mut self, tokens: usize) -> Self {
         self.context_budget_tokens = tokens;
+        self
+    }
+
+    /// How many turns stay verbatim at the tail when the budget is exceeded (0 is read as 1:
+    /// the newest turn is never dropped).
+    pub fn with_protect_last_n(mut self, turns: usize) -> Self {
+        self.protect_last_n = turns;
         self
     }
 
@@ -1353,17 +1364,19 @@ impl Agent {
                 *turns = turn + 1;
                 return Err(Error::Cancelled);
             }
-            let (keep_from, trimmed) = crate::context::plan_trim(
+            let windows = crate::context::plan_windows(
                 &system,
                 &history,
                 self.context_budget_tokens,
                 spec_tokens,
+                self.protect_last_n,
             );
+            let trimmed = windows.dropped;
             let mut note = None;
             let mut summarized = false;
             let mut summary_error = None;
             let mut memory_status = MemoryStatus::NotUsed;
-            if keep_from > 0 {
+            if windows.drops_anything() {
                 if self.context_summarize && matches!(summary, Summary::Untried) {
                     summary =
                         if let Some(m) = self.reusable_memory(session_id, trimmed, history.len()) {
@@ -1377,7 +1390,7 @@ impl Agent {
                                 memory: MemoryStatus::Reused,
                             }
                         } else {
-                            match self.summarise(&history[..keep_from]).await {
+                            match self.summarise(&history[windows.dropped()]).await {
                                 Ok((text, input_cut)) => {
                                     // Best effort: only a successful summary is stored, and a
                                     // failure to store it is reported, never fatal.
@@ -1435,7 +1448,7 @@ impl Agent {
                 });
             }
             let mut messages =
-                crate::context::assemble(&system, &history, keep_from, note.as_deref());
+                crate::context::assemble(&system, &history, windows, note.as_deref());
             if trimmed != last_trimmed && trimmed.turns > 0 {
                 on_event(AgentEvent::ContextTrimmed {
                     turns: trimmed.turns,

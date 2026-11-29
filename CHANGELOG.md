@@ -78,6 +78,17 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Changed
 
+- **A request over the budget now loses its *middle*, not its oldest turns.** The first turn
+  stays verbatim — it is the goal, and a summary of a goal is a guess — and the newest
+  `protect_last_n` turns stay verbatim, because that is the live state. What does not fit is
+  dropped from between them and named in the system prompt, and a model-written summary (when
+  `context_summarize` is on) now covers that middle rather than the prefix. The tail has
+  priority; the ask is reserved first only when it costs no more than half the budget, so a huge
+  pasted first prompt cannot starve the live state. `protect_last_n` is settable through
+  `Agent::with_protect_last_n` (default 20); the config key and the threshold that make a
+  default run use any of this land with the rest of M22.
+
+
 - **`fallback` is the whole chain, and a `[provider]` endpoint left out of it is now refused.**
   `[provider]` with a `base_url` and `fallback = ["local"]` used to run `local` and never touch
   the endpoint written in `[provider]`. It now fails to load and says both ways out: name

@@ -1665,6 +1665,30 @@ about classification), 22c M, 22d S–M. Not in it: a real tokenizer (chars/4 st
 documented as a rail), cross-session memory (that is `MEMORY.md`), and any "restart the
 session" flow — compaction rewrites the middle of a session, it does not end it.
 
+### M22 state — 22a, first half (window model)
+
+**Done.** `context::plan_windows` replaces `plan_trim`: a request is now the head (the first
+turn, verbatim), the tail (at most `protect_last_n` turns, verbatim, `[context]`-configurable
+through `Agent::with_protect_last_n`) and a middle that does not fit. The tail has priority and
+the ask is reserved first — but only when it costs no more than half the budget, so an enormous
+pasted first prompt cannot starve the live state. `assemble` takes the window struct, so a
+request can no longer begin or resume mid-turn in two different ways. `trim_to_budget` is a
+thin wrapper over the same code with `DEFAULT_PROTECT_LAST_N`.
+
+Behaviour change, deliberate and in `CHANGELOG.md`: past the budget the *middle* goes, not the
+oldest prefix — the ask and the newest turn survive. `context_summarize` now summarises the
+dumped middle instead of the prefix; everything else about it (one request per run, aux route,
+stored memory reused while it still covers) is unchanged.
+
+Five tests: the middle is dropped and named; the ask is kept when the tail leaves room for it;
+the tail is at most `protect_last_n` turns even under a budget that would pay for more; the ask
+gives way rather than a turn being split; calls stay paired with results at every budget.
+
+**Still open in 22a:** the threshold. `[context] compact_at` / `window_tokens` do not exist yet,
+so a budget is still only whatever `context_budget_tokens` says — the window model is wired but
+a default run has no number to use it with. That and the `eclipse context` window readout are
+the rest of 22a; 22b then fills the middle with the compiler instead of a summary.
+
 **Decisions this needs from Max before 22c:** whether `context_summarize` is retired or kept a
 release as the A/B reference (recommend: keep, default off), and whether the defaults are the
 plugin's (`compact_at 0.85`, `protect_last_n 20`, handoff budget `0.06 × window` clamped

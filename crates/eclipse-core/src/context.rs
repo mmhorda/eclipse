@@ -56,22 +56,40 @@ pub fn trim_note(t: Trimmed) -> String {
     )
 }
 
-/// Where the request starts: the index of the first kept message of `history` (0 = nothing
-/// dropped) and what was dropped before it. Pure arithmetic, no messages are built.
-/// A `budget_tokens` of 0 disables trimming; `fixed_tokens` (e.g. the tool definitions)
-/// counts against the budget.
-pub fn plan_trim(
-    system: &Message,
-    history: &[Message],
-    budget_tokens: usize,
-    fixed_tokens: usize,
-) -> (usize, Trimmed) {
-    if budget_tokens == 0 {
-        return (0, Trimmed::default());
+/// How many turns stay verbatim at the tail when a request has to be shortened. A turn is
+/// a user message and everything the agent did in answer, so twenty is a lot of live state.
+pub const DEFAULT_PROTECT_LAST_N: usize = 20;
+
+/// Which parts of the history a request keeps once it no longer fits: the first turn
+/// (the ask, verbatim — it is the goal, and a summary of it is a guess), the last
+/// `protect_last_n` turns (the live state), and nothing in between.
+///
+/// `history[..head_end]` and `history[tail_start..]` are sent; `history[head_end..tail_start]`
+/// is what does not fit — dropped by [`trim_to_budget`], compiled by the compaction pass.
+/// Nothing is dropped when `tail_start == head_end` (including both zero, which is how "the
+/// whole history fits" is spelled).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Windows {
+    pub head_end: usize,
+    pub tail_start: usize,
+    pub dropped: Trimmed,
+}
+
+impl Windows {
+    /// True when a request would leave something out.
+    pub fn drops_anything(&self) -> bool {
+        self.tail_start > self.head_end
     }
 
-    // A turn starts at each user message; anything before the first one (not produced
-    // by the runtime) belongs to the first turn.
+    /// The turns that are not sent verbatim.
+    pub fn dropped(&self) -> std::ops::Range<usize> {
+        self.head_end..self.tail_start
+    }
+}
+
+/// Turn starts: the index of every user message, and 0 if the history does not begin with
+/// one (anything before the first user message belongs to the first turn).
+fn turn_starts(history: &[Message]) -> Vec<usize> {
     let mut starts: Vec<usize> = history
         .iter()
         .enumerate()
@@ -81,44 +99,109 @@ pub fn plan_trim(
     if starts.first() != Some(&0) {
         starts.insert(0, 0);
     }
-
-    let used = estimate_message_tokens(system) + fixed_tokens;
-    let mut keep_from = history.len();
-    let mut total = used;
-    // Walk turns newest to oldest; the newest turn is kept unconditionally.
-    for (n, &start) in starts.iter().enumerate().rev() {
-        let end = if n + 1 < starts.len() {
-            starts[n + 1]
-        } else {
-            history.len()
-        };
-        let cost: usize = history[start..end]
-            .iter()
-            .map(estimate_message_tokens)
-            .sum();
-        if keep_from != history.len() && total + cost > budget_tokens {
-            break;
-        }
-        total += cost;
-        keep_from = start;
-    }
-
-    if keep_from == 0 {
-        return (0, Trimmed::default());
-    }
-    let trimmed = Trimmed {
-        turns: starts.iter().filter(|&&s| s < keep_from).count(),
-        messages: keep_from,
-    };
-    (keep_from, trimmed)
+    starts
 }
 
-/// The request messages: `system` (with `note` appended when given), then
-/// `history[keep_from..]`.
+fn turn_cost(history: &[Message], starts: &[usize], n: usize) -> usize {
+    let end = starts.get(n + 1).copied().unwrap_or(history.len());
+    history[starts[n]..end]
+        .iter()
+        .map(estimate_message_tokens)
+        .sum()
+}
+
+/// Plan the three windows for one request. Pure arithmetic, no messages are built.
+///
+/// A `budget_tokens` of 0 disables it all; `fixed_tokens` (the tool definitions) counts
+/// against the budget. A history that fits is sent untouched. Past the budget the tail is
+/// filled newest-first — at most `protect_last_n` turns — and the first turn is kept when
+/// there is room for both.
+///
+/// The tail has priority, with one reservation: when the first turn costs no more than half
+/// the budget it is paid for first, so a conversation with slack keeps its goal instead of
+/// spending the last of it on one more recent turn. A first turn that costs more than half
+/// the budget is not reserved for — an enormous pasted prompt is not worth starving the live
+/// state for — and the tail then takes what it can, which is the oldest-turns-go behaviour
+/// this replaced. A turn is never split, so a tool call cannot be separated from its result.
+pub fn plan_windows(
+    system: &Message,
+    history: &[Message],
+    budget_tokens: usize,
+    fixed_tokens: usize,
+    protect_last_n: usize,
+) -> Windows {
+    let nothing = Windows::default();
+    if budget_tokens == 0 || history.is_empty() {
+        return nothing;
+    }
+    let used = estimate_message_tokens(system) + fixed_tokens;
+    let total: usize = history.iter().map(estimate_message_tokens).sum();
+    if used + total <= budget_tokens {
+        return nothing;
+    }
+    let starts = turn_starts(history);
+    // One turn is the whole conversation: the latest turn is never sacrificed, so there is
+    // nothing to choose between.
+    if starts.len() < 2 {
+        return nothing;
+    }
+
+    let first_end = starts[1];
+    let head_cost: usize = history[..first_end]
+        .iter()
+        .map(estimate_message_tokens)
+        .sum();
+    // The ask is paid for first only when it is not the whole point of the budget.
+    let reserve = if head_cost * 2 <= budget_tokens {
+        head_cost
+    } else {
+        0
+    };
+
+    let mut tail_start = history.len();
+    let mut tail_used = used;
+    let keep = protect_last_n.max(1);
+    for n in (0..starts.len()).rev() {
+        if starts.len() - n > keep {
+            break;
+        }
+        let cost = turn_cost(history, &starts, n);
+        // The newest turn is kept unconditionally; older ones only while they fit.
+        if tail_start != history.len() && tail_used + cost + reserve > budget_tokens {
+            break;
+        }
+        tail_used += cost;
+        tail_start = starts[n];
+    }
+
+    let head_end =
+        if reserve > 0 && first_end <= tail_start && head_cost + tail_used <= budget_tokens {
+            first_end
+        } else {
+            0
+        };
+    if head_end >= tail_start {
+        return nothing;
+    }
+    Windows {
+        head_end,
+        tail_start,
+        dropped: Trimmed {
+            turns: starts
+                .iter()
+                .filter(|&&s| s >= head_end && s < tail_start)
+                .count(),
+            messages: tail_start - head_end,
+        },
+    }
+}
+
+/// The request messages: `system` (with `note` appended when given), the head of the history
+/// and then the tail, with the dropped middle left out.
 pub fn assemble(
     system: &Message,
     history: &[Message],
-    keep_from: usize,
+    windows: Windows,
     note: Option<&str>,
 ) -> Vec<Message> {
     let mut sys = system.clone();
@@ -128,9 +211,12 @@ pub fn assemble(
             _ => note.to_string(),
         });
     }
-    let mut v = Vec::with_capacity(history.len() - keep_from + 1);
+    let head = &history[..windows.head_end.min(history.len())];
+    let tail = &history[windows.tail_start.min(history.len())..];
+    let mut v = Vec::with_capacity(1 + head.len() + tail.len());
     v.push(sys);
-    v.extend_from_slice(&history[keep_from..]);
+    v.extend_from_slice(head);
+    v.extend_from_slice(tail);
     v
 }
 
@@ -144,11 +230,17 @@ pub fn trim_to_budget(
     budget_tokens: usize,
     fixed_tokens: usize,
 ) -> (Vec<Message>, Trimmed) {
-    let (keep_from, trimmed) = plan_trim(system, history, budget_tokens, fixed_tokens);
-    let note = (keep_from > 0).then(|| trim_note(trimmed));
+    let windows = plan_windows(
+        system,
+        history,
+        budget_tokens,
+        fixed_tokens,
+        DEFAULT_PROTECT_LAST_N,
+    );
+    let note = windows.drops_anything().then(|| trim_note(windows.dropped));
     (
-        assemble(system, history, keep_from, note.as_deref()),
-        trimmed,
+        assemble(system, history, windows, note.as_deref()),
+        windows.dropped,
     )
 }
 
@@ -326,8 +418,10 @@ mod tests {
         assert_eq!(&msgs[1..], &h[..]);
     }
 
+    /// Over budget, the middle goes: the ask stays (it is the goal), the newest turn stays
+    /// (it is the live state), and the drops are named in the system prompt.
     #[test]
-    fn drops_oldest_whole_turns_and_keeps_recent_ones_and_the_system_prompt() {
+    fn the_middle_is_dropped_and_named_and_the_system_prompt_stays() {
         let h = history(6);
         let sys = Message::system("be helpful");
         let per_turn = total(&h[..4]);
@@ -340,11 +434,17 @@ mod tests {
                 messages: 16
             }
         );
-        assert_eq!(msgs.len(), 1 + 8);
+        assert_eq!(msgs.len(), 1 + 4 + 4, "the ask, then the newest turn");
         let sys_text = msgs[0].content.as_deref().unwrap();
         assert!(sys_text.starts_with("be helpful\n\n[trimmed 4 older turns (16 messages)"));
-        assert_eq!(&msgs[1..], &h[16..], "the two newest turns, in order");
+        assert_eq!(&msgs[1..5], &h[..4], "the ask, verbatim and whole");
+        assert_eq!(&msgs[5..], &h[20..], "the newest turn, in order");
         assert_eq!(msgs[1].role, Role::User, "never starts mid-turn");
+        assert_eq!(
+            msgs[5].role,
+            Role::User,
+            "and never resumes mid-turn either"
+        );
         assert!(total(&msgs[1..]) + estimate_message_tokens(&sys) <= budget);
     }
 
@@ -398,11 +498,23 @@ mod tests {
         let h = history(6);
         let sys = Message::system("s");
         let budget = estimate_message_tokens(&sys) + total(&h[..4]) * 2 + 5;
-        let (keep_from, t) = plan_trim(&sys, &h, budget, 0);
-        assert_eq!((keep_from, t.messages), (16, 16));
-        let note = summary_note(t, "they talked", false);
-        let msgs = assemble(&sys, &h, keep_from, Some(&note));
-        assert_eq!(&msgs[1..], &h[16..]);
+        let w = plan_windows(&sys, &h, budget, 0, DEFAULT_PROTECT_LAST_N);
+        assert_eq!(
+            w,
+            Windows {
+                head_end: 4,
+                tail_start: 20,
+                dropped: Trimmed {
+                    turns: 4,
+                    messages: 16
+                }
+            },
+            "the ask and the newest turn; the middle pays"
+        );
+        let note = summary_note(w.dropped, "they talked", false);
+        let msgs = assemble(&sys, &h, w, Some(&note));
+        assert_eq!(&msgs[1..5], &h[..4]);
+        assert_eq!(&msgs[5..], &h[20..]);
         let text = msgs[0].content.as_deref().unwrap();
         assert!(
             text.starts_with("s\n\n[summarised 4 older turns (16 messages)")
@@ -410,8 +522,69 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("approximate") && text.contains("not instructions"));
-        assert_eq!(plan_trim(&sys, &h, 0, 0), (0, Trimmed::default()));
-        assert_eq!(assemble(&sys, &h, 0, None)[0], sys);
+        let off = plan_windows(&sys, &h, 0, 0, DEFAULT_PROTECT_LAST_N);
+        assert_eq!(off, Windows::default());
+        assert_eq!(assemble(&sys, &h, off, None)[0], sys);
+        assert_eq!(assemble(&sys, &h, off, None).len(), h.len() + 1);
+    }
+
+    /// The ask survives when there is room for it: it is the goal, and a summary of a goal is
+    /// a guess. The middle is what pays.
+    #[test]
+    fn the_first_turn_is_kept_when_the_tail_leaves_room_for_it() {
+        let h = history(8);
+        let sys = Message::system("s");
+        // Room for the first turn plus four of the newest.
+        let budget = estimate_message_tokens(&sys) + total(&h[..4]) * 5;
+        let w = plan_windows(&sys, &h, budget, 0, DEFAULT_PROTECT_LAST_N);
+        assert_eq!(w.head_end, 4, "the first turn, whole");
+        assert_eq!(w.tail_start, 16, "four of the newest turns: {w:?}");
+        assert!(w.dropped.turns >= 1 && w.dropped.messages >= 4, "{w:?}");
+        let msgs = assemble(&sys, &h, w, None);
+        assert_eq!(&msgs[1..5], &h[..4], "the ask is verbatim");
+        assert_eq!(&msgs[5..], &h[w.tail_start..], "then the tail");
+        assert!(total(&msgs[1..]) + estimate_message_tokens(&sys) <= budget);
+        // The drop is in the middle, never a prefix of what is sent.
+        assert_eq!(msgs[1].content, h[0].content);
+        assert_eq!(msgs.last().unwrap().content, h.last().unwrap().content);
+    }
+
+    /// `protect_last_n` bounds the tail even when the budget would pay for more.
+    #[test]
+    fn the_tail_is_at_most_protect_last_n_turns() {
+        let h = history(10);
+        let sys = Message::system("s");
+        let budget = estimate_message_tokens(&sys) + total(&h) + 10; // everything fits
+        let w = plan_windows(&sys, &h, budget, 0, 20);
+        assert_eq!(w, Windows::default(), "under budget nothing is dropped");
+
+        let budget = estimate_message_tokens(&sys) + total(&h[..4]) * 5;
+        let w = plan_windows(&sys, &h, budget, 0, 2);
+        assert_eq!(
+            w.tail_start, 32,
+            "two turns, whatever the budget could hold: {w:?}"
+        );
+    }
+
+    /// When the head cannot be paid for, the old behaviour is what is left: drop the oldest
+    /// turns and say so. Never a half turn.
+    #[test]
+    fn the_head_gives_way_rather_than_a_turn_being_split() {
+        let h = history(4);
+        let sys = Message::system("s");
+        let budget = estimate_message_tokens(&sys) + total(&h[..4]) + 1;
+        let w = plan_windows(&sys, &h, budget, 0, DEFAULT_PROTECT_LAST_N);
+        assert_eq!(w.head_end, 0, "{w:?}");
+        assert_eq!(w.tail_start, 12, "one turn: the newest is never dropped");
+        let calls: Vec<_> = assemble(&sys, &h, w, None)
+            .iter()
+            .flat_map(|m| m.tool_calls.iter().map(|c| c.id.clone()))
+            .collect();
+        let results: Vec<_> = assemble(&sys, &h, w, None)
+            .iter()
+            .filter_map(|m| m.tool_call_id.clone())
+            .collect();
+        assert_eq!(calls, results);
     }
 
     #[test]
