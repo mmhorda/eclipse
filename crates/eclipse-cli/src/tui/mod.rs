@@ -325,7 +325,25 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 redraw = true;
             }
             Ok(UiEvent::Mouse(m)) => {
-                wheel(&mut app, m.kind);
+                match mouse(&mut app, m) {
+                    Some(text) => {
+                        let chars = text.chars().count();
+                        match copy_to_clipboard(&text) {
+                            // The terminal owns the clipboard: the sequence either works silently
+                            // or is ignored, so the note says what was sent rather than claiming
+                            // it landed.
+                            Ok(()) => app.note(
+                                NoteKind::Info,
+                                format!("copied {chars} character(s) to the clipboard"),
+                            ),
+                            Err(why) => app.note(
+                                NoteKind::Warn,
+                                format!("could not reach the clipboard: {why}"),
+                            ),
+                        }
+                    }
+                    None => {}
+                }
                 redraw = true;
             }
             Ok(UiEvent::Key(key)) => {
@@ -624,14 +642,105 @@ fn spawn_input(tx: Sender<UiEvent>) {
 
 /// What a wheel notch means here: the transcript, three lines a notch — the same step ⇧↑/⇧↓ take,
 /// and it stops following the tail so the next token arriving from the model cannot undo the
-/// scroll. Clicks are ignored: nothing in this interface needs a pointer, and a capture that
-/// answers them would be a capture taken for no reason.
+/// scroll.
 fn wheel(app: &mut App, kind: event::MouseEventKind) {
     match kind {
         event::MouseEventKind::ScrollUp => app.scroll_up(3),
         event::MouseEventKind::ScrollDown => app.scroll_down(3),
         _ => {}
     }
+}
+
+/// A mouse event, in full: a wheel notch, or a drag over the transcript.
+///
+/// Capture is what buys the wheel, and it also takes the terminal's own selection and its
+/// right-click menu away — so selection has to live here. It is a selection over what is *on
+/// screen*: the pane records each line it drew and how far down the transcript it was scrolled,
+/// and this maps a reported row and column back through that. Dragging past the edge scrolls,
+/// because a selection that cannot reach beyond one screen is not a selection.
+///
+/// Returns the text to put on the clipboard, if a drag has just ended with something selected.
+pub fn mouse(app: &mut App, m: event::MouseEvent) -> Option<String> {
+    let (top, left) = app.pane_at.get();
+    let lines = app.shown.borrow().len();
+    let on_pane = m.row >= top && ((m.row - top) as usize) < lines.max(1);
+    let line = app.shown_top.get() + (m.row.saturating_sub(top)) as usize;
+    let col = m.column.saturating_sub(left) as usize;
+    match m.kind {
+        event::MouseEventKind::ScrollUp => {
+            app.scroll_up(3);
+            None
+        }
+        event::MouseEventKind::ScrollDown => {
+            app.scroll_down(3);
+            None
+        }
+        event::MouseEventKind::Down(event::MouseButton::Left) if on_pane => {
+            app.selection = Some(crate::tui::app::Selection::new(line, col));
+            None
+        }
+        event::MouseEventKind::Drag(event::MouseButton::Left) => {
+            if let Some(sel) = app.selection.as_mut() {
+                sel.drag_to(line, col);
+                // Past the edge of the pane the view moves, so a drag can run off the screen.
+                if m.row < top {
+                    app.scroll_up(1);
+                } else if (m.row - top) as usize >= lines {
+                    app.scroll_down(1);
+                }
+            }
+            None
+        }
+        event::MouseEventKind::Up(event::MouseButton::Left) => {
+            let sel = app.selection.as_mut()?;
+            sel.drag_to(line, col);
+            sel.finished = true;
+            let text = sel.text(&app.shown.borrow());
+            if text.is_empty() {
+                app.selection = None;
+                return None;
+            }
+            Some(text)
+        }
+        _ => None,
+    }
+}
+
+/// Put `text` on the system clipboard through the terminal, which is the only way an application
+/// inside an alternate screen can reach it: OSC 52. Terminals that refuse it (or are configured
+/// to) simply do nothing, which is why the interface also says how many characters it sent.
+fn copy_to_clipboard(text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut out = std::io::stdout();
+    write!(out, "\x1b]52;c;{}\x07", base64(text.as_bytes()))?;
+    out.flush()
+}
+
+/// Base64, RFC 4648. Twenty lines beats a dependency for one escape sequence.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 /// One key, one decision. Anything that needs the loop (sending, cancelling) comes back
@@ -2014,6 +2123,121 @@ mod wheel_and_paste_tests {
             "nothing is hidden, so nothing is counted"
         );
         assert!(!all.contains("^T"), "and there is nothing left to open");
+    }
+
+    /// A drag over the transcript selects what it crossed; a click selects nothing, and nothing
+    /// on the clipboard is the right answer for "I meant to click".
+    #[test]
+    fn a_drag_selects_what_it_crossed_and_a_click_selects_nothing() {
+        let mut app = app();
+        app.blocks.clear();
+        app.blocks.push(Block::Reply {
+            text: "first line\nsecond line\nthird line".into(),
+            done: true,
+        });
+        // Pretend the pane drew three lines at the top of the screen.
+        *app.shown.borrow_mut() = vec![
+            "first line".into(),
+            "second line".into(),
+            "third line".into(),
+        ];
+        app.shown_top.set(0);
+        app.pane_at.set((0, 0));
+
+        let at = |kind, row: u16, column: u16| event::MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: event::KeyModifiers::NONE,
+        };
+
+        // A click: press and release in one place.
+        assert_eq!(
+            mouse(
+                &mut app,
+                at(event::MouseEventKind::Down(event::MouseButton::Left), 0, 3)
+            ),
+            None
+        );
+        assert_eq!(
+            mouse(
+                &mut app,
+                at(event::MouseEventKind::Up(event::MouseButton::Left), 0, 3)
+            ),
+            None
+        );
+        assert!(app.selection.is_none(), "a click is not a selection");
+
+        // A drag from the middle of the first line into the second.
+        mouse(
+            &mut app,
+            at(event::MouseEventKind::Down(event::MouseButton::Left), 0, 6),
+        );
+        mouse(
+            &mut app,
+            at(event::MouseEventKind::Drag(event::MouseButton::Left), 1, 4),
+        );
+        let copied = mouse(
+            &mut app,
+            at(event::MouseEventKind::Up(event::MouseButton::Left), 1, 4),
+        );
+        // The end of a selection is exclusive, the way a cursor is: column 4 means up to "seco".
+        assert_eq!(
+            copied.as_deref(),
+            Some("line\nseco"),
+            "first line from column 6, then `seco`"
+        );
+        assert!(app.selection.is_some());
+        assert!(app.selection.as_ref().unwrap().finished);
+    }
+
+    /// Dragging upwards selects the same text as dragging downwards over the same span.
+    #[test]
+    fn a_backwards_drag_selects_the_same_span() {
+        let mut app = app();
+        *app.shown.borrow_mut() = vec!["alpha".into(), "beta".into()];
+        app.shown_top.set(0);
+        app.pane_at.set((0, 0));
+        let at = |kind, row: u16, column: u16| event::MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: event::KeyModifiers::NONE,
+        };
+        mouse(
+            &mut app,
+            at(event::MouseEventKind::Down(event::MouseButton::Left), 1, 2),
+        );
+        mouse(
+            &mut app,
+            at(event::MouseEventKind::Drag(event::MouseButton::Left), 0, 1),
+        );
+        let copied = mouse(
+            &mut app,
+            at(event::MouseEventKind::Up(event::MouseButton::Left), 0, 1),
+        );
+        assert_eq!(copied.as_deref(), Some("lpha\nbe"));
+    }
+
+    /// The clipboard sequence is an escape sequence, so the encoder has to be exactly right —
+    /// a wrong character puts the wrong text on somebody's clipboard.
+    #[test]
+    fn base64_matches_the_reference_vectors() {
+        for (input, want) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+            (
+                "copied text\nwith a newline",
+                "Y29waWVkIHRleHQKd2l0aCBhIG5ld2xpbmU=",
+            ),
+        ] {
+            assert_eq!(base64(input.as_bytes()), want, "for {input:?}");
+        }
     }
 
     #[test]

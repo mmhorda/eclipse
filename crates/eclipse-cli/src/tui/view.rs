@@ -614,8 +614,70 @@ fn transcript(f: &mut Frame, app: &App, area: Rect) {
     } else {
         total.saturating_sub(height).saturating_sub(app.scroll)
     };
-    let visible: Vec<Line> = lines.into_iter().skip(offset).take(height).collect();
+    // A mouse reports a row on the screen; the selection is stored in transcript coordinates. The
+    // two are related by this offset, which only this function knows, so it is left here for the
+    // event loop to read on the next click.
+    *app.shown.borrow_mut() = lines
+        .iter()
+        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+        .collect();
+    app.shown_top.set(offset);
+    app.pane_at.set((area.y, area.x));
+    let mut visible: Vec<Line> = lines.into_iter().skip(offset).take(height).collect();
+    if let Some(sel) = &app.selection {
+        paint_selection(&mut visible, offset, sel);
+    }
     f.render_widget(Paragraph::new(Text::from(visible)), area);
+}
+
+/// Draw the selection by splitting each visible line's spans at its ends and giving the middle
+/// the reverse video a terminal uses for a selection. Spans are rebuilt rather than styled
+/// wholesale so a line keeps its own colours outside the selection.
+fn paint_selection(visible: &mut [Line<'static>], offset: usize, sel: &crate::tui::app::Selection) {
+    let ((sl, sc), (el, ec)) = sel.ordered();
+    let highlight = Style::default().add_modifier(Modifier::REVERSED);
+    for (row, line) in visible.iter_mut().enumerate() {
+        let abs = offset + row;
+        if abs < sl || abs > el {
+            continue;
+        }
+        let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        let len = plain.chars().count();
+        let from = if abs == sl { sc.min(len) } else { 0 };
+        let to = if abs == el { ec.min(len) } else { len };
+        if from >= to {
+            continue;
+        }
+        let mut built: Vec<Span<'static>> = Vec::new();
+        let mut at = 0usize;
+        for span in &line.spans {
+            let content = span.content.to_string();
+            let style = span.style;
+            let n = content.chars().count();
+            let (s_from, s_to) = (at, at + n);
+            at = s_to;
+            // Every overlap of [s_from, s_to) with [from, to) is emitted as its own span.
+            let cut_from = s_from.max(from);
+            let cut_to = s_to.min(to);
+            if cut_from >= cut_to {
+                built.push(Span::styled(content, style));
+                continue;
+            }
+            let chars: Vec<char> = content.chars().collect();
+            let (a, b, c) = (cut_from - s_from, cut_to - s_from, n);
+            if a > 0 {
+                built.push(Span::styled(chars[..a].iter().collect::<String>(), style));
+            }
+            built.push(Span::styled(
+                chars[a..b].iter().collect::<String>(),
+                style.patch(highlight),
+            ));
+            if b < c {
+                built.push(Span::styled(chars[b..].iter().collect::<String>(), style));
+            }
+        }
+        *line = Line::from(built);
+    }
 }
 
 /// The `/resume` list: a modal over the transcript, built the same way as the approval modal —
