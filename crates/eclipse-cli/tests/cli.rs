@@ -538,35 +538,110 @@ fn repl_ends_cleanly_on_eof() {
     assert!(out.status.success(), "{out:?}");
 }
 
-/// Serve one plain (non-streaming) chat completion whose text is `content`.
-fn serve_one_reply(content: &str) -> (String, std::thread::JoinHandle<()>) {
+/// A stub that answers every request it is given, and keeps listening until the test is done.
+///
+/// It used to accept exactly one connection. That is fine until the *first* attempt hiccups — and
+/// then the client's retry (`max_retries`, 3 by default, 2 s apart) lands on a port the stub has
+/// already closed, so the error the test prints is a bare "Connection refused" that describes the
+/// stub's lifetime rather than the code under test. It only showed up on a loaded machine, where
+/// the first attempt has room to hiccup. So: serve in a loop, and read the request *body* before
+/// answering — replying after the headers alone and then dropping the socket races the client's
+/// write, and that reset is one way the first attempt hiccups.
+struct Stub {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Stub {
+    /// Stop listening and wait for the stub thread. Signature-compatible with the `JoinHandle`
+    /// this used to be, so `server.join().unwrap()` at the call sites still reads the same.
+    fn join(mut self) -> std::thread::Result<()> {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        match self.handle.take() {
+            Some(h) => h.join(),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for Stub {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Reads one HTTP request: the head, plus the body its `content-length` promises.
+fn read_request(s: &mut std::net::TcpStream) -> Option<Vec<u8>> {
+    let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut req: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        if let Some(i) = req.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+        match s.read(&mut chunk) {
+            Ok(0) | Err(_) => return None,
+            Ok(n) => req.extend_from_slice(&chunk[..n]),
+        }
+    };
+    let head = String::from_utf8_lossy(&req[..head_end]).to_ascii_lowercase();
+    let want = head
+        .lines()
+        .find_map(|l| l.strip_prefix("content-length:"))
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    while req.len() < head_end + want {
+        match s.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => req.extend_from_slice(&chunk[..n]),
+        }
+    }
+    Some(req)
+}
+
+/// Serve plain (non-streaming) chat completions whose text is `content`, for as long as the test
+/// needs the server.
+fn serve_one_reply(content: &str) -> (String, Stub) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
     let body = serde_json::json!({
         "choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}]
     })
     .to_string();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = stop.clone();
     let handle = std::thread::spawn(move || {
-        let (mut s, _) = listener.accept().unwrap();
-        let mut req = Vec::new();
-        let mut chunk = [0u8; 4096];
-        while !req.windows(4).any(|w| w == b"\r\n\r\n") {
-            let n = s.read(&mut chunk).unwrap();
-            if n == 0 {
-                return;
+        while !flag.load(std::sync::atomic::Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    s.set_nonblocking(false).unwrap();
+                    if read_request(&mut s).is_none() {
+                        continue;
+                    }
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
             }
-            req.extend_from_slice(&chunk[..n]);
         }
-        // The body is small; give it a moment to arrive before answering.
-        std::thread::sleep(Duration::from_millis(100));
-        write!(
-            s,
-            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-            body.len()
-        )
-        .unwrap();
     });
-    (base, handle)
+    (
+        base,
+        Stub {
+            stop,
+            handle: Some(handle),
+        },
+    )
 }
 
 /// stdout is a pipe here, so the markdown renderer must stay off: no ANSI, source
@@ -618,6 +693,104 @@ fn run_with_config(home: &std::path::Path, config_toml: &str, extra: &[&str]) ->
         .unwrap();
     server.join().unwrap();
     out
+}
+
+/// The retry has to reach a *live* listener.
+///
+/// This pins the failure CI reported on a loaded machine: the stub hung up on the first
+/// connection (the hiccup), the client retried, and a stub that had already stopped listening
+/// answered that retry with "Connection refused" — an error about the harness, not the agent.
+/// Here the first connection is dropped on purpose and the retry is served, so a stub that
+/// accepts once fails this test instead of flaking somewhere else.
+#[test]
+fn a_retry_after_a_dropped_connection_finds_a_live_stub() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let mut deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut dropped_one = false;
+        while std::time::Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    s.set_nonblocking(false).unwrap();
+                    if !dropped_one {
+                        // Hang up without a byte: the client has to retry.
+                        dropped_one = true;
+                        continue;
+                    }
+                    if read_request(&mut s).is_some() {
+                        let body = r#"{"choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}"#;
+                        write!(
+                            s,
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                        .unwrap();
+                    }
+                    return;
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                    deadline = std::time::Instant::now() + Duration::from_secs(10);
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    let home = tempfile::tempdir().unwrap();
+    let cfg = home.path().join("c.toml");
+    std::fs::write(
+        &cfg,
+        "[provider]\nretry_base_delay_ms = 1\nmax_retries = 3\n",
+    )
+    .unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .args(["--config", cfg.to_str().unwrap(), "run", "hi"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .env("ECLIPSE_BASE_URL", &base)
+        .env("ECLIPSE_MODEL", "m")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    server.join().unwrap();
+    assert!(
+        out.status.success(),
+        "the retry reached a closed port: {out:?}"
+    );
+    assert_eq!(stdout(&out), "ok\n");
+}
+
+/// The stub has to answer more than one request, because a retry opens a second connection.
+#[test]
+fn the_stub_answers_a_second_connection() {
+    let (base, server) = serve_one_reply("ok");
+    let addr = base.trim_start_matches("http://").trim_end_matches("/v1");
+    for attempt in 1..=2 {
+        let mut s = std::net::TcpStream::connect(addr).expect("the stub is still listening");
+        write!(
+            s,
+            "POST /v1/chat/completions HTTP/1.1\r\nhost: {addr}\r\ncontent-length: 2\r\n\r\n{{}}"
+        )
+        .unwrap();
+        let mut reply = Vec::new();
+        let mut chunk = [0u8; 512];
+        while !String::from_utf8_lossy(&reply).contains("ok") {
+            let n = s.read(&mut chunk).unwrap();
+            if n == 0 {
+                break;
+            }
+            reply.extend_from_slice(&chunk[..n]);
+        }
+        let text = String::from_utf8_lossy(&reply).into_owned();
+        assert!(
+            text.starts_with("HTTP/1.1 200") && text.contains("ok"),
+            "connection {attempt} was answered: {text:?}"
+        );
+    }
+    server.join().unwrap();
 }
 
 fn sessions_dir(home: &std::path::Path) -> std::path::PathBuf {
