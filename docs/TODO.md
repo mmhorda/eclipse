@@ -7,8 +7,9 @@ milestone below carries the design decisions already made so they are not re-lit
 - **Name:** Eclipse (repo, binaries, config/state directories, `ECLIPSE_*` env vars).
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
 - **Status:** 0.2.0, alpha, **public**. Core loop, CLI, dashboard, sessions, streaming,
-  cancellation, approvals, plugins, profiles, provider wire profiles, scheduled prompts all work
-  and are tested. 1 071 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
+  cancellation, approvals, plugins, profiles, provider wire profiles, scheduled prompts, and
+  upgrades on both channels (a checkout, or a release tarball) all work and are tested. 1 085
+  tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (Apache-2.0), **public since 2026-11-28**, with
   `v0.1.0` and `v0.2.0` tagged and released (binaries for x86_64 Linux, both a static-ish glibc 2.34 floor and
   the packaging guard that keeps it there). The repository is the only remote copy, so a push is
@@ -55,7 +56,7 @@ surface (`975318d`). Details in `CHANGELOG.md`.
 | **M16** | First run: `eclipse setup` | **done** — the door: no install should need a hand-edited TOML to start | M |
 | **M3b** | Approvals and model selection | **done** — the two things felt within an hour of installing: a y/N prompt for everything, and one model with no way to see what the server serves | S |
 | ~~M17~~ | ~~Resume and switch sessions~~ | **done** — `-c`, `/resume`, `/new`, `--last`; workspace scoping deliberately left out | S |
-| **M18** | Update check and `eclipse upgrade` | **done** — source installs upgrade with one command and `--check` for cron; the source channel works and the release channel is unimplemented (M6's tags exist, so it is missing code) | S–M |
+| **M18** | Update check and `eclipse upgrade` | **done** — both channels upgrade with one command and `--check` for cron: a checkout is pulled and rebuilt, a release tarball is verified and swapped in with `.old` for a rollback | S–M |
 | **M19** | Slash-command completion | **done** — one command table behind both front ends and `/help`; Tab in the REPL, a `/` menu in the TUI; `## M19 state` lists what it did not deliver | S |
 | **M20** | Deferred tools (`tool_search`/`tool_describe`/`tool_call`) | **done** — `[tools] deferred`; the three are registered only when something is deferred, and `tool_call` routes through the same funnel as a direct call | M |
 | **M21** | `execute_code` + the tool bridge | **done** — a program the agent writes can call its tools through a Unix socket; `script` gets it too | M |
@@ -142,6 +143,16 @@ and `/model` says `· listing models` while its request is out. The readout's *b
 surface still lying: it filled against the compaction rail, so a 327K model was drawn as a 279K
 one. It now fills against the window with the threshold marked (commit `0821aa1`, and `docs/USER.md`
 says what the shape means).
+
+**Both upgrade channels are complete (2026-11-29).** A release install — an unpacked tarball —
+records `channel: "release"` and the tarball's version, and `eclipse upgrade` downloads the next
+tag, verifies the SHA256, requires the unpacked binary to report that tag, and swaps both binaries
+in by rename with the old ones kept as `.old`. The update notice compares versions for that
+channel instead of commits. `## M18 state` records what it does and the two things it deliberately
+does not do (a source install still compares commits; a major prompt links the notes rather than
+quoting them). Proved end to end against a real loopback HTTP server: install from a tarball, a
+successful upgrade, a mismatch refused with both digests printed, a tarball whose binary lies
+about its version refused before the swap, and a rollback by renaming `.old` back.
 
 **Open question, not a plan item:** the reporter saw the model menu need two Enters. A pty run
 of the real binary showed one Enter picking (list up, cursor moved, `model: … this session
@@ -384,11 +395,10 @@ Wanted:
 
 Decisions:
 
-- **Release installs need a release channel, which is not written.** A `release` channel upgrade
-  downloads a binary and its checksum from GitHub Releases, verifies, and replaces the binary
-  atomically (keeping `.old` for one rollback). None of that exists: only `source` can be upgraded,
-  and `upgrade` says so — and since M6 landed its tags, it says the *channel* is missing rather
-  than the releases.
+- **Release installs need a release channel — written, in M18 state below.** A `release` channel
+  upgrade downloads a binary and its checksum from GitHub Releases, verifies, and replaces the
+  binary atomically (keeping `.old` for one rollback). It landed after the rest of M18, once M6
+  had published tags to download.
 - **Never upgrade during a run.** A run holds the binary; replacing it mid-turn is a way to
   lose a session.
 - **No silent major-version jumps.** A `release` upgrade that crosses a semver major prints
@@ -410,15 +420,26 @@ verifies its checksum and can be rolled back by renaming `.old` back.
 capped list with its count, `--dry-run`; `--check` with exits 0/1/2; the notice with its cache,
 and `[update]` in `config show` and the starter config; one HTTP GET path shared with `fetch`.
 
+**The `release` channel landed after this list was written.** `eclipse upgrade` on a release
+install now asks for the newest tag (`[update] releases`, default
+`api.github.com/repos/mmhorda/eclipse/releases/latest`), downloads that tag's tarball and
+`SHA256SUMS`, verifies the SHA256, unpacks, requires the unpacked `eclipse --version` to name the
+tag it just downloaded, and only then swaps both binaries in by rename, keeping the previous ones
+as `<name>.old`. The record is rewritten last, with `version` set. `install.sh` writes `release`
+from an unpacked tarball: binaries beside the script and no `Cargo.toml` is what tells it so, and
+it reads the tarball's `VERSION` file. A major jump prints the version pair and the release page
+and asks; with no TTY it refuses rather than assuming. `--check` asks the release question and
+downloads nothing; `--dry-run` asks it and prints the plan.
+
 **Not delivered — and why.**
 
-- **The `release` channel.** Still not written: nothing of the checksum/`.old` rollback or the
-  major-version prompt exists, and `install.sh` never writes `release`. A `release` marker is
-  refused with that reason. M6 has since published `v0.1.0` with a tarball and `SHA256SUMS`, so the
-  releases it would download now exist — the missing half is the download path.
-- **M6's tagging and versions.** *Closed by M6:* `v0.1.0` is tagged and released, so a version is
-  something you can name. The update notice still compares commits rather than versions — plugging
-  tags into `[update] remote` and `Check` is the part that was never done.
+- **The update notice compares versions now, and the marker records one.** *Closed:* a release
+  install's notice says `a newer eclipse is available (v0.3.0, installed 0.2.0)`, comparing
+  `tag_name` with the marker's `version`; a source install still compares commits. What is not
+  done is the same comparison for a *source* install against tags — it keeps comparing commits,
+  because that is what `git pull` takes.
+- **Nothing downloads a changelog.** A major prompt names the release page rather than quoting
+  the notes: the notes are one more request, and a link is honest about where they are.
 - **Windows.** Held-run detection is a unix `flock` probe; elsewhere it reports nothing.
 - **A dry run that shows what is new.** It cannot without fetching, which it does not do.
 - **A fresh-run guarantee.** The held-run check is a snapshot; a run that starts after it is

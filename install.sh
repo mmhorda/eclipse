@@ -59,6 +59,10 @@ Usage: ./install.sh [options]
   --force          do not ask before deleting (for --purge)
   -h, --help       this text
 
+Run this script from an unpacked release tarball and it installs the binaries that tarball
+ships and records a `release` install, which `eclipse upgrade` follows to later tags. Run it
+from a git checkout and it builds from source and records a `source` install.
+
 Everything lives in DIR: DIR/bin holds the binaries, DIR/config.toml and DIR/.env the config,
 DIR/memory the context files, DIR/state the sessions and the install marker. DIR/bin/eclipse is
 symlinked from ~/.local/bin so it is on your PATH without a second location to remember.
@@ -111,6 +115,19 @@ LINK_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 cd "$here"
 
+# A release tarball ships the binaries beside this script and no sources at all. Installing
+# those is a copy, not a build, and the record says `release` so `eclipse upgrade` fetches the
+# next tag instead of trying to rebuild a tree that has no Cargo.toml in it.
+CHANNEL="source"
+RELEASE_VERSION=""
+if [ -x "$here/$NAME" ] && [ -x "$here/$WEB" ] && [ ! -f "$here/Cargo.toml" ]; then
+    CHANNEL="release"
+    SKIP_BUILD=1
+    [ -f "$here/VERSION" ] || die "this is a release tarball but it carries no VERSION file — download it again"
+    RELEASE_VERSION="$(tr -d '[:space:]' < "$here/VERSION")"
+    [ -n "$RELEASE_VERSION" ] || die "VERSION in $here is empty — download the tarball again"
+fi
+
 version() {
     # First `version = "..."` under [workspace.package] in the root manifest.
     awk '/^\[workspace.package\]/ { f=1 } f && /^version *=/ { gsub(/[",]/, "", $3); print $3; exit }' \
@@ -143,23 +160,35 @@ checkout_commit() {
 # recorded rather than derived from the prefix because the two are unrelated: --prefix says
 # where the binaries went, not where the sources live. `commit` is null without a checkout.
 write_marker() {
-    local file="$STATE_DIR/install.json" commit commit_json
+    local file="$STATE_DIR/install.json" commit commit_json version_json workspace_json
     commit="$(checkout_commit)"
     if [ -n "$commit" ]; then commit_json="$(json_str "$commit")"; else commit_json="null"; fi
+    if [ "$CHANNEL" = "release" ]; then
+        # A tarball has no checkout: the version is what identifies it, and what a later upgrade
+        # compares the newest tag against.
+        commit_json="null"
+        workspace_json="null"
+        version_json="$(json_str "$RELEASE_VERSION")"
+    else
+        workspace_json="$(json_str "$here")"
+        version_json="$(json_str "$(version)")"
+    fi
     if [ "$DRY_RUN" = 1 ]; then
-        printf '  would write %s (channel source, commit %s)\n' "$file" "${commit:-null}"
+        printf '  would write %s (channel %s, commit %s, version %s)\n' \
+            "$file" "$CHANNEL" "${commit:-null}" "${RELEASE_VERSION:-$(version)}"
         return 0
     fi
     mkdir -p "$STATE_DIR"
     local tmp="$file.$$.tmp"
     {
         printf '{\n'
-        printf '  "channel": "source",\n'
+        printf '  "channel": "%s",\n' "$CHANNEL"
         printf '  "prefix": %s,\n' "$(json_str "$PREFIX")"
-        printf '  "workspace": %s,\n' "$(json_str "$here")"
+        printf '  "workspace": %s,\n' "$workspace_json"
         printf '  "commit": %s,\n' "$commit_json"
         printf '  "installed_at": "%s",\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-        printf '  "build": "%s"\n' "$PROFILE"
+        printf '  "build": "%s",\n' "$PROFILE"
+        printf '  "version": %s\n' "$version_json"
         printf '}\n'
     } > "$tmp"
     mv -f "$tmp" "$file"
@@ -167,7 +196,10 @@ write_marker() {
 }
 
 installed_paths() {
-    printf '%s\n%s\n' "$BIN_DIR/$NAME" "$BIN_DIR/$WEB"
+    # `.old` is the previous binary a release upgrade kept for a rollback: removing the install
+    # means removing it, or a stale executable stays behind with nothing pointing at it.
+    printf '%s\n%s\n%s\n%s\n' \
+        "$BIN_DIR/$NAME" "$BIN_DIR/$WEB" "$BIN_DIR/$NAME.old" "$BIN_DIR/$WEB.old"
 }
 
 # What is on PATH: a symlink in ~/.local/bin pointing into the root. One directory to keep, and
@@ -203,7 +235,12 @@ do_uninstall() {
             fi
             removed=$((removed + 1))
         else
-            printf '  not installed: %s\n' "$p"
+            # The rollback copies are absent on every install that never had a release upgrade;
+            # saying so twice is noise, not information.
+            case "$p" in
+                *.old) ;;
+                *) printf '  not installed: %s\n' "$p" ;;
+            esac
         fi
     done < <(installed_paths)
     [ "$removed" -gt 0 ] || say "  nothing to remove"
@@ -271,12 +308,20 @@ do_uninstall() {
 }
 
 do_install() {
-    local v
-    v="$(version)" || true
-    [ -n "${v:-}" ] || die "could not read the version from Cargo.toml"
+    local v src
+    if [ "$CHANNEL" = "release" ]; then
+        v="$RELEASE_VERSION"
+    else
+        v="$(version)" || true
+        [ -n "${v:-}" ] || die "could not read the version from Cargo.toml"
+    fi
 
-    step "installing Eclipse $v ($PROFILE)"
-    say "  source:  $here"
+    step "installing Eclipse $v ($CHANNEL, $PROFILE)"
+    if [ "$CHANNEL" = "release" ]; then
+        say "  release: $here"
+    else
+        say "  source:  $here"
+    fi
     say "  prefix:  $PREFIX"
     say "  config:  $CONFIG_DIR"
     say "  state:   $STATE_DIR"
@@ -285,7 +330,9 @@ do_install() {
     if [ "$PROFILE" = "release" ]; then
         build_flags=(--release)
     fi
-    if [ "$DRY_RUN" = 1 ]; then
+    if [ "$CHANNEL" = "release" ]; then
+        say "  a release tarball: installing the binaries it ships, not building anything"
+    elif [ "$DRY_RUN" = 1 ]; then
         say "  would run: cargo build ${build_flags[*]-} --locked -p eclipse-cli -p eclipse-web"
     elif [ "$SKIP_BUILD" = 0 ]; then
         command -v cargo >/dev/null 2>&1 || die "cargo not found: install Rust from https://rustup.rs (or re-run with --no-build to install a build you already have)"
@@ -300,7 +347,11 @@ do_install() {
         say "  --no-build: using whatever is already in target/$PROFILE"
     fi
 
-    local src="$here/target/$PROFILE"
+    if [ "$CHANNEL" = "release" ]; then
+        src="$here"
+    else
+        src="$here/target/$PROFILE"
+    fi
     [ "$DRY_RUN" = 1 ] || {
         [ -x "$src/$NAME" ] || die "build produced no $src/$NAME"
         [ -x "$src/$WEB" ] || die "build produced no $src/$WEB"

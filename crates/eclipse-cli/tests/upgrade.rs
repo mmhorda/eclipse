@@ -165,20 +165,28 @@ fn check_without_a_marker_is_an_error_exit_two() {
 }
 
 #[test]
-fn a_release_marker_is_refused_because_the_release_channel_is_not_implemented() {
+fn a_release_marker_without_a_version_is_refused_naming_what_records_one() {
     let i = Install::new();
     i.write_marker("release", None);
     i.publish("second");
     let out = i.upgrade(&[]);
     assert_eq!(out.status.code(), Some(1), "{out:?}");
     let err = text(&out.stderr);
-    assert!(err.contains("release"), "{err}");
-    assert!(err.contains("release channel is not implemented"), "{err}");
-    // The reason must not be a stale fact — and naming the newest tag is one, because it goes
-    // stale at the next release. The message says tagged releases exist and names none.
-    assert!(err.contains("Tagged releases do exist"), "{err}");
-    assert!(!err.contains("v0."), "no version in the text: {err}");
-    assert_eq!(i.install_calls(), "", "nothing was run");
+    assert!(err.contains("does not say which version"), "{err}");
+    assert!(
+        err.contains("install.sh"),
+        "the message says what records it: {err}"
+    );
+    assert_eq!(
+        i.install_calls(),
+        "",
+        "a release install is never rebuilt from a checkout"
+    );
+    assert_eq!(
+        git(&i.ws, &["rev-parse", "origin/main"]),
+        git(&i.ws, &["rev-parse", "HEAD"]),
+        "and nothing was fetched either"
+    );
 }
 
 #[test]

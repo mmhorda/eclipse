@@ -817,6 +817,11 @@ pub struct UpdateConfig {
     /// object with a `sha` field. Because the user wrote it, it may be a host on a private
     /// network, which the `fetch` tool's public-hosts rule would refuse.
     pub remote: Option<String>,
+    /// Where the newest release is asked for, instead of the public GitHub repository: an
+    /// http(s) URL answering with the same JSON shape (`tag_name`, `assets[].name` and
+    /// `assets[].browser_download_url`). `eclipse upgrade` on a release install reads its
+    /// download URLs from this answer, so a mirror is a mirror. May be a host on your network.
+    pub releases: Option<String>,
 }
 
 impl fmt::Debug for WebConfig {
@@ -1737,6 +1742,10 @@ check = "daily"
 # Ask here instead: an http(s) URL answering with a commit id (the whole body, or JSON with a
 # `sha` field). May be a host on your own network.
 # remote = "https://git.example.org/api/eclipse/latest"
+# A release install compares a version with a tag instead, and asks a different question. Point
+# this at anything that answers with a release object (`tag_name`, `assets[].name`,
+# `assets[].browser_download_url`) — a mirror, or a proxy for api.github.com.
+# releases = "https://api.github.com/repos/mmhorda/eclipse/releases/latest"
 
 [hooks]
 # In-process hooks on the agent loop. ON BY DEFAULT: a secret in a tool result (a `.env` you

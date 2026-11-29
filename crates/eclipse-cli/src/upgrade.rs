@@ -1,16 +1,19 @@
 //! `eclipse upgrade` and `eclipse upgrade --check`: bring a self-hosted install up to date
 //! without a manual clone, and say what changed.
 //!
-//! What an upgrade replaces is the binaries, through the same `install.sh` that put them there.
-//! Config and sessions are never opened for writing. The checkout it works in comes from
-//! `install.json`, never from a guess, and a working tree with local edits is refused before
-//! anything is fetched: there is no `stash`, no `reset --hard`, no `checkout` over a file here.
+//! What an upgrade replaces is the binaries. Config and sessions are never opened for writing.
+//! Which half runs is the install record's decision, not a guess from the disk: a `source`
+//! install is rebuilt from the checkout it names, through the same `install.sh` that put it
+//! there; a `release` install is handed to [`crate::release`], which downloads and verifies a
+//! tag's tarball. A checkout with local edits is refused before anything is fetched: there is
+//! no `stash`, no `reset --hard`, no `checkout` over a file here.
 //!
 //! Every process this module starts goes through [`Runner`], so the tests can watch exactly what
 //! a `--dry-run` runs (nothing that changes anything) without a real build.
 
 use crate::ui::Style;
 use anyhow::{bail, Result};
+use eclipse_core::config::UpdateConfig;
 use eclipse_core::session::{held_locks, HeldLock};
 use eclipse_core::update::{Channel, InstallMarker};
 use std::io::Write;
@@ -34,6 +37,9 @@ pub struct Setup {
     pub marker: PathBuf,
     /// Every directory a run could hold a session lock in.
     pub session_dirs: Vec<PathBuf>,
+    /// Where the release channel asks for a newer tag. Unused by the source channel, kept here
+    /// so both channels read one place.
+    pub update: UpdateConfig,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -212,46 +218,22 @@ fn dirty_files(repo: &Repo) -> Result<Vec<String>> {
     Ok(files)
 }
 
-/// What the install needs to be, read from the marker and checked against the disk. Every
-/// refusal here happens before anything is fetched, and each one says what is wrong.
-struct Target {
-    marker: InstallMarker,
-    workspace: PathBuf,
-}
-
-fn locate(setup: &Setup) -> Result<Target> {
-    let marker = match InstallMarker::load(&setup.marker)? {
-        Some(m) => m,
+/// The install record, or the refusal that says how to make one.
+fn load_marker(setup: &Setup) -> Result<InstallMarker> {
+    match InstallMarker::load(&setup.marker)? {
+        Some(m) => Ok(m),
         None => bail!(
             "no install record at {}: `eclipse upgrade` only upgrades an install made by \
              install.sh, which writes that file. Run install.sh once from your checkout (with \
              --prefix DIR if you used one) and try again",
             setup.marker.display()
         ),
-    };
-    if marker.channel == Channel::Release {
-        bail!(
-            "{} says this is a release install, and `eclipse upgrade` cannot upgrade one: the \
-             release channel is not implemented, so there is nothing here that downloads a tag's \
-             tarball and swaps it in. (Tagged releases do exist, each with a tarball attached; \
-             the download path is what is missing, so this message names no version — it would \
-             go stale at the next release.) Nothing was changed. To upgrade now, run \
-             install.sh from a checkout of github.com/mmhorda/eclipse, which records a source \
-             install",
-            setup.marker.display()
-        );
     }
-    let binary = marker.prefix.join("bin").join("eclipse");
-    if !binary.is_file() {
-        bail!(
-            "{} says eclipse was installed under {}, but {} does not exist. Nothing was \
-             changed, and nothing will be installed anywhere new: if the install was moved or \
-             removed, run install.sh again (with --prefix DIR for the new place) to record it",
-            setup.marker.display(),
-            marker.prefix.display(),
-            binary.display()
-        );
-    }
+}
+
+/// The checkout a source install is rebuilt from. Checked before anything is fetched: a record
+/// that points at a tree which is gone is a refusal, not a reason to install somewhere new.
+fn locate_checkout(setup: &Setup, marker: &InstallMarker) -> Result<PathBuf> {
     let Some(workspace) = marker.workspace.clone() else {
         bail!(
             "{} does not say which checkout the install was built from (it was written by an \
@@ -267,13 +249,50 @@ fn locate(setup: &Setup) -> Result<Target> {
             workspace.display()
         );
     }
-    Ok(Target { marker, workspace })
+    Ok(workspace)
+}
+
+/// Refuse while a run holds a session: replacing the binary under it could lose the session.
+pub(crate) fn no_run_in_progress(setup: &Setup) -> Result<()> {
+    let runs: Vec<HeldLock> = setup
+        .session_dirs
+        .iter()
+        .flat_map(|d| held_locks(d))
+        .collect();
+    if let Some(first) = runs.first() {
+        bail!(
+            "a run is in progress (session {} is held by {}): replacing the binary under it \
+             could lose the session. Wait for it to finish, or stop it, then run \
+             `eclipse upgrade` again",
+            first.id,
+            first.holder
+        );
+    }
+    Ok(())
 }
 
 /// Run `eclipse upgrade` (or `--check`). The returned verdict decides the exit status; an `Err`
 /// is a refusal or a failure whose message is the whole explanation.
+///
+/// Two channels, one entry point: a checkout is pulled and rebuilt, a release tarball is
+/// downloaded and swapped. The choice is the marker's, never a guess from what is on disk.
 pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> Result<Verdict> {
-    let Target { marker, workspace } = locate(setup)?;
+    let marker = load_marker(setup)?;
+    let binary = marker.prefix.join("bin").join("eclipse");
+    if !binary.is_file() {
+        bail!(
+            "{} says eclipse was installed under {}, but {} does not exist. Nothing was \
+             changed, and nothing will be installed anywhere new: if the install was moved or \
+             removed, run install.sh again (with --prefix DIR for the new place) to record it",
+            setup.marker.display(),
+            marker.prefix.display(),
+            binary.display()
+        );
+    }
+    if marker.channel == Channel::Release {
+        return crate::release::run(opts, setup, &marker, runner, term);
+    }
+    let workspace = locate_checkout(setup, &marker)?;
     let repo = Repo {
         runner,
         ws: &workspace,
@@ -315,20 +334,7 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
     }
 
     if !opts.check {
-        let runs: Vec<HeldLock> = setup
-            .session_dirs
-            .iter()
-            .flat_map(|d| held_locks(d))
-            .collect();
-        if let Some(first) = runs.first() {
-            bail!(
-                "a run is in progress (session {} is held by {}): replacing the binary under it \
-                 could lose the session. Wait for it to finish, or stop it, then run \
-                 `eclipse upgrade` again",
-                first.id,
-                first.holder
-            );
-        }
+        no_run_in_progress(setup)?;
     }
 
     let upstream = {
@@ -645,6 +651,7 @@ mod tests {
             Setup {
                 marker: self.marker.clone(),
                 session_dirs: session_dirs(&self.state, None),
+                update: UpdateConfig::default(),
             }
         }
 
@@ -697,20 +704,23 @@ mod tests {
     }
 
     #[test]
-    fn a_release_marker_is_refused_because_the_channel_is_not_implemented() {
+    fn a_release_marker_is_never_upgraded_from_its_checkout_and_says_what_recorded_it() {
         let f = Fixture::new();
+        // Written by an install.sh from before the marker carried a version: a release install
+        // with nothing to compare a tag against.
         f.write_marker("release", None, None);
         let run = Recording::new();
         let msg = refusal(f.go(UPGRADE, &run).0);
-        // The refusal names the missing half. Saying "no releases exist" would be a stale fact, and
-        // naming the newest tag would go stale at the next one, so it points at the tagged
-        // releases without naming a version.
+        assert!(msg.contains("does not say which version"), "{msg}");
         assert!(
-            msg.contains("release") && msg.contains("release channel is not implemented"),
-            "{msg}"
+            msg.contains("install.sh"),
+            "the refusal says what records it: {msg}"
         );
-        assert!(msg.contains("Nothing was changed"), "{msg}");
-        assert!(run.calls.borrow().is_empty(), "nothing ran");
+        assert!(
+            run.calls.borrow().is_empty(),
+            "a release install runs no git and no build: {:?}",
+            run.calls.borrow()
+        );
     }
 
     #[test]

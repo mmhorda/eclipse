@@ -1859,19 +1859,24 @@ place; `--dry-run` only says it would):
 
 ```json
 {"channel":"source","prefix":"/home/u/.local","workspace":"/home/u/eclipse",
- "commit":"<git rev-parse HEAD>","installed_at":"2026-01-01T00:00:00Z","build":"release"}
+ "commit":"<git rev-parse HEAD>","installed_at":"2026-01-01T00:00:00Z","build":"release",
+ "version":"0.2.0"}
 ```
 
-`channel` is `source` (the only value the script writes; `release` is what a future tarball
-installer will write). `prefix` is where the binaries went. **`workspace` is recorded rather
-than derived from the prefix**, because the two are unrelated: `--prefix` says where binaries
-live, not where the sources are, and guessing a checkout from a binary path is how an updater
-pulls into the wrong repository. `commit` is HEAD of the checkout, or `null`: only when the
-script's directory *is* the top of a git work tree (a tarball unpacked inside someone else's
-repository must not record that repository's HEAD). `build` (`release`/`debug`) lets an upgrade
-reinstall the profile that was installed. The state directory is the plain one, never a
-profile's: an install belongs to the machine user. `--uninstall` removes the marker and the
-cache with the binaries; `--purge` removes the state directory anyway.
+`channel` is `source` for a checkout and `release` for an unpacked tarball, and the script
+decides by what is in its own directory: two executables beside it and no `Cargo.toml` is a
+release tarball (it installs those binaries, reads `VERSION`, skips cargo). `prefix` is where the
+binaries went. **`workspace` is recorded rather than derived from the prefix**, because the two
+are unrelated: `--prefix` says where binaries live, not where the sources are, and guessing a
+checkout from a binary path is how an updater pulls into the wrong repository. `commit` is HEAD
+of the checkout, or `null`: only when the script's directory *is* the top of a git work tree (a
+tarball unpacked inside someone else's repository must not record that repository's HEAD), and
+always `null` for `release`. `build` (`release`/`debug`) lets an upgrade reinstall the profile
+that was installed. `version` is what `--version` prints without the `v`, written by both
+channels: it is the field a release install compares a tag against. The state directory is the
+plain one, never a profile's: an install belongs to the machine user. `--uninstall` removes the
+marker, the cache and the `.old` copies with the binaries; `--purge` removes the state directory
+anyway.
 `InstallMarker::load` returns `None` for a missing file (a state the caller explains) and an
 `Error::Parse` naming the path for a file that is there but not understood.
 
@@ -1883,10 +1888,10 @@ old binaries untouched. `--upgrade` additionally skips creating a config (otherw
 `config.toml`, for instance with `ECLIPSE_CONFIG` pointing elsewhere, would make the script run
 `config init`) and the PATH/next-step hints, and rewrites the marker.
 
-**The path** (`upgrade::run`). `locate` turns the marker into a checkout or a refusal: missing
-marker (names the path), `release` channel (the download-and-swap path is not implemented; tags
-exist and the refusal says so), no
-`<prefix>/bin/eclipse`, no `workspace` key, no `install.sh` in it. Then, in order: not a git
+**The path** (`upgrade::run`). `load_marker` turns the marker into a record or a refusal that
+names the path, and the binary under `<prefix>/bin` has to exist before either channel does
+anything. A `release` record is handed to `release::run` and never touches git. A `source` record
+needs `workspace` and an `install.sh` in it (`locate_checkout`). Then, in order: not a git
 checkout; **dirty tree** (`git status --porcelain -z --untracked-files=no`; files named; for
 `--check` a stderr warning instead); **held lock**; the upstream (`@{u}`, with a hint when there
 is none); `--dry-run` prints `fetch`, `log --oneline -n 20 HEAD..@{u}`, `pull --ff-only` and the
@@ -1896,6 +1901,46 @@ list is capped at 20 and always prefixed with the true count. "Current" means no
 *and* the marker's commit equals HEAD, so a pulled-but-not-rebuilt checkout (a failed build, a
 manual `git pull`) still counts as behind, and the list then runs from the installed commit.
 Git is the only process it starts besides `install.sh`; there is no `git2`.
+
+**The release channel** (`release::run`). Same entry point, different question: `update::fetch_release`
+asks `[update] releases` (default `api.github.com/.../releases/latest`) with the same `http::get`
+SSRF policy as the notice — `Reach::Public` for the built-in URL, `Reach::Anywhere` for a URL the
+user wrote. `parse_release` reads `tag_name`, `html_url` and the assets, and picks the one whose
+name ends `-x86_64-unknown-linux-gnu.tar.gz` plus `SHA256SUMS`; the URLs come from the answer
+rather than from a template, which is what makes a mirror a mirror. A release with no Linux asset
+is refused with the asset names it does carry.
+
+Then four checks, in this order, each of which leaves the install untouched when it fails:
+
+1. **SHA256.** `sha256sum` (coreutils, through `Runner`) against the digest `SHA256SUMS` gives for
+   that exact file name. A mismatch prints both digests. The digest is not computed in-process:
+   hand-written hash code is one more thing to get wrong, and a missing `sha256sum` is a named
+   error rather than a silent skip.
+2. **Shape.** `tar -xzf` under `<state>/upgrade-<pid>/`, then the single directory it must contain,
+   then `eclipse` and `eclipse-web` at its top level — checked before either is copied.
+3. **Identity.** The *unpacked* `eclipse --version` must print `eclipse <the tag's version>`. This
+   is the check that catches a wrong-platform or truncated tarball, and the one that would catch a
+   mirror serving something else under the right name.
+4. **Swap.** Both binaries are copied to a staging name beside each target (`.eclipse.new`), then
+   each is `rename`d over its target — atomic on one filesystem, so no moment has no binary — with
+   the previous file copied to `<name>.old` first. A failure while staging leaves both old
+   binaries in place.
+
+The record is rewritten last, atomically, with `version` set and `workspace`/`commit` null: an
+upgrade that died before this line is still reported as the version it replaced. The scratch tree
+is removed on both paths (the failed download is deliberately left for inspection). `--check`
+asks the question and stops; `--dry-run` asks it (it must, to know the tag) and then prints the
+plan without fetching an asset.
+
+**No runtime inside the runtime.** The download and the release question run on a
+current-thread runtime of their own, on a scoped thread, so `release::run` stays synchronous
+inside the `#[tokio::main]` that called it. `eclipse upgrade` is a batch command that starts
+nothing else, so the cost of blocking one thread is a non-issue; building a second `block_on`
+inside the existing runtime is what would panic.
+
+**Majors ask.** A tag whose major differs from the installed one prints the pair and the release
+page and wants a `y`; with no TTY it refuses instead of assuming. That refusal is what keeps a
+cron-driven upgrade from silently crossing a breaking change.
 
 **The lock.** A run holds a per-session advisory `flock` on `<sessions>/<id>.lock` for its
 duration (`Agent::run`). `session::held_locks(dir)` probes each `*.lock` with a non-blocking
@@ -1907,15 +1952,20 @@ that list; it never stops an upgrade. Non-unix builds report none. The probe is 
 run that starts a moment later is not stopped.
 
 **The notice** (`update::Check`). `Check::start` makes no request when `[update] check = "off"`,
-there is no marker or the marker has no commit. Otherwise it reads `<state>/update.json`
+or there is no marker, or the marker cannot answer for its own channel (`Installed::of`: a commit
+for `source`, a version for `release`). Otherwise it reads `<state>/update.json`
 (`checked_at` — the last *attempt*, so a down server is not retried until the period is up —
 `latest`, and `notified`), returns the notice line if the cached `latest` is news and has not
 been shown (recording `notified` first: once per commit), and, if the cache is due, spawns the
-refresh in the background. `Check::finish` lets it land, bounded by 2 s. So the line comes from
+refresh in the background. `Check::finish` lets it land, bounded by `RELEASE_TIMEOUT` (20 s, the
+slowest of the two questions). So the line comes from
 an earlier run's answer and a run never waits on the network for it. "News" is `latest !=
 installed` unless the recorded checkout has `latest` as an ancestor of the installed commit
 (`git merge-base --is-ancestor`), so an install ahead of the public branch is not told to
-update backwards. The request is `http::get` with a 2 s limit: `Reach::Public` (full SSRF
+update backwards. A `release` install compares versions instead: `latest` holds the tag the last
+answer named (`v0.3.0`), and news means `Version::parse(latest) > installed`. A cached value that
+is not a version — a commit id from before the install was a release, a captive portal — is not
+news, not an error. The request is `http::get` with a 2 s limit: `Reach::Public` (full SSRF
 vetting) for the built-in GitHub URL; `Reach::Anywhere` for a user-set `[update] remote`, which
 the user named and may be a LAN host. That is also the one place the tool does network I/O that
 is not a provider call or a tool: `Fetch` calls the same function. The answer is parsed as a

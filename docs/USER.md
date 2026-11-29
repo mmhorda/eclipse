@@ -91,11 +91,16 @@ it can be scripted. Paths it manages:
 ### Upgrading
 
 `install.sh` also records the install in `<state>/install.json` (`$XDG_STATE_HOME/eclipse`,
-default `~/.local/state/eclipse`): the channel (`source`), the prefix, the checkout it was
-built from (`workspace`) and its commit, when it was installed, and whether it was a release or
-debug build. `--uninstall` removes it with the binaries. That file is how `eclipse upgrade`
-knows what it is upgrading; an install made before this existed has none, so run `install.sh`
-once more (with `--prefix` if you used one) and the file is written.
+default `~/.local/state/eclipse`): the **channel** (`source` or `release`), the prefix, the
+checkout it was built from (`workspace`) and its commit, when it was installed, whether it was a
+release or debug build, and the version. `--uninstall` removes it with the binaries. That file
+is how `eclipse upgrade` knows what it is upgrading; an install made before this existed has
+none, so run `install.sh` once more (with `--prefix` if you used one) and the file is written.
+
+Which channel you get is not a flag, it is what you ran it from: a **git checkout** builds from
+source and records `source`; an **unpacked release tarball** — binaries beside the script, no
+`Cargo.toml` — installs the binaries it ships and records `release`, with the version from the
+tarball's `VERSION` file.
 
 ```sh
 eclipse upgrade              # fetch, show what is new, pull, rebuild, reinstall
@@ -103,7 +108,8 @@ eclipse upgrade --dry-run    # print every command it would run; change nothing
 eclipse upgrade --check      # report only; for scripts and cron
 ```
 
-`eclipse upgrade` works in the checkout the marker names, in this order:
+On a **release** install the same three commands fetch a tag's tarball instead (see below); on a
+**source** install they work in the checkout the marker names, in this order:
 
 1. It refuses a **dirty tree**, naming the modified files, *before* it fetches anything. It
    never stashes, never resets, never checks out over your edits. (Untracked files do not count:
@@ -126,10 +132,34 @@ or `eclipse-web` keeps the old version until restarted.
 
 It stops, and says why, when: the marker is missing (the message names the path it looked
 for); the marker's prefix has no `eclipse` in it (it will not install somewhere new); the
-checkout is gone; the checkout has no upstream; or the marker says `release`. **Release
-installs cannot be upgraded by this command:** the release *channel* is not implemented — nothing
-here downloads a tag's tarball and swaps it in. The tags themselves do exist (`v0.2.0` is public
-with one), so this is missing code, not a missing release. Only the source channel upgrades today.
+checkout is gone; or the checkout has no upstream.
+
+#### A release install
+
+An install made from a release tarball has no checkout to pull, so `eclipse upgrade` asks the
+newest release (`api.github.com`, or `[update] releases`) and compares tags with versions. It
+then:
+
+1. Downloads the tagged tarball **and** `SHA256SUMS`, and verifies the SHA256. A mismatch is a
+   refusal that prints both digests and installs nothing.
+2. Unpacks it and runs the unpacked `eclipse --version`, which has to name the tag just
+   downloaded. A tarball for another platform, a truncated one, or one that is not what it says
+   it is, is refused **before** anything is replaced.
+3. Copies the two binaries into `<prefix>/bin` and renames each over its target, so there is no
+   moment where a binary is missing. The previous binary is kept beside it as
+   `<name>.old`.
+4. Rewrites the install record last. A failure at any earlier point leaves an install that still
+   runs what it ran before.
+
+**Rollback** is the file the upgrade kept: `mv <prefix>/bin/eclipse.old <prefix>/bin/eclipse`
+(and the same for `eclipse-web`), then check `eclipse --version`. Nothing else is needed.
+
+**A major version asks first.** Crossing `0.x` → `1.x` (or `1.x` → `2.x`) prints the version pair
+and the release page, and wants a `y`. With no terminal to ask in — a cron job, a pipe — it
+refuses instead of assuming; run it once from a shell to confirm.
+
+`--check` on a release install prints the installed version and the newest tag, and exits `1`
+when the tag is newer. It downloads nothing: one request for the release list, no assets.
 
 `eclipse upgrade --check` changes nothing and, on the happy path, prints one line:
 
@@ -162,17 +192,24 @@ and never delays or blocks a run, and it is not retried until the period is up. 
 see comes from the previous run's answer, so the first run after a check prints nothing.
 
 To turn it off, set `check = "off"` under `[update]` in `config.toml`; nothing is requested
-then. It also stays quiet without an `install.json` or when the install has no commit (a
-tarball), because there is nothing to compare. `[update] remote = "https://…"` points the
-check at another URL that answers with a commit id (a bare 40-hex body, or JSON with a `sha`)
-— a mirror or a fork. Because you named it, it may be a host on your network.
+then. It also stays quiet without an `install.json`, because there is nothing to compare.
+
+The question depends on the channel. A **source** install asks for the newest commit and says
+`a newer eclipse is available (a1b2c3d, installed 9f8e7d6)`; a **release** install asks for the
+newest release and compares versions, saying `a newer eclipse is available (v0.3.0, installed
+0.2.0)`. `[update] remote = "https://…"` points the first at another URL that answers with a
+commit id (a bare 40-hex body, or JSON with a `sha`) — a mirror or a fork. `[update] releases =
+"https://…"` points the second, and `eclipse upgrade` on a release install, at anything that
+answers with a release object (`tag_name`, `assets[].name`, `assets[].browser_download_url`).
+Because you named either, they may be hosts on your network.
 
 **It needs a repository that answers without a token, which today means a public one.** This
-repository is public, so the check works out of the box. If you point `[update] remote` at a
-private mirror, the URL answers `404`, the check fails quietly, and nothing is printed — by
-design, and it is cached for the period, so it does not retry on every run. Upgrading is
-unaffected either way: `eclipse upgrade` and `eclipse upgrade --check` go through your own git
-credentials from the checkout, not through this URL.
+repository is public, so the check works out of the box. If you point `[update] remote` (or
+`releases`) at a private mirror, the URL answers `404`, the check fails quietly, and nothing is
+printed — by design, and it is cached for the period, so it does not retry on every run. A source
+upgrade is unaffected either way: it goes through your own git credentials from the checkout, not
+through this URL. A release upgrade does read `[update] releases`, which is also where it gets the
+asset URLs it downloads, so a mirror has to be reachable when you run it.
 
 ## Prerequisites and building
 

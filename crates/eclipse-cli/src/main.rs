@@ -2,6 +2,7 @@ mod commands;
 mod compact_cli;
 mod cron_cli;
 mod markdown;
+mod release;
 mod repl;
 mod scripts_cli;
 mod setup;
@@ -200,11 +201,11 @@ enum Cmd {
         #[arg(default_value = "")]
         arguments: String,
     },
-    /// Update a source install from its checkout and reinstall it. Config and sessions are
-    /// not touched
+    /// Update this install: a checkout is pulled and rebuilt, a release tarball is downloaded
+    /// and swapped in. Config and sessions are not touched
     Upgrade {
         /// Only report: exit 0 when current, 1 when behind (printing the commits an upgrade
-        /// would take), 2 on error
+        /// would take, or the tag a release install would fetch), 2 on error
         #[arg(long, conflicts_with = "dry_run")]
         check: bool,
         /// Print every command an upgrade would run; run none that changes anything
@@ -1533,12 +1534,14 @@ fn run_upgrade(cli: &Cli, opts: upgrade::Opts) -> Result<upgrade::Verdict> {
         .context("cannot find the install record: HOME is not set")?;
     let state = config::state_dir(&process_env)
         .context("cannot find the state directory: HOME is not set")?;
-    let configured = load_config(cli)
-        .ok()
+    let config = load_config(cli).ok();
+    let configured = config
+        .as_ref()
         .and_then(|c| c.sessions_dir(&process_env).ok());
     let setup = upgrade::Setup {
         marker,
         session_dirs: upgrade::session_dirs(&state, configured),
+        update: config.map(|c| c.update).unwrap_or_default(),
     };
     let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
     let verdict = upgrade::run(
