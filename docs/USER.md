@@ -319,6 +319,83 @@ If `base_url` or `model` is missing, commands that talk to the model fail with
 
 ## Configuration
 
+### Changing a setting: `config set`, `/set`, and the dashboard
+
+`eclipse config init` writes a commented starter file and `config show` prints the result, but
+until 0.5.0 every change meant editing the file by hand. It does not now.
+
+```console
+$ eclipse config keys                      # every key this build reads, with its value
+  provider.base_url = "http://127.0.0.1:8080/v1"
+  provider.model = "gemma-4-12b"   (default)
+  agent.max_iterations = 24
+  …
+
+$ eclipse config set provider.model qwen3-coder
+provider.model = "qwen3-coder"
+next run
+
+$ eclipse config unset provider.model      # comments the line out; the default comes back
+```
+
+Three things to know about a write:
+
+- **It is proved before it lands.** The edited document is parsed again, and if the loader would
+  reject the result the file is left exactly as it was and the command says why. A value that
+  cannot be loaded cannot be saved.
+- **A key nothing reads is refused by name**, with the closest keys this build does read. That is
+  the same catalogue `config check` compares the file against, so the two cannot disagree.
+- **Comments survive.** The write edits the text rather than re-serialising the document, so the
+  explanation above the key you changed is still there afterwards. `unset` comments the line out
+  instead of deleting it, so the old value stays readable.
+
+The same catalogue is behind `/settings` and `/set` in the interface — every key, its value, and
+`(default)` where the file does not say so — and behind the dashboard's settings panel. A secret
+shows as `(set)` or `(not set)`: printing a key onto a terminal that might be screenshared is a
+leak, and "is it set" is the question worth answering. Each key says when it applies:
+
+```
+provider.model = "qwen3-coder"
+next run
+```
+
+### When something is wrong: `eclipse doctor`
+
+`doctor` reaches for each thing that can be wrong and prints one line per finding, each with the
+command that fixes it:
+
+```console
+$ eclipse doctor
+eclipse doctor — profile default, config /home/you/.eclipse/config.toml
+ok      config      /home/you/.eclipse/config.toml loads
+ok      layout      the config, state and session directories exist
+warn    permissions /home/you/.eclipse/.env is 644; only its owner should be able to read it
+        fix: chmod 600 /home/you/.eclipse/.env
+problem plugins     `search` is enabled but its directory is not there
+        fix: remove it from [plugins] enabled, or restore the directory
+ok      sessions    14 session(s) in /home/you/.eclipse/state/sessions
+ok      skills      6 load(s)
+warn    shell       shell_isolate = "process" but bubblewrap is not on PATH: commands run uncontained
+        fix: install bubblewrap (apt install bubblewrap), or set [tools] shell_isolate = "off" to stop the warning
+
+1 problem(s), 1 warning(s) · 2 repairable
+```
+
+`--fix` applies the repairs that need no judgement — create a directory the install is supposed to
+have, restore `0600` on a file that holds a secret, clear a lock whose holder is gone, and take a
+plugin the config names but the disk does not have out of `[plugins] enabled` — then reads the
+config again, so the summary at the bottom describes the state it leaves and not the state it found.
+`--enable NAME` puts a plugin back. A plugin that will not load is *not* disabled automatically:
+that is a decision about somebody's install, and the finding says which file to look at.
+
+`--strict` exits 1 on warnings, for a script or a CI step. `--json` prints one object, for a tool
+that wants to read the findings. `--offline` skips the probe that asks the endpoint what it serves.
+
+Two things it deliberately does not do. A **config that does not parse is not repaired** — a guessed
+fix to somebody's file is worse than a sentence naming the line — it is the first finding and the
+exit code is 1. And a **broken skill is named and left alone**: there is no `[skills] disabled` list,
+so there is nothing to repair it into.
+
 ### A key nothing reads: `config check`
 
 A typo in the config is not an error. `shell_allowist = ["ls"]` loads, the file looks right, and the
@@ -2391,6 +2468,27 @@ only here (see [The REPL](#the-repl)).
 **When it is not a terminal**, or with `--plain`, you get the line-based REPL instead: the
 same panel and readout, but printed above the prompt rather than painted. Piping the agent
 into a file still produces only the answer.
+
+### Scrolling, and pasting something long
+
+The **wheel** scrolls the transcript, three lines a notch — the same step `⇧↑`/`⇧↓` take, and
+`PageUp`/`PageDown` move fifteen. Any of them stops the view following the tail, so the next token
+arriving from the model cannot undo what you are reading; scrolling back to the bottom starts it
+following again. `↑`/`↓` on their own walk the **prompt history**, not the transcript. The interface
+takes the mouse to do this, so selecting text needs **shift** held down (`⇧drag`) — that is the
+tradeoff, and the hint line says it.
+
+A **paste longer than 160 characters, or with a newline in it**, does not go into the line. It
+becomes a chip:
+
+```
+❯ fix this [Pasted #1: 38 line(s), 1977 chars] please
+```
+
+The text is kept aside and put back when you press enter, so the model receives what you pasted
+while the composer stays one line. `backspace` immediately after a chip deletes the whole thing and
+the text with it. Short single-line pastes — a path, a model name, a word — go straight into the
+line, because that is what a person pasting those means.
 
 ## What the CLI shows you
 
