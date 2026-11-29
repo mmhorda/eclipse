@@ -26,10 +26,32 @@ jobs:
     # was built for. 22.04 gives a 2.35 floor, which covers Debian 12+, Ubuntu 22.04+ and RHEL 9.
     runs-on: ubuntu-22.04
     steps:
+      # Full history: the check below asks whether the tag is an ancestor of `main`, and a
+      # shallow clone cannot answer that.
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+
+      # A tag is only a release if the sources it names are on `main`, because `eclipse upgrade`
+      # upgrades to `origin/main` and nothing else. v0.5.1 was tagged on a commit that had never
+      # been pushed — the artifacts were right, `main` still offered 0.5.0 sources, and every
+      # machine said "already up to date" while nothing could upgrade. The tag/Cargo check below
+      # cannot see this: a tag on a stray commit with the right version in it passes.
+      - name: Tag is on main
+        run: |
+          set -euo pipefail
+          git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
+          if git merge-base --is-ancestor "$GITHUB_SHA" refs/remotes/origin/main; then
+            echo "tag $GITHUB_REF_NAME names $GITHUB_SHA, which is on origin/main"
+          else
+            echo "::error::tag $GITHUB_REF_NAME names $GITHUB_SHA, which is not on origin/main." \
+                 "eclipse upgrade follows origin/main, so this release would exist as artifacts" \
+                 "and not as an upgrade. Merge the release to main and tag the merge commit."
+            exit 1
+          fi
 
       # The tag and the crate version are one fact stated twice. This is the check that they are
       # the same fact, and it runs before anything is built so a mistake costs a minute.
