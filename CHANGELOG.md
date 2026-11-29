@@ -6,6 +6,8 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.5.3] — 2026-11-30
+
 ### A turn is framed, and a tool call is one line
 
 The transcript answered "what was said" and "what was run" in the same column, so the answer was
