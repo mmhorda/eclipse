@@ -18,6 +18,8 @@
   #sessions li { padding:8px 16px; cursor:pointer; border-bottom:1px solid var(--line); font-size:13px; }
   #sessions li:hover, #sessions li.active { background:#222a34; }
   #sessions .meta { color:var(--dim); font-size:11px; }
+  #find { margin:0 10px 6px; padding:6px 8px; background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:6px; font:12px/1.4 inherit; }
+  #findinfo { color:var(--dim); font-size:11px; padding:0 10px 6px; min-height:14px; }
   main { flex:1; display:flex; flex-direction:column; min-width:0; }
   #log { flex:1; overflow-y:auto; padding:20px; }
   .msg { max-width:800px; margin:0 auto 14px; padding:10px 14px; border-radius:8px; white-space:pre-wrap; overflow-wrap:anywhere; }
@@ -46,6 +48,9 @@
 <aside>
   <h1>eclipse <small>model: {{MODEL}}</small></h1>
   <button id="new">+ New session</button>
+  <input id="find" type="search" placeholder="find in transcripts…" autocomplete="off"
+         aria-label="search the transcripts">
+  <div id="findinfo"></div>
   <ul id="sessions">{{SESSIONS}}</ul>
   <form id="logout" method="post" action="/logout"><button type="submit">Sign out</button></form>
 </aside>
@@ -179,6 +184,71 @@
     sessionId = null; log.textContent = ''; markActive(); clearStats(); input.focus();
   });
 
+  // The find box: `store.search` over every transcript, one row per matching message. While a
+  // query is up the rows replace the session list — a hit is a place in a session, not a session,
+  // so the row names the session and shows the line that matched. Clearing the box restores the
+  // list exactly as it was, including a session started while the box had text.
+  const find = document.getElementById('find');
+  const findinfo = document.getElementById('findinfo');
+  let restore = null; // a copy of the list as it stood before the first query
+  let findTimer = null;
+  let findSeq = 0;
+
+  function dropFind() {
+    find.value = '';
+    clearTimeout(findTimer);
+    findinfo.textContent = '';
+    // A clone, not an HTML string: putting back nodes the page already parsed cannot introduce
+    // markup, and there is nothing here that needs escaping again.
+    if (restore !== null) {
+      list.replaceChildren(...Array.from(restore.cloneNode(true).children));
+      restore = null;
+    }
+    markActive();
+  }
+
+  async function runFind() {
+    const q = find.value.trim();
+    if (!q) return dropFind();
+    if (restore === null) restore = list.cloneNode(true);
+    const mine = ++findSeq;
+    let r;
+    try { r = await fetch('/api/search?q=' + encodeURIComponent(q)); }
+    catch (e) { findinfo.textContent = String(e); return; }
+    if (r.status === 401) return location.reload();
+    if (!r.ok) { findinfo.textContent = 'search failed'; return; }
+    const hits = await r.json();
+    // A later keystroke may have answered first: the newest answer is the one that belongs on
+    // screen, so a slow reply to an older query is dropped rather than drawn over its replacement.
+    if (mine !== findSeq) return;
+    list.textContent = '';
+    const sessions = new Set();
+    for (const h of hits) {
+      sessions.add(h.session_id);
+      const li = document.createElement('li');
+      li.dataset.id = h.session_id;
+      const name = document.createElement('div');
+      name.textContent = h.title || h.session_id;
+      const snip = document.createElement('div');
+      snip.className = 'meta';
+      snip.textContent = '#' + h.seq + ' ' + h.role + ' · ' + h.snippet;
+      li.append(name, snip);
+      list.appendChild(li);
+    }
+    findinfo.textContent = hits.length === 0
+      ? 'no match'
+      : hits.length + (hits.length === 1 ? ' hit' : ' hits') + ' in ' +
+        sessions.size + (sessions.size === 1 ? ' session' : ' sessions');
+    markActive();
+  }
+
+  find.addEventListener('input', () => { clearTimeout(findTimer); findTimer = setTimeout(runFind, 180); });
+  find.addEventListener('keydown', e => {
+    // Esc empties the box and gives the session list back; it never touches the conversation.
+    if (e.key === 'Escape') { e.preventDefault(); dropFind(); }
+    if (e.key === 'Enter') { e.preventDefault(); clearTimeout(findTimer); runFind(); }
+  });
+
   const pendingApprovals = new Map();
   const outcomes = { approved: 'Approved', denied: 'Denied', timeout: 'No answer: declined', cancelled: 'Cancelled' };
 
@@ -229,6 +299,9 @@
       case 'session':
         sessionId = data.session_id;
         runId = data.run_id || null;
+        // A session that starts while the find box has text would otherwise be prepended into a
+        // list of search hits, which is a different list. The box empties and the list comes back.
+        if (find.value) dropFind();
         if (!list.querySelector('[data-id="' + CSS.escape(sessionId) + '"]')) {
           const li = document.createElement('li');
           li.dataset.id = sessionId;

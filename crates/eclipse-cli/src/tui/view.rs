@@ -583,14 +583,14 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
     // are indistinguishable.
     let count = picker.items.len() as u16;
     // A row is one line, or more when it can afford its detail: a stored session adds its facts
-    // line, a route adds `current` and its endpoint. Six lines are the frame itself — two
-    // borders, the title, a blank, a blank and the keys — so the box asks for exactly what it
-    // will draw. Under-counting it clipped the key line off a two-route list.
+    // line, a route adds `current` and its endpoint. Seven lines are the frame itself — two
+    // borders, the title, the filter line, a blank, a blank and the keys — so the box asks for
+    // exactly what it will draw. Under-counting it clipped the key line off a two-route list.
     let per_row = match picker.kind {
         crate::tui::app::PickerKind::Provider => 3,
         _ => 2,
     };
-    let want = count.saturating_mul(per_row).saturating_add(6);
+    let want = count.saturating_mul(per_row).saturating_add(7);
     let h = want.min(area.height);
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
@@ -604,11 +604,7 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
 
     // One title for both lists, with the word that changes: what is being chosen, and how many
     // there are. A model list has no "stored"; it has what the endpoint just said it serves.
-    let count = match picker.kind {
-        crate::tui::app::PickerKind::Sessions => format!("  {} stored", picker.items.len()),
-        crate::tui::app::PickerKind::Provider => format!("  {} configured", picker.items.len()),
-        crate::tui::app::PickerKind::Model => format!("  {} served", picker.items.len()),
-    };
+    let count = format!("  {}", picker.count_label());
     let mut lines = vec![
         Line::from(vec![
             Span::styled(
@@ -621,6 +617,27 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
             ),
             Span::styled(picker.title, Style::default().fg(ACCENT)),
             Span::styled(count, Style::default().fg(FAINT)),
+        ]),
+        // The filter line is always drawn, empty or not: a list you can type into must say so,
+        // or nobody types into it.
+        Line::from(vec![
+            Span::styled(
+                format!(
+                    " {} ",
+                    if picker.query.is_empty() {
+                        "filter"
+                    } else {
+                        " "
+                    }
+                ),
+                Style::default().fg(FAINT),
+            ),
+            Span::styled(picker.query.clone(), Style::default().fg(DIM)),
+            if picker.query.is_empty() {
+                Span::styled("type to narrow", Style::default().fg(FAINT))
+            } else {
+                Span::raw("")
+            },
         ]),
         Line::from(""),
     ];
@@ -698,7 +715,7 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
     }
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "↑↓ choose · enter open · esc cancel",
+        "↑↓ choose · type to filter · enter open · esc clear/close",
         Style::default().fg(FAINT),
     )));
 

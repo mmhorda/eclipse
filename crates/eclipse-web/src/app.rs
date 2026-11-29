@@ -1,7 +1,7 @@
 //! HTTP routes for the local dashboard.
 
 use async_trait::async_trait;
-use axum::extract::{Path, Request, State};
+use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -308,6 +308,7 @@ pub fn router(state: Shared) -> Router {
         .route("/healthz", get(health))
         .route("/api/sessions", get(list_sessions))
         .route("/api/sessions/:id", get(get_session))
+        .route("/api/search", get(search_sessions))
         .route("/api/chat", post(chat))
         .route("/api/approvals/:id", post(decide_approval))
         .route("/api/runs/:id/cancel", post(cancel_run))
@@ -376,6 +377,14 @@ fn redirect_home(cookie: Option<HeaderValue>) -> Response {
 #[derive(Deserialize)]
 struct LoginForm {
     token: String,
+}
+
+/// The find box's query string. Both fields are optional so `/api/search` alone answers an empty
+/// list rather than a 400 — the page calls it on the first keystroke and on clearing the box.
+#[derive(Deserialize)]
+struct Find {
+    q: Option<String>,
+    limit: Option<usize>,
 }
 
 /// `POST /login` (form field `token`): on success sets the session cookie and redirects
@@ -513,6 +522,51 @@ async fn list_sessions(State(st): State<Shared>) -> Response {
         .into_response(),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
+}
+
+/// `GET /api/search?q=term&limit=N` — the sidebar's find box.
+///
+/// [`eclipse_core::session::SessionStore::search`] answers per *message*, because that is what the
+/// index holds; the sidebar wants the session's name next to each snippet, so the titles come from
+/// one `list()` call and are joined here rather than by a query per hit. An empty query returns
+/// nothing at all: a find box that answers "everything" on every keystroke is unusable.
+async fn search_sessions(State(st): State<Shared>, Query(find): Query<Find>) -> Response {
+    let term = find.q.unwrap_or_default();
+    let term = term.trim();
+    if term.is_empty() {
+        return Json(Vec::<serde_json::Value>::new()).into_response();
+    }
+    let limit = find.limit.unwrap_or(20).clamp(1, 100);
+    let hits = match st.store.search(term, limit) {
+        Ok(hits) => hits,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let named: HashMap<String, (Option<String>, u64)> = st
+        .store
+        .list()
+        .map(|list| {
+            list.into_iter()
+                .map(|s| (s.id, (s.title, s.updated_ms)))
+                .collect()
+        })
+        .unwrap_or_default();
+    Json(
+        hits.into_iter()
+            .map(|h| {
+                let (title, updated_ms) = named.get(&h.session_id).cloned().unwrap_or((None, 0));
+                json!({
+                    "session_id": h.session_id,
+                    "seq": h.seq,
+                    "at_ms": h.at_ms,
+                    "role": h.role,
+                    "snippet": h.snippet,
+                    "title": title,
+                    "updated_ms": updated_ms,
+                })
+            })
+            .collect::<Vec<_>>(),
+    )
+    .into_response()
 }
 
 async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Response {
@@ -1927,6 +1981,113 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&text(r).await).unwrap();
         assert_eq!(v[0]["title"], "Trip <plan>");
         assert_eq!(v[0]["preview"], "first words");
+    }
+
+    #[tokio::test]
+    async fn search_finds_the_message_and_names_its_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        st.store
+            .append("s1", &Message::user("the quick brown fox"))
+            .unwrap();
+        st.store
+            .append("s2", &Message::user("nothing here"))
+            .unwrap();
+        let app = router(st);
+
+        // No query, and a blank one, are both "nothing to look for" — not "everything".
+        for path in ["/api/search", "/api/search?q=", "/api/search?q=%20%20"] {
+            let r = app
+                .clone()
+                .oneshot(get_req(path, "127.0.0.1:1"))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{path}");
+            assert_eq!(text(r).await.trim(), "[]", "{path}");
+        }
+
+        let r = app
+            .clone()
+            .oneshot(get_req("/api/search?q=brown", "127.0.0.1:1"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body = text(r).await;
+        assert!(body.contains("\"s1\""), "{body}");
+        assert!(
+            !body.contains("\"s2\""),
+            "only the matching session: {body}"
+        );
+        assert!(
+            body.contains("brown"),
+            "the snippet carries the match: {body}"
+        );
+        assert!(
+            body.contains("\"seq\":0"),
+            "the hit says where it is: {body}"
+        );
+
+        // A word nobody said finds nothing rather than falling over.
+        let r = app
+            .oneshot(get_req("/api/search?q=zebra", "127.0.0.1:1"))
+            .await
+            .unwrap();
+        assert_eq!(text(r).await.trim(), "[]");
+    }
+
+    #[tokio::test]
+    async fn search_demands_a_login_like_everything_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), false);
+        let app = router(st);
+        // No cookie at all: `get_req` would carry a valid one.
+        let req = HttpRequest::get("/api/search?q=anything")
+            .header("host", "127.0.0.1:1")
+            .body(Body::empty())
+            .unwrap();
+        let r = app.oneshot(req).await.unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn the_page_has_a_find_box_that_draws_hits_as_text() {
+        assert!(INDEX_HTML.contains("id=\"find\""), "a box to type in");
+        assert!(INDEX_HTML.contains("/api/search?q="), "wired to the route");
+        // A snippet is model- and user-written text: it goes in as text, never as markup.
+        assert!(INDEX_HTML.contains("snip.textContent ="));
+        assert!(
+            !INDEX_HTML.contains("list.innerHTML"),
+            "no markup is rebuilt from data"
+        );
+    }
+
+    #[tokio::test]
+    async fn search_is_bounded_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        for i in 0..5 {
+            st.store
+                .append(&format!("s{i}"), &Message::user("repeated needle"))
+                .unwrap();
+        }
+        let app = router(st);
+        let r = app
+            .clone()
+            .oneshot(get_req("/api/search?q=needle&limit=2", "127.0.0.1:1"))
+            .await
+            .unwrap();
+        let body = text(r).await;
+        let hits: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(hits.as_array().unwrap().len(), 2, "{body}");
+
+        // A silly limit is clamped rather than trusted.
+        let r = app
+            .oneshot(get_req("/api/search?q=needle&limit=99999", "127.0.0.1:1"))
+            .await
+            .unwrap();
+        let body = text(r).await;
+        let hits: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert!(hits.as_array().unwrap().len() <= 100, "{body}");
     }
 
     #[tokio::test]

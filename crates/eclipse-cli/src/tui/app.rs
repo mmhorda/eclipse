@@ -412,14 +412,61 @@ pub struct Picker {
     pub kind: PickerKind,
     /// The words in the title: what is being chosen.
     pub title: &'static str,
+    /// The rows the query lets through — what is drawn and what the cursor moves over.
     pub items: Vec<Picked>,
+    /// Every row handed over, unfiltered. Kept so a backspace restores rows without asking the
+    /// store again, and so the count can say "3 of 12" instead of lying about how many exist.
+    pub all: Vec<Picked>,
+    /// What has been typed to narrow the list. Empty shows everything.
+    pub query: String,
     pub cursor: usize,
     /// `/model`'s first step, carried into the second: which route the list of models came from.
     /// `None` when there was only one route to ask, so the two steps collapse into the old one.
     pub route: Option<String>,
 }
 
+/// Where `needle` appears in `hay` as a subsequence, case-insensitively: the position of the last
+/// character it consumed, so a tighter match sorts earlier, or `None` when a character is missing.
+///
+/// Subsequence rather than substring because that is how people type at a list: `mx` finds
+/// "max", `sess` finds "session search". Spaces in the query are separators, not characters —
+/// a trailing space from a fat-fingered word must not empty the list.
+fn fuzzy_at(needle: &str, hay: &str) -> Option<usize> {
+    let hay: Vec<char> = hay.chars().flat_map(char::to_lowercase).collect();
+    let mut from = 0;
+    let mut last = 0;
+    for want in needle.chars().flat_map(char::to_lowercase) {
+        if want.is_whitespace() {
+            continue;
+        }
+        let found = hay.get(from..)?.iter().position(|c| *c == want)?;
+        last = from + found;
+        from = last + 1;
+    }
+    Some(last)
+}
+
 impl Picker {
+    /// Build a list with everything visible. The one way a `Picker` is made, so `all` can never
+    /// disagree with the rows on screen.
+    fn of(
+        kind: PickerKind,
+        title: &'static str,
+        items: Vec<Picked>,
+        cursor: usize,
+        route: Option<String>,
+    ) -> Self {
+        Self {
+            kind,
+            title,
+            all: items.clone(),
+            items,
+            query: String::new(),
+            cursor,
+            route,
+        }
+    }
+
     pub fn move_by(&mut self, delta: isize) {
         if self.items.is_empty() {
             return;
@@ -431,6 +478,73 @@ impl Picker {
 
     pub fn current(&self) -> Option<&Picked> {
         self.items.get(self.cursor)
+    }
+
+    /// Narrow the list to what the query still matches. The cursor goes back to the top: it was
+    /// pointing at a row of the old list, and that row may no longer be there.
+    pub fn type_char(&mut self, c: char) {
+        if c.is_control() {
+            return;
+        }
+        self.query.push(c);
+        self.refilter();
+    }
+
+    /// Remove the last character. False when there was nothing to remove, so the caller can
+    /// decide what an empty backspace means (it closes the list).
+    pub fn backspace(&mut self) -> bool {
+        if self.query.pop().is_none() {
+            return false;
+        }
+        self.refilter();
+        true
+    }
+
+    /// Drop the query and show everything again. False when there was no query, so `esc` can
+    /// mean "clear" once and "close" the second time.
+    pub fn clear_query(&mut self) -> bool {
+        if self.query.is_empty() {
+            return false;
+        }
+        self.query.clear();
+        self.refilter();
+        true
+    }
+
+    fn refilter(&mut self) {
+        self.cursor = 0;
+        if self.query.trim().is_empty() {
+            self.items = self.all.clone();
+            return;
+        }
+        // Rank by how tight the match is, then by the order the list came in — which for
+        // sessions is recency, so two equally good matches still put the newer one first.
+        let mut scored: Vec<(usize, usize, Picked)> = self
+            .all
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| {
+                let hay = format!("{} {} {}", p.label(), p.preview, p.id);
+                fuzzy_at(&self.query, &hay).map(|at| (at, i, p.clone()))
+            })
+            .collect();
+        scored.sort_by_key(|(at, i, _)| (*at, *i));
+        self.items = scored.into_iter().map(|(_, _, p)| p).collect();
+    }
+
+    /// `12 stored` — or `3 of 12 stored` while a query is narrowing it, so the count never
+    /// pretends the list is shorter than it is.
+    pub fn count_label(&self) -> String {
+        let what = match self.kind {
+            PickerKind::Sessions => "stored",
+            PickerKind::Provider => "configured",
+            PickerKind::Model => "served",
+        };
+        if self.query.trim().is_empty() {
+            format!("{} {}", self.all.len(), what)
+        } else {
+            format!("{} of {} {}", self.items.len(), self.all.len(), what)
+        }
     }
 
     /// The name under the cursor, for tests that care which row a key landed on.
@@ -507,13 +621,7 @@ impl App {
             self.picker = None;
             return;
         }
-        self.picker = Some(Picker {
-            kind: PickerKind::Sessions,
-            title: "session",
-            items,
-            cursor: 0,
-            route: None,
-        });
+        self.picker = Some(Picker::of(PickerKind::Sessions, "session", items, 0, None));
     }
 
     /// `/model`: put the endpoint's list up as a menu, with the one in use marked and the cursor
@@ -548,13 +656,7 @@ impl App {
             .collect();
         // The cursor starts where the reader is looking: the model already in use.
         let cursor = items.iter().position(|p| p.id == current).unwrap_or(0);
-        self.picker = Some(Picker {
-            kind: PickerKind::Model,
-            title: "model",
-            items,
-            cursor,
-            route,
-        });
+        self.picker = Some(Picker::of(PickerKind::Model, "model", items, cursor, route));
     }
 
     /// `/model`'s first step: which route to ask. Only shown when there is more than one, because
@@ -585,13 +687,13 @@ impl App {
         let cursor = current
             .and_then(|c| items.iter().position(|p| p.id == c))
             .unwrap_or(0);
-        self.picker = Some(Picker {
-            kind: PickerKind::Provider,
-            title: "provider",
+        self.picker = Some(Picker::of(
+            PickerKind::Provider,
+            "provider",
             items,
             cursor,
-            route: None,
-        });
+            None,
+        ));
     }
 
     /// Replace the transcript with a loaded session. The welcome pane goes: it describes a
@@ -1556,6 +1658,89 @@ mod tests {
             "named",
             "a title wins over a preview"
         );
+    }
+
+    /// A session list with enough rows to filter: two of them mention the same word, one is a
+    /// child, and one title is only reachable by a subsequence.
+    fn picked(id: &str, title: Option<&str>, preview: &str) -> Picked {
+        Picked {
+            note: String::new(),
+            id: id.into(),
+            title: title.map(|t| t.into()),
+            ago: "1m ago".into(),
+            messages: 3,
+            preview: preview.into(),
+        }
+    }
+
+    #[test]
+    fn typing_narrows_the_picker_and_backspace_brings_the_rows_back() {
+        let mut app = app();
+        app.set_sessions(vec![
+            picked("s1", Some("eclipse release"), ""),
+            picked("s2", None, "the session search design"),
+            picked("s3", Some("max horda"), ""),
+        ]);
+        let picker = app.picker.as_mut().unwrap();
+        assert_eq!(picker.count_label(), "3 stored");
+
+        for c in "sess".chars() {
+            picker.type_char(c);
+        }
+        assert_eq!(
+            picker.items.len(),
+            2,
+            "\"sess\" is a subsequence of both previews, so both survive"
+        );
+        assert_eq!(
+            picker.cursor_name(),
+            Some("s2"),
+            "the tighter match ranks first: \"session\" is contiguous, \"eclipse release\" is not"
+        );
+        assert_eq!(picker.count_label(), "2 of 3 stored");
+
+        // A query only one row can satisfy leaves exactly that row.
+        picker.clear_query();
+        for c in "srch".chars() {
+            picker.type_char(c);
+        }
+        assert_eq!(picker.items.len(), 1);
+        assert_eq!(picker.cursor_name(), Some("s2"));
+
+        // `mx` is a subsequence of "max horda": that is the point of fuzzy rather than substring.
+        picker.clear_query();
+        picker.type_char('m');
+        picker.type_char('x');
+        assert_eq!(picker.cursor_name(), Some("s3"));
+
+        // Deleting everything restores the full list, in its original order.
+        while picker.backspace() {}
+        assert!(!picker.backspace(), "an empty query has nothing to delete");
+        assert_eq!(picker.items.len(), 3);
+        assert_eq!(
+            picker.count_label(),
+            "3 stored",
+            "the count goes back to the whole list"
+        );
+    }
+
+    #[test]
+    fn a_query_that_matches_nothing_leaves_an_empty_list_rather_than_a_stale_row() {
+        let mut app = app();
+        app.set_sessions(vec![picked("s1", Some("alpha"), "")]);
+        let picker = app.picker.as_mut().unwrap();
+        for c in "zzz".chars() {
+            picker.type_char(c);
+        }
+        assert!(picker.items.is_empty());
+        assert_eq!(picker.current(), None, "enter on nothing must not resume");
+        assert_eq!(picker.count_label(), "0 of 1 stored");
+        // A trailing space is a typo, not a character to match.
+        picker.clear_query();
+        picker.type_char('a');
+        picker.type_char('l');
+        picker.type_char(' ');
+        assert_eq!(picker.items.len(), 1, "trailing space keeps the match");
     }
 
     #[test]

@@ -636,17 +636,46 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
 
     // The session list owns the keyboard while it is up, for the same reason an approval does:
     // a stray key must not switch the session out from under a person.
+    //
+    // Every printable key narrows the list, so `j` and `k` type rather than move — arrows and Tab
+    // are the movement keys here, because a filter you cannot type "json" into is not a filter.
     if app.picker.is_some() {
         match key.code {
-            KeyCode::Up | KeyCode::Char('k') | KeyCode::BackTab => {
+            KeyCode::Up | KeyCode::BackTab => {
                 if let Some(p) = app.picker.as_mut() {
                     p.move_by(-1);
                 }
                 return Action::None;
             }
-            KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
+            KeyCode::Down | KeyCode::Tab => {
                 if let Some(p) = app.picker.as_mut() {
                     p.move_by(1);
+                }
+                return Action::None;
+            }
+            // Shift is not a reason to refuse a character: it is how an uppercase letter arrives,
+            // and some terminals report it on plain ones too. Control and Alt still belong to the
+            // interface, so they fall through to the keys below.
+            KeyCode::Char(c)
+                if !c.is_control()
+                    && !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                if let Some(p) = app.picker.as_mut() {
+                    p.type_char(c);
+                }
+                return Action::None;
+            }
+            KeyCode::Backspace => {
+                // Nothing left to delete closes the list, which is where a reader's finger takes
+                // them after emptying a search box.
+                let still_open = match app.picker.as_mut() {
+                    Some(p) => p.backspace(),
+                    None => false,
+                };
+                if !still_open {
+                    app.picker = None;
                 }
                 return Action::None;
             }
@@ -677,7 +706,16 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                 };
             }
             KeyCode::Esc => {
-                app.picker = None;
+                // First press clears the query, second closes: undoing a typo should not throw
+                // away the list you were reading.
+                let cleared = app
+                    .picker
+                    .as_mut()
+                    .map(|p| p.clear_query())
+                    .unwrap_or(false);
+                if !cleared {
+                    app.picker = None;
+                }
                 return Action::None;
             }
             _ => return Action::None,
@@ -992,6 +1030,104 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn picked(id: &str, title: &str, preview: &str) -> app::Picked {
+        app::Picked {
+            id: id.into(),
+            title: Some(title.into()),
+            note: String::new(),
+            ago: "1m".into(),
+            messages: 2,
+            preview: preview.into(),
+        }
+    }
+
+    /// The path a terminal actually takes: a key event, through `act`, to the rows on screen.
+    ///
+    /// The picker's own tests call `type_char` directly, which is why a bug in the routing —
+    /// a key that never reaches the filter — could survive them. This one types at the list the
+    /// way a person does.
+    #[test]
+    fn typing_at_the_session_list_narrows_it() {
+        let mut a = app();
+        a.set_sessions(vec![
+            picked("s1", "max horda", "we fixed the search"),
+            picked("s2", "kitchen reno", "nothing about that word"),
+            picked("s3", "eclipse release", "session search shipped"),
+        ]);
+
+        // One letter, through the key handler.
+        assert_eq!(act(&mut a, key(KeyCode::Char('m'))), Action::None);
+        let p = a.picker.as_ref().expect("the list stays up while typing");
+        assert_eq!(p.query, "m", "a printable key is the filter's");
+        assert_eq!(
+            p.items.len(),
+            1,
+            "only \"max horda\" holds an m: {:?}",
+            p.items
+        );
+        assert_eq!(p.all.len(), 3, "the whole list is kept for the count");
+
+        // A second letter narrows further, and a letter no row has empties the list rather than
+        // the list closing: "nothing matches" is an answer, not an exit.
+        assert_eq!(act(&mut a, key(KeyCode::Char('x'))), Action::None);
+        assert_eq!(a.picker.as_ref().unwrap().items.len(), 1);
+        assert_eq!(act(&mut a, key(KeyCode::Char('z'))), Action::None);
+        assert_eq!(a.picker.as_ref().unwrap().items.len(), 0);
+        assert_eq!(a.picker.as_ref().unwrap().query, "mxz");
+
+        // Backspace undoes it, and the cursor comes back to the top.
+        for _ in 0..3 {
+            assert_eq!(act(&mut a, key(KeyCode::Backspace)), Action::None);
+        }
+        let p = a.picker.as_ref().unwrap();
+        assert_eq!(p.query, "");
+        assert_eq!(p.items.len(), 3);
+
+        // `j` types now: it is a letter in a filter, not a movement key.
+        assert_eq!(act(&mut a, key(KeyCode::Char('j'))), Action::None);
+        assert_eq!(a.picker.as_ref().unwrap().query, "j");
+        // Arrows are the movement keys, and they leave the query alone.
+        let before = a.picker.as_ref().unwrap().query.clone();
+        assert_eq!(act(&mut a, key(KeyCode::Down)), Action::None);
+        assert_eq!(a.picker.as_ref().unwrap().query, before);
+        assert_eq!(act(&mut a, key(KeyCode::Up)), Action::None);
+
+        // Esc clears the query first, and closes the list only on the second press.
+        assert_eq!(act(&mut a, key(KeyCode::Esc)), Action::None);
+        let p = a
+            .picker
+            .as_ref()
+            .expect("a query is cleared before the list closes");
+        assert_eq!(p.query, "");
+        assert_eq!(p.items.len(), 3);
+        assert_eq!(act(&mut a, key(KeyCode::Esc)), Action::None);
+        assert!(a.picker.is_none(), "the second Esc closes the list");
+    }
+
+    /// Some terminals report Shift on a plain letter. That must not make the filter deaf, which
+    /// is why the guard refuses only Control and Alt.
+    #[test]
+    fn a_shifted_letter_still_reaches_the_filter() {
+        let mut a = app();
+        a.set_sessions(vec![
+            picked("s1", "max horda", "x"),
+            picked("s2", "kitchen", "y"),
+        ]);
+        let shifted = KeyEvent::new(KeyCode::Char('m'), KeyModifiers::SHIFT);
+        assert_eq!(act(&mut a, shifted), Action::None);
+        assert_eq!(a.picker.as_ref().unwrap().query, "m");
+        assert_eq!(a.picker.as_ref().unwrap().items.len(), 1);
+
+        // Control still belongs to the interface: Ctrl-K must not type a `k`.
+        let ctrl = KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL);
+        act(&mut a, ctrl);
+        assert_eq!(
+            a.picker.as_ref().unwrap().query,
+            "m",
+            "Ctrl-K is not a letter"
+        );
     }
 
     #[test]
