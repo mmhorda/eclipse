@@ -2367,6 +2367,13 @@ redirects to `/`; a wrong token returns the form with HTTP 401. `POST /logout` c
   "measured zero" cannot be confused. The bar clears when you start or open a chat — stored
   messages carry no usage, so a reloaded session shows `--` rather than the last numbers you
   happened to see.
+- **The model.** The name under `eclipse` in the sidebar is a button: it lists what the endpoint
+  serves (`GET <base_url>/models`), marks the one the next turn will use, and switching is one
+  click. Like `/model` in the terminal this changes the next turn only — the config file is not
+  written, a reply already streaming keeps the model it started with, and the choice lasts as
+  long as `eclipse-web` runs. When a picked model differs from the configured one, the list also
+  offers `back to <name> (what the config names)`. A switch needs no network round trip; the list
+  does, so an endpoint that is down says so instead of showing an empty list.
 - **Request body.** `POST /api/chat` takes `{"message": "...", "session_id": "..."}`; an
   optional `"max_iterations": N` gives that one run its own turn budget (the same rule as
   `run --max-iterations`, and `0` is refused with a 400 rather than corrected).

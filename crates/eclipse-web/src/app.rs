@@ -282,6 +282,21 @@ impl AppState {
         }
     }
 
+    /// What the next turn will be asked for. A model chosen in the picker wins over the one the
+    /// file names, so the header cannot keep claiming the old one after a switch.
+    fn current_model(&self) -> Option<String> {
+        self.agent
+            .as_ref()
+            .and_then(|a| a.model())
+            .or_else(|| (!self.model.is_empty()).then(|| self.model.clone()))
+    }
+
+    /// The model the configuration names — the startup value, untouched by a runtime choice.
+    /// The page offers it as the way back only when it differs from the current one.
+    fn configured_model(&self) -> Option<String> {
+        (!self.model.is_empty()).then(|| self.model.clone())
+    }
+
     /// Pre-authenticated browser session for tests.
     #[cfg(test)]
     fn with_login(self, id: &str) -> Self {
@@ -309,6 +324,8 @@ pub fn router(state: Shared) -> Router {
         .route("/api/sessions", get(list_sessions))
         .route("/api/sessions/:id", get(get_session))
         .route("/api/search", get(search_sessions))
+        .route("/api/models", get(list_models))
+        .route("/api/model", post(choose_model))
         .route("/api/chat", post(chat))
         .route("/api/approvals/:id", post(decide_approval))
         .route("/api/runs/:id/cancel", post(cancel_run))
@@ -485,11 +502,8 @@ async fn index(State(st): State<Shared>) -> Html<String> {
         })
         .collect::<String>();
     let status = st.config_error.as_deref().unwrap_or("");
-    let model = if st.model.is_empty() {
-        "(not configured)"
-    } else {
-        &st.model
-    };
+    let model = st.current_model();
+    let model = model.as_deref().unwrap_or("(not configured)");
     Html(
         INDEX_HTML
             .replace("{{MODEL}}", &escape_html(model))
@@ -567,6 +581,107 @@ async fn search_sessions(State(st): State<Shared>, Query(find): Query<Find>) -> 
             .collect::<Vec<_>>(),
     )
     .into_response()
+}
+
+/// `GET /api/models` — what the endpoint says it serves, for the header's picker.
+///
+/// The list comes from the provider (`GET <base_url>/models`), not from a config file, because a
+/// name the endpoint does not serve cannot be asked for. `model` is what the next turn would use
+/// (a runtime choice included) and `configured` what the file names, so the page can offer "back
+/// to the configured one" only when the two differ.
+///
+/// An endpoint that answers with nothing usable gives an empty list; one that cannot be reached
+/// gives 502 with the reason, because "no models" and "wrong address" are different problems and
+/// the picker has to say which happened.
+async fn list_models(State(st): State<Shared>) -> Response {
+    let Some(agent) = st.agent.clone() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)).into_response();
+    };
+    match agent.list_models().await {
+        Ok(models) => Json(json!({
+            "model": st.current_model(),
+            "configured": st.configured_model(),
+            "models": models,
+        }))
+        .into_response(),
+        Err(e) => error(StatusCode::BAD_GATEWAY, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ModelChoice {
+    /// The model the next turn should use. `null` goes back to the configured one; leaving the
+    /// field out at all is a 400, so a malformed body cannot silently reset a choice.
+    ///
+    /// A plain `Option<String>` cannot tell those two apart — serde reads a null as "absent" —
+    /// so the field is a double option and `some_option` keeps the null that arrived.
+    #[serde(default, deserialize_with = "some_option")]
+    model: Option<Option<String>>,
+}
+
+/// `Option<String>` in, `Some(Option<String>)` out: a null that is present becomes `Some(None)`,
+/// and the `default` above supplies the bare `None` for a field that never arrived.
+fn some_option<'de, D>(d: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(d).map(Some)
+}
+
+/// `POST /api/model` `{"model": "name"}` picks the model for the next turn, `{"model": null}`
+/// goes back to the configured one. Nothing is written to the config file, and a run already in
+/// flight keeps the provider it started with — the same rule `/model` follows in the terminal.
+async fn choose_model(State(st): State<Shared>, Json(choice): Json<ModelChoice>) -> Response {
+    let Some(agent) = st.agent.clone() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)).into_response();
+    };
+    let Some(choice) = choice.model else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "name a model: {\"model\": \"name\"}, or {\"model\": null} to go back to the configured one",
+        )
+        .into_response();
+    };
+    let picked = match choice {
+        Some(name) => {
+            let name = name.trim().to_string();
+            if name.is_empty() {
+                return error(StatusCode::BAD_REQUEST, "model is empty").into_response();
+            }
+            Some(name)
+        }
+        None => None,
+    };
+    match agent.set_model(picked) {
+        Ok(()) => {
+            // The window belongs to the model, not to the process: ask the endpoint again, in the
+            // background and bounded, so the read-out's `ctx …/…` and the compaction rail follow
+            // the pick — the re-probe `/model` does in the interface. A slow or dead endpoint
+            // costs this click nothing, and a window nobody states stays unknown.
+            let probe = agent.clone();
+            tokio::spawn(async move {
+                if let Some(window) = probe
+                    .advertised_context_window(Duration::from_secs(2))
+                    .await
+                {
+                    probe.set_advertised_window(window);
+                }
+            });
+            Json(json!({
+                "model": st.current_model(),
+                "configured": st.configured_model(),
+            }))
+            .into_response()
+        }
+        Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+/// Why there is no agent, in the words the startup error used.
+fn unconfigured(st: &AppState) -> String {
+    st.config_error
+        .clone()
+        .unwrap_or_else(|| "agent is not configured".into())
 }
 
 async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Response {
@@ -677,11 +792,7 @@ async fn chat(
     Json(req): Json<ChatRequest>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
     let Some(agent) = st.agent.clone() else {
-        let why = st
-            .config_error
-            .clone()
-            .unwrap_or_else(|| "agent is not configured".into());
-        return Err(error(StatusCode::SERVICE_UNAVAILABLE, why));
+        return Err(error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)));
     };
     if req.message.trim().is_empty() {
         return Err(error(StatusCode::BAD_REQUEST, "message is empty"));
@@ -1108,6 +1219,68 @@ mod tests {
             .unwrap()
     }
 
+    fn model_req(body: serde_json::Value) -> HttpRequest<Body> {
+        HttpRequest::post("/api/model")
+            .header("host", "127.0.0.1:8787")
+            .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    /// A provider endpoint on a real socket, answering `GET /models` with these names and, when
+    /// a window is given, the `context_length` each one advertises. The picker is then tested
+    /// against an HTTP reply rather than a canned list, which is the only way to see that the
+    /// list really comes from the endpoint.
+    async fn serve_models(names: &[(&str, Option<u64>)]) -> String {
+        let rows: Vec<serde_json::Value> = names
+            .iter()
+            .map(|(n, window)| match window {
+                Some(w) => json!({ "id": n, "context_length": w }),
+                None => json!({ "id": n }),
+            })
+            .collect();
+        let app = Router::new().route(
+            "/v1/models",
+            get(move || {
+                let body = json!({ "data": rows });
+                async move { Json(body) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}/v1")
+    }
+
+    /// A dashboard whose agent has a provider configuration, so `set_model` has something to
+    /// check a name against. The store still lives in the temp dir; the endpoint is whatever
+    /// `base_url` names and is never contacted by a switch.
+    fn provider_state(dir: &std::path::Path, base_url: &str, model: &str) -> (Shared, Arc<Agent>) {
+        let store = SessionStore::new(dir.join("sessions"));
+        let cfg = eclipse_core::config::ProviderConfig {
+            base_url: base_url.into(),
+            model: model.into(),
+            ..Default::default()
+        };
+        let agent = Arc::new(
+            Agent::new(
+                Arc::new(Canned),
+                Arc::new(ToolRegistry::default()),
+                store.clone(),
+                "sys".into(),
+                3,
+            )
+            .with_provider_config(cfg),
+        );
+        (
+            Arc::new(authed(Some(agent.clone()), store, model, None)),
+            agent,
+        )
+    }
+
     fn chat_req(body: serde_json::Value) -> HttpRequest<Body> {
         HttpRequest::post("/api/chat")
             .header("host", "127.0.0.1:8787")
@@ -1147,6 +1320,8 @@ mod tests {
             ("GET", "/"),
             ("GET", "/api/sessions"),
             ("GET", "/api/sessions/s1"),
+            ("GET", "/api/models"),
+            ("POST", "/api/model"),
             ("POST", "/api/chat"),
             ("POST", "/api/approvals/deadbeef"),
             ("POST", "/api/runs/deadbeef/cancel"),
@@ -2088,6 +2263,152 @@ mod tests {
         let body = text(r).await;
         let hits: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert!(hits.as_array().unwrap().len() <= 100, "{body}");
+    }
+
+    #[tokio::test]
+    async fn the_picker_lists_what_the_endpoint_serves_and_names_the_one_in_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = serve_models(&[("small", None), ("big", None)]).await;
+        let (st, _agent) = provider_state(dir.path(), &base, "small");
+        let app = router(st);
+        let r = app
+            .oneshot(get_req("/api/models", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body = text(r).await;
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["models"], json!(["small", "big"]), "{body}");
+        assert_eq!(v["model"], "small", "the one the next turn uses: {body}");
+        assert_eq!(v["configured"], "small", "{body}");
+    }
+
+    #[tokio::test]
+    async fn choosing_a_model_changes_the_next_turn_and_leaves_the_file_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        // A port nothing listens on: a switch must not need the endpoint to answer, because the
+        // name is checked against the configuration, not against the network.
+        let (st, agent) = provider_state(dir.path(), "http://127.0.0.1:9/v1", "configured");
+        let app = router(st);
+        let r = app
+            .clone()
+            .oneshot(model_req(json!({ "model": "picked" })))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body = text(r).await;
+        assert!(body.contains("\"model\":\"picked\""), "{body}");
+        assert_eq!(agent.model().as_deref(), Some("picked"));
+
+        // The header is re-rendered from the agent, not from the startup string.
+        let page = text(
+            app.clone()
+                .oneshot(get_req("/", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            page.contains("model: picked"),
+            "the header follows the choice"
+        );
+
+        // Going back is a null, and the runtime choice is gone rather than replaced by a copy of
+        // the configured name.
+        let r = app
+            .oneshot(model_req(json!({ "model": null })))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(agent.model().as_deref(), Some("configured"));
+        assert!(dir.path().join("sessions").exists(), "state untouched");
+
+        // Nothing was written to a config file: this is a runtime choice only.
+        assert!(!dir.path().join("config.toml").exists());
+    }
+
+    #[tokio::test]
+    async fn a_body_that_names_no_model_is_refused_rather_than_read_as_a_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, agent) = provider_state(dir.path(), "http://127.0.0.1:9/v1", "configured");
+        let app = router(st);
+        for body in [json!({}), json!({ "model": "   " }), json!({ "model": "" })] {
+            let r = app.clone().oneshot(model_req(body.clone())).await.unwrap();
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{body}");
+        }
+        assert_eq!(agent.model().as_deref(), Some("configured"));
+    }
+
+    #[tokio::test]
+    async fn a_model_cannot_be_picked_on_an_agent_with_no_provider_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        // `state()` builds the agent with a canned provider and no `ProviderConfig`, which is
+        // what tests use for the rest of the page; switching has nothing to check a name against.
+        let app = router(state(dir.path(), true));
+        let r = app
+            .oneshot(model_req(json!({ "model": "picked" })))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            text(r)
+                .await
+                .contains("not built from a provider configuration"),
+            "the reason says what is missing"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_endpoint_that_cannot_be_reached_says_so_instead_of_listing_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, _agent) = provider_state(dir.path(), "http://127.0.0.1:9/v1", "m");
+        let app = router(st);
+        let r = app
+            .oneshot(get_req("/api/models", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
+        let body = text(r).await;
+        assert!(body.contains("\"error\""), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_pick_moves_the_context_window_to_the_new_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = serve_models(&[("small", Some(4_096)), ("big", Some(131_072))]).await;
+        let (st, agent) = provider_state(dir.path(), &base, "small");
+        assert_eq!(agent.context_window(), 0, "nothing probed yet");
+        let app = router(st);
+        let r = app
+            .oneshot(model_req(json!({ "model": "big" })))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        // The re-probe runs in the background so a slow endpoint cannot hold the click; give it a
+        // moment and then read the rail it decided.
+        for _ in 0..100 {
+            if agent.context_window() == 131_072 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!(
+            "the window still reads {} after a pick",
+            agent.context_window()
+        );
+    }
+
+    #[test]
+    fn the_page_has_a_model_picker_wired_to_its_routes() {
+        assert!(INDEX_HTML.contains("id=\"model\""), "the label is a button");
+        assert!(INDEX_HTML.contains("/api/models"), "asked for the list");
+        assert!(
+            INDEX_HTML.contains("'/api/model'"),
+            "and tells the server a choice"
+        );
+        // A model name is endpoint- and config-written text; rows are built as text, never markup.
+        assert!(INDEX_HTML.contains("b.textContent = text"));
+        assert!(!INDEX_HTML.contains("innerHTML"));
     }
 
     #[tokio::test]

@@ -8,7 +8,7 @@ milestone below carries the design decisions already made so they are not re-lit
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
 - **Status:** 0.1.0, alpha, **public**. Core loop, CLI, dashboard, sessions, streaming,
   cancellation, approvals, plugins, profiles, provider wire profiles, scheduled prompts all work
-  and are tested. 1 064 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
+  and are tested. 1 071 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (Apache-2.0), **public since 2026-11-28**, with
   `v0.1.0` tagged and released (binaries for x86_64 Linux, both a static-ish glibc 2.34 floor and
   the packaging guard that keeps it there). The repository is the only remote copy, so a push is
@@ -91,18 +91,19 @@ the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved
 
 ## Now — every milestone through M22 has landed
 
-**State:** every milestone the tables below name is **done** — M1, M2, M3, M3b, M4, M5, M5.4, M5.5, M6,
-M7, M8, M9, M9b, M10, M11, M12, M13, M14, M15, M16, M17, M18, M19, M20, M21, M22. `.env`, precedence
+**State:** every milestone the tables below name is **done** — M1, M2, M3, M3b, M4, M5, M5.4, M5.5,
+M5.6, M6, M7, M8, M9, M9b, M10, M11, M12, M13, M14, M15, M16, M17, M18, M19, M20, M21, M22. `.env`, precedence
 and redaction, `[cli]`, `[web]`, the hook surface, the context files, skills, MCP, durable
 approvals, structured output and compaction are all in, and every one of them drives something
-real; 1 064 tests, `fmt` + `clippy -D warnings` clean, CI green on every push. M1's `[user]` section
+real; 1 071 tests, `fmt` + `clippy -D warnings` clean, CI green on every push. M1's `[user]` section
 landed with M2, which is what it was waiting for.
 
 **What "done" does not mean.** It means the milestone's own acceptance criteria are met and pinned
 by tests — not that nothing was left out. Each state section lists what its milestone deliberately
-did not do, and those lists are the real backlog: M5's picker/search (M5.4), M7's `--no-mcp` knob,
-M9b's `repair`/`documents`, M12's and M14's cut-down scopes, M15's `cron --schema`. Read the state
-section before assuming a feature is complete in the sense you meant.
+did not do, and those lists are the real backlog. Most of what they once named has since landed
+(M5.4's picker and search, M7's `--no-mcp`, M9b's `repair`/`documents`, M15's `cron --schema`), so
+read the newest state section rather than the oldest complaint: what a milestone left open is
+still there when nothing later claims it.
 
 Next, in this order:
 
@@ -121,9 +122,10 @@ Next, in this order:
    **M15 — structured output** with it (`## M15 state`). Nothing in the loop-maturity table is
    open. ~~**M7** (MCP plugin kind)~~ and ~~**M8** (hardening leftovers)~~ are **done** as well —
    the last two product-side milestones, both landing after this list was written; their state
-   sections record what they did not do. The **M5.4 leftovers** (model picker, dashboard search,
-   which the store already answers) and `cron` jobs gaining `--schema` are the only named
-   follow-ups left, and neither is a milestone.
+   sections record what they did not do. The **M5.4 leftovers** are closed too — dashboard search
+   (`d6bbfd6`) and the model picker (`## M5.6`) — as is `cron` gaining `--schema` (`815b8bd`).
+   There is no named follow-up left: what remains is the `## Later — asked for, not scheduled`
+   list, and both of its items need a design pass before they are work.
 
 **State of the tree (2026-11-29, last session before the next).** M13 and M15 are closed: an
 approval survives the process that asked (`run --approvals-out` exits 3, `eclipse approve` answers
@@ -769,6 +771,9 @@ Still open, and small:
   as `session · #n role · the snippet` rows under a find box, with a debounced query, a
   newest-answer-wins sequence number, and the session list restored from a DOM clone (no markup
   is ever rebuilt from data).
+- ~~**Model picker in the dashboard**~~ — **done** (`## M5.6`): the header label is a button, the
+  list is the endpoint's own, a pick is a runtime choice for the next turn, and the list offers
+  the way back when a pick is in force.
 
 The plan below is kept for the record.
 
@@ -852,6 +857,50 @@ Not done, deliberately:
   inside it (328K, marked at 85%); the browser has no meter to put a mark in, so it prints
   `used/budget` — the number compaction actually watches. Adding `window_tokens` to the event is
   what closing that would take.
+
+## M5.6 — The dashboard picks a model — DONE
+
+The last M5.4 leftover. The terminal could list and switch models (`/model`); the browser could
+only read the name the process started with, printed as a static `model: …` in the header. That is
+the one place the two surfaces disagreed about what the next turn would cost, and with a
+327K-window model the cost is not cosmetic.
+
+Done when: a click in the page switches the model an actual run uses, the header follows, and the
+config file is untouched.
+
+### M5.6 state — what shipped
+
+`GET /api/models` answers `{model, configured, models}`, the list coming from the provider's own
+`GET <base_url>/models`; `POST /api/model` applies `Agent::set_model` for the next run and
+`{"model": null}` goes back to the configured name. The header's label became a button: click it
+and the endpoint's models appear in the sidebar with the current one marked, plus
+`back to <name> (what the config names)` whenever a runtime choice is in force. Esc, a click
+outside, or a second click closes it; a slow answer for an older open is dropped by a sequence
+number, the way the find box already worked. Rows are built with `textContent` — a model id is
+endpoint-written text.
+
+A pick also re-probes the endpoint for that model's window in the background (2 s bound), because
+the rail belongs to the model, not to the process: the same thing `/model` does in the
+interface. Without it a switch from a 131K model to a 327K one would keep compacting at 85% of
+131K, and a switch the other way would plan a request larger than the endpoint accepts.
+
+Verified live against the six models `:18011` serves, through the containerised browser and the
+header-rewriting proxy: the list rendered, a pick moved the header and the status line, a turn on
+the picked model answered, a body naming a model the endpoint does not serve failed with the
+endpoint's own `model 'no-such-model' not found` (so the choice is on the wire, not only on
+screen), and `back to …` restored the configured model and a working turn. Seven tests pin the
+rest, including the null-versus-absent body and the 502 for an unreachable endpoint.
+
+Not done, deliberately:
+
+- **Routes.** With a chain configured the page still shows only the selected route's models; there
+  is no way to choose the provider first, which `/model` does in the interface. A dashboard with a
+  route chain is not a thing anyone has asked for.
+- **The choice is not saved.** It lives in the `eclipse-web` process, like `/model`, and a restart
+  goes back to the config. Writing it to the file would make one click a standing change to every
+  surface.
+- **A pick is not marked in the session.** The store records no model per message, so a reloaded
+  transcript cannot say which model answered which turn. `/model` has the same blind spot.
 
 ## M6 — Install, versioning, releases
 

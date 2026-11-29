@@ -11,6 +11,15 @@
   aside { width:260px; background:var(--panel); border-right:1px solid var(--line); display:flex; flex-direction:column; }
   aside h1 { font-size:16px; margin:0; padding:14px 16px; border-bottom:1px solid var(--line); }
   aside small { display:block; color:var(--dim); font-weight:normal; margin-top:2px; }
+  #model { background:transparent; border:0; padding:0; font:inherit; color:var(--dim); cursor:pointer; text-align:left; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #model:hover, #model[aria-expanded="true"] { color:var(--fg); text-decoration:underline dotted; }
+  #models { border-bottom:1px solid var(--line); max-height:45vh; overflow-y:auto; }
+  #models[hidden] { display:none; }
+  #modellist button { display:block; width:100%; text-align:left; background:transparent; border:0; border-left:3px solid transparent; color:var(--fg); font:12px/1.5 ui-monospace, monospace; padding:5px 13px; cursor:pointer; overflow-wrap:anywhere; }
+  #modellist button:hover:not(:disabled) { background:#222a34; }
+  #modellist button.current { border-left-color:var(--accent); color:var(--accent); }
+  #modellist button.dim { color:var(--dim); }
+  #modelnote { color:var(--dim); font-size:11px; line-height:1.4; padding:4px 13px 8px; }
   #new { margin:10px; padding:8px; background:transparent; color:var(--accent); border:1px solid var(--line); border-radius:6px; cursor:pointer; }
   #logout { margin:10px; }
   #logout button { width:100%; padding:6px; background:transparent; color:var(--dim); border:1px solid var(--line); border-radius:6px; cursor:pointer; }
@@ -46,7 +55,9 @@
 </head>
 <body>
 <aside>
-  <h1>eclipse <small>model: {{MODEL}}</small></h1>
+  <h1>eclipse <small><button id="model" type="button" aria-expanded="false"
+    title="the model the next turn uses — click to switch">model: {{MODEL}}</button></small></h1>
+  <div id="models" hidden><div id="modellist"></div><div id="modelnote"></div></div>
   <button id="new">+ New session</button>
   <input id="find" type="search" placeholder="find in transcripts…" autocomplete="off"
          aria-label="search the transcripts">
@@ -247,6 +258,100 @@
     // Esc empties the box and gives the session list back; it never touches the conversation.
     if (e.key === 'Escape') { e.preventDefault(); dropFind(); }
     if (e.key === 'Enter') { e.preventDefault(); clearTimeout(findTimer); runFind(); }
+  });
+
+  // The model picker. The header label is a button because the model is a choice, not a caption.
+  // The list is the endpoint's own (`GET <base_url>/models`), plus one row that goes back to the
+  // name the config holds. A choice lives in this server process only: it is not written to the
+  // file, and a turn already in flight keeps the provider it started with — the rule `/model`
+  // follows in the terminal.
+  const modelLabel = document.getElementById('model');
+  const models = document.getElementById('models');
+  const modelList = document.getElementById('modellist');
+  const modelNote = document.getElementById('modelnote');
+  let modelSeq = 0; // a reply to an older open is dropped rather than drawn over a newer one
+
+  function modelName(name) { return 'model: ' + (name || '(not configured)'); }
+
+  function closeModels() {
+    modelSeq++;
+    models.hidden = true;
+    modelLabel.setAttribute('aria-expanded', 'false');
+    modelList.textContent = '';
+    modelNote.textContent = '';
+  }
+
+  // `onClick` absent means a row that is a statement ("listing models…"), not a choice.
+  function modelRow(text, cls, onClick) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = text;
+    if (cls) b.className = cls;
+    if (onClick) b.addEventListener('click', onClick); else b.disabled = true;
+    modelList.appendChild(b);
+    return b;
+  }
+
+  async function pickModel(name) {
+    try {
+      const r = await fetch('/api/model', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: name }),
+      });
+      if (r.status === 401) return location.reload();
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) { modelNote.textContent = data.error || ('HTTP ' + r.status); return; }
+      modelLabel.textContent = modelName(data.model);
+      closeModels();
+      status.textContent = 'the next turn uses ' + (data.model || 'the configured model');
+    } catch (e) { modelNote.textContent = String(e); }
+  }
+
+  modelLabel.addEventListener('click', async () => {
+    if (!models.hidden) return closeModels();
+    const mine = ++modelSeq;
+    models.hidden = false;
+    modelLabel.setAttribute('aria-expanded', 'true');
+    modelList.textContent = '';
+    modelNote.textContent = '';
+    modelRow('listing models…', 'dim');
+    let r;
+    try { r = await fetch('/api/models'); }
+    catch (e) { if (mine === modelSeq) { modelList.textContent = ''; modelNote.textContent = String(e); } return; }
+    if (r.status === 401) return location.reload();
+    const data = await r.json().catch(() => ({}));
+    if (mine !== modelSeq) return;
+    modelList.textContent = '';
+    if (!r.ok) { modelNote.textContent = data.error || ('HTTP ' + r.status); return; }
+    const current = data.model || null;
+    const configured = data.configured || null;
+    const listed = data.models || [];
+    for (const name of listed) {
+      modelRow(name === current ? name + ' · current' : name,
+        name === current ? 'current' : '', () => pickModel(name));
+    }
+    // Only when a runtime choice is in force is there anything to go back to.
+    if (configured && configured !== current) {
+      modelRow('back to ' + configured + ' (what the config names)', 'dim', () => pickModel(null));
+    }
+    if (listed.length === 0) {
+      modelNote.textContent = 'the endpoint listed no models';
+    } else {
+      modelNote.textContent = listed.length + (listed.length === 1 ? ' model' : ' models') +
+        ' · the next turn uses the choice; it lasts until eclipse-web stops and the config is not changed';
+    }
+  });
+
+  document.addEventListener('click', e => {
+    // A click anywhere but the panel and its label closes it; a click on a row keeps it open
+    // long enough to show why a choice failed.
+    if (models.hidden) return;
+    if (models.contains(e.target) || modelLabel.contains(e.target)) return;
+    closeModels();
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape' && !models.hidden) { e.preventDefault(); closeModels(); }
   });
 
   const pendingApprovals = new Map();

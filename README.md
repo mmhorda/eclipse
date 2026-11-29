@@ -70,8 +70,9 @@ or keys. The one request it makes that is not a model call or yours is a daily u
 
 ## Where it stands
 
-**2026-11-29 · `v0.1.0` · 1 064 tests · `./verify.sh` green, and CI runs that script.** Every
-milestone in the plan has landed; what is left is a named list of follow-ups, not a queue of
+**2026-11-29 · `v0.1.0` · 1 071 tests · `./verify.sh` green, and CI runs that script.** Every
+milestone in the plan has landed, and so has every named follow-up; what is left is the `Later`
+list in `docs/TODO.md` — two requests that need a design pass before they are work, not a queue of
 features. The line to read if you are tracking progress is this one — it is updated with the code,
 and `docs/TODO.md` is the long form with each milestone's acceptance criteria and its own
 "what it did not deliver" section.
@@ -84,6 +85,7 @@ and `docs/TODO.md` is the long form with each milestone's acceptance criteria an
 | M4 | Skills (`SKILL.md`, Hermes/Pi format) | done |
 | M5 · M5.4 | `scripts/`, `script` tool · sessions in SQLite | done |
 | M5.5 | Dashboard prints the CLI's numbers: context, cache, first token, t/s | done |
+| M5.6 | Dashboard picks a model, the way `/model` does | done |
 | M6 | `install.sh`, versions, `v0.1.0` released with binaries | done |
 | M7 | MCP servers as a plugin kind (stdio JSON-RPC) | done |
 | M8 | Hardening leftovers: `config check`, retries, cancellation reach | done |
@@ -102,10 +104,11 @@ and `docs/TODO.md` is the long form with each milestone's acceptance criteria an
 | M21 | `execute_code` and the tool bridge | done |
 | M22 | Compaction: compiled handoff plus one bounded judgement pass | done |
 
-**Known work that is not a milestone** (each is written up in the section that names it):
-dashboard model picker and session search (M5.4 leftovers); `cron` jobs accepting a
-schema (M15); `--no-mcp` / `[plugins] mcp_timeout` (M7); the release channel's download-and-swap
-path (M18); and the gaps in the honest list below, of which sandboxing `shell` is the largest.
+**Known work that is not a milestone** (each is written up in the section that names it): the
+release channel's download-and-swap path (M18), and the gaps in the honest list below, of which
+sandboxing `shell` is the largest. The rest of the old list — dashboard model picker and session
+search (M5.4), `cron` accepting a schema (M15), `--no-mcp` / `[plugins] mcp_timeout` (M7) — is
+shipped.
 
 ## Install
 

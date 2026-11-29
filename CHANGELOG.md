@@ -6,6 +6,16 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+- **The dashboard picks a model.** The name under `eclipse` was a static caption of whatever the
+  process started with; it is now a button that lists what the endpoint serves (`GET /api/models`,
+  answered from the provider's own `GET <base_url>/models` so a name it does not serve cannot be
+  chosen), marks the one the next turn will use, and switches with `POST /api/model`. Like
+  `/model`, the choice is for the next run only — the config file is not written and a reply
+  already streaming keeps its provider — and the list offers `back to <name> (what the config
+  names)` while a pick is in force. A pick also re-probes the endpoint for that model's window in
+  the background (2 s bound), so the read-out's rail and compaction follow the model instead of
+  the startup one. An unreachable endpoint is a 502 that says why, not an empty list.
+
 - **The dashboard prints the numbers the terminal prints.** A read-out bar above the message box
   is filled from the `stats` event of each model call: `ctx 30.0K/279K · first 1.5s · wall 2.9s ·
   ↑48 t/s · ⚡19.0K (63%)` — the prompt the server counted against the rail the request was planned
