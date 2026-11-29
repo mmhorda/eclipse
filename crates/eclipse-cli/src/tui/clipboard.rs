@@ -209,19 +209,36 @@ pub(crate) fn base64(bytes: &[u8]) -> String {
 
 /// A fixture directory for tests in this module and its siblings. Test-only: the program never
 /// writes a shell script.
+///
+/// Under `target/`, not `/tmp`, because these are shell scripts and have to be written *and*
+/// executed. Scoped per process: `cargo test` runs more than one test binary, and a wipe that one
+/// process performs while another is writing into the same tree is `PermissionDenied` on a
+/// directory that existed a moment ago. Directories belonging to processes that are gone are
+/// cleared, so a run does not inherit the last one's debris.
 #[cfg(test)]
 pub(crate) fn tests_fixture(tag: &str) -> std::path::PathBuf {
-    static TREE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-    let root = TREE.get_or_init(|| {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fixtures");
-        // Emptied once, before anything is created: `OnceLock` makes the first caller a barrier for
-        // every later one, so no fixture predates the wipe and none outlives the run.
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root)
-            .unwrap_or_else(|why| panic!("could not create {}: {why}", root.display()));
-        root
+    static MINE: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+    let mine = MINE.get_or_init(|| {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/fixtures");
+        std::fs::create_dir_all(&base)
+            .unwrap_or_else(|why| panic!("could not create {}: {why}", base.display()));
+        let me = std::process::id();
+        for entry in std::fs::read_dir(&base).into_iter().flatten().flatten() {
+            let name = entry.file_name();
+            let Some(pid) = name.to_str().and_then(|n| n.parse::<u32>().ok()) else {
+                continue;
+            };
+            if pid != me && !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+        let mine = base.join(me.to_string());
+        let _ = std::fs::remove_dir_all(&mine);
+        std::fs::create_dir_all(&mine)
+            .unwrap_or_else(|why| panic!("could not create {}: {why}", mine.display()));
+        mine
     });
-    let dir = root.join(tag);
+    let dir = mine.join(tag);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir)
         .unwrap_or_else(|why| panic!("could not create {}: {why}", dir.display()));
