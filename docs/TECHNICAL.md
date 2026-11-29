@@ -980,6 +980,18 @@ Disabled unless `provider.context_budget_tokens > 0`.
   if it validates and `covered_turns ≥ trimmed.turns`, `covered_messages ≥
   trimmed.messages` and `covered_messages ≤ history length`; otherwise it is treated as
   absent. A reused summary costs no provider request.
+- **The compiled handoff is stored too (memory schema v2)**: `Memory` carries `version`
+  (`0` in a file written before the field existed, read as v1) and
+  `handoff: Option<Handoff> { text, version, covered_turns, covered_messages,
+  generated_at_ms }`. `Handoff::covers(turns, messages)` is exact — the same counts and
+  the same `compact::VERSION` — because a handoff compiled from a larger middle is a
+  re-render of the same sections, not a prefix of them: reusing it would describe
+  messages that are still in the tail verbatim. When it covers, `compiled_note` returns
+  the stored text; otherwise it compiles and replaces the stored one. The two halves have
+  their own writers, `save_summary` and `save_handoff`, and each preserves the other;
+  `save_memory` writes the whole record. A record whose `version` is newer than
+  `MEMORY_VERSION` is refused (`usable_summary`/`usable_handoff` return `None`) and
+  replaced on the next write, never half-read.
 - `ContextTrimmed` is emitted only when the trimmed amount changes and `turns > 0`. Its
   fields: `turns`, `messages`, `summarized`, `summary_error`, `memory`
   (`MemoryStatus`: `NotUsed`, `Reused`, `Saved`, `SaveFailed(msg)`). In the web SSE form

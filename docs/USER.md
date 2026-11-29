@@ -1445,9 +1445,13 @@ eclipse sessions prune --keep-count 20 --force
   Sessions that cannot be read are skipped.
 - **show** prints `role: content` per message, with tool calls as
   `[call name(args)]`. If the session has a valid **memory** sidecar it is printed
-  after the transcript under the heading `memory (model-written and approximate, not
-  the transcript; covers the first N turn(s), M message(s); saved <UTC>):`. An invalid
-  or unreadable memory file produces a warning on stderr and is ignored.
+  after the transcript: the model-written summary under `memory (model-written and
+  approximate, not the transcript; covers the first N turn(s), M message(s); saved
+  <UTC>):`, and the compiled handoff under `compiled handoff (deterministic, no model
+  call; stands in for N turn(s), M message(s); built by compact <version>; saved <UTC>):`.
+  Either half may be absent — a session with `context_summarize` off carries only the
+  handoff. An invalid or unreadable memory file produces a warning on stderr and is
+  ignored.
 - **rename** sets a title of 1–200 characters (control characters are rejected). The
   session must exist.
 - **delete** removes the transcript, title and memory files; it errors if the session
