@@ -1416,6 +1416,42 @@ The model can call:
 Policies: `deny` hides the tool from the model and refuses to run it; `ask` runs it
 only if the front-end approver says yes; `allow` runs it without asking.
 
+### What a shell command may reach
+
+Approvals decide *whether* a command runs. `[tools] shell_isolate` decides what it can touch
+once it does, and the default is `process`:
+
+| `shell_isolate` | What the command gets | Needs |
+|---|---|---|
+| `off` | a plain process: your files, your network, and anything it starts outlives the call | — |
+| `process` *(default)* | a private PID namespace. The filesystem is unchanged, but nothing it starts outlives the call: when the run ends the namespace's init dies and the kernel takes the rest with it | `bwrap`; without it the command runs plainly and the result says so |
+| `fs` | the same namespace, plus `/` read-only, a fresh `/tmp`, the workspace and the scripts directory writable, `shell_isolate_hide` paths emptied, and the network optional | `bwrap`, and it **refuses** to run without it |
+
+bubblewrap is a system package, not something Eclipse ships: `apt install bubblewrap` on
+Debian/Ubuntu, `dnf install bubblewrap` on Fedora, `pacman -S bubblewrap` on Arch. The two modes
+differ in what they do when it is missing, on purpose. `fs` refuses — it promised a read-only
+machine, and running anyway is the one outcome that mode exists to prevent. `process` runs the
+command plainly and appends a sentence to the result saying it was uncontained: a default that
+broke every command on a fresh machine would be an outage wearing safety's clothes. Install the
+package and the sentence stops. `eclipse tools list` and `config check` report the mode in force
+and whether `bwrap` is really on `PATH`.
+
+Two consequences worth knowing before you switch to `fs`:
+
+- A build that writes outside the workspace needs that path in `shell_isolate_writable`: cargo
+  wants `~/.cargo`, pip wants `~/.cache`. Nothing else under `/` is writable.
+- A hide that would contain the workspace is **dropped and reported**, because emptying the run's
+  own directory would break every command in it. The status line names it, so a path is never
+  believed hidden when it is not.
+
+The default hide list is `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.hermes` and `~/.eclipse` — what an
+injected command would look for first, and none of which a build needs. `shell_isolate_hide = []`
+hides nothing.
+
+Under `process` or `fs`, a deliberate `nohup server &` is stopped when the call returns; the tool
+result says so when the command looks like it backgrounds something. Set `shell_isolate = "off"`
+for a profile that has to leave a server running.
+
 `eclipse tools list` prints the same table for *your* install — including whatever
 plugins added — with each tool's policy, where it came from (`builtin`, `plugin:<name>`)
 and whether the model is currently offered it. `eclipse tools list --json` is the same

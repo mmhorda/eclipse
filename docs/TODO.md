@@ -2325,10 +2325,60 @@ Behaviour in `docs/USER.md` → "The REPL" and the interface's *Commands*; desig
 - **In the REPL, Tab with nothing to complete rings the bell** (`rustyline`'s behaviour once a
   completer is installed); before, it was silent. Text is not touched either way.
 
+## M23 — The gateway: one thing that stays up
+
+**Where this stands:** the pieces exist and none of them are supervised as one thing. `eclipse
+cron install-timer` writes a systemd **user** unit and timer that invoke `cron run` every minute,
+with a tick lock so a slow tick cannot overlap the next; `eclipse-web` is a separate binary that
+serves the dashboard and does nothing else; `upgrade` (and `upgrade --check`) can pull a git
+checkout or a release tarball and report what is behind. So scheduling, serving and updating are
+all present — they are just three things a person has to remember to start, and there is no
+process whose job is to keep them honest.
+
+**What a gateway is here.** One long-lived process that owns the surfaces instead of leaving them
+to a person:
+
+- runs the dashboard as a service, and restarts it if it dies — today `eclipse-web` is started by
+  hand and forgotten;
+- ticks cron on a timer it owns (or defers to the systemd timer, but says which, and fails loudly
+  if neither is running), reporting a job that failed instead of leaving it in a log nobody read;
+- checks for upgrades on a schedule and reports the commit or tag it found — never silently
+  installing, since a version change is a decision;
+- holds the health of the whole thing in one place: is the model reachable, is the dashboard up,
+  is the last tick recent, did a job fail;
+- grows channel adapters later (Telegram first, then WhatsApp), each a front-end into the same
+  runtime the CLI and the dashboard already use — an adapter is a way in, not a second brain.
+
+**Max, 2026-11-29:** "gateway that will run eclipse, check for upgrades, connect later on telegram,
+whatsapp, run web as a service, monitor crons and etc, etc. similar as hermes gateway does it."
+
+**What has to be decided before code** (each changes the shape): whether the gateway is one
+process or a systemd user-unit set (a single process is simpler to reason about and harder to
+restart piecemeal); whether a channel adapter runs in-process or as a plugin speaking the existing
+plugin protocol (M7 already gives a process boundary, and a chat adapter is exactly a long-running
+plugin); and what the gateway does when the model endpoint is down — queue, drop, or retry with a
+backoff it can report. Not scheduled.
+
 ## Later — asked for, not scheduled
 
 Not milestones. Nothing here has a design yet, none of it blocks the order above, and all of it
 is a request rather than a plan: kept so it is not lost in a chat log.
+
+- **The auxiliaries: search, sight, hands — and a setup wizard that walks you through them.**
+  After `eclipse` is installed it must be usable, which today means three things it cannot do:
+  find something out (`fetch` needs a URL you already have; there is no search), look at an
+  image (no `image_url` part in the wire, `read_file` refuses a picture), and drive a page
+  (no clicking, no logging in). Each of those is a *client* for something a self-hoster already
+  runs — SearXNG, a vision model behind an OpenAI-compatible endpoint, a browser container —
+  so the shape is a tool plus a connection, not a new dependency.
+  **Max, 2026-11-29: the first-run setup — `config init` — must become a wizard that walks
+  through every piece that is supposed to be connected or configured, and offers the local one
+  first**, not a file with commented keys and a hope. So the milestone has two halves that ship
+  together: the connections (search, vision, browser), and the walk-through that finds, tests
+  and records each one, with the probe result written down so `config check` can report drift
+  later. A connection that cannot be reached is said out loud at setup time, not discovered
+  mid-task. Order: search first (cheapest, biggest unlock), then vision, then the browser
+  (heaviest, and the one that needs a container). Not scheduled.
 
 - **session_search, Hermes-shaped.** Eclipse ships a `session_search` tool (three shapes:
   the window a `[#N]` names, a keyword search, the newest rows; session-scoped by default).
@@ -2386,6 +2436,25 @@ is a request rather than a plan: kept so it is not lost in a chat log.
     process or an OS sandbox is what makes it impossible. Never describe a hook as a sandbox.
 11. **Loop behaviour is data, not an edit.** After M9, a new policy is a hook or a config key.
     A change to `runtime.rs` that hardcodes a rule is the thing this list exists to prevent.
+15. **`shell` isolation is bubblewrap: probed, never bundled, never silent.** `process` by
+    default — a private PID namespace, so nothing a command starts outlives the call, which is
+    the half of cancellation no client could reach. `fs` is opt-in: read-only `/`, workspace and
+    scripts writable, the hide list emptied, network optional. `off` is the old behaviour. A mode
+    that needs `bwrap` **refuses** when it is missing instead of degrading, because a security
+    promise that decays quietly is worse than one never made. Shipping a static bwrap is a
+    separate decision; a distro package that receives CVE fixes is the right first answer.
+    Max, 2026-11-29.
+16. **The dashboard stays loopback-only: one token, no TLS, no multi-user.** A LAN name or a
+    proxy in front would need all three, so it is refused by design and an SSH tunnel is the
+    way in from another machine. 0.3.1 hardened the request guard — writes carry a session
+    CSRF token and an `Origin: null` browser is no longer locked out of its own dashboard.
+    Max, 2026-11-29.
+17. **Providers are OpenAI-compatible only.** A native Anthropic or Gemini API is a
+    provider-trait extension, not a patch in the request body. M8 stance, kept.
+18. **Channels are the CLI and the web; plugins are command-only** — no WASM, no embedded
+    scripting, no signing registry. A chat adapter, when it arrives, is a long-running plugin
+    under M23, not a second runtime. M8 stance, kept.
+
 12. **One compaction: compute plus model, and nothing else.** Max, 2026-11-29 (supersedes the
     earlier "summary is opt-in" decision of the same day): there is exactly one way a trimmed
     middle is described. `provider.context_summarize` is **deleted** — key, code, schema field and
@@ -2423,7 +2492,26 @@ is a request rather than a plan: kept so it is not lost in a chat log.
       or splitting the log into a fixed per-category cap like Hermes' anchor index. Both are
       follow-ups with numbers now.
 
-## If this session is dead
+      15. **`shell` isolation is bubblewrap: probed, never bundled, never silent.** `process` by
+      default — a private PID namespace, so nothing a command starts outlives the call, which is
+      the half of cancellation no client could reach. `fs` is opt-in: read-only `/`, workspace and
+      scripts writable, the hide list emptied, network optional. `off` is the old behaviour. A mode
+      that needs `bwrap` **refuses** when it is missing instead of degrading, because a security
+      promise that decays quietly is worse than one never made. Shipping a static bwrap is a
+      separate decision; a distro package that receives CVE fixes is the right first answer.
+      Max, 2026-11-29.
+      16. **The dashboard stays loopback-only: one token, no TLS, no multi-user.** A LAN name or a
+      proxy in front would need all three, so it is refused by design and an SSH tunnel is the
+      way in from another machine. 0.3.1 hardened the request guard — writes carry a session
+      CSRF token and an `Origin: null` browser is no longer locked out of its own dashboard.
+      Max, 2026-11-29.
+      17. **Providers are OpenAI-compatible only.** A native Anthropic or Gemini API is a
+      provider-trait extension, not a patch in the request body. M8 stance, kept.
+      18. **Channels are the CLI and the web; plugins are command-only** — no WASM, no embedded
+      scripting, no signing registry. A chat adapter, when it arrives, is a long-running plugin
+      under M23, not a second runtime. M8 stance, kept.
+
+      ## If this session is dead
 
 ```sh
 cd ~/src/eclipse

@@ -6,6 +6,40 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.4.0] — 2026-11-29
+
+M8 was the last open milestone and it was mostly honest about itself: one piece of work and a
+handful of stances nobody had written down. Both halves are now closed. The stances are
+decisions 15–18 in `docs/TODO.md`; the work is the sandbox.
+
+- **`shell` runs commands in a namespace by default.** `[tools] shell_isolate = "process"`
+  puts every command in a private PID namespace through bubblewrap: the filesystem is
+  untouched, but nothing the command starts outlives the call, because the namespace's init
+  dies and the kernel takes the rest with it. That is the hole the cancellation work could not
+  reach — a daemon that double-forks and is reparented to init — closed without a cgroup.
+- **`fs` is the stronger mode, and opt-in.** Read-only `/`, a fresh `/tmp`, the workspace and
+  the scripts directory writable, `shell_isolate_hide` paths replaced by an empty directory,
+  network optional. A build that writes outside the workspace needs that path in
+  `shell_isolate_writable` — the honest reason this is not the default.
+- **What happens without bubblewrap is decided per mode, not globally.** `fs` promised a
+  read-only machine and **refuses** rather than run uncontained — that refusal is the mode
+  working, not failing. `process` runs the command plainly and appends one sentence to the
+  result saying it was uncontained and how to fix it, because a default that broke every
+  command on a fresh machine would be an outage wearing safety's clothes. A test caught the
+  first version of this: an environment with a minimal `PATH` could not run `chmod`.
+  `eclipse tools list` and `config check` report the mode in force and whether `bwrap` is on
+  `PATH`.
+- **A hide that would erase the workspace is dropped and reported**, since emptying the run's
+  own directory would break every command in it. Found by a test whose tempdir lived under a
+  default-hidden path — which is exactly how a user would find it, only later and less
+  pleasantly.
+- **Containment is announced when it stops something.** A command that looks like it
+  backgrounds a process gets one sentence after its output saying it was stopped and which
+  setting to change, instead of leaving a server to vanish silently.
+
+bubblewrap is a system package, not a dependency Eclipse ships (decision 15). Both binaries
+are unchanged otherwise; the 721-test core suite runs with `process` in force.
+
 ## [0.3.1] — 2026-11-29
 
 The dashboard refused a browser that reports `Origin: null`, which is what an embedded pane, a

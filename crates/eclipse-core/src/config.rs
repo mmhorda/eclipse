@@ -199,6 +199,31 @@ pub enum FetchHtml {
     Raw,
 }
 
+/// What a `shell` command can reach once it runs. The mechanics are in `eclipse_core::sandbox`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ShellIsolate {
+    /// A plain process: your files, your network, and anything it starts outlives the call.
+    Off,
+    /// A private PID namespace, through bubblewrap. The filesystem is unchanged; a daemon the
+    /// command leaves behind dies with the run.
+    Process,
+    /// A private PID namespace and a read-only filesystem, with the workspace writable. Costs a
+    /// build that writes outside the workspace (cargo into `~/.cargo`) a `shell_isolate_writable`
+    /// line.
+    Fs,
+}
+
+impl std::fmt::Display for ShellIsolate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Off => "off",
+            Self::Process => "process",
+            Self::Fs => "fs",
+        })
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Policy {
@@ -596,6 +621,20 @@ pub struct ToolsConfig {
     pub shell_timeout_secs: u64,
     /// If non-empty, `shell` only runs these program names, without a shell.
     pub shell_allowlist: Vec<String>,
+    /// What a `shell` command can reach: `off` (a plain process), `process` (a private PID
+    /// namespace, filesystem unchanged) or `fs` (also a read-only filesystem). `process` by
+    /// default. Any mode but `off` needs bubblewrap, and refuses to run without it rather
+    /// than quietly running unsandboxed.
+    pub shell_isolate: ShellIsolate,
+    /// Paths bound read-write in `fs` mode, beyond the workspace and the scripts directory.
+    /// `~` is the home directory. A cargo build needs `~/.cargo` here.
+    pub shell_isolate_writable: Vec<PathBuf>,
+    /// Paths replaced by an empty directory in `fs` mode, so their contents cannot be read.
+    /// `~` is the home directory.
+    pub shell_isolate_hide: Vec<PathBuf>,
+    /// Whether `fs` mode keeps the network. `true` by default: a build needs it, and a task
+    /// that only edits files can turn it off.
+    pub shell_isolate_network: bool,
     pub fetch_timeout_secs: u64,
     /// `text` (default) converts HTML responses to plain text; `raw` returns the source.
     /// The model can override per call with `{"raw": true|false}`.
@@ -627,6 +666,15 @@ pub struct ToolsConfig {
     pub tool_call: Policy,
 }
 
+/// The secrets under `$HOME` that `fs` mode empties by default: what an injected command would
+/// look for first, and none of which a build needs.
+fn default_hidden_paths() -> Vec<PathBuf> {
+    ["~/.ssh", "~/.gnupg", "~/.aws", "~/.hermes", "~/.eclipse"]
+        .iter()
+        .map(PathBuf::from)
+        .collect()
+}
+
 impl Default for ToolsConfig {
     fn default() -> Self {
         Self {
@@ -641,6 +689,10 @@ impl Default for ToolsConfig {
             delegate: Policy::Ask,
             shell_timeout_secs: 30,
             shell_allowlist: Vec::new(),
+            shell_isolate: ShellIsolate::Process,
+            shell_isolate_writable: Vec::new(),
+            shell_isolate_hide: default_hidden_paths(),
+            shell_isolate_network: true,
             fetch_timeout_secs: 20,
             fetch_html: FetchHtml::Text,
             max_output_bytes: 32 * 1024,
@@ -1645,6 +1697,20 @@ delegate = "ask"
 shell_timeout_secs = 30
 # When non-empty, `shell` runs only these programs, directly (no shell syntax).
 # shell_allowlist = ["ls", "git", "cat"]
+# What a `shell` command can reach. "off" is a plain process, as it always was. "process" runs
+# it in a private PID namespace through bubblewrap: the filesystem is unchanged, but nothing it
+# starts in the background outlives the call. "fs" also makes the machine read-only — the
+# workspace and the scripts directory stay writable, the paths below are emptied, and the
+# network is optional. `fs` refuses to run without `bwrap`; `process` runs plainly and says so
+# in the result rather than quietly pretending it was contained.
+# shell_isolate = "process"
+# Extra paths kept writable in "fs" mode, beyond the workspace and the scripts directory.
+# `~` is $HOME; a cargo build needs ~/.cargo here.
+# shell_isolate_writable = ["~/.cargo"]
+# Paths emptied in "fs" mode, so their contents cannot be read. `~` is $HOME.
+# shell_isolate_hide = ["~/.ssh", "~/.gnupg", "~/.aws", "~/.hermes", "~/.eclipse"]
+# Whether "fs" mode keeps the network. A build needs it; a task that only edits files does not.
+# shell_isolate_network = true
 fetch_timeout_secs = 20
 # HTML responses from `fetch`: "text" (approximate plain text) or "raw" (the source).
 # fetch_html = "text"
