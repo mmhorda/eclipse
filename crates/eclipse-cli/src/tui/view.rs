@@ -117,34 +117,16 @@ pub fn transcript_lines(app: &App, width: usize, height: usize) -> Vec<Line<'sta
 /// The last block stays back while it is still being written: a line that is still growing
 /// would be printed once and then disagree with the next frame. Everything before it is final.
 pub fn stable_line_count(app: &App, width: usize, height: usize) -> usize {
-    let all = build_lines_of(&app.blocks, app, width, height).len();
-    let held = match app.blocks.last() {
-        // A reply only ever grows at its end, so every line but the one still filling is already
-        // what it will be: print them as they complete and the answer arrives the way a command's
-        // output does, instead of appearing whole the moment it is done. The three held back are
-        // the growing line, the cursor after it and the blank that closes the block.
-        Some(Block::Reply { done: false, .. }) => 3,
-        // A folded block is not append-only: its "+N line(s)" count changes with every line under
-        // it, so printing any of it early would print a number that is about to be wrong.
-        Some(Block::Reasoning { done: false, .. })
+    let finished = match app.blocks.last() {
+        Some(Block::Reply { done: false, .. })
+        | Some(Block::Reasoning { done: false, .. })
         | Some(Block::Tool {
             state: ToolState::Running,
             ..
-        }) => all - build_lines_of(&app.blocks[..app.blocks.len() - 1], app, width, height).len(),
-        _ => 0,
+        }) => app.blocks.len().saturating_sub(1),
+        _ => app.blocks.len(),
     };
-    all.saturating_sub(held)
-}
-
-/// The opening pane's height at this width, so the caller can decide how much of the screen the
-/// live region may have before anything is drawn.
-pub fn welcome_height(
-    welcome: &Welcome,
-    session: Option<&str>,
-    width: usize,
-    room: usize,
-) -> usize {
-    welcome_fitted(welcome, session, width, room).len()
+    build_lines_of(&app.blocks[..finished], app, width, height).len()
 }
 
 /// Every block, wrapped to `width`, as styled lines ready to be windowed.
@@ -661,14 +643,10 @@ fn transcript(f: &mut Frame, app: &App, area: Rect, committed: usize, room: usiz
     // turn in flight, and only its tail can be on screen at once.
     let rest: Vec<Line> = lines.into_iter().skip(committed).collect();
     let (height, total) = (area.height as usize, rest.len());
-    let visible: Vec<Line> = if total > height {
+    let visible = if total > height {
         rest.into_iter().skip(total - height).collect()
     } else {
-        // Fewer lines than room: they belong against the composer, where the eye already is,
-        // rather than floating at the top of an empty region.
-        let mut padded: Vec<Line> = vec![Line::from(""); height - total];
-        padded.extend(rest);
-        padded
+        rest
     };
     f.render_widget(Paragraph::new(Text::from(visible)), area);
 }
@@ -1511,118 +1489,6 @@ mod tests {
     /// A line that is still growing must not be printed: the terminal cannot take it back. So the
     /// last block is held out of the count until it stops changing, and everything before it is
     /// final the moment it is drawn.
-    /// What the printer would have written so far, as plain text, for a block list.
-    fn printed(app: &App, width: usize) -> (Vec<String>, usize) {
-        let all = transcript_lines(app, width, usize::MAX);
-        let stable = stable_line_count(app, width, usize::MAX);
-        let texts = all
-            .iter()
-            .take(stable)
-            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
-            .collect();
-        (texts, all.len())
-    }
-
-    fn app_with_reply(text: &str) -> App {
-        let mut app = App::new(
-            status::Status::new("m", "h:1", 1000, "/w".into()),
-            "m",
-            "/w",
-            None,
-        );
-        app.blocks.clear();
-        app.blocks.push(Block::User("why is the sky blue".into()));
-        app.blocks.push(Block::Reply {
-            text: text.into(),
-            done: false,
-        });
-        app
-    }
-
-    /// The terminal cannot take a line back, so what a streaming reply prints must be a prefix of
-    /// what it will print next. If it is not, the answer arrives as a second, different answer.
-    #[test]
-    fn a_growing_reply_only_ever_extends_what_it_printed() {
-        let stages = [
-            "Sunlight is a mixture",
-            "Sunlight is a mixture of colours and in a clear atmosphere",
-            "Sunlight is a mixture of colours and in a clear atmosphere it is scattered by the air",
-        ];
-        let mut previous: Vec<String> = Vec::new();
-        let mut previous_stable = 0;
-        for stage in stages {
-            let (texts, total) = printed(&app_with_reply(stage), 30);
-            assert!(
-                texts.len() >= previous_stable,
-                "each stage may print more, never less: {} then {}",
-                previous_stable,
-                texts.len()
-            );
-            assert_eq!(
-                &texts[..previous_stable],
-                &previous[..],
-                "what was printed for {stage:?} was rewritten"
-            );
-            // The last line still growing, the cursor after it, and the blank that closes the block.
-            assert_eq!(texts.len(), total - 3, "only the tail waits");
-            previous = texts;
-            previous_stable = previous.len();
-        }
-        assert!(
-            previous_stable > 0,
-            "a reply of this length prints as it goes"
-        );
-    }
-
-    /// A folded block is the opposite: its "+N line(s)" count moves with every line beneath it, so
-    /// nothing under it may be printed until it stops.
-    #[test]
-    fn a_folded_block_waits_as_a_whole() {
-        let mut app = App::new(
-            status::Status::new("m", "h:1", 1000, "/w".into()),
-            "m",
-            "/w",
-            None,
-        );
-        app.blocks.clear();
-        app.blocks.push(Block::User("q".into()));
-        app.blocks.push(Block::Reasoning {
-            text: (1..=12)
-                .map(|i| format!(". . . . . . thinking line {i}."))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            done: false,
-        });
-        // Exactly the prompt above it, and not one line of the block itself.
-        let mut prompt_only = App::new(
-            status::Status::new("m", "h:1", 1000, "/w".into()),
-            "m",
-            "/w",
-            None,
-        );
-        prompt_only.blocks.clear();
-        prompt_only.blocks.push(Block::User("q".into()));
-        let (before, _) = printed(&prompt_only, 60);
-        let (texts, total) = printed(&app, 60);
-        assert!(
-            texts.len() < total,
-            "the folded block is not finished, so it is not printed"
-        );
-        assert_eq!(
-            texts, before,
-            "nothing of the folded block is printed while it streams"
-        );
-        if let Some(Block::Reasoning { done, .. }) = app.blocks.last_mut() {
-            *done = true;
-        }
-        let (texts, total) = printed(&app, 60);
-        assert_eq!(
-            texts.len(),
-            total,
-            "once it stops, all of it may be printed"
-        );
-    }
-
     #[test]
     fn a_block_is_only_finished_once_it_stops_changing() {
         let mut app = App::new(
