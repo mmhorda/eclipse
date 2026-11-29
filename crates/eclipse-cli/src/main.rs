@@ -2040,17 +2040,35 @@ async fn real_main() -> Result<()> {
                     match store.memory(id) {
                         Ok(None) => {}
                         Ok(Some(m)) if m.validate().is_ok() => {
-                            println!(
-                                "\n{}",
-                                style.dim(&format!(
-                                    "memory (model-written and approximate, not the transcript; \
-                                     covers the first {} turn(s), {} message(s); saved {}):",
-                                    m.covered_turns,
-                                    m.covered_messages,
-                                    format_utc(m.generated_at_ms)
-                                ))
-                            );
-                            println!("{}", sanitize(&m.summary, true));
+                            if let Some(summary) = m.usable_summary() {
+                                println!(
+                                    "\n{}",
+                                    style.dim(&format!(
+                                        "memory (model-written and approximate, not the \
+                                         transcript; covers the first {} turn(s), {} message(s); \
+                                         saved {}):",
+                                        m.covered_turns,
+                                        m.covered_messages,
+                                        format_utc(m.generated_at_ms)
+                                    ))
+                                );
+                                println!("{}", sanitize(summary, true));
+                            }
+                            if let Some(h) = m.usable_handoff() {
+                                println!(
+                                    "\n{}",
+                                    style.dim(&format!(
+                                        "compiled handoff (deterministic, no model call; stands \
+                                         in for {} turn(s), {} message(s); built by compact {}; \
+                                         saved {}):",
+                                        h.covered_turns,
+                                        h.covered_messages,
+                                        h.version,
+                                        format_utc(h.generated_at_ms)
+                                    ))
+                                );
+                                println!("{}", sanitize(&h.text, true));
+                            }
                         }
                         Ok(Some(_)) | Err(_) => eprintln!(
                             "{} memory file for session {id} is invalid and is ignored",

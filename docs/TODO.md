@@ -1754,9 +1754,33 @@ class of lie as citing a row nobody could read. Verified live: the model called 
 `[#0] user: read the config and check the port` back into the transcript.
 
 **Still open in 22b:** digest-at-birth (Eclipse builds its own result strings, so the digest
-belongs where the result is produced, not intercepted later) and `session::Memory` →
-`Compaction` schema v2 with its migration. 22c (the bounded judgement pass) and 22d (the
-verify/compare harness) after that.
+belongs where the result is produced, not intercepted later) — **deferred, with the reason on
+record**: nothing in Eclipse prunes or stubs a tool result today, so a digest stored beside one
+would have no consumer and no failure it could prevent. It becomes real the moment something
+replaces old results (the plugin's `stub` mechanism), and that is when it should be built, not
+before. `session::Memory` → `Compaction` schema v2 **landed** (next paragraph). 22c (the bounded
+judgement pass) and 22d (the verify/compare harness) after that.
+
+**The handoff is stored, not recomputed — schema v2.** `session::Memory` now carries `version`
+(absent = v1) and `handoff: Option<Handoff>` beside the model summary: `Handoff { text, version,
+covered_turns, covered_messages, generated_at_ms }`. The two halves have their own writers,
+`save_summary` and `save_handoff`, and each preserves the other; `save_memory` stays the raw
+whole-record setter. A handoff is reused only when `Handoff::covers(trimmed)` holds — same turn
+and message counts, same `compact::VERSION` — because a handoff for a larger range is a
+*re-render*, not a prefix: reusing it would describe messages that are still verbatim. Anything
+else recompiles, and the fresh document replaces the stale one. A record whose `version` is newer
+than this build is refused (`usable_*` return `None`) and replaced on the next write rather than
+half-read. A v1 file loads as v1, keeps its summary, and becomes v2 the first time either half is
+written. `eclipse sessions show` prints both halves with what each covers and which compiler
+built the handoff. Verified live against the stub: four turns into a 900-token rail, the record
+was `compiled handoff … stands in for 3 turn(s), 6 message(s); built by compact 2.0.0` and held the
+document `sessions show` then printed.
+
+Tests: four on the schema (a v1 file loads, keeps its summary and gains a handoff; the two halves
+are validated and replaced apart; a newer schema is refused and then replaced; `covers` is exact
+on range and on compiler version) and one end-to-end (a handoff seeded for the 1-turn drop is used
+verbatim on the first request, the 2-turn drop after it is recompiled, and the wider document is
+what the store then holds).
 
 **Decisions this needs from Max before 22c:** whether `context_summarize` is retired or kept a
 release as the A/B reference (recommend: keep, default off), and whether the defaults are the

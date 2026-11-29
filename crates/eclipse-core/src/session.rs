@@ -119,15 +119,59 @@ pub const MEMORY_SUMMARY_MAX_CHARS: usize = crate::context::SUMMARY_MAX_CHARS + 
 /// A memory file larger than this is ignored without being read.
 const MAX_MEMORY_FILE_BYTES: u64 = 64 * 1024;
 
-/// Per-session long-term memory, stored in `<id>.memory.json` beside the transcript: the
-/// last model-written (approximate) summary of the turns that had to be trimmed, and how
-/// much of the transcript's start it covers. It never replaces the transcript.
+/// Schema of the stored memory. `1` was the model-written summary alone and, having no
+/// `version` field, is what a file without one means; `2` adds the compiled handoff
+/// ([`Handoff`]), which is what lets a long session reuse one instead of recompiling it on
+/// every request.
+pub const MEMORY_VERSION: u32 = 2;
+
+/// The deterministic handoff compiled from the dropped middle, stored beside the summary so the
+/// work is done once per covered range rather than once per request.
+///
+/// It carries the renderer's own version: a handoff written by a build that shaped the text
+/// differently is not reused, because reusing it would put two shapes of the same document in one
+/// session's history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Handoff {
+    pub text: String,
+    /// [`crate::compact::VERSION`] when it was compiled.
+    pub version: String,
+    /// Middle turns this document stands in for.
+    pub covered_turns: usize,
+    /// Middle messages this document stands in for.
+    pub covered_messages: usize,
+    pub generated_at_ms: u64,
+}
+
+impl Handoff {
+    /// Usable as-is for `turns`/`messages` only when it was compiled for exactly that range and
+    /// by this shape of compiler. A handoff for a *larger* range is not an extension of a
+    /// smaller one — the sections are re-rendered, not appended — so a wider document would
+    /// describe messages that are still present verbatim.
+    pub fn covers(&self, turns: usize, messages: usize) -> bool {
+        self.version == crate::compact::VERSION
+            && self.covered_turns == turns
+            && self.covered_messages == messages
+    }
+}
+
+/// Per-session long-term memory, stored beside the transcript: the last model-written
+/// (approximate) summary of the turns that had to be trimmed, the compiled handoff that stands
+/// in for the dropped middle, and how much of the transcript's start they cover. It never
+/// replaces the transcript.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Memory {
+    /// [`MEMORY_VERSION`] as written, or `0` for a file from before the field existed.
+    #[serde(default)]
+    pub version: u32,
     pub summary: String,
-    /// Leading turns of the session the summary covers.
+    /// The compiled handoff, absent when none has been stored or when the summary path is the
+    /// one in use.
+    #[serde(default)]
+    pub handoff: Option<Handoff>,
+    /// Leading turns of the session the *summary* covers.
     pub covered_turns: usize,
-    /// Leading messages of the session the summary covers.
+    /// Leading messages of the session the *summary* covers.
     pub covered_messages: usize,
     /// Unix milliseconds when the summary was generated.
     pub generated_at_ms: u64,
@@ -137,24 +181,66 @@ pub struct Memory {
 }
 
 impl Memory {
-    /// Why this memory must not be used, if so: empty or untrimmed-looking summary, over
-    /// the length cap, or counts that make no sense.
+    /// The schema this file was written with; a file from before the field existed is v1.
+    pub fn schema(&self) -> u32 {
+        self.version.max(1)
+    }
+
+    /// Why this memory must not be used, if so: a schema this build cannot read, a handoff in a
+    /// file that predates handoffs, an empty or untrimmed-looking summary, over the length cap,
+    /// or counts that make no sense.
     pub fn validate(&self) -> std::result::Result<(), String> {
-        if self.summary.trim().is_empty() {
-            return Err("empty summary".into());
-        }
-        if self.summary.trim() != self.summary {
-            return Err("summary is not trimmed".into());
-        }
-        if self.summary.chars().count() > MEMORY_SUMMARY_MAX_CHARS {
+        let schema = self.schema();
+        if schema > MEMORY_VERSION {
             return Err(format!(
-                "summary is longer than {MEMORY_SUMMARY_MAX_CHARS} characters"
+                "memory schema {schema} is newer than this build understands ({MEMORY_VERSION})"
             ));
         }
-        if self.covered_turns == 0 || self.covered_messages < self.covered_turns {
-            return Err("inconsistent covered counts".into());
+        if self.handoff.is_some() && schema < 2 {
+            return Err("a handoff in a v1 memory file".into());
+        }
+        if self.summary.is_empty() && self.handoff.is_none() {
+            return Err("nothing remembered".into());
+        }
+        if !self.summary.is_empty() {
+            if self.summary.trim() != self.summary {
+                return Err("summary is not trimmed".into());
+            }
+            if self.summary.chars().count() > MEMORY_SUMMARY_MAX_CHARS {
+                return Err(format!(
+                    "summary is longer than {MEMORY_SUMMARY_MAX_CHARS} characters"
+                ));
+            }
+            if self.covered_turns == 0 || self.covered_messages < self.covered_turns {
+                return Err("inconsistent covered counts".into());
+            }
+        }
+        if let Some(h) = &self.handoff {
+            if h.text.trim().is_empty() {
+                return Err("empty handoff".into());
+            }
+            if h.text.trim() != h.text {
+                return Err("handoff is not trimmed".into());
+            }
+            if h.covered_turns == 0 || h.covered_messages < h.covered_turns {
+                return Err("inconsistent handoff counts".into());
+            }
         }
         Ok(())
+    }
+
+    /// The model-written summary, if it passes its own checks — a bad summary does not spoil a
+    /// good handoff, and the two are read by different paths.
+    pub fn usable_summary(&self) -> Option<&str> {
+        self.validate().ok()?;
+        (!self.summary.is_empty()).then_some(self.summary.as_str())
+    }
+
+    /// The compiled handoff, if this build can read it and it is structurally sound. Whether it
+    /// still covers what is being dropped is [`Handoff::covers`]'s question, not this one's.
+    pub fn usable_handoff(&self) -> Option<&Handoff> {
+        self.validate().ok()?;
+        self.handoff.as_ref()
     }
 }
 
@@ -625,17 +711,96 @@ impl SessionStore {
         })
     }
 
-    /// The stored memory if it exists and passes [`Memory::validate`]; a missing,
-    /// unreadable, corrupt or invalid row is treated as no memory.
+    /// The stored memory if it exists and carries a usable model summary; a missing,
+    /// unreadable, corrupt or invalid row is treated as no memory. A memory that carries only a
+    /// compiled handoff is not a summary: ask [`readable_memory`](Self::readable_memory) for it.
     pub fn usable_memory(&self, id: &str) -> Option<Memory> {
+        self.memory(id)
+            .ok()
+            .flatten()
+            .filter(|m| m.usable_summary().is_some())
+    }
+
+    /// The stored memory whatever it carries, if it passes [`Memory::validate`] — the door for
+    /// the compiled handoff, which a summary-only check would hide.
+    pub fn readable_memory(&self, id: &str) -> Option<Memory> {
         self.memory(id)
             .ok()
             .flatten()
             .filter(|m| m.validate().is_ok())
     }
 
+    /// Store the compiled handoff for `covered`, keeping any model summary that is already
+    /// there: the two are written by different paths and neither may clobber the other.
+    ///
+    /// An existing memory that does *not* validate is replaced rather than preserved — a summary
+    /// that is too long or malformed is not a fact worth defending, and refusing to save would
+    /// leave the session with no handoff at all.
+    pub fn save_handoff(
+        &self,
+        id: &str,
+        covered: crate::context::Trimmed,
+        text: &str,
+    ) -> Result<()> {
+        validate_id(id)?;
+        let mut memory = self.half_written(id);
+        memory.handoff = Some(Handoff {
+            text: text.to_string(),
+            version: crate::compact::VERSION.to_string(),
+            covered_turns: covered.turns,
+            covered_messages: covered.messages,
+            generated_at_ms: now_ms(),
+        });
+        self.save_memory(id, &memory)
+    }
+
+    /// Store a model-written summary for `covered`, keeping any compiled handoff that is already
+    /// there. The summary half's own writer, for the same reason as
+    /// [`save_handoff`](Self::save_handoff): neither path may clobber the other.
+    pub fn save_summary(
+        &self,
+        id: &str,
+        covered: crate::context::Trimmed,
+        text: &str,
+        input_cut: bool,
+    ) -> Result<()> {
+        validate_id(id)?;
+        let mut memory = self.half_written(id);
+        memory.summary = text.to_string();
+        memory.covered_turns = covered.turns;
+        memory.covered_messages = covered.messages;
+        memory.generated_at_ms = now_ms();
+        memory.input_cut = input_cut;
+        self.save_memory(id, &memory)
+    }
+
+    /// The current memory as the starting point for writing one half of it: the stored record
+    /// when this build can read it, else a blank v2 record. A record this build cannot read is
+    /// replaced rather than preserved — it is not a fact worth defending, and refusing to write
+    /// would leave the session with no memory at all.
+    fn half_written(&self, id: &str) -> Memory {
+        let mut memory = self.readable_memory(id).unwrap_or(Memory {
+            version: MEMORY_VERSION,
+            summary: String::new(),
+            handoff: None,
+            covered_turns: 0,
+            covered_messages: 0,
+            generated_at_ms: 0,
+            input_cut: false,
+        });
+        // Writing either half makes this a record of *this* build's schema: a v1 file that
+        // gains a handoff is a v2 file, and one that only gains a new summary is upgraded too.
+        memory.version = MEMORY_VERSION;
+        memory
+    }
+
     /// Store `memory` for an existing session, replacing any earlier one. The transcript is
     /// never touched. Invalid memory is refused.
+    ///
+    /// This is the raw setter: it writes the whole record, both halves. The two halves have
+    /// their own writers ([`save_summary`](Self::save_summary),
+    /// [`save_handoff`](Self::save_handoff)) which preserve the other half; reach for those from
+    /// a path that only knows about one of them.
     pub fn save_memory(&self, id: &str, memory: &Memory) -> Result<()> {
         validate_id(id)?;
         memory.validate().map_err(Error::Session)?;
@@ -1543,7 +1708,9 @@ mod tests {
             .save_memory(
                 &a,
                 &Memory {
+                    version: MEMORY_VERSION,
                     summary: "a summary".into(),
+                    handoff: None,
                     covered_turns: 2,
                     covered_messages: 3,
                     generated_at_ms: 1,
@@ -1763,12 +1930,186 @@ mod tests {
 
     fn memory(summary: &str, turns: usize, messages: usize) -> Memory {
         Memory {
+            version: MEMORY_VERSION,
             summary: summary.into(),
+            handoff: None,
             covered_turns: turns,
             covered_messages: messages,
             generated_at_ms: 1_700_000_000_000,
             input_cut: false,
         }
+    }
+
+    fn handoff(text: &str, turns: usize, messages: usize) -> Handoff {
+        Handoff {
+            text: text.into(),
+            version: crate::compact::VERSION.into(),
+            covered_turns: turns,
+            covered_messages: messages,
+            generated_at_ms: 1_700_000_000_000,
+        }
+    }
+
+    /// A memory written by the build before handoffs existed: no `version`, no `handoff`. It must
+    /// keep working, and the handoff path must be able to grow it into v2 without losing the
+    /// summary.
+    #[test]
+    fn a_v1_memory_file_loads_keeps_its_summary_and_gains_a_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.new_id();
+        transcript(&store, &id);
+        let v1 = r#"{"summary":"old news","covered_turns":2,"covered_messages":4,
+                     "generated_at_ms":1700000000000}"#;
+        store
+            .with_db(|db| {
+                db.conn.execute(
+                    "INSERT INTO memory (session_id, body) VALUES (?1, ?2)",
+                    params![id, v1],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        let m = store.memory(&id).unwrap().unwrap();
+        assert_eq!(m.schema(), 1, "a file with no version field is v1");
+        assert_eq!(m.usable_summary(), Some("old news"));
+        assert_eq!(m.usable_handoff(), None);
+        assert_eq!(store.usable_memory(&id).unwrap().summary, "old news");
+
+        store
+            .save_handoff(
+                &id,
+                crate::context::Trimmed {
+                    turns: 2,
+                    messages: 4,
+                },
+                "## Log\n[#0]",
+            )
+            .unwrap();
+        let after = store.memory(&id).unwrap().unwrap();
+        assert_eq!(
+            after.schema(),
+            MEMORY_VERSION,
+            "saving a handoff is a v2 file"
+        );
+        assert_eq!(after.summary, "old news", "the summary is not clobbered");
+        assert_eq!(after.covered_turns, 2);
+        assert!(after.usable_handoff().is_some());
+    }
+
+    #[test]
+    fn the_two_halves_of_a_memory_are_validated_and_replaced_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.new_id();
+        transcript(&store, &id);
+
+        // A handoff with no summary at all is a legitimate memory: that is the model-free path.
+        store
+            .save_handoff(
+                &id,
+                crate::context::Trimmed {
+                    turns: 1,
+                    messages: 2,
+                },
+                "## Log\nA",
+            )
+            .unwrap();
+        let only = store.memory(&id).unwrap().unwrap();
+        assert_eq!(only.summary, "");
+        assert_eq!(only.usable_summary(), None);
+        assert_eq!(store.usable_memory(&id), None, "no summary to reuse");
+        assert_eq!(
+            store.readable_memory(&id).unwrap().handoff.unwrap().text,
+            "## Log\nA"
+        );
+
+        // Then a summary lands: it replaces the summary half and leaves the handoff alone.
+        store
+            .save_summary(
+                &id,
+                crate::context::Trimmed {
+                    turns: 3,
+                    messages: 6,
+                },
+                "a summary",
+                false,
+            )
+            .unwrap();
+        let both = store.memory(&id).unwrap().unwrap();
+        assert_eq!(both.summary, "a summary");
+        assert_eq!(
+            both.handoff.as_ref().map(|h| h.text.as_str()),
+            Some("## Log\nA"),
+            "the summary path does not throw the compiled handoff away"
+        );
+
+        // And a new handoff replaces only itself.
+        store
+            .save_handoff(
+                &id,
+                crate::context::Trimmed {
+                    turns: 4,
+                    messages: 8,
+                },
+                "## Log\nB",
+            )
+            .unwrap();
+        let third = store.memory(&id).unwrap().unwrap();
+        assert_eq!(third.summary, "a summary");
+        assert_eq!(third.handoff.unwrap().text, "## Log\nB");
+    }
+
+    #[test]
+    fn a_memory_from_a_newer_schema_is_refused_rather_than_half_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.new_id();
+        transcript(&store, &id);
+        let mut m = memory("from the future", 2, 4);
+        m.version = MEMORY_VERSION + 1;
+        let body = serde_json::to_string(&m).unwrap();
+        store
+            .with_db(|db| {
+                db.conn.execute(
+                    "INSERT INTO memory (session_id, body) VALUES (?1, ?2)",
+                    params![id, body],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert!(store.memory(&id).unwrap().unwrap().validate().is_err());
+        assert_eq!(store.usable_memory(&id), None);
+        assert_eq!(store.readable_memory(&id), None);
+
+        // Saving through it replaces it: a file this build cannot read is not a fact.
+        store
+            .save_handoff(
+                &id,
+                crate::context::Trimmed {
+                    turns: 1,
+                    messages: 2,
+                },
+                "## Log\nC",
+            )
+            .unwrap();
+        assert_eq!(store.memory(&id).unwrap().unwrap().schema(), MEMORY_VERSION);
+    }
+
+    #[test]
+    fn a_handoff_is_reused_only_for_the_range_and_compiler_it_came_from() {
+        let h = handoff("## Log\nA", 2, 4);
+        assert!(h.covers(2, 4));
+        assert!(!h.covers(3, 6), "a wider drop is a different document");
+        assert!(!h.covers(1, 2), "and so is a narrower one");
+        assert!(!h.covers(2, 5), "the message count has to line up too");
+        let mut other = h.clone();
+        other.version = "0.9.0".into();
+        assert!(
+            !other.covers(2, 4),
+            "another build's shape of the document is recompiled, not reused"
+        );
     }
 
     #[test]

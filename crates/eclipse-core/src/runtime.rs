@@ -1237,6 +1237,11 @@ impl Agent {
     /// on every request without costing a token or a round trip. `handoff_chars` bounds it, and
     /// the trim note stays underneath so the count of turns left out is still stated in the same
     /// words it always was.
+    ///
+    /// A handoff already stored for *exactly* this range is reused rather than recompiled, and a
+    /// fresh one is stored on the way out. Failing to store it is not worth a warning or an
+    /// event: it is a cache of a computation that costs milliseconds, and the note ships either
+    /// way.
     fn compiled_note(
         &self,
         session_id: Option<&str>,
@@ -1244,6 +1249,13 @@ impl Agent {
         dropped: std::ops::Range<usize>,
         trimmed: crate::context::Trimmed,
     ) -> String {
+        let stored = session_id
+            .and_then(|id| self.store.readable_memory(id))
+            .and_then(|m| m.usable_handoff().cloned())
+            .filter(|h| h.covers(trimmed.turns, trimmed.messages));
+        if let Some(h) = stored {
+            return format!("{}\n\n{}", h.text, crate::context::compiled_tail(trimmed));
+        }
         let turns = &history[dropped];
         let options = crate::compact::Options {
             verbatim_users: None,
@@ -1252,6 +1264,9 @@ impl Agent {
         let handoff = crate::compact::compile(turns, &options);
         if handoff.trim().is_empty() {
             return crate::context::trim_note(trimmed);
+        }
+        if let Some(id) = session_id {
+            let _ = self.store.save_handoff(id, trimmed, &handoff);
         }
         format!("{handoff}\n\n{}", crate::context::compiled_tail(trimmed))
     }
@@ -1526,14 +1541,10 @@ impl Agent {
                                 Ok((text, input_cut)) => {
                                     // Best effort: only a successful summary is stored, and a
                                     // failure to store it is reported, never fatal.
-                                    let stored = crate::session::Memory {
-                                        summary: text.clone(),
-                                        covered_turns: trimmed.turns,
-                                        covered_messages: trimmed.messages,
-                                        generated_at_ms: crate::session::now_ms(),
-                                        input_cut,
-                                    };
-                                    let memory = match self.store.save_memory(session_id, &stored) {
+                                    let memory = match self
+                                        .store
+                                        .save_summary(session_id, trimmed, &text, input_cut)
+                                    {
                                         Ok(()) => MemoryStatus::Saved,
                                         Err(e) => MemoryStatus::SaveFailed(e.to_string()),
                                     };
@@ -3428,6 +3439,71 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_stored_handoff_is_reused_for_its_range_and_recompiled_when_the_range_grows() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Split::new(
+            vec![
+                tool_call("c1", "read_file", r#"{"path":"n.txt"}"#),
+                Message::assistant("done"),
+            ],
+            vec![],
+        );
+        // The first request of this run drops 1 turn (2 messages); the second drops 2 (4).
+        let sentinel = "## Historical Task Snapshot\nHANDOFF-SENTINEL: the plan agreed on day one";
+        let seeded = crate::session::Memory {
+            version: crate::session::MEMORY_VERSION,
+            summary: String::new(),
+            handoff: Some(crate::session::Handoff {
+                text: sentinel.into(),
+                version: crate::compact::VERSION.into(),
+                covered_turns: 1,
+                covered_messages: 2,
+                generated_at_ms: 7,
+            }),
+            covered_turns: 0,
+            covered_messages: 0,
+            generated_at_ms: 0,
+            input_cut: false,
+        };
+        let (a, _) = run_growing(p.clone(), dir.path(), false, &|st| {
+            st.save_memory("s", &seeded).unwrap()
+        })
+        .await;
+
+        let main = p.main_seen.lock().unwrap();
+        let first = system_text(&main[0]).to_string();
+        let second = system_text(&main[1]).to_string();
+        drop(main);
+        assert!(
+            first.contains(sentinel),
+            "the stored handoff is reused verbatim for the range it covers: {first}"
+        );
+        assert!(
+            !second.contains("HANDOFF-SENTINEL"),
+            "a handoff for a wider drop is not this document's range: {second}"
+        );
+
+        let stored = a.store().memory("s").unwrap().unwrap();
+        let h = stored.handoff.expect("the fresh compile was stored");
+        assert_eq!(
+            (h.covered_turns, h.covered_messages),
+            (2, 4),
+            "stored for the range it was compiled from"
+        );
+        assert_eq!(h.version, crate::compact::VERSION);
+        assert!(
+            second.contains(&h.text),
+            "the second request carries the document that was stored: {second}"
+        );
+        assert!(stored.summary.is_empty(), "a handoff-only memory stays so");
+        assert_eq!(
+            a.store().load("s").unwrap().len(),
+            6 + 4,
+            "transcript untouched"
+        );
+    }
+
+    #[tokio::test]
     async fn a_fresh_summary_is_persisted_and_a_stale_one_is_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let replies = (0..4)
@@ -3471,7 +3547,9 @@ mod tests {
             vec![Ok(Message::assistant("SHOULD NOT BE ASKED"))],
         );
         let stored = crate::session::Memory {
+            version: crate::session::MEMORY_VERSION,
             summary: "REMEMBERED".into(),
+            handoff: None,
             covered_turns: 3,
             covered_messages: 6,
             generated_at_ms: 7,
@@ -3509,7 +3587,9 @@ mod tests {
     #[tokio::test]
     async fn invalid_or_non_covering_memory_is_treated_as_missing() {
         let mem = |summary: &str, turns, messages| crate::session::Memory {
+            version: crate::session::MEMORY_VERSION,
             summary: summary.into(),
+            handoff: None,
             covered_turns: turns,
             covered_messages: messages,
             generated_at_ms: 1,
@@ -3615,7 +3695,9 @@ mod tests {
         let (a, _) = run_growing(p.clone(), dir.path(), true, &|st| {
             st.append("other", &Message::user("x")).unwrap();
             let m = crate::session::Memory {
+                version: crate::session::MEMORY_VERSION,
                 summary: "OTHER SESSION SECRET".into(),
+                handoff: None,
                 covered_turns: 50,
                 covered_messages: 100,
                 generated_at_ms: 1,
@@ -3644,7 +3726,9 @@ mod tests {
         );
         let (_, events) = run_growing(p.clone(), dir.path(), false, &|st| {
             let m = crate::session::Memory {
+                version: crate::session::MEMORY_VERSION,
                 summary: "REMEMBERED".into(),
+                handoff: None,
                 covered_turns: 3,
                 covered_messages: 6,
                 generated_at_ms: 1,

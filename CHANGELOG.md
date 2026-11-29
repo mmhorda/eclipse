@@ -6,6 +6,15 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+- **The compiled handoff is stored with the session, and reused while it still covers the drop.**
+  A long session recompiled the handoff on every request that dropped turns. `session::Memory`
+  is now schema v2: the model-written summary and the compiled handoff live side by side, each
+  with its own writer (`save_summary`, `save_handoff`) so neither path can clobber the other, and
+  a v1 record — no `version`, no `handoff` — still loads and gains a handoff in place. A stored
+  handoff is reused only when it was compiled for exactly the range being dropped and by the same
+  `compact::VERSION`; a wider or narrower range, or another build's shape, is recompiled. A record
+  this build cannot read (a newer schema) is refused rather than half-read. `eclipse sessions show`
+  prints both halves with what each covers.
 - **The context bar's end is the model's window, and the compaction threshold is a mark on it.**
   The readout used the threshold as its denominator, so a 327K model was drawn as a 279K one: the
   bar read full while there was 40K of window left, and the last of the window was invisible.
