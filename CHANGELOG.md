@@ -6,6 +6,29 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+Sessions you can manage — M23, and the first thing that has ever been able to pin one.
+
+- **`pinned` is a column on `sessions`.** A pinned session sorts first in `sessions list`, in
+  the `/resume` picker and in the dashboard, and no retention policy deletes it. `eclipse
+  sessions pin <id>` / `sessions unpin <id>`; `sessions list` marks a pinned row `★`, and the
+  `/resume` detail line says `pinned`, so an old session above a newer one is explained.
+- **A prune works under a pin and says what it left.** `prune_candidates` now returns a plan
+  (`candidates` plus `pinned_kept`): `sessions prune` prints `N pinned session(s) were out of
+  reach`, and auto-prune appends `; N pinned kept`. A pinned session keeps its place in the
+  ageing ranking — the same accounting `-s` and `auto_prune`'s protected session already had — so
+  `--keep-count 1` with a pinned older session removes nothing rather than two.
+- **The dashboard can rename, pin and delete.** `POST /api/sessions/:id/rename`,
+  `/pin` and `/delete`, each behind the existing login cookie and `X-Eclipse-CSRF` token, each
+  calling the store function the CLI calls — so a rename in the browser is the rename
+  `eclipse sessions rename` performs. Rows show `pin`/`unpin`, `rename`, `copy id` and `delete` on
+  hover; `delete` asks first and is the whole session (transcript, title, memory, lock file);
+  `copy id` needs no token because it changes nothing. The list is rebuilt from
+  `GET /api/sessions` after every write, with `textContent`, so a title is never markup.
+- **The column is added to an existing database in place.** `CREATE TABLE IF NOT EXISTS` says
+  nothing about a table that already exists, so `Db::open` checks `PRAGMA table_info` and runs
+  `ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0`. Without it a 0.4.1
+  `sessions.db` would keep opening and fail later with "no such column".
+
 ## [0.4.1] — 2026-11-29
 
 Two corrections to 0.4.0, both found by reading what the installed binary actually printed.

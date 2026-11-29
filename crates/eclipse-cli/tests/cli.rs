@@ -283,13 +283,29 @@ fn run_prints_streamed_reply_incrementally() {
 }
 
 fn seed_session(home: &std::path::Path, id: &str) -> std::path::PathBuf {
+    seed_session_at(home, id, 1709210096000)
+}
+
+/// The same four records, stamped from `base_ts`: a test that needs one session to be *older*
+/// than another cannot rely on file mtimes, because the imported rows carry the record's own
+/// timestamp and the fixed seed gives every session the same one.
+fn seed_session_at(home: &std::path::Path, id: &str, base_ts: u64) -> std::path::PathBuf {
     let dir = home.join(".eclipse/state/sessions");
     std::fs::create_dir_all(&dir).unwrap();
     let lines = [
-        r#"{"ts":1709210096000,"message":{"role":"user","content":"what is in a.txt?"}}"#,
-        r#"{"ts":1709210097000,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}}]}}"#,
-        r#"{"ts":1709210098000,"message":{"role":"tool","content":"hello from a.txt","tool_call_id":"c1"}}"#,
-        r#"{"ts":1709210099000,"message":{"role":"assistant","content":"It says hello."}}"#,
+        format!(r#"{{"ts":{base_ts},"message":{{"role":"user","content":"what is in a.txt?"}}}}"#),
+        format!(
+            r#"{{"ts":{},"message":{{"role":"assistant","content":null,"tool_calls":[{{"id":"c1","type":"function","function":{{"name":"read_file","arguments":"{{\"path\":\"a.txt\"}}"}}}}]}}}}"#,
+            base_ts + 1000
+        ),
+        format!(
+            r#"{{"ts":{},"message":{{"role":"tool","content":"hello from a.txt","tool_call_id":"c1"}}}}"#,
+            base_ts + 2000
+        ),
+        format!(
+            r#"{{"ts":{},"message":{{"role":"assistant","content":"It says hello."}}}}"#,
+            base_ts + 3000
+        ),
     ];
     std::fs::write(dir.join(format!("{id}.jsonl")), lines.join("\n") + "\n").unwrap();
     dir
@@ -330,6 +346,59 @@ fn sessions_rename_changes_the_listing_and_delete_removes_it() {
         .status
         .success());
     assert!(dir.join("keep.jsonl").exists());
+}
+
+#[test]
+fn sessions_pin_puts_a_session_first_and_out_of_a_prune_s_reach() {
+    let home = tempfile::tempdir().unwrap();
+    seed_session_at(home.path(), "old", 1_700_000_000_000);
+    seed_session_at(home.path(), "new", 1_700_000_100_000);
+
+    let out = run(home.path(), &["sessions", "pin", "old"]);
+    assert!(out.status.success(), "{out:?}");
+    let list = stdout(&run(home.path(), &["sessions", "list"]));
+    let first = list.lines().next().unwrap_or_default();
+    assert!(
+        first.contains("old") && first.contains('\u{2605}'),
+        "pinned first, and marked: {list}"
+    );
+    assert!(
+        list.lines().nth(1).unwrap_or_default().contains("new"),
+        "{list}"
+    );
+
+    // `keep the newest one` ranks by activity, and the pinned one is the older of the two: it
+    // matches the policy, holds its slot, and is not deleted.
+    let pruned = run(
+        home.path(),
+        &["sessions", "prune", "--keep-count", "1", "--force"],
+    );
+    assert!(pruned.status.success(), "{pruned:?}");
+    let said = stdout(&pruned);
+    assert!(said.contains("pruned 0 session(s)"), "{said}");
+    assert!(
+        said.contains("1 pinned session(s) were out of reach"),
+        "{said}"
+    );
+    assert!(stdout(&run(home.path(), &["sessions", "list"])).contains("old"));
+
+    // Unpinned, the same rule takes it.
+    assert!(run(home.path(), &["sessions", "unpin", "old"])
+        .status
+        .success());
+    let pruned = run(
+        home.path(),
+        &["sessions", "prune", "--keep-count", "1", "--force"],
+    );
+    assert!(pruned.status.success(), "{pruned:?}");
+    let list = stdout(&run(home.path(), &["sessions", "list"]));
+    assert!(!list.contains("old"), "{list}");
+    assert!(list.contains("new"), "{list}");
+
+    // A pin on a session that is not there is an error, not a new row.
+    let bad = run(home.path(), &["sessions", "pin", "nope"]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("no such session"));
 }
 
 #[test]

@@ -419,7 +419,11 @@ fn ask_sessions(l: &Loop, app: &mut App) {
                             s.preview
                         };
                         app::Picked {
-                            note: String::new(),
+                            note: if s.pinned {
+                                "pinned".to_string()
+                            } else {
+                                String::new()
+                            },
                             id: s.id,
                             title: s.title,
                             ago: app::ago(s.updated_ms),

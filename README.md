@@ -57,9 +57,11 @@ or keys. The one request it makes that is not a model call or yours is a daily u
   reports each request under the prompt — context used against the budget with a bar,
   time to first token, wall time, decode tokens/s, and how much of the prompt came from the
   server's cache. `/status` has the full breakdown. A server that reports nothing shows `--`.
-- **Sessions you can find again:** transcripts live in SQLite with full-text search over
+- **Sessions you can find again, and tidy:** transcripts live in SQLite with full-text search over
   what was said *and* what tools were asked to do, so `eclipse sessions search nginx` finds
-  the session that ran it. Titles, previews and retention are queries, not directory walks.
+  the session that ran it. Titles, previews and retention are queries, not directory walks, and a
+  session can be pinned — first in every list, out of reach of every prune — then renamed or
+  deleted from the terminal or from the dashboard.
 - **Small and auditable:** three crates (`eclipse-core` library, `eclipse` CLI,
   `eclipse-web` loopback-only dashboard), few dependencies, no external binaries, no
   JS build step.
@@ -70,11 +72,11 @@ or keys. The one request it makes that is not a model call or yours is a daily u
 
 ## Where it stands
 
-**2026-11-29 · `v0.2.0` · 1 071 tests · `./verify.sh` green, and CI runs that script.** Every
-milestone in the plan has landed, and so has every named follow-up; what is left is the `Later`
-list in `docs/TODO.md` — two requests that need a design pass before they are work, not a queue of
-features. The line to read if you are tracking progress is this one — it is updated with the code,
-and `docs/TODO.md` is the long form with each milestone's acceptance criteria and its own
+**2026-11-29 · `v0.4.1` + M23 · 1 110 tests · `./verify.sh` green, and CI runs that script.** Every
+milestone in the plan has landed, and so has every named follow-up; what is left is M24 and M25 in
+`docs/TODO.md` and the `Later` list — requests that need a design pass before they are work, not a
+queue of features. The line to read if you are tracking progress is this one — it is updated with
+the code, and `docs/TODO.md` is the long form with each milestone's acceptance criteria and its own
 "what it did not deliver" section.
 
 | | Milestone | State |
@@ -103,6 +105,7 @@ and `docs/TODO.md` is the long form with each milestone's acceptance criteria an
 | M20 | Deferred tools (`tool_search` / `tool_describe` / `tool_call`) | done |
 | M21 | `execute_code` and the tool bridge | done |
 | M22 | Compaction: compiled handoff plus one bounded judgement pass | done |
+| M23 | Sessions you can manage: pin, rename, delete, copy the id — terminal and web | done |
 
 **Known work that is not a milestone** (each is written up in the section that names it): the gaps
 in the honest list below, of which sandboxing `shell` is the largest. The rest of the old list —

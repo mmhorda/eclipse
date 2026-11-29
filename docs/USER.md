@@ -1636,6 +1636,8 @@ eclipse sessions search "deploy key" --limit 5
 eclipse sessions show <id>                  # print the transcript
 eclipse sessions show <id> --last 20        # just the end, before switching into it
 eclipse sessions rename <id> "My title"     # shown by list and the dashboard
+eclipse sessions pin <id>                   # first in every listing, and no prune will take it
+eclipse sessions unpin <id>
 eclipse sessions delete <id>                # transcript + title + memory + lock file
 eclipse sessions export <id> out.json       # --format json (default) | markdown
 eclipse sessions export <id> --format markdown --force out.md
@@ -1666,6 +1668,14 @@ warns once: continuing will answer that call with the placeholder
 `interrupted before the tool finished`, which the model will then see in its own history. The
 alternative — silence — leaves the model reading a stranger's answer as its own.
 
+**Pinning.** `sessions pin <id>` puts a session at the top of every listing — `sessions list`, the
+`/resume` picker and the dashboard — and takes it out of reach of every retention policy, manual
+`prune` and `auto_prune` alike. A pinned session is still *listed* with the ranking the policy
+counts, so pinning one costs an unpinned neighbour its slot; that is the same accounting `-s`
+has always had. `sessions list` marks a pinned row with `★`, `/resume` says `pinned` beside the
+age, and a prune that left something alone says how many it kept out of reach. `-c` still means
+"the most recently used", not "the top of the list", so a pin does not hijack it.
+
 **Upgrading from the JSONL version.** The first time the new build runs it imports every
 `<id>.jsonl` transcript into the database, once, in one transaction — titles and memory
 memory records included. The files are left where they are: nothing is deleted on import, and if
@@ -1692,6 +1702,7 @@ eclipse sessions prune --keep-count 20 --force
   unreadable record produces a warning on stderr and is ignored.
 - **rename** sets a title of 1–200 characters (control characters are rejected). The
   session must exist.
+- **pin** / **unpin** set the `pinned` column. Nothing else about the session changes.
 - **delete** removes the transcript, title and memory files; it errors if the session
   does not exist.
 - **export** writes the full transcript (turns and tool calls and results) to the path
@@ -1706,8 +1717,8 @@ eclipse sessions prune --keep-count 20 --force
   `retention_keep_count`; if both end up `0` the command fails with `nothing to
   prune`. "Age" is the timestamp of the last record (the file's modification time if
   there is no readable record). If **more than 10** sessions would be deleted, nothing
-  is removed unless you add `--force`. Note that manual `prune` has no notion of a
-  protected session: it will delete whatever matches.
+  is removed unless you add `--force`. Pinned sessions are never selected: a prune works
+  under a pin, and says how many it left alone for that reason.
 
 ### Automatic pruning (opt-in)
 
@@ -1731,7 +1742,8 @@ dashboard.
 Everything about a session lives in `<state>/sessions/sessions.db`, created `0600` in a directory
 that is yours alone (WAL, so a reader never blocks a run):
 
-- `sessions`: one row per session — id, created/updated, title, preview, message count, origin.
+- `sessions`: one row per session — id, created/updated, title, preview, message count, origin,
+  pinned.
 - `messages`: one row per message (`session_id`, `seq`, `at_ms`, `role`, `body`), cascading when the
   session is deleted.
 - `messages_fts`: an FTS5 index over message bodies, which is what `sessions search` queries.
@@ -2481,8 +2493,17 @@ the top of this file).
 ### Using it
 
 - The page lists your sessions, lets you open one, and starts new chats. It shows plain
-  text (no markdown rendering). It cannot rename, delete or export sessions; use the
-  CLI for that.
+  text (no markdown rendering).
+- **The four actions on a session.** Each row in the sidebar carries `pin`/`unpin`, `rename`,
+  `copy id` and `delete`, faint until you hover or focus the row. Each is a `POST` on this page's
+  CSRF token
+  (`POST /api/sessions/<id>/rename`, `/pin`, `/delete`) and each calls the same store function as
+  the terminal, so a rename here is the rename `eclipse sessions rename` performs: the list, the
+  `/resume` picker and `sessions list` all show the new title, and a pinned session heads all
+  three. A pinned row is marked `★` and a prune works under it. `delete` asks first and takes the
+  transcript, the title and the memory with it; `copy id` puts the id on the clipboard so a web
+  session can be opened in a terminal. `rename` uses the browser's own prompt, and a title the
+  store refuses (empty, over 200 characters, control characters) is reported in its words.
 - **Find.** The box under the session list searches the *transcripts*, not just the titles:
   `store.search` answers per message, so a hit is a place in a session. While a query is up the
   rows become `session · #n role · the line that matched`, Enter (or any click) opens that

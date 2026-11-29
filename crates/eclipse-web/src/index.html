@@ -28,6 +28,15 @@
   #sessions li { padding:8px 16px; cursor:pointer; border-bottom:1px solid var(--line); font-size:13px; }
   #sessions li:hover, #sessions li.active { background:#222a34; }
   #sessions .meta { color:var(--dim); font-size:11px; }
+  #sessions .name { overflow-wrap:anywhere; }
+  /* Always in the DOM and always clickable: a `display:none` action row cannot be reached by
+     Tab, so it would be a mouse-only feature. Faint until the row is hovered or focused. */
+  #sessions .acts { display:flex; flex-wrap:wrap; gap:5px; margin-top:5px; opacity:.45; }
+  #sessions li:hover .acts, #sessions li:focus-within .acts { opacity:1; }
+  /* `font: 11px/1.4 inherit` is not valid CSS — `inherit` cannot stand in a shorthand's family
+     slot — so it was silently dropped and the buttons drew at the row's 13px and wrapped. */
+  #sessions .acts button { font-size:11px; font-family:inherit; line-height:1.4; white-space:nowrap; padding:1px 6px; background:transparent; color:var(--dim); border:1px solid var(--line); border-radius:4px; cursor:pointer; }
+  #sessions .acts button:hover { color:var(--fg); border-color:var(--dim); }
   #find { margin:0 10px 6px; padding:6px 8px; background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:6px; font:12px/1.4 inherit; }
   #findinfo { color:var(--dim); font-size:11px; padding:0 10px 6px; min-height:14px; }
   main { flex:1; display:flex; flex-direction:column; min-width:0; }
@@ -179,6 +188,70 @@
     for (const li of list.children) li.classList.toggle('active', li.dataset.id === sessionId);
   }
 
+  // The session list is server-rendered so the sidebar paints with the page; from then on it is
+  // rebuilt from `GET /api/sessions`, because a rename, a pin or a delete has to be visible
+  // without reloading. Rows are built with createElement and textContent: a title is text a
+  // person typed, and it is never markup.
+  function labelOf(s) {
+    const child = s.subagent ? '[subagent · ' + s.subagent.route + '] ' : '';
+    return child + (s.title || s.preview || s.id);
+  }
+
+  function sessionRow(s) {
+    const li = document.createElement('li');
+    li.dataset.id = s.id;
+    const name = document.createElement('div');
+    name.className = 'name';
+    name.textContent = (s.pinned ? '★ ' : '') + labelOf(s);
+    const acts = document.createElement('div');
+    acts.className = 'acts';
+    const button = (act, text, title) => {
+      const b = document.createElement('button');
+      b.type = 'button'; b.dataset.act = act; b.textContent = text; b.title = title;
+      acts.appendChild(b);
+    };
+    button(s.pinned ? 'unpin' : 'pin', s.pinned ? 'unpin' : 'pin',
+      s.pinned ? 'let a prune take this session again'
+               : 'keep this session first, and out of reach of every prune');
+    button('rename', 'rename', 'give this session a title');
+    button('copy', 'copy id', 'copy the id to the clipboard');
+    button('delete', 'delete', 'delete the transcript, its title and its memory');
+    li.append(name, acts);
+    return li;
+  }
+
+  async function refreshSessions() {
+    let r;
+    try { r = await fetch('/api/sessions'); }
+    catch (e) { return; }
+    if (r.status === 401) return location.reload();
+    if (!r.ok) return;
+    list.replaceChildren(...(await r.json()).map(sessionRow));
+    markActive();
+  }
+
+  // One write on one session. The four actions go through three routes on the server, each of
+  // which calls the store function the terminal calls — so a rename here is the rename
+  // `eclipse sessions rename` performs.
+  async function sessionWrite(id, act, body) {
+    const url = '/api/sessions/' + encodeURIComponent(id) + '/' + act;
+    let r;
+    try { r = await post(url, body); }
+    catch (e) { status.textContent = String(e); return null; }
+    if (r.status === 401) { location.reload(); return null; }
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) { status.textContent = data.error || ('HTTP ' + r.status); return null; }
+    return data;
+  }
+
+  // A write changes what the list says, so the list is rebuilt from the store. The find box
+  // holds hits, not sessions, so it is emptied first rather than restored from a stale clone
+  // that still shows the old title.
+  async function afterWrite() {
+    if (find.value) dropFind();
+    await refreshSessions();
+  }
+
   async function loadSession(id) {
     if (busy) return;
     let r;
@@ -199,9 +272,44 @@
     markActive();
   }
 
-  list.addEventListener('click', e => {
+  list.addEventListener('click', async e => {
     const li = e.target.closest('li[data-id]');
-    if (li) loadSession(li.dataset.id);
+    if (!li) return;
+    const id = li.dataset.id;
+    const btn = e.target.closest('button[data-act]');
+    if (!btn) return loadSession(id);
+    const act = btn.dataset.act;
+    // Copy is the only one that changes nothing, so it needs no token and no reload.
+    if (act === 'copy') {
+      try { await navigator.clipboard.writeText(id); status.textContent = 'copied ' + id; }
+      catch (err) { status.textContent = 'could not copy: ' + err; }
+      return;
+    }
+    if (act === 'rename') {
+      const shown = (li.querySelector('.name') || {}).textContent || '';
+      const title = window.prompt('Title for this session', shown.replace(/^★ /, ''));
+      if (title === null) return;
+      if (await sessionWrite(id, 'rename', { title })) {
+        status.textContent = 'renamed ' + id;
+        await afterWrite();
+      }
+      return;
+    }
+    if (act === 'pin' || act === 'unpin') {
+      if (await sessionWrite(id, 'pin', { pinned: act === 'pin' })) {
+        status.textContent = (act === 'pin' ? 'pinned ' : 'unpinned ') + id;
+        await afterWrite();
+      }
+      return;
+    }
+    if (act === 'delete') {
+      if (!window.confirm('Delete this session? Its transcript, title and memory go with it.')) return;
+      if (await sessionWrite(id, 'delete')) {
+        if (sessionId === id) { sessionId = null; log.textContent = ''; clearStats(); }
+        status.textContent = 'deleted ' + id;
+        await afterWrite();
+      }
+    }
   });
   document.getElementById('new').addEventListener('click', () => {
     if (busy) return;
@@ -413,10 +521,9 @@
         // list of search hits, which is a different list. The box empties and the list comes back.
         if (find.value) dropFind();
         if (!list.querySelector('[data-id="' + CSS.escape(sessionId) + '"]')) {
-          const li = document.createElement('li');
-          li.dataset.id = sessionId;
-          li.textContent = input.dataset.last || sessionId;
-          list.prepend(li);
+          // The row a run just created: same shape as the list's, so the actions are there
+          // without waiting for the reply to finish and the list to be read back.
+          list.prepend(sessionRow({ id: sessionId, preview: input.dataset.last || '' }));
         }
         markActive();
         break;
@@ -518,6 +625,8 @@
     } finally {
       busy = false; send.disabled = false; stop.disabled = true; runId = null;
       status.textContent = ''; input.focus();
+      // The store now has the reply, and with it the preview or title the row should show.
+      if (!find.value) refreshSessions();
     }
   }
 
@@ -539,6 +648,9 @@
   input.addEventListener('keydown', e => {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); }
   });
+  // The server-rendered rows carry no actions (no JavaScript ran to build them), so the list is
+  // read back once on load and from then on it is the API's.
+  refreshSessions();
 })();
 </script>
 </body>
