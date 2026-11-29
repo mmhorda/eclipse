@@ -15,10 +15,12 @@
 //! | `[[prompt]]` | text appended to the system prompt (inline or from a file) |
 //! | `[[provider_profile]]` | an OpenAI-compatible wire profile, overriding a built-in of the same name |
 //! | `[[hook]]` | `before_tool` (may refuse a tool call) or `after_tool` (may rewrite its output) |
+//! | `[[mcp]]` | every tool an MCP server offers, from one stdio JSON-RPC process (see [`crate::mcp`]) |
 //!
 //! What it deliberately cannot do: replace a built-in tool without saying `override = true`
-//! on that tool, and run without being listed in `[plugins] enabled`. `kind = "mcp"` is
-//! recognised and reported as unsupported rather than silently ignored.
+//! on that tool, and run without being listed in `[plugins] enabled`. An MCP server is declared
+//! once per server in `[[mcp]]` and contributes all of its tools from there (see [`crate::mcp`]);
+//! `kind = "mcp"` on a single `[[tool]]` is refused with a pointer to it.
 //!
 //! See `docs/USER.md` for the file format and `docs/TECHNICAL.md` for the execution and
 //! trust model.
@@ -29,8 +31,9 @@ use crate::tools::{read_capped, Tool, ToolError, ToolOutcome};
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Manifest API version this build speaks. A plugin asking for a newer one is not loaded.
@@ -183,6 +186,10 @@ pub struct Manifest {
     pub provider_profiles: Vec<ProfileDef>,
     #[serde(default, rename = "hook")]
     pub hooks: Vec<HookDef>,
+    /// MCP servers this plugin adds tools from. Each is one long-lived process (see
+    /// [`crate::mcp`]); unlike `[[tool]]`, one entry can contribute many tools.
+    #[serde(default, rename = "mcp")]
+    pub mcp: Vec<crate::mcp::Spec>,
 }
 
 fn current_api() -> u32 {
@@ -211,6 +218,11 @@ pub struct PluginTool {
 
 pub type ToolsAndProblems = (Vec<PluginTool>, Vec<String>);
 
+/// A started MCP server and the tools it listed, or why it would not start. Cached so the two
+/// `tools()` calls a CLI process makes share one process; the reason is cached too, so a broken
+/// manifest is reported once rather than retried behind every command.
+type StartedServer = Result<(Arc<crate::mcp::Server>, Vec<crate::mcp::RemoteTool>), String>;
+
 /// Everything that loaded, and everything that did not (with the reason).
 #[derive(Debug, Clone, Default)]
 pub struct Plugins {
@@ -221,6 +233,10 @@ pub struct Plugins {
     /// The scripts directory handed to every plugin process as `ECLIPSE_SCRIPTS_DIR`; `None`
     /// leaves the variable unset.
     scripts_dir: Option<PathBuf>,
+    /// MCP servers already started, by `plugin/server`. `tools()` is called more than once in a
+    /// process (the startup warnings ask, then the registry asks), and starting a second copy of a
+    /// server would double its processes and its memory for nothing.
+    servers: Arc<Mutex<BTreeMap<String, StartedServer>>>,
 }
 
 impl Plugins {
@@ -293,7 +309,15 @@ impl Plugins {
                     ));
                 };
                 if def.kind == Kind::Mcp {
-                    problem("kind = \"mcp\" is not supported by this build".into());
+                    // A server offers many tools, so it is declared once per server (`[[mcp]]`) and
+                    // not once per tool. Saying which is the whole of this message.
+                    problem(
+                        concat!(
+                            "kind = \"mcp\" belongs on a `[[mcp]]` section, not on one tool: ",
+                            "an MCP server contributes all of its tools from a single entry"
+                        )
+                        .to_string(),
+                    );
                     continue;
                 }
                 if def.command.is_empty() {
@@ -357,8 +381,79 @@ impl Plugins {
                     plugin: plugin.name.clone(),
                 });
             }
+            self.mcp_tools(plugin, workspace, builtin, &mut out, &mut problems);
         }
         (out, problems)
+    }
+
+    /// Register the tools of every `[[mcp]]` server a plugin declares. A server that will not start
+    /// is one problem and no tools: a broken plugin must not stop the agent from running.
+    fn mcp_tools(
+        &self,
+        plugin: &Plugin,
+        workspace: &Path,
+        builtin: &[String],
+        out: &mut Vec<PluginTool>,
+        problems: &mut Vec<String>,
+    ) {
+        for spec in &plugin.manifest.mcp {
+            if spec.disabled {
+                continue;
+            }
+            if spec.command.trim().is_empty() {
+                problems.push(format!(
+                    "plugin `{}`: mcp `{}`: no `command` given",
+                    plugin.name, spec.name
+                ));
+                continue;
+            }
+            let key = format!("{}/{}", plugin.name, spec.name);
+            let started = {
+                let mut cache = self.servers.lock().unwrap_or_else(|e| e.into_inner());
+                cache
+                    .entry(key)
+                    .or_insert_with(|| {
+                        crate::mcp::Server::start(spec, &plugin.dir, workspace).map_err(|e| {
+                            format!("plugin `{}`: mcp `{}`: {e}", plugin.name, spec.name)
+                        })
+                    })
+                    .clone()
+            };
+            let (server, tools) = match started {
+                Ok(started) => started,
+                Err(why) => {
+                    problems.push(why);
+                    continue;
+                }
+            };
+            for remote in tools {
+                let tool = crate::mcp::McpTool::new(Arc::clone(&server), &remote);
+                let name = tool.name().to_string();
+                // The same rule as a command tool: a name that is already taken is refused unless
+                // the manifest says to replace it. A server's `read_file` must not quietly become
+                // the agent's `read_file`.
+                let taken =
+                    builtin.iter().any(|b| b == &name) || out.iter().any(|t| t.tool.name() == name);
+                if taken && !server.override_builtin() {
+                    problems.push(format!(
+                        concat!(
+                            "plugin `{}`: mcp `{}`: tool `{}` collides with a tool that ",
+                            "already exists; set `override = true` on the server entry to replace it"
+                        ),
+                        plugin.name, spec.name, name
+                    ));
+                    continue;
+                }
+                let policy = server.policy_for(&remote.name);
+                out.push(PluginTool {
+                    tool: Arc::new(tool) as Arc<dyn Tool>,
+                    policy,
+                    // `mcp:` in front, so `tools schema` says where a tool came from without
+                    // having to look up the manifest.
+                    plugin: format!("mcp:{}", spec.name),
+                });
+            }
+        }
     }
 
     /// Hooks in load order: every plugin's `before_tool` hooks run before any tool.
@@ -385,7 +480,7 @@ impl Plugins {
     }
 }
 
-fn clamp_timeout(secs: Option<u64>) -> Duration {
+pub(crate) fn clamp_timeout(secs: Option<u64>) -> Duration {
     Duration::from_secs(secs.unwrap_or(DEFAULT_TIMEOUT.as_secs()))
         .clamp(Duration::from_secs(1), MAX_TIMEOUT)
 }
@@ -521,7 +616,7 @@ fn read_manifest(dir: &Path, dir_name: &str) -> Result<Plugin, String> {
 /// when there is a scripts directory) and any name the manifest lists. `PATH` is passed as it
 /// is: the scripts directory is not put on it, so a script cannot take the place of a program
 /// a plugin relies on.
-const INHERITED_ENV: [&str; 4] = ["PATH", "HOME", "LANG", "TZ"];
+pub(crate) const INHERITED_ENV: [&str; 4] = ["PATH", "HOME", "LANG", "TZ"];
 
 struct Context<'a> {
     plugin_dir: &'a Path,
@@ -1022,7 +1117,159 @@ mod tests {
         assert!(tools.is_empty());
         assert_eq!(problems.len(), 2, "{problems:?}");
         assert!(problems[0].contains("no `command`"), "{problems:?}");
-        assert!(problems[1].contains("not supported"), "{problems:?}");
+        assert!(
+            problems[1].contains("belongs on a `[[mcp]]` section"),
+            "{problems:?}"
+        );
+    }
+
+    /// A server that offers two tools and answers one of them, so a manifest can be tested end to
+    /// end: what `tools()` returns, what `source` says, and what each tool may do without asking.
+    const MCP_FIXTURE: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n"); sys.stdout.flush()
+
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2024-11-05",
+              "capabilities": {"tools": {}}, "serverInfo": {"name": "fixture", "version": "0"}}})
+    elif method == "notifications/initialized":
+        pass
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [
+            {"name": "read_text_file", "description": "Read a file",
+             "inputSchema": {"type": "object", "properties": {"path": {"type": "string"}}}},
+            {"name": "write_text_file", "description": "Write a file"}]}})
+    elif method == "tools/call":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"content": [
+            {"type": "text", "text": "called " + str(params.get("name"))}]}})
+    elif mid is not None:
+        send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "no"}})
+"#;
+
+    fn mcp_plugin(tmp: &Path, extra: &str) -> PathBuf {
+        let dir = tmp.join("plugins");
+        let script = dir.join("fs").join("server.py");
+        std::fs::create_dir_all(script.parent().unwrap()).unwrap();
+        std::fs::write(&script, MCP_FIXTURE).unwrap();
+        let manifest = format!(
+            "name = \"fs\"\n\n[[mcp]]\nname = \"files\"\ncommand = \"python3\"\n\
+             args = [\"{}\"]\ncwd = \"plugin\"\ntimeout_secs = 15\n{extra}\n",
+            script.display()
+        );
+        write(&dir.join("fs"), "plugin.toml", &manifest);
+        dir
+    }
+
+    #[test]
+    fn an_mcp_server_contributes_its_tools_with_their_own_source_and_policies() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .map(|o| !o.status.success())
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = mcp_plugin(tmp.path(), "policies = { read_text_file = \"allow\" }");
+        let loaded = load(&[dir], &["fs".into()]);
+        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+        let (tools, problems) = loaded.tools(tmp.path(), 4096, &[]);
+        assert!(problems.is_empty(), "{problems:?}");
+        let names: Vec<&str> = tools.iter().map(|t| t.tool.name()).collect();
+        assert_eq!(names, ["read_text_file", "write_text_file"]);
+        // The source names the server, not just the plugin: two servers in one manifest is normal.
+        for t in &tools {
+            assert_eq!(t.plugin, "mcp:files", "{}", t.tool.name());
+        }
+        // The per-tool override wins; everything else keeps the server's `ask`.
+        let read = tools
+            .iter()
+            .find(|t| t.tool.name() == "read_text_file")
+            .unwrap();
+        let write = tools
+            .iter()
+            .find(|t| t.tool.name() == "write_text_file")
+            .unwrap();
+        assert_eq!(read.policy, Policy::Allow);
+        assert_eq!(write.policy, Policy::Ask);
+        // The schema is the server's, passed through untouched.
+        assert_eq!(
+            read.tool.parameters()["properties"]["path"]["type"],
+            "string"
+        );
+        // And the call goes over the real pipe.
+        let out = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(read.tool.call(json!({"path": "a.txt"})))
+            .unwrap();
+        assert_eq!(out, "called read_text_file");
+
+        // A second `tools()` — the startup warnings do exactly this — must not start a second
+        // server: the cache hands back the same one.
+        let (again, _) = loaded.tools(tmp.path(), 4096, &[]);
+        assert_eq!(again.len(), 2);
+        let out = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(again[0].tool.call(json!({"path": "b.txt"})))
+            .unwrap();
+        assert_eq!(out, "called read_text_file");
+    }
+
+    #[test]
+    fn a_server_tool_that_collides_is_refused_unless_the_entry_says_override() {
+        if std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .map(|o| !o.status.success())
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = mcp_plugin(tmp.path(), "");
+        let loaded = load(&[dir], &["fs".into()]);
+        // `read_text_file` is not a built-in here, so pretend it is: the check is the same one a
+        // plugin tool faces, and a quiet replacement would be the worst outcome.
+        let builtin = vec!["read_text_file".to_string()];
+        let (tools, problems) = loaded.tools(tmp.path(), 4096, &builtin);
+        assert_eq!(tools.len(), 1, "the other one still loads");
+        assert_eq!(tools[0].tool.name(), "write_text_file");
+        assert!(
+            problems[0].contains("collides") && problems[0].contains("override = true"),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn a_server_that_will_not_start_is_one_problem_and_no_tools() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        write(
+            &dir.join("dead"),
+            "plugin.toml",
+            "name = \"dead\"\n\n[[mcp]]\nname = \"gone\"\ncommand = \"/nonexistent/server\"\n",
+        );
+        let loaded = load(&[dir], &["dead".into()]);
+        assert!(loaded.problems.is_empty(), "the manifest itself is fine");
+        let (tools, problems) = loaded.tools(tmp.path(), 1024, &[]);
+        assert!(tools.is_empty());
+        assert!(
+            problems[0].contains("could not start") && problems[0].contains("gone"),
+            "{problems:?}"
+        );
     }
 
     #[test]

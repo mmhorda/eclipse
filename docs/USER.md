@@ -1907,6 +1907,51 @@ timeout_secs = 5
 Unknown keys are an error, not silence: a typo in a manifest is reported instead of being
 ignored.
 
+### MCP servers: `[[mcp]]`
+
+An [MCP](https://modelcontextprotocol.io) server speaks JSON-RPC over stdin/stdout and can offer
+dozens of tools, so it is declared **once per server** rather than once per tool:
+
+```toml
+name = "mcp-files"
+
+[[mcp]]
+name = "fs"                                     # `source = "plugin:mcp:fs"`
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "/srv/data"]
+cwd = "plugin"                                  # "workspace" (default) or "plugin"
+timeout_secs = 90                               # per call; default 30, capped at 600
+policy = "ask"                                  # for every tool the server offers
+policies = { list_directory = "allow" }         # per-tool, by the name the *server* uses
+prefix = ""                                     # e.g. "fs_" if the names are too generic
+env = ["GIT_DIR"]                               # names copied from the agent's environment
+override = true                                 # only to replace a built-in of the same name
+disabled = false
+```
+
+What to expect:
+
+- The server is started once, on the first call, and kept for the life of the process; it is
+  stopped when the agent exits. `eclipse run` therefore pays the server's start-up once.
+- Each tool the server lists becomes a normal tool: it appears in `eclipse tools list` and
+  `eclipse tools schema`, is offered to the model, and passes through the same policy, approval
+  prompt, hooks and `disabled` list as anything else. Its `source` is `plugin:mcp:<name>`, so a
+  dozen suddenly-imported tools never look like built-ins.
+- A tool whose name is already taken (`read_file`, `write_file` — the reference filesystem server
+  has both) is **refused** with a warning that says which name and how to replace it. Use `prefix`
+  or `override = true`.
+- A call that does not answer within `timeout_secs` is a tool error and the server is stopped; the
+  next call starts a fresh one. A server that crashes is the same story: one failed call, and the
+  next call restarts it. Stderr from the server is kept for the error message, so a server that
+  dies during the handshake tells you why instead of hanging.
+- `tools/call` results that are text come through as text; images and other content types are
+  named (`[image content from an MCP server is not shown]`) rather than silently dropped.
+- One connection, one call at a time: `[tools] concurrency` does not parallelise calls into the
+  same server, because a single stdio pipe cannot answer two questions at once.
+
+Deliberately out of scope: MCP resources, prompts, sampling, and the HTTP/SSE transport. This build
+imports *tools*; a plugin is a process, and a process is what stdio gives you.
+
 ### What a tool command receives
 
 - **stdin**: one JSON object —
@@ -1936,7 +1981,9 @@ Hooks add a process per tool call, so keep them small and fast.
 
 ### Trust
 
-A plugin is code execution with your privileges, exactly like a skill or a shell script.
+A plugin is code execution with your privileges, exactly like a skill or a shell script — and so is
+every MCP server it starts, which is why nothing is downloaded for you: `command` names a program you
+already have.
 The controls are: nothing loads unless you name it, replacing a built-in tool needs an
 explicit `override = true`, plugin tools still go through the normal `deny`/`ask`/`allow`
 policy (default `ask`), and the environment is reduced. Nothing else is sandboxed: a plugin

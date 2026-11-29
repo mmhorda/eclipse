@@ -1283,6 +1283,47 @@ already carries the shape. No WASM, no embedded scripting language, no plugin re
 signature checks — plugins are trusted local files, and the mitigation is the allowlist,
 not a sandbox.
 
+## MCP: tools from another process's protocol
+
+An MCP server is a plugin whose tools are described at runtime instead of in a manifest, so it
+reuses everything the plugin model already promises: a process, a policy per tool, the same
+registry. `mcp.rs` is the client — `initialize`, `tools/list`, `tools/call`, and nothing else.
+
+**Why one entry per server.** The manifest has `[[tool]]`, one tool per block, and `[[mcp]]`, one
+*server* per block, because a filesystem server lists fourteen tools and nobody wants fourteen
+blocks that each have to agree on one command line. `kind = "mcp"` on a `[[tool]]` is refused with a
+message pointing at `[[mcp]]`, which is what the old "not supported" message became.
+
+**The handshake happens before the connection is published.** `Server::spawn` writes `initialize`,
+waits for the answer, sends `notifications/initialized`, and only then hands the connection to the
+mutexed slot `request` uses. The first draft did the handshake *through* `request` and deadlocked
+on itself: `request` holds the state mutex and `ensure` runs inside it, and `std::sync::Mutex` is
+not reentrant. Publishing after the handshake is also better behaviour — a server that cannot say
+hello is one problem at startup, not a mystery on the first call.
+
+**Timeouts kill, because a read cannot be interrupted.** Std gives no read timeout on a pipe, so a
+reader thread parses each line and forwards it over a channel, and a call is a `recv_timeout`
+filtering on its id (notifications and stale answers share the pipe). On timeout the connection —
+and with it the child, via `Drop for Conn` — is destroyed: one stuck request would otherwise leave
+an answer nobody reads arriving in the middle of the next one. The next call starts a fresh server,
+which is the whole of "crash restarts on next call"; there is no supervisor thread.
+
+**Blocking on purpose, called from `spawn_blocking`.** Registry construction is synchronous and
+happens before any turn, so `Server::start` blocks; `Tool::call` is async and does not own an `Arc`
+it can hand to a thread, so `McpTool` holds `Arc<Server>` and moves a clone into
+`tokio::task::spawn_blocking`. One server, one call at a time: a stdio pipe cannot answer two
+questions, so `[tools] concurrency` deliberately does not apply.
+
+**One process per (plugin, server), cached in `Plugins`.** `tools()` runs twice in a CLI process —
+once to print startup warnings, once inside `Agent::from_config` — and starting the server twice
+would double its processes for nothing, so the started server and its tool list hang off an
+`Arc<Mutex<BTreeMap<..>>>` on `Plugins`, which is cloned between those calls.
+
+**Names collide like anything else.** The reference filesystem server offers `read_file` and
+`write_file`; registering those over the built-ins would silently replace the agent's own file
+tools. They are refused with a warning naming the tool and the fix (`prefix`, or `override = true`),
+which is exactly what happens to a command tool claiming `shell`.
+
 ## Profiles
 
 A profile is a named overlay plus its own state. `Config::load_with_profile(explicit,

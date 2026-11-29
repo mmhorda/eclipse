@@ -8,7 +8,7 @@ milestone below carries the design decisions already made so they are not re-lit
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
 - **Status:** 0.1.0, alpha, **public**. Core loop, CLI, dashboard, sessions, streaming,
   cancellation, approvals, plugins, profiles, provider wire profiles, scheduled prompts all work
-  and are tested. 1 017 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
+  and are tested. 1 025 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (Apache-2.0), **public since 2026-11-28**, with
   `v0.1.0` tagged and released (binaries for x86_64 Linux, both a static-ish glibc 2.34 floor and
   the packaging guard that keeps it there). The repository is the only remote copy, so a push is
@@ -59,7 +59,7 @@ surface (`975318d`). Details in `CHANGELOG.md`.
 | **M19** | Slash-command completion | **done** — one command table behind both front ends and `/help`; Tab in the REPL, a `/` menu in the TUI; `## M19 state` lists what it did not deliver | S |
 | **M20** | Deferred tools (`tool_search`/`tool_describe`/`tool_call`) | **done** — `[tools] deferred`; the three are registered only when something is deferred, and `tool_call` routes through the same funnel as a direct call | M |
 | **M21** | `execute_code` + the tool bridge | **done** — a program the agent writes can call its tools through a Unix socket; `script` gets it too | M |
-| M7 | MCP plugin kind | the cheapest way to jump capability | M |
+| **M7** | MCP plugin kind | **done** — a stdio JSON-RPC client; a server's tools land in the registry as `plugin:mcp:<name>`, one process per server. See `## M7 state` | M |
 | M8 | Hardening leftovers | known gaps, none blocking daily use | M–XL |
 | — | M5.4 leftovers (picker, dashboard search) | small, and the store already answers the queries | S |
 
@@ -91,7 +91,7 @@ the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved
 **State:** M1, M2, M3, M4, M5, M6, M9, M9b, M10, M11, M12, M13, M14, M15, M16, M18, M19, M20, M21
 and M22 are done. `.env`, precedence and redaction, `[cli]`, `[web]`, the hook surface, the context
 files, durable approvals and structured output are all in, and every one of them drives something
-real; 1 017 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed with M2, which
+real; 1 025 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed with M2, which
 is what it was waiting for.
 
 Next, in this order:
@@ -928,6 +928,32 @@ sampling, HTTP transport.
 Done when: a real MCP server (e.g. `mcp-server-filesystem`) is usable through a manifest, its
 tools appear in `eclipse tools schema` with `source = "plugin:mcp:<name>"`, and a dead server
 produces a tool error, not a hang.
+
+### M7 state — what shipped
+
+**Done.** `crates/eclipse-core/src/mcp.rs`: `initialize` → `tools/list` (following `nextCursor`) →
+`tools/call`, over newline-delimited JSON-RPC on stdio. `[[mcp]]` in a plugin manifest declares one
+server (`command`, `args`, `env`, `cwd`, `timeout_secs`, `policy`, per-tool `policies`, `prefix`,
+`override`, `disabled`); every tool it lists is registered with `source = plugin:mcp:<name>`, the
+server's `inputSchema` passed through, and the same policy/approval/hook/`disabled` funnel as any
+other tool. Verified against the reference `@modelcontextprotocol/server-filesystem`: 12 of its 14
+tools registered (`read_file` and `write_file` refused for colliding with built-ins), and a live
+`inkling-2-mini` run called `list_directory` and answered from its output.
+
+**Design notes worth keeping:** the connection is published only after the handshake (the first
+draft deadlocked re-entering the mutex it was spawned under); a timeout kills the child because a
+blocking read cannot be interrupted, and the next call starts a fresh server (that *is* the crash
+restart — no supervisor); calls are serialised per server because one stdio pipe cannot answer two
+questions; `Plugins` caches started servers so the warning path and `Agent::from_config` do not
+start two.
+
+**Not done, by design:** MCP resources, prompts, sampling and roots; the HTTP/SSE transport; tool
+`list_changed` notifications (a server that adds a tool at runtime needs a restart to be noticed);
+and no per-server `max_output_bytes` (the registry's cap applies, as for every tool).
+
+**Follow-up worth doing:** a `--no-mcp` / `[plugins] mcp_timeout` knob, and a startup line saying
+which servers started and how long they took — the first `npx` call can take seconds the readout
+does not explain.
 
 ## M8 — Hardening leftovers (carried over, unchanged)
 

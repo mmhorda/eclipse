@@ -1,0 +1,801 @@
+//! MCP: model tools from a server that speaks JSON-RPC over stdio.
+//!
+//! The plugin model is "a manifest names a process", and MCP fits it exactly: one long-lived
+//! process per `[[mcp]]` entry, spoken to in newline-delimited JSON-RPC 2.0. Three messages do
+//! all the work — `initialize`, `tools/list`, `tools/call` — and everything else in the protocol
+//! (resources, prompts, sampling, roots) is deliberately not implemented: this build adds tools,
+//! and a half-implemented capability is worse than an absent one.
+//!
+//! Three decisions worth knowing:
+//!
+//! * **One connection, serialised.** A stdio server is a single pipe: two questions on it at once
+//!   have no way to say which answer is whose beyond the id, and most servers are single-threaded
+//!   anyway. Calls take a mutex, so `[tools] concurrency` buys nothing for MCP and nothing breaks.
+//! * **The server outlives the call, not the process.** It is spawned on first use and killed when
+//!   the agent process ends (or when a call times out, which poisons the pipe). The next call after
+//!   a crash starts it again, so a server that segfaults costs one failed call, not a dead session.
+//! * **Blocking I/O, called from `spawn_blocking`.** The registry is async; the pipe is not. Reading
+//!   a line has no timeout in std, so the timeout is a `recv_timeout` on a channel fed by a reader
+//!   thread — and on timeout the child is killed, which is the only way to unblock a stuck read
+//!   without leaking a thread per hung server.
+
+use crate::config::Policy;
+use crate::tools::{Tool, ToolError};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// The MCP revision this client was written against. A server that answers with another one is
+/// used as it is: `tools/list` and `tools/call` have not changed shape, and refusing an unknown
+/// revision would break on every minor revision for no gain.
+pub const PROTOCOL: &str = "2024-11-05";
+
+/// How much of a server's stderr is kept for an error message. Enough to see a stack trace start.
+const STDERR_KEEP: usize = 4_000;
+
+/// One `[[mcp]]` entry in a plugin manifest.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Spec {
+    /// The server's name in `source = "plugin:mcp:<name>"` and in messages.
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Names copied from the agent's environment (never `KEY=VALUE`, so a manifest cannot carry a
+    /// secret and cannot overwrite `PATH` with something it ships).
+    #[serde(default)]
+    pub env: Vec<String>,
+    /// Where the server runs. Defaults to the workspace, like a plugin command.
+    #[serde(default)]
+    pub cwd: crate::plugins::Cwd,
+    /// Ceiling for one call, clamped like any plugin timeout.
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+    /// Policy for every tool this server offers; `ask` unless the manifest says otherwise.
+    #[serde(default = "default_policy")]
+    pub policy: Policy,
+    /// Per-tool overrides, by the name the *server* uses: `policies = { read_text_file = "allow" }`.
+    #[serde(default)]
+    pub policies: BTreeMap<String, Policy>,
+    /// Prefix for the registered name, for servers whose tool names are too generic to live beside
+    /// `shell` and `write_file` (`prefix = "fs_"`).
+    #[serde(default)]
+    pub prefix: String,
+    /// Replace a built-in or another plugin's tool of the same name.
+    #[serde(default, rename = "override")]
+    pub override_builtin: bool,
+    /// Do not start this server at all.
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+fn default_policy() -> Policy {
+    Policy::Ask
+}
+
+/// A tool as the server described it, before this build puts it in the registry.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RemoteTool {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default, rename = "inputSchema")]
+    pub input_schema: Option<Value>,
+}
+
+struct Conn {
+    child: Child,
+    stdin: ChildStdin,
+    /// Messages the reader thread has parsed and handed over, in arrival order.
+    rx: mpsc::Receiver<Value>,
+}
+
+impl Drop for Conn {
+    fn drop(&mut self) {
+        // Dropping a `Child` leaves it running, so a connection that ends — a timeout, a crash, the
+        // agent exiting — has to say so. This is the only place a server process dies.
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// One MCP server, shared by the tools it offers.
+pub struct Server {
+    spec: Spec,
+    plugin_dir: PathBuf,
+    workspace: PathBuf,
+    timeout: Duration,
+    next_id: AtomicI64,
+    state: Mutex<Option<Conn>>,
+    stderr: Arc<Mutex<String>>,
+}
+
+impl std::fmt::Debug for Server {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("mcp::Server")
+            .field("name", &self.spec.name)
+            .field("command", &self.spec.command)
+            .finish()
+    }
+}
+
+impl Server {
+    /// Start a server and ask it what it can do. Blocking on purpose: this runs while a registry is
+    /// being built, outside any turn, and a manifest that names a broken server should say so at
+    /// startup rather than at the first tool call.
+    pub fn start(
+        spec: &Spec,
+        plugin_dir: &Path,
+        workspace: &Path,
+    ) -> Result<(Arc<Self>, Vec<RemoteTool>), String> {
+        let timeout = crate::plugins::clamp_timeout(spec.timeout_secs);
+        let server = Arc::new(Self {
+            spec: spec.clone(),
+            plugin_dir: plugin_dir.to_path_buf(),
+            workspace: workspace.to_path_buf(),
+            timeout,
+            next_id: AtomicI64::new(1),
+            state: Mutex::new(None),
+            stderr: Arc::new(Mutex::new(String::new())),
+        });
+        let tools = server.list_tools()?;
+        Ok((server, tools))
+    }
+
+    pub fn name(&self) -> &str {
+        &self.spec.name
+    }
+
+    pub fn prefix(&self) -> &str {
+        &self.spec.prefix
+    }
+
+    pub fn override_builtin(&self) -> bool {
+        self.spec.override_builtin
+    }
+
+    /// The policy a remote tool gets: its own override, else the server's.
+    pub fn policy_for(&self, remote: &str) -> Policy {
+        self.spec
+            .policies
+            .get(remote)
+            .copied()
+            .unwrap_or(self.spec.policy)
+    }
+
+    /// `tools/list`, following `nextCursor` because a server with more than one page of tools is
+    /// not rare (a filesystem server can offer a dozen) and stopping at page one would silently
+    /// hide the rest.
+    fn list_tools(&self) -> Result<Vec<RemoteTool>, String> {
+        let mut out = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..16 {
+            let params = match &cursor {
+                Some(c) => json!({ "cursor": c }),
+                None => json!({}),
+            };
+            let result = self.request("tools/list", params)?;
+            let page: Vec<RemoteTool> =
+                serde_json::from_value(result.get("tools").cloned().unwrap_or_else(|| json!([])))
+                    .map_err(|e| {
+                    format!("`tools/list` answered with tools this build cannot read: {e}")
+                })?;
+            out.extend(page);
+            cursor = result
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .filter(|c| !c.is_empty());
+            if cursor.is_none() {
+                break;
+            }
+        }
+        Ok(out)
+    }
+
+    /// `tools/call`, from a thread that is allowed to block.
+    pub fn call_tool(&self, remote: &str, args: &Value) -> Result<String, String> {
+        let result = self.request("tools/call", json!({ "name": remote, "arguments": args }))?;
+        let text = content_text(&result);
+        if result
+            .get("isError")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            // The server said the *tool* failed. That is a tool error, not a transport error, and
+            // the model reads it as one.
+            return Err(if text.is_empty() {
+                "the tool reported a failure without a message".to_string()
+            } else {
+                text
+            });
+        }
+        Ok(text)
+    }
+
+    fn request(&self, method: &str, params: Value) -> Result<Value, String> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        self.ensure(&mut guard)?;
+        let conn = guard.as_mut().expect("ensure left a connection");
+        let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
+        if let Err(e) = writeln!(conn.stdin, "{message}").and_then(|_| conn.stdin.flush()) {
+            *guard = None; // dropping the connection kills the server
+            return Err(format!(
+                "could not send `{method}`: {e}{}",
+                self.stderr_tail()
+            ));
+        }
+        let deadline = Instant::now() + self.timeout;
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match conn.rx.recv_timeout(left) {
+                Ok(value) => {
+                    if let Some(why) = value.get("eclipse_unparsable").and_then(Value::as_str) {
+                        *guard = None;
+                        return Err(format!("the server wrote a line that is not JSON: {why}"));
+                    }
+                    // Notifications (`notifications/tools/list_changed`) and answers to messages
+                    // this build no longer waits for arrive on the same pipe; the id is the only
+                    // thing that says which is which.
+                    if value.get("id").and_then(Value::as_i64) != Some(id) {
+                        continue;
+                    }
+                    if let Some(err) = value.get("error") {
+                        let message = err
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("no message");
+                        return Err(format!("{method} failed: {message}"));
+                    }
+                    return Ok(value.get("result").cloned().unwrap_or(Value::Null));
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    // One stuck request poisons the pipe: the answer to this id may still arrive,
+                    // and every later request would read it. Kill and start over on the next call.
+                    *guard = None;
+                    return Err(format!(
+                        "the server did not answer `{method}` within {}s; it has been stopped and \
+                         will be started again on the next call",
+                        self.timeout.as_secs()
+                    ));
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    *guard = None;
+                    return Err(format!(
+                        "the server exited while `{method}` was in flight{}",
+                        self.stderr_tail()
+                    ));
+                }
+            }
+        }
+    }
+
+    /// A connection, or a new one: a server that died (crashed, was killed) is replaced here, which
+    /// is what makes "crash restarts on next call" true without any supervision thread.
+    fn ensure(&self, slot: &mut Option<Conn>) -> Result<(), String> {
+        if let Some(conn) = slot.as_mut() {
+            match conn.child.try_wait() {
+                Ok(None) => return Ok(()),
+                // Gone, one way or another: drop the corpse and start again.
+                _ => *slot = None,
+            }
+        }
+        *slot = Some(self.spawn()?);
+        Ok(())
+    }
+
+    fn spawn(&self) -> Result<Conn, String> {
+        let mut cmd = Command::new(&self.spec.command);
+        cmd.args(&self.spec.args)
+            .current_dir(self.cwd())
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for key in crate::plugins::INHERITED_ENV {
+            if let Ok(v) = std::env::var(key) {
+                cmd.env(key, v);
+            }
+        }
+        for key in &self.spec.env {
+            if let Ok(v) = std::env::var(key) {
+                cmd.env(key, v);
+            }
+        }
+        cmd.env("ECLIPSE_PLUGIN_DIR", &self.plugin_dir)
+            .env("ECLIPSE_WORKSPACE", &self.workspace);
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("could not start `{}`: {e}", self.spec.command))?;
+        let stdin = child.stdin.take().ok_or("no stdin on the server process")?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or("no stdout on the server process")?;
+        // A server's stderr is its log. Reading it on a thread keeps a chatty server from filling the
+        // pipe and blocking on its own writes, and keeps the tail for the error message when
+        // something goes wrong.
+        if let Some(mut err) = child.stderr.take() {
+            let keep = Arc::clone(&self.stderr);
+            std::thread::spawn(move || {
+                let mut buf = [0u8; 1024];
+                loop {
+                    match std::io::Read::read(&mut err, &mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let text = String::from_utf8_lossy(&buf[..n]).into_owned();
+                            let mut slot = keep.lock().unwrap_or_else(|e| e.into_inner());
+                            slot.push_str(&text);
+                            if slot.len() > STDERR_KEEP {
+                                let cut = slot.len() - STDERR_KEEP;
+                                slot.drain(..cut);
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            for line in reader.lines() {
+                let Ok(line) = line else { break };
+                if line.trim().is_empty() {
+                    continue;
+                }
+                // A server that writes a line this build cannot parse is not silent: the caller
+                // gets "not JSON" rather than a timeout three minutes later.
+                match serde_json::from_str::<Value>(&line) {
+                    Ok(value) => {
+                        if tx.send(value).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(json!({
+                            "eclipse_unparsable": format!("{e}: {}", clip(&line, 200))
+                        }));
+                    }
+                }
+            }
+        });
+        let mut conn = Conn { child, stdin, rx };
+        // The handshake happens here rather than through `request`, because `request` holds the
+        // state mutex and taking it again from inside `ensure` would deadlock (std mutexes are not
+        // reentrant). A connection is therefore only published after it has said hello.
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let init = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": PROTOCOL,
+                "capabilities": {},
+                "clientInfo": { "name": "eclipse", "version": env!("CARGO_PKG_VERSION") },
+            }
+        });
+        writeln!(conn.stdin, "{init}")
+            .and_then(|_| conn.stdin.flush())
+            .map_err(|e| format!("could not send `initialize`: {e}"))?;
+        let answer = wait_for(&mut conn, id, self.timeout, &self.stderr)?;
+        if let Some(result) = answer.get("result") {
+            if result
+                .get("protocolVersion")
+                .and_then(Value::as_str)
+                .is_none()
+            {
+                return Err("`initialize` answered without a protocolVersion".into());
+            }
+        }
+        // Required by the protocol once the client is satisfied, and servers do wait for it before
+        // answering `tools/list`.
+        let ready = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        writeln!(conn.stdin, "{ready}")
+            .and_then(|_| conn.stdin.flush())
+            .map_err(|e| format!("could not finish the handshake: {e}"))?;
+        Ok(conn)
+    }
+
+    fn cwd(&self) -> PathBuf {
+        match self.spec.cwd {
+            crate::plugins::Cwd::Plugin => self.plugin_dir.clone(),
+            crate::plugins::Cwd::Workspace => self.workspace.clone(),
+        }
+    }
+
+    fn stderr_tail(&self) -> String {
+        let slot = self.stderr.lock().unwrap_or_else(|e| e.into_inner());
+        let tail = slot.trim();
+        if tail.is_empty() {
+            String::new()
+        } else {
+            format!("; the server said: {}", clip(tail, 600))
+        }
+    }
+}
+
+/// Wait for the answer to `id` on a connection that is not yet in `state` (the handshake).
+fn wait_for(
+    conn: &mut Conn,
+    id: i64,
+    timeout: Duration,
+    stderr: &Arc<Mutex<String>>,
+) -> Result<Value, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match conn.rx.recv_timeout(left) {
+            Ok(value) => {
+                if let Some(why) = value.get("eclipse_unparsable").and_then(Value::as_str) {
+                    return Err(format!("the server wrote a line that is not JSON: {why}"));
+                }
+                if value.get("id").and_then(Value::as_i64) != Some(id) {
+                    continue;
+                }
+                if let Some(err) = value.get("error") {
+                    return Err(format!(
+                        "`initialize` was refused: {}",
+                        err.get("message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("no message")
+                    ));
+                }
+                return Ok(value);
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                let tail = stderr.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                return Err(format!(
+                    "the server did not answer `initialize` within {}s{}",
+                    timeout.as_secs(),
+                    if tail.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!("; it said: {}", clip(tail.trim(), 600))
+                    }
+                ));
+            }
+            Err(RecvTimeoutError::Disconnected) => {
+                let tail = stderr.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                return Err(format!(
+                    "the server exited during the handshake{}",
+                    if tail.trim().is_empty() {
+                        String::new()
+                    } else {
+                        format!("; it said: {}", clip(tail.trim(), 600))
+                    }
+                ));
+            }
+        }
+    }
+}
+
+/// The text a `tools/call` result carries. Anything that is not text (an image, an embedded
+/// resource) is named rather than dropped: silently losing half an answer is worse than saying the
+/// dashboard cannot show it.
+fn content_text(result: &Value) -> String {
+    let Some(items) = result.get("content").and_then(Value::as_array) else {
+        // Some servers answer with a bare string or with `structuredContent`; take what is there.
+        if let Some(text) = result.get("content").and_then(Value::as_str) {
+            return text.to_string();
+        }
+        if let Some(structured) = result.get("structuredContent") {
+            return structured.to_string();
+        }
+        return String::new();
+    };
+    let mut parts = Vec::new();
+    for item in items {
+        let kind = item
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        if kind == "text" {
+            if let Some(text) = item.get("text").and_then(Value::as_str) {
+                parts.push(text.to_string());
+            }
+        } else {
+            parts.push(format!("[{kind} content from an MCP server is not shown]"));
+        }
+    }
+    parts.join("\n")
+}
+
+fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max).collect();
+    format!("{head}…")
+}
+
+/// A tool the agent can call, implemented by a remote MCP server.
+pub struct McpTool {
+    /// The name this build registered (`prefix` + the server's name).
+    name: String,
+    /// The name the server knows.
+    remote: String,
+    description: String,
+    parameters: Value,
+    plugin: String,
+    server: Arc<Server>,
+}
+
+impl McpTool {
+    pub fn new(server: Arc<Server>, remote: &RemoteTool) -> Self {
+        let name = format!("{}{}", server.prefix(), remote.name);
+        let description = if remote.description.trim().is_empty() {
+            format!("`{}` on the `{}` MCP server", remote.name, server.name())
+        } else {
+            remote.description.clone()
+        };
+        let parameters = remote
+            .input_schema
+            .clone()
+            .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+        Self {
+            name,
+            remote: remote.name.clone(),
+            description,
+            parameters,
+            plugin: server.name().to_string(),
+            server,
+        }
+    }
+
+    /// The server's own name, for a message that has to name where a tool came from.
+    pub fn server_name(&self) -> &str {
+        &self.plugin
+    }
+}
+
+#[async_trait::async_trait]
+impl Tool for McpTool {
+    fn name(&self) -> &str {
+        &self.name
+    }
+
+    fn description(&self) -> &str {
+        &self.description
+    }
+
+    fn parameters(&self) -> Value {
+        self.parameters.clone()
+    }
+
+    fn describe_call(&self, args: &Value) -> String {
+        // The prompt has to say *which* server this is going to: `read_text_file` is a harmless name
+        // on a filesystem server and something else entirely elsewhere.
+        format!(
+            "{} (mcp: {}) {}",
+            self.remote,
+            self.plugin,
+            clip(&args.to_string(), 200)
+        )
+    }
+
+    async fn call(&self, args: Value) -> Result<String, ToolError> {
+        let server = Arc::clone(&self.server);
+        let remote = self.remote.clone();
+        // The pipe is blocking; a tool call is not allowed to park a runtime worker on it.
+        let out = tokio::task::spawn_blocking(move || server.call_tool(&remote, &args))
+            .await
+            .map_err(|e| ToolError::Failed(format!("the MCP call did not finish: {e}")))?;
+        out.map_err(ToolError::Failed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    /// A server that speaks just enough of the protocol, so the client can be tested without a
+    /// network or a real MCP implementation. `sleep` on a call hangs it, which is what a timeout is
+    /// for; two pages of tools exercise `nextCursor`.
+    const FAKE: &str = r#"#!/usr/bin/env python3
+import json, sys, time
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n"); sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2024-11-05",
+              "capabilities": {"tools": {}}, "serverInfo": {"name": "fake", "version": "0"}}})
+    elif method == "notifications/initialized":
+        pass
+    elif method == "tools/list":
+        if params.get("cursor"):
+            send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [
+                {"name": "fail_tool", "description": "Always fails"}]}})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [
+                {"name": "echo_text", "description": "Echo the text back",
+                 "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}}],
+                "nextCursor": "page-2"}})
+    elif method == "tools/call":
+        name, args = params.get("name"), params.get("arguments") or {}
+        if name == "echo_text":
+            if args.get("sleep"):
+                time.sleep(30)
+            send({"jsonrpc": "2.0", "id": mid, "result": {"content": [
+                {"type": "text", "text": "echo: " + str(args.get("text", ""))}]}})
+        elif name == "fail_tool":
+            send({"jsonrpc": "2.0", "id": mid, "result": {
+                "content": [{"type": "text", "text": "the disk is on fire"}], "isError": True}})
+        else:
+            send({"jsonrpc": "2.0", "id": mid, "result": {"content": []}})
+    elif mid is not None:
+        send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "no such method"}})
+"#;
+
+    /// A server that dies before saying anything: the failure has to arrive as an error with the
+    /// reason, not as a hang.
+    const DIES: &str = r#"#!/usr/bin/env python3
+import sys
+sys.stderr.write("could not open the database: /nope\n")
+sys.exit(3)
+"#;
+
+    fn have_python() -> bool {
+        std::process::Command::new("python3")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
+        let path = dir.join(name);
+        std::fs::write(&path, body).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    }
+
+    fn spec(script: &Path, timeout_secs: u64) -> Spec {
+        Spec {
+            name: "fake".into(),
+            command: "python3".into(),
+            args: vec![script.to_string_lossy().into_owned()],
+            env: Vec::new(),
+            cwd: crate::plugins::Cwd::Plugin,
+            timeout_secs: Some(timeout_secs),
+            policy: Policy::Ask,
+            policies: Default::default(),
+            prefix: String::new(),
+            override_builtin: false,
+            disabled: false,
+        }
+    }
+
+    #[test]
+    fn a_server_is_listed_across_pages_and_its_tools_can_be_called() {
+        if !have_python() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = script(dir.path(), "fake.py", FAKE);
+        let (server, tools) = Server::start(&spec(&path, 10), dir.path(), dir.path())
+            .expect("the fake server starts");
+        // Both pages: stopping at the first would have hidden `fail_tool` entirely.
+        let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["echo_text", "fail_tool"]);
+        let echo = tools.iter().find(|t| t.name == "echo_text").unwrap();
+        assert_eq!(echo.description, "Echo the text back");
+        assert_eq!(echo.input_schema.as_ref().unwrap()["type"], "object");
+
+        // One connection for both calls: the second answer must not be read from the first's pipe.
+        let out = server
+            .call_tool("echo_text", &json!({"text": "one"}))
+            .unwrap();
+        assert_eq!(out, "echo: one");
+        let out = server
+            .call_tool("echo_text", &json!({"text": "two"}))
+            .unwrap();
+        assert_eq!(out, "echo: two");
+
+        // A tool that reports failure is an error the model reads, with the server's own words.
+        let err = server.call_tool("fail_tool", &json!({})).unwrap_err();
+        assert_eq!(err, "the disk is on fire");
+    }
+
+    #[test]
+    fn a_hanging_server_times_out_and_the_next_call_starts_a_fresh_one() {
+        if !have_python() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = script(dir.path(), "fake.py", FAKE);
+        let (server, _tools) =
+            Server::start(&spec(&path, 1), dir.path(), dir.path()).expect("the fake server starts");
+
+        let started = std::time::Instant::now();
+        let err = server
+            .call_tool("echo_text", &json!({"text": "x", "sleep": true}))
+            .unwrap_err();
+        assert!(
+            err.contains("did not answer") && err.contains("1s"),
+            "the timeout names itself: {err}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "a hung call returns at the timeout, not when the server wakes up"
+        );
+
+        // The poisoned connection was killed, so this is a new process talking to the same server.
+        let out = server
+            .call_tool("echo_text", &json!({"text": "after"}))
+            .unwrap();
+        assert_eq!(out, "echo: after");
+    }
+
+    #[test]
+    fn a_server_that_dies_is_an_error_with_its_own_stderr() {
+        if !have_python() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = script(dir.path(), "dies.py", DIES);
+        let err = Server::start(&spec(&path, 5), dir.path(), dir.path())
+            .expect_err("a server that exits during the handshake cannot be used");
+        assert!(
+            err.contains("could not open the database"),
+            "the server's own complaint is the error, not a timeout: {err}"
+        );
+    }
+
+    #[test]
+    fn a_policy_override_can_allow_one_tool_and_leave_the_rest_asking() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = spec(Path::new("/bin/true"), 5);
+        s.policies.insert("read_text_file".into(), Policy::Allow);
+        // No server is started here: the policy is manifest data, and asking for it should not
+        // need a process.
+        let (server, _) = (
+            Arc::new(Server {
+                spec: s.clone(),
+                plugin_dir: dir.path().to_path_buf(),
+                workspace: dir.path().to_path_buf(),
+                timeout: Duration::from_secs(5),
+                next_id: AtomicI64::new(1),
+                state: Mutex::new(None),
+                stderr: Arc::new(Mutex::new(String::new())),
+            }),
+            (),
+        );
+        assert_eq!(server.policy_for("read_text_file"), Policy::Allow);
+        assert_eq!(server.policy_for("write_file"), Policy::Ask);
+    }
+
+    #[test]
+    fn a_result_that_is_not_text_says_so_instead_of_disappearing() {
+        let text = content_text(&json!({"content": [
+            {"type": "text", "text": "a"},
+            {"type": "image", "data": "…"},
+            {"type": "text", "text": "b"}
+        ]}));
+        assert_eq!(
+            text,
+            "a\n[image content from an MCP server is not shown]\nb"
+        );
+    }
+}

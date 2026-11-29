@@ -6,6 +6,19 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+- **MCP servers are a plugin kind now.** `[[mcp]]` in a plugin manifest names one stdio
+  JSON-RPC server (`command`, `args`, `env`, `cwd`, `timeout_secs`, `policy`, per-tool `policies`,
+  `prefix`, `override`, `disabled`), and every tool it lists is registered as a normal tool with
+  `source = plugin:mcp:<name>` and the server's own `inputSchema` — same policy, approval prompt,
+  hooks and `disabled` list as anything else. `crates/eclipse-core/src/mcp.rs` speaks
+  `initialize` → `tools/list` (following `nextCursor`) → `tools/call`; the process is started on
+  first use, published only after the handshake, killed on timeout or exit, and restarted by the
+  next call, so a crashed server costs one failed call instead of a dead session. Calls into one
+  server are serialised (a stdio pipe cannot answer two questions) and run on `spawn_blocking` so a
+  slow server never parks a runtime worker. A tool name that collides with a built-in is refused
+  with a warning naming the fix, and `kind = "mcp"` on a single `[[tool]]` now points at `[[mcp]]`
+  instead of saying "not supported". Verified against `@modelcontextprotocol/server-filesystem`:
+  12 of its 14 tools registered, and a live run called `list_directory` through it.
 - **A run can ask for a shape, and check it.** M15's structured output: `RunOptions.output_schema`
   sends a JSON Schema as `response_format` (`json_schema`, `strict: true`), riding in
   `RequestPatch::extra_params` so the provider trait gained nothing; `Agent::run_typed::<T>` sends a

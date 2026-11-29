@@ -1,0 +1,21 @@
+name = "mcp-files"
+version = "0.1.0"
+api = 1
+description = "The reference filesystem MCP server, confined to one directory"
+
+# One entry per server, not per tool: this server offers a dozen tools and they all arrive
+# together. `npx` downloads nothing until the first call, and the server is stopped when the
+# agent exits.
+[[mcp]]
+name = "fs"
+# Shipped off: an example must not start a network process (or fail on a directory this machine
+# does not have) just because it was copied. Point `args` at a real directory, then set this to
+# false — or delete the line, since `false` is the default.
+disabled = true
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "/srv/data"]
+cwd = "plugin"
+timeout_secs = 60
+# Reading is harmless; writing moves files, so it asks.
+policy = "ask"
+policies = { list_directory = "allow", read_text_file = "allow", list_allowed_directories = "allow" }
