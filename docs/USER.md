@@ -1678,9 +1678,17 @@ from the tools: a skill is Markdown the agent reads, not something it calls. It 
 `Block` like any other, so it scrolls away as soon as there is a conversation — on a short
 terminal a pane that stays put would eat the screen.
 
-The mark is the logo, drawn in the terminal rather than pasted into it: a black disc, a white-hot
-corona ring, an amber bloom, in truecolor half-blocks. It is the same picture as
-`assets/logo/eclipse-mark.svg`, rendered at the resolution a terminal has.
+A turn is framed. Your question sits between two rules, the answer sits under a line that names it
+(`◐ eclipse`) and is closed by a rule of its own, and tool calls sit between them as one line each —
+`✓ shell({"command": "date"})`. The glyph is the whole verdict: `✓` ran, `✗` failed, `⊘` was declined,
+`⏺` is still going. What a call printed is not in the conversation at all; it goes to
+`~/.eclipse/state/log/<session>.log`, which is where to look when you want to know what a command
+actually said.
+
+The mark is the logo, drawn in the terminal rather than pasted into it: a rim of amber dots with the
+light on one side, and the dark disc left to your terminal's own background. It is the same picture
+as `assets/logo/eclipse-mark.svg` reduced to what a terminal can say — no background is painted, so
+it sits on light and dark themes alike instead of carrying a tile of its own.
 
 It shows only what exists: a skills section appears with the skills it found, and an MCP
 server's tools are listed under the plugin they came from. A banner that lists features as if
@@ -2402,8 +2410,9 @@ Rules worth knowing:
 
 ## The interface
 
-`eclipse` with no arguments opens the full-screen interface: a scrolling transcript, a
-composer, and a readout that stays put while the answer streams in.
+`eclipse` with no arguments opens the interface: the transcript is printed into your terminal's
+own scrollback as it happens, with a composer and a readout held at the bottom of the screen. Your
+terminal scrolls it, selects it and copies it, and the right-click menu is your terminal's.
 
 ```
  ◐ eclipse 0.2.0 · inkling-2-mini · 1795859523909-402458-0 · ~/projects/x
@@ -2492,23 +2501,23 @@ into a file still produces only the answer.
 
 ### Selecting, copying and pasting
 
-A drag over the transcript selects, and the selection stays lit until you do something with it:
-nothing is copied on mouse-up. Then:
+None of it is Eclipse's job. The interface never asks the terminal for the pointer, so the terminal
+keeps its own selection, its own menu and its own clipboard, and they work in this window exactly
+as they work in every other window of it:
 
-- **right-click** — a small menu opens: Copy, Paste, Clear selection. It is the terminal's own
-  menu, moved into the program, because the mouse capture that makes the wheel work also takes
-  the terminal's menu away.
-- **shift+ctrl+c** — copy the selection. **ctrl+v** (or **shift+ctrl+v**) — paste from the
-  clipboard; the plain one is bound too, because a terminal that predates the kitty keyboard
-  protocol sends the same byte for both.
-- **shift+drag** — the terminal's own selection, for when you want the screen as plain text. The
-  terminal handles that one, so its own copy and middle-click paste apply.
-- **shift+insert** — the terminal's paste, unchanged; it never involved this program.
+- **Drag** selects with the terminal's selection — its colours, its idea of a word, its
+  double-click-to-select-a-line, and its own scrollback if you drag past the edge.
+- **Copy** is whatever the terminal binds: its right-click menu, `Ctrl+Shift+C`, `Shift+Insert`-style
+  keys, a middle-click paste. Eclipse is not in that path, so there is no note about it, no OSC 52
+  sequence that a terminal may refuse, and no `wl-copy`/`xclip`/`xsel` that has to be installed.
+- **Paste** is likewise whatever the terminal binds — `Ctrl+Shift+V`, `Ctrl+Shift+Insert`,
+  right-click → Paste. The only thing Eclipse does with it is read it: a paste arrives as one
+  bracketed block, which is why a paragraph lands in the composer as one thing rather than
+  submitting itself a line at a time. Long or multi-line pastes become a numbered chip
+  (`[Pasted #1: 4 line(s), 96 chars]`) and the model receives the text behind it.
 
-Copy goes through `wl-copy`, `xclip` or `xsel` when one of them is installed, and through the
-terminal (OSC 52) otherwise. The note under the transcript says which one ran — the terminal route
-can be refused in silence by a terminal that is configured to refuse it, and "copied" would then be
-a lie. If neither route works, the note says so and names the tools it tried.
+So the keys are the terminal's, and the answer to "how do I copy from here" is the same as the
+answer to "how do I copy from a shell": use the terminal.
 
 ### A new session is a new session
 
@@ -2536,27 +2545,13 @@ with an error blaming the server. If an endpoint really does stop talking, the e
 `the endpoint sent nothing for 120 s` — which is a different sentence from "the connection dropped
 mid-reply", and now means it.
 
-### Scrolling, and selecting with the mouse
-
-The **wheel** scrolls the transcript three lines a notch; `PageUp`/`PageDown` move fifteen;
-`^Home` is the top and `^End` the tail, following it again. Any scroll stops the view following, so
-incoming tokens cannot undo what you are reading, and the hint line tells you how to get back.
-Plain `Home`/`End` stay on the line under the cursor, where they belong.
-
-**Dragging with the mouse selects** and copies on release — through the terminal, so it works over
-ssh too. The note says how many characters were sent. A click selects nothing. Dragging past the
-top or bottom edge scrolls, so a selection can span more than a screen. Because the interface
-holds the mouse, the terminal's own menu is not available while it runs; selection and copying
-happen in the pane instead.
-
 ### Scrolling, and pasting something long
 
-The **wheel** scrolls the transcript, three lines a notch — the same step `⇧↑`/`⇧↓` take, and
-`PageUp`/`PageDown` move fifteen. Any of them stops the view following the tail, so the next token
-arriving from the model cannot undo what you are reading; scrolling back to the bottom starts it
-following again. `↑`/`↓` on their own walk the **prompt history**, not the transcript. The interface
-takes the mouse to do this, so selecting text needs **shift** held down (`⇧drag`) — that is the
-tradeoff, and the hint line says it.
+Scroll back with your **wheel**, your terminal's scroll keys, or whatever else your terminal binds —
+the transcript is in its scrollback, so it moves like any other output. `↑`/`↓` walk the **prompt
+history**; `Home`/`End` stay on the line under the cursor. The interface keeps no view of its own to
+scroll, and holds no selection: highlighting, `Ctrl+Shift+C`, `Ctrl+Shift+V`, `Ctrl+Shift+Insert` and
+the right-click menu are the terminal's.
 
 A **paste longer than 160 characters, or with a newline in it**, does not go into the line. It
 becomes a chip:

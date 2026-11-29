@@ -6,7 +6,82 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
-_Nothing yet._
+## [0.5.3] — 2026-11-30
+
+### A turn is framed, and a tool call is one line
+
+The transcript answered "what was said" and "what was run" in the same column, so the answer was
+buried under three lines of exit code and stdout per call. Now a question sits between two rules, the
+answer under a line that names it and is closed by its own rule, and a tool call is a single line —
+`✓ shell({"command": "date"})` — where the glyph is the verdict: ran, failed, or declined. What a call
+printed goes to `~/.eclipse/state/log/<session>.log`, which did not exist before and should have.
+
+An answer with no text draws no card: the tool-calling message would otherwise leave a name on an
+empty frame.
+
+### The mark is dots, not blocks
+
+The logo was drawn in half-blocks, which meant compositing it over the near-black it was designed
+against — and a tile of almost-your-background is a tile you can still see. It is braille now: a
+2x4 grid of dots in a single glyph, so there is a foreground and no background, and the terminal's
+own colour becomes the mark's dark disc. The grid is twice as fine as the old one in both
+directions, the light still runs round the rim from the upper left, and the sweep never reaches
+white or black — a rim that fades to either extreme stops being a ring on a background that matches
+it. Nothing in the mark sets a background colour any more, and a test says so.
+
+### The transcript is the terminal's own scrollback
+
+The interface no longer takes the screen. It draws a small live region at the bottom — the turn still
+being written, the composer, the readout — and *prints* everything that has finished above it, into
+the terminal's ordinary buffer. So the wheel scrolls real history instead of a viewport this program
+had to invent, the scrollback can be selected and copied like any other output, and the interface has
+no view of its own to scroll: `⇧↑`/`⇧↓`, `PageUp`/`PageDown`, `⌃Home`/`⌃End` and the `scroll` field
+behind them are gone, and `↑`/`↓` walk the prompt history again.
+
+The pane is told how much room it has. It used to be told the window's height, which is ten, so the
+splash quietly demoted itself to its letters-beside-the-facts arrangement and the mark vanished; it is
+now given the terminal's height less the window and the header — what a printed pane can actually
+occupy — and the letters sit against the mark's bottom instead of hanging off its top, where they
+crowded the curve and read as level with the facts column.
+
+The screen is cleared on entry — `ESC[2J`, home, `ESC[3J`, scrollback included — the way Hermes does
+it: without the third sequence the banner starts under whatever the last command printed and the two
+read as one document. It is also the anchor the inline viewport needs, since after a clear-home the
+cursor is at a row the program knows.
+
+Printing and drawing cannot both be true of one cell, so the transcript is append-only:
+`stable_line_count` marks where the finished lines end, the last block is held back until it stops
+changing, and a watermark in `App` stops anything being printed twice.
+
+### The pointer goes back to the terminal
+
+The full-screen interface no longer asks for the mouse, and with that goes the whole layer that
+asking for it required: the selection drawn over the pane's own lines, the right-click menu of Copy
+/ Paste / Clear selection, `shift+ctrl+c` and `ctrl+v` bound to a clipboard of this program's
+making, and `tui/clipboard.rs`, which shelled out to `wl-copy`, `xclip` or `xsel` and fell back to
+an OSC 52 write. All of it existed because mouse reporting was the only way to get the wheel, and
+mouse reporting is also what takes a terminal's selection, its own menu and its own clipboard away
+from it. What that bought in practice, on a machine with none of those three tools installed, was a
+copy that announced "copied 41 character(s) via osc 52" — a send, so unverifiable, and refused in
+silence by a great many terminals — and a paste that answered "no clipboard tool found", while the
+terminal next door had been able to do both the whole time.
+
+So drag, the menu, copy and paste are the terminal's again, and whatever it binds `Ctrl+Shift+C`,
+`Ctrl+Shift+V`, `Ctrl+Shift+Insert` or right-click → Paste to is what they do; none of them reaches
+Eclipse. The interface still reads the *result* of a paste, through bracketed paste, because that is
+the only door a terminal's own paste comes through — long or multi-line pastes still become a
+numbered chip, and the model still gets the text behind it. `tests/native_terminal.rs` now fails the
+build if the `tui/` sources name mouse reporting or a clipboard tool again.
+
+Keys are otherwise unchanged: `↑`/`↓` remain the prompt history, `⇧↑`/`⇧↓` and `PageUp`/`PageDown`
+remain the scroll keys. One honest cost: while the interface is still on the alternate screen, a
+terminal with nothing reporting to it turns a wheel notch into an arrow key, so the wheel walks the
+history rather than scrolling the transcript. Moving the interface into the normal buffer — the
+transcript as real scrollback, which is where this is going — is what returns the wheel, and that
+follows next rather than being smuggled in here.
+
+The two sections below that describe selecting and copying with the mouse — under 0.5.2 and 0.5.1 —
+are kept as what those releases did. They are not what this program does now.
 
 ## [0.5.2] — 2026-11-29
 
