@@ -141,6 +141,20 @@ pub struct Handoff {
     /// Middle messages this document stands in for.
     pub covered_messages: usize,
     pub generated_at_ms: u64,
+    /// The bounded judgement pass's answer, when one survived the validator and went into
+    /// [`Handoff::text`]. Kept beside it so the readout and the harness can say what the model
+    /// contributed and on whose authority, without parsing the document.
+    #[serde(default)]
+    pub judgement: Option<Judgement>,
+}
+
+/// One accepted judgement pass: what the model said about *why*, and which model said it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Judgement {
+    pub text: String,
+    /// The auxiliary route that answered, as this process named it.
+    pub model: String,
+    pub generated_at_ms: u64,
 }
 
 impl Handoff {
@@ -224,6 +238,11 @@ impl Memory {
             }
             if h.covered_turns == 0 || h.covered_messages < h.covered_turns {
                 return Err("inconsistent handoff counts".into());
+            }
+            if let Some(j) = &h.judgement {
+                if j.text.trim().is_empty() || j.text.trim() != j.text {
+                    return Err("empty or untrimmed judgement".into());
+                }
             }
         }
         Ok(())
@@ -741,6 +760,7 @@ impl SessionStore {
         id: &str,
         covered: crate::context::Trimmed,
         text: &str,
+        judgement: Option<Judgement>,
     ) -> Result<()> {
         validate_id(id)?;
         let mut memory = self.half_written(id);
@@ -750,6 +770,7 @@ impl SessionStore {
             covered_turns: covered.turns,
             covered_messages: covered.messages,
             generated_at_ms: now_ms(),
+            judgement,
         });
         self.save_memory(id, &memory)
     }
@@ -1947,6 +1968,7 @@ mod tests {
             covered_turns: turns,
             covered_messages: messages,
             generated_at_ms: 1_700_000_000_000,
+            judgement: None,
         }
     }
 
@@ -1985,6 +2007,7 @@ mod tests {
                     messages: 4,
                 },
                 "## Log\n[#0]",
+                None,
             )
             .unwrap();
         let after = store.memory(&id).unwrap().unwrap();
@@ -2014,6 +2037,7 @@ mod tests {
                     messages: 2,
                 },
                 "## Log\nA",
+                None,
             )
             .unwrap();
         let only = store.memory(&id).unwrap().unwrap();
@@ -2054,6 +2078,7 @@ mod tests {
                     messages: 8,
                 },
                 "## Log\nB",
+                None,
             )
             .unwrap();
         let third = store.memory(&id).unwrap().unwrap();
@@ -2092,6 +2117,7 @@ mod tests {
                     messages: 2,
                 },
                 "## Log\nC",
+                None,
             )
             .unwrap();
         assert_eq!(store.memory(&id).unwrap().unwrap().schema(), MEMORY_VERSION);

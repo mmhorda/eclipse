@@ -49,6 +49,8 @@ pub enum AgentEvent {
         summary_error: Option<String>,
         /// What happened with the session's stored memory (`<id>.memory.json`).
         memory: MemoryStatus,
+        /// What the bounded judgement pass did, when the config asked for it.
+        judgement: JudgementStatus,
     },
     /// What one provider request cost, sent once per request (so a turn with tool calls
     /// reports each request, which is what the numbers are actually about).
@@ -76,6 +78,28 @@ pub enum MemoryStatus {
     /// is unaffected); carries the reason.
     SaveFailed(String),
 }
+
+/// What the bounded judgement pass did on this request.
+///
+/// It is the only part of compaction that can spend a provider request and the only part that can
+/// put a sentence into the handoff that the transcript did not write, so what it did — and what
+/// disqualified it — is reported rather than silent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JudgementStatus {
+    /// The config did not ask for it.
+    Off,
+    /// Grounded bullets went into the handoff.
+    Used { bullets: usize },
+    /// The model answered and the validator refused the answer (a loop, an ungrounded name, or
+    /// nothing usable); carries the reason.
+    Rejected(String),
+    /// The call itself did not produce an answer (timeout, provider error).
+    Failed(String),
+}
+
+/// How much of the dropped turns the judgement pass reads: a digest of about this many
+/// characters, never the transcript.
+pub const JUDGEMENT_DIGEST_CHARS: usize = 7_000;
 
 /// The one summarisation attempt a run may make.
 enum Summary {
@@ -181,6 +205,14 @@ pub struct Agent {
     max_iterations: usize,
     context_budget_tokens: usize,
     context_summarize: bool,
+    /// Ask one model one bounded question about *why* the dropped turns went the way they did,
+    /// and keep the answer only if it survives [`crate::compact::clean_judgement`].
+    judge: bool,
+    /// How long that one call may take. Its *length* is bounded by the validator
+    /// ([`crate::compact::JUDGEMENT_MAX_BULLETS`] bullets of
+    /// [`crate::compact::JUDGEMENT_BULLET_CHARS`] characters), not by a token knob: the provider
+    /// trait has no per-call cap, and a fake one in the config would be a lie.
+    judge_timeout: std::time::Duration,
     /// Turns kept verbatim at the tail when a request no longer fits; the first turn is kept
     /// whole as well when what is left can pay for it.
     protect_last_n: usize,
@@ -478,6 +510,8 @@ impl Agent {
             handoff_chars: 6_000,
             advertised_window: std::sync::atomic::AtomicUsize::new(0),
             context_summarize: false,
+            judge: false,
+            judge_timeout: std::time::Duration::from_secs(20),
             lock_wait: crate::session::LOCK_WAIT,
             plugins: Plugins::default(),
             hooks: Arc::new(crate::hooks::LoopHooks::default()),
@@ -605,6 +639,8 @@ impl Agent {
         let policy = crate::config::ContextPolicyConfig {
             compact_at: self.compact_at,
             protect_last_n: self.protect_last_n,
+            judge: self.judge,
+            judge_timeout_secs: self.judge_timeout.as_secs(),
             window_tokens: self.window_tokens,
             handoff_chars: self.handoff_chars,
         };
@@ -706,6 +742,15 @@ impl Agent {
     /// [`from_config`](Self::from_config) takes it from `provider.context_summarize`.
     pub fn with_context_summary(mut self, on: bool) -> Self {
         self.context_summarize = on;
+        self
+    }
+
+    /// Ask one small model one bounded question about the dropped turns, and let its answer into
+    /// the handoff when it survives the validator. Off by default: it is the only part of
+    /// compaction that spends a provider request, so it is opt-in the same way the summary is.
+    pub fn with_judgement(mut self, on: bool, timeout: std::time::Duration) -> Self {
+        self.judge = on;
+        self.judge_timeout = timeout;
         self
     }
 
@@ -1173,6 +1218,10 @@ impl Agent {
         .with_tool_concurrency(cfg.tools.concurrency)
         .with_context_budget(selected.context_budget_tokens)
         .with_context_summary(selected.context_summarize)
+        .with_judgement(
+            cfg.context.judge,
+            std::time::Duration::from_secs(cfg.context.judge_timeout_secs.max(1)),
+        )
         .with_context_policy(
             cfg.context.compact_at,
             cfg.context.protect_last_n,
@@ -1233,6 +1282,60 @@ impl Agent {
 
     /// Compile the dropped middle into the note that replaces it.
     ///
+    /// The one question the judgement pass asks. Bounded on purpose: the answer may carry
+    /// *reasons*, not facts — the digest already carries those, and the validator throws away
+    /// anything that names something the digest does not contain.
+    const JUDGEMENT_PROMPT: &'static str = "\
+You are compacting a long conversation for another agent. Below is a deterministic digest of the \
+turns being dropped from its context: the user's own asks and the assistant lines that already \
+carried decision language.
+
+Write at most 8 bullets, each on its own line starting with `- `, saying WHY the work went the way \
+it did: the reasoning that settled something, the constraint that decided it, the option that was \
+ruled out and why. Not which files were touched and not which commands ran; the digest already \
+carries those.
+
+Rules, and an answer that breaks them is thrown away whole:
+- every path, port, dotted name, version, hex id or ENV_NAME you write must appear in the digest;
+- no preamble, no headings, no description of your own task;
+- if the digest does not support a reason, do not write it.
+";
+
+    /// Ask one model one bounded question about the dropped turns, and keep only what survives
+    /// [`crate::compact::clean_judgement`].
+    ///
+    /// The digest is redacted before it leaves (`redact::redact`), so turning the pass on cannot
+    /// leak a key that happened to sit in a tool result. A timeout, a provider error, an empty
+    /// answer or a rejected answer are all `Err` with the reason: the deterministic handoff ships
+    /// either way and says nothing about the failure, which is reported on the event instead.
+    async fn judge(&self, dropped: &[Message]) -> std::result::Result<String, String> {
+        let raw = crate::compact::compile_digest(
+            dropped,
+            &crate::compact::Limits::default(),
+            JUDGEMENT_DIGEST_CHARS,
+        );
+        let digest = crate::redact::redact(&raw, &[]).text;
+        if digest.trim().is_empty() {
+            return Err("nothing in the dropped turns to judge".to_string());
+        }
+        let request = [
+            Message::system(Self::JUDGEMENT_PROMPT),
+            Message::user(format!("DIGEST:\n{digest}")),
+        ];
+        let reply =
+            match tokio::time::timeout(self.judge_timeout, self.aux.chat(&request, &[])).await {
+                Err(_) => {
+                    return Err(format!(
+                        "the judgement call did not answer within {}s",
+                        self.judge_timeout.as_secs()
+                    ))
+                }
+                Ok(Err(e)) => return Err(format!("the judgement call failed: {e}")),
+                Ok(Ok(reply)) => reply,
+            };
+        crate::compact::clean_judgement(reply.content.as_deref().unwrap_or_default(), &digest)
+    }
+
     /// Deterministic and local: the same dropped turns produce the same bytes, so this can run
     /// on every request without costing a token or a round trip. `handoff_chars` bounds it, and
     /// the trim note stays underneath so the count of turns left out is still stated in the same
@@ -1242,33 +1345,74 @@ impl Agent {
     /// fresh one is stored on the way out. Failing to store it is not worth a warning or an
     /// event: it is a cache of a computation that costs milliseconds, and the note ships either
     /// way.
-    fn compiled_note(
+    ///
+    /// The judgement pass is the only part of this that can reach a provider, it is opt-in, and
+    /// its answer goes in as a section the compute half owns — the compiled body is written the
+    /// same way with or without it.
+    async fn compiled_note(
         &self,
         session_id: Option<&str>,
         history: &[Message],
         dropped: std::ops::Range<usize>,
         trimmed: crate::context::Trimmed,
-    ) -> String {
+    ) -> (String, JudgementStatus) {
         let stored = session_id
             .and_then(|id| self.store.readable_memory(id))
             .and_then(|m| m.usable_handoff().cloned())
             .filter(|h| h.covers(trimmed.turns, trimmed.messages));
         if let Some(h) = stored {
-            return format!("{}\n\n{}", h.text, crate::context::compiled_tail(trimmed));
+            let status = match &h.judgement {
+                Some(j) => JudgementStatus::Used {
+                    bullets: j.text.lines().count(),
+                },
+                None => JudgementStatus::Off,
+            };
+            return (
+                format!("{}\n\n{}", h.text, crate::context::compiled_tail(trimmed)),
+                status,
+            );
         }
         let turns = &history[dropped];
+        let (status, judgement) = if self.judge {
+            match self.judge(turns).await {
+                Ok(text) => (
+                    JudgementStatus::Used {
+                        bullets: text.lines().count(),
+                    },
+                    Some(text),
+                ),
+                Err(why) => {
+                    let status = match why.starts_with("the judgement call") {
+                        true => JudgementStatus::Failed(why),
+                        false => JudgementStatus::Rejected(why),
+                    };
+                    (status, None)
+                }
+            }
+        } else {
+            (JudgementStatus::Off, None)
+        };
         let options = crate::compact::Options {
             verbatim_users: None,
+            judgement: judgement.as_deref(),
             ..crate::compact::Options::new(session_id.unwrap_or_default(), self.handoff_budget())
         };
         let handoff = crate::compact::compile(turns, &options);
         if handoff.trim().is_empty() {
-            return crate::context::trim_note(trimmed);
+            return (crate::context::trim_note(trimmed), status);
         }
         if let Some(id) = session_id {
-            let _ = self.store.save_handoff(id, trimmed, &handoff);
+            let kept = judgement.map(|text| crate::session::Judgement {
+                text,
+                model: self.aux_name.clone().unwrap_or_else(|| "aux".to_string()),
+                generated_at_ms: crate::session::now_ms(),
+            });
+            let _ = self.store.save_handoff(id, trimmed, &handoff, kept);
         }
-        format!("{handoff}\n\n{}", crate::context::compiled_tail(trimmed))
+        (
+            format!("{handoff}\n\n{}", crate::context::compiled_tail(trimmed)),
+            status,
+        )
     }
 
     /// Ask the auxiliary provider (without tools, not streamed) to summarise the dropped turns.
@@ -1523,6 +1667,7 @@ impl Agent {
             let mut summarized = false;
             let mut summary_error = None;
             let mut memory_status = MemoryStatus::NotUsed;
+            let mut judgement = JudgementStatus::Off;
             if windows.drops_anything() {
                 if self.context_summarize && matches!(summary, Summary::Untried) {
                     summary =
@@ -1587,10 +1732,18 @@ impl Agent {
                     // handoff is deterministic and needs no provider, so it ships either way.
                     Summary::Failed(reason) => {
                         summary_error = Some(reason.clone());
-                        self.compiled_note(Some(session_id), &history, windows.dropped(), trimmed)
+                        let (n, j) = self
+                            .compiled_note(Some(session_id), &history, windows.dropped(), trimmed)
+                            .await;
+                        judgement = j;
+                        n
                     }
                     Summary::Untried => {
-                        self.compiled_note(Some(session_id), &history, windows.dropped(), trimmed)
+                        let (n, j) = self
+                            .compiled_note(Some(session_id), &history, windows.dropped(), trimmed)
+                            .await;
+                        judgement = j;
+                        n
                     }
                 });
             }
@@ -1603,6 +1756,7 @@ impl Agent {
                     summarized,
                     summary_error,
                     memory: memory_status,
+                    judgement,
                 });
             }
             last_trimmed = trimmed;
@@ -3459,6 +3613,7 @@ mod tests {
                 covered_turns: 1,
                 covered_messages: 2,
                 generated_at_ms: 7,
+                judgement: None,
             }),
             covered_turns: 0,
             covered_messages: 0,
@@ -4432,5 +4587,212 @@ mod tests {
         let agent = Agent::from_config_with_env(&cfg, &env_fn).expect("agent should build");
         assert_eq!(agent.max_iterations(), 7);
         assert_eq!(agent.tool_concurrency(), 3);
+    }
+    // ---- 22c: the bounded judgement pass ------------------------------------------------
+    //
+    // One call, one bounded question, one validator. What these prove is the shape of the
+    // trade: the pass may add *reasons*, it may not add facts, and when it fails the
+    // deterministic handoff is exactly what it would have been.
+
+    fn judgements(events: &[AgentEvent]) -> Vec<JudgementStatus> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::ContextTrimmed { judgement, .. } => Some(judgement.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The same session `run_growing` builds, with the judgement pass wired to `aux`.
+    async fn run_growing_judged(
+        p: Arc<Split>,
+        dir: &std::path::Path,
+        aux: Arc<dyn ChatProvider>,
+    ) -> (Agent, Vec<AgentEvent>) {
+        std::fs::create_dir_all(dir.join("ws")).unwrap();
+        std::fs::write(dir.join("ws/n.txt"), "z".repeat(120)).unwrap();
+        let a = agent_with(p, dir, 5)
+            .with_context_summary(false)
+            .with_judgement(true, std::time::Duration::from_secs(10))
+            .with_aux_provider(aux);
+        let specs = serde_json::to_string(&a.tools.specs()).unwrap();
+        let budget = crate::context::estimate_text_tokens(&specs) + 8 + 5 + 2 * 109 + 20;
+        let a = a.with_context_budget(budget);
+        for i in 0..3 {
+            a.store()
+                .append("s", &Message::user(format!("old{i} {}", "y".repeat(400))))
+                .unwrap();
+            a.store().append("s", &Message::assistant("ok")).unwrap();
+        }
+        let events = Mutex::new(Vec::new());
+        a.run(Some("s"), "go", &DenyAll, &|e| {
+            events.lock().unwrap().push(e)
+        })
+        .await
+        .unwrap();
+        let events = events.into_inner().unwrap();
+        (a, events)
+    }
+
+    #[tokio::test]
+    async fn the_judgement_pass_lands_grounded_bullets_in_the_handoff_and_is_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Split::new(
+            vec![
+                tool_call("c1", "read_file", r#"{"path":"n.txt"}"#),
+                Message::assistant("done"),
+            ],
+            vec![],
+        );
+        let aux = Arc::new(Recorder {
+            reply: Message::assistant(
+                "- the work continued because the earlier turns were already settled",
+            ),
+            seen: Mutex::default(),
+        });
+        let (a, events) = run_growing_judged(p.clone(), dir.path(), aux.clone()).await;
+
+        // One call per distinct dropped range: 1 turn, then 2.
+        let asked = aux.seen.lock().unwrap();
+        assert_eq!(
+            asked.len(),
+            2,
+            "one bounded call per range, not per request"
+        );
+        let digest_asked = asked[0][1].content.clone().unwrap_or_default();
+        assert!(digest_asked.starts_with("DIGEST:"), "{digest_asked}");
+        assert!(
+            digest_asked.contains("old1"),
+            "the pass reads a digest of the dropped turn, not the transcript: {digest_asked}"
+        );
+        assert!(
+            !digest_asked.contains("ok"),
+            "an assistant 'ok' carries no decision language, so it is not in the digest"
+        );
+        assert!(
+            digest_asked.chars().count() <= JUDGEMENT_DIGEST_CHARS + 40,
+            "the digest is capped at {JUDGEMENT_DIGEST_CHARS} chars: {}",
+            digest_asked.chars().count()
+        );
+        drop(asked);
+
+        let main = p.main_seen.lock().unwrap();
+        let first = system_text(&main[0]).to_string();
+        drop(main);
+        assert!(
+            first.contains(crate::compact::JUDGEMENT_HEADING),
+            "the grounded answer is a section of the handoff: {first}"
+        );
+        assert!(
+            first.contains("earlier turns were already settled"),
+            "{first}"
+        );
+
+        let stored = a.store().memory("s").unwrap().unwrap();
+        let j = stored
+            .handoff
+            .and_then(|h| h.judgement)
+            .expect("the accepted judgement is stored beside the document");
+        assert!(j.text.starts_with("- "), "{}", j.text);
+        assert_eq!(
+            judgements(&events),
+            [
+                JudgementStatus::Used { bullets: 1 },
+                JudgementStatus::Used { bullets: 1 }
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_judgement_that_names_something_unknown_is_thrown_away_and_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Split::new(
+            vec![
+                tool_call("c1", "read_file", r#"{"path":"n.txt"}"#),
+                Message::assistant("done"),
+            ],
+            vec![],
+        );
+        let aux = Arc::new(Recorder {
+            reply: Message::assistant("- `/etc/kubernetes/admin.conf` was rewritten to settle it"),
+            seen: Mutex::default(),
+        });
+        let (a, events) = run_growing_judged(p.clone(), dir.path(), aux.clone()).await;
+        assert_eq!(aux.seen.lock().unwrap().len(), 2, "the call still happens");
+
+        let main = p.main_seen.lock().unwrap();
+        let first = system_text(&main[0]).to_string();
+        drop(main);
+        assert!(
+            !first.contains(crate::compact::JUDGEMENT_HEADING),
+            "an ungrounded answer never reaches the handoff: {first}"
+        );
+        assert!(!first.contains("kubernetes"), "{first}");
+        assert!(
+            first.contains("[compiled "),
+            "the deterministic body ships alone: {first}"
+        );
+        match &judgements(&events)[0] {
+            JudgementStatus::Rejected(why) => assert!(why.contains("does not contain"), "{why}"),
+            other => panic!("expected a rejection, got {other:?}"),
+        }
+        assert!(
+            a.store()
+                .memory("s")
+                .unwrap()
+                .unwrap()
+                .handoff
+                .unwrap()
+                .judgement
+                .is_none(),
+            "a rejected answer is not stored as if it had been used"
+        );
+    }
+
+    #[tokio::test]
+    async fn with_the_pass_off_no_aux_request_is_made_at_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Split::new(
+            vec![
+                tool_call("c1", "read_file", r#"{"path":"n.txt"}"#),
+                Message::assistant("done"),
+            ],
+            vec![],
+        );
+        let aux = Arc::new(Recorder {
+            reply: Message::assistant("- should never be asked"),
+            seen: Mutex::default(),
+        });
+        let a = agent_with(p.clone(), dir.path(), 5)
+            .with_aux_provider(aux.clone())
+            .with_context_summary(false);
+        let specs = serde_json::to_string(&a.tools.specs()).unwrap();
+        let budget = crate::context::estimate_text_tokens(&specs) + 8 + 5 + 2 * 109 + 20;
+        let a = a.with_context_budget(budget);
+        for i in 0..3 {
+            a.store()
+                .append("s", &Message::user(format!("old{i} {}", "y".repeat(400))))
+                .unwrap();
+            a.store().append("s", &Message::assistant("ok")).unwrap();
+        }
+        let events = Mutex::new(Vec::new());
+        a.run(Some("s"), "go", &DenyAll, &|e| {
+            events.lock().unwrap().push(e)
+        })
+        .await
+        .unwrap();
+        assert!(
+            aux.seen.lock().unwrap().is_empty(),
+            "off means no request, not a request whose answer is ignored"
+        );
+        let events = events.into_inner().unwrap();
+        assert!(
+            judgements(&events)
+                .iter()
+                .all(|j| *j == JudgementStatus::Off),
+            "{:?}",
+            judgements(&events)
+        );
     }
 }

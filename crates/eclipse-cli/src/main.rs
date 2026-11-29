@@ -1763,6 +1763,19 @@ async fn real_main() -> Result<()> {
                     },
                     cfg.context.protect_last_n.max(1)
                 );
+                println!(
+                    "# judgement: {}",
+                    match cfg.context.judge {
+                        false => "off: the compiled handoff is the whole note, no provider request"
+                            .to_string(),
+                        true => format!(
+                            "on: one bounded call per dropped range to `{}`, {}s timeout, \
+                             accepted only if every name in it appears in the digest",
+                            cfg.provider.aux.as_deref().unwrap_or("the primary route"),
+                            cfg.context.judge_timeout_secs
+                        ),
+                    }
+                );
                 // With a session named (`-s <id>`), what the next request would keep.
                 if let Some(id) = cli.session.as_deref() {
                     match windows_for(&cfg, &ctx, id, budget) {

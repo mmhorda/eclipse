@@ -750,12 +750,21 @@ async fn chat(
                 summarized,
                 summary_error,
                 memory,
+                judgement,
             }) => {
                 let (memory, memory_error) = match memory {
                     eclipse_core::MemoryStatus::NotUsed => ("not_used", None),
                     eclipse_core::MemoryStatus::Reused => ("reused", None),
                     eclipse_core::MemoryStatus::Saved => ("saved", None),
                     eclipse_core::MemoryStatus::SaveFailed(e) => ("save_failed", Some(e)),
+                };
+                // The judgement pass is the one part of a trim that a model wrote, so the
+                // dashboard says whether it ran, how much of it survived, and why not.
+                let (judgement, judgement_bullets, judgement_error) = match judgement {
+                    eclipse_core::JudgementStatus::Off => ("off", 0, None),
+                    eclipse_core::JudgementStatus::Used { bullets } => ("used", bullets, None),
+                    eclipse_core::JudgementStatus::Rejected(e) => ("rejected", 0, Some(e)),
+                    eclipse_core::JudgementStatus::Failed(e) => ("failed", 0, Some(e)),
                 };
                 sse(
                     "context_trimmed",
@@ -766,6 +775,9 @@ async fn chat(
                         "summary_error": summary_error,
                         "memory": memory,
                         "memory_error": memory_error,
+                        "judgement": judgement,
+                        "judgement_bullets": judgement_bullets,
+                        "judgement_error": judgement_error,
                     }),
                 )
             }

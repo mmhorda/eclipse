@@ -826,6 +826,12 @@ pub struct ContextPolicyConfig {
     pub compact_at: f64,
     /// Turns kept verbatim at the tail. `0` is read as `1`: the newest turn is never dropped.
     pub protect_last_n: usize,
+    /// Ask one model one bounded question about *why* the dropped turns went the way they did,
+    /// and take its answer only if every name in it appears in the digest it was written from.
+    /// Off by default: it is the one part of compaction that spends a provider request.
+    pub judge: bool,
+    /// How long that one call may take before the deterministic handoff ships without it.
+    pub judge_timeout_secs: u64,
     /// The window to assume when the endpoint advertises none (`/props`, `/v1/models`). `0`
     /// means assume nothing: a request is never shortened on a guessed window.
     pub window_tokens: usize,
@@ -839,6 +845,8 @@ impl Default for ContextPolicyConfig {
         Self {
             compact_at: 0.85,
             protect_last_n: crate::context::DEFAULT_PROTECT_LAST_N,
+            judge: false,
+            judge_timeout_secs: 20,
             window_tokens: 0,
             handoff_chars: 6_000,
         }
@@ -1628,6 +1636,14 @@ deferred = []
 # compact_at = 0.85
 # Turns kept verbatim at the tail. 0 is read as 1: the newest turn is never dropped.
 # protect_last_n = 20
+# Ask one model ONE bounded question about the dropped turns — why the work went the way it did —
+# and add its answer as a section of the handoff. Off by default: it is the only part of
+# compaction that spends a provider request. Every path, port, number and dotted name in an
+# accepted bullet has to appear in the digest the model read, so it can explain a decision but
+# not invent one.
+# judge = false
+# How long that call may take before the deterministic handoff ships without it.
+# judge_timeout_secs = 20
 # The window to assume when the endpoint advertises none. 0 = assume nothing, so nothing is
 # dropped on a guessed window — set this for a server that will not say (e.g. 131072).
 # window_tokens = 0

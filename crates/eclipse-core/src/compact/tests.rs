@@ -485,3 +485,102 @@ fn the_three_windows_stay_ordered_oldest_first() {
     let last = log.find("[#12]").expect("the last row is in the log");
     assert!(first < last, "the log is not oldest-first: {log}");
 }
+
+// ---------------------------------------------------------------------------------------
+// The judgement pass's validator: the model may add *reasons*, never facts.
+// ---------------------------------------------------------------------------------------
+
+const DIGEST: &str = "\
+USER: read /etc/eclipse/config.toml and check the port
+ASSISTANT: the server was listening on 18045, so the port in the config was wrong.
+USER: bump it to 18046
+ASSISTANT: chose 18046 because llama-swap was already holding 18045.";
+
+#[test]
+fn grounded_bullets_survive_and_the_frame_around_them_does_not() {
+    let answer = "\
+## Decisions
+Here are the bullets:
+- The port was changed to 18046 because llm-swap already held 18045.
+* `/etc/eclipse/config.toml` was the only file that named the port.\n
+• A second model would have meant a second download, so it was ruled out.";
+    let kept = clean_judgement(answer, DIGEST).expect("two bullets are grounded");
+    let lines: Vec<&str> = kept.lines().collect();
+    assert_eq!(lines.len(), 3, "{kept}");
+    assert!(
+        lines[0].starts_with("- The port was changed to 18046"),
+        "{kept}"
+    );
+    assert!(!kept.contains("## "), "a heading never survives: {kept}");
+    assert!(!kept.contains("Here are the bullets"), "{kept}");
+}
+
+#[test]
+fn a_bullet_that_names_something_the_digest_does_not_contain_is_dropped() {
+    let answer = "\
+- The port moved to 18046 because the old one was taken.
+- `/etc/nginx/nginx.conf` was rewritten to match.";
+    let kept = clean_judgement(answer, DIGEST).expect("one of two survives");
+    assert_eq!(kept.lines().count(), 1, "{kept}");
+    assert!(kept.contains("18046"), "{kept}");
+    assert!(
+        !kept.contains("nginx"),
+        "a path nobody in the digest wrote never reaches the handoff: {kept}"
+    );
+}
+
+#[test]
+fn an_answer_with_nothing_grounded_is_rejected_with_the_reason() {
+    let answer = "- `~/src/api/server.go` was refactored instead.\n- port 9999 was picked.";
+    let why = clean_judgement(answer, DIGEST).unwrap_err();
+    assert!(why.contains("2 bullet(s)"), "{why}");
+    let why = clean_judgement("", DIGEST).unwrap_err();
+    assert!(why.contains("no usable bullets"), "{why}");
+    let why = clean_judgement("I have nothing to add.", DIGEST).unwrap_err();
+    assert!(why.contains("no usable bullets"), "{why}");
+}
+
+#[test]
+fn a_loop_is_collapsed_or_refused_rather_than_shipped() {
+    let repeated = "- The port moved because the old one was taken.\n\
+                    - The port moved because the old one was taken.\n\
+                    - The port moved because the old one was taken.";
+    let kept = clean_judgement(repeated, DIGEST).expect("one copy is a reason");
+    assert_eq!(kept.lines().count(), 1, "{kept}");
+
+    // Not an exact repeat, but the same handful of words over and over: the ratio guard.
+    let droning = (0..8)
+        .map(|i| format!("- the port moved because the port was {i}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let why = clean_judgement(&droning, DIGEST).unwrap_err();
+    assert!(why.contains("repetition loop"), "{why}");
+}
+
+#[test]
+fn a_judgement_is_bounded_in_length_and_count() {
+    // Long, but varied: the cap is about length, not about the loop guard.
+    let long = format!(
+        "- {}",
+        (0..40).map(|i| format!("reason{i} ")).collect::<String>()
+    );
+    let kept = clean_judgement(&long, "the port mattered").unwrap();
+    assert!(
+        kept.chars().count() <= JUDGEMENT_BULLET_CHARS + 3,
+        "one bullet is capped: {} chars",
+        kept.chars().count()
+    );
+    let many = (0..20)
+        .map(|i| format!("- reason number {i} about the port"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let kept = clean_judgement(&many, "the port").unwrap();
+    assert_eq!(kept.lines().count(), JUDGEMENT_MAX_BULLETS, "{kept}");
+}
+
+#[test]
+fn the_model_half_is_hygienic_too() {
+    let answer = "\x1b[31m<think>planning</think> - the port moved because 18045 was taken\x1b[0m";
+    let kept = clean_judgement(answer, DIGEST).expect("the bullet survives the markup");
+    assert_eq!(kept, "- the port moved because 18045 was taken");
+}

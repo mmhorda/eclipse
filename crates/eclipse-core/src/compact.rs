@@ -2309,6 +2309,130 @@ pub fn compile_digest(messages: &[Message], limits: &Limits, max_chars: usize) -
     elide(&parts.join("\n"), max_chars)
 }
 
+/// Longest a single judgement bullet may be, and how many may reach the handoff.
+pub const JUDGEMENT_BULLET_CHARS: usize = 300;
+pub const JUDGEMENT_MAX_BULLETS: usize = 8;
+
+/// The identifiers a judgement bullet is allowed to name, and a check that it does.
+///
+/// The model's half of compaction is the one place a sentence can claim something the transcript
+/// does not say, so the check is mechanical: every path, port, dotted name, version, hex id or
+/// SCREAMING_ENV name in a bullet must occur in the digest the answer was written from.
+fn named_identifiers(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in
+        line.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '(' | ')' | '"' | '\''))
+    {
+        let token =
+            raw.trim_matches(|c: char| matches!(c, '.' | ':' | '`' | '*' | '!' | '?' | '…'));
+        if token.len() < 3 {
+            continue;
+        }
+        let looks_like = (token.len() >= 3 && token.chars().all(|c| c.is_ascii_digit()))
+            || token.contains('/')
+            || token.contains('=')
+            || token.contains('@')
+            || token.starts_with("0x")
+            || (token.contains('.')
+                && token
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+                && token.chars().any(|c| c.is_ascii_digit()))
+            || (token.contains(':')
+                && token
+                    .rsplit(':')
+                    .next()
+                    .is_some_and(|p| p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty()))
+            || (token
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+                && token.contains('_'));
+        if looks_like {
+            out.push(token.to_string());
+        }
+    }
+    out
+}
+
+/// What survives of a model-written judgement, and why not the rest.
+///
+/// The rules are the ones a paraphrase cannot argue with: bullets only, short, no repetition
+/// loop, and everything it names must exist in the digest it was written from. A bullet that
+/// fails is dropped and counted; if none survive, the whole answer is rejected with the reason
+/// and the deterministic handoff ships alone. That is the whole point of the pass being bounded:
+/// a rejected answer costs one call and nothing else.
+pub fn clean_judgement(answer: &str, digest: &str) -> Result<String, String> {
+    let text = strip_think(answer);
+    let text = strip_ansi(&text);
+    let text = replace_markers(&text);
+    let mut kept: Vec<String> = Vec::new();
+    let mut dropped_unsupported = 0usize;
+    let mut seen: HashSet<String> = HashSet::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        // A heading, a preamble ("Here are the bullets:") or any other frame is not a reason.
+        if line.starts_with('#')
+            || (!line.starts_with('-') && !line.starts_with('*') && !line.starts_with('•'))
+        {
+            continue;
+        }
+        let body = line.trim_start_matches(['-', '*', '•']).trim();
+        if body.is_empty() {
+            continue;
+        }
+        let body = elide(body, JUDGEMENT_BULLET_CHARS);
+        // A loop: the same sentence again is not a second reason.
+        if !seen.insert(body.to_lowercase()) {
+            continue;
+        }
+        let ungrounded = named_identifiers(&body)
+            .into_iter()
+            .any(|id| !digest.to_lowercase().contains(&id.to_lowercase()));
+        if ungrounded {
+            dropped_unsupported += 1;
+            continue;
+        }
+        kept.push(body);
+    }
+    if kept.is_empty() {
+        return Err(if dropped_unsupported > 0 {
+            format!("{dropped_unsupported} bullet(s) named something the digest does not contain")
+        } else {
+            "the answer had no usable bullets".to_string()
+        });
+    }
+    // A repetition loop that is not an exact repeat still reads like one. Word *diversity* is the
+    // wrong test — a list of short bullets legitimately repeats "the port" — and so is a shingle
+    // count across the joined text, which mistakes the seam between two bullets for a loop. The
+    // test is per bullet: the same five words coming round three times.
+    let mut shingles: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    let mut worst = 0usize;
+    for line in &kept {
+        let words: Vec<String> = line
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .map(|w| w.to_lowercase())
+            .collect();
+        for window in words.windows(5) {
+            let n = shingles.entry(window.join(" ")).or_default();
+            *n += 1;
+            worst = worst.max(*n);
+        }
+    }
+    if worst >= 3 {
+        return Err("the answer reads as a repetition loop".to_string());
+    }
+    let bullets: Vec<String> = kept
+        .into_iter()
+        .take(JUDGEMENT_MAX_BULLETS)
+        .map(|b| format!("- {b}"))
+        .collect();
+    Ok(bullets.join("\n"))
+}
+
 /// Every `[#N]` ref in a handoff.
 pub fn iter_refs(text: &str) -> Vec<u64> {
     let mut out = Vec::new();

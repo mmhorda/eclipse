@@ -1782,11 +1782,52 @@ on range and on compiler version) and one end-to-end (a handoff seeded for the 1
 verbatim on the first request, the 2-turn drop after it is recompiled, and the wider document is
 what the store then holds).
 
-**Decisions this needs from Max before 22c:** whether `context_summarize` is retired or kept a
-release as the A/B reference (recommend: keep, default off), and whether the defaults are the
-plugin's (`compact_at 0.85`, `protect_last_n 20`, handoff budget `0.06 × window` clamped
-1 500–8 000 tokens) or a more conservative 0.75 until the harness has numbers on Eclipse's own
-sessions.
+**22c landed — the judgement pass.** `[context] judge` (off) + `judge_timeout_secs` (20). One
+`ChatProvider::chat` call per dropped range, on `provider.aux`, over a 7 000-char
+`compile_digest` of the dropped turns (redacted before it leaves, never the transcript), asking
+the one fixed question that survives the harness: *why* the work went the way it did. The answer
+is the only model-written bytes in the document, and only after `compact::clean_judgement` passes
+it: bullets only, 8 × 300 chars, exact-duplicate collapse, a per-bullet 5-word shingle count for
+loops, and grounding — every path, `:port`, ≥3-digit number, dotted name, version, hex id and
+`ENV_NAME` must appear in the digest. What survived goes into `compact::Options::judgement`, i.e.
+`## Decisions & Rationale` under the compiled body, and `Handoff::judgement { text, model,
+generated_at_ms }` records it, so reuse reports the bullets without parsing the text.
+
+`AgentEvent::ContextTrimmed` gained `judgement: JudgementStatus { Off, Used{bullets},
+Rejected(why), Failed(why) }` — `Rejected` means the model answered and the validator refused it,
+`Failed` means no answer arrived; the panel (`; judgement: 1 grounded bullet added by the aux
+route`), the SSE event (`judgement` / `judgement_bullets` / `judgement_error`) and
+`eclipse context show` (`# judgement: off …`) all say it. Failure never blocks: the deterministic
+handoff ships, unchanged, and the note names the reason.
+
+**Decision, with the reason on record:** there is no `judge_max_tokens`. `ChatProvider::chat` has
+no per-call cap, so a config key for one would be a dead knob — the validator's 8 × 300 is the
+bound, and it is enforced where the bytes are accepted rather than where they are requested. If a
+cap is ever wanted, it belongs on the trait, not in `[context]`.
+
+**Decision:** a bare number of three digits or more counts as a fact, so an invented port (`port
+9999`) is rejected like an invented path. Two digits is prose ("20 turns"); three is a claim.
+
+Verified live against the stub, both paths: the accepted answer produced
+`## Decisions & Rationale` in the stored document plus `judgement: 1 grounded bullet added by the
+aux route` on stderr; an answer naming `/etc/kubernetes/admin.conf` produced
+`judgement rejected (1 bullet(s) named something the digest does not contain)` and a document with
+no `Decisions` section at all (`grep -c` = 0); with the pass off the aux recorder is empty — off is
+no request, not an ignored request.
+
+Tests: five on the validator (grounded bullets survive framing, an ungrounded name kills only its
+own bullet, nothing grounded is a rejection with the count in the reason, an exact repeat is
+collapsed and a shingle loop refused, length and count are capped, ANSI and `…` reasoning
+stripped) and three end-to-end (grounded bullets land in the handoff and in `Handoff::judgement`
+with `Used{1}` twice for two ranges; an ungrounded answer leaves no section, no stored judgement
+and a `Rejected` event; pass off makes no request). Workspace at 1 010 tests.
+
+**Next: 22d — the harness** (`compact verify --determinism`, `compact compare` vs the summary
+path).
+
+**Decisions this needed from Max before 22c (answered):** `context_summarize` is kept, default
+off, as the A/B reference; the defaults stay `compact_at 0.85`, `protect_last_n 20`, handoff budget
+`0.06 × window` clamped 1 500–8 000 tokens until 22d has numbers on Eclipse's own sessions.
 
 ## M15 — Structured output
 

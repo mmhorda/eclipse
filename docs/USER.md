@@ -1650,14 +1650,52 @@ if it fails or comes back empty the run continues with the compiled handoff, or 
 you see the reason on stderr. The summary is explicitly labelled to the model as
 approximate background, not instructions.
 
-That summary is stored as the session's **memory** (`<id>.memory.json`) and reused in
-later runs of the same session without another request, as long as it still covers the
-turns that need dropping. It is:
+When the window is short, the dropped turns are replaced by a **compiled handoff** — deterministic,
+local, no provider request: the user's own asks, the assistant lines that carried decision
+language, files and commands touched, and a log of `[#N]` rows pointing back at the transcript.
+It is bounded by `[context] handoff_chars` (6000) and stamped with the compiler version, so the
+same dropped turns always produce the same bytes. `eclipse sessions show <id>` prints it.
+
+That handoff is stored as the session's **memory** (`<id>.memory.json`) and reused in later runs
+of the same session without recompiling, as long as it still covers the turns that need dropping.
+It is:
 
 - **per session**: never shared with other sessions, and deleted with its session;
-- **approximate and model-written**: it can be wrong or incomplete, and is not a
-  substitute for the transcript;
-- the only "memory" there is. There is **no long-term, cross-session memory**.
+- **deterministic**: compiled from the transcript, not written by a model, unless the judgement
+  pass below contributed a section — and the file records which, and from which model;
+- not a substitute for the transcript;
+
+and there is **no long-term, cross-session memory**.
+
+`[context] compact_at` (0.85) is the share of the *window* at which compaction starts; the status
+bar marks that point and keeps the window as its denominator, so `--/328K` means the model's own
+limit, not the tripwire. `0` turns compaction off.
+
+### The judgement pass (opt-in)
+
+`[context] judge = true` adds one more thing to the handoff, and it is the only part of compaction
+that spends a provider request: **one** non-streamed call per dropped range, to the auxiliary
+route (`provider.aux`, else the primary model), bounded by `judge_timeout_secs` (20).
+
+It asks one question — the wording is fixed and shipped in the binary — for at most eight bullets
+saying **why** the work went the way it did: the reasoning that settled something, the constraint
+that decided it, the option that was ruled out. It is shown a *digest* of the dropped turns
+(7 K characters of the same extraction the handoff is built from), **redacted before it leaves**,
+never the transcript.
+
+The answer is then validated, and a bullet that breaks any rule is dropped — no bullet, no section:
+
+- it must start with `- `; headings, preambles and the model's own commentary are discarded;
+- every path, port, number of three digits or more, dotted name, version, hex id and `ENV_NAME` it
+  writes has to appear in the digest it read. It may explain a decision, never invent one;
+- eight bullets, 300 characters each; an exact repeat is collapsed, and the same five words coming
+  round three times inside one bullet reads as a loop and is thrown away.
+
+If nothing survives, or the call times out or errors, the deterministic handoff ships anyway and
+stderr says which: `judgement: 3 grounded bullets added by the aux route`, `judgement rejected (…)`
+or `judgement failed (…)`. The panel, the dashboard (`judgement` / `judgement_bullets` /
+`judgement_error` on the `context_trimmed` event) and `eclipse context show` all report the same
+policy: `# judgement: off …` or `# judgement: on: one bounded call …`.
 
 ## Plugins
 

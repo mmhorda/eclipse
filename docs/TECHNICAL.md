@@ -986,20 +986,37 @@ Disabled unless `provider.context_budget_tokens > 0`.
 - **The compiled handoff is stored too (memory schema v2)**: `Memory` carries `version`
   (`0` in a file written before the field existed, read as v1) and
   `handoff: Option<Handoff> { text, version, covered_turns, covered_messages,
-  generated_at_ms }`. `Handoff::covers(turns, messages)` is exact — the same counts and
-  the same `compact::VERSION` — because a handoff compiled from a larger middle is a
-  re-render of the same sections, not a prefix of them: reusing it would describe
+  generated_at_ms, judgement: Option<Judgement> }`. `Handoff::covers(turns, messages)` is exact
+  — the same counts and the same `compact::VERSION` — because a handoff compiled from a larger
+  middle is a re-render of the same sections, not a prefix of them: reusing it would describe
   messages that are still in the tail verbatim. When it covers, `compiled_note` returns
   the stored text; otherwise it compiles and replaces the stored one. The two halves have
   their own writers, `save_summary` and `save_handoff`, and each preserves the other;
   `save_memory` writes the whole record. A record whose `version` is newer than
   `MEMORY_VERSION` is refused (`usable_summary`/`usable_handoff` return `None`) and
   replaced on the next write, never half-read.
+- **The judgement pass (`[context] judge`, off by default)**: `Agent::judge` builds
+  `compact::compile_digest(dropped, Limits::default(), JUDGEMENT_DIGEST_CHARS = 7000)` — the
+  same deterministic extraction the body is made from, never the transcript — redacts it
+  (`redact::redact`, so the pass cannot launder a key out of an old tool result), and makes
+  **one** `ChatProvider::chat` call on the auxiliary route under `judge_timeout_secs`.
+  `compact::clean_judgement(reply, digest)` owns every judgement about the answer: bullets
+  only (`- ` prefix, headings and preambles dropped, ANSI and `…` reasoning stripped), 8
+  bullets × 300 chars after `elide`, exact-duplicate collapse, a per-bullet 5-word shingle
+  count (≥3 = a loop), and **grounding** — every token that looks like a fact (a path, a
+  `:port`, a number of ≥3 digits, a dotted name with a letter, a hex id of ≥6, an
+  `UPPER_ENV_NAME`) must appear in the digest, or that bullet is dropped. Surviving bullets go
+  into `compact::Options::judgement` and are the ONLY model-written bytes in the document;
+  `Handoff::judgement` records them, the model that wrote them, and when, so reuse can report
+  it without re-parsing the text. An empty result is `Err`, not an empty section.
 - `ContextTrimmed` is emitted only when the trimmed amount changes and `turns > 0`. Its
   fields: `turns`, `messages`, `summarized`, `summary_error`, `memory`
-  (`MemoryStatus`: `NotUsed`, `Reused`, `Saved`, `SaveFailed(msg)`). In the web SSE form
-  `memory` is `not_used`/`reused`/`saved`/`save_failed`, with `memory_error` carrying the
-  message.
+  (`MemoryStatus`: `NotUsed`, `Reused`, `Saved`, `SaveFailed(msg)`), and `judgement`
+  (`JudgementStatus`: `Off`, `Used { bullets }`, `Rejected(msg)`, `Failed(msg)` — rejected
+  means the model answered and the validator refused; failed means the call produced no
+  answer). In the web SSE form `memory` is `not_used`/`reused`/`saved`/`save_failed` with
+  `memory_error`, and `judgement` is `off`/`used`/`rejected`/`failed` with `judgement_bullets`
+  and `judgement_error`.
 
 Memory is strictly **per session**: it is read and written only for the session being
 run, is deleted with it, and is not exported. There is no cross-session or long-term

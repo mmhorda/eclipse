@@ -1,7 +1,7 @@
 //! Minimal terminal styling: ANSI colors, disabled when not a TTY or `NO_COLOR` is set.
 
 use crate::markdown;
-use eclipse_core::runtime::{AgentEvent, MemoryStatus};
+use eclipse_core::runtime::{AgentEvent, JudgementStatus, MemoryStatus};
 use std::io::{IsTerminal, Write};
 use std::sync::Mutex;
 
@@ -197,9 +197,25 @@ impl EventPrinter {
                 summarized,
                 summary_error,
                 memory,
+                judgement,
             } => {
                 state.close_line(out);
                 *state = PrintState::default();
+                let said = |j: &JudgementStatus| -> String {
+                    match j {
+                        JudgementStatus::Off => String::new(),
+                        JudgementStatus::Used { bullets } => format!(
+                            "; judgement: {bullets} grounded bullet{} added by the aux route",
+                            if *bullets == 1 { "" } else { "s" }
+                        ),
+                        JudgementStatus::Rejected(e) => {
+                            format!("; judgement rejected ({})", clip(e, 100))
+                        }
+                        JudgementStatus::Failed(e) => {
+                            format!("; judgement failed ({})", clip(e, 100))
+                        }
+                    }
+                };
                 let line = if *summarized {
                     let how = match memory {
                         MemoryStatus::Reused => {
@@ -216,12 +232,15 @@ impl EventPrinter {
                         "[context: {turns} older turn(s), {messages} message(s) replaced by an approximate model-written summary to fit provider.context_budget_tokens{how}]"
                     )
                 } else {
+                    // The compiled handoff is what replaces the dropped turns now, and it costs
+                    // nothing: the note says so instead of implying a request that never happened.
                     let why = summary_error
                         .as_ref()
                         .map(|e| format!("; summary failed ({})", clip(e, 100)))
                         .unwrap_or_default();
                     format!(
-                        "[context: {turns} older turn(s), {messages} message(s) not sent to fit provider.context_budget_tokens{why}]"
+                        "[context: {turns} older turn(s), {messages} message(s) replaced by a compiled handoff to fit provider.context_budget_tokens{why}{}]",
+                        said(judgement)
                     )
                 };
                 let _ = writeln!(err, "{}", style.dim(&line));
@@ -364,13 +383,14 @@ mod tests {
             summarized: false,
             summary_error: None,
             memory: MemoryStatus::NotUsed,
+            judgement: JudgementStatus::Off,
         }]);
         assert_eq!(out, "");
         assert!(
             err.contains("3 older turn(s)")
                 && err.contains("12 message(s)")
-                && err.contains("not sent")
-                && !err.contains("summary"),
+                && err.contains("compiled handoff")
+                && !err.contains("model-written summary"),
             "{err}"
         );
     }
@@ -383,6 +403,7 @@ mod tests {
             summarized,
             summary_error,
             memory: MemoryStatus::NotUsed,
+            judgement: JudgementStatus::Off,
         };
         let (_, ok) = render(&[event(true, None)]);
         assert!(
@@ -391,7 +412,7 @@ mod tests {
         );
         let (_, failed) = render(&[event(false, Some("HTTP 500\x1b[2J".into()))]);
         assert!(
-            failed.contains("not sent") && failed.contains("summary failed (HTTP 500"),
+            failed.contains("compiled handoff") && failed.contains("summary failed (HTTP 500"),
             "{failed}"
         );
         assert!(!failed.contains('\x1b'), "error text is escaped");

@@ -6,6 +6,22 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+- **The judgement pass: one bounded question about *why*, and a validator that keeps it honest.**
+  `[context] judge` (off by default) adds one non-streamed call per dropped range to the
+  auxiliary route, asking for at most eight bullets on the reasoning behind the dropped turns —
+  the constraint that decided something, the option that was ruled out and why. It reads a
+  7 000-character digest of those turns, redacted before the request leaves, never the transcript,
+  and the answer is accepted only through `compact::clean_judgement`: bullets only, eight of them,
+  300 characters each, exact repeats collapsed, a shingle count that catches a loop, and
+  **grounding** — every path, port, number of three digits or more, dotted name, version, hex id
+  and `ENV_NAME` must appear in the digest, so the pass can explain a decision but not invent one.
+  Surviving bullets become `## Decisions & Rationale` inside the compiled handoff and are recorded
+  as `Handoff::judgement { text, model, generated_at_ms }`. `judge_timeout_secs` (20) bounds the
+  call; a timeout, an error, an ungrounded answer or nothing usable all leave the deterministic
+  handoff exactly as it was, and `ContextTrimmed.judgement`
+  (`Off`/`Used{bullets}`/`Rejected`/`Failed`) says which on stderr, in the dashboard's
+  `context_trimmed` event and in `eclipse context show`. Off means no request at all.
+
 - **The model-written summary is opt-in.** `provider.context_summarize` now defaults to `false`.
   When a request has to drop turns, what goes in is the compiled handoff — deterministic, local,
   no provider request, nothing paraphrased — and the summary is an extra request that only runs
