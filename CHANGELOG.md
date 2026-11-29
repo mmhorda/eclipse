@@ -73,15 +73,9 @@ the only door a terminal's own paste comes through — long or multi-line pastes
 numbered chip, and the model still gets the text behind it. `tests/native_terminal.rs` now fails the
 build if the `tui/` sources name mouse reporting or a clipboard tool again.
 
-Keys are otherwise unchanged: `↑`/`↓` remain the prompt history, `⇧↑`/`⇧↓` and `PageUp`/`PageDown`
-remain the scroll keys. One honest cost: while the interface is still on the alternate screen, a
-terminal with nothing reporting to it turns a wheel notch into an arrow key, so the wheel walks the
-history rather than scrolling the transcript. Moving the interface into the normal buffer — the
-transcript as real scrollback, which is where this is going — is what returns the wheel, and that
-follows next rather than being smuggled in here.
-
-The two sections below that describe selecting and copying with the mouse — under 0.5.2 and 0.5.1 —
-are kept as what those releases did. They are not what this program does now.
+Keys follow from that. With nothing reporting the mouse, an unreported wheel notch arrives as an arrow
+key, which is why the interface no longer takes the screen at all — the section above is what hands
+the wheel back — and `↑`/`↓` are the prompt history again, with `Ctrl+P`/`Ctrl+N` beside them.
 
 ## [0.5.2] — 2026-11-29
 
