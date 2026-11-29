@@ -2490,6 +2490,26 @@ only here (see [The REPL](#the-repl)).
 same panel and readout, but printed above the prompt rather than painted. Piping the agent
 into a file still produces only the answer.
 
+### Selecting, copying and pasting
+
+A drag over the transcript selects, and the selection stays lit until you do something with it:
+nothing is copied on mouse-up. Then:
+
+- **right-click** — a small menu opens: Copy, Paste, Clear selection. It is the terminal's own
+  menu, moved into the program, because the mouse capture that makes the wheel work also takes
+  the terminal's menu away.
+- **shift+ctrl+c** — copy the selection. **ctrl+v** (or **shift+ctrl+v**) — paste from the
+  clipboard; the plain one is bound too, because a terminal that predates the kitty keyboard
+  protocol sends the same byte for both.
+- **shift+drag** — the terminal's own selection, for when you want the screen as plain text. The
+  terminal handles that one, so its own copy and middle-click paste apply.
+- **shift+insert** — the terminal's paste, unchanged; it never involved this program.
+
+Copy goes through `wl-copy`, `xclip` or `xsel` when one of them is installed, and through the
+terminal (OSC 52) otherwise. The note under the transcript says which one ran — the terminal route
+can be refused in silence by a terminal that is configured to refuse it, and "copied" would then be
+a lie. If neither route works, the note says so and names the tools it tried.
+
 ### A new session is a new session
 
 Nothing from earlier sessions is put in front of the model automatically. A fresh session starts
