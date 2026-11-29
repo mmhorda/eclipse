@@ -6,6 +6,16 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### A new session is a new session
+
+`recall-sessions` is no longer on by default. It searched the archive with the first prompt of a
+new session and pasted up to three earlier matches into the request before the model had said
+anything — so a new topic started out carrying the previous one, chosen by keyword overlap, and an
+agent that reads "## Recalled from earlier sessions" anchors on it. The archive is reachable the
+way it should be: `session_search`, when the agent decides it needs history, with a query it wrote
+itself. The hook is still there; name it in `[hooks] order` to turn it back on, and `config show`
+now prints off hooks as `- recall-sessions @ on_completion_call (off)`.
+
 ## [0.5.1] — 2026-11-29
 
 Four things found by using it, and one of them was not what it looked like.

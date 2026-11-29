@@ -1593,6 +1593,29 @@ Two absences are deliberate. A config that does not parse is a finding, not a re
 there is no `[skills] disabled` list to repair a broken skill into — adding one for the doctor's
 benefit would be a config key with a single reader.
 
+## Why recall is not a default
+
+`hooks::DEFAULT_ORDER` is `["redact-secrets"]`. `recall-sessions` is shipped, tested and available,
+and deliberately not in it.
+
+The argument for having it on was that a tool only helps a model that suspects it should look, so
+knowing before you answer beats searching. The argument against is what actually happened: the
+hook runs a full-text query built from the *first prompt* of a new session, so a new topic arrives
+with the previous topic's three sessions stapled to it — a recency-weighted guess, chosen by
+keyword overlap, presented as context. An LLM does not treat that as a maybe; it anchors. And the
+first prompt is the worst possible query, because the user has not said enough yet.
+
+So the archive is reached the way every other durable store is: by a tool the model may call, with
+a query the model writes, at the moment it decides the answer needs history. `session_search`
+already exists and already reads the same store, including the compiled handoffs that cite rows.
+
+The hook stays implemented because "put the team's last three sessions in front of me" is a real
+want for a standup bot. Naming it in `order` turns it on; `describe()` prints it as
+`- recall-sessions @ on_completion_call (off)` so `eclipse config show` answers the question
+without reading code. A `[hooks.recall-sessions]` table with the hook *not* in `order` is a parse
+error rather than a silent no-op, which is why the starter documents its knobs in the comment and
+configures nothing.
+
 ## A timeout is a silence budget, not a deadline
 
 `provider.timeout_secs` is applied as reqwest's `connect_timeout` plus a per-read idle timeout, and

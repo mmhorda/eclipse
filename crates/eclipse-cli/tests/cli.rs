@@ -3680,11 +3680,13 @@ fn config_show_says_which_hooks_run_and_where_they_are_wired() {
     let shown = stdout(&run(home.path(), &["config", "show"]));
     assert!(shown.contains("# hooks, in run order"), "{shown}");
     assert!(
-        shown.contains("#   1. recall-sessions @ on_completion_call"),
+        shown.contains("#   1. redact-secrets @ on_outcome"),
         "{shown}"
     );
+    // Shipped but off: `config show` names it so the question "why does a new session carry old
+    // text" has an answer in the output rather than in the source.
     assert!(
-        shown.contains("#   2. redact-secrets @ on_outcome"),
+        shown.contains("#   - recall-sessions @ on_completion_call (off)"),
         "{shown}"
     );
     assert!(
