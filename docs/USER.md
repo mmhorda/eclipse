@@ -50,8 +50,9 @@ repository; where something is approximate or missing, it says so.
   allowlist, but no filesystem or network isolation;
 - a multi-channel bot framework (no chat, email or messaging gateways), and it speaks
   only the OpenAI-compatible protocol (no native Anthropic/Gemini/etc. APIs);
-- published. Nothing is on crates.io and no release binaries are built: you build it
-  yourself.
+- published. No crate is on crates.io; the install this document describes is a build from
+  source (`install.sh`). A tagged release does ship a prebuilt `x86_64-unknown-linux-gnu`
+  tarball, but nothing here depends on it.
 
 ## Installing
 
@@ -1470,9 +1471,9 @@ The mark is the logo, drawn in the terminal rather than pasted into it: a black 
 corona ring, an amber bloom, in truecolor half-blocks. It is the same picture as
 `assets/logo/eclipse-mark.svg`, rendered at the resolution a terminal has.
 
-It shows only what exists. There is no skills section when there are no skills and no MCP
-section until there is an MCP client; a banner that lists features as if they were there is a
-lie on the first screen. The pane has three shapes, widest first: from about 70 columns the mark
+It shows only what exists: a skills section appears with the skills it found, and an MCP
+server's tools are listed under the plugin they came from. A banner that lists features as if
+they were there is a lie on the first screen. The pane has three shapes, widest first: from about 70 columns the mark
 with the name and the facts stacked beside it; narrower than that the name with the facts
 alongside it; narrower still the name spelled out with the facts beneath. A wrapped picture reads
 as a broken picture, so the picture goes before the facts do.

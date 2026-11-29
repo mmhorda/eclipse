@@ -13,8 +13,9 @@ or keys. The one request it makes that is not a model call or yours is a daily u
 (a `GET` for the latest commit, off with `[update] check = "off"`; see
 [docs/USER.md](docs/USER.md#the-update-notice)).
 
-> **Status: early / alpha.** The core loop, CLI and local web dashboard work end to
-> end. Many planned features (see [TODO](#todo)) do not exist yet.
+> **Status: alpha.** The core loop, CLI, dashboard and every milestone in the plan work end to
+> end; what is still missing is a specific, listed set — sandboxing for `shell`, published crates,
+> multi-channel gateways, native provider APIs — see the honest list under [TODO](#todo).
 
 - **Sovereign:** you choose the model endpoint; everything — config, sessions, memory, skills,
   plugins, workspace — lives in one directory you own (`~/.eclipse`).
@@ -23,11 +24,17 @@ or keys. The one request it makes that is not a model call or yours is a daily u
   line so scripts keep working.
 - **Safe by default:** file reads are confined to a workspace; writes, shell and network
   fetches require approval unless you set their policy to `allow`.
-- **Stoppable:** Ctrl-C (CLI) or Stop (dashboard) ends a run at its next boundary and
-  keeps your prompt; one session is never run by two processes at once.
+- **Stoppable:** Ctrl-C (CLI) or Stop (dashboard) ends a run and keeps your prompt — the model
+  request is dropped, a running command and everything it started is killed, and a subagent stops
+  with its parent; one session is never run by two processes at once.
 - **Extensible without a fork:** a plugin is a directory with a `plugin.toml` — it can add
   tools, append prompt fragments, declare a provider wire profile, or guard tool calls with
   hooks. No ABI, no interpreter, no rebuild (`examples/plugins/`).
+- **Tools from a protocol:** an MCP server is a plugin kind of its own — `kind = "mcp"` starts it
+  over stdio and its tools land in the registry like any other, so a filesystem or a GitHub MCP
+  server works without writing Rust. `[tools] deferred` keeps a big registry cheap.
+- **Procedures, not code:** `SKILL.md` files in the Hermes/Pi format are found and offered to the
+  model by name; `scripts/` lets it keep a workflow it wrote and run it again without a model turn.
 - **Redacts secrets from tool output, on by default:** an in-process `redact-secrets` hook
   replaces API keys, tokens, private keys and `password=…`-style values in what tools return
   with `[redacted:…]` before the model reads it or the transcript is stored, and says so once per
@@ -94,7 +101,7 @@ Config and sessions are never touched by it. See [Upgrading](docs/USER.md#upgrad
   flow, config resolution, storage layout, the security model in detail, limitations,
   test coverage map and dependencies.
 - **[docs/RIG-STUDY.md](docs/RIG-STUDY.md)**: what the rig.rs documentation has that this
-  agent does not, what we deliberately skip, and the milestones (M9–M15) that came out of it.
+  agent does not, what we deliberately skip, and the milestones that came out of it.
 
 Quick start from a checkout (details in the user guide):
 
@@ -110,9 +117,12 @@ disagree, the code wins; please fix the README.
 
 ## Release packaging
 
-**Nothing is published.** No crate from this workspace is on crates.io or any other
-registry, and no release binaries are built or distributed. What exists is packaging
-that has been checked to work locally:
+**No crate is published.** Nothing from this workspace is on crates.io or any other registry —
+`cargo publish` needs a registry, credentials and a decision on crate names, so it has not been run.
+Release **binaries** do exist: `.github/workflows/release.yml` builds `eclipse-v<version>-x86_64-
+unknown-linux-gnu.tar.gz` plus `SHA256SUMS` on a tag, and `v0.1.0` carries both (published
+2026-11-28). What follows is the *crate packaging* that has been checked to work locally, and the
+reason the binary crates cannot be verified until `eclipse-core` is in a registry:
 
 - The manifests carry no `repository`/`homepage`/`documentation` URL (an invented one
   was removed; cargo warns about the missing metadata until a real URL is added).
@@ -189,11 +199,42 @@ Done (see the documentation above):
       never shared across sessions, and never a substitute for the transcript.
 - [x] Approximate markdown rendering in the CLI on a terminal (plain text otherwise).
 - [x] Cancelling a run: Ctrl-C in the CLI (a second Ctrl-C exits at once) and a Stop
-      button / closed connection in the dashboard (`POST /api/runs/<id>/cancel`). The run
-      stops at its next boundary, the prompt is kept and no reply is written for it.
+      button / closed connection in the dashboard (`POST /api/runs/<id>/cancel`). The prompt is
+      kept and no reply is written for it, and the *work* stops too: the model request is dropped
+      and its socket closed, a running `shell` and everything it started is signalled, a
+      `delegate` child stops at its own next checkpoint, and an MCP call stops waiting and stops
+      its server. What no client can do — a backend that ignores a hang-up, a daemon reparented to
+      init — is in the list below.
 - [x] One run per session across processes: an advisory `flock` on `<id>.lock`, waiting up
       to `sessions.lock_wait_secs` (default 30) before failing with the holder's pid. The
       kernel releases it when a process dies.
+- [x] Skills: `SKILL.md` files (the Hermes/Pi format, loadable unmodified) are found in
+      `~/.eclipse/skills`, the profile's `skills/`, `<workspace>/.eclipse/skills` and each
+      plugin's `skills/`; listed in the startup panel and offered to the model by name and
+      description — a procedure the agent reads, not code it runs.
+- [x] `scripts/`: a workflow the agent writes becomes a file it can run again — the `script`
+      tool, `eclipse scripts` to list and run them, and scripts first on `shell`'s `PATH`.
+- [x] MCP: a `kind = "mcp"` plugin starts a stdio JSON-RPC server, follows `tools/list` (cursor
+      included) and exposes every tool it lists as `plugin:mcp:<name>`, one process per server,
+      with the same `policy`/`override`/`disabled` keys as any other tool. A server that dies is
+      reported and started again by the next call; a cancelled run stops waiting for it.
+- [x] Deferred tools: with `[tools] deferred`, `tool_search` / `tool_describe` / `tool_call` are
+      registered instead of every descriptor, so a large registry costs a few hundred tokens
+      rather than a few thousand — and `tool_call` routes through the same funnel as a direct call.
+- [x] `execute_code` and the tool bridge: a program the agent writes calls its own tools through a
+      Unix socket, so a loop over files costs one model turn instead of thirty.
+- [x] Subagents: the `delegate` tool hands one self-contained job to a child agent on a route you
+      name (or the default), returns its final text with its own usage line, and inherits the
+      parent's cancellation.
+- [x] Durable approvals: `run --approvals-out` exits `3` with the pending call, `eclipse approve`
+      answers it and resumes the run — an `ask` survives the process that asked.
+- [x] Structured output: `run --schema` (or `[agent] output_schema`) demands a shape, validates it
+      and retries once carrying the parse error; `run_typed::<T>` is the library form. Scheduled
+      jobs do not take a schema yet — that is one of the follow-ups the M15 state section names.
+- [x] Resume and switch: `-c`/`--continue`, `/resume`, `/new`, `eclipse sessions`, with a session
+      claiming an advisory lock so two processes cannot write the same transcript.
+- [x] Self-update: `eclipse upgrade` rebuilds from source and keeps the version you can go back
+      to; `upgrade --check` is quiet unless there is something new, so cron can run it.
 - [x] Plugins: a directory with a `plugin.toml` adds tools (a JSON Schema plus a command),
       prompt fragments, provider wire profiles and `before_tool`/`after_tool` hooks.
       Allowlist-gated, reduced environment, explicit `override = true` to replace a
@@ -208,18 +249,21 @@ Done (see the documentation above):
 Honest list of what is **not** implemented:
 
 - [ ] Multi-channel gateways (chat bots, email, messaging apps) — currently only CLI and web.
-- [ ] Native (non-OpenAI-compatible) provider APIs.
-- [ ] MCP support: a `kind = "mcp"` plugin (stdio JSON-RPC) is parsed and reported as
-      unsupported. Any other plugin runtime (WASM, embedded scripting) is also absent.
-- [ ] Published crates / releases: nothing is published to crates.io or any registry
-      (`cargo publish` needs a registry and credentials and has not been run); no
-      release binaries or release automation.
-- [ ] Real sandboxing for `shell` (timeout + output cap + process-group kill + optional
-      allowlist only; no filesystem or network isolation, and a child that leaves its
-      process group escapes the kill).
-- [ ] A cancellation that reaches further than the run: a `shell` child that escapes its
-      process group, or a provider that ignores a dropped connection, keeps working after
-      the run has stopped.
+- [ ] Native (non-OpenAI-compatible) provider APIs. The wire profile can reshape a request, not
+      speak Anthropic's or Gemini's own protocol.
+- [ ] Any plugin runtime other than a command: no WASM, no embedded scripting, no plugin
+      signing or registry. MCP servers are the one exception, and only over stdio — the HTTP/SSE
+      transport, MCP resources, prompts, sampling and roots are all absent.
+- [ ] Published crates: `cargo publish` has not been run and needs a registry, credentials and a
+      decision on crate names, so nothing is on crates.io. Release **binaries** are a different
+      story and are done: `.github/workflows/release.yml` builds a tarball and `SHA256SUMS` on a
+      tag, and `v0.1.0` is public with both attached.
+- [ ] Real sandboxing for `shell`: a timeout, an output cap, a process-group kill (plus a `/proc`
+      walk for descendants) and an optional allowlist are the whole of it. No filesystem or
+      network isolation; a daemon that double-forks and is reparented to init survives both the
+      timeout and the cancel, because finding it needs cgroups.
+- [ ] A cancellation that reaches past the client: the request is dropped and its socket closed,
+      but a provider that ignores a hang-up keeps generating, and nothing here can stop it.
 - [ ] TLS / multi-user auth, which binding the dashboard beyond loopback would need
       (it stays loopback-only).
 

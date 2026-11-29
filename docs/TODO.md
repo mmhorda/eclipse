@@ -60,7 +60,7 @@ surface (`975318d`). Details in `CHANGELOG.md`.
 | **M20** | Deferred tools (`tool_search`/`tool_describe`/`tool_call`) | **done** — `[tools] deferred`; the three are registered only when something is deferred, and `tool_call` routes through the same funnel as a direct call | M |
 | **M21** | `execute_code` + the tool bridge | **done** — a program the agent writes can call its tools through a Unix socket; `script` gets it too | M |
 | **M7** | MCP plugin kind | **done** — a stdio JSON-RPC client; a server's tools land in the registry as `plugin:mcp:<name>`, one process per server. See `## M7 state` | M |
-| M8 | Hardening leftovers | known gaps, none blocking daily use | M–XL |
+| **M8** | Hardening leftovers | **done** — `config check`, the `ETXTBSY` retry and cancellation reach are closed; what remains is stance, not work. See `## M8` | M–XL |
 | — | M5.4 leftovers (picker, dashboard search) | small, and the store already answers the queries | S |
 
 **Loop maturity** (from [RIG-STUDY.md](RIG-STUDY.md) — the agent loop itself, not the
@@ -74,25 +74,35 @@ product around it). Order matters: M9 is the extension point every later milesto
 | **M12** | Model routes, fallback, aux tasks, subagents | **done** (slices 1–3; see `## M12 state — slice 3` for what it did *not* deliver) — routes and fallback, the `aux` route, the role table, and the `delegate` tool | L |
 | **M14** | Streaming + tracing + cassette | **done** — `ReasoningDelta`/`ToolCallDelta` through every surface, spans with GenAI attribute names, a cassette that replays with no server running; `## M14 state` lists what it left out | M |
 | **M13** | Durable runs, out-of-process approvals | **done** — approval survives the process that asked; scoped to pending calls, not a second state machine. See `## M13 state` | L |
-| **M15** | Structured output (`prompt_typed`) | **done** — `--schema`/`[agent] output_schema`, `run_typed`, one retry carrying the parse error. See `## M15 state` | S–M |
+| **M15** | Structured output (`run_typed`) | **done** — `--schema`/`[agent] output_schema`, `run_typed`, one retry carrying the parse error. See `## M15 state` | S–M |
 | **M22** | Compaction: compile the handoff, then one bounded question | **done** (22a–22d; see `## M22 state`) — replaces drop-the-oldest trimming with the `nox-compact` design: deterministic compile of the middle window, one validated judgement pass on `aux`, and the harness that measures both | S / L / M / S–M in four slices |
 
-Recommended order is the table order. Every loop-maturity milestone through M22 is now closed;
-**M13 and M15 landed together at the end of November**. What is left is the product side: **M7**
-(MCP plugin kind, the cheapest capability jump), **M8** (hardening leftovers) and the **M5.4**
-leftovers. M9b's two blocked items are unblocked in principle — `repair(name, args)` waited on M13's
-per-run state and `documents`/`history` on M14's shape — but neither is started.
+Recommended order is the table order. **Every milestone in both tables is closed**, M22 included:
+M7 (the MCP plugin kind) and M8 (the hardening list) were the last two product-side ones, and M8's
+work items — `config check`, the `ETXTBSY` retry, cancellation reach — are done, leaving only its
+stance entries. What is *not* closed is a short tail of follow-ups, each already itemised in the
+state section that names it: the **M5.4 leftovers** (model picker in the dashboard, session search
+in it), M9b's two unblocked-but-unstarted items (`repair(name, args)`, `documents`/`history` in
+`RequestPatch`), M15's `cron --schema`, and M7's `--no-mcp` / `[plugins] mcp_timeout` knob. None of
+them is a milestone, and none blocks daily use.
 
 M1 → M2 → M4 is the spine: config decides where the files live, M2 defines what goes into
 the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved.
 
 ## Now — every milestone through M22 has landed
 
-**State:** M1, M2, M3, M4, M5, M6, M9, M9b, M10, M11, M12, M13, M14, M15, M16, M18, M19, M20, M21
-and M22 are done. `.env`, precedence and redaction, `[cli]`, `[web]`, the hook surface, the context
-files, durable approvals and structured output are all in, and every one of them drives something
-real; 1 041 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed with M2, which
-is what it was waiting for.
+**State:** every milestone the tables below name is **done** — M1, M2, M3, M3b, M4, M5, M5.4, M6,
+M7, M8, M9, M9b, M10, M11, M12, M13, M14, M15, M16, M17, M18, M19, M20, M21, M22. `.env`, precedence
+and redaction, `[cli]`, `[web]`, the hook surface, the context files, skills, MCP, durable
+approvals, structured output and compaction are all in, and every one of them drives something
+real; 1 041 tests, `fmt` + `clippy -D warnings` clean, CI green on `8e1edb7`. M1's `[user]` section
+landed with M2, which is what it was waiting for.
+
+**What "done" does not mean.** It means the milestone's own acceptance criteria are met and pinned
+by tests — not that nothing was left out. Each state section lists what its milestone deliberately
+did not do, and those lists are the real backlog: M5's picker/search (M5.4), M7's `--no-mcp` knob,
+M9b's `repair`/`documents`, M12's and M14's cut-down scopes, M15's `cron --schema`. Read the state
+section before assuming a feature is complete in the sense you meant.
 
 Next, in this order:
 
@@ -109,11 +119,11 @@ Next, in this order:
    checkable with `eclipse compact verify|compare`.
 4. ~~**M13 — durable runs and out-of-process approvals**~~ — **done** (`## M13 state`), and
    **M15 — structured output** with it (`## M15 state`). Nothing in the loop-maturity table is
-   open. The next work is the product side, in this order: **M7** (MCP plugin kind) — the cheapest
-   capability jump, and the thing `defer` was built for; **M8** (hardening leftovers, a list, none
-   blocking daily use); the **M5.4 leftovers** (model picker, dashboard search) which the store
-   already answers. `cron` jobs gaining `--schema` is the one small follow-up M15 left on the
-   table.
+   open. ~~**M7** (MCP plugin kind)~~ and ~~**M8** (hardening leftovers)~~ are **done** as well —
+   the last two product-side milestones, both landing after this list was written; their state
+   sections record what they did not do. The **M5.4 leftovers** (model picker, dashboard search,
+   which the store already answers) and `cron` jobs gaining `--schema` are the only named
+   follow-ups left, and neither is a milestone.
 
 **State of the tree (2026-11-29, last session before the next).** M13 and M15 are closed: an
 approval survives the process that asked (`run --approvals-out` exits 3, `eclipse approve` answers
@@ -494,11 +504,12 @@ not take.
 endpoint, the workspace and the tools it is actually offered, grouped by source. Cheap because
 the transcript is a view: `Block` never becomes a message, so nothing on the wire changed.
 
-What it deliberately does *not* have is a skills section and an MCP section, because there are no
-skills and no MCP client yet — a banner that lists features as if they were there is a lie on the
-first screen. Both slot in without rework: tools already carry `ToolSource::Skill(name)`, so a
-skills section appears the moment M4 registers one, and `skills`/`mcp` groups arrive through the
-same `Vec<(String, Vec<String>)>` the pane is handed.
+(Written when M3b closed, before M4 and M7.) What it deliberately did *not* have then was a skills
+section and an MCP section, because there were no skills and no MCP client yet — a banner that lists
+features as if they were there is a lie on the first screen. Both slotted in without rework, as
+predicted: the pane now takes `skills: skills_found.by_source()`, and an MCP server's tools list
+under `plugin:mcp:<name>` with every other plugin tool. `ToolSource::Skill(name)` is still unused,
+because a skill is Markdown the model reads rather than code Eclipse runs.
 
 The cost was in the layout, as expected: the wordmark cannot be a literal (it wraps at 70
 columns), and values the program does not control — an endpoint, a workspace path — have to be
@@ -916,9 +927,10 @@ prompting for `context_budget_tokens`/`temperature` (both have honest defaults a
 edited once you have used it); and a `setup --check` that re-tests the server without asking
 anything.
 
-## M7 — MCP as a plugin kind
+## M7 — MCP as a plugin kind — DONE
 
-`kind = "mcp"` already parses and is rejected with a reason. Implement it as a stdio
+*(The brief as written, when `kind = "mcp"` still parsed and was rejected with a reason. What
+landed is under `### M7 state`.)* Implement it as a stdio
 JSON-RPC client: `initialize` → `tools/list` → register each remote tool as a `Tool` whose
 `call` sends `tools/call`; server lifecycle tied to the agent process, one connection per
 plugin, crash restarts on next call. Config in the manifest: `command`, `args`, `env`,
@@ -973,10 +985,12 @@ minutes; and an MCP call stops waiting within 100 ms and stops its server. What 
 a double-forked daemon reparented to init needs cgroups, and a backend that ignores a closed socket
 is not something a client can stop.
 
-- **Shell sandbox:** none. `shell` has timeout, output cap, process-group kill and an optional
-  allowlist; a child that leaves its process group escapes the kill. Options: cgroup, or a
-  `bubblewrap`/`firejail` wrapper when present, or document it as trusted-local-only (current
-  stance).
+- **Shell sandbox:** none, and this is the biggest remaining gap. `shell` has a timeout, an output
+  cap, a process-group kill and an optional allowlist; the kill now also walks `/proc` for
+  descendants, so a child that leaves the process group no longer survives *as long as it is still
+  a child of something we can see*. What is missing is isolation itself — filesystem, network, and a
+  daemon that double-forks and is reparented to init. Options: cgroup, or a `bubblewrap`/`firejail`
+  wrapper when present, or document it as trusted-local-only (current stance).
 - ~~**Cancellation reach:**~~ **done** — see the note above. What remains is the part no client can
   fix (a backend that ignores a closed socket) and the part that needs cgroups (a daemon reparented
   to init), both stated in `USER.md` under Ctrl-C rather than left to be discovered.

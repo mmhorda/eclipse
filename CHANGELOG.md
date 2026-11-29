@@ -6,6 +6,18 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+- **Docs caught up with the code.** `README.md` still called MCP "parsed and reported as
+  unsupported", said no release binaries were built (they are: `v0.1.0` ships a tarball plus
+  `SHA256SUMS`), and described a `shell` child escaping the process-group kill — all three were
+  true when written and none of them is true now. The "Done" list also never gained entries for
+  skills, `scripts/`, MCP, deferred tools, `execute_code`, subagents, durable approvals, structured
+  output, resume or `upgrade`, so the README read as if the last third of the project had not
+  happened. `docs/TODO.md`'s M8 row was the last milestone still unmarked, its "next work" paragraph
+  still pointed at M7 and M8, and the M3b record's "no skills and no MCP client yet" read as
+  present tense. `docs/TECHNICAL.md`'s limitations carried the same three stale claims. Fixed by
+  checking each statement against the tree (`release.yml`, `skills.rs` search paths, `/proc`
+  descendant walk, `run_typed`, `run --approvals-out` → exit 3) rather than by trusting the prose.
+
 - **Cancellation now stops the work, not just the transcript.** Ctrl-C (or `Cancel`) used to end the
   run at its next checkpoint and leave the machine busy: a `delegate` child kept calling the model,
   an MCP tool call kept waiting for its server, and a `shell` child that ran `setsid` escaped the

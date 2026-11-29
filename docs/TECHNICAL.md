@@ -1277,11 +1277,10 @@ untouched (fail open for edits, since the tool already ran).
 
 ### Deliberately not there
 
-`kind = "mcp"` parses and is rejected with "not supported by this build" rather than
-silently ignored: an MCP stdio client is the obvious next plugin kind, and the manifest
-already carries the shape. No WASM, no embedded scripting language, no plugin registry, no
-signature checks — plugins are trusted local files, and the mitigation is the allowlist,
-not a sandbox.
+No WASM, no embedded scripting language, no plugin registry, no signature checks — plugins are
+trusted local files, and the mitigation is the allowlist, not a sandbox. `kind = "mcp"` was
+rejected with a reason before M7 implemented it, which is why the manifest carried the shape; the
+next section is what it turned into.
 
 ## MCP: tools from another process's protocol
 
@@ -1994,7 +1993,9 @@ run task ends, so nothing is left behind. There is no abort handle: the task run
 `Agent::run_cancellable` with a token that is reachable two ways — `POST
 /api/runs/:id/cancel`, and a `DisconnectGuard` dropped when the SSE body is dropped (tab
 closed, reloaded, navigated away). Either way the run stops at its next boundary, the
-stream emits `cancelled` then `done`, and the session keeps the prompt without a reply.
+stream emits `cancelled` then `done`, and the session keeps the prompt without a reply. The run's
+*flag* is shared with the work it started — see `## Cancellation reach` — so the model request is
+dropped, a child agent stops, and an MCP wait ends with its server.
 Both are covered by tests.
 
 ## Limitations
@@ -2003,14 +2004,18 @@ Deliberately not implemented (the authoritative list is the README TODO):
 
 - Multi-channel gateways (chat bots, email, messaging apps): only CLI and web.
 - Native non-OpenAI-compatible provider APIs.
-- MCP as a plugin kind (`kind = "mcp"` is parsed and rejected, not implemented), and any
-  plugin execution model other than "run a command" — no WASM, no in-process scripting.
+- Any plugin execution model other than "run a command" — no WASM, no in-process scripting. MCP is
+  the one other kind (`kind = "mcp"`, stdio JSON-RPC only — no HTTP/SSE transport, resources,
+  prompts, sampling or roots).
 - Plugin signing, a plugin registry, or any sandbox around plugin processes: a plugin is
   trusted local code.
-- Published crates, release binaries or release automation.
-- A real `shell` sandbox (no filesystem/network isolation, no resource limits; a child
-  that leaves its process group escapes the kill; on non-Unix only the direct child is
-  killed).
+- Published crates (`cargo publish` has not been run). Release binaries and automation are
+  **done** — `release.yml` builds a tarball plus `SHA256SUMS` on a tag, and `v0.1.0` is public
+  with both attached.
+- A real `shell` sandbox (no filesystem/network isolation, no resource limits). The kill now
+  walks `/proc` for descendants, so a child that leaves the process group dies *while it is
+  still a child of something visible*; a daemon that double-forks and is reparented to init
+  survives, and on non-Unix only the direct child is killed.
 - TLS and multi-user auth (the dashboard stays loopback-only, single shared token).
 
 Other honest limits found while documenting:
