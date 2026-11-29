@@ -6,6 +6,17 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### A turn is framed, and a tool call is one line
+
+The transcript answered "what was said" and "what was run" in the same column, so the answer was
+buried under three lines of exit code and stdout per call. Now a question sits between two rules, the
+answer under a line that names it and is closed by its own rule, and a tool call is a single line —
+`✓ shell({"command": "date"})` — where the glyph is the verdict: ran, failed, or declined. What a call
+printed goes to `~/.eclipse/state/log/<session>.log`, which did not exist before and should have.
+
+An answer with no text draws no card: the tool-calling message would otherwise leave a name on an
+empty frame.
+
 ### The mark is dots, not blocks
 
 The logo was drawn in half-blocks, which meant compositing it over the near-black it was designed

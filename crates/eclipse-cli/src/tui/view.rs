@@ -129,19 +129,36 @@ pub fn stable_line_count(app: &App, width: usize, height: usize) -> usize {
     build_lines_of(&app.blocks[..finished], app, width, height).len()
 }
 
+/// A rule across the transcript. A turn is easier to find with the eye when it is framed than when
+/// it is only a line of differently coloured text: the frame says "this is one exchange" without a
+/// word of explanation.
+fn rule_line(width: usize) -> Line<'static> {
+    Line::from(Span::styled(
+        "─".repeat(width.max(1)),
+        Style::default().fg(FAINT),
+    ))
+}
+
 /// Every block, wrapped to `width`, as styled lines ready to be windowed.
 fn build_lines_of(blocks: &[Block], app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
     let indent = "  ";
+    // True when the block just drawn already ended on a rule: two rules in a row is a seam that
+    // reads as a mistake, and it is the one thing that gives a framed transcript away as assembled.
+    let mut on_rule = false;
     for block in blocks {
         match block {
-            Block::Welcome(welcome) => out.extend(welcome_fitted(
-                welcome,
-                app.session.as_deref(),
-                width,
-                height,
-            )),
+            Block::Welcome(welcome) => {
+                out.extend(welcome_fitted(
+                    welcome,
+                    app.session.as_deref(),
+                    width,
+                    height,
+                ));
+                on_rule = false;
+            }
             Block::User(text) => {
+                out.push(rule_line(width));
                 let wrapped = wrap(text, width.saturating_sub(2));
                 for (i, l) in wrapped.iter().enumerate() {
                     if i == 0 {
@@ -156,9 +173,26 @@ fn build_lines_of(blocks: &[Block], app: &App, width: usize, height: usize) -> V
                         ]));
                     }
                 }
+                out.push(rule_line(width));
                 out.push(Line::from(""));
+                on_rule = true;
             }
             Block::Reply { text, done } => {
+                // A message with no text is a turn that only called tools. Its calls are printed
+                // above; an empty card with a name on it would say nothing and frame nothing.
+                if text.trim().is_empty() && *done {
+                    continue;
+                }
+                // The answer gets a rule and a name, the way the question got a frame: the two are
+                // different voices in one column, and the eye should not have to work that out from
+                // colour alone. After a question or a tool call the rule is already there.
+                if !on_rule {
+                    out.push(rule_line(width));
+                }
+                out.push(Line::from(vec![
+                    Span::styled("◐ ", Style::default().fg(ACCENT)),
+                    Span::styled("eclipse", Style::default().fg(ACCENT)),
+                ]));
                 let wrapped = wrap(text, width.saturating_sub(2));
                 for l in &wrapped {
                     out.push(Line::from(vec![
@@ -172,7 +206,11 @@ fn build_lines_of(blocks: &[Block], app: &App, width: usize, height: usize) -> V
                         Style::default().fg(ACCENT),
                     )));
                 }
+                if *done {
+                    out.push(rule_line(width));
+                }
                 out.push(Line::from(""));
+                on_rule = *done;
             }
             Block::Reasoning { text, done } => {
                 let wrapped = wrap(text, width.saturating_sub(4));
@@ -225,40 +263,37 @@ fn build_lines_of(blocks: &[Block], app: &App, width: usize, height: usize) -> V
                 state,
                 output,
             } => {
+                // One line per call. What a call printed belongs in the log, not in the
+                // conversation: three lines of exit code and stdout per call buries the answer the
+                // reader is actually waiting for. The glyph says how it went without a word.
+                //
+                // A refusal is not a failure — nothing broke, someone said no — so it gets its own
+                // mark rather than the cross.
+                let refused = *state == ToolState::Failed && output.contains("declined");
                 let (glyph, colour) = match state {
                     ToolState::Running => ("⏺", WARN),
                     ToolState::Ok => ("✓", OK),
+                    ToolState::Failed if refused => ("⊘", WARN),
                     ToolState::Failed => ("✗", BAD),
                 };
-                let mut head = format!("{glyph} {name}");
-                let args = one_line(args);
-                if !args.is_empty() {
-                    head.push_str(&format!("({})", truncate(&args, 60)));
-                }
+                let call = one_line(args);
+                let call = if call.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{name}({call})")
+                };
+                // The tick is the signal, so the call itself stays quiet unless it failed.
+                let body = if *state == ToolState::Failed {
+                    colour
+                } else {
+                    DIM
+                };
+                let room = width.saturating_sub(indent.len() + 2);
                 out.push(Line::from(vec![
-                    Span::styled(indent.to_string(), Style::default()),
-                    Span::styled(head, Style::default().fg(colour)),
+                    Span::styled(format!("{indent}{glyph} "), Style::default().fg(colour)),
+                    Span::styled(truncate(&call, room), Style::default().fg(body)),
                 ]));
-                // A tool's output is context, not conversation: dim, capped, and only the
-                // first lines — the full text is in the session either way.
-                let body = one_line(output);
-                if !body.is_empty() {
-                    let lines: Vec<&str> = output.lines().take(6).collect();
-                    for l in lines {
-                        let l = truncate(l, width.saturating_sub(6));
-                        out.push(Line::from(vec![
-                            Span::styled(format!("{indent}│ "), Style::default().fg(FAINT)),
-                            Span::styled(l, Style::default().fg(DIM)),
-                        ]));
-                    }
-                    let shown = output.lines().count();
-                    if shown > 6 {
-                        out.push(Line::from(Span::styled(
-                            format!("{indent}│ … {} more line(s)", shown - 6),
-                            Style::default().fg(FAINT),
-                        )));
-                    }
-                }
+                on_rule = false;
             }
             Block::Note { kind, text } => {
                 let (glyph, colour) = match kind {
@@ -266,6 +301,7 @@ fn build_lines_of(blocks: &[Block], app: &App, width: usize, height: usize) -> V
                     NoteKind::Warn => ("!", WARN),
                     NoteKind::Error => ("✗", BAD),
                 };
+                on_rule = false;
                 for (i, l) in wrap(text, width.saturating_sub(4)).iter().enumerate() {
                     let head = if i == 0 { glyph } else { " " };
                     out.push(Line::from(vec![
@@ -1489,6 +1525,136 @@ mod tests {
     /// A line that is still growing must not be printed: the terminal cannot take it back. So the
     /// last block is held out of the count until it stops changing, and everything before it is
     /// final the moment it is drawn.
+    fn rendered(app: &App) -> Vec<String> {
+        transcript_lines(app, 60, usize::MAX)
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect()
+    }
+
+    /// A turn is framed: a rule above the question and below it, and the answer carries its own
+    /// name between rules. One rule, not two — a doubled seam is what makes a transcript look
+    /// assembled rather than written.
+    #[test]
+    fn a_turn_is_framed_by_rules_and_the_answer_has_a_name() {
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.blocks.clear();
+        app.blocks.push(Block::User("why is the sky blue".into()));
+        app.blocks.push(Block::Reply {
+            text: "Rayleigh scattering.".into(),
+            done: true,
+        });
+        let lines = rendered(&app);
+        let rules: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.starts_with('─') && l.chars().all(|c| c == '─'))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            rules.len(),
+            3,
+            "above the question, below it, and after the answer: {lines:#?}"
+        );
+        assert!(
+            lines[rules[0] + 1].starts_with("❯ "),
+            "the question is inside its frame"
+        );
+        assert_eq!(
+            lines[rules[1] + 2],
+            "◐ eclipse",
+            "the answer is named: {lines:#?}"
+        );
+        for pair in rules.windows(2) {
+            assert!(
+                pair[1] - pair[0] > 1,
+                "never two rules in a row: {lines:#?}"
+            );
+        }
+        // And the closing rule of a turn is followed by nothing but a blank line.
+        assert_eq!(lines[rules[2] + 1], "");
+    }
+
+    /// A tool call is one line: what it printed is in the log, not in the conversation.
+    #[test]
+    fn a_tool_call_is_one_line_and_says_how_it_went() {
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.blocks.clear();
+        for (state, output, want) in [
+            (ToolState::Ok, "2026-11-30", "✓"),
+            (ToolState::Failed, "exit code: 1", "✗"),
+            (ToolState::Failed, "declined: not mine to write", "⊘"),
+        ] {
+            app.blocks.clear();
+            app.blocks.push(Block::Tool {
+                name: "shell".into(),
+                args: r#"{"command":"date"}"#.into(),
+                state,
+                output: output.into(),
+            });
+            let lines = rendered(&app);
+            assert_eq!(
+                lines.len(),
+                1,
+                "one line per call, whatever it printed: {lines:#?}"
+            );
+            assert!(
+                lines[0].contains(want),
+                "{state:?} wants {want}: {}",
+                lines[0]
+            );
+            assert!(
+                lines[0].contains(r#"shell({"command":"date"})"#),
+                "the call is named, not its output: {}",
+                lines[0]
+            );
+            assert!(
+                !lines[0].contains("exit code") && !lines[0].contains("stdout"),
+                "the output stays in the log: {}",
+                lines[0]
+            );
+        }
+    }
+
+    /// A turn that only called tools has no answer of its own: it must not leave an empty card with
+    /// a name on it, which is what the tool-calling message would otherwise render as.
+    #[test]
+    fn a_turn_with_no_text_draws_no_card() {
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.blocks.clear();
+        app.blocks.push(Block::User("date".into()));
+        app.blocks.push(Block::Tool {
+            name: "shell".into(),
+            args: "{}".into(),
+            state: ToolState::Ok,
+            output: String::new(),
+        });
+        app.blocks.push(Block::Reply {
+            text: String::new(),
+            done: true,
+        });
+        let lines = rendered(&app);
+        assert!(
+            !lines.iter().any(|l| l == "◐ eclipse"),
+            "no name without an answer: {lines:#?}"
+        );
+    }
+
     #[test]
     fn a_block_is_only_finished_once_it_stops_changing() {
         let mut app = App::new(

@@ -947,6 +947,25 @@ The scale is set so the rim's outer edge lands on the edge of the cell grid: the
 the master's box is not drawn, so scaling to it would leave the mark in the middle of the space it
 was given.
 
+## The transcript reads as a document
+
+Three things make the printed transcript readable rather than merely complete, and each of them is a
+decision about what *not* to print:
+
+- **A turn is framed.** The question gets a rule above and below; the answer gets a rule, a name and a
+  closing rule. `rule_line` is emitted once between two framed blocks, tracked by an `on_rule` flag —
+  two rules in a row is the seam that gives an assembled transcript away.
+- **An answer with no text draws no card.** The message that carries only `tool_calls` has empty
+  content; rendering it would put a name on an empty frame.
+- **A tool call is one line.** `✓ shell({"command": "date"})`, coloured by outcome, with the arguments
+  truncated to the line. The output — exit code, stdout, stderr — goes to `<state>/log/<session>.log`
+  by way of `App::log_tool`, appended as it arrives. The transcript is a record of what was asked and
+  answered; the log is the record of what was run. Keeping both in one column means the answer is
+  buried under its own plumbing.
+
+`UNSAVED` log files are named `unsaved.log`, and the path is best-effort: a full disk costs the log
+line, never the turn.
+
 ## Structured output
 
 A reply that will be parsed is a request, not a wish: `RunOptions.output_schema` shapes the turn,

@@ -815,6 +815,48 @@ impl App {
 
     /// Fold a runtime event into state. Every arm must be quiet: a run emits hundreds of
     /// deltas and the terminal is redrawn on the loop's schedule, not per event.
+    /// Where a tool call's full output goes: `<state>/log/<session>.log`, beside the sessions it
+    /// belongs to. The transcript prints one line per call and nothing else, so this file is what
+    /// answers "what did that command actually print?" after the fact.
+    fn tool_log_path(&self) -> Option<std::path::PathBuf> {
+        let env = eclipse_core::config::process_env;
+        let state = eclipse_core::config::state_dir_for(&env, self.profile.as_deref())?;
+        let file = match &self.session {
+            Some(id) => format!("{id}.log"),
+            None => "unsaved.log".to_string(),
+        };
+        Some(state.join("log").join(file))
+    }
+
+    /// Best effort: a transcript that refuses to scroll because a log directory could not be created
+    /// would be a worse trade than losing the log.
+    fn log_tool(&self, name: &str, args: &str, output: &str, is_error: bool) {
+        use std::io::Write as _;
+        let Some(path) = self.tool_log_path() else {
+            return;
+        };
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+        else {
+            return;
+        };
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(
+            file,
+            "--- {stamp} {name} {} ---\n{name}({args})\n{}",
+            if is_error { "ERROR" } else { "ok" },
+            output.trim_end()
+        );
+    }
+
     pub fn on_event(&mut self, event: AgentEvent) {
         self.ticks = self.ticks.wrapping_add(1);
         match event {
@@ -882,9 +924,13 @@ impl App {
                 let target = self.blocks.iter().position(|b| {
                     matches!(b, Block::Tool { name: n, state: ToolState::Running, .. } if *n == name)
                 });
+                let mut logged = None;
                 if let Some(i) = target {
                     if let Block::Tool {
-                        state, output: o, ..
+                        state,
+                        output: o,
+                        args,
+                        ..
                     } = &mut self.blocks[i]
                     {
                         *state = if is_error {
@@ -892,8 +938,14 @@ impl App {
                         } else {
                             ToolState::Ok
                         };
-                        *o = output;
+                        logged = Some(args.clone());
+                        *o = output.clone();
                     }
+                }
+                // The transcript prints one line per call, so this file is the only place the
+                // output is kept in full.
+                if let Some(args) = logged {
+                    self.log_tool(&name, &args, &output, is_error);
                 }
                 self.activity = Activity::Requesting;
             }

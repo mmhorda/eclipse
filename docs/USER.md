@@ -1678,6 +1678,13 @@ from the tools: a skill is Markdown the agent reads, not something it calls. It 
 `Block` like any other, so it scrolls away as soon as there is a conversation — on a short
 terminal a pane that stays put would eat the screen.
 
+A turn is framed. Your question sits between two rules, the answer sits under a line that names it
+(`◐ eclipse`) and is closed by a rule of its own, and tool calls sit between them as one line each —
+`✓ shell({"command": "date"})`. The glyph is the whole verdict: `✓` ran, `✗` failed, `⊘` was declined,
+`⏺` is still going. What a call printed is not in the conversation at all; it goes to
+`~/.eclipse/state/log/<session>.log`, which is where to look when you want to know what a command
+actually said.
+
 The mark is the logo, drawn in the terminal rather than pasted into it: a rim of amber dots with the
 light on one side, and the dark disc left to your terminal's own background. It is the same picture
 as `assets/logo/eclipse-mark.svg` reduced to what a terminal can say — no background is painted, so
