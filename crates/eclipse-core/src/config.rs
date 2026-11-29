@@ -137,8 +137,10 @@ pub fn seed_context_files(memory_dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 mod check;
+mod settings;
 
 pub use check::{unknown_keys_in_file, UnknownKey};
+pub use settings::{parse_value, set_in_text, set_list_in_text, unset_in_text, Applies, Setting};
 
 /// `$ECLIPSE_CONFIG` or `<config_dir>/config.toml`.
 pub fn config_path(env: EnvFn) -> Option<PathBuf> {
@@ -1580,9 +1582,27 @@ fn redact(value: &mut toml::Value) {
 /// A key that holds a secret. `_env` keys are the *name* of a variable, not its value, so
 /// they are printed as they are — hiding `api_key_env = "MY_KEY"` would make the output
 /// less useful without making it safer.
-fn is_secret_key(key: &str) -> bool {
+pub(crate) fn is_secret_key(key: &str) -> bool {
     let k = key.to_ascii_lowercase();
     if k.ends_with("_env") {
+        return false;
+    }
+    // A unit suffix says "a count of these", not "one of these": `window_tokens` is how big the
+    // context window is, and redacting it hid a number a person needs to set.
+    const COUNTS: &[&str] = &[
+        "_tokens",
+        "_chars",
+        "_secs",
+        "_ms",
+        "_count",
+        "_size",
+        "_hours",
+        "_days",
+        "_bytes",
+        "_iterations",
+        "_call",
+    ];
+    if COUNTS.iter().any(|suffix| k.ends_with(suffix)) {
         return false;
     }
     k == "api_key"
@@ -1818,12 +1838,26 @@ check = "daily"
 # releases = "https://api.github.com/repos/mmhorda/eclipse/releases/latest"
 
 [hooks]
-# In-process hooks on the agent loop. ON BY DEFAULT: a secret in a tool result (a `.env` you
-# read, a command that prints a key) would go to the model and into the stored session, so
-# `redact-secrets` replaces it with `[redacted:<kind>]` first and says so on stderr. This list
-# is the run order. `order = []` turns every hook off. It scans tool *output* only: what you
-# type, and the arguments the model writes for a tool, are not scanned.
-order = ["redact-secrets"]
+# In-process hooks on the agent loop. BOTH ON BY DEFAULT, and for the same reason: what the
+# agent does not know it will get wrong.
+#   recall-sessions  puts the closest earlier sessions in front of the model before its first
+#                    request — a computed full-text search over this profile's archive, no
+#                    model call. A tool the model may call only helps a model that suspects
+#                    it should ask; a memory is knowing before you answer.
+#   redact-secrets   keeps a secret out of a tool result (a `.env` you read, a command that
+#                    prints a key) before it reaches the model or the stored session.
+# This list is the run order. `order = []` turns every hook off.
+order = ["recall-sessions", "redact-secrets"]
+
+[hooks.recall-sessions]
+# How many earlier sessions one prompt may recall, and the hard cap on the text that adds.
+# A prompt shorter than `min_query_chars` is not searched: "yes" is not a query.
+results = 3
+budget_chars = 1200
+min_query_chars = 24
+# Off, because this is a memory of *earlier* sessions and the current transcript is already in
+# the request. Turn it on to search the session being written too.
+include_this_session = false
 
 [hooks.redact-secrets]
 # Literal strings that must never be redacted (a fixture key you use in tests, say). Matched
@@ -1924,7 +1958,13 @@ pub fn toml_value(text: &str, section: &str, key: &str) -> Option<String> {
 /// the real one; otherwise the key is added under the section header, and the section itself
 /// is appended if it was missing.
 pub fn toml_set_string(text: &str, section: &str, key: &str, value: &str) -> String {
-    let quoted = format!("{key} = \"{}\"", escape_toml(value));
+    toml_set_value(text, section, key, &format!("\"{}\"", escape_toml(value)))
+}
+
+/// Set `[section] key = <value>` where `value` is already TOML — `9000`, `true`, `["a", "b"]`,
+/// `"text"` with its quotes. The line-editing rules are [`toml_set_string`]'s.
+pub fn toml_set_value(text: &str, section: &str, key: &str, value: &str) -> String {
+    let quoted = format!("{key} = {value}");
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     let mut in_section = false;
     let mut header_at: Option<usize> = None;
@@ -1962,6 +2002,34 @@ pub fn toml_set_string(text: &str, section: &str, key: &str, value: &str) -> Str
             lines.push(String::new());
             lines.push(format!("[{section}]"));
             lines.push(quoted);
+        }
+    }
+    join_lines(lines)
+}
+
+/// Comment `[section] key = …` out of this TOML text, so the file falls back to the default.
+///
+/// Commented, not deleted: the neighbours of that line explain the key, and a person who unsets
+/// `web.port` should still be able to see what it is called. A key that is not there at all is
+/// left alone — unsetting what is already unset is not an error.
+pub fn toml_comment_out(text: &str, section: &str, key: &str) -> String {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let mut in_section = false;
+    for line in lines.iter_mut() {
+        let trimmed = line.trim();
+        if let Some(name) = section_header(trimmed) {
+            in_section = name == section;
+            continue;
+        }
+        if !in_section || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((k, _)) = key_value(trimmed) {
+            if k == key {
+                let indent: String = line.chars().take_while(|c| c.is_whitespace()).collect();
+                *line = format!("{indent}# {trimmed}");
+                return join_lines(lines);
+            }
         }
     }
     join_lines(lines)
@@ -2112,12 +2180,17 @@ mod tests {
     }
 
     #[test]
-    fn redact_secrets_is_on_by_default_when_there_is_no_hooks_section() {
+    fn the_memory_and_the_filter_are_on_by_default_when_there_is_no_hooks_section() {
+        let want = crate::hooks::DEFAULT_ORDER;
         let c = load_hooks("[agent]\nmax_iterations = 3\n").unwrap();
-        assert_eq!(c.hooks.order, ["redact-secrets"]);
-        assert_eq!(Config::default().hooks.order, ["redact-secrets"]);
+        assert_eq!(c.hooks.order, want);
+        assert_eq!(Config::default().hooks.order, want);
         let c = load_hooks("").unwrap();
-        assert_eq!(c.hooks.order, ["redact-secrets"]);
+        assert_eq!(c.hooks.order, want);
+        assert!(
+            want.contains(&"recall-sessions"),
+            "a memory that has to be switched on is one nobody has"
+        );
     }
 
     #[test]
@@ -2129,7 +2202,7 @@ mod tests {
     #[test]
     fn a_settings_table_alone_keeps_the_default_order() {
         let c = load_hooks("[hooks.redact-secrets]\nallow = [\"fixture-key\"]\n").unwrap();
-        assert_eq!(c.hooks.order, ["redact-secrets"]);
+        assert_eq!(c.hooks.order, crate::hooks::DEFAULT_ORDER);
     }
 
     #[test]
@@ -2137,7 +2210,10 @@ mod tests {
         let err =
             load_hooks("[hooks]\norder = [\"redact-secrets\", \"redact-secret\"]\n").unwrap_err();
         assert!(err.contains("`redact-secret`"), "{err}");
-        assert!(err.contains("Hooks that exist: redact-secrets"), "{err}");
+        assert!(
+            err.contains("Hooks that exist: recall-sessions, redact-secrets"),
+            "{err}"
+        );
         assert!(err.contains("config.toml"), "the file is named: {err}");
     }
 
@@ -2219,22 +2295,26 @@ mod tests {
         assert!(STARTER_CONFIG.contains("ON BY DEFAULT"));
         assert!(STARTER_CONFIG.contains("order = []"));
         let c = parse_text(STARTER_CONFIG).unwrap();
+        // Properties, not a restatement of the defaults: the starter file has to write the
+        // order this build actually defaults to, and every table in it has to survive
+        // validation — a sample config that fails `validate` is a first run that cannot start.
         assert_eq!(
-            c.hooks,
-            HooksConfig {
-                order: vec!["redact-secrets".into()],
-                settings: [(
-                    "redact-secrets".to_string(),
-                    toml::Value::Table(
-                        [("allow".to_string(), toml::Value::Array(vec![]))]
-                            .into_iter()
-                            .collect()
-                    )
-                )]
-                .into_iter()
-                .collect(),
-            }
+            c.hooks.order,
+            crate::hooks::DEFAULT_ORDER,
+            "the starter config writes the order it ships with"
         );
+        assert_eq!(c.hooks.order, Config::default().hooks.order);
+        let recall = match c.hooks.settings.get("recall-sessions") {
+            Some(toml::Value::Table(t)) => t,
+            other => panic!("[hooks.recall-sessions] is missing from the starter: {other:?}"),
+        };
+        assert_eq!(
+            recall.get("results").and_then(toml::Value::as_integer),
+            Some(3),
+            "the value in the file is the value in the struct"
+        );
+        assert!(c.hooks.settings.contains_key("redact-secrets"));
+        crate::hooks::validate(&c.hooks).expect("the starter config's hooks validate");
     }
 
     #[test]

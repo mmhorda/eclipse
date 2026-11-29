@@ -1329,8 +1329,15 @@ mod tests {
 
     #[tokio::test]
     async fn a_childs_tool_output_is_redacted_when_the_parent_has_the_redact_hook() {
+        // One hook named, so this proves the child inherited `redact-secrets` rather than
+        // counting whatever the default order happens to be.
+        let cfg = crate::config::Config::from_toml_str("[hooks]\norder = [\"redact-secrets\"]\n")
+            .unwrap();
         let hooks = crate::hooks::from_config_reporting(
-            &crate::config::Config::default(),
+            &cfg,
+            &crate::session::SessionStore::new(
+                std::env::temp_dir().join(format!("eclipse-delegate-{}", std::process::id())),
+            ),
             crate::hooks::Reporting::to(Arc::new(|_| {})),
         )
         .unwrap();

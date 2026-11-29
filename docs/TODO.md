@@ -6,21 +6,23 @@ milestone below carries the design decisions already made so they are not re-lit
 
 - **Name:** Eclipse (repo, binaries, config/state directories, `ECLIPSE_*` env vars).
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
-- **Status:** 0.4.1, alpha, **public**. M1–M22 are done: the core loop, the CLI, the full-screen
+- **Status:** 0.5.0, alpha, **public**. M1–M24 and M26 are done: the core loop, the CLI, the full-screen
   TUI, the loopback dashboard, sessions in SQLite with search, streaming, cancellation,
   approvals (in and out of process), plugins (command and MCP), profiles, skills, scripts,
   `execute_code`, deferred tools, compaction, provider routes and fallback, structured output,
-  scheduled prompts and upgrades on both channels (a checkout, or a release tarball). **1 102
-  tests**, `fmt` + `clippy -D warnings` clean, CI green on every push. **No open issue:** M8 was
-  the last one and closed with 0.4.1.
+  scheduled prompts and upgrades on both channels (a checkout, or a release tarball). **1 151
+  tests** at 0.5.0, `fmt` + `clippy -D warnings` clean, CI green on every push. **No open
+  issue:** M8 was the last one and closed with 0.4.1.
 - **Repo:** https://github.com/mmhorda/eclipse (Apache-2.0), **public since 2026-11-28**, with
   `v0.1.0`, `v0.2.0`, `v0.3.0`, `v0.3.1`, `v0.4.0` and `v0.4.1` tagged and released as x86_64
   Linux tarballs with `SHA256SUMS`. The repository is the only remote copy, so a push is the
   backup. The update notice works because the URL answers without a token.
 - **Since 0.3.0:** the dashboard takes a CSRF token for writes and no longer locks out a
   browser reporting `Origin: null` (0.3.1); `shell` runs commands in a namespace through
-  bubblewrap — `process` by default, `fs` for a read-only machine (0.4.0–0.4.1). **Next:**
-  M23 sessions, M24 settings and `eclipse doctor`, M25 the gateway, then the auxiliaries.
+  bubblewrap — `process` by default, `fs` for a read-only machine (0.4.0–0.4.1). **Since 0.4.1
+  and unreleased:** M23 — sessions pinned, renamed and deleted from the dashboard — and M26 — the
+  archive injected as memory, on by default. **Next:** M24 settings and `eclipse doctor`, M25 the
+  gateway, then the auxiliaries.
 - **Read next:** [docs/USER.md](USER.md) for how it behaves today,
   [docs/TECHNICAL.md](TECHNICAL.md) for how it is built, [docs/RIG-STUDY.md](RIG-STUDY.md)
   for the gap analysis against rig.rs that M9–M15 come from.
@@ -43,7 +45,7 @@ Commit messages and `CHANGELOG.md` say what changed and when; this file says why
 
 `Order of work` · `Now` · M1 · M2 · M17 · M18 · M3 · M3b · M4 (+ state) · M5 (+ state) · M5.4 ·
 M5.5 · M6 · M16 · M7 · M8 · M9 (+ M9b state) · M10 · M11 · M12 (+ 3 state slices) · M13 · M14 ·
-M22 · M15 · M19 (+ state) · M20 · M21 · M23 · M24 · M25 · Later · Decisions · If this session is dead
+M22 · M15 · M19 (+ state) · M20 · M21 · M23 · M26 · M24 · M25 · Later · Decisions · If this session is dead
 
 ## Order of work
 
@@ -95,16 +97,16 @@ stance entries are decisions 15–18 below; 0.4.0 added the shell isolation it c
 gap, so nothing in M8 is open. The follow-up tail closed with it: **M5.4's leftovers**, **M15's
 `cron --schema`**, **M7's `--no-mcp` and `[plugins] mcp_timeout_secs`**, and **M5.5**.
 
-**The next three are new, and none of them is started.** M23, M24 and M25 below — sessions you
-can manage from the web, settings you can change without editing TOML, and the gateway that keeps
-the whole thing running. The *Later* list keeps the auxiliaries (search, sight, hands) and the
+**The next two are new, and neither is started.** M24 and M25 below — settings you can change
+without editing TOML, and the gateway that keeps the whole thing running. **M23 is done**
+(`## M23 state`), and so is **M26** (`## M26 state`), which was the gap Max found between the two:
+cross-session search existed as a tool and never as a memory. The *Later* list keeps the auxiliaries (search, sight, hands) and the
 session-recall and self-knowledge requests; none of those has a design yet.
 
 **Still to build** — the whole of it, in the order above:
 
 | # | Milestone | Why it is there | Size |
 |---|---|---|---|
-| **M23** | Sessions you can manage: delete, rename, pin, copy the id in the web | the CLI can tidy sessions; the dashboard — where they are actually read — cannot | S–M |
 | **M24** | Settings in the TUI and the web, and `eclipse doctor` | every setting is still a file edit, and a typo is found by a command nobody runs | L |
 | **M25** | The gateway: one process, one unit, the API and the web on one pid | cron, the dashboard and the upgrade check are three things a person must remember to start | L |
 | — | The auxiliaries — search, sight, hands — behind a setup wizard | after installing, three senses are missing; each is a client for something already running locally | L |
@@ -112,18 +114,19 @@ session-recall and self-knowledge requests; none of those has a design yet.
 M1 → M2 → M4 is the spine: config decides where the files live, M2 defines what goes into
 the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved.
 
-## Now — M23, M24 and M25, in that order
+## Now — M25, then the release
 
-**State:** every milestone through M22 is done and released (0.4.1). The three below are the
-plan, agreed with Max on 2026-11-29, in the order he set: the two small user-facing ones first,
-the gateway after — it is the one that wants the other two already there, since a service that
-stays up is only worth having once there is something to configure and clean up.
+**State:** every milestone through **M23** is done. M23 landed after 0.4.1 and is unreleased; the
+plan for the three was agreed with Max on 2026-11-29, in the order he set: the two small
+user-facing ones first, the gateway after — it is the one that wants the other two already there,
+since a service that stays up is only worth having once there is something to configure and clean
+up.
 
 **State:** every milestone the tables below name is **done** — M1, M2, M3, M3b, M4, M5, M5.4, M5.5,
-M5.6, M6, M7, M8, M9, M9b, M10, M11, M12, M13, M14, M15, M16, M17, M18, M19, M20, M21, M22. `.env`, precedence
+M5.6, M6, M7, M8, M9, M9b, M10, M11, M12, M13, M14, M15, M16, M17, M18, M19, M20, M21, M22, M23, M26. `.env`, precedence
 and redaction, `[cli]`, `[web]`, the hook surface, the context files, skills, MCP, durable
 approvals, structured output and compaction are all in, and every one of them drives something
-real; 1 102 tests, `fmt` + `clippy -D warnings` clean, CI green on every push. M1's `[user]` section
+real; 1 119 tests, `fmt` + `clippy -D warnings` clean, CI green on every push. M1's `[user]` section
 landed with M2, which is what it was waiting for.
 
 **What "done" does not mean.** It means the milestone's own acceptance criteria are met and pinned
@@ -150,8 +153,9 @@ Next, in this order:
    **M15 — structured output** with it (`## M15 state`). Nothing in the loop-maturity table is
    open. ~~**M7** (MCP plugin kind)~~ and ~~**M8** (hardening leftovers)~~ are **done** as well;
    the **M5.4 leftovers** are closed too, as is `cron --schema`.
-5. **M23 — sessions you can manage.** Delete and rename already exist in the CLI; the web has
-   neither, and nothing pins anything. Small, and it removes a reason to open a terminal.
+5. ~~**M23 — sessions you can manage.**~~ — **done** (`## M23 state`). Pinned is a column, all
+   three write actions are in the dashboard behind the CSRF token, and every surface lists
+   through the one ordering rule.
 6. **M24 — settings in both surfaces, and `eclipse doctor`.** `config` can write a starter file,
    show the result and check it; it cannot change one key. A settings pane in the TUI, a page in
    the web, one `config set` behind both, and a doctor that finds and fixes what is broken —
@@ -2384,6 +2388,52 @@ What it needs:
 otherwise take it; delete removes all three records; and every one of those writes is refused
 without the CSRF token, pinned by a test. Size **S–M**.
 
+### M23 state — what landed
+
+**Done.** Pinning exists in one column and one ordering rule; the three writes are in the
+dashboard on the guard that already protects `/api/model`, and each calls the store function the
+terminal calls.
+
+- **`pinned` is a column on `sessions`** (`INTEGER NOT NULL DEFAULT 0`), not a title prefix and not
+  a sidecar. `SessionInfo.pinned`, `SessionStore::set_pinned(id, bool)`. `list()` orders
+  `pinned DESC, updated_ms DESC, id DESC` — and because `sessions list`, the `/resume` picker and
+  the dashboard all list through `list()`, that is one rule in one place. `-c` sorts by
+  `updated_ms` on purpose: "the most recently used", not "the top of the row".
+- **The migration.** `Db::open` adds the column with a `PRAGMA table_info`-guarded `ALTER TABLE`.
+  `CREATE TABLE IF NOT EXISTS` says nothing about a table that already exists, so a database from
+  0.4.1 would have kept opening and failed later with "no such column" on somebody's real state
+  directory. `a_database_from_before_pinning_gains_the_column_in_place` writes the release schema
+  by hand and then pins the row it finds.
+- **A pin outranks retention, and a prune says so.** `prune_candidates` returns a `PrunePlan`
+  (`candidates`, `pinned_kept`); `AutoPrune::Pruned` carries `pinned_kept` too. `sessions prune`
+  prints `N pinned session(s) were out of reach`, auto-prune appends `; N pinned kept`. The pin
+  sits *inside* the ageing ranking rather than being lifted out of it, which is what `-s` and
+  `auto_prune`'s `protect` have always done: `keep-count 1` with two sessions keeps one session,
+  and if that one is pinned the prune removes nothing rather than removing two.
+- **CLI:** `sessions pin <id>` / `sessions unpin <id>`, and `sessions list` marks a pinned row
+  `★`. **TUI:** the `/resume` detail line says `pinned` after the message count, so an old
+  session above a newer one is explained rather than looking like a bug.
+- **Web:** `POST /api/sessions/:id/rename|pin|delete`, each 404 on an unknown id and 400 with the
+  store's own wording for a title it refuses. The page shows the actions on hover (pin/unpin,
+  rename, copy id, delete), the row carries `★`, and the list is rebuilt from `GET /api/sessions`
+  after every write and at the end of every run — built with `createElement`/`textContent`, so a
+  title a person typed is never markup. `rename` uses the browser's own prompt; `delete` asks
+  first; `copy id` uses the clipboard and needs no token because it changes nothing.
+- **Tests:** the store (`a_pinned_session_sorts_first_and_is_never_a_prune_candidate`, the
+  migration test), the CLI end to end (`sessions_pin_puts_a_session_first_and_out_of_a_prune_s_reach`
+  — pin, prune, unpin, prune), and the dashboard (`a_rename_in_the_dashboard_is_the_rename_the_terminal_reads`,
+  `a_pin_in_the_dashboard_puts_a_session_first_and_keeps_a_prune_off_it`,
+  `deleting_from_the_dashboard_takes_the_transcript_title_and_memory`,
+  `every_session_write_is_refused_without_the_csrf_token`,
+  `a_session_write_names_an_unknown_session_rather_than_creating_one`).
+
+**Deliberately not done.** No export from the web (a binary download is a different job), no
+multi-select or bulk delete, no tags or folders, no "archived" flag — pin is the whole ordering
+story. `rename` and `delete` are not keyboard shortcuts; they are buttons on a row that already
+does one thing on click. There is no undo: delete is the whole session, because a soft delete is a
+query every later reader has to remember to exclude. A web title is not marked as web-written, and
+nothing records which surface last touched a session.
+
 ## M24 — Settings in both surfaces, and `eclipse doctor`
 
 **Where this stands:** `eclipse config` can `init` a starter file, print its `path`, `show` the
@@ -2417,6 +2467,59 @@ What it needs:
   a value the loader would reject cannot be saved; a deliberately broken plugin is found by
   `doctor`, disabled by `doctor --fix`, and the following run starts without it and names it; and
   `doctor` on a healthy install prints one line and exits 0. Size **L**.
+
+### M24 state — what landed
+
+**Done, on `feat/m24-settings-and-doctor`, five commits.**
+
+- **24a — one catalogue, and `config set`.** `Config::settings()` derives the list of keys, their
+  values, their defaults and whether a key holds a secret from the config itself, so `config keys`,
+  `config set key value`, `config unset key`, `/settings`, `/set`, the dashboard's `/api/settings`
+  and `doctor` all read one list. A write is **proved before it lands**: the edited text is parsed
+  again and refused if the loader would reject it, and the key is refused by name with a
+  did-you-mean list when nothing reads it. Comments in the file survive, because the write edits text
+  rather than re-serialising the document. `unset` comments the line out, so the default comes back
+  and the value is still there to read.
+- **24a, the bug it found:** `is_secret_key` matched any key containing `token`, so
+  `context.window_tokens` — a count — was redacted. A secret is a credential, not a word.
+- **24b — `eclipse doctor`.** Probes: config loads, provider answers (`--offline` skips it), layout,
+  permissions, the session database and full-text search, stale locks, plugins, skills, and whether
+  the shell isolation the config asks for is available on this machine. Every finding carries the
+  command that fixes it; `--fix` applies the repairs that need no judgement (create a directory,
+  restore `0600`, clear a lock whose holder is gone, disable a plugin whose directory is missing) and
+  then re-reads, so the summary describes the state it leaves. `--strict` exits 1 on warnings,
+  `--json` is one object, `--enable NAME` puts a plugin back. A config that does not load is the first
+  finding rather than a refusal to run — a doctor that will not diagnose the thing it exists for is
+  useless. A broken *skill* is named and left alone: there is no `[skills] disabled` list, and
+  inventing one would be a key with one reader. `session::stale_locks` is the counterpart of
+  `held_locks`: a lock file whose flock is free is one whose holder died.
+- **24c — two terminal bugs, one class.** `ratatui::init()` does not enable mouse capture or
+  bracketed paste, and both omissions were visible bugs. Without capture the wheel arrives as an
+  arrow key, and ↑/↓ walk the prompt history — so the wheel scrolled the command line instead of the
+  transcript. Without bracketed paste every newline in a paste arrives as `Enter`, and `Enter`
+  submits — so pasting a prompt with a blank line in it produced a dozen "a run is in flight"
+  refusals. Both modes are on now, unset before `restore()`; the wheel scrolls three lines a notch
+  and stops following the tail; a short single-line paste goes into the line and anything longer or
+  multi-line becomes `[Pasted #1: 4 line(s), 96 chars]`, kept aside, put back on submit, and deleted
+  whole by backspace.
+- **24d — `/settings` and `/set` in both interfaces.** One module (`settings_cli`) so the full-screen
+  interface and the plain REPL answer with the same words. A secret shows as `(set)`/`(not set)`.
+- **24e — the dashboard.** `GET`/`POST /api/settings` behind the login and CSRF guard, reading and
+  writing the file on every request (the file is what the next run loads), with a panel that filters
+  and edits one key at a time; rows are built as text, never as markup, and a secret's value is
+  `null` in the answer.
+
+**Not done, on purpose:** a broken plugin is disabled by `doctor --fix`, but a *malformed state file*
+is not rewritten from a backup, and there is no `--repair-json`-style recovery — the finding says the
+transcripts are still on disk and stops. Restart notices are per-key text (`setting.applies`), not a
+prompt.
+
+**Done when (from the plan), checked:** every key in the sample config is readable from `/settings`,
+`config keys` and `/api/settings` (63 keys), and writable from all three; a value the loader would
+reject cannot be saved (the write re-parses before it lands); a deliberately broken plugin is found,
+disabled by `--fix`, and the next run starts without it; `doctor --offline` on a healthy install is
+quiet and exits 0.
+
 
 ## M25 — The gateway: one process that stays up
 
@@ -2453,6 +2556,75 @@ What it needs:
 model endpoint is reported by health and by `doctor` rather than by a timeout in the middle of a
 conversation; and a scheduled upgrade check logs what it found without changing anything. Size **L**.
 
+## M26 — Cross-session recall: the archive as memory
+
+**Why it exists.** Max, 2026-11-29: *"cross sessions should feel like memory the way Hermes does
+it. computational search cross sessions."* He was right that it was not there, and the reason is
+worth keeping: `session_search` already searched every session, but only when the model chose to
+ask, and its `query` shape without a session answered from the *current* session — so "3 other
+sessions had matches" named none of them and the pointer was a dead end. The mechanism existed;
+the reach did not.
+
+**What it is.** Two halves, both computed, neither one a model call:
+
+1. **`recall-sessions`, an `on_completion_call` hook, on by default.** Before the first model
+   request of each prompt it searches this profile's archive for the prompt's content words and
+   injects the closest earlier sessions as a labelled document ahead of the conversation. One
+   row per session, scored by how many of the prompt's terms the row holds, capped by
+   `results` and `budget_chars`, silent when there is nothing. The gate is that the newest
+   message is the user's: once per prompt, never again for that prompt's tool round-trips.
+2. **`session_search` with an archive shape.** A `query` with no `session` searches every session
+   and answers with the sessions that matched — id, title, age, row — so the model can follow a
+   pointer instead of being told one exists. Naming a session narrows it, and a miss still lists
+   which other sessions matched.
+
+**Done when:** a fact that exists only in an earlier session's transcript is in the first request
+of a new session, with the session named and the way to read around it; the hook fires once per
+prompt; a prompt with no match, or one shorter than `min_query_chars`, changes nothing; the
+injected text never exceeds `budget_chars` with its pointer included; the archive search names
+every session it matched; and a run with the hook off cannot answer from an earlier session when
+the lookup tools are disabled too. Size **M**.
+
+### M26 state — what landed
+
+**Done, and verified twice: by test and by hand against the local model.**
+
+- `hooks::RecallSessions` with `RecallSettings { results, budget_chars, min_query_chars,
+  include_this_session }`, `SHIPPED` and `DEFAULT_ORDER` carrying it, `describe()` naming both
+  hooks in `config show`, and the starter config documenting the table. `hooks::from_config`
+  now takes `&SessionStore` — the one builder, so a hook cannot invent its own state directory.
+- `recall_terms` (content words, stopwords, dedupe, ten max) is a public function with its own
+  test: it is the part that decides what the archive is asked, and it must be the same answer
+  twice for the same sentence.
+- A shared `session::ago_words` renders "3d ago" for both the hook and the tool, so the two
+  surfaces cannot spell an age differently.
+- `session_search`: `query` without `session` is archive-wide (at most three rows per session, so
+  one chatty conversation cannot fill the list), names each session with its title and age,
+  marks a hit in the running session `this session`, and closes with the way to read around a
+  row. A named session that misses lists the sessions that matched instead of counting them.
+- **Tests.** Hook: injects an earlier session and not the current one; `include_this_session`
+  brings it back; a short prompt and a tool round-trip both proceed untouched; no match is
+  silent; a budget that cannot fit the heading and the pointer injects nothing, one that can
+  never exceeds it; a setting out of range is refused with its bounds. Tool: archive-wide search
+  names every session it found; a narrowed search still names the others. End to end
+  (`tests/hooks_wiring.rs`): a real `Agent` from a real config puts an earlier session in the
+  **first** request and injects it exactly once.
+- **By hand, on the local model** (`inkling-2-mini` on `:18045`, two scratch profiles): with
+  `shell`, `memory`, `session_search`, `script`, `fetch` and `execute_code` all disabled, a
+  prompt asking for a code that only exists in an earlier transcript is answered correctly, and
+  stderr carries `note: recall-sessions added 2 excerpts from 2 earlier session(s)`. The same
+  blind setup with `order = ["redact-secrets"]` answers *"I don't have a vault or its unlock
+  code"* — which is what makes the first run mean something.
+
+**Deliberately not done.** The rest of Hermes' shape set: lineage dedup (two compressions of the
+same conversation are not two conversations), demotion of automation sources so a busy `cron`
+job cannot crowd out the user's own sessions, adaptive hydration (only the top hit carrying a
+full bookend window), and a browse-recents shape. Also not done: recalling memories *written* by
+the `memory` tool rather than rows of transcripts (different store, different budget), and any
+ranking by embeddings — FTS plus term overlap is what fits inside a hook that runs on every
+prompt. `recall-sessions` has no per-turn "why" in the transcript: its note is on stderr, and the
+injected block itself says which session and row each line came from.
+
 ## Later — asked for, not scheduled
 
 Not milestones. Nothing here has a design yet, none of it blocks the order above, and all of it
@@ -2474,24 +2646,12 @@ is a request rather than a plan: kept so it is not lost in a chat log.
   mid-task. Order: search first (cheapest, biggest unlock), then vision, then the browser
   (heaviest, and the one that needs a container). Not scheduled.
 
-- **session_search, Hermes-shaped.** Eclipse ships a `session_search` tool (three shapes:
-  the window a `[#N]` names, a keyword search, the newest rows; session-scoped by default).
-  Hermes' is bigger and deliberately not LLM-driven: FTS5 discovery over the archive deduped
-  by compression lineage, with a demotion pass so automation sources (cron) cannot starve the
-  user's own interactive sessions, adaptive detail hydration (only the top result carries a
-  full bookend window; the rest get the anchor row), scroll-around-a-message, in-session
-  search, a whole-session read, and a browse-recents shape. Two differences, both worth
-  closing, in order of value: (a) **inject the recall rather than only letting the model
-  ask for it** — Hermes' memory providers prefetch keyed on the user's text (computed, no
-  model call) and put the result in the system prompt, so the agent knows the facts before
-  the first model request; the tool remains the escape hatch for detail. Eclipse has the
-  store and the FTS to do the same (`store.search`), and the compiled handoff already cites
-  `[#N]` refs — an auto-injected prefetch of the top matches plus a one-line "use
-  session_search for detail" pointer would cover both. (b) **The full shape set** (discovery
-  with lineage dedup and demotion, scroll, read, browse) — the current three-shape tool
-  covers the handoff's needs but not "what did we do earlier" for long sessions.
-  Max, 2026-11-29: "check how it is done and do the same way on eclipse. i like how it works."
-  Not scheduled; needs a design pass (a prefetch gate and its failure mode first).
+- **The rest of `session_search`, Hermes-shaped.** M26 closed the two halves that mattered —
+  the injected recall and archive-wide discovery. What remains of Hermes' shape set is lineage
+  dedup (a session compressed twice is one conversation, not two), demotion so an automation
+  source cannot starve the user's own sessions, adaptive hydration (only the top hit carrying a
+  full bookend window), and a browse-recents shape. Each is a ranking refinement on a mechanism
+  that now exists; none is scheduled.
 
 - **Eclipse knows how to use and extend Eclipse.** The user should be able to ask the agent
   how to use or extend Eclipse — its features, configuration and plugins — and get a real
@@ -2597,7 +2757,7 @@ is a request rather than a plan: kept so it is not lost in a chat log.
 ```sh
 cd ~/src/eclipse
 git pull                              # repo: github.com/mmhorda/eclipse
-CARGO_NET_OFFLINE=1 ./verify.sh      # 1 102 tests, fmt + clippy, must be green
+CARGO_NET_OFFLINE=1 ./verify.sh      # 1 151 tests, fmt + clippy, must be green
 ./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why
 ```
 

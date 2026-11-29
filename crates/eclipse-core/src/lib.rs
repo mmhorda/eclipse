@@ -8,6 +8,7 @@ pub mod config;
 pub mod context;
 pub mod context_files;
 pub mod cron;
+pub mod doctor;
 pub mod dotenv;
 pub mod error;
 pub mod hooks;

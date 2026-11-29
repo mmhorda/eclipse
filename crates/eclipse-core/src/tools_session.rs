@@ -58,6 +58,112 @@ impl SessionSearchTool {
         }
         out
     }
+
+    /// A keyword search: over the whole archive when no session is named, over one when it is.
+    ///
+    /// The archive shape is the one that makes "what did we do earlier" answerable: it lists
+    /// the sessions that matched, with ids, so the model can read around any row it likes. A
+    /// named session narrows the rows and still counts the others, naming them — a note that
+    /// says "3 other sessions matched" without saying which is a dead end.
+    fn search(
+        &self,
+        query: &str,
+        named: &str,
+        current: &str,
+        limit: usize,
+    ) -> Result<String, ToolError> {
+        let hits = self
+            .store
+            .search(query, limit.clamp(1, 10))
+            .map_err(store_error)?;
+        let clean = crate::compact::clean(query, 120);
+        let listed = self.store.list().map_err(store_error)?;
+        let by_id: std::collections::HashMap<&str, &crate::session::SessionInfo> =
+            listed.iter().map(|s| (s.id.as_str(), s)).collect();
+
+        let label = |id: &str| -> String {
+            if !current.is_empty() && id == current {
+                return "this session".to_string();
+            }
+            let mut out = format!("session `{id}`");
+            if let Some(title) = by_id.get(id).and_then(|i| i.title.as_deref()) {
+                let title = title.trim();
+                if !title.is_empty() {
+                    out.push_str(&format!(" \"{}\"", crate::compact::clean(title, 60)));
+                }
+            }
+            out
+        };
+
+        let mine: Vec<&crate::session::SearchHit> = if named.is_empty() {
+            // At most three rows from one session, so one chatty conversation cannot fill a
+            // list that is meant to be a map of where a topic lives.
+            let mut per_session: std::collections::HashMap<&str, usize> = Default::default();
+            hits.iter()
+                .filter(|h| {
+                    let seen = per_session.entry(h.session_id.as_str()).or_insert(0);
+                    *seen += 1;
+                    *seen <= 3
+                })
+                .collect()
+        } else {
+            hits.iter().filter(|h| h.session_id == named).collect()
+        };
+
+        if mine.is_empty() {
+            let mut elsewhere: Vec<&str> = hits
+                .iter()
+                .map(|h| h.session_id.as_str())
+                .filter(|id| named.is_empty() || *id != named)
+                .collect();
+            elsewhere.sort_unstable();
+            elsewhere.dedup();
+            if elsewhere.is_empty() {
+                return Ok(format!(
+                    "archive: no message in any session matches \"{clean}\"."
+                ));
+            }
+            let mut names: Vec<String> = elsewhere.iter().map(|id| label(id)).collect();
+            names.truncate(5);
+            return Ok(format!(
+                "session {named}: no message matches \"{clean}\". {} other session(s) had matches: {}. \
+                 Repeat the search without `session` to see them.",
+                elsewhere.len(),
+                names.join(", ")
+            ));
+        }
+
+        let sessions: std::collections::HashSet<&str> =
+            mine.iter().map(|h| h.session_id.as_str()).collect();
+        let mut out = if named.is_empty() {
+            format!(
+                "archive: {} match(es) for \"{clean}\" in {} session(s)",
+                mine.len(),
+                sessions.len()
+            )
+        } else {
+            format!("session {named}: {} match(es) for \"{clean}\"", mine.len())
+        };
+        for hit in &mine {
+            let age = crate::session::ago_words(hit.at_ms);
+            let when = if age.is_empty() {
+                String::new()
+            } else {
+                format!(" · {age}")
+            };
+            out.push_str(&format!(
+                "\n{} · #{}{when} {}: {}",
+                label(&hit.session_id),
+                hit.seq,
+                crate::compact::clean(&hit.role, 12),
+                crate::compact::clean(&hit.snippet, 240)
+            ));
+        }
+        out.push_str(
+            "\nRead around any row with session_search(session=\"<id>\", around_message_id=<n>).",
+        );
+        Ok(out)
+    }
 }
 
 /// A store failure is the tool's failure, and the message is the store's own: it names the
@@ -105,9 +211,10 @@ impl Tool for SessionSearchTool {
     }
 
     fn description(&self) -> &str {
-        "Read this conversation's archive: the rows a compaction cites as [#N], a keyword search \
-over them, or the newest rows. Use it when a handoff mentions something you cannot see, or \
-when the user refers to something from earlier in this session."
+        "Read the session archive: a keyword search across *every* session (or inside one, by \
+naming it), the rows a compaction cites as [#N], or the newest rows. Search first when the \
+user refers to something from earlier — in this session or a previous one — and read the hit \
+with `around_message_id`."
     }
 
     fn parameters(&self) -> Value {
@@ -120,11 +227,11 @@ when the user refers to something from earlier in this session."
                 },
                 "query": {
                     "type": "string",
-                    "description": "Search the archive for these words instead."
+                    "description": "Search every session for these words (all of them in one message). Name `session` to search only that one."
                 },
                 "session": {
                     "type": "string",
-                    "description": "Session to read. Defaults to the one this run is writing to."
+                    "description": "Session to read or to narrow a search to. Defaults to the one this run is writing to for a read; a search without it covers the whole archive."
                 },
                 "window": {
                     "type": "integer",
@@ -147,7 +254,11 @@ when the user refers to something from earlier in this session."
             );
         }
         if let Some(query) = args["query"].as_str() {
-            return format!("search \"{}\"", crate::compact::clean(query, 80));
+            let where_ = match args["session"].as_str().filter(|s| !s.trim().is_empty()) {
+                Some(session) => format!(" in {session}"),
+                None => " across sessions".to_string(),
+            };
+            return format!("search \"{}\"{where_}", crate::compact::clean(query, 80));
         }
         "read the newest rows".to_string()
     }
@@ -167,9 +278,26 @@ when the user refers to something from earlier in this session."
     }
 
     async fn call_scoped(&self, args: Value, scope: &CallScope<'_>) -> Result<String, ToolError> {
-        let named = args["session"].as_str().unwrap_or_default().trim();
+        let named = args["session"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let limit = args["limit"].as_u64().unwrap_or(6).clamp(1, 40) as usize;
+
+        // A search with no session named goes over the whole archive. This is the shape that
+        // makes cross-session recall reachable at all: a pointer to "other sessions" that never
+        // names one is a dead end, and before this the model could only ask about a session it
+        // already knew the id of.
+        if let Some(query) = args["query"].as_str().map(str::trim) {
+            if query.is_empty() {
+                return Err(ToolError::Failed("query is empty".into()));
+            }
+            return self.search(query, &named, &scope.run.session, limit);
+        }
+
         let session = if !named.is_empty() {
-            named.to_string()
+            named
         } else if !scope.run.session.is_empty() {
             scope.run.session.clone()
         } else {
@@ -180,7 +308,6 @@ when the user refers to something from earlier in this session."
         if !self.store.exists(&session) {
             return Err(ToolError::Failed(format!("no such session {session:?}")));
         }
-        let limit = args["limit"].as_u64().unwrap_or(6).clamp(1, 40) as usize;
 
         if let Some(seq) = args["around_message_id"].as_i64() {
             if seq < 0 {
@@ -217,39 +344,6 @@ when the user refers to something from earlier in this session."
                 ),
                 8_000,
             ));
-        }
-
-        if let Some(query) = args["query"].as_str().map(str::trim) {
-            if query.is_empty() {
-                return Err(ToolError::Failed("query is empty".into()));
-            }
-            let hits = self
-                .store
-                .search(query, limit.min(10))
-                .map_err(store_error)?;
-            let mine: Vec<_> = hits.iter().filter(|h| h.session_id == session).collect();
-            if mine.is_empty() {
-                return Ok(format!(
-                    "session {session}: no row matches \"{}\". {} other session(s) had matches — \
-                     repeat the search with that session's id to read them.",
-                    crate::compact::clean(query, 120),
-                    hits.len()
-                ));
-            }
-            let mut out = format!(
-                "session {session}: {} match(es) for \"{}\" — read any one with around_message_id",
-                mine.len(),
-                crate::compact::clean(query, 120)
-            );
-            for hit in mine {
-                out.push_str(&format!(
-                    "\n[#{}] {}: {}",
-                    hit.seq,
-                    hit.role,
-                    crate::compact::clean(&hit.snippet, 240)
-                ));
-            }
-            return Ok(out);
         }
 
         let all = self.store.load(&session).map_err(store_error)?;
@@ -342,35 +436,68 @@ mod tests {
         assert!(err.contains("#99") && err.contains("4 rows"), "{err}");
     }
 
+    /// A search with no session named goes over the whole archive and names every session it
+    /// found — that is what makes "what did we do earlier" reachable; a hit it will not name
+    /// is a hit the model cannot follow.
     #[tokio::test]
-    async fn a_search_returns_refs_and_does_not_leak_another_session() {
+    async fn a_search_without_a_session_covers_the_archive_and_names_where_it_matched() {
         let store = fixture();
-        let text = call(store.clone(), json!({"query": "reload"}))
+
+        let text = call(store.clone(), json!({ "query": "unrelated" }))
             .await
             .unwrap();
-        assert!(text.contains("match(es) for \"reload\""), "{text}");
         assert!(
-            text.contains("[#3]") && text.contains("Next step is the reload"),
-            "a match has to come with its row and its text: {text}"
+            text.contains("archive: 1 match(es) for \"unrelated\" in 1 session(s)"),
+            "{text}"
         );
         assert!(
-            !text.contains("unrelated session"),
-            "a search of one session returned another's text: {text}"
+            text.contains("session `other`"),
+            "the session is named: {text}"
         );
-        // The same store, searched from the other session, finds that one's row — and says so
-        // rather than pretending the words were never said.
-        let other = call(
+        assert!(
+            text.contains("an unrelated session about ports"),
+            "and comes with its text: {text}"
+        );
+
+        // A hit in the session being written says so rather than pretending it is history.
+        let mine = call(store, json!({ "query": "reload" })).await.unwrap();
+        assert!(mine.contains("this session"), "{mine}");
+        assert!(
+            mine.contains("#3") && mine.contains("Next step is the reload"),
+            "a match has to come with its row and its text: {mine}"
+        );
+        assert!(
+            mine.contains("session_search(session="),
+            "and with the way to read around it: {mine}"
+        );
+    }
+
+    /// Narrowing to one session still names the others: "3 other sessions matched" without
+    /// saying which was a dead end before this.
+    #[tokio::test]
+    async fn a_search_named_to_one_session_still_says_which_others_matched() {
+        let store = fixture();
+        let miss = call(
             store.clone(),
-            json!({"query": "unrelated", "session": "other"}),
+            json!({ "query": "unrelated", "session": "s1" }),
         )
         .await
         .unwrap();
-        assert!(other.contains("unrelated session about ports"), "{other}");
-        let miss = call(store, json!({"query": "unrelated"})).await.unwrap();
+        assert!(miss.contains("no message matches"), "{miss}");
         assert!(
-            miss.contains("no row matches") && miss.contains("other session(s) had matches"),
-            "a miss in this session should say where the match is: {miss}"
+            miss.contains("1 other session(s) had matches") && miss.contains("session `other`"),
+            "{miss}"
         );
+
+        // Named, it answers from that session only.
+        let there = call(store, json!({ "query": "unrelated", "session": "other" }))
+            .await
+            .unwrap();
+        assert!(
+            there.contains("session other: 1 match(es)") && there.contains("about ports"),
+            "{there}"
+        );
+        assert!(!there.contains("this session"), "{there}");
     }
 
     #[tokio::test]

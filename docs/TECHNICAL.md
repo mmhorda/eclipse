@@ -228,8 +228,11 @@ a per-turn decision beats a standing one.
 
 ### Reachability: `[hooks]` and `from_config`
 
-`[hooks] order` names shipped hooks; `hooks::from_config(&Config) -> Result<LoopHooks, Error>` is the
-only place that turns the section into hooks, and `Agent::from_config_reporting` calls it once.
+`[hooks] order` names shipped hooks;
+`hooks::from_config(&Config, &SessionStore) -> Result<LoopHooks, Error>` is the only place that
+turns the section into hooks, and `Agent::from_config_reporting` calls it once, after it has
+built the store. It takes the store because `recall-sessions` reads the archive, and a hook that
+derived a session directory of its own would be a second opinion about where sessions live.
 Every run path therefore gets the same hooks — `run`, the REPL, the TUI, each dashboard path and
 the `delegate` child — because they all build their agent there. An embedder that wants its own
 hooks still uses `Agent::with_hooks`.
@@ -242,9 +245,36 @@ nothing, and `hooks::validate` then accounts for every key: unknown name (listin
 exist), duplicate name, unknown table, a table outside `order`, a table for a hook that takes no
 settings, an unknown key (listing the accepted ones), a bad `allow`. `load_with_profile` runs it
 and reports `Error::Parse` naming the file the offending section came from (the profile overlay
-when it has a `[hooks]`, else the main file). An absent `[hooks]` is `order = ["redact-secrets"]`:
-on by default, and `order = []` is the off switch. `order = []` registers no hooks, so the
+when it has a `[hooks]`, else the main file). An absent `[hooks]` is
+`order = ["recall-sessions", "redact-secrets"]`: both on by default, and `order = []` is the off
+switch. `order = []` registers no hooks, so the
 agent is the one M9 shipped.
+
+**`recall-sessions` is an `on_completion_call` hook returning `RequestPatch { documents }`.**
+It is the archive read as memory, and the reason the tool alone was not enough: a tool the model
+may call only helps a model that suspects it should call it, so a fact from last week was
+reachable in principle and absent in practice. The gate is `messages.last()` being a user
+message — true for the first model call of a prompt and false for every tool round-trip after
+it — which is what makes it once per prompt without per-run state. Prompts shorter than
+`min_query_chars` are not searched; the current session is excluded (`include_this_session`), as
+are `subagent:` rows, whose content is the parent's own work.
+
+*How it scores.* `recall_terms` lowercases, drops words under three characters and a stopword
+list, dedupes and takes ten; then each term is one `SessionStore::search` call (12 hits) and the
+results are merged into `(session, seq) → number of terms matched`. Per-term queries rather than
+one query because the store's FTS requires *every* word of a query in one message, which for a
+whole prompt matches nothing. The best row per session wins (score, then recency), sessions sort
+by score, `results` truncates. No model is involved at any point, so the block cannot contain a
+fact that was not in the archive.
+
+*What it costs, and the cap.* One `list()` plus up to ten FTS queries per prompt — microseconds
+on a local database, and nothing at all when the archive is empty or the prompt is short.
+`budget_chars` covers the heading, the rows **and** the trailing pointer; the pointer is measured
+before the rows are laid out, so a budget that cannot fit both injects nothing rather than
+emitting a document that breaks its own cap. Rows that do not fit are counted in a
+`… N more match(es) not shown` line when there is room for it, and the hook reports once per run
+(`note: recall-sessions added 2 excerpts from 2 earlier session(s)…`) through the same `Reporting`
+sink as the filter.
 
 **`redact-secrets` is an `on_outcome` hook returning `ReplaceOutput`.** That is the only point
 that can stop a secret before the model reads it: `on_completion_call` cannot edit the messages it is given
@@ -1156,7 +1186,7 @@ directory outside the workspace `write_file` may write.
 
 | table | holds |
 |---|---|
-| `sessions(id PK, created_ms, updated_ms, title, preview, messages, origin)` | one row per session: everything a listing needs, without touching a transcript |
+| `sessions(id PK, created_ms, updated_ms, title, preview, messages, origin, pinned)` | one row per session: everything a listing needs, without touching a transcript |
 | `messages(session_id, seq, at_ms, role, body, PK(session_id, seq))` | the transcript, one row per message, `body` the message JSON verbatim |
 | `memory(session_id PK, body)` | the compiled handoff (schema v3), one per session, cascaded with it |
 | `messages_fts(session_id, seq, content)` | a plain FTS5 table for search; message rows stay the source of truth |
@@ -1210,7 +1240,21 @@ directory outside the workspace `write_file` may write.
   `covered_turns ≥ 1`, `covered_messages ≥ covered_turns`. `usable_memory` treats any
   invalid or corrupt row as absent; `save_memory` requires the session to exist.
 - **Listing**: label = title, else the first user message (one line, 60 characters), else
-  the id.
+  the id. `list()` orders `pinned DESC, updated_ms DESC, id DESC`, and every surface lists
+  through it (`sessions list`, the `/resume` picker, the dashboard), so the pin is one ordering
+  rule in one place rather than three.
+- **`pinned` is a column, not a title prefix or a sidecar**: it survives a rename, a title that
+  is never set, and a delete of every other file. It is `INTEGER NOT NULL DEFAULT 0`, and
+  `Db::open` adds it with a `PRAGMA table_info`-guarded `ALTER TABLE` — `CREATE TABLE IF NOT
+  EXISTS` says nothing about a table that already exists, so a database from before this
+  column would otherwise keep opening and fail later with "no such column". The same step is
+  where any future column goes.
+- **A pin outranks a retention policy, and the policy still counts it.** `prune_candidates`
+  returns a `PrunePlan` — the ids it would delete plus `pinned_kept`, how many matched and were
+  spared — so both `prune` and `auto_prune` say what they left alone instead of it looking like
+  the limits did nothing. A pinned session holds its place in the ageing ranking rather than
+  being removed from it, which is exactly what `auto_prune`'s `protect` has always done for the
+  session a run is about to resume.
 - **Lock file**: `<id>.lock` is created (with its pid) when a run takes it. The lock is
   advisory `flock` state, released by the kernel on drop or process death; the file goes
   when the session is deleted.
@@ -1501,6 +1545,74 @@ argument.
 - **Not done: argument completion** (`/model <name>`, a session id). It is where completion stops
   being cheap — the candidates need the endpoint or the store, which the key handler may not
   call — and `complete` returning `None` after the command word is the deliberate edge.
+
+## One catalogue of settings, and one writer
+
+`Config::settings()` walks the loaded config and returns a `Setting` per key: the dotted path, the
+section, the value in TOML, the default it would fall back to, whether it holds a secret, and when it
+applies (now, the next run, the next process). It is a projection of the config, not a second table —
+which is what makes `config check`, `config set`, `/settings`, `/set`, `POST /api/settings` and
+`doctor` incapable of disagreeing about what exists.
+
+Two rules hold the writer:
+
+- **Read the text, edit the text, prove the result.** `config::set_in_text` edits the document
+  (creating the section or the key if needed) and re-parses the result; `save_config_text` writes it
+  atomically. A value the loader would reject never reaches the disk, and comments survive because
+  nothing is re-serialised. `unset_in_text` comments the line out instead of deleting it.
+- **A name is proved too.** A key that no reader in this build names is refused with the closest
+  names that are read, so a typo is a message rather than a key that sits in the file doing nothing.
+
+`is_secret_key` decides what is redacted in `config show` and null in `POST /api/settings`. It matches
+credentials — `_key`, `_token`, `_secret`, `_password` and friends — and *not* a count that happens to
+contain the word: `context.window_tokens` is a number, and hiding it taught nobody anything.
+
+## `doctor`: probes, findings, and the repairs that are safe
+
+`eclipse_core::doctor::check` returns `Vec<Finding>`, each with a level (`ok`, `note`, `warn`,
+`problem`), an area, a sentence, the command that fixes it, and optionally a `Repair` the tool may
+apply unasked:
+
+| Repair | Applied when |
+| --- | --- |
+| `MakeDir` | a state, session or memory directory an install is supposed to have is missing |
+| `Chmod(_, 0o600)` | a file holding a secret or the session database is readable by others |
+| `ClearLock` | a `<session>.lock` whose `flock` is free: its holder died and the kernel released it |
+| `DisablePlugin(name)` | `[plugins] enabled` names a plugin whose directory is not on disk |
+
+Everything else is a human decision and is only described. The probes are the agent's own code paths
+— `plugins::load`, `skills::discover`, `SessionStore::open`, `Sandbox::status` — because a doctor with
+a second opinion about what loads reports green while the run fails.
+
+`--fix` applies, prints what it did, and then **re-reads the config** before printing the summary: a
+report of the state that motivated a repair is a report of a state that no longer exists. `check`
+takes an `EnvFn` and a config, never the process environment directly, so a test can point it at a
+temporary `HOME`.
+
+Two absences are deliberate. A config that does not parse is a finding, not a repair target. And
+there is no `[skills] disabled` list to repair a broken skill into — adding one for the doctor's
+benefit would be a config key with a single reader.
+
+## The interface: the two terminal modes it needs
+
+`ratatui::init()` puts the terminal in raw mode and the alternate screen. It does **not** enable
+mouse capture or bracketed paste, and both omissions are user-visible bugs rather than refinements:
+
+- **Without mouse capture**, a terminal translates a wheel notch into an arrow key, and ↑/↓ walk the
+  prompt history here — so the wheel scrolled the composer's history instead of the transcript.
+  `EnableMouseCapture` makes the wheel a `Mouse` event; `wheel()` maps it to `scroll_up(3)` /
+  `scroll_down(3)`, the same step `⇧↑`/`⇧↓` take, and either stops `follow`. The cost is text
+  selection, which needs shift held; the hint line says so.
+- **Without bracketed paste**, every newline inside a paste arrives as `Enter`, and `Enter` submits —
+  a paste with a blank line in it becomes a queue of submitted prompts, each refused while a run is
+  in flight. `EnableBracketedPaste` delivers `Event::Paste(text)` once.
+
+`App::take_paste` decides: one line and under `PASTE_INLINE_LIMIT` characters goes into the composer,
+anything else becomes a numbered chip (`[Pasted #1: 4 line(s), 96 chars]`) with the text held in
+`App::pastes`. `expand_pastes` substitutes the chips back on submit, so the model receives what was
+pasted, and `backspace` deletes a chip whole — a paste is one thing a person put there. Both modes are
+disabled in `Terminal::drop` before `ratatui::restore()`, or the shell prompt after the interface
+would paste escape sequences.
 
 ## The interface (`tui/`)
 
@@ -1995,7 +2107,10 @@ config does not stop startup: the agent is absent, `/healthz` reports
 | `POST /login` | – | Form field `token`, trimmed, constant-time compare; 303 to `/` + cookie, or 401 + form |
 | `POST /logout` | – | Revokes the login, `Max-Age=0`, 303 |
 | `GET /healthz` | **none** | `{"status","version","configured"}` |
-| `GET /api/sessions` | login | `[{id, messages, updated_ms, preview, title}]` |
+| `GET /api/sessions` | login | `[{id, messages, updated_ms, preview, title, pinned, subagent}]`, pinned first |
+| `POST /api/sessions/:id/rename` | login + CSRF | `{"title": "…"}` → the store's `rename`; 400 on the store's own refusal (empty, over 200 chars, control characters), 404 unknown id |
+| `POST /api/sessions/:id/pin` | login + CSRF | `{"pinned": bool}` → `set_pinned`; 404 unknown id |
+| `POST /api/sessions/:id/delete` | login + CSRF | `delete` — transcript, title, memory and lock file; 404 unknown id |
 | `GET /api/search?q=…&limit=…` | login | `[{session_id, seq, at_ms, role, snippet, title, updated_ms}]` — `SessionStore::search` per *message*, titles joined from one `list()`; empty or absent `q` is `[]`; `limit` defaults 20 and clamps at 100 |
 | `GET /api/sessions/:id` | login | Message array; 400 invalid id, 404 missing |
 | `GET /api/models` | login | `{model, configured, models: [name]}` — the list comes from the provider's `GET <base_url>/models` (a name the server does not serve cannot be asked for); `model` is what the next turn would use, `configured` what the file names; an unreachable endpoint is **502** with the reason, an endpoint listing nothing is a 200 with `[]` |

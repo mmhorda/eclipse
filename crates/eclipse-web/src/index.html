@@ -20,6 +20,18 @@
   #modellist button:hover:not(:disabled) { background:#222a34; }
   #modellist button.current { border-left-color:var(--accent); color:var(--accent); }
   #modellist button.dim { color:var(--dim); }
+  #settings { display:block; width:100%; margin:8px 0; background:transparent; color:var(--dim);
+    border:1px solid var(--line); border-radius:8px; padding:5px 0; cursor:pointer; }
+  #settingspanel { border:1px solid var(--line); border-radius:8px; margin-bottom:8px; }
+  #setfind { width:100%; box-sizing:border-box; background:transparent; color:var(--fg);
+    border:0; border-bottom:1px solid var(--line); padding:5px 10px; font:12px ui-monospace, monospace; }
+  #settingslist { max-height:40vh; overflow:auto; }
+  #settingslist button { display:block; width:100%; text-align:left; background:transparent; border:0;
+    color:var(--fg); font:12px/1.5 ui-monospace, monospace; padding:3px 10px; cursor:pointer;
+    overflow-wrap:anywhere; }
+  #settingslist button:hover { background:#222a34; }
+  #settingslist button.dim { color:var(--dim); }
+  #settingsnote { color:var(--dim); font-size:11px; padding:5px 10px; }
   #modelnote { color:var(--dim); font-size:11px; line-height:1.4; padding:4px 13px 8px; }
   #new { margin:10px; padding:8px; background:transparent; color:var(--accent); border:1px solid var(--line); border-radius:6px; cursor:pointer; }
   #logout { margin:10px; }
@@ -28,6 +40,15 @@
   #sessions li { padding:8px 16px; cursor:pointer; border-bottom:1px solid var(--line); font-size:13px; }
   #sessions li:hover, #sessions li.active { background:#222a34; }
   #sessions .meta { color:var(--dim); font-size:11px; }
+  #sessions .name { overflow-wrap:anywhere; }
+  /* Always in the DOM and always clickable: a `display:none` action row cannot be reached by
+     Tab, so it would be a mouse-only feature. Faint until the row is hovered or focused. */
+  #sessions .acts { display:flex; flex-wrap:wrap; gap:5px; margin-top:5px; opacity:.45; }
+  #sessions li:hover .acts, #sessions li:focus-within .acts { opacity:1; }
+  /* `font: 11px/1.4 inherit` is not valid CSS — `inherit` cannot stand in a shorthand's family
+     slot — so it was silently dropped and the buttons drew at the row's 13px and wrapped. */
+  #sessions .acts button { font-size:11px; font-family:inherit; line-height:1.4; white-space:nowrap; padding:1px 6px; background:transparent; color:var(--dim); border:1px solid var(--line); border-radius:4px; cursor:pointer; }
+  #sessions .acts button:hover { color:var(--fg); border-color:var(--dim); }
   #find { margin:0 10px 6px; padding:6px 8px; background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:6px; font:12px/1.4 inherit; }
   #findinfo { color:var(--dim); font-size:11px; padding:0 10px 6px; min-height:14px; }
   main { flex:1; display:flex; flex-direction:column; min-width:0; }
@@ -64,6 +85,14 @@
          aria-label="search the transcripts">
   <div id="findinfo"></div>
   <ul id="sessions">{{SESSIONS}}</ul>
+  <button id="settings" type="button" aria-expanded="false"
+          title="every key this build reads, as the file says it">settings</button>
+  <div id="settingspanel" hidden>
+    <input id="setfind" type="search" placeholder="filter keys…" autocomplete="off"
+           aria-label="filter the settings list">
+    <div id="settingslist"></div>
+    <div id="settingsnote">click a key to change it; `/set` does the same in the terminal</div>
+  </div>
   <form id="logout"><button type="submit">Sign out</button></form>
 </aside>
 <main>
@@ -179,6 +208,70 @@
     for (const li of list.children) li.classList.toggle('active', li.dataset.id === sessionId);
   }
 
+  // The session list is server-rendered so the sidebar paints with the page; from then on it is
+  // rebuilt from `GET /api/sessions`, because a rename, a pin or a delete has to be visible
+  // without reloading. Rows are built with createElement and textContent: a title is text a
+  // person typed, and it is never markup.
+  function labelOf(s) {
+    const child = s.subagent ? '[subagent · ' + s.subagent.route + '] ' : '';
+    return child + (s.title || s.preview || s.id);
+  }
+
+  function sessionRow(s) {
+    const li = document.createElement('li');
+    li.dataset.id = s.id;
+    const name = document.createElement('div');
+    name.className = 'name';
+    name.textContent = (s.pinned ? '★ ' : '') + labelOf(s);
+    const acts = document.createElement('div');
+    acts.className = 'acts';
+    const button = (act, text, title) => {
+      const b = document.createElement('button');
+      b.type = 'button'; b.dataset.act = act; b.textContent = text; b.title = title;
+      acts.appendChild(b);
+    };
+    button(s.pinned ? 'unpin' : 'pin', s.pinned ? 'unpin' : 'pin',
+      s.pinned ? 'let a prune take this session again'
+               : 'keep this session first, and out of reach of every prune');
+    button('rename', 'rename', 'give this session a title');
+    button('copy', 'copy id', 'copy the id to the clipboard');
+    button('delete', 'delete', 'delete the transcript, its title and its memory');
+    li.append(name, acts);
+    return li;
+  }
+
+  async function refreshSessions() {
+    let r;
+    try { r = await fetch('/api/sessions'); }
+    catch (e) { return; }
+    if (r.status === 401) return location.reload();
+    if (!r.ok) return;
+    list.replaceChildren(...(await r.json()).map(sessionRow));
+    markActive();
+  }
+
+  // One write on one session. The four actions go through three routes on the server, each of
+  // which calls the store function the terminal calls — so a rename here is the rename
+  // `eclipse sessions rename` performs.
+  async function sessionWrite(id, act, body) {
+    const url = '/api/sessions/' + encodeURIComponent(id) + '/' + act;
+    let r;
+    try { r = await post(url, body); }
+    catch (e) { status.textContent = String(e); return null; }
+    if (r.status === 401) { location.reload(); return null; }
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) { status.textContent = data.error || ('HTTP ' + r.status); return null; }
+    return data;
+  }
+
+  // A write changes what the list says, so the list is rebuilt from the store. The find box
+  // holds hits, not sessions, so it is emptied first rather than restored from a stale clone
+  // that still shows the old title.
+  async function afterWrite() {
+    if (find.value) dropFind();
+    await refreshSessions();
+  }
+
   async function loadSession(id) {
     if (busy) return;
     let r;
@@ -199,9 +292,44 @@
     markActive();
   }
 
-  list.addEventListener('click', e => {
+  list.addEventListener('click', async e => {
     const li = e.target.closest('li[data-id]');
-    if (li) loadSession(li.dataset.id);
+    if (!li) return;
+    const id = li.dataset.id;
+    const btn = e.target.closest('button[data-act]');
+    if (!btn) return loadSession(id);
+    const act = btn.dataset.act;
+    // Copy is the only one that changes nothing, so it needs no token and no reload.
+    if (act === 'copy') {
+      try { await navigator.clipboard.writeText(id); status.textContent = 'copied ' + id; }
+      catch (err) { status.textContent = 'could not copy: ' + err; }
+      return;
+    }
+    if (act === 'rename') {
+      const shown = (li.querySelector('.name') || {}).textContent || '';
+      const title = window.prompt('Title for this session', shown.replace(/^★ /, ''));
+      if (title === null) return;
+      if (await sessionWrite(id, 'rename', { title })) {
+        status.textContent = 'renamed ' + id;
+        await afterWrite();
+      }
+      return;
+    }
+    if (act === 'pin' || act === 'unpin') {
+      if (await sessionWrite(id, 'pin', { pinned: act === 'pin' })) {
+        status.textContent = (act === 'pin' ? 'pinned ' : 'unpinned ') + id;
+        await afterWrite();
+      }
+      return;
+    }
+    if (act === 'delete') {
+      if (!window.confirm('Delete this session? Its transcript, title and memory go with it.')) return;
+      if (await sessionWrite(id, 'delete')) {
+        if (sessionId === id) { sessionId = null; log.textContent = ''; clearStats(); }
+        status.textContent = 'deleted ' + id;
+        await afterWrite();
+      }
+    }
   });
   document.getElementById('new').addEventListener('click', () => {
     if (busy) return;
@@ -361,7 +489,97 @@
   });
   document.addEventListener('keydown', e => {
     if (e.key === 'Escape' && !models.hidden) { e.preventDefault(); closeModels(); }
+    if (e.key === 'Escape' && !setPanel.hidden) { e.preventDefault(); closeSettings(); }
   });
+  document.addEventListener('click', e => {
+    if (setPanel.hidden) return;
+    if (setPanel.contains(e.target) || setLabel.contains(e.target)) return;
+    // A `prompt` is outside the document: closing on the click that follows it would undo the
+    // list the person just changed a row in.
+    if (e.target === setList || setList.contains(e.target)) return;
+    closeSettings();
+  });
+
+  // The settings panel: the same key catalogue `/settings` prints and `eclipse config keys` lists,
+  // read from and written to the config file on every opening — the file is what the next run
+  // loads, so the file is what this shows.
+  const setLabel = document.getElementById('settings');
+  const setPanel = document.getElementById('settingspanel');
+  const setList = document.getElementById('settingslist');
+  const setFind = document.getElementById('setfind');
+  const setNote = document.getElementById('settingsnote');
+  let setRows = [];
+  let setSeq = 0;
+
+  function closeSettings() {
+    setSeq++;
+    setPanel.hidden = true;
+    setLabel.setAttribute('aria-expanded', 'false');
+    setList.textContent = '';
+    setFind.value = '';
+    setNote.textContent = '';
+  }
+
+  function showSettings() {
+    const q = setFind.value.trim().toLowerCase();
+    setList.textContent = '';
+    let shown = 0;
+    for (const row of setRows) {
+      if (q && !row.k.toLowerCase().includes(q)) continue;
+      shown++;
+      // A key, its value, and where the value came from. Rows are built as text, never as
+      // markup: a value in a config file is a string somebody typed.
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = row.is_default ? 'dim' : '';
+      b.textContent = row.key + ' = ' + row.value + (row.is_default ? '  (default)' : '');
+      b.title = row.secret
+        ? 'a secret: type a new value, or ${ENV} to read it from the environment'
+        : row.applies;
+      b.addEventListener('click', () => editSetting(row));
+      setList.appendChild(b);
+    }
+    if (shown === 0) setNote.textContent = 'no key matches that';
+  }
+
+  async function editSetting(row) {
+    // `prompt` rather than an inline editor: the composer already owns the keyboard, and a key
+    // that takes a free-text value has no shape to validate against beyond the parse below.
+    const current = row.secret ? '' : row.value;
+    const value = window.prompt(row.key + '\n\n' + (row.secret ? '(a secret: the value is not shown)' : 'now: ' + current), current);
+    if (value === null) return;
+    try {
+      const r = await post('/api/settings', { key: row.key, value });
+      if (r.status === 401) return location.reload();
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) { setNote.textContent = data.error || ('HTTP ' + r.status); return; }
+      const i = setRows.findIndex(x => x.key === data.key);
+      if (i >= 0) setRows[i] = data; else setRows.push(data);
+      setNote.textContent = data.key + ' = ' + data.value + ' · written to the file; ' + data.applies;
+      showSettings();
+    } catch (e) { setNote.textContent = String(e); }
+  }
+
+  setLabel.addEventListener('click', async () => {
+    if (!setPanel.hidden) return closeSettings();
+    const mine = ++setSeq;
+    setPanel.hidden = false;
+    setLabel.setAttribute('aria-expanded', 'true');
+    setList.textContent = '';
+    setNote.textContent = 'reading the config…';
+    let r;
+    try { r = await fetch('/api/settings'); }
+    catch (e) { if (mine === setSeq) setNote.textContent = String(e); return; }
+    if (r.status === 401) return location.reload();
+    const data = await r.json().catch(() => ({}));
+    if (mine !== setSeq) return;
+    if (!r.ok) { setNote.textContent = data.error || ('HTTP ' + r.status); return; }
+    setRows = data.settings || [];
+    setNote.textContent = setRows.length + ' key(s) in ' + (data.profile || 'default') +
+      ' · click a key to change it; the next run uses it';
+    showSettings();
+  });
+  setFind.addEventListener('input', showSettings);
 
   const pendingApprovals = new Map();
   const outcomes = { approved: 'Approved', denied: 'Denied', timeout: 'No answer: declined', cancelled: 'Cancelled' };
@@ -413,10 +631,9 @@
         // list of search hits, which is a different list. The box empties and the list comes back.
         if (find.value) dropFind();
         if (!list.querySelector('[data-id="' + CSS.escape(sessionId) + '"]')) {
-          const li = document.createElement('li');
-          li.dataset.id = sessionId;
-          li.textContent = input.dataset.last || sessionId;
-          list.prepend(li);
+          // The row a run just created: same shape as the list's, so the actions are there
+          // without waiting for the reply to finish and the list to be read back.
+          list.prepend(sessionRow({ id: sessionId, preview: input.dataset.last || '' }));
         }
         markActive();
         break;
@@ -518,6 +735,8 @@
     } finally {
       busy = false; send.disabled = false; stop.disabled = true; runId = null;
       status.textContent = ''; input.focus();
+      // The store now has the reply, and with it the preview or title the row should show.
+      if (!find.value) refreshSessions();
     }
   }
 
@@ -539,6 +758,9 @@
   input.addEventListener('keydown', e => {
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); }
   });
+  // The server-rendered rows carry no actions (no JavaScript ran to build them), so the list is
+  // read back once on load and from then on it is the API's.
+  refreshSessions();
 })();
 </script>
 </body>

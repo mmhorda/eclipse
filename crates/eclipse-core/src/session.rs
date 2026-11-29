@@ -40,6 +40,9 @@ pub struct SessionInfo {
     pub title: Option<String>,
     /// Where the session came from: `native`, `jsonl` (imported) or `subagent:<parent>:<route>`.
     pub origin: String,
+    /// Set with `pin`: the session sorts first in every listing and no retention policy
+    /// deletes it.
+    pub pinned: bool,
 }
 
 /// What a subagent session says about itself: the session whose run started it and the route
@@ -100,11 +103,25 @@ pub enum AutoPrune {
     NoLimits,
     /// The policy selects no session.
     Nothing,
-    /// Deleted `removed` sessions; `failed` could not be deleted.
-    Pruned { removed: usize, failed: usize },
+    /// Deleted `removed` sessions; `failed` could not be deleted. `pinned_kept` matched the
+    /// policy and was left alone because it is pinned.
+    Pruned {
+        removed: usize,
+        failed: usize,
+        pinned_kept: usize,
+    },
     /// The policy would remove `would_remove` sessions, more than
     /// [`PRUNE_CONFIRM_ABOVE`]: nothing was deleted.
     Skipped { would_remove: usize },
+}
+
+/// What a retention policy would delete, and what it refuses to touch.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrunePlan {
+    /// Ids the policy selects, newest first. Nothing is deleted by computing this.
+    pub candidates: Vec<String>,
+    /// How many sessions matched the policy and were kept anyway because they are pinned.
+    pub pinned_kept: usize,
 }
 
 /// Title sidecar of a legacy `<id>.jsonl` session: read once, at import.
@@ -366,6 +383,54 @@ pub fn held_locks(dir: &Path) -> Vec<HeldLock> {
 }
 
 #[cfg(unix)]
+/// A lock file nobody is holding: its holder is gone, so the kernel released the lock and the
+/// file is left behind. `eclipse doctor --fix` removes these.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StaleLock {
+    pub path: PathBuf,
+    /// What the file says held it, for the message: `pid 1234`, or `another process`.
+    pub holder: String,
+}
+
+/// The `<id>.lock` files in `dir` that are *not* held by a live process.
+///
+/// The counterpart of [`held_locks`]: that one answers "which sessions are in use", this one
+/// answers "which leftovers can be cleaned up". A file whose `flock` is free is a file whose
+/// holder died, because the kernel releases the lock then and nothing removes the file.
+pub fn stale_locks(dir: &Path) -> Vec<StaleLock> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut stale = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(id) = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .and_then(|n| n.strip_suffix(".lock"))
+        else {
+            continue;
+        };
+        if validate_id(id).is_err() {
+            continue;
+        }
+        let Ok(file) = std::fs::File::open(&path) else {
+            continue;
+        };
+        if is_locked_by_another(&file) {
+            continue;
+        }
+        let holder = std::fs::read_to_string(&path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "another process".to_string());
+        stale.push(StaleLock { path, holder });
+    }
+    stale.sort_by(|a, b| a.path.cmp(&b.path));
+    stale
+}
+
 fn is_locked_by_another(file: &std::fs::File) -> bool {
     use std::os::unix::io::AsRawFd;
     // SAFETY: `file` owns a valid descriptor for the duration of the call.
@@ -389,6 +454,21 @@ pub fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// How long ago a stored timestamp is, in the words a person would use. `0` says nothing
+/// rather than claiming 1970: a session imported with no readable record has no time.
+pub fn ago_words(at_ms: u64) -> String {
+    if at_ms == 0 {
+        return String::new();
+    }
+    let secs = now_ms().saturating_sub(at_ms) / 1000;
+    match secs {
+        0..=59 => "just now".to_string(),
+        60..=3_599 => format!("{}m ago", secs / 60),
+        3_600..=86_399 => format!("{}h ago", secs / 3_600),
+        _ => format!("{}d ago", secs / 86_400),
+    }
 }
 
 /// Ids become file names, so only a conservative character set is accepted.
@@ -809,6 +889,22 @@ impl SessionStore {
         })
     }
 
+    /// Pin or unpin a session: a pinned one sorts first in every listing and no retention
+    /// policy deletes it. The transcript is left untouched.
+    pub fn set_pinned(&self, id: &str, pinned: bool) -> Result<()> {
+        validate_id(id)?;
+        self.with_db(|db| {
+            let n = db.conn.execute(
+                "UPDATE sessions SET pinned = ?2 WHERE id = ?1",
+                params![id, i64::from(pinned)],
+            )?;
+            if n == 0 {
+                return Err(Error::Session(format!("no such session {id:?}")));
+            }
+            Ok(())
+        })
+    }
+
     /// The session's stored memory. `Ok(None)` if there is none; an error if the row is
     /// unreadable, too large or not valid JSON of the expected shape. The content is not
     /// validated here: see [`Memory::validate`] and [`usable_memory`](Self::usable_memory).
@@ -945,45 +1041,57 @@ impl SessionStore {
         Ok(())
     }
 
-    /// Ids of sessions a retention policy would delete: those whose last activity is older
-    /// than `keep_days` days, plus all but the newest `keep_count`. A limit of 0 is
-    /// disabled; both 0 selects nothing. Nothing is deleted here.
+    /// What a retention policy would delete: sessions whose last activity is older than
+    /// `keep_days` days, plus all but the newest `keep_count`. A limit of 0 is disabled; both 0
+    /// selects nothing. Nothing is deleted here.
     ///
     /// Last activity is the newest record's timestamp. A session imported from a legacy
     /// file with no readable records keeps that file's modification time, so a corrupt old
     /// transcript can still be pruned.
+    ///
+    /// **A pinned session is never a candidate**, whatever the limits say, and the plan counts
+    /// how many that kept out of reach so the caller can say so. A pinned session still holds
+    /// its place in the ranking: the policy keeps N sessions, and a pinned one among them is
+    /// still one of the N — the same accounting [`auto_prune`](Self::auto_prune)'s `protect` has
+    /// always used.
     pub fn prune_candidates(
         &self,
         keep_days: u64,
         keep_count: usize,
         now_ms: u64,
-    ) -> Result<Vec<String>> {
+    ) -> Result<PrunePlan> {
         if keep_days == 0 && keep_count == 0 {
-            return Ok(Vec::new());
+            return Ok(PrunePlan::default());
         }
         let mut sessions = self.session_ages()?;
         sessions.sort_by(|a, b| b.cmp(a));
         let cutoff = now_ms.saturating_sub(keep_days.saturating_mul(86_400_000));
-        Ok(sessions
-            .into_iter()
-            .enumerate()
-            .filter(|(i, (last, _))| {
-                (keep_count > 0 && *i >= keep_count) || (keep_days > 0 && *last < cutoff)
-            })
-            .map(|(_, (_, id))| id)
-            .collect())
+        let mut plan = PrunePlan::default();
+        for (i, (last, id, pinned)) in sessions.into_iter().enumerate() {
+            let over = (keep_count > 0 && i >= keep_count) || (keep_days > 0 && last < cutoff);
+            if !over {
+                continue;
+            }
+            if pinned {
+                plan.pinned_kept += 1;
+            } else {
+                plan.candidates.push(id);
+            }
+        }
+        Ok(plan)
     }
 
-    /// `(updated_ms, id)` for every session, oldest first.
-    fn session_ages(&self) -> Result<Vec<(u64, String)>> {
+    /// `(updated_ms, id, pinned)` for every session, oldest first.
+    fn session_ages(&self) -> Result<Vec<(u64, String, bool)>> {
         self.with_db(|db| {
             let mut stmt = db
                 .conn
-                .prepare("SELECT updated_ms, id FROM sessions ORDER BY updated_ms")?;
+                .prepare("SELECT updated_ms, id, pinned FROM sessions ORDER BY updated_ms")?;
             let rows = stmt.query_map([], |r| {
                 let ms: i64 = r.get(0)?;
                 let id: String = r.get(1)?;
-                Ok((ms.max(0) as u64, id))
+                let pinned: i64 = r.get(2)?;
+                Ok((ms.max(0) as u64, id, pinned != 0))
             })?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
         })
@@ -1004,8 +1112,9 @@ impl SessionStore {
         if keep_days == 0 && keep_count == 0 {
             return Ok(AutoPrune::NoLimits);
         }
-        let doomed: Vec<String> = self
-            .prune_candidates(keep_days, keep_count, now_ms)?
+        let plan = self.prune_candidates(keep_days, keep_count, now_ms)?;
+        let doomed: Vec<String> = plan
+            .candidates
             .into_iter()
             .filter(|id| Some(id.as_str()) != protect)
             .collect();
@@ -1025,7 +1134,11 @@ impl SessionStore {
                 Err(_) => failed += 1,
             }
         }
-        Ok(AutoPrune::Pruned { removed, failed })
+        Ok(AutoPrune::Pruned {
+            removed,
+            failed,
+            pinned_kept: plan.pinned_kept,
+        })
     }
 
     /// The full stored transcript: every request/response turn and tool call, in order.
@@ -1039,16 +1152,20 @@ impl SessionStore {
         }
     }
 
-    /// Sessions sorted newest first.
+    /// Sessions sorted newest first, pinned ones first of all.
+    ///
+    /// Every surface lists through this method — `sessions list`, the `/resume` picker and the
+    /// dashboard — so pinning is one ordering rule in one place rather than three.
     pub fn list(&self) -> Result<Vec<SessionInfo>> {
         self.with_db(|db| {
             let mut stmt = db.conn.prepare(
-                "SELECT id, title, preview, messages, updated_ms, origin FROM sessions
-                 ORDER BY updated_ms DESC, id DESC",
+                "SELECT id, title, preview, messages, updated_ms, origin, pinned FROM sessions
+                 ORDER BY pinned DESC, updated_ms DESC, id DESC",
             )?;
             let rows = stmt.query_map([], |r| {
                 let updated: i64 = r.get(4)?;
                 let messages: i64 = r.get(3)?;
+                let pinned: i64 = r.get(6)?;
                 Ok(SessionInfo {
                     id: r.get(0)?,
                     title: r.get(1)?,
@@ -1056,6 +1173,7 @@ impl SessionStore {
                     messages: messages.max(0) as usize,
                     updated_ms: updated.max(0) as u64,
                     origin: r.get(5)?,
+                    pinned: pinned != 0,
                 })
             })?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -1221,6 +1339,14 @@ impl Db {
             let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
         }
         conn.execute_batch(SCHEMA).map_err(db_err(&path))?;
+        // `CREATE TABLE IF NOT EXISTS` does nothing to a table that already exists, so every
+        // column added after the first release needs its own step here. Without it an older
+        // `sessions.db` keeps opening and simply has no `pinned`, which shows up much later as
+        // "no such column" on someone's real state directory.
+        if !has_column(&conn, "sessions", "pinned").map_err(db_err(&path))? {
+            conn.execute_batch("ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+                .map_err(db_err(&path))?;
+        }
 
         let fts = match conn.execute_batch(FTS_SCHEMA) {
             Ok(()) => true,
@@ -1364,7 +1490,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   title       TEXT,
   preview     TEXT,
   messages    INTEGER NOT NULL DEFAULT 0,
-  origin      TEXT NOT NULL DEFAULT 'native'
+  origin      TEXT NOT NULL DEFAULT 'native',
+  pinned      INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS sessions_by_activity ON sessions(updated_ms DESC);
 CREATE TABLE IF NOT EXISTS messages (
@@ -1406,6 +1533,20 @@ CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
 
 fn db_err(path: &Path) -> impl Fn(rusqlite::Error) -> Error + '_ {
     move |e| Error::Session(format!("{}: {e}", path.display()))
+}
+
+/// Whether `table` already has `column`. Used by the migration steps above, which cannot lean
+/// on `CREATE TABLE IF NOT EXISTS`: that clause says nothing at all about an existing table.
+fn has_column(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// What a legacy `.jsonl` file held.
@@ -1777,22 +1918,93 @@ mod tests {
         seed(&store, "new", now - day / 24);
 
         assert_eq!(
-            store.prune_candidates(3, 0, now).unwrap(),
+            store.prune_candidates(3, 0, now).unwrap().candidates,
             ["old"],
             "older than three days"
         );
         assert_eq!(
-            store.prune_candidates(0, 2, now).unwrap(),
+            store.prune_candidates(0, 2, now).unwrap().candidates,
             ["old"],
             "all but the newest two"
         );
         let both = store.prune_candidates(3, 10, now).unwrap();
         assert_eq!(
-            both,
+            both.candidates,
             ["old"],
             "a session selected by either rule is pruned once"
         );
-        assert!(store.prune_candidates(0, 0, now).unwrap().is_empty());
+        assert!(store
+            .prune_candidates(0, 0, now)
+            .unwrap()
+            .candidates
+            .is_empty());
+    }
+
+    #[test]
+    fn a_pinned_session_sorts_first_and_is_never_a_prune_candidate() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let now = 1_700_000_000_000u64;
+        seed(&store, "oldest", now - 10 * 86_400_000);
+        seed(&store, "newest", now - 86_400_000);
+
+        store.set_pinned("oldest", true).unwrap();
+        let list = store.list().unwrap();
+        assert_eq!(list[0].id, "oldest", "pinned first, whatever the age");
+        assert!(list[0].pinned);
+        assert!(!list[1].pinned);
+
+        // The age rule would take it; the pin keeps it and says so.
+        let plan = store.prune_candidates(7, 0, now).unwrap();
+        assert!(plan.candidates.is_empty(), "{:?}", plan.candidates);
+        assert_eq!(plan.pinned_kept, 1);
+
+        // And the unattended path agrees with the manual one.
+        let outcome = store.auto_prune(7, 0, now, None).unwrap();
+        assert_eq!(outcome, AutoPrune::Nothing);
+        assert!(store.exists("oldest"));
+
+        store.set_pinned("oldest", false).unwrap();
+        assert_eq!(
+            store.prune_candidates(7, 0, now).unwrap().candidates,
+            ["oldest"]
+        );
+        assert!(!store.list().unwrap()[0].pinned, "unpinning is not sticky");
+    }
+
+    #[test]
+    fn a_database_from_before_pinning_gains_the_column_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let id;
+        {
+            // The schema as it was released, written by hand so the test does not depend on
+            // this build's `SCHEMA` continuing to be the old one.
+            let dir = dir.path().join("sessions");
+            std::fs::create_dir_all(&dir).unwrap();
+            let conn = Connection::open(dir.join(DB_FILE)).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (
+                   id TEXT PRIMARY KEY, created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL,
+                   title TEXT, preview TEXT, messages INTEGER NOT NULL DEFAULT 0,
+                   origin TEXT NOT NULL DEFAULT 'native');
+                 INSERT INTO sessions (id, created_ms, updated_ms, preview, messages, origin)
+                   VALUES ('s1', 1, 2, 'an old session', 1, 'native');",
+            )
+            .unwrap();
+            id = "s1".to_string();
+        }
+        let store = store(dir.path());
+        let list = store.list().unwrap();
+        assert_eq!(list.len(), 1, "the old row still reads");
+        assert_eq!(list[0].id, id);
+        assert!(!list[0].pinned, "an old row is not pinned");
+        store.set_pinned(&id, true).unwrap();
+        assert!(store.list().unwrap()[0].pinned);
+        assert_eq!(
+            store.prune_candidates(0, 1, 1_700_000_000_000).unwrap(),
+            PrunePlan::default(),
+            "one session, newest one kept"
+        );
     }
 
     #[test]
@@ -1848,7 +2060,8 @@ mod tests {
             store.auto_prune(0, 2, now, None).unwrap(),
             AutoPrune::Pruned {
                 removed: 10,
-                failed: 0
+                failed: 0,
+                pinned_kept: 0
             }
         );
         assert_eq!(store.list().unwrap().len(), 2);
@@ -1883,7 +2096,8 @@ mod tests {
             outcome,
             AutoPrune::Pruned {
                 removed: 1,
-                failed: 0
+                failed: 0,
+                pinned_kept: 0
             }
         );
         assert!(

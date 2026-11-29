@@ -76,6 +76,20 @@ pub const COMMANDS: &[Command] = &[
         front: Front::Both,
     },
     Command {
+        name: "/settings",
+        aliases: &[],
+        args: None,
+        help: "the keys this build reads, and what each is set to",
+        front: Front::Both,
+    },
+    Command {
+        name: "/set",
+        aliases: &[],
+        args: Some("<key> <value>"),
+        help: "write one setting; the next run uses it",
+        front: Front::Both,
+    },
+    Command {
         name: "/status",
         aliases: &[],
         args: None,
@@ -273,7 +287,10 @@ mod tests {
 
     #[test]
     fn matching_lists_names_and_aliases_in_table_order() {
-        assert_eq!(names(&matching("/s", Front::Tui)), ["/resume", "/status"]);
+        assert_eq!(
+            names(&matching("/s", Front::Tui)),
+            ["/resume", "/settings", "/set", "/status"]
+        );
         assert_eq!(names(&matching("/ses", Front::Tui)), ["/resume"]);
         assert_eq!(names(&matching("/qu", Front::Tui)), ["/exit"]);
         assert_eq!(
@@ -283,6 +300,8 @@ mod tests {
                 "/resume",
                 "/model",
                 "/id",
+                "/settings",
+                "/set",
                 "/status",
                 "/compress",
                 "/clear",
@@ -295,10 +314,22 @@ mod tests {
 
     #[test]
     fn matching_only_offers_what_the_front_end_has() {
-        assert_eq!(names(&matching("/s", Front::Repl)), ["/status"]);
+        assert_eq!(
+            names(&matching("/s", Front::Repl)),
+            ["/settings", "/set", "/status"]
+        );
         assert_eq!(
             names(&matching("/", Front::Repl)),
-            ["/new", "/id", "/status", "/compress", "/help", "/exit"]
+            [
+                "/new",
+                "/id",
+                "/settings",
+                "/set",
+                "/status",
+                "/compress",
+                "/help",
+                "/exit"
+            ]
         );
         assert!(matching("/cl", Front::Repl).is_empty());
         assert_eq!(names(&matching("/cl", Front::Tui)), ["/clear"]);
@@ -311,7 +342,9 @@ mod tests {
             Completion::Unique(&COMMANDS[0])
         );
         match complete("/s", Front::Tui) {
-            Completion::Several(found) => assert_eq!(names(&found), ["/resume", "/status"]),
+            Completion::Several(found) => {
+                assert_eq!(names(&found), ["/resume", "/settings", "/set", "/status"])
+            }
             other => panic!("expected several, got {other:?}"),
         }
         assert_eq!(complete("/zzz", Front::Tui), Completion::None);
@@ -364,7 +397,16 @@ mod tests {
             repl.lines()
                 .map(|l| l.split_whitespace().next().unwrap_or(""))
                 .collect::<Vec<_>>(),
-            ["/new", "/id", "/status", "/compress", "/help", "/exit"]
+            [
+                "/new",
+                "/id",
+                "/settings",
+                "/set",
+                "/status",
+                "/compress",
+                "/help",
+                "/exit"
+            ]
         );
         for tui_only in ["/clear", "/resume", "/model"] {
             assert!(!repl.contains(tui_only), "{repl}");

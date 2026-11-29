@@ -6,6 +6,98 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.5.0] — 2026-11-29
+
+Settings you can change, a doctor, and the archive as memory.
+
+Three milestones: M23 (sessions you can manage), M24 (settings in both surfaces and
+`eclipse doctor`), M26 (the archive as memory).
+
+### M24 — settings, and a doctor
+
+- **One catalogue of keys, and `config set` over it.** `Config::settings()` derives every key
+  the build reads — value, default, whether it is a secret, when it applies — from the config
+  itself, so `eclipse config keys`, `config set key value`, `config unset key`, `/settings`,
+  `/set`, the dashboard's `GET`/`POST /api/settings` and `doctor` read one list. A write is
+  **proved before it lands**: the edited document is parsed again and refused if the loader
+  would reject it, and a key nothing reads is refused by name with a did-you-mean list.
+  Comments in the file survive, because the write edits text rather than re-serialising.
+  `unset` comments the line out, so the default comes back and the old value is still
+  readable.
+- **A secret is a credential, not a word.** `context.window_tokens` was being redacted because
+  its name contains `token`; a count is not a secret.
+- **`eclipse doctor`.** Config loads, the provider answers (`--offline` skips it), layout,
+  permissions, the session database and full-text search, stale locks, plugins, skills, and
+  whether the shell isolation the config asks for exists on this machine. Every finding
+  carries the command that fixes it. `--fix` applies the repairs that need no judgement —
+  create a directory, restore `0600`, clear a lock whose holder is gone, disable a plugin whose
+  directory is missing — then re-reads, so the summary describes the state it leaves.
+  `--strict` exits 1 on warnings, `--json` is one object, `--enable NAME` puts a plugin back.
+  A config that does not load is the first finding, not a refusal to run.
+- **`/settings` and `/set` in both interfaces**, one module behind both so the full-screen
+  interface and the plain REPL answer with the same words; a secret shows as `(set)`, never as
+  a value.
+- **Settings in the dashboard**: a panel over `/api/settings` behind the login and CSRF guard,
+  reading and writing the file on every request. Rows are built as text, never as markup.
+
+### The terminal: the wheel and the paste
+
+- **The wheel scrolls the transcript.** `ratatui::init()` does not enable mouse capture, so a
+  wheel notch arrived as an arrow key — and ↑/↓ walk the prompt history. The wheel scrolled the
+  command line instead of the conversation. Capture is on; three lines a notch, and a notch
+  stops following the tail. Text selection needs shift held, and the hint line says so.
+- **A paste is one paste.** Bracketed paste was off, so every newline inside a paste arrived as
+  `Enter` — and `Enter` submits. Pasting a prompt with a blank line in it produced a dozen
+  "a run is in flight" refusals instead of the text. Now a short single-line paste goes into the
+  line, and anything longer or multi-line becomes `[Pasted #1: 4 line(s), 96 chars]`: kept
+  aside, put back on submit, deleted whole by backspace.
+
+### M26 — cross-session recall
+
+- **`recall-sessions`: the archive, injected as memory, on by default.** Before the first model
+  request of each prompt, Eclipse searches this profile's archive for the prompt's content words
+  and puts the closest earlier sessions in front of the model as a labelled document — with the
+  session id, its title, its age and the row — plus the `session_search` call that reads around
+  it. Computed, not generated: full-text queries over the same SQLite index `sessions search`
+  uses, no model call, so the block cannot contain a fact that was not in the archive. Once per
+  prompt (it fires only when the newest message is yours), silent when there is nothing, and
+  capped by `budget_chars` including its own pointer. `[hooks] order = []` turns it off.
+  Settings: `results` (3), `budget_chars` (1200), `min_query_chars` (24),
+  `include_this_session` (false).
+- **`session_search` can now reach the whole archive.** A `query` with no `session` searches
+  every session and answers with the ones that matched — id, title, age and row, at most three
+  rows per session — and ends with the call that reads around a hit. Before this the search was
+  filtered to the running session and a miss said "3 other session(s) had matches" without ever
+  naming one, so the pointer was a dead end. A named session still narrows the search, and its
+  miss now lists the sessions that did match.
+- **`hooks::from_config` takes the session store**, because `recall-sessions` reads it. One
+  builder, so a hook cannot derive a state directory of its own and disagree with the run.
+- `session::ago_words` renders an age for both surfaces, so the hook and the tool cannot spell
+  "3d ago" two ways.
+
+### M23 — sessions you can manage
+
+- **`pinned` is a column on `sessions`.** A pinned session sorts first in `sessions list`, in
+  the `/resume` picker and in the dashboard, and no retention policy deletes it. `eclipse
+  sessions pin <id>` / `sessions unpin <id>`; `sessions list` marks a pinned row `★`, and the
+  `/resume` detail line says `pinned`, so an old session above a newer one is explained.
+- **A prune works under a pin and says what it left.** `prune_candidates` now returns a plan
+  (`candidates` plus `pinned_kept`): `sessions prune` prints `N pinned session(s) were out of
+  reach`, and auto-prune appends `; N pinned kept`. A pinned session keeps its place in the
+  ageing ranking — the same accounting `-s` and `auto_prune`'s protected session already had — so
+  `--keep-count 1` with a pinned older session removes nothing rather than two.
+- **The dashboard can rename, pin and delete.** `POST /api/sessions/:id/rename`,
+  `/pin` and `/delete`, each behind the existing login cookie and `X-Eclipse-CSRF` token, each
+  calling the store function the CLI calls — so a rename in the browser is the rename
+  `eclipse sessions rename` performs. Rows show `pin`/`unpin`, `rename`, `copy id` and `delete` on
+  hover; `delete` asks first and is the whole session (transcript, title, memory, lock file);
+  `copy id` needs no token because it changes nothing. The list is rebuilt from
+  `GET /api/sessions` after every write, with `textContent`, so a title is never markup.
+- **The column is added to an existing database in place.** `CREATE TABLE IF NOT EXISTS` says
+  nothing about a table that already exists, so `Db::open` checks `PRAGMA table_info` and runs
+  `ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0`. Without it a 0.4.1
+  `sessions.db` would keep opening and fail later with "no such column".
+
 ## [0.4.1] — 2026-11-29
 
 Two corrections to 0.4.0, both found by reading what the installed binary actually printed.

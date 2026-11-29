@@ -5,6 +5,7 @@ mod markdown;
 mod release;
 mod repl;
 mod scripts_cli;
+mod settings_cli;
 mod setup;
 mod skills_cli;
 mod status;
@@ -141,6 +142,28 @@ enum Cmd {
     Config {
         #[command(subcommand)]
         action: ConfigCmd,
+    },
+    /// Reach for each thing that can be wrong, and say what to do about it
+    #[command(after_help = "EXAMPLES:\n  \
+        eclipse doctor\n  \
+        eclipse doctor --fix          # create what is missing, fix permissions, clear stale locks\n  \
+        eclipse doctor --enable my-plugin")]
+    Doctor {
+        /// Apply the repairs that are safe to make unattended
+        #[arg(long)]
+        fix: bool,
+        /// Exit 1 on warnings too, for a script or a CI step
+        #[arg(long)]
+        strict: bool,
+        /// Machine-readable: one JSON object per finding
+        #[arg(long)]
+        json: bool,
+        /// Do not ask the provider endpoint anything
+        #[arg(long)]
+        offline: bool,
+        /// Put a plugin back into [plugins] enabled
+        #[arg(long, value_name = "PLUGIN")]
+        enable: Option<String>,
     },
     /// Inspect stored sessions
     Sessions {
@@ -393,6 +416,21 @@ enum ConfigCmd {
     Path,
     /// Print the effective configuration (API key redacted)
     Show,
+    /// List every key this build reads, with its current and default value
+    Keys {
+        /// Machine-readable: one JSON object per key
+        #[arg(long)]
+        json: bool,
+    },
+    /// Change one key, in place: `config set provider.model qwen3.8-27b`
+    Set {
+        /// `provider.model` — `config keys` lists them
+        key: String,
+        /// Read as TOML when it parses (`3`, `true`, `["a"]`), as a string otherwise
+        value: String,
+    },
+    /// Comment a key out, so the file falls back to its default
+    Unset { key: String },
     /// Report config keys that nothing in this build reads
     Check {
         /// Exit 1 when there is something to report, for a script or a CI step
@@ -427,6 +465,10 @@ enum SessionsCmd {
     Delete { id: String },
     /// Give a session a title, shown by `sessions list` and the dashboard
     Rename { id: String, title: String },
+    /// Keep a session at the top of every listing and out of reach of every prune
+    Pin { id: String },
+    /// Undo `pin`
+    Unpin { id: String },
     /// Delete old sessions (and their titles and memory) by age and/or count. Limits default to
     /// `sessions.retention_keep_days` / `retention_keep_count`; 0 disables a limit.
     Prune {
@@ -496,10 +538,17 @@ fn auto_prune_report(outcome: &AutoPrune, style: Style) -> Option<String> {
              retention_keep_count is set; nothing was pruned",
             style.yellow("auto-prune:")
         )),
-        AutoPrune::Pruned { removed, failed } => {
+        AutoPrune::Pruned {
+            removed,
+            failed,
+            pinned_kept,
+        } => {
             let mut line = format!("{} removed {removed} old session(s)", style.dim("auto-prune:"));
             if *failed > 0 {
                 line.push_str(&format!(" ({failed} could not be deleted)"));
+            }
+            if *pinned_kept > 0 {
+                line.push_str(&format!("; {pinned_kept} pinned kept"));
             }
             Some(line)
         }
@@ -766,6 +815,7 @@ fn repl_command(
     session: &mut Option<String>,
     status: &status::Status,
     out: &Style,
+    settings: Option<(&std::path::Path, Option<&str>)>,
 ) -> Option<ReplStep> {
     use commands::{Front, Parsed};
     if !line.starts_with('/') {
@@ -790,6 +840,27 @@ fn repl_command(
             ReplStep::Say(out.dim("new session"))
         }
         "/id" => ReplStep::Say(session.as_deref().unwrap_or("(none yet)").to_string()),
+        "/settings" => ReplStep::Say(match settings {
+            Some((path, profile)) => settings_cli::table(path, profile),
+            None => "this session was started without a config file: nothing to list".to_string(),
+        }),
+        "/set" => {
+            let Some((path, profile)) = settings else {
+                return Some(ReplStep::Refused(
+                    "this session was started without a config file".into(),
+                ));
+            };
+            let words: Vec<&str> = line.split_whitespace().skip(1).collect();
+            match words.split_first() {
+                Some((key, rest)) if !rest.is_empty() => {
+                    match settings_cli::set_one(path, profile, key, &rest.join(" ")) {
+                        Ok(said) => ReplStep::Say(out.dim(&said)),
+                        Err(why) => ReplStep::Refused(why),
+                    }
+                }
+                _ => ReplStep::Refused("usage: /set <key> <value>".into()),
+            }
+        }
         "/compress" => ReplStep::Compress,
         _ => ReplStep::Refused("unknown command; try /help".into()),
     })
@@ -798,6 +869,7 @@ fn repl_command(
 async fn repl(
     agent: Agent,
     cfg: &Config,
+    config_path: Option<std::path::PathBuf>,
     mut session: Option<String>,
     yes: bool,
     history: Option<PathBuf>,
@@ -841,7 +913,10 @@ async fn repl(
         if line.is_empty() {
             continue;
         }
-        match repl_command(line, &mut session, &status, &out) {
+        let settings = config_path
+            .as_deref()
+            .map(|path| (path, cfg.profile.as_deref()));
+        match repl_command(line, &mut session, &status, &out, settings) {
             None => {}
             Some(ReplStep::Quit) => break,
             Some(ReplStep::Say(text)) => {
@@ -1245,15 +1320,6 @@ fn print_tools(cfg: &Config, style: &Style, json: bool) {
 }
 
 /// The first line only: a description is prose, and a table wants one row.
-fn first_line(text: &str) -> String {
-    let line = text.lines().next().unwrap_or("").trim();
-    if line.chars().count() > 96 {
-        format!("{}…", line.chars().take(95).collect::<String>())
-    } else {
-        line.to_string()
-    }
-}
-
 fn print_plugins(cfg: &Config, style: &Style) {
     let dirs = cfg.plugins_dirs(&process_env);
     let loaded = plugins::load(&dirs, &cfg.plugins.enabled);
@@ -1430,6 +1496,264 @@ fn setup_target(cli: &Cli) -> Result<setup::Target> {
         path: config_target(cli)?,
         base: None,
         profile: None,
+    })
+}
+
+/// The config file's text, for a command that edits one key in place.
+///
+/// A missing file is not created here: `config set` on an install with no config would write one
+/// containing a single key, and the next run would find an empty provider. `config init` is the
+/// door, and the refusal says so.
+/// `eclipse doctor`: the probes in `eclipse_core::doctor`, the repairs that are safe to make, and
+/// an exit code a script can use.
+///
+/// The config is loaded *tolerantly* here: a doctor that refuses to run on the broken config it
+/// exists to diagnose is useless, so a load failure is the first finding rather than an early
+/// return.
+fn doctor_command(
+    cli: &Cli,
+    fix: bool,
+    strict: bool,
+    json: bool,
+    offline: bool,
+    enable: Option<&str>,
+) -> Result<i32> {
+    use eclipse_core::doctor::{Finding, Level, Repair, Tally};
+
+    let style = Style::for_stdout();
+    let path = config_target(cli)?;
+
+    if let Some(name) = enable {
+        let text = read_config_text(&path)?;
+        let cfg = eclipse_core::config::parse_text(&text)?;
+        let mut enabled = cfg.plugins.enabled.clone();
+        if enabled.iter().any(|p| p == name) {
+            println!("{} `{name}` is already enabled", style.dim("note:"));
+        } else {
+            enabled.push(name.to_string());
+            let edited = eclipse_core::config::set_list_in_text(&text, "plugins.enabled", &enabled)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
+            config::save_config_text(&path, &edited)?;
+            println!("{} `{name}` in [plugins] enabled", style.green("enabled"));
+        }
+        return Ok(0);
+    }
+
+    let mut findings: Vec<Finding> = Vec::new();
+    let loaded = load_config(cli);
+    let cfg = match &loaded {
+        Ok(cfg) => {
+            findings.push(Finding::ok("config", format!("{} loads", path.display())));
+            Some(cfg.clone())
+        }
+        Err(e) => {
+            findings.push(
+                Finding::new(
+                    Level::Problem,
+                    "config",
+                    format!("{} does not load: {}", path.display(), first_line(&e.to_string())),
+                )
+                .fix("fix that line, or `eclipse config init` into a scratch directory and copy what you need"),
+            );
+            None
+        }
+    };
+    if let Some(cfg) = &cfg {
+        findings.extend(eclipse_core::doctor::check(cfg, &process_env));
+        if !offline {
+            if let Ok(chain) = cfg.chain() {
+                let route = &chain.routes[0];
+                let key = route.config.api_key.clone();
+                let asked = tokio::task::block_in_place(|| {
+                    tokio::runtime::Handle::current().block_on(eclipse_core::provider::list_models(
+                        &route.config.base_url,
+                        key.as_deref(),
+                        std::time::Duration::from_secs(3),
+                    ))
+                });
+                findings.push(match asked {
+                    Ok(models) => Finding::ok(
+                        "provider",
+                        format!(
+                            "{} answers: {} model(s) at {}",
+                            route.config.model,
+                            models.len(),
+                            route.config.base_url
+                        ),
+                    ),
+                    Err(e) => Finding::new(
+                        Level::Problem,
+                        "provider",
+                        format!(
+                            "{} cannot be reached: {}",
+                            route.config.base_url,
+                            first_line(&e.to_string())
+                        ),
+                    )
+                    .fix("start the server, or correct provider.base_url; `[route]` fallbacks are tried next"),
+                });
+            } else {
+                findings.push(
+                    Finding::new(
+                        Level::Problem,
+                        "provider",
+                        "no provider route is configured",
+                    )
+                    .fix("`eclipse setup` asks for the endpoint and the model"),
+                );
+            }
+        }
+    }
+
+    // Apply the safe repairs, then say which ones were applied so the summary is honest about
+    // what the run below was measured on.
+    let mut done = 0;
+    if fix {
+        for finding in &findings {
+            let Some(repair) = finding.repair.clone() else {
+                continue;
+            };
+            let said_now = repair.describe();
+            let applied = match repair {
+                Repair::MakeDir(p) => std::fs::create_dir_all(&p)
+                    .map(|()| said_now)
+                    .map_err(|e| format!("{}: {e}", p.display())),
+                Repair::Chmod(ref p, mode) => {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        std::fs::set_permissions(p, std::fs::Permissions::from_mode(mode))
+                            .map(|()| said_now)
+                            .map_err(|e| format!("{}: {e}", p.display()))
+                    }
+                    #[cfg(not(unix))]
+                    {
+                        Err("permissions are not a Unix concept here".to_string())
+                    }
+                }
+                Repair::ClearLock(ref p) => std::fs::remove_file(p)
+                    .map(|()| said_now)
+                    .map_err(|e| format!("{}: {e}", p.display())),
+                Repair::DisablePlugin(ref name) => {
+                    let text = read_config_text(&path)?;
+                    let cfg = eclipse_core::config::parse_text(&text)?;
+                    let remaining: Vec<String> = cfg
+                        .plugins
+                        .enabled
+                        .iter()
+                        .filter(|p| *p != name)
+                        .cloned()
+                        .collect();
+                    let edited = eclipse_core::config::set_list_in_text(
+                        &text,
+                        "plugins.enabled",
+                        &remaining,
+                    )
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    config::save_config_text(&path, &edited)
+                        .map(|()| said_now)
+                        .map_err(|e| e.to_string())
+                }
+            };
+            match applied {
+                Ok(said) => {
+                    done += 1;
+                    if !json {
+                        println!("{} {said}", style.green("fixed:"));
+                    }
+                }
+                Err(why) => eprintln!("{} {why}", style.yellow("could not fix:")),
+            }
+        }
+        if done > 0 && !json {
+            println!();
+            // Re-read, so what is printed next is the state after the repairs rather than the
+            // state that motivated them.
+            if let Ok(cfg) = load_config(cli) {
+                findings = vec![Finding::ok("config", format!("{} loads", path.display()))];
+                findings.extend(eclipse_core::doctor::check(&cfg, &process_env));
+            }
+        }
+    }
+
+    let tally = Tally::of(&findings);
+    if json {
+        let rows: Vec<serde_json::Value> = findings
+            .iter()
+            .map(|f| {
+                serde_json::json!({
+                    "level": f.level.label(),
+                    "area": f.area,
+                    "detail": f.detail,
+                    "fix": f.fix,
+                    "repairable": f.repair.is_some(),
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "profile": cfg.as_ref().map(eclipse_core::config::Config::profile_name),
+                "config": path.display().to_string(),
+                "findings": rows,
+                "problems": tally.problems,
+                "warnings": tally.warnings,
+            }))?
+        );
+    } else {
+        if let Some(cfg) = &cfg {
+            println!(
+                "{} — profile {}, config {}",
+                style.cyan("eclipse doctor"),
+                cfg.profile_name(),
+                path.display()
+            );
+        } else {
+            println!("{}", style.cyan("eclipse doctor"));
+        }
+        for f in &findings {
+            let label = match f.level {
+                Level::Ok => style.green("ok"),
+                Level::Note => style.dim("note"),
+                Level::Warn => style.yellow("warn"),
+                Level::Problem => style.red("problem"),
+            };
+            println!("{label:<7} {:<11} {}", f.area, f.detail);
+            if let Some(fix) = &f.fix {
+                if f.level >= Level::Warn {
+                    println!("        {}{fix}", style.dim("fix: "));
+                }
+            }
+        }
+        println!();
+        if tally.repairable > 0 && !fix {
+            println!(
+                "{} {} (run `eclipse doctor --fix`)",
+                tally.summary(),
+                style.dim(&format!("· {} repairable", tally.repairable))
+            );
+        } else {
+            println!("{}", tally.summary());
+        }
+    }
+
+    Ok(if tally.problems > 0 || (strict && tally.warnings > 0) {
+        1
+    } else {
+        0
+    })
+}
+
+fn first_line(text: &str) -> String {
+    text.lines().next().unwrap_or(text).trim().to_string()
+}
+
+fn read_config_text(path: &std::path::Path) -> Result<String> {
+    std::fs::read_to_string(path).with_context(|| {
+        format!(
+            "{} does not exist yet — run `eclipse config init` first",
+            path.display()
+        )
     })
 }
 
@@ -1881,6 +2205,18 @@ async fn real_main() -> Result<()> {
                 setup::Outcome::Cancelled => bail!("setup cancelled; nothing was written"),
             }
         }
+        Some(Cmd::Doctor {
+            fix,
+            strict,
+            json,
+            offline,
+            enable,
+        }) => {
+            let code = doctor_command(&cli, *fix, *strict, *json, *offline, enable.as_deref())?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
         Some(Cmd::Config { action }) => match action {
             ConfigCmd::Init { force } => {
                 let path = config_target(&cli)?;
@@ -1976,6 +2312,78 @@ async fn real_main() -> Result<()> {
                     println!("{line}");
                 }
                 print!("{}", cfg.to_toml_redacted()?);
+            }
+            ConfigCmd::Keys { json } => {
+                let cfg = load_config(&cli)?;
+                let settings = cfg.settings();
+                if *json {
+                    let rows: Vec<serde_json::Value> = settings
+                        .iter()
+                        .map(|s| {
+                            serde_json::json!({
+                                "key": s.path(),
+                                "section": s.section,
+                                // A secret's *value* never leaves this process; that it is set,
+                                // and what it is called, is not a secret.
+                                "value": if s.secret { serde_json::Value::Null } else { serde_json::json!(s.rendered()) },
+                                "default": s.default.as_ref().map(std::string::ToString::to_string),
+                                "is_default": s.is_default(),
+                                "secret": s.secret,
+                                "applies": s.applies.as_str(),
+                            })
+                        })
+                        .collect();
+                    println!("{}", serde_json::to_string_pretty(&rows)?);
+                } else {
+                    for s in settings {
+                        println!("{s}");
+                    }
+                }
+            }
+            ConfigCmd::Set { key, value } => {
+                let path = config_target(&cli)?;
+                let text = read_config_text(&path)?;
+                // TOML first, string second: `config set provider.model qwen3.8-27b` has to do
+                // what it says, and `config set web.port 9000` has to be a number.
+                let typed = eclipse_core::config::parse_value(value);
+                let edited = eclipse_core::config::set_in_text(&text, key, &typed)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                config::save_config_text(&path, &edited)?;
+                // Read back from disk rather than trusting the string just written: the proof is
+                // that a fresh load agrees, which is what the next run will do.
+                let after = load_config(&cli)?;
+                println!(
+                    "{} {} = {} in {}",
+                    style.green("set"),
+                    key,
+                    after
+                        .setting(key)
+                        .map_or_else(|| "(?)".into(), |s| s.rendered()),
+                    path.display()
+                );
+                if after.setting(key).map(|s| s.applies) == Some(config::Applies::RestartProcess) {
+                    println!(
+                        "{} this key is read when the dashboard starts; restart eclipse-web to use it",
+                        style.dim("note:")
+                    );
+                }
+            }
+            ConfigCmd::Unset { key } => {
+                let path = config_target(&cli)?;
+                let text = read_config_text(&path)?;
+                let edited = eclipse_core::config::unset_in_text(&text, key)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+                config::save_config_text(&path, &edited)?;
+                match load_config(&cli)?.setting(key) {
+                    Some(s) => println!(
+                        "{} {} (now {}), commented out in {}",
+                        style.green("unset"),
+                        key,
+                        s.rendered(),
+                        path.display()
+                    ),
+                    None => println!("{} {} in {}", style.green("unset"), key, path.display()),
+                }
             }
         },
         Some(Cmd::Compact { action }) => {
@@ -2255,8 +2663,15 @@ async fn real_main() -> Result<()> {
                                 )
                             })
                             .unwrap_or_default();
+                        // Pinned sessions come first and say so, so the order is explained
+                        // rather than looking like a bug in the timestamps.
+                        let pin = if s.pinned {
+                            style.amber("\u{2605} ")
+                        } else {
+                            "  ".to_string()
+                        };
                         println!(
-                            "{}  {}  {:>3} msgs  {origin}{}",
+                            "{pin}{}  {}  {:>3} msgs  {origin}{}",
                             style.cyan(&s.id),
                             style.dim(&format_utc(s.updated_ms)),
                             s.messages,
@@ -2281,26 +2696,43 @@ async fn real_main() -> Result<()> {
                              sessions.retention_keep_days / retention_keep_count in the config"
                         );
                     }
-                    let doomed = store.prune_candidates(days, count, now_ms())?;
-                    if doomed.len() > PRUNE_CONFIRM_ABOVE && !*force {
+                    let plan = store.prune_candidates(days, count, now_ms())?;
+                    if plan.candidates.len() > PRUNE_CONFIRM_ABOVE && !*force {
                         bail!(
                             "{} sessions would be deleted; nothing was removed \
                              (re-run with --force to confirm)",
-                            doomed.len()
+                            plan.candidates.len()
                         );
                     }
                     let mut removed = 0;
-                    for id in &doomed {
+                    for id in &plan.candidates {
                         match store.delete(id) {
                             Ok(()) => removed += 1,
                             Err(e) => eprintln!("{} {id}: {e}", style.yellow("skipped")),
                         }
                     }
                     println!("{} {removed} session(s)", style.green("pruned"));
+                    if plan.pinned_kept > 0 {
+                        println!(
+                            "{} pinned session(s) were out of reach (unpin to let a prune take one)",
+                            plan.pinned_kept
+                        );
+                    }
                 }
                 SessionsCmd::Rename { id, title } => {
                     store.rename(id, title)?;
                     println!("{} session {id}", style.green("renamed"));
+                }
+                SessionsCmd::Pin { id } => {
+                    store.set_pinned(id, true)?;
+                    println!(
+                        "{} session {id} (first in every listing, and no prune will take it)",
+                        style.green("pinned")
+                    );
+                }
+                SessionsCmd::Unpin { id } => {
+                    store.set_pinned(id, false)?;
+                    println!("{} session {id}", style.green("unpinned"));
                 }
                 SessionsCmd::Export {
                     id,
@@ -2752,6 +3184,9 @@ async fn real_main() -> Result<()> {
                     profile: cfg.profile.clone(),
                     session: cli.session.clone(),
                     yes: allow_all(cli.yes, &cfg),
+                    // `/settings` reads this file and `/set` writes it, so it has to be the file
+                    // this process actually read, not the default one.
+                    config_path: config_target(&cli).ok(),
                     notice: update_check.notice.clone(),
                     hook_notes,
                 };
@@ -2760,6 +3195,7 @@ async fn real_main() -> Result<()> {
                 repl(
                     agent,
                     &cfg,
+                    config_target(&cli).ok(),
                     cli.session.clone(),
                     allow_all(cli.yes, &cfg),
                     history,
@@ -2829,11 +3265,13 @@ mod tests {
             &AutoPrune::Pruned {
                 removed: 3,
                 failed: 1,
+                pinned_kept: 2,
             },
             plain,
         )
         .unwrap();
         assert!(pruned.contains("removed 3 old session(s)") && pruned.contains("1 could not"));
+        assert!(pruned.contains("2 pinned kept"), "{pruned}");
         let skipped = auto_prune_report(&AutoPrune::Skipped { would_remove: 11 }, plain).unwrap();
         assert!(
             skipped.contains("11 sessions") && skipped.contains("nothing was deleted"),
@@ -2879,13 +3317,18 @@ mod tests {
         for c in COMMANDS {
             for word in std::iter::once(c.name).chain(c.aliases.iter().copied()) {
                 let mut session = Some("s1".to_string());
-                let got = repl_command(word, &mut session, &status, &Style::plain());
+                let got = repl_command(word, &mut session, &status, &Style::plain(), None);
                 if c.front.serves(Front::Repl) {
+                    // `/set` with no argument is handled and says how to use it, which is not the
+                    // same thing as unimplemented.
+                    let handled = matches!(
+                        got,
+                        Some(ReplStep::Quit | ReplStep::Say(_) | ReplStep::Compress)
+                    ) || matches!(&got, Some(ReplStep::Refused(why))
+                        if why.starts_with("usage:") || why.contains("config file"));
+                    let _ = c;
                     assert!(
-                        matches!(
-                            got,
-                            Some(ReplStep::Quit | ReplStep::Say(_) | ReplStep::Compress)
-                        ),
+                        handled,
                         "{word} is in the table but the REPL does not run it"
                     );
                 } else {
@@ -2920,7 +3363,7 @@ mod tests {
             "/exit now",
         ] {
             let mut session = None;
-            match repl_command(word, &mut session, &status, &Style::plain()) {
+            match repl_command(word, &mut session, &status, &Style::plain(), None) {
                 Some(ReplStep::Refused(why)) => assert!(why.contains("unknown"), "{word}: {why}"),
                 _ => panic!("{word:?} ran"),
             }
@@ -2932,7 +3375,7 @@ mod tests {
         let mut session = None;
         let status = repl_status();
         for line in ["hello", "hello /new", "what does /new do"] {
-            assert!(repl_command(line, &mut session, &status, &Style::plain()).is_none());
+            assert!(repl_command(line, &mut session, &status, &Style::plain(), None).is_none());
         }
     }
 
@@ -2940,7 +3383,7 @@ mod tests {
     fn the_repl_help_is_the_table_for_the_repl_and_names_no_full_screen_command() {
         let mut session = None;
         let Some(ReplStep::Say(help)) =
-            repl_command("/help", &mut session, &repl_status(), &Style::plain())
+            repl_command("/help", &mut session, &repl_status(), &Style::plain(), None)
         else {
             panic!("/help did not print");
         };
@@ -2956,13 +3399,14 @@ mod tests {
     fn new_forgets_the_session_and_id_reports_it() {
         let status = repl_status();
         let mut session = Some("abc".to_string());
-        let Some(ReplStep::Say(id)) = repl_command("/id", &mut session, &status, &Style::plain())
+        let Some(ReplStep::Say(id)) =
+            repl_command("/id", &mut session, &status, &Style::plain(), None)
         else {
             panic!("/id did not print");
         };
         assert_eq!(id, "abc");
         assert!(matches!(
-            repl_command("/new", &mut session, &status, &Style::plain()),
+            repl_command("/new", &mut session, &status, &Style::plain(), None),
             Some(ReplStep::Say(_))
         ));
         assert!(session.is_none());

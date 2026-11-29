@@ -135,14 +135,19 @@ async fn main() -> Result<()> {
             (None, Some(e.to_string()))
         }
     };
-    let state = Arc::new(AppState::new(
-        agent,
-        store,
-        model_name,
-        config_error,
-        token,
-        login_ttl,
-    ));
+    let state = Arc::new(
+        AppState::new(agent, store, model_name, config_error, token, login_ttl)
+            // The settings page reads and writes this file, so the process has to say which one
+            // it was started with — including the overlay, which is where a profile's writes go.
+            .with_config_path(
+                args.config
+                    .clone()
+                    .or_else(|| eclipse_core::config::config_path(&process_env)),
+                // The profile actually served: `default_profile` may have chosen it, and a write
+                // belongs in the overlay of the profile whose settings the page is showing.
+                Some(cfg.profile_name().to_string()).filter(|p| p != "default"),
+            ),
+    );
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await

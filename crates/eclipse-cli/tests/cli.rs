@@ -283,13 +283,29 @@ fn run_prints_streamed_reply_incrementally() {
 }
 
 fn seed_session(home: &std::path::Path, id: &str) -> std::path::PathBuf {
+    seed_session_at(home, id, 1709210096000)
+}
+
+/// The same four records, stamped from `base_ts`: a test that needs one session to be *older*
+/// than another cannot rely on file mtimes, because the imported rows carry the record's own
+/// timestamp and the fixed seed gives every session the same one.
+fn seed_session_at(home: &std::path::Path, id: &str, base_ts: u64) -> std::path::PathBuf {
     let dir = home.join(".eclipse/state/sessions");
     std::fs::create_dir_all(&dir).unwrap();
     let lines = [
-        r#"{"ts":1709210096000,"message":{"role":"user","content":"what is in a.txt?"}}"#,
-        r#"{"ts":1709210097000,"message":{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"function","function":{"name":"read_file","arguments":"{\"path\":\"a.txt\"}"}}]}}"#,
-        r#"{"ts":1709210098000,"message":{"role":"tool","content":"hello from a.txt","tool_call_id":"c1"}}"#,
-        r#"{"ts":1709210099000,"message":{"role":"assistant","content":"It says hello."}}"#,
+        format!(r#"{{"ts":{base_ts},"message":{{"role":"user","content":"what is in a.txt?"}}}}"#),
+        format!(
+            r#"{{"ts":{},"message":{{"role":"assistant","content":null,"tool_calls":[{{"id":"c1","type":"function","function":{{"name":"read_file","arguments":"{{\"path\":\"a.txt\"}}"}}}}]}}}}"#,
+            base_ts + 1000
+        ),
+        format!(
+            r#"{{"ts":{},"message":{{"role":"tool","content":"hello from a.txt","tool_call_id":"c1"}}}}"#,
+            base_ts + 2000
+        ),
+        format!(
+            r#"{{"ts":{},"message":{{"role":"assistant","content":"It says hello."}}}}"#,
+            base_ts + 3000
+        ),
     ];
     std::fs::write(dir.join(format!("{id}.jsonl")), lines.join("\n") + "\n").unwrap();
     dir
@@ -330,6 +346,59 @@ fn sessions_rename_changes_the_listing_and_delete_removes_it() {
         .status
         .success());
     assert!(dir.join("keep.jsonl").exists());
+}
+
+#[test]
+fn sessions_pin_puts_a_session_first_and_out_of_a_prune_s_reach() {
+    let home = tempfile::tempdir().unwrap();
+    seed_session_at(home.path(), "old", 1_700_000_000_000);
+    seed_session_at(home.path(), "new", 1_700_000_100_000);
+
+    let out = run(home.path(), &["sessions", "pin", "old"]);
+    assert!(out.status.success(), "{out:?}");
+    let list = stdout(&run(home.path(), &["sessions", "list"]));
+    let first = list.lines().next().unwrap_or_default();
+    assert!(
+        first.contains("old") && first.contains('\u{2605}'),
+        "pinned first, and marked: {list}"
+    );
+    assert!(
+        list.lines().nth(1).unwrap_or_default().contains("new"),
+        "{list}"
+    );
+
+    // `keep the newest one` ranks by activity, and the pinned one is the older of the two: it
+    // matches the policy, holds its slot, and is not deleted.
+    let pruned = run(
+        home.path(),
+        &["sessions", "prune", "--keep-count", "1", "--force"],
+    );
+    assert!(pruned.status.success(), "{pruned:?}");
+    let said = stdout(&pruned);
+    assert!(said.contains("pruned 0 session(s)"), "{said}");
+    assert!(
+        said.contains("1 pinned session(s) were out of reach"),
+        "{said}"
+    );
+    assert!(stdout(&run(home.path(), &["sessions", "list"])).contains("old"));
+
+    // Unpinned, the same rule takes it.
+    assert!(run(home.path(), &["sessions", "unpin", "old"])
+        .status
+        .success());
+    let pruned = run(
+        home.path(),
+        &["sessions", "prune", "--keep-count", "1", "--force"],
+    );
+    assert!(pruned.status.success(), "{pruned:?}");
+    let list = stdout(&run(home.path(), &["sessions", "list"]));
+    assert!(!list.contains("old"), "{list}");
+    assert!(list.contains("new"), "{list}");
+
+    // A pin on a session that is not there is an error, not a new row.
+    let bad = run(home.path(), &["sessions", "pin", "nope"]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("no such session"));
 }
 
 #[test]
@@ -3405,12 +3474,185 @@ fn a_run_that_delegated_says_what_its_child_cost_and_the_child_session_is_listed
 }
 
 #[test]
+fn doctor_finds_what_is_wrong_fixes_what_is_safe_and_goes_quiet() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(run(home.path(), &["config", "init"]).status.success());
+
+    // A fresh install has nothing dangerous; the session directory is created on first use.
+    let out = run(home.path(), &["doctor", "--offline"]);
+    assert!(out.status.success(), "{out:?}");
+    let first = stdout(&out);
+    assert!(first.contains("eclipse doctor"), "{first}");
+    assert!(first.contains("ok"), "{first}");
+
+    // Break two things a doctor exists for: a secret file anyone can read, and a plugin the
+    // config names but nothing can find.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dotenv = home.path().join(".eclipse/.env");
+        std::fs::set_permissions(&dotenv, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"\"\n[plugins]\nenabled = [\"gone\"]\n",
+    );
+
+    let out = run(home.path(), &["doctor", "--offline"]);
+    let said = stdout(&out);
+    assert!(
+        said.contains("is enabled but its directory is not there"),
+        "{said}"
+    );
+    #[cfg(unix)]
+    assert!(
+        said.contains("only its owner should be able to read it"),
+        "{said}"
+    );
+
+    // `--fix` applies the safe repairs and says what it did.
+    let fixed = run(home.path(), &["doctor", "--offline", "--fix"]);
+    let said = stdout(&fixed);
+    assert!(said.contains("fixed:"), "{said}");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(home.path().join(".eclipse/.env"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "the doctor did not restore the permission");
+    }
+    let config = std::fs::read_to_string(home.path().join(".eclipse/config.toml")).unwrap();
+    assert!(
+        !config.contains("\"gone\""),
+        "the broken plugin came out of [plugins] enabled: {config}"
+    );
+
+    // What was broken is gone. (The `shell` area is not asserted on: this harness runs the
+    // binary with a minimal environment, so a machine that really has bubblewrap may still be
+    // reported as not having it — which is what the doctor is *for*, not a flake to hide.)
+    let again = run(home.path(), &["doctor", "--offline", "--json"]);
+    assert!(again.status.success(), "{again:?}");
+    let parsed: serde_json::Value = serde_json::from_str(&stdout(&again)).expect("valid json");
+    assert_eq!(parsed["problems"], 0, "{}", stdout(&again));
+    let findings = parsed["findings"].as_array().unwrap();
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f["detail"].as_str().unwrap_or_default().contains("gone")),
+        "the missing plugin is still reported: {parsed}"
+    );
+    #[cfg(unix)]
+    assert!(
+        !findings
+            .iter()
+            .any(|f| f["area"] == "permissions" && f["level"] == "warn"),
+        "{parsed}"
+    );
+}
+
+#[test]
+fn doctor_reports_a_config_that_does_not_load_instead_of_refusing_to_run() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".eclipse")).unwrap();
+    std::fs::write(
+        home.path().join(".eclipse/config.toml"),
+        "[provider\nbase_url = \"\"\n",
+    )
+    .unwrap();
+    let out = run(home.path(), &["doctor", "--offline"]);
+    assert!(
+        !out.status.success(),
+        "a broken config is not a passing doctor"
+    );
+    let said = stdout(&out);
+    assert!(said.contains("does not load"), "{said}");
+}
+
+#[test]
+fn config_set_changes_one_key_and_leaves_the_rest_of_the_file_alone() {
+    let home = tempfile::tempdir().unwrap();
+    let path = home.path().join(".eclipse/config.toml");
+    assert!(run(home.path(), &["config", "init"]).status.success());
+    let before = std::fs::read_to_string(&path).unwrap();
+
+    let out = run(
+        home.path(),
+        &["config", "set", "provider.model", "qwen3.8-27b"],
+    );
+    assert!(out.status.success(), "{out:?}");
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert!(after.contains("model = \"qwen3.8-27b\""), "{after}");
+    assert_eq!(
+        after.lines().count(),
+        before.lines().count(),
+        "one line changed in place: no line added, none lost"
+    );
+    assert!(
+        after.starts_with("# eclipse configuration"),
+        "the header comment survived: {after}"
+    );
+
+    // A fresh load — which is what the next run does — reads the value back.
+    let shown = stdout(&run(home.path(), &["config", "show"]));
+    assert!(shown.contains("qwen3.8-27b"), "{shown}");
+    let keys = stdout(&run(home.path(), &["config", "keys"]));
+    assert!(keys.contains("provider.model = \"qwen3.8-27b\""), "{keys}");
+    assert!(
+        keys.contains("provider.api_key = «redacted»"),
+        "a secret is listed, never printed: {keys}"
+    );
+
+    // A wrong type, and a key that lives elsewhere, are both refused with the file untouched.
+    for (key, value, want) in [
+        ("web.port", "nine", "an integer"),
+        ("web.model", "x", "read under [provider]"),
+        ("provider.modl", "x", "not a setting"),
+    ] {
+        let out = run(home.path(), &["config", "set", key, value]);
+        assert!(!out.status.success(), "{key} was accepted");
+        let said = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(said.contains(want), "{key}: {said}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            after,
+            "{key} edited the file"
+        );
+    }
+
+    // The dashboard's own keys say when they take effect.
+    let out = run(home.path(), &["config", "set", "web.port", "9000"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        stdout(&out).contains("restart eclipse-web"),
+        "{}",
+        stdout(&out)
+    );
+
+    // Unsetting comments the line out and the default comes back.
+    let out = run(home.path(), &["config", "unset", "web.port"]);
+    assert!(out.status.success(), "{out:?}");
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert!(after.contains("# port = 9000"), "{after}");
+    assert!(
+        stdout(&run(home.path(), &["config", "keys"])).contains("web.port = 8787 (default)"),
+        "the default is back"
+    );
+}
+
+#[test]
 fn config_show_says_which_hooks_run_and_where_they_are_wired() {
     let home = tempfile::tempdir().unwrap();
     let shown = stdout(&run(home.path(), &["config", "show"]));
     assert!(shown.contains("# hooks, in run order"), "{shown}");
     assert!(
-        shown.contains("#   1. redact-secrets @ on_outcome"),
+        shown.contains("#   1. recall-sessions @ on_completion_call"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("#   2. redact-secrets @ on_outcome"),
         "{shown}"
     );
     assert!(

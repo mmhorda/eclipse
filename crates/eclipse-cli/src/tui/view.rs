@@ -696,10 +696,16 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
                 Style::default().fg(FAINT),
             )));
         } else if detail && picker.kind == crate::tui::app::PickerKind::Sessions {
-            // When and how much: how two similar previews are told apart.
+            // When and how much: how two similar previews are told apart. `pinned` explains why
+            // an old session is above a newer one.
+            let pinned = if item.note.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", item.note)
+            };
             lines.push(Line::from(Span::styled(
                 format!(
-                    "     {} · {} {} · {}",
+                    "     {} · {} {}{} · {}",
                     item.ago,
                     item.messages,
                     if item.messages == 1 {
@@ -707,6 +713,7 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
                     } else {
                         "messages"
                     },
+                    pinned,
                     item.id
                 ),
                 Style::default().fg(FAINT),

@@ -57,9 +57,24 @@ or keys. The one request it makes that is not a model call or yours is a daily u
   reports each request under the prompt — context used against the budget with a bar,
   time to first token, wall time, decode tokens/s, and how much of the prompt came from the
   server's cache. `/status` has the full breakdown. A server that reports nothing shows `--`.
-- **Sessions you can find again:** transcripts live in SQLite with full-text search over
+- **A memory of its own work:** before it answers, Eclipse searches this profile's archive for
+  what your prompt is about and puts the closest earlier sessions in front of the model — the
+  store it already writes, read back as context, with no model call in the loop and the session,
+  its age and the row named so the citation can be followed. Cross-session search stays as the
+  escape hatch (`session_search`), and both are local.
+- **Settings you can change without an editor:** one catalogue of keys behind `eclipse config
+  keys` / `config set` / `config unset`, `/settings` and `/set` in the interface, and a panel in the
+  dashboard. A write is proved before it lands — a value the loader would reject cannot be saved —
+  comments survive, and a secret shows as `(set)` rather than being printed.
+- **`eclipse doctor`:** reaches for each thing that can be wrong (config, endpoint, layout,
+  permissions, the session database, stale locks, plugins, skills, shell isolation) and prints one
+  line per finding with the command that fixes it. `--fix` applies the repairs that need no
+  judgement and then re-reads, so the summary describes the state it leaves.
+- **Sessions you can find again, and tidy:** transcripts live in SQLite with full-text search over
   what was said *and* what tools were asked to do, so `eclipse sessions search nginx` finds
-  the session that ran it. Titles, previews and retention are queries, not directory walks.
+  the session that ran it. Titles, previews and retention are queries, not directory walks, and a
+  session can be pinned — first in every list, out of reach of every prune — then renamed or
+  deleted from the terminal or from the dashboard.
 - **Small and auditable:** three crates (`eclipse-core` library, `eclipse` CLI,
   `eclipse-web` loopback-only dashboard), few dependencies, no external binaries, no
   JS build step.
@@ -70,11 +85,11 @@ or keys. The one request it makes that is not a model call or yours is a daily u
 
 ## Where it stands
 
-**2026-11-29 · `v0.2.0` · 1 071 tests · `./verify.sh` green, and CI runs that script.** Every
-milestone in the plan has landed, and so has every named follow-up; what is left is the `Later`
-list in `docs/TODO.md` — two requests that need a design pass before they are work, not a queue of
-features. The line to read if you are tracking progress is this one — it is updated with the code,
-and `docs/TODO.md` is the long form with each milestone's acceptance criteria and its own
+**2026-11-29 · `v0.4.1` + M23 · 1 119 tests · `./verify.sh` green, and CI runs that script.** Every
+milestone in the plan has landed, and so has every named follow-up; what is left is M24 and M25 in
+`docs/TODO.md` and the `Later` list — requests that need a design pass before they are work, not a
+queue of features. The line to read if you are tracking progress is this one — it is updated with
+the code, and `docs/TODO.md` is the long form with each milestone's acceptance criteria and its own
 "what it did not deliver" section.
 
 | | Milestone | State |
@@ -103,6 +118,11 @@ and `docs/TODO.md` is the long form with each milestone's acceptance criteria an
 | M20 | Deferred tools (`tool_search` / `tool_describe` / `tool_call`) | done |
 | M21 | `execute_code` and the tool bridge | done |
 | M22 | Compaction: compiled handoff plus one bounded judgement pass | done |
+| M23 | Pinned sessions, tidy, rename, delete — in the CLI and the dashboard | done |
+| M24 | One catalogue of settings (`config set`, `/set`, dashboard), `eclipse doctor` | done |
+| M26 | Cross-session recall: the archive injected as memory, on by default | done |
+| M23 | Sessions you can manage: pin, rename, delete, copy the id — terminal and web | done |
+| M26 | Cross-session recall: the archive injected as memory, `session_search` over it | done |
 
 **Known work that is not a milestone** (each is written up in the section that names it): the gaps
 in the honest list below, of which sandboxing `shell` is the largest. The rest of the old list —
