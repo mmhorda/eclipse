@@ -24,78 +24,40 @@ const FAINT: Color = Color::Rgb(96, 96, 96);
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 
-pub fn draw(f: &mut Frame, app: &App) {
+/// Draw the live region: the tail of anything still being written, the composer, and what the
+/// interface has to say about the turn. Everything above this region has already been printed
+/// into the terminal's own scrollback, which is where the transcript lives and where the reader
+/// scrolls and selects with the terminal's own mouse.
+/// `room` is how many lines the pane may occupy above the live region: the terminal's height less
+/// the window and the header. A block that asked for more would be printed anyway and its top would
+/// scroll off, so the pane is told the truth and picks a shape that fits.
+pub fn draw(f: &mut Frame, app: &App, committed: usize, room: usize) {
     let area = f.area();
-    // Recorded before anything is drawn: a click can arrive between frames, and a menu opened
-    // then has to be placed in the frame that is about to be drawn, not in one of unknown size.
-    app.frame.set((area.width, area.height));
     let rows = Layout::vertical([
-        Constraint::Length(1), // header
-        Constraint::Min(3),    // transcript
+        Constraint::Min(0),    // the running turn, as far as it fits
         Constraint::Length(1), // rule
         Constraint::Length(1), // composer
         Constraint::Length(1), // readout
     ])
     .split(area);
 
-    header(f, app, rows[0]);
-    transcript(f, app, rows[1]);
-    rule(f, rows[2]);
-    composer(f, app, rows[3]);
-    readout(f, app, rows[4]);
+    transcript(f, app, rows[0], committed, room);
+    rule(f, rows[1]);
+    composer(f, app, rows[2]);
+    readout(f, app, rows[3]);
 
     if let Some(p) = &app.picker {
         picker(f, area, p);
     } else if let Some(a) = &app.approval {
         approval(f, area, &a.tool, &a.summary, a.choice);
     } else if let Some(m) = &app.menu {
-        menu(f, area, rows[3], m);
-    }
-
-    // Last, so it sits over the transcript it is about: the right-click menu is the terminal's
-    // menu, rehomed.
-    if let Some(menu) = &app.context {
-        context(f, menu);
+        menu(f, area, rows[2], m);
     }
 }
 
-/// The right-click menu: Copy, Paste, Clear selection.
-fn context(f: &mut Frame, menu: &crate::tui::app::ContextMenu) {
-    let (x, y, w, h) = menu.rect();
-    let rect = Rect {
-        x,
-        y,
-        width: w,
-        height: h,
-    };
-    f.render_widget(Clear, rect);
-    let mut lines = Vec::with_capacity(crate::tui::app::ContextMenu::ITEMS.len());
-    for (index, label) in crate::tui::app::ContextMenu::ITEMS.iter().enumerate() {
-        // Copy on an empty selection is drawn greyed: the item is there so the menu has the shape
-        // people expect, and it says why it will not act.
-        let dead = index == 0 && !menu.has_selection;
-        let picked = index == menu.pick;
-        let style = match (dead, picked) {
-            (true, _) => Style::default().fg(FAINT),
-            (false, true) => Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-            (false, false) => Style::default(),
-        };
-        lines.push(Line::from(Span::styled(
-            format!(" {}{label} ", if picked { "›" } else { " " }),
-            style,
-        )));
-    }
-    f.render_widget(
-        Paragraph::new(Text::from(lines)).block(
-            Box_::bordered()
-                .border_type(BorderType::Rounded)
-                .border_style(Style::default().fg(ACCENT)),
-        ),
-        rect,
-    );
-}
-
-fn header(f: &mut Frame, app: &App, area: Rect) {
+/// The header's line: the version, the profile, the session and the workspace. Printed once above
+/// the first frame, because it is a fact about the session and facts belong in the transcript.
+pub fn header_line(app: &App, width: usize) -> Line<'static> {
     let mut spans = vec![
         Span::styled(" ◐ ", Style::default().fg(ACCENT)),
         Span::styled(
@@ -118,14 +80,14 @@ fn header(f: &mut Frame, app: &App, area: Rect) {
     spans.push(Span::styled(" · ", Style::default().fg(FAINT)));
     // Keep the head of the line intact and let the workspace shrink into what is left.
     let used: usize = spans.iter().map(|s| s.content.chars().count()).sum();
-    let room = (area.width as usize).saturating_sub(used + 1);
+    let room = width.saturating_sub(used + 1);
     if room > 8 {
         spans.push(Span::styled(
             super::app::short_path(&app.workspace, room),
             Style::default().fg(FAINT),
         ));
     }
-    f.render_widget(Paragraph::new(Line::from(spans)), area);
+    Line::from(spans)
 }
 
 fn rule(f: &mut Frame, area: Rect) {
@@ -142,22 +104,61 @@ const REASONING_PREVIEW: usize = 5;
 /// The same lines the pane is windowed from, for tests that need to see what a block renders as.
 #[cfg(test)]
 pub fn lines_for_test(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
-    build_lines(app, width, height)
+    build_lines_of(&app.blocks, app, width, height)
+}
+
+/// The transcript as the terminal will hold it: every block, wrapped to `width`.
+pub fn transcript_lines(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
+    build_lines_of(&app.blocks, app, width, height)
+}
+
+/// How many of those lines are finished, and so may be printed.
+///
+/// The last block stays back while it is still being written: a line that is still growing
+/// would be printed once and then disagree with the next frame. Everything before it is final.
+pub fn stable_line_count(app: &App, width: usize, height: usize) -> usize {
+    let finished = match app.blocks.last() {
+        Some(Block::Reply { done: false, .. })
+        | Some(Block::Reasoning { done: false, .. })
+        | Some(Block::Tool {
+            state: ToolState::Running,
+            ..
+        }) => app.blocks.len().saturating_sub(1),
+        _ => app.blocks.len(),
+    };
+    build_lines_of(&app.blocks[..finished], app, width, height).len()
+}
+
+/// A rule across the transcript. A turn is easier to find with the eye when it is framed than when
+/// it is only a line of differently coloured text: the frame says "this is one exchange" without a
+/// word of explanation.
+fn rule_line(width: usize) -> Line<'static> {
+    Line::from(Span::styled(
+        "─".repeat(width.max(1)),
+        Style::default().fg(FAINT),
+    ))
 }
 
 /// Every block, wrapped to `width`, as styled lines ready to be windowed.
-fn build_lines(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
+fn build_lines_of(blocks: &[Block], app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
     let mut out: Vec<Line<'static>> = Vec::new();
     let indent = "  ";
-    for block in &app.blocks {
+    // True when the block just drawn already ended on a rule: two rules in a row is a seam that
+    // reads as a mistake, and it is the one thing that gives a framed transcript away as assembled.
+    let mut on_rule = false;
+    for block in blocks {
         match block {
-            Block::Welcome(welcome) => out.extend(welcome_fitted(
-                welcome,
-                app.session.as_deref(),
-                width,
-                height,
-            )),
+            Block::Welcome(welcome) => {
+                out.extend(welcome_fitted(
+                    welcome,
+                    app.session.as_deref(),
+                    width,
+                    height,
+                ));
+                on_rule = false;
+            }
             Block::User(text) => {
+                out.push(rule_line(width));
                 let wrapped = wrap(text, width.saturating_sub(2));
                 for (i, l) in wrapped.iter().enumerate() {
                     if i == 0 {
@@ -172,9 +173,26 @@ fn build_lines(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
                         ]));
                     }
                 }
+                out.push(rule_line(width));
                 out.push(Line::from(""));
+                on_rule = true;
             }
             Block::Reply { text, done } => {
+                // A message with no text is a turn that only called tools. Its calls are printed
+                // above; an empty card with a name on it would say nothing and frame nothing.
+                if text.trim().is_empty() && *done {
+                    continue;
+                }
+                // The answer gets a rule and a name, the way the question got a frame: the two are
+                // different voices in one column, and the eye should not have to work that out from
+                // colour alone. After a question or a tool call the rule is already there.
+                if !on_rule {
+                    out.push(rule_line(width));
+                }
+                out.push(Line::from(vec![
+                    Span::styled("◐ ", Style::default().fg(ACCENT)),
+                    Span::styled("eclipse", Style::default().fg(ACCENT)),
+                ]));
                 let wrapped = wrap(text, width.saturating_sub(2));
                 for l in &wrapped {
                     out.push(Line::from(vec![
@@ -188,7 +206,11 @@ fn build_lines(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
                         Style::default().fg(ACCENT),
                     )));
                 }
+                if *done {
+                    out.push(rule_line(width));
+                }
                 out.push(Line::from(""));
+                on_rule = *done;
             }
             Block::Reasoning { text, done } => {
                 let wrapped = wrap(text, width.saturating_sub(4));
@@ -241,40 +263,37 @@ fn build_lines(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
                 state,
                 output,
             } => {
+                // One line per call. What a call printed belongs in the log, not in the
+                // conversation: three lines of exit code and stdout per call buries the answer the
+                // reader is actually waiting for. The glyph says how it went without a word.
+                //
+                // A refusal is not a failure — nothing broke, someone said no — so it gets its own
+                // mark rather than the cross.
+                let refused = *state == ToolState::Failed && output.contains("declined");
                 let (glyph, colour) = match state {
                     ToolState::Running => ("⏺", WARN),
                     ToolState::Ok => ("✓", OK),
+                    ToolState::Failed if refused => ("⊘", WARN),
                     ToolState::Failed => ("✗", BAD),
                 };
-                let mut head = format!("{glyph} {name}");
-                let args = one_line(args);
-                if !args.is_empty() {
-                    head.push_str(&format!("({})", truncate(&args, 60)));
-                }
+                let call = one_line(args);
+                let call = if call.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{name}({call})")
+                };
+                // The tick is the signal, so the call itself stays quiet unless it failed.
+                let body = if *state == ToolState::Failed {
+                    colour
+                } else {
+                    DIM
+                };
+                let room = width.saturating_sub(indent.len() + 2);
                 out.push(Line::from(vec![
-                    Span::styled(indent.to_string(), Style::default()),
-                    Span::styled(head, Style::default().fg(colour)),
+                    Span::styled(format!("{indent}{glyph} "), Style::default().fg(colour)),
+                    Span::styled(truncate(&call, room), Style::default().fg(body)),
                 ]));
-                // A tool's output is context, not conversation: dim, capped, and only the
-                // first lines — the full text is in the session either way.
-                let body = one_line(output);
-                if !body.is_empty() {
-                    let lines: Vec<&str> = output.lines().take(6).collect();
-                    for l in lines {
-                        let l = truncate(l, width.saturating_sub(6));
-                        out.push(Line::from(vec![
-                            Span::styled(format!("{indent}│ "), Style::default().fg(FAINT)),
-                            Span::styled(l, Style::default().fg(DIM)),
-                        ]));
-                    }
-                    let shown = output.lines().count();
-                    if shown > 6 {
-                        out.push(Line::from(Span::styled(
-                            format!("{indent}│ … {} more line(s)", shown - 6),
-                            Style::default().fg(FAINT),
-                        )));
-                    }
-                }
+                on_rule = false;
             }
             Block::Note { kind, text } => {
                 let (glyph, colour) = match kind {
@@ -282,6 +301,7 @@ fn build_lines(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
                     NoteKind::Warn => ("!", WARN),
                     NoteKind::Error => ("✗", BAD),
                 };
+                on_rule = false;
                 for (i, l) in wrap(text, width.saturating_sub(4)).iter().enumerate() {
                     let head = if i == 0 { glyph } else { " " };
                     out.push(Line::from(vec![
@@ -475,11 +495,12 @@ fn pane(
                 ]);
             }
 
-            // The facts column is shorter than the mark, so it is centred against it rather than
-            // hanging off the top — the mark is the tall thing here, not the text.
+            // The right-hand column sits against the mark's bottom rather than hanging off its top:
+            // the mark is the tall thing here, and text centred beside it reads as floating, with
+            // the name crowding the first row of the mark's curve.
             let mark = logo::mark();
             let rows = mark.len().max(right.len());
-            let pad = rows.saturating_sub(right.len()) / 2;
+            let pad = rows.saturating_sub(right.len());
             for i in 0..rows {
                 let mut spans: Vec<Span<'static>> = Vec::new();
                 match mark.get(i) {
@@ -649,80 +670,21 @@ fn colour_for(label: &str) -> Color {
     }
 }
 
-fn transcript(f: &mut Frame, app: &App, area: Rect) {
-    let lines = build_lines(app, area.width as usize, area.height as usize);
-    let height = area.height as usize;
-    let total = lines.len();
-    // Window: the tail by default, or `scroll` lines above it when the reader has scrolled.
-    let offset = if app.follow {
-        total.saturating_sub(height)
+fn transcript(f: &mut Frame, app: &App, area: Rect, committed: usize, room: usize) {
+    // The same budget the printer used: a block built against a different one comes out a different
+    // shape, and then `committed` counts lines the window never saw. Only the window is short, and
+    // the window takes a tail of the same list.
+    let lines = build_lines_of(&app.blocks, app, area.width as usize, room);
+    // Whatever is before `committed` is already in the terminal's scrollback. What is left is the
+    // turn in flight, and only its tail can be on screen at once.
+    let rest: Vec<Line> = lines.into_iter().skip(committed).collect();
+    let (height, total) = (area.height as usize, rest.len());
+    let visible = if total > height {
+        rest.into_iter().skip(total - height).collect()
     } else {
-        total.saturating_sub(height).saturating_sub(app.scroll)
+        rest
     };
-    // A mouse reports a row on the screen; the selection is stored in transcript coordinates. The
-    // two are related by this offset, which only this function knows, so it is left here for the
-    // event loop to read on the next click.
-    *app.shown.borrow_mut() = lines
-        .iter()
-        .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
-        .collect();
-    app.shown_top.set(offset);
-    app.pane_at.set((area.y, area.x));
-    let mut visible: Vec<Line> = lines.into_iter().skip(offset).take(height).collect();
-    if let Some(sel) = &app.selection {
-        paint_selection(&mut visible, offset, sel);
-    }
     f.render_widget(Paragraph::new(Text::from(visible)), area);
-}
-
-/// Draw the selection by splitting each visible line's spans at its ends and giving the middle
-/// the reverse video a terminal uses for a selection. Spans are rebuilt rather than styled
-/// wholesale so a line keeps its own colours outside the selection.
-fn paint_selection(visible: &mut [Line<'static>], offset: usize, sel: &crate::tui::app::Selection) {
-    let ((sl, sc), (el, ec)) = sel.ordered();
-    let highlight = Style::default().add_modifier(Modifier::REVERSED);
-    for (row, line) in visible.iter_mut().enumerate() {
-        let abs = offset + row;
-        if abs < sl || abs > el {
-            continue;
-        }
-        let plain: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-        let len = plain.chars().count();
-        let from = if abs == sl { sc.min(len) } else { 0 };
-        let to = if abs == el { ec.min(len) } else { len };
-        if from >= to {
-            continue;
-        }
-        let mut built: Vec<Span<'static>> = Vec::new();
-        let mut at = 0usize;
-        for span in &line.spans {
-            let content = span.content.to_string();
-            let style = span.style;
-            let n = content.chars().count();
-            let (s_from, s_to) = (at, at + n);
-            at = s_to;
-            // Every overlap of [s_from, s_to) with [from, to) is emitted as its own span.
-            let cut_from = s_from.max(from);
-            let cut_to = s_to.min(to);
-            if cut_from >= cut_to {
-                built.push(Span::styled(content, style));
-                continue;
-            }
-            let chars: Vec<char> = content.chars().collect();
-            let (a, b, c) = (cut_from - s_from, cut_to - s_from, n);
-            if a > 0 {
-                built.push(Span::styled(chars[..a].iter().collect::<String>(), style));
-            }
-            built.push(Span::styled(
-                chars[a..b].iter().collect::<String>(),
-                style.patch(highlight),
-            ));
-            if b < c {
-                built.push(Span::styled(chars[b..].iter().collect::<String>(), style));
-            }
-        }
-        *line = Line::from(built);
-    }
 }
 
 /// The `/resume` list: a modal over the transcript, built the same way as the approval modal —
@@ -989,14 +951,7 @@ fn composer(f: &mut Frame, app: &App, area: Rect) {
         );
         return;
     }
-    let hint = if !app.follow {
-        // Scrolled back, the one thing a person needs to know is how to leave: scrolling down
-        // resumes following at the tail, and so does the jump key.
-        Some(Span::styled(
-            "  reading back — wheel down or ⌃End returns to the tail",
-            Style::default().fg(FAINT),
-        ))
-    } else if app.busy() {
+    let hint = if app.busy() {
         Some(Span::styled(
             "  esc stops the run",
             Style::default().fg(FAINT),
@@ -1360,11 +1315,11 @@ mod tests {
     #[test]
     fn the_pane_draws_the_mark_beside_the_name_when_there_is_room() {
         let wide = text_of(&welcome_lines(&sample_welcome(), None, 100));
-        // Half-blocks only: the mark's rows are the ones drawn with `▀`/`▄`, since its edges are
-        // now transparent instead of a painted backdrop.
+        // Dots only: the mark's rows are the ones drawn in braille, since its edges are transparent
+        // instead of a painted backdrop.
         let mark_rows = wide
             .lines()
-            .filter(|l| l.contains('\u{2580}') || l.contains('\u{2584}'))
+            .filter(|l| l.chars().any(|c| ('\u{2800}'..='\u{28FF}').contains(&c)))
             .collect::<Vec<_>>()
             .len();
         assert_eq!(
@@ -1567,6 +1522,176 @@ mod tests {
         assert_eq!(text.matches("› ").count(), 1, "{text}");
     }
 
+    /// A line that is still growing must not be printed: the terminal cannot take it back. So the
+    /// last block is held out of the count until it stops changing, and everything before it is
+    /// final the moment it is drawn.
+    fn rendered(app: &App) -> Vec<String> {
+        transcript_lines(app, 60, usize::MAX)
+            .iter()
+            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+            .collect()
+    }
+
+    /// A turn is framed: a rule above the question and below it, and the answer carries its own
+    /// name between rules. One rule, not two — a doubled seam is what makes a transcript look
+    /// assembled rather than written.
+    #[test]
+    fn a_turn_is_framed_by_rules_and_the_answer_has_a_name() {
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.blocks.clear();
+        app.blocks.push(Block::User("why is the sky blue".into()));
+        app.blocks.push(Block::Reply {
+            text: "Rayleigh scattering.".into(),
+            done: true,
+        });
+        let lines = rendered(&app);
+        let rules: Vec<usize> = lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| l.starts_with('─') && l.chars().all(|c| c == '─'))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(
+            rules.len(),
+            3,
+            "above the question, below it, and after the answer: {lines:#?}"
+        );
+        assert!(
+            lines[rules[0] + 1].starts_with("❯ "),
+            "the question is inside its frame"
+        );
+        assert_eq!(
+            lines[rules[1] + 2],
+            "◐ eclipse",
+            "the answer is named: {lines:#?}"
+        );
+        for pair in rules.windows(2) {
+            assert!(
+                pair[1] - pair[0] > 1,
+                "never two rules in a row: {lines:#?}"
+            );
+        }
+        // And the closing rule of a turn is followed by nothing but a blank line.
+        assert_eq!(lines[rules[2] + 1], "");
+    }
+
+    /// A tool call is one line: what it printed is in the log, not in the conversation.
+    #[test]
+    fn a_tool_call_is_one_line_and_says_how_it_went() {
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.blocks.clear();
+        for (state, output, want) in [
+            (ToolState::Ok, "2026-11-30", "✓"),
+            (ToolState::Failed, "exit code: 1", "✗"),
+            (ToolState::Failed, "declined: not mine to write", "⊘"),
+        ] {
+            app.blocks.clear();
+            app.blocks.push(Block::Tool {
+                name: "shell".into(),
+                args: r#"{"command":"date"}"#.into(),
+                state,
+                output: output.into(),
+            });
+            let lines = rendered(&app);
+            assert_eq!(
+                lines.len(),
+                1,
+                "one line per call, whatever it printed: {lines:#?}"
+            );
+            assert!(
+                lines[0].contains(want),
+                "{state:?} wants {want}: {}",
+                lines[0]
+            );
+            assert!(
+                lines[0].contains(r#"shell({"command":"date"})"#),
+                "the call is named, not its output: {}",
+                lines[0]
+            );
+            assert!(
+                !lines[0].contains("exit code") && !lines[0].contains("stdout"),
+                "the output stays in the log: {}",
+                lines[0]
+            );
+        }
+    }
+
+    /// A turn that only called tools has no answer of its own: it must not leave an empty card with
+    /// a name on it, which is what the tool-calling message would otherwise render as.
+    #[test]
+    fn a_turn_with_no_text_draws_no_card() {
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.blocks.clear();
+        app.blocks.push(Block::User("date".into()));
+        app.blocks.push(Block::Tool {
+            name: "shell".into(),
+            args: "{}".into(),
+            state: ToolState::Ok,
+            output: String::new(),
+        });
+        app.blocks.push(Block::Reply {
+            text: String::new(),
+            done: true,
+        });
+        let lines = rendered(&app);
+        assert!(
+            !lines.iter().any(|l| l == "◐ eclipse"),
+            "no name without an answer: {lines:#?}"
+        );
+    }
+
+    #[test]
+    fn a_block_is_only_finished_once_it_stops_changing() {
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.blocks.clear();
+        app.blocks.push(Block::User("hi".into()));
+        app.blocks.push(Block::Reply {
+            text: "one\ntwo".into(),
+            done: false,
+        });
+
+        let everything = lines_for_test(&app, 40, 12).len();
+        let stable = stable_line_count(&app, 40, 12);
+        assert!(
+            stable < everything,
+            "an unfinished reply is held back: {stable} of {everything}"
+        );
+        // The finished user line is part of the stable prefix: it is printed while the reply runs.
+        assert!(
+            stable >= 2,
+            "the prompt above it is already final: {stable}"
+        );
+
+        if let Some(Block::Reply { done, .. }) = app.blocks.last_mut() {
+            *done = true;
+        }
+        assert_eq!(
+            stable_line_count(&app, 40, 12),
+            lines_for_test(&app, 40, 12).len(),
+            "once it stops changing, all of it may be printed"
+        );
+    }
+
     #[test]
     fn no_menu_line_is_wider_than_the_width_it_was_given() {
         for width in [4, 12, 30, 80] {
@@ -1592,11 +1717,11 @@ mod tests {
         assert!(app.menu.is_some());
         for (w, h) in [(80, 24), (30, 12), (20, 6), (8, 5), (80, 4), (3, 3)] {
             let mut term = ratatui::Terminal::new(TestBackend::new(w, h)).expect("test terminal");
-            term.draw(|f| draw(f, &app))
+            term.draw(|f| draw(f, &app, 0, usize::MAX))
                 .expect("the draw must not panic");
         }
         let mut term = ratatui::Terminal::new(TestBackend::new(80, 24)).expect("test terminal");
-        term.draw(|f| draw(f, &app)).expect("draw");
+        term.draw(|f| draw(f, &app, 0, usize::MAX)).expect("draw");
         let screen: String = term
             .backend()
             .buffer()
@@ -1635,7 +1760,7 @@ mod tests {
         ];
         app.open_providers(&routes, Some("local"));
         let mut term = ratatui::Terminal::new(TestBackend::new(80, 22)).expect("test terminal");
-        term.draw(|f| draw(f, &app)).expect("draw");
+        term.draw(|f| draw(f, &app, 0, usize::MAX)).expect("draw");
         let screen: String = term
             .backend()
             .buffer()
@@ -1688,7 +1813,7 @@ mod tests {
         assert_eq!(picker.items[0].note, "");
 
         let mut term = ratatui::Terminal::new(TestBackend::new(72, 20)).expect("test terminal");
-        term.draw(|f| draw(f, &app)).expect("draw");
+        term.draw(|f| draw(f, &app, 0, usize::MAX)).expect("draw");
         let screen: String = term
             .backend()
             .buffer()

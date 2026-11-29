@@ -1,128 +1,46 @@
-//! The Eclipse mark, drawn in half-blocks.
+//! The Eclipse mark, drawn in braille dots.
 //!
-//! The pane cannot show a PNG, so the mark is composed from the same geometry as
-//! `assets/logo/build_logo.py` straight into cells: one `▀` per cell, the upper half in the
-//! foreground colour and the lower half in the background, which is how a terminal gets two
-//! subpixels of vertical resolution. A `MARK_SUBPX`-square grid of subpixels therefore draws as
-//! a square mark `MARK_COLS` wide and `MARK_ROWS` tall.
+//! Every cell of the pane is a braille character, which is a 2x4 grid of dots drawn as one glyph in
+//! the foreground colour. Dots are square in a normal 8x16 cell font, so the grid is uniform, and
+//! because a braille character is a *glyph* rather than a shaded block, nothing here needs a
+//! background colour: the terminal's own shows through the holes. That is the whole reason for the
+//! change — the half-block version painted the near-black the mark was composed against, so on any
+//! terminal whose background was a different dark, the mark carried a visible tile round its edge.
 //!
-//! Two numbers are deliberately not the masters': the ring is thicker and the disc is smaller
-//! than in the 512-unit SVGs, for the same reason `optics()` tunes the small rasters — a
-//! 9-unit ring is a third of a subpixel here and the white line would break into beads. The
-//! size, and the numbers with it, were picked by eye against the master at 26, 32 and 36
-//! subpixels, which is how the build script's were picked too.
+//! The mark is the master's shape reduced honestly: a rim of light and the disc it encloses. The
+//! disc is the mark's dark centre, so on a terminal it is simply left as dots that are not drawn;
+//! what is drawn is the rim, and the light on it runs from a bright amber at the upper left to a
+//! deeper one opposite, the way the master's corona is lit from one side.
+//!
+//! Two numbers are deliberately not the masters': the rim is thicker, because 9 units of 512 is
+//! under two dots at this pitch and the line would break into beads, and the light never reaches
+//! white or black — a white flare disappears on a light terminal and a deep one on a dark one, and
+//! either way the rim comes out as an arc of dots with a gap in it.
 
 use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use std::sync::OnceLock;
 
-/// Subpixels across the mark. Cells are square once the two-per-cell rule is applied.
+/// Cells across the mark.
 ///
 /// 28 rather than a rounder 32 so the whole splash — mark, gutter, seven-letter wordmark — fits
-/// inside eighty columns, which is what a default terminal or a tmux pane gives you. At 32 the
-/// wordmark is pushed into its narrower fallback for the sake of four columns.
-pub const MARK_SUBPX: usize = 28;
-/// Cells across the mark.
-pub const MARK_COLS: usize = MARK_SUBPX;
-/// Cells down the mark: two subpixels per cell.
-pub const MARK_ROWS: usize = MARK_SUBPX / 2;
+/// inside eighty columns, which is what a default terminal or a tmux pane gives you.
+pub const MARK_COLS: usize = 28;
+/// Cells down the mark. Each cell is 2x4 dots, and a normal 8x16 font makes those dots square, so
+/// this is a square mark in cells of half the width.
+pub const MARK_ROWS: usize = 14;
 
-/// The dark the mark is designed against (see `assets/logo/README.md`). Every cell of the
-/// bounding box is painted with it, so the corona fades into the near-black it was composed
-/// for rather than into whatever the terminal's background happens to be. Painting it is a
-/// choice with a cost: on a terminal whose background is much lighter the mark sits on a
-/// visible tile. The TUI's palette is a dark one, so the tile is the honest backdrop.
-const BACKDROP: [f32; 3] = [0x0B as f32, 0x0E as f32, 0x1A as f32];
-const DISC: [f32; 3] = [0x05 as f32, 0x06 as f32, 0x0D as f32];
-const RING: [f32; 3] = [0xFF as f32, 0xF7 as f32, 0xE8 as f32];
-/// Just outside the ring. Lighter than the master's `#FFB45E` because at this size the band is
-/// a cell wide and a straight composite of the bloom colour reads as brown.
-const WARM: [f32; 3] = [0xFF as f32, 0xB8 as f32, 0x60 as f32];
-const AMBER: [f32; 3] = [0xFF as f32, 0x7A as f32, 0x1E as f32];
-/// Furthest out: what the corona fades through before it is dark. Redder than [`AMBER`], because
-/// light falls off wavelength-first and a band that fades to the same hue reads as a flat disc.
-const DEEP: [f32; 3] = [0xC2 as f32, 0x4A as f32, 0x12 as f32];
+/// The master's geometry, in its 512-unit box (`assets/logo/build_logo.py`).
+const RING_R: f32 = 151.5;
+const RING_W: f32 = 9.0;
 
-/// Radii and widths, in subpixels, for a mark `n` subpixels across.
-///
-/// These follow the masters but are not the masters: `DISC_R`/`BOX` is 0.287 and the bloom
-/// reaches 0.34, which is where 0.280 and 0.460 come from. What cannot survive the drop to 26
-/// subpixels is the ring — 9 of 512 units is a third of a subpixel — so it is drawn about five
-/// times too thick, and the disc is cut a little small to leave the corona somewhere to live.
-struct Optics {
-    disc: f32,
-    ring: f32,
-    edge: f32,
-}
+/// Both ends of the rim's light. Bright enough to read on a dark terminal, deep enough to read on a
+/// light one: a rim that fades to either extreme stops being a ring on the background it matches.
+const RIM_BRIGHT: [f32; 3] = [0xFF as f32, 0xC0 as f32, 0x74 as f32];
+const RIM_DEEP: [f32; 3] = [0xC2 as f32, 0x56 as f32, 0x0F as f32];
 
-fn optics(n: f32) -> Optics {
-    // The master is a thin white ring inside a broad amber corona: the ring is about a sixtieth
-    // of the diameter and the light reaches a third of the way out again. The ring here is still
-    // several times the master's width — below about a subpixel it breaks into beads — but the
-    // *balance* is now the master's: the corona carries more of the picture than the rim does.
-    Optics {
-        disc: 0.295 * n,
-        ring: 0.030 * n,
-        edge: 0.500 * n,
-    }
-}
-
-/// One side of a glow: brightest at `inner`, gone by `outer`, `power` setting how fast.
-///
-/// The corona is built from these rather than from annuli because an annulus has two edges,
-/// and at this resolution its inner edge leaves a dark seam between the ring and the glow —
-/// the corona then reads as two rings with a gap in between.
-fn glow(d: f32, inner: f32, outer: f32, alpha: f32, power: f32) -> f32 {
-    let t = ((outer - d) / (outer - inner)).clamp(0.0, 1.0);
-    alpha * t.powf(power)
-}
-
-/// Source-over one layer.
-fn over(rgb: &mut [f32; 3], colour: [f32; 3], alpha: f32) {
-    let a = alpha.clamp(0.0, 1.0);
-    for (channel, source) in rgb.iter_mut().zip(colour) {
-        *channel = source * a + *channel * (1.0 - a);
-    }
-}
-
-/// The colour of one subpixel of the mark, composited over [`BACKDROP`].
-fn shade(n: f32, x: f32, y: f32) -> [f32; 3] {
-    let o = optics(n);
-    let centre = n / 2.0 - 0.5;
-    let dx = x - centre;
-    let dy = y - centre;
-    let d = (dx * dx + dy * dy).sqrt();
-    // A real corona is not even: a gentle brightening on one side reads as light, where a
-    // perfectly uniform ring reads as a UI circle with a hole in it.
-    let bright = 1.0 + 0.07 * (dy.atan2(dx) - 0.7).cos();
-
-    let ring_out = o.disc + o.ring;
-    // Both bands start just under the ring's outer edge, so there is no seam at the join.
-    let inner = ring_out - 0.4;
-    let mut rgb = BACKDROP;
-    // Three layers, as in the master: a deep orange that reaches furthest, a saturated orange
-    // over it, and a pale one hugging the rim. Two alone read as a flat brown band at this size.
-    over(&mut rgb, DEEP, glow(d, inner, o.edge, 0.75 * bright, 2.6));
-    over(
-        &mut rgb,
-        AMBER,
-        glow(d, inner, o.edge * 0.92, 0.85 * bright, 1.9),
-    );
-    over(
-        &mut rgb,
-        WARM,
-        glow(d, inner, o.edge * 0.78, 0.95 * bright, 1.3),
-    );
-    // Hard disc, half a subpixel of edge so the disc is not a jagged polygon.
-    over(&mut rgb, DISC, ((o.disc - d) + 0.5).clamp(0.0, 1.0));
-    // The ring goes on last, overlapping the disc's softened rim by a subpixel. Drawn before
-    // it, or starting exactly at its edge, every cell that straddles the rim shows as grey —
-    // half ring, half disc — and the corona reads as beads.
-    let rising = ((d - (o.disc - 0.4)) / 0.35).clamp(0.0, 1.0);
-    let falling = ((ring_out - d) / 0.45).clamp(0.0, 1.0);
-    over(&mut rgb, RING, rising.min(falling));
-    rgb
-}
+/// The dot a braille character adds for each position in its 2x4 grid.
+const BITS: [[u16; 2]; 4] = [[0x01, 0x08], [0x02, 0x10], [0x04, 0x20], [0x40, 0x80]];
 
 fn colour(rgb: [f32; 3]) -> Color {
     Color::Rgb(
@@ -132,35 +50,52 @@ fn colour(rgb: [f32; 3]) -> Color {
     )
 }
 
-/// Whether a composited subpixel is still, to the eye, the backdrop. The outer edge of the
-/// corona fades to nothing, and painting that nothing is what leaves a visible tile on a
-/// terminal whose background is not the mark's.
-fn is_backdrop(rgb: [f32; 3]) -> bool {
-    rgb.iter().zip(BACKDROP).all(|(c, b)| (c - b).abs() < 3.0)
+/// The rim's colour at `t`, where 0 is the lit side and 1 the far side.
+fn rim_colour(t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0).powf(0.9);
+    colour([
+        RIM_BRIGHT[0] + (RIM_DEEP[0] - RIM_BRIGHT[0]) * t,
+        RIM_BRIGHT[1] + (RIM_DEEP[1] - RIM_BRIGHT[1]) * t,
+        RIM_BRIGHT[2] + (RIM_DEEP[2] - RIM_BRIGHT[2]) * t,
+    ])
 }
 
 fn build() -> Vec<Line<'static>> {
-    let n = MARK_SUBPX as f32;
+    let (dot_w, _dot_h) = (MARK_COLS * 2, MARK_ROWS * 4);
+    let centre = (dot_w as f32 - 1.0) / 2.0;
+    // Dots per 512-unit of the master, chosen so the rim's outer edge lands on the edge of the
+    // grid: the corona that fills the master's box is not drawn here, so scaling to it would put
+    // the rim in the middle of the cells and leave the mark smaller than the space it was given.
+    let scale = (centre - 0.5) / (RING_R + RING_W / 2.0);
+    let ring = RING_R * scale;
+    // The master's rim is a fortieth of the diameter, which is under two dots here: drawn at that
+    // width it comes out as beads with gaps between them, so it is thickened until it is a line.
+    let half = 1.7;
+
     (0..MARK_ROWS)
         .map(|row| {
             let spans: Vec<Span<'static>> = (0..MARK_COLS)
                 .map(|col| {
-                    let x = col as f32;
-                    let top = shade(n, x, (2 * row) as f32);
-                    let bottom = shade(n, x, (2 * row + 1) as f32);
-                    // Corners and the far edge of the corona are the backdrop, and painting the
-                    // backdrop is what puts a visible tile behind the mark on a terminal whose
-                    // background is a different dark. Those cells are left alone instead, and
-                    // where only one half has colour the glyph flips to `▄` so the colour can
-                    // still be said without a background to say it against.
-                    match (is_backdrop(top), is_backdrop(bottom)) {
-                        (true, true) => Span::raw(" "),
-                        (true, false) => Span::styled("▄", Style::default().fg(colour(bottom))),
-                        (false, true) => Span::styled("▀", Style::default().fg(colour(top))),
-                        (false, false) => {
-                            Span::styled("▀", Style::default().fg(colour(top)).bg(colour(bottom)))
+                    let mut bits = 0u16;
+                    for (y, row_bits) in BITS.iter().enumerate() {
+                        for (x, bit) in row_bits.iter().enumerate() {
+                            let dx = (col * 2 + x) as f32 - centre;
+                            let dy = (row * 4 + y) as f32 - centre;
+                            if (((dx * dx + dy * dy).sqrt()) - ring).abs() <= half {
+                                bits |= bit;
+                            }
                         }
                     }
+                    if bits == 0 {
+                        return Span::raw(" ");
+                    }
+                    // The light is on one side: brightest where the corona's flare is, deepest
+                    // opposite it, taken at the cell rather than the dot so a cell's dots agree.
+                    let dx = (col * 2) as f32 + 0.5 - centre;
+                    let dy = (row * 4) as f32 + 1.5 - centre;
+                    let t = (1.0 - (dy.atan2(dx) + 2.3).cos()) / 2.0;
+                    let glyph = char::from_u32(0x2800 + u32::from(bits)).unwrap_or(' ');
+                    Span::styled(glyph.to_string(), Style::default().fg(rim_colour(t)))
                 })
                 .collect();
             Line::from(spans)
@@ -168,7 +103,7 @@ fn build() -> Vec<Line<'static>> {
         .collect()
 }
 
-/// The mark, composited once: a static picture does not need re-deriving every frame.
+/// The mark, built once: a static picture does not need re-deriving every frame.
 pub fn mark() -> &'static [Line<'static>] {
     static MARK: OnceLock<Vec<Line<'static>>> = OnceLock::new();
     MARK.get_or_init(build)
@@ -208,85 +143,84 @@ mod tests {
             .join("\n")
     }
 
+    fn inked() -> Vec<&'static Span<'static>> {
+        mark()
+            .iter()
+            .flat_map(|l| l.spans.iter())
+            .filter(|s| s.content != " ")
+            .collect()
+    }
+
     #[test]
-    fn the_mark_is_a_square_of_cells_the_pane_can_place() {
+    fn the_mark_is_a_grid_of_braille_cells() {
         assert_eq!(mark().len(), MARK_ROWS);
         for line in mark() {
-            assert_eq!(line.spans.len(), MARK_COLS);
+            assert_eq!(line.spans.len(), MARK_COLS, "every row is the full width");
             for span in &line.spans {
+                let text = span.content.as_ref();
+                assert_eq!(text.chars().count(), 1, "one cell, one character");
+                let c = text.chars().next().unwrap();
                 assert!(
-                    matches!(span.content.as_ref(), "\u{2580}" | "\u{2584}" | " "),
-                    "half-blocks or nothing: {:?}",
-                    span.content
+                    c == ' ' || ('\u{2800}'..='\u{28FF}').contains(&c),
+                    "a dot grid or nothing: {c:?}"
                 );
             }
         }
     }
 
+    /// The whole reason the mark is dots: a braille character is a foreground glyph, so there is no
+    /// background to paint and therefore no tile carried onto a terminal of another colour.
     #[test]
-    fn the_corners_of_the_mark_are_left_unpainted() {
-        // Painting the backdrop is what leaves a square of the wrong dark behind the mark on a
-        // terminal whose background is not the one it was composed for.
-        for line in [&mark()[0], &mark()[MARK_ROWS - 1]] {
-            for span in [&line.spans[0], &line.spans[MARK_COLS - 1]] {
-                assert_eq!(span.content, " ", "the corner is transparent");
-                assert_eq!(span.style.bg, None, "and has no background");
-            }
+    fn nothing_in_the_mark_paints_a_background() {
+        for span in mark().iter().flat_map(|l| l.spans.iter()) {
+            assert_eq!(span.style.bg, None, "no cell has a background: {:?}", span);
         }
     }
 
+    /// The disc is the mark's dark centre, and on a terminal the dark centre is the background
+    /// showing through: the middle of the mark draws nothing at all.
     #[test]
-    fn a_half_coloured_cell_flips_the_glyph_rather_than_painting_a_backdrop() {
-        // The edge of the corona: one half has light in it, the other is background. There is no
-        // background colour to draw, so `▄` says it with the foreground half instead.
-        let flipped = mark()
-            .iter()
-            .flat_map(|l| l.spans.iter())
-            .filter(|s| s.content == "\u{2584}")
-            .collect::<Vec<_>>();
-        assert!(!flipped.is_empty(), "the corona's edge flips its glyph");
-        for span in flipped {
-            assert_eq!(span.style.bg, None, "and paints no backdrop");
+    fn the_disc_is_a_hole_and_the_corners_are_empty() {
+        let middle = &mark()[MARK_ROWS / 2].spans[MARK_COLS / 2];
+        assert_eq!(middle.content, " ", "the disc is not drawn");
+        for line in [&mark()[0], &mark()[MARK_ROWS - 1]] {
+            for span in [&line.spans[0], &line.spans[MARK_COLS - 1]] {
+                assert_eq!(span.content, " ", "the corner is outside the rim");
+            }
+        }
+        assert!(!inked().is_empty(), "and the rim between them is drawn");
+    }
+
+    /// A rim that runs to white disappears on a light terminal, one that runs to black disappears on
+    /// a dark one, and either way the ring comes out as an arc with a gap in it. So both ends of the
+    /// sweep stay amber — which is the property that makes this work on any background.
+    #[test]
+    fn the_rim_stays_amber_all_the_way_round() {
+        for span in inked() {
+            let (r, g, b) = match span.style.fg {
+                Some(Color::Rgb(r, g, b)) => (r, g, b),
+                other => panic!("expected an rgb foreground, got {other:?}"),
+            };
+            assert!(r > g && g > b, "warm, not grey: {:?}", (r, g, b));
+            let sum = u16::from(r) + u16::from(g) + u16::from(b);
             assert!(
-                span.style.fg.is_some(),
-                "with the half that does have light"
+                (250..=620).contains(&sum),
+                "never near-black and never near-white: {:?}",
+                (r, g, b)
             );
         }
     }
 
     #[test]
-    fn the_middle_of_the_mark_is_the_dark_disc_and_the_edge_is_backdrop() {
-        // The disc is the whole point: if the centre is not near-black the mark is a blob.
-        let centre = &mark()[MARK_ROWS / 2].spans[MARK_COLS / 2];
-        let top = match centre.style.fg {
-            Some(Color::Rgb(r, g, b)) => [r, g, b],
-            other => panic!("expected an rgb foreground, got {other:?}"),
-        };
+    fn the_middle_row_of_the_rim_is_drawn() {
+        let text = rendered();
+        assert_eq!(text.lines().count(), MARK_ROWS);
+        let middle = text.lines().nth(MARK_ROWS / 2).unwrap();
+        assert_eq!(middle.chars().count(), MARK_COLS);
         assert!(
-            top.iter().all(|c| *c < 20),
-            "the disc should be near-black, got {top:?}"
+            middle.chars().any(|c| c != ' '),
+            "the rim crosses the middle row: {middle:?}"
         );
-
-        // The corner is no longer painted at all — the backdrop is left to the terminal, which
-        // is what keeps the mark from carrying a tile of its own onto every background.
-        let corner = &mark()[0].spans[0];
-        assert_eq!(corner.content, " ", "the corner draws nothing");
-        assert_eq!(corner.style.fg, None);
-    }
-
-    #[test]
-    fn the_ring_is_the_brightest_thing_in_the_mark() {
-        let brightest = mark()
-            .iter()
-            .flat_map(|l| l.spans.iter())
-            .filter_map(|s| match s.style.fg {
-                Some(Color::Rgb(r, g, b)) => Some(u16::from(r) + u16::from(g) + u16::from(b)),
-                _ => None,
-            })
-            .max()
-            .unwrap();
-        // White-hot, near the ring colour 0xFFF7E8 — an amber-only mark is a different logo.
-        assert!(brightest > 690, "brightest cell sums to {brightest}");
     }
 
     #[test]
@@ -301,25 +235,5 @@ mod tests {
             other => panic!("expected rgb colours, got {other:?}"),
         }
         assert_eq!(wordmark_row_colour(0, 1), head, "one row is the head");
-    }
-
-    #[test]
-    fn the_mark_is_square_and_inked_in_the_middle() {
-        let text = rendered();
-        assert_eq!(text.lines().count(), MARK_ROWS);
-        for line in text.lines() {
-            assert_eq!(
-                line.chars().count(),
-                MARK_COLS,
-                "every row is the full width"
-            );
-        }
-        // The top and bottom rows are the far ends of the corona, which is now transparent; the
-        // middle is the ring, and must have ink in it.
-        let middle = text.lines().nth(MARK_ROWS / 2).unwrap();
-        assert!(
-            middle.contains('\u{2580}') || middle.contains('\u{2584}'),
-            "the ring's row is drawn: {middle:?}"
-        );
     }
 }
