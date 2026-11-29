@@ -116,6 +116,11 @@ pub struct OpenAiProvider {
     stream: bool,
     max_retries: u32,
     retry_base_delay: Duration,
+    /// How long a *silent* connection is tolerated, not how long a reply may take. Measured
+    /// between body reads, so a reply that keeps streaming can run for as long as the model
+    /// needs — a long reasoning block on a local model is minutes, and a wall-clock cap on the
+    /// whole request ends it mid-sentence with "the connection dropped mid-reply".
+    idle: Duration,
     /// Filled by every call, drained by [`ChatProvider::take_usage`].
     last_usage: std::sync::Mutex<Option<TurnUsage>>,
 }
@@ -323,8 +328,12 @@ impl OpenAiProvider {
         if base.is_empty() {
             return Err(Error::Config("provider.base_url is not set".into()));
         }
+        let idle = Duration::from_secs(cfg.timeout_secs.max(1));
+        // No `.timeout()` here: reqwest's timeout bounds the *whole* request, body included, so
+        // it is a deadline on the reply rather than on the connection. `connect_timeout` covers
+        // the one wait that genuinely has a ceiling; every read is bounded by `idle` below.
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(cfg.timeout_secs))
+            .connect_timeout(idle)
             .build()
             .map_err(|e| Error::provider(format!("could not build an HTTP client: {e}")))?;
         let profile =
@@ -372,6 +381,7 @@ impl OpenAiProvider {
             stream: cfg.stream,
             max_retries: cfg.max_retries,
             retry_base_delay: Duration::from_millis(cfg.retry_base_delay_ms),
+            idle,
             last_usage: std::sync::Mutex::new(None),
         })
     }
@@ -544,7 +554,18 @@ impl OpenAiProvider {
             if let Some(k) = &self.api_key {
                 req = req.bearer_auth(k);
             }
-            let failure = match req.send().await {
+            let sent = match tokio::time::timeout(self.idle, req.send()).await {
+                Ok(sent) => sent,
+                Err(_) => {
+                    // The server accepted the connection and said nothing for a whole idle
+                    // budget. That is the one wait worth giving up on.
+                    return Err(Error::Provider(ProviderFailure::Transport {
+                        url: self.url.clone(),
+                        message: format!("the endpoint said nothing for {} s", self.idle.as_secs()),
+                    }));
+                }
+            };
+            let failure = match sent {
                 Ok(resp) if resp.status().is_success() => return Ok(resp),
                 Ok(resp) => self.classify_http(resp, body).await,
                 Err(e) => ProviderFailure::Transport {
@@ -640,15 +661,33 @@ impl OpenAiProvider {
 
     /// Read a reply body and what the server said it cost.
     async fn read_json_reply_timed(
-        resp: reqwest::Response,
+        mut resp: reqwest::Response,
         started_ms: u64,
+        idle: Duration,
     ) -> Result<(Message, TurnUsage)> {
-        let text = resp.text().await.map_err(|e| {
-            Error::Provider(ProviderFailure::Transport {
-                url: "the reply body".into(),
-                message: format!("the connection dropped while reading it: {e}"),
-            })
-        })?;
+        // Read the body a chunk at a time, for the same reason the stream reads a chunk at a time:
+        // the budget is silence, not elapsed. `resp.text()` under one `timeout` would put a
+        // wall-clock cap back on the whole reply, which is the bug this function was fixed for.
+        let mut raw = Vec::new();
+        loop {
+            match tokio::time::timeout(idle, resp.chunk()).await {
+                Ok(Ok(Some(chunk))) => raw.extend_from_slice(&chunk),
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => {
+                    return Err(Error::Provider(ProviderFailure::Transport {
+                        url: "the reply body".into(),
+                        message: format!("the connection dropped while reading it: {e}"),
+                    }))
+                }
+                Err(_) => {
+                    return Err(Error::Provider(ProviderFailure::Transport {
+                        url: "the reply body".into(),
+                        message: format!("the endpoint sent nothing for {} s", idle.as_secs()),
+                    }))
+                }
+            }
+        }
+        let text = String::from_utf8_lossy(&raw).into_owned();
         let body: Value = serde_json::from_str(&text).map_err(|e| {
             Error::Provider(ProviderFailure::Response {
                 message: format!("the reply is not JSON: {e}"),
@@ -674,7 +713,8 @@ impl ChatProvider for OpenAiProvider {
         let started = std::time::Instant::now();
         let resp = self.send(&self.request_body(messages, tools)).await?;
         let (msg, usage) =
-            Self::read_json_reply_timed(resp, started.elapsed().as_millis() as u64).await?;
+            Self::read_json_reply_timed(resp, started.elapsed().as_millis() as u64, self.idle)
+                .await?;
         self.record_usage(usage);
         Ok(msg)
     }
@@ -696,7 +736,8 @@ impl ChatProvider for OpenAiProvider {
                 .send(&self.request_body_with(messages, tools, patch))
                 .await?;
             let (msg, usage) =
-                Self::read_json_reply_timed(resp, started.elapsed().as_millis() as u64).await?;
+                Self::read_json_reply_timed(resp, started.elapsed().as_millis() as u64, self.idle)
+                    .await?;
             self.record_usage(usage);
             return Ok(msg);
         }
@@ -784,16 +825,32 @@ impl OpenAiProvider {
         let started = std::time::Instant::now();
         if !is_sse {
             // The server ignored `stream: true` and sent an ordinary reply.
-            return Self::read_json_reply_timed(resp, started.elapsed().as_millis() as u64).await;
+            return Self::read_json_reply_timed(
+                resp,
+                started.elapsed().as_millis() as u64,
+                self.idle,
+            )
+            .await;
         }
         let mut parser = SseParser::default();
         let mut acc = StreamAccumulator::default();
         let mut received = 0usize;
         loop {
-            let chunk = match resp.chunk().await {
-                Ok(Some(chunk)) => chunk,
-                Ok(None) => break,
-                Err(e) => {
+            let chunk = match tokio::time::timeout(self.idle, resp.chunk()).await {
+                Ok(Ok(Some(chunk))) => chunk,
+                Ok(Ok(None)) => break,
+                // Silence for a whole idle budget mid-stream: the server has stopped talking and
+                // is not going to resume. This is a drop, not a slow reply.
+                Err(_) => {
+                    return Err(Error::Provider(ProviderFailure::Truncated {
+                        message: format!(
+                            "the endpoint sent nothing for {} s mid-reply",
+                            self.idle.as_secs()
+                        ),
+                        streamed_chars: received,
+                    }));
+                }
+                Ok(Err(e)) => {
                     // A connection that drops after the headers is a reply we were reading and
                     // did not finish — the same thing as a stream that stops early, and
                     // retryable on the same terms.
@@ -1239,6 +1296,124 @@ mod tests {
             seen
         });
         (base, h)
+    }
+
+    /// Streaming server that keeps talking: `n` token events, `gap_ms` apart, then `[DONE]`.
+    /// A reply that takes far longer than the idle budget, one short wait at a time.
+    async fn serve_sse_trickle(n: usize, gap_ms: u64) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let h = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_request(&mut s).await;
+            s.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            for i in 0..n {
+                let ev = format!(
+                    "data: {{\"choices\":[{{\"delta\":{{\"content\":\"t{i} \"}} ,\"index\":0}}]}}\n\n"
+                );
+                s.write_all(ev.as_bytes()).await.unwrap();
+                s.flush().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(gap_ms)).await;
+            }
+            let _ = s.write_all(b"data: [DONE]\n\n").await;
+            let _ = s.flush().await;
+        });
+        (base, h)
+    }
+
+    /// Streaming server that says one thing and then goes quiet without closing: exactly what a
+    /// wedged endpoint looks like from the client's side.
+    async fn serve_sse_then_silence(silence: Duration) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let h = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let _ = read_request(&mut s).await;
+            s.write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n",
+            )
+            .await
+            .unwrap();
+            s.write_all(
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"half\"},\"index\":0}]}\n\n",
+            )
+            .await
+            .unwrap();
+            s.flush().await.unwrap();
+            tokio::time::sleep(silence).await;
+        });
+        (base, h)
+    }
+
+    /// The bug a 120 s total timeout on the client caused: a local model that thinks for two
+    /// minutes at ~100 tokens/s produces 12 000 tokens and was guillotined one token from the
+    /// end, with an error that blamed the server ("the connection dropped mid-reply"). A reply
+    /// that keeps arriving is not a reply that has hung: the budget is *silence*, not elapsed.
+    #[tokio::test]
+    async fn a_reply_that_keeps_arriving_outlives_the_timeout_it_started_under() {
+        // One second of budget; four seconds of reply, 200 ms at a time, through the streaming
+        // path the TUI and the dashboard both use.
+        let (base, h) = serve_sse_trickle(20, 200).await;
+        let mut c = cfg(&base);
+        c.timeout_secs = 1;
+        let p = OpenAiProvider::new(&c).unwrap();
+        let reply = p
+            .chat_stream_patched(
+                &[Message::user("think for a while")],
+                &[],
+                &|_: crate::stream::Delta| {},
+                &crate::hooks::RequestPatch::default(),
+            )
+            .await
+            .unwrap();
+        let text = reply.content.unwrap_or_default();
+        assert!(text.contains("t19"), "the last token arrived: {text:?}");
+        assert_eq!(text.matches('t').count(), 20);
+        h.await.ok();
+    }
+
+    /// The same rule at the other door: a server that ignores `stream: true` answers with one
+    /// ordinary body, and that body is read in chunks under the same idle budget. Reading it with
+    /// one `timeout` over `resp.text()` would cap the reply's length in seconds again.
+    #[tokio::test]
+    async fn a_whole_body_that_keeps_arriving_is_read_past_the_budget_too() {
+        let (base, h) = serve_sse_trickle(20, 200).await;
+        let mut c = cfg(&base);
+        c.timeout_secs = 1;
+        let p = OpenAiProvider::new(&c).unwrap();
+        // `chat` is the non-streaming entry point: it reads the body as JSON, and the trickle
+        // server's body is not JSON — so the assertion is on *which* error comes back. A budget
+        // applied to elapsed time would say "sent nothing for 1 s"; a body read correctly gets to
+        // parse it and complains about the content instead.
+        let err = p
+            .chat(&[Message::user("hi")], &[])
+            .await
+            .expect_err("trickled SSE is not JSON");
+        let text = err.to_string();
+        assert!(!text.contains("sent nothing"), "read to the end: {text}");
+        h.await.ok();
+    }
+
+    /// The other half of the rule: silence past the budget is a real drop, and the message has to
+    /// say which rule was broken — an idle budget, not a dropped socket.
+    #[tokio::test]
+    async fn a_stream_that_goes_silent_mid_reply_names_the_silence() {
+        let (base, h) = serve_sse_then_silence(Duration::from_secs(3)).await;
+        let mut c = cfg(&base);
+        c.timeout_secs = 1;
+        c.max_retries = 0;
+        let p = OpenAiProvider::new(&c).unwrap();
+        let err = p
+            .chat(&[Message::user("go quiet")], &[])
+            .await
+            .expect_err("silence must not be reported as a finished reply");
+        let text = err.to_string();
+        assert!(text.contains("sent nothing for 1 s"), "{text}");
+        h.abort();
     }
 
     /// Streaming server: sends `first`, holds `rest` back until `gate` is notified, then
