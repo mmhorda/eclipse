@@ -1444,9 +1444,10 @@ Two consequences worth knowing before you switch to `fs`:
   own directory would break every command in it. The status line names it, so a path is never
   believed hidden when it is not.
 
-The default hide list is `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.hermes` and `~/.eclipse` — what an
-injected command would look for first, and none of which a build needs. `shell_isolate_hide = []`
-hides nothing.
+The default hide list is `~/.ssh`, `~/.gnupg`, `~/.aws` and `~/.hermes` — what an injected
+command would look for first, and none of which a build needs. The state directory is not on it:
+it holds the scripts directory every run writes into, so hiding it could never take effect.
+`shell_isolate_hide = []` hides nothing.
 
 Under `process` or `fs`, a deliberate `nohup server &` is stopped when the call returns; the tool
 result says so when the command looks like it backgrounds something. Set `shell_isolate = "off"`

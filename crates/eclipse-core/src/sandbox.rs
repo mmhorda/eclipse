@@ -102,6 +102,12 @@ impl Sandbox {
         self.mode != ShellIsolate::Off
     }
 
+    /// Whether a mode that promised containment will refuse instead of running at all. True only
+    /// for `fs` without bubblewrap; `process` degrades instead.
+    pub fn refuses(&self) -> bool {
+        self.mode == ShellIsolate::Fs && self.bwrap.is_none()
+    }
+
     /// Whether isolation was asked for and could not be given: the run happens anyway, and the
     /// result says so. Only `process` degrades; `fs` refuses in [`Sandbox::plan`], because a
     /// read-only promise is not one to keep halfway.
