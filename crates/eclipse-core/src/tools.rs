@@ -881,12 +881,20 @@ pub struct WriteFile {
 
 impl WriteFile {
     pub(crate) fn new(root: PathBuf, scripts: Option<PathBuf>) -> Self {
+        // The fence is named here, not only in the refusal. A model that cannot see where the
+        // workspace is plans against the path it was asked for and finds out after it has already
+        // spent the whole file on a call that will be refused.
         let description = match &scripts {
-            None => "Create or overwrite a text file inside the workspace.".to_string(),
+            None => format!(
+                "Create or overwrite a text file inside the workspace ({}). A path outside it is \
+refused, so a file that belongs elsewhere is written here and moved with `shell`.",
+                root.display()
+            ),
             Some(dir) => format!(
-                "Create or overwrite a text file inside the workspace, or inside the scripts \
-directory ({}), which takes an absolute path. A script written there is not executable until \
-you run `chmod +x` on it with `shell`; see the `script` tool.",
+                "Create or overwrite a text file inside the workspace ({}), or inside the scripts \
+directory ({}) which takes an absolute path. A path outside both is refused. A script written \
+there is not executable until you run `chmod +x` on it with `shell`; see the `script` tool.",
+                root.display(),
                 dir.display()
             ),
         };
@@ -946,10 +954,14 @@ impl Tool for WriteFile {
         &self.description
     }
     fn parameters(&self) -> Value {
-        let path = if self.scripts.is_some() {
-            "Path relative to the workspace, or an absolute path inside the scripts directory"
-        } else {
-            "Path relative to the workspace"
+        let path = match &self.scripts {
+            Some(dir) => format!(
+                "Path relative to the workspace ({}), or an absolute path inside the scripts \
+directory ({})",
+                self.root.display(),
+                dir.display()
+            ),
+            None => format!("Path relative to the workspace ({})", self.root.display()),
         };
         json!({"type":"object","properties":{
             "path":{"type":"string","description":path},

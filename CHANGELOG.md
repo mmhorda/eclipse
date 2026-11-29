@@ -6,6 +6,28 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### A turn is not capped at ten tool calls
+
+Ten was a chat budget wearing a build budget's clothes: read, patch, test, retry is six, and a run
+that writes a file and verifies it needs more than that before it has delivered anything. The cap is
+gone by default — the same default Hermes' engine has — and `[agent] max_iterations` takes a number
+when a box wants one, or the word `unlimited`, with `0` and `-1` meaning the same thing for the
+people who type that.
+
+A config written by an older `config init` still says `max_iterations = 10` and keeps that cap: the
+default moved, the file did not. Delete the line, or set it to `unlimited`.
+
+When a cap is set, the model is told. Two tool calls left earns a paragraph saying to finish the
+deliverable before starting a new check; the last call earns one saying to deliver what exists. A
+run with no budget is told nothing, because that would be noise in every request.
+
+### The tool says where it may write
+
+`write_file` and `patch` described themselves as writing "inside the workspace" and never said which
+directory that was — so a model asked to save a file somewhere else spent the whole file on a call
+that could only be refused, and found out afterwards. Both now name the root, in the description and
+in the `path` field itself, which is what a model reads while composing the call.
+
 ## [0.5.3] — 2026-11-30
 
 ### A turn is framed, and a tool call is one line
