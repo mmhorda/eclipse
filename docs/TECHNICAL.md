@@ -228,8 +228,11 @@ a per-turn decision beats a standing one.
 
 ### Reachability: `[hooks]` and `from_config`
 
-`[hooks] order` names shipped hooks; `hooks::from_config(&Config) -> Result<LoopHooks, Error>` is the
-only place that turns the section into hooks, and `Agent::from_config_reporting` calls it once.
+`[hooks] order` names shipped hooks;
+`hooks::from_config(&Config, &SessionStore) -> Result<LoopHooks, Error>` is the only place that
+turns the section into hooks, and `Agent::from_config_reporting` calls it once, after it has
+built the store. It takes the store because `recall-sessions` reads the archive, and a hook that
+derived a session directory of its own would be a second opinion about where sessions live.
 Every run path therefore gets the same hooks — `run`, the REPL, the TUI, each dashboard path and
 the `delegate` child — because they all build their agent there. An embedder that wants its own
 hooks still uses `Agent::with_hooks`.
@@ -242,9 +245,36 @@ nothing, and `hooks::validate` then accounts for every key: unknown name (listin
 exist), duplicate name, unknown table, a table outside `order`, a table for a hook that takes no
 settings, an unknown key (listing the accepted ones), a bad `allow`. `load_with_profile` runs it
 and reports `Error::Parse` naming the file the offending section came from (the profile overlay
-when it has a `[hooks]`, else the main file). An absent `[hooks]` is `order = ["redact-secrets"]`:
-on by default, and `order = []` is the off switch. `order = []` registers no hooks, so the
+when it has a `[hooks]`, else the main file). An absent `[hooks]` is
+`order = ["recall-sessions", "redact-secrets"]`: both on by default, and `order = []` is the off
+switch. `order = []` registers no hooks, so the
 agent is the one M9 shipped.
+
+**`recall-sessions` is an `on_completion_call` hook returning `RequestPatch { documents }`.**
+It is the archive read as memory, and the reason the tool alone was not enough: a tool the model
+may call only helps a model that suspects it should call it, so a fact from last week was
+reachable in principle and absent in practice. The gate is `messages.last()` being a user
+message — true for the first model call of a prompt and false for every tool round-trip after
+it — which is what makes it once per prompt without per-run state. Prompts shorter than
+`min_query_chars` are not searched; the current session is excluded (`include_this_session`), as
+are `subagent:` rows, whose content is the parent's own work.
+
+*How it scores.* `recall_terms` lowercases, drops words under three characters and a stopword
+list, dedupes and takes ten; then each term is one `SessionStore::search` call (12 hits) and the
+results are merged into `(session, seq) → number of terms matched`. Per-term queries rather than
+one query because the store's FTS requires *every* word of a query in one message, which for a
+whole prompt matches nothing. The best row per session wins (score, then recency), sessions sort
+by score, `results` truncates. No model is involved at any point, so the block cannot contain a
+fact that was not in the archive.
+
+*What it costs, and the cap.* One `list()` plus up to ten FTS queries per prompt — microseconds
+on a local database, and nothing at all when the archive is empty or the prompt is short.
+`budget_chars` covers the heading, the rows **and** the trailing pointer; the pointer is measured
+before the rows are laid out, so a budget that cannot fit both injects nothing rather than
+emitting a document that breaks its own cap. Rows that do not fit are counted in a
+`… N more match(es) not shown` line when there is room for it, and the hook reports once per run
+(`note: recall-sessions added 2 excerpts from 2 earlier session(s)…`) through the same `Reporting`
+sink as the filter.
 
 **`redact-secrets` is an `on_outcome` hook returning `ReplaceOutput`.** That is the only point
 that can stop a secret before the model reads it: `on_completion_call` cannot edit the messages it is given

@@ -8,6 +8,8 @@
 
 use eclipse_core::config::Config;
 use eclipse_core::hooks::Reporting;
+use eclipse_core::message::Message;
+use eclipse_core::session::SessionStore;
 use eclipse_core::tools::AllowAll;
 use eclipse_core::Agent;
 use std::sync::{Arc, Mutex};
@@ -198,4 +200,84 @@ async fn without_the_hook_a_subagent_reads_the_secret_which_is_why_the_test_abov
     let r = run("[hooks]\norder = []\n", true).await;
     assert!(r.requests.iter().any(|b| b.contains(KEY)));
     assert!(has(&r.stored, KEY));
+}
+
+/// The memory half of `[hooks]`: a session that came before this one is in the *first* request,
+/// before the model has had any chance to ask for it.
+#[tokio::test]
+async fn an_earlier_session_is_in_the_first_request_of_a_new_one() {
+    let (base, seen) = serve(false).await;
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(home.join(".eclipse")).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("env.txt"), "API_TOKEN=abcdef0123456789abcdef\n").unwrap();
+    std::fs::write(
+        home.join(".eclipse/config.toml"),
+        format!(
+            "[provider]\nbase_url = \"{base}\"\nmodel = \"m\"\nstream = false\nmax_retries = 0\n\
+             [tools]\nworkspace_root = \"{}\"\n",
+            ws.display()
+        ),
+    )
+    .unwrap();
+    let env = [("HOME".to_string(), home.display().to_string())];
+    let lookup = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
+    let cfg = Config::load_with_profile(None, None, &lookup).expect("config loads");
+
+    // A profile's archive, as a week of work would have left it.
+    let store = SessionStore::new(cfg.sessions_dir(&lookup).unwrap());
+    store
+        .append(
+            "earlier-deploy",
+            &Message::user("we rotate the deploy token every Monday morning, on the build host"),
+        )
+        .unwrap();
+    store.rename("earlier-deploy", "deploy notes").unwrap();
+
+    let notes = Arc::new(Mutex::new(Vec::<String>::new()));
+    let sink = Arc::clone(&notes);
+    let reporting = Reporting::to(Arc::new(move |l: &str| sink.lock().unwrap().push(l.into())));
+    let agent = Agent::from_config_reporting(&cfg, &lookup, reporting).expect("agent builds");
+    agent
+        .run(
+            None,
+            "how often do we rotate the deploy token?",
+            &AllowAll,
+            &|_| {},
+        )
+        .await
+        .expect("the run finishes");
+
+    let requests = seen.lock().unwrap().clone();
+    let first = requests.first().expect("at least one request");
+    assert!(
+        first.contains("## Recalled from earlier sessions"),
+        "the first request carries no memory: {first}"
+    );
+    assert!(
+        first.contains("session `earlier-deploy`") || first.contains("deploy notes"),
+        "the earlier session is not named: {first}"
+    );
+    assert!(
+        first.contains("rotate the deploy token"),
+        "the recalled text is not there: {first}"
+    );
+    assert!(
+        first.contains("session_search(session="),
+        "the way to read around it is not there: {first}"
+    );
+    // And it fired once, not once per model call.
+    let recalled = requests
+        .iter()
+        .filter(|b| b.contains("## Recalled from earlier sessions"))
+        .count();
+    assert_eq!(recalled, 1, "the memory was injected {recalled} times");
+
+    let notes = notes.lock().unwrap().clone();
+    assert!(
+        notes.iter().any(|n| n.contains("recall-sessions added")),
+        "the injection was not reported: {notes:?}"
+    );
 }

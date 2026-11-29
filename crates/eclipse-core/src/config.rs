@@ -1818,12 +1818,26 @@ check = "daily"
 # releases = "https://api.github.com/repos/mmhorda/eclipse/releases/latest"
 
 [hooks]
-# In-process hooks on the agent loop. ON BY DEFAULT: a secret in a tool result (a `.env` you
-# read, a command that prints a key) would go to the model and into the stored session, so
-# `redact-secrets` replaces it with `[redacted:<kind>]` first and says so on stderr. This list
-# is the run order. `order = []` turns every hook off. It scans tool *output* only: what you
-# type, and the arguments the model writes for a tool, are not scanned.
-order = ["redact-secrets"]
+# In-process hooks on the agent loop. BOTH ON BY DEFAULT, and for the same reason: what the
+# agent does not know it will get wrong.
+#   recall-sessions  puts the closest earlier sessions in front of the model before its first
+#                    request — a computed full-text search over this profile's archive, no
+#                    model call. A tool the model may call only helps a model that suspects
+#                    it should ask; a memory is knowing before you answer.
+#   redact-secrets   keeps a secret out of a tool result (a `.env` you read, a command that
+#                    prints a key) before it reaches the model or the stored session.
+# This list is the run order. `order = []` turns every hook off.
+order = ["recall-sessions", "redact-secrets"]
+
+[hooks.recall-sessions]
+# How many earlier sessions one prompt may recall, and the hard cap on the text that adds.
+# A prompt shorter than `min_query_chars` is not searched: "yes" is not a query.
+results = 3
+budget_chars = 1200
+min_query_chars = 24
+# Off, because this is a memory of *earlier* sessions and the current transcript is already in
+# the request. Turn it on to search the session being written too.
+include_this_session = false
 
 [hooks.redact-secrets]
 # Literal strings that must never be redacted (a fixture key you use in tests, say). Matched
@@ -2112,12 +2126,17 @@ mod tests {
     }
 
     #[test]
-    fn redact_secrets_is_on_by_default_when_there_is_no_hooks_section() {
+    fn the_memory_and_the_filter_are_on_by_default_when_there_is_no_hooks_section() {
+        let want = crate::hooks::DEFAULT_ORDER;
         let c = load_hooks("[agent]\nmax_iterations = 3\n").unwrap();
-        assert_eq!(c.hooks.order, ["redact-secrets"]);
-        assert_eq!(Config::default().hooks.order, ["redact-secrets"]);
+        assert_eq!(c.hooks.order, want);
+        assert_eq!(Config::default().hooks.order, want);
         let c = load_hooks("").unwrap();
-        assert_eq!(c.hooks.order, ["redact-secrets"]);
+        assert_eq!(c.hooks.order, want);
+        assert!(
+            want.contains(&"recall-sessions"),
+            "a memory that has to be switched on is one nobody has"
+        );
     }
 
     #[test]
@@ -2129,7 +2148,7 @@ mod tests {
     #[test]
     fn a_settings_table_alone_keeps_the_default_order() {
         let c = load_hooks("[hooks.redact-secrets]\nallow = [\"fixture-key\"]\n").unwrap();
-        assert_eq!(c.hooks.order, ["redact-secrets"]);
+        assert_eq!(c.hooks.order, crate::hooks::DEFAULT_ORDER);
     }
 
     #[test]
@@ -2137,7 +2156,10 @@ mod tests {
         let err =
             load_hooks("[hooks]\norder = [\"redact-secrets\", \"redact-secret\"]\n").unwrap_err();
         assert!(err.contains("`redact-secret`"), "{err}");
-        assert!(err.contains("Hooks that exist: redact-secrets"), "{err}");
+        assert!(
+            err.contains("Hooks that exist: recall-sessions, redact-secrets"),
+            "{err}"
+        );
         assert!(err.contains("config.toml"), "the file is named: {err}");
     }
 
@@ -2219,22 +2241,26 @@ mod tests {
         assert!(STARTER_CONFIG.contains("ON BY DEFAULT"));
         assert!(STARTER_CONFIG.contains("order = []"));
         let c = parse_text(STARTER_CONFIG).unwrap();
+        // Properties, not a restatement of the defaults: the starter file has to write the
+        // order this build actually defaults to, and every table in it has to survive
+        // validation — a sample config that fails `validate` is a first run that cannot start.
         assert_eq!(
-            c.hooks,
-            HooksConfig {
-                order: vec!["redact-secrets".into()],
-                settings: [(
-                    "redact-secrets".to_string(),
-                    toml::Value::Table(
-                        [("allow".to_string(), toml::Value::Array(vec![]))]
-                            .into_iter()
-                            .collect()
-                    )
-                )]
-                .into_iter()
-                .collect(),
-            }
+            c.hooks.order,
+            crate::hooks::DEFAULT_ORDER,
+            "the starter config writes the order it ships with"
         );
+        assert_eq!(c.hooks.order, Config::default().hooks.order);
+        let recall = match c.hooks.settings.get("recall-sessions") {
+            Some(toml::Value::Table(t)) => t,
+            other => panic!("[hooks.recall-sessions] is missing from the starter: {other:?}"),
+        };
+        assert_eq!(
+            recall.get("results").and_then(toml::Value::as_integer),
+            Some(3),
+            "the value in the file is the value in the struct"
+        );
+        assert!(c.hooks.settings.contains_key("redact-secrets"));
+        crate::hooks::validate(&c.hooks).expect("the starter config's hooks validate");
     }
 
     #[test]

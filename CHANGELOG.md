@@ -6,7 +6,32 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
-Sessions you can manage — M23, and the first thing that has ever been able to pin one.
+Two things: M23 (sessions you can manage) and M26 (the archive as memory).
+
+### M26 — cross-session recall
+
+- **`recall-sessions`: the archive, injected as memory, on by default.** Before the first model
+  request of each prompt, Eclipse searches this profile's archive for the prompt's content words
+  and puts the closest earlier sessions in front of the model as a labelled document — with the
+  session id, its title, its age and the row — plus the `session_search` call that reads around
+  it. Computed, not generated: full-text queries over the same SQLite index `sessions search`
+  uses, no model call, so the block cannot contain a fact that was not in the archive. Once per
+  prompt (it fires only when the newest message is yours), silent when there is nothing, and
+  capped by `budget_chars` including its own pointer. `[hooks] order = []` turns it off.
+  Settings: `results` (3), `budget_chars` (1200), `min_query_chars` (24),
+  `include_this_session` (false).
+- **`session_search` can now reach the whole archive.** A `query` with no `session` searches
+  every session and answers with the ones that matched — id, title, age and row, at most three
+  rows per session — and ends with the call that reads around a hit. Before this the search was
+  filtered to the running session and a miss said "3 other session(s) had matches" without ever
+  naming one, so the pointer was a dead end. A named session still narrows the search, and its
+  miss now lists the sessions that did match.
+- **`hooks::from_config` takes the session store**, because `recall-sessions` reads it. One
+  builder, so a hook cannot derive a state directory of its own and disagree with the run.
+- `session::ago_words` renders an age for both surfaces, so the hook and the tool cannot spell
+  "3d ago" two ways.
+
+### M23 — sessions you can manage
 
 - **`pinned` is a column on `sessions`.** A pinned session sorts first in `sessions list`, in
   the `/resume` picker and in the dashboard, and no retention policy deletes it. `eclipse

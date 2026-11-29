@@ -1236,7 +1236,10 @@ impl Agent {
         let workspace = cfg.workspace_root(env);
         let mut problems = std::mem::take(&mut loaded.problems);
         let model_cell: Arc<Mutex<Option<String>>> = Arc::default();
-        let loop_hooks = crate::hooks::from_config_reporting(cfg, reporting)?;
+        // The store comes before the hooks: `recall-sessions` reads the archive, and the hook
+        // built here is the one the agent and every subagent run with.
+        let store = SessionStore::new(cfg.sessions_dir(env)?);
+        let loop_hooks = crate::hooks::from_config_reporting(cfg, &store, reporting)?;
         let mut registry = registry_sharing_model(
             cfg,
             &loaded,
@@ -1250,7 +1253,6 @@ impl Agent {
         let hooks = Hooks::new(loaded.hooks(), workspace, cfg.profile_name());
         registry = registry.with_hooks(hooks);
 
-        let store = SessionStore::new(cfg.sessions_dir(env)?);
         // The layered context: the configured prompt, the AGENT.md files found from the
         // workspace, plugin fragments, then USER.md, MEMORY.md and the skills index.
         let ctx = crate::context_files::for_config(cfg, env, &loaded);
@@ -2295,6 +2297,18 @@ Rules, and an answer that breaks them is thrown away whole:
 
 #[cfg(test)]
 mod tests {
+
+    /// A store with nothing in it. `recall-sessions` is on by default, so every test that
+    /// builds hooks by hand has to name the archive they would read.
+    fn recall_store() -> crate::session::SessionStore {
+        static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+        let dir = DIR.get_or_init(|| {
+            let path = std::env::temp_dir().join(format!("eclipse-runtime-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&path);
+            path
+        });
+        crate::session::SessionStore::new(dir.join("sessions"))
+    }
     use super::*;
     use crate::config::{Policy, ToolsConfig};
     use crate::message::{FunctionCall, Role, ToolCall};
@@ -2720,6 +2734,7 @@ mod tests {
         let cfg = Config::from_toml_str(hooks_toml).unwrap();
         let hooks = crate::hooks::from_config_reporting(
             &cfg,
+            &recall_store(),
             crate::hooks::Reporting::to(Arc::new(|_| {})),
         )
         .unwrap();
@@ -2804,6 +2819,7 @@ mod tests {
         ]);
         let hooks = crate::hooks::from_config_reporting(
             &Config::default(),
+            &recall_store(),
             crate::hooks::Reporting::to(Arc::new(|_| {})),
         )
         .unwrap();

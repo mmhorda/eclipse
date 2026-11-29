@@ -3479,7 +3479,11 @@ fn config_show_says_which_hooks_run_and_where_they_are_wired() {
     let shown = stdout(&run(home.path(), &["config", "show"]));
     assert!(shown.contains("# hooks, in run order"), "{shown}");
     assert!(
-        shown.contains("#   1. redact-secrets @ on_outcome"),
+        shown.contains("#   1. recall-sessions @ on_completion_call"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("#   2. redact-secrets @ on_outcome"),
         "{shown}"
     );
     assert!(
