@@ -107,6 +107,10 @@ impl Drop for Conn {
     }
 }
 
+/// How long a wait may run before it looks at the cancellation flag again. A tool call is a blocking
+/// read on a pipe, so this is the granularity at which a cancelled run stops waiting for one.
+const CANCEL_TICK: Duration = Duration::from_millis(100);
+
 /// One MCP server, shared by the tools it offers.
 pub struct Server {
     spec: Spec,
@@ -182,7 +186,8 @@ impl Server {
                 Some(c) => json!({ "cursor": c }),
                 None => json!({}),
             };
-            let result = self.request("tools/list", params)?;
+            // Listing happens before a run exists: no flag to honour.
+            let result = self.request("tools/list", params, &crate::cancel::Cancel::new())?;
             let page: Vec<RemoteTool> =
                 serde_json::from_value(result.get("tools").cloned().unwrap_or_else(|| json!([])))
                     .map_err(|e| {
@@ -203,7 +208,25 @@ impl Server {
 
     /// `tools/call`, from a thread that is allowed to block.
     pub fn call_tool(&self, remote: &str, args: &Value) -> Result<String, String> {
-        let result = self.request("tools/call", json!({ "name": remote, "arguments": args }))?;
+        self.call_tool_unless(remote, args, &crate::cancel::Cancel::new())
+    }
+
+    /// [`call_tool`](Self::call_tool) with a run's cancellation flag.
+    ///
+    /// A tool call is not interruptible — it is a blocking read on a pipe — but *waiting* for it is.
+    /// When the run is cancelled the answer has nowhere to go, so the wait stops, the connection is
+    /// dropped (which kills the server) and the caller gets the reason.
+    pub fn call_tool_unless(
+        &self,
+        remote: &str,
+        args: &Value,
+        cancel: &crate::cancel::Cancel,
+    ) -> Result<String, String> {
+        let result = self.request(
+            "tools/call",
+            json!({ "name": remote, "arguments": args }),
+            cancel,
+        )?;
         let text = content_text(&result);
         if result
             .get("isError")
@@ -221,7 +244,12 @@ impl Server {
         Ok(text)
     }
 
-    fn request(&self, method: &str, params: Value) -> Result<Value, String> {
+    fn request(
+        &self,
+        method: &str,
+        params: Value,
+        cancel: &crate::cancel::Cancel,
+    ) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.ensure(&mut guard)?;
@@ -231,12 +259,22 @@ impl Server {
             *guard = None; // dropping the connection kills the server
             return Err(format!(
                 "could not send `{method}`: {e}{}",
-                self.stderr_tail()
+                self.stderr_tail_soon()
             ));
         }
         let deadline = Instant::now() + self.timeout;
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
+            if cancel.is_cancelled() {
+                // Dropping the connection kills the server: an answer that arrives after the run
+                // stopped would be read by nobody, and the next call starts a fresh one anyway.
+                *guard = None;
+                return Err(format!(
+                    "`{method}` was cancelled before the server answered; it has been stopped"
+                ));
+            }
+            let left = deadline
+                .saturating_duration_since(Instant::now())
+                .min(CANCEL_TICK);
             match conn.rx.recv_timeout(left) {
                 Ok(value) => {
                     if let Some(why) = value.get("eclipse_unparsable").and_then(Value::as_str) {
@@ -259,6 +297,11 @@ impl Server {
                     return Ok(value.get("result").cloned().unwrap_or(Value::Null));
                 }
                 Err(RecvTimeoutError::Timeout) => {
+                    // A short tick, so a cancel is noticed while waiting. Only the real deadline is
+                    // the server's failure.
+                    if Instant::now() < deadline {
+                        continue;
+                    }
                     // One stuck request poisons the pipe: the answer to this id may still arrive,
                     // and every later request would read it. Kill and start over on the next call.
                     *guard = None;
@@ -412,6 +455,22 @@ impl Server {
         }
     }
 
+    /// [`stderr_tail`](Self::stderr_tail) for a pipe that has just failed: the reader thread may not
+    /// have been scheduled yet, and "Broken pipe" alone is a much worse error than the server's own
+    /// complaint that follows it a millisecond later. Waits up to 200 ms, and only when the tail is
+    /// still empty.
+    fn stderr_tail_soon(&self) -> String {
+        let mut tail = self.stderr_tail();
+        for _ in 0..20 {
+            if !tail.is_empty() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+            tail = self.stderr_tail();
+        }
+        tail
+    }
+
     fn stderr_tail(&self) -> String {
         let slot = self.stderr.lock().unwrap_or_else(|e| e.into_inner());
         let tail = slot.trim();
@@ -530,6 +589,23 @@ pub struct McpTool {
 }
 
 impl McpTool {
+    /// The one path a call goes through. The pipe blocks, so it runs on a blocking thread — and the
+    /// run's cancellation flag travels with it, because a cancelled run must not sit here for a
+    /// minute waiting for an answer nothing will read.
+    async fn call_unless(
+        &self,
+        args: Value,
+        cancel: crate::cancel::Cancel,
+    ) -> Result<String, ToolError> {
+        let server = Arc::clone(&self.server);
+        let remote = self.remote.clone();
+        let out =
+            tokio::task::spawn_blocking(move || server.call_tool_unless(&remote, &args, &cancel))
+                .await
+                .map_err(|e| ToolError::Failed(format!("the MCP call did not finish: {e}")))?;
+        out.map_err(ToolError::Failed)
+    }
+
     pub fn new(server: Arc<Server>, remote: &RemoteTool) -> Self {
         let name = format!("{}{}", server.prefix(), remote.name);
         let description = if remote.description.trim().is_empty() {
@@ -583,13 +659,17 @@ impl Tool for McpTool {
     }
 
     async fn call(&self, args: Value) -> Result<String, ToolError> {
-        let server = Arc::clone(&self.server);
-        let remote = self.remote.clone();
-        // The pipe is blocking; a tool call is not allowed to park a runtime worker on it.
-        let out = tokio::task::spawn_blocking(move || server.call_tool(&remote, &args))
-            .await
-            .map_err(|e| ToolError::Failed(format!("the MCP call did not finish: {e}")))?;
-        out.map_err(ToolError::Failed)
+        self.call_unless(args, crate::cancel::Cancel::new()).await
+    }
+
+    async fn call_scoped(
+        &self,
+        args: Value,
+        scope: &crate::tools::CallScope<'_>,
+    ) -> Result<String, ToolError> {
+        // The run's own flag: a cancelled run must not sit waiting for a server that is still
+        // thinking, and the answer would have nowhere to go anyway.
+        self.call_unless(args, scope.run.cancel.clone()).await
     }
 }
 
@@ -784,6 +864,42 @@ sys.exit(3)
         );
         assert_eq!(server.policy_for("read_text_file"), Policy::Allow);
         assert_eq!(server.policy_for("write_file"), Policy::Ask);
+    }
+
+    #[test]
+    fn a_cancelled_run_stops_waiting_for_a_server() {
+        // The fake hangs a call for 30 s. A cancelled run cannot interrupt a blocking read, but it
+        // must stop *waiting*: the answer has nowhere to go, and the next call starts a fresh server
+        // anyway.
+        if !have_python() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = script(dir.path(), "fake.py", FAKE);
+        let (server, _tools) = Server::start(&spec(&path, 60), dir.path(), dir.path())
+            .expect("the fake server starts");
+        let cancel = crate::cancel::Cancel::new();
+        let flag = cancel.clone();
+        let canceller = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(150));
+            flag.cancel();
+        });
+        let started = std::time::Instant::now();
+        let err = server
+            .call_tool_unless("echo_text", &json!({"text": "x", "sleep": true}), &cancel)
+            .unwrap_err();
+        canceller.join().unwrap();
+        assert!(err.contains("cancelled"), "the reason is the cancel: {err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the wait ended at the cancel, not at the 60 s timeout: {:.2}s",
+            started.elapsed().as_secs_f32()
+        );
+        // A server stopped for a cancel is a server stopped: the next call starts another one.
+        let out = server
+            .call_tool("echo_text", &json!({"text": "after"}))
+            .unwrap();
+        assert_eq!(out, "echo: after");
     }
 
     #[test]

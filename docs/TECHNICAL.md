@@ -1324,6 +1324,39 @@ would double its processes for nothing, so the started server and its tool list 
 tools. They are refused with a warning naming the tool and the fix (`prefix`, or `override = true`),
 which is exactly what happens to a command tool claiming `shell`.
 
+## Cancellation reach: what a dropped future actually stops
+
+`Cancel` is cooperative — the loop checks it at boundaries — but "the run stopped" and "the work
+stopped" are different claims, and this is where the second one is earned. Three kinds of work can
+outlive the run that started them, and each needed its own answer.
+
+**The model request.** `tokio::select!` drops the provider future, and dropping a hyper request
+closes the socket; `cancel_reach.rs` proves it by holding a request open and watching the server read
+end-of-file. That is the whole of what a client can do. A backend that ignores the hang-up and keeps
+generating is not a defect this build can fix, and the docs say so rather than implying otherwise.
+
+**The child process — and the drop-order bug that made it wrong.** A `setsid` grandchild leaves the
+process group, so `kill(-pgid)` misses it. The parent link survives `setsid`, so the kill now walks
+`/proc/*/stat` (the `ppid` column, parsed after the *last* `)` because `comm` may hold spaces) and
+signals every descendant, before signalling the group. What broke first was subtler: `Running`
+declares `child` before `guard`, fields drop in declaration order, and `child` is `kill_on_drop` — so
+the parent was killed *before* the guard walked, the grandchild was reparented to init, and the walk
+found nothing. The guard now sits above the child, with a comment saying why, and the test that
+caught it is `a_cancelled_run_kills_a_grandchild_that_left_the_process_group`.
+
+**Work started by a tool.** `delegate` used to call `child.run(...)`, which is non-cancellable, so a
+cancelled parent left a subagent calling the model for minutes. `RunScope` now carries the run's
+`Cancel` (a per-run fact, which is exactly what `RunScope` is) and the child gets
+`run_cancellable`. `McpTool` takes the same flag through `call_scoped`: a call is a blocking pipe read
+and cannot be interrupted, but the *wait* can — `request` ticks at [`CANCEL_TICK`] and, on cancel,
+drops the connection, which kills the server and lets the next call start a fresh one.
+
+**Two smaller findings from the same work.** A server that dies before the handshake used to report
+`could not send initialize: Broken pipe` with no reason, because the stderr reader had not been
+scheduled yet; `stderr_tail_soon` waits up to 200 ms for the server's own complaint. And a
+`recv_timeout` that fires is now only a timeout if the *deadline* passed — with a short tick for the
+cancel check, an early tick must loop rather than be mistaken for the server's silence.
+
 ## Unknown config keys: a report, not a refusal
 
 `[serde(deny_unknown_fields)]` on every config struct would catch a typo, and it is the wrong tool:

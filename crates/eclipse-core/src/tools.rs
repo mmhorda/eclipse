@@ -62,6 +62,9 @@ pub struct RunScope {
     pub session: String,
     /// The children this run has started so far.
     pub children: crate::tools_delegate::ChildLedger,
+    /// The run's cancellation flag, so a tool that starts *another agent* can give it the same one.
+    /// A work that outlives the run that asked for it is exactly what cancellation is about.
+    pub cancel: crate::cancel::Cancel,
 }
 
 impl RunScope {
@@ -69,7 +72,14 @@ impl RunScope {
         Self {
             session: session.to_string(),
             children: crate::tools_delegate::ChildLedger::default(),
+            cancel: crate::cancel::Cancel::new(),
         }
+    }
+
+    /// The same scope, carrying the run's cancellation flag.
+    pub fn cancellable(mut self, cancel: &crate::cancel::Cancel) -> Self {
+        self.cancel = cancel.clone();
+        self
     }
 }
 
@@ -1005,6 +1015,75 @@ mod pgroup {
         }
     }
 
+    /// One process, addressed by pid rather than by group.
+    fn signal_pid(pid: u32, sig: libc::c_int) {
+        if let Ok(pid) = libc::pid_t::try_from(pid) {
+            // SAFETY: plain syscall. A pid that has been reused since the walk is a risk the caller
+            // takes only while the child is still unreaped — see `Guard`.
+            unsafe { libc::kill(pid, sig) };
+        }
+    }
+
+    /// Every process that descends from `root`, found through the `ppid` column of `/proc`.
+    ///
+    /// A child that calls `setsid` leaves the process group, and the group kill misses it. The
+    /// parent link survives `setsid` (only a reparent to init breaks it), so the tree is the one
+    /// thing that still names it. Deliberately shallow: no cgroups, no root, nothing to set up —
+    /// and it says so in the docs rather than pretending.
+    fn descendants(root: u32) -> Vec<u32> {
+        let mut parent_of: Vec<(u32, u32)> = Vec::new();
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return Vec::new();
+        };
+        for entry in entries.flatten() {
+            let Some(pid) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+                // Gone between the listing and the read: a process not worth reporting.
+                continue;
+            };
+            // `pid (comm) state ppid …`, and `comm` may hold spaces and parentheses — so the fields
+            // start after the *last* `)`.
+            let Some((_, rest)) = stat.rsplit_once(')') else {
+                continue;
+            };
+            let Some(ppid) = rest
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse::<u32>().ok())
+            else {
+                continue;
+            };
+            parent_of.push((pid, ppid));
+        }
+        let mut out = Vec::new();
+        let mut frontier = vec![root];
+        while let Some(parent) = frontier.pop() {
+            for (pid, ppid) in &parent_of {
+                if *ppid == parent && !out.contains(pid) {
+                    out.push(*pid);
+                    frontier.push(*pid);
+                }
+            }
+        }
+        out
+    }
+
+    /// SIGTERM, then SIGKILL, to the group *and* to every descendant still reachable by its parent
+    /// link. The tree is walked before the first signal, because killing the parent is what makes a
+    /// `setsid` grandchild unreachable.
+    fn stop_tree(pgid: u32, sig: libc::c_int, tree: &[u32]) {
+        signal(pgid, sig);
+        for pid in tree {
+            signal_pid(*pid, sig);
+        }
+    }
+
     fn alive(pgid: u32) -> bool {
         let Ok(pgid) = libc::pid_t::try_from(pgid) else {
             return false;
@@ -1018,11 +1097,14 @@ mod pgroup {
     /// The direct child is reaped on the way so it does not linger as a zombie that
     /// would keep the group "alive".
     pub async fn terminate(child: &mut tokio::process::Child, pgid: u32, grace: Duration) {
-        signal(pgid, libc::SIGTERM);
+        // Before any signal: a `setsid` grandchild is only reachable through its parent, so the
+        // walk has to happen while the parent is still there to name it.
+        let tree = descendants(pgid);
+        stop_tree(pgid, libc::SIGTERM, &tree);
         let deadline = Instant::now() + grace;
         loop {
             let _ = child.try_wait();
-            if !alive(pgid) {
+            if !alive(pgid) && tree.iter().all(|pid| !alive_pid(*pid)) {
                 return;
             }
             if Instant::now() >= deadline {
@@ -1030,8 +1112,25 @@ mod pgroup {
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        signal(pgid, libc::SIGKILL);
+        // A descendant of a descendant may have appeared in the meantime; one more walk costs a
+        // directory listing.
+        let mut late = descendants(pgid);
+        late.extend(tree);
+        late.sort_unstable();
+        late.dedup();
+        stop_tree(pgid, libc::SIGKILL, &late);
         let _ = child.wait().await;
+    }
+
+    /// Whether a single pid still exists. Used only for a pid this process has not reaped, so the
+    /// id cannot have been handed out twice.
+    fn alive_pid(pid: u32) -> bool {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: signal 0 only checks that the process exists.
+        let rc = unsafe { libc::kill(pid, 0) };
+        rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
 
     /// Kills the group if the run is cancelled (future dropped) before it finishes.
@@ -1047,9 +1146,11 @@ mod pgroup {
     }
 
     impl Drop for Guard {
+        /// A dropped future is a cancelled run: this is the only path that stops a child then, and
+        /// it has no `.await` to work with — hence the synchronous walk.
         fn drop(&mut self) {
             if let Some(pgid) = self.0 {
-                signal(pgid, libc::SIGKILL);
+                stop_tree(pgid, libc::SIGKILL, &descendants(pgid));
             }
         }
     }
@@ -1309,9 +1410,12 @@ pub(crate) async fn run_to_completion(
 /// also the one place the bridge in [`crate::tools_bridge`] starts from. It waits differently
 /// (it also answers the child's tool calls), but it must not spawn differently.
 pub(crate) struct Running {
-    pub(crate) child: tokio::process::Child,
-    pgid: Option<u32>,
+    /// Declared before `child` on purpose: fields drop in declaration order, and `child` is
+    /// `kill_on_drop`. If the child is killed first, a `setsid` grandchild is reparented to init and
+    /// the guard's walk can no longer find it — the one case it exists for.
     guard: pgroup::Guard,
+    pgid: Option<u32>,
+    pub(crate) child: tokio::process::Child,
     out: tokio::task::JoinHandle<(String, bool)>,
     err: tokio::task::JoinHandle<(String, bool)>,
 }
@@ -1341,9 +1445,9 @@ pub(crate) fn start(
     let out = tokio::spawn(async move { read_capped(stdout, max_bytes).await });
     let err = tokio::spawn(async move { read_capped(stderr, max_bytes).await });
     Ok(Running {
-        child,
-        pgid,
         guard,
+        pgid,
+        child,
         out,
         err,
     })
@@ -2123,6 +2227,78 @@ mod tests {
             Duration::from_secs(2),
         )
         .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn timeout_terminates_a_grandchild_that_left_the_process_group() {
+        // `setsid` is the escape the group kill cannot see: the process is in a session of its own,
+        // so `kill(-pgid)` misses it. The parent link survives, which is what the tree walk uses.
+        timeout_kills_grandchild(
+            "setsid sh -c 'echo $$ > child.pid; exec sleep 300' & wait",
+            Duration::from_secs(2),
+        )
+        .await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cancelled_run_kills_a_grandchild_that_left_the_process_group() {
+        // Dropping the future is what cancellation does to a run in flight, and `Guard` is the only
+        // thing that stops a child then. It has no `.await`, so a `setsid` grandchild has to be
+        // found synchronously — inside `Drop`.
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = ToolRegistry::new(4096);
+        r.register(
+            Arc::new(Shell {
+                root: std::fs::canonicalize(dir.path()).unwrap(),
+                skill_roots: Vec::new(),
+                scripts_dir: None,
+                timeout: Duration::from_secs(30),
+                allowlist: Vec::new(),
+                max_bytes: 4096,
+                kill_grace: Duration::from_secs(2),
+            }),
+            Policy::Allow,
+        );
+        let registry = Arc::new(r);
+        let call = {
+            let registry = Arc::clone(&registry);
+            let args = json!({
+                "command": "setsid sh -c 'echo $$ > child.pid; exec sleep 300' & wait"
+            })
+            .to_string();
+            tokio::spawn(async move { registry.dispatch("shell", &args, &DenyAll).await })
+        };
+        // The grandchild has to exist before the future is dropped, or the test proves nothing.
+        let pid = wait_for_pid(&dir.path().join("child.pid")).await;
+        call.abort();
+        let _ = call.await;
+        for _ in 0..100 {
+            if !process_alive(pid) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            !process_alive(pid),
+            "grandchild {pid} survived the drop: {:#?}",
+            std::fs::read_to_string(format!("/proc/{pid}/stat"))
+        );
+    }
+
+    /// The pid the script wrote, once it is there: a `setsid` launch is not instant.
+    #[cfg(unix)]
+    async fn wait_for_pid(path: &std::path::Path) -> i32 {
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(path) {
+                if let Ok(pid) = text.trim().parse::<i32>() {
+                    return pid;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the script never wrote {}", path.display());
     }
 
     #[cfg(unix)]

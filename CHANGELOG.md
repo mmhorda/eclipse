@@ -6,6 +6,18 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+- **Cancellation now stops the work, not just the transcript.** Ctrl-C (or `Cancel`) used to end the
+  run at its next checkpoint and leave the machine busy: a `delegate` child kept calling the model,
+  an MCP tool call kept waiting for its server, and a `shell` child that ran `setsid` escaped the
+  process-group kill. `RunScope` carries the run's flag, so a subagent runs with it and stops at its
+  own next checkpoint; `McpTool` honours it, ending the wait within 100 ms and stopping the server;
+  and the shell's kill now walks `/proc` for descendants before signalling the group, because the
+  parent link is what survives `setsid`. The first attempt at that walk silently did nothing —
+  `Running`'s `child` is `kill_on_drop` and dropped before the guard that walks, reparenting the
+  escapee to init — which is why the guard is now declared above the child and the case has a test.
+  A server that dies mid-handshake also reports its own stderr now instead of just `Broken pipe`.
+  New `cancel_reach.rs` proves the model request's socket closes and the child tree dies.
+
 - **`eclipse config check`: the keys nothing reads.** A typo in the config (`shell_allowist`,
   `max_iteration`) or a key in the wrong table (`api_key` under `[web]`) loaded cleanly and did
   nothing, which is how a config looks right and sends no key. `config check` reads the base file

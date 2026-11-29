@@ -8,7 +8,7 @@ milestone below carries the design decisions already made so they are not re-lit
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
 - **Status:** 0.1.0, alpha, **public**. Core loop, CLI, dashboard, sessions, streaming,
   cancellation, approvals, plugins, profiles, provider wire profiles, scheduled prompts all work
-  and are tested. 1 036 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
+  and are tested. 1 041 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (Apache-2.0), **public since 2026-11-28**, with
   `v0.1.0` tagged and released (binaries for x86_64 Linux, both a static-ish glibc 2.34 floor and
   the packaging guard that keeps it there). The repository is the only remote copy, so a push is
@@ -91,7 +91,7 @@ the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved
 **State:** M1, M2, M3, M4, M5, M6, M9, M9b, M10, M11, M12, M13, M14, M15, M16, M18, M19, M20, M21
 and M22 are done. `.env`, precedence and redaction, `[cli]`, `[web]`, the hook surface, the context
 files, durable approvals and structured output are all in, and every one of them drives something
-real; 1 036 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed with M2, which
+real; 1 041 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed with M2, which
 is what it was waiting for.
 
 Next, in this order:
@@ -957,19 +957,29 @@ does not explain.
 
 ## M8 — Hardening leftovers
 
-**Where this stands:** the two items that were *work* are done — `config check` (below) and the
-`ETXTBSY` retry. What is left in this section is mostly **stance**: decisions to stay CLI-only, to
+**Where this stands:** the three items that were *work* are done — `config check` (below), the
+`ETXTBSY` retry, and cancellation reach. What is left is **stance**: decisions to stay CLI-only, to
 run plugins as trusted local processes, to keep the dashboard on loopback with one token. They are
-listed so the choice is visible, not because they are queued. The one genuine gap is cancellation
-reach: a provider that ignores a dropped connection, or a child that escaped its process group, keeps
-working after the run stops — the run's state is right, the work is not stopped.
+listed so the choice is visible, not because they are queued.
+
+**Cancellation reach — what was actually fixed.** The run's *state* was always right; the work was
+not. Now: the model request is dropped and the socket closed (`cancel_reach.rs` watches a server see
+end-of-file, which is the only half a client owns); a `shell` child's whole descendant tree is
+signalled, so a `setsid` grandchild no longer escapes the group kill — the first attempt looked
+right and did nothing, because `Running`'s `child` field is `kill_on_drop` and dropped *before* the
+guard that does the walking, reparenting the escapee to init; a `delegate` child is run with the
+parent's flag, so a cancelled parent stops the subagent instead of leaving it calling the model for
+minutes; and an MCP call stops waiting within 100 ms and stops its server. What is left, honestly:
+a double-forked daemon reparented to init needs cgroups, and a backend that ignores a closed socket
+is not something a client can stop.
 
 - **Shell sandbox:** none. `shell` has timeout, output cap, process-group kill and an optional
   allowlist; a child that leaves its process group escapes the kill. Options: cgroup, or a
   `bubblewrap`/`firejail` wrapper when present, or document it as trusted-local-only (current
   stance).
-- **Cancellation reach:** a provider that ignores a dropped connection, or an escaped child,
-  keeps working after the run stops. The run's *state* is correct; the work is not stopped.
+- ~~**Cancellation reach:**~~ **done** — see the note above. What remains is the part no client can
+  fix (a backend that ignores a closed socket) and the part that needs cgroups (a daemon reparented
+  to init), both stated in `USER.md` under Ctrl-C rather than left to be discovered.
 - **Dashboard scope:** loopback only, single token, no TLS, no multi-user. Binding elsewhere
   needs all three.
 - **Providers:** OpenAI-compatible only. Native Anthropic/Gemini APIs need a provider trait

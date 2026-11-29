@@ -576,14 +576,22 @@ impl Tool for DelegateTool {
             inner: scope.approver,
             route: &route.name,
         };
+        // The parent's flag, not a fresh one: a cancelled run has to stop the work it started, and
+        // a child agent keeps calling the model for minutes if nobody tells it.
         let outcome = child
-            .run(Some(&child_id), prompt, &approver, &|event| {
-                if let AgentEvent::TurnStats { usage: turn, .. } = event {
-                    if let Ok(mut total) = usage.lock() {
-                        total.add(&turn);
+            .run_cancellable(
+                Some(&child_id),
+                prompt,
+                &approver,
+                &|event| {
+                    if let AgentEvent::TurnStats { usage: turn, .. } = event {
+                        if let Ok(mut total) = usage.lock() {
+                            total.add(&turn);
+                        }
                     }
-                }
-            })
+                },
+                &scope.run.cancel,
+            )
             .await;
         let usage = usage.into_inner().unwrap_or_default();
         let footer = usage_line(usage.prompt, usage.completion, usage.iterations);
@@ -697,7 +705,7 @@ mod tests {
     }
 
     struct Fixed {
-        routes: Vec<(String, Arc<Recording>)>,
+        routes: Vec<(String, Arc<dyn ChatProvider>)>,
         default: String,
     }
 
@@ -731,6 +739,18 @@ mod tests {
 
     fn tool_with(
         routes: Vec<(&str, Arc<Recording>)>,
+        default: &str,
+        dir: &std::path::Path,
+    ) -> DelegateTool {
+        let routes = routes
+            .into_iter()
+            .map(|(name, provider)| (name, provider as Arc<dyn ChatProvider>))
+            .collect();
+        tool_with_providers(routes, default, dir)
+    }
+
+    fn tool_with_providers(
+        routes: Vec<(&str, Arc<dyn ChatProvider>)>,
         default: &str,
         dir: &std::path::Path,
     ) -> DelegateTool {
@@ -822,6 +842,68 @@ mod tests {
             .unwrap();
         let origin = info.subagent().unwrap();
         assert_eq!((origin.parent, origin.route), ("parent1", "big"));
+    }
+
+    /// A provider that answers nothing until the process ends: the child is inside a model call
+    /// when the parent is cancelled, which is the case the flag has to reach.
+    #[derive(Default)]
+    struct Hanging {
+        asked: Arc<tokio::sync::Notify>,
+    }
+
+    #[async_trait]
+    impl ChatProvider for Hanging {
+        async fn chat(&self, _messages: &[Message], _tools: &[ToolSpec]) -> crate::Result<Message> {
+            // `notify_one`, not `notify_waiters`: a permit is then stored, so a watcher that
+            // registers after the request was made still learns about it.
+            self.asked.notify_one();
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Ok(Message::assistant("too late"))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_parent_stops_the_child_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let slow = Arc::new(Hanging::default());
+        let tool = tool_with_providers(
+            vec![("slow", Arc::clone(&slow) as Arc<dyn ChatProvider>)],
+            "slow",
+            dir.path(),
+        );
+        let cancel = crate::cancel::Cancel::new();
+        let run = crate::tools::RunScope::new("p").cancellable(&cancel);
+
+        // The child must be inside its request before the flag is set, or this proves nothing: the
+        // flag would be seen at the run's first checkpoint and no request would be made at all.
+        let flag = cancel.clone();
+        let notifier = Arc::clone(&slow);
+        let canceller = tokio::spawn(async move {
+            notifier.asked.notified().await;
+            flag.cancel();
+        });
+        let started = std::time::Instant::now();
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(10),
+            call(&tool, &run, &DenyAll, json!({"prompt": "work it out"})),
+        )
+        .await
+        .expect("the child stopped at the cancel, not at its own timeout");
+        canceller.abort();
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the child kept working after the parent was cancelled"
+        );
+        // The failure is reported the way every child failure is, and it says which one.
+        let err = outcome.expect_err("a cancelled child has no answer to give");
+        assert!(
+            err.to_string().contains("cancelled"),
+            "the child's failure names the cancel: {err}"
+        );
+        // The child's session says it did not finish, so a later run resumes rather than trusts it.
+        let children = run.children.runs();
+        assert_eq!(children.len(), 1);
+        assert!(children[0].failed);
     }
 
     #[tokio::test]

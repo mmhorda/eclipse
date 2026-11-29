@@ -1069,12 +1069,23 @@ eclipse run --max-iterations 3 "what changed today?"  # this run gets 3 turns, n
   error names `N`. `1` is the minimum — `--max-iterations 0` is refused, because a run
   allowed no request is not a run. The startup panel and `/status` show the budget the
   process will actually use.
-- **Ctrl-C stops the run** instead of killing the process: the open model request or tool
-  is abandoned (a running `shell` command is killed), `[cancelled]` goes to stderr and the
-  exit code is `130`. What you typed stays in the session, so asking again continues the
-  conversation; the interrupted tool call is answered with a placeholder on the next run
-  so the history stays valid. A **second** Ctrl-C exits immediately, in case something
-  refuses to stop.
+- **Ctrl-C stops the run** instead of killing the process: `[cancelled]` goes to stderr and
+  the exit code is `130`. What it stops, in detail:
+  - **The model request.** The request is dropped, which closes the connection — a server
+    streaming a long answer finds out when it next writes. A server that ignores a closed socket
+    and keeps generating anyway is beyond a client's reach; nothing here pretends otherwise.
+  - **A running `shell` command**, and everything it started: the process group *and* every
+    descendant still linked to it by its parent, which includes a command that ran `setsid` or
+    `daemonize`d itself into another session. A double-forked daemon that has already been
+    reparented to init cannot be found without cgroups, and is the one case that survives.
+  - **A `delegate` child.** The subagent gets the same flag, so it stops at its next checkpoint
+    too, rather than finishing a job whose answer nobody will read.
+  - **An MCP tool call** that is still waiting for its server: the wait stops within a tenth of a
+    second and the server is stopped (the next call starts a fresh one).
+
+  What you typed stays in the session, so asking again continues the conversation; the interrupted
+  tool call is answered with a placeholder on the next run so the history stays valid. A **second**
+  Ctrl-C exits immediately, in case something refuses to stop.
 - By default the model's reply is **streamed**: text appears as tokens arrive
   (`provider.stream = true`). With `stream = false` the reply is printed when complete.
 - Reasoning-capable backends stream `reasoning_content`: the TUI shows it as a dim block above
