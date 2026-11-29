@@ -8,7 +8,7 @@ milestone below carries the design decisions already made so they are not re-lit
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
 - **Status:** 0.1.0, alpha, **public**. Core loop, CLI, dashboard, sessions, streaming,
   cancellation, approvals, plugins, profiles, provider wire profiles, scheduled prompts all work
-  and are tested. 992 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
+  and are tested. 994 tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (Apache-2.0), **public since 2026-11-28**, with
   `v0.1.0` tagged and released (binaries for x86_64 Linux, both a static-ish glibc 2.34 floor and
   the packaging guard that keeps it there). The repository is the only remote copy, so a push is
@@ -88,7 +88,7 @@ the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved
 **State:** M1, M2, M3, M4, M5, M6, M9, M9b, M10, M11, M12, M14, M16, M18, M19, M20, M21 and M22 are
 done. `.env`, precedence and redaction, `[cli]`,
 `[web]`, the hook surface and the context files are all in, and every one of them drives
-something real; 992 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
+something real; 994 tests, `fmt` + `clippy -D warnings` clean. M1's `[user]` section landed
 with M2, which is what it was waiting for.
 
 Next, in this order:
@@ -1821,7 +1821,7 @@ own bullet, nothing grounded is a rejection with the count in the reason, an exa
 collapsed and a shingle loop refused, length and count are capped, ANSI and `…` reasoning
 stripped) and three end-to-end (grounded bullets land in the handoff and in `Handoff::judgement`
 with `Used{1}` twice for two ranges; an ungrounded answer leaves no section, no stored judgement
-and a `Rejected` event; pass off makes no request). Workspace at 992 tests.
+and a `Rejected` event; pass off makes no request). Workspace at 994 tests.
 
 ### M22 state — 22d done (the harness)
 
