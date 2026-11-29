@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 use axum::extract::{Path, Query, Request, State};
-use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
@@ -185,10 +185,21 @@ impl Approver for WebApprover {
     }
 }
 
-/// Logged-in browsers. The cookie carries a random id minted at login, never the
+/// One logged-in browser. The cookie carries a random id minted at login, never the
 /// token itself; ids live in memory only, so a restart logs everyone out.
+struct Session {
+    expires: Instant,
+    /// Minted with the session id, written into the page as a meta tag, and echoed in
+    /// `X-Eclipse-CSRF` on every request that changes something. It is the second lock: a browser
+    /// that reports an opaque origin — `Origin: null`, which an embedded pane, a sandboxed frame,
+    /// a `file://` page or a header-rewriting extension all produce — still has to prove it read
+    /// this page, and a page on another site cannot read it. Without this, the origin check was
+    /// the only thing standing between a session cookie and a cross-site post.
+    csrf: String,
+}
+
 struct Logins {
-    sessions: Mutex<HashMap<String, Instant>>,
+    sessions: Mutex<HashMap<String, Session>>,
     /// How long a login lasts. Carried here rather than read from the constant at each use,
     /// so `[web] session_ttl_hours` is one decision made once.
     ttl: Duration,
@@ -202,36 +213,60 @@ impl Logins {
         }
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Instant>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Session>> {
         self.sessions.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn create(&self) -> Option<String> {
+    /// Starts a session, returning `(id, csrf)`: the id goes in the cookie, the csrf into the page.
+    fn create(&self) -> Option<(String, String)> {
         let id = eclipse_core::token::random_hex(32).ok()?;
+        let csrf = eclipse_core::token::random_hex(32).ok()?;
         let now = Instant::now();
         let mut map = self.lock();
-        map.retain(|_, expires| *expires > now);
+        map.retain(|_, s| s.expires > now);
         while map.len() >= MAX_LOGINS {
             let oldest = map
                 .iter()
-                .min_by_key(|(_, e)| **e)
+                .min_by_key(|(_, s)| s.expires)
                 .map(|(k, _)| k.clone())?;
             map.remove(&oldest);
         }
-        map.insert(id.clone(), now + self.ttl);
-        Some(id)
+        map.insert(
+            id.clone(),
+            Session {
+                expires: now + self.ttl,
+                csrf: csrf.clone(),
+            },
+        );
+        Some((id, csrf))
     }
 
     fn is_valid(&self, id: &str) -> bool {
         let mut map = self.lock();
         match map.get(id) {
-            Some(expires) if *expires > Instant::now() => true,
+            Some(s) if s.expires > Instant::now() => true,
             Some(_) => {
                 map.remove(id);
                 false
             }
             None => false,
         }
+    }
+
+    /// The session's CSRF token, if the session is still alive.
+    fn csrf_for(&self, id: &str) -> Option<String> {
+        let now = Instant::now();
+        self.lock()
+            .get(id)
+            .filter(|s| s.expires > now)
+            .map(|s| s.csrf.clone())
+    }
+
+    /// Whether `presented` is this session's token. Compared in constant time: a token that
+    /// arrives by guess should not be narrowed by how long the comparison took.
+    fn csrf_ok(&self, id: &str, presented: &str) -> bool {
+        self.csrf_for(id)
+            .is_some_and(|want| eclipse_core::token::constant_time_eq(presented, &want))
     }
 
     fn remove(&self, id: &str) {
@@ -300,9 +335,13 @@ impl AppState {
     /// Pre-authenticated browser session for tests.
     #[cfg(test)]
     fn with_login(self, id: &str) -> Self {
-        self.logins
-            .lock()
-            .insert(id.to_string(), Instant::now() + self.login_ttl);
+        self.logins.lock().insert(
+            id.to_string(),
+            Session {
+                expires: Instant::now() + self.login_ttl,
+                csrf: TEST_CSRF.to_string(),
+            },
+        );
         self
     }
 
@@ -330,8 +369,20 @@ pub fn router(state: Shared) -> Router {
         .route("/api/approvals/:id", post(decide_approval))
         .route("/api/runs/:id/cancel", post(cancel_run))
         .layer(middleware::from_fn_with_state(state.clone(), require_login))
-        .layer(middleware::from_fn(guard_local_origin))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            guard_local_origin,
+        ))
         .with_state(state)
+}
+
+/// The same lookup over a bare `Cookie:` header value, for callers that hold the string rather
+/// than the map.
+fn cookie_from(header: &str, name: &str) -> Option<String> {
+    header.split(';').find_map(|pair| {
+        let (k, v) = pair.trim().split_once('=')?;
+        (k == name).then(|| v.to_string())
+    })
 }
 
 fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
@@ -359,8 +410,15 @@ fn session_cookie(value: &str, max_age_secs: u64) -> HeaderValue {
     .expect("cookie is ascii")
 }
 
-fn login_html(error: &str) -> Html<String> {
-    Html(LOGIN_HTML.replace("{{ERROR}}", &escape_html(error)))
+/// The sign-in page. `hint` is empty unless the request itself says something worth knowing —
+/// that it arrived inside a frame, or without an origin — because those are the two situations
+/// where a correct token still leaves the person at this form.
+fn login_html(error: &str, hint: &str) -> Html<String> {
+    Html(
+        LOGIN_HTML
+            .replace("{{ERROR}}", &escape_html(error))
+            .replace("{{HINT}}", &escape_html(hint)),
+    )
 }
 
 /// Everything except `/healthz` and the login/logout routes needs a valid login cookie.
@@ -371,7 +429,7 @@ async fn require_login(State(st): State<Shared>, req: Request, next: Next) -> Re
         return next.run(req).await;
     }
     if path == "/" {
-        return (StatusCode::UNAUTHORIZED, login_html("")).into_response();
+        return (StatusCode::UNAUTHORIZED, login_html("", "")).into_response();
     }
     error(StatusCode::UNAUTHORIZED, "login required").into_response()
 }
@@ -380,7 +438,24 @@ async fn login_page(State(st): State<Shared>, headers: HeaderMap) -> Response {
     if is_logged_in(&st, &headers) {
         return redirect_home(None);
     }
-    login_html("").into_response()
+    login_html("", frame_hint(&headers)).into_response()
+}
+
+/// Said on the sign-in page when the request arrives from inside a frame. A frame that cannot
+/// name its origin (the `Origin: null` a sandboxed iframe sends) also cannot keep a cookie, so a
+/// correct token would come back to this form — which is worth saying before it happens, not after.
+fn frame_hint(headers: &HeaderMap) -> &'static str {
+    let dest = headers
+        .get("sec-fetch-dest")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if dest == "iframe" || dest == "frame" || dest == "embed" || dest == "object" {
+        "This page is inside a frame. A frame that cannot name its origin cannot keep the session \
+         cookie either, so signing in will return you here — open the dashboard in its own browser \
+         tab instead."
+    } else {
+        ""
+    }
 }
 
 fn redirect_home(cookie: Option<HeaderValue>) -> Response {
@@ -406,12 +481,27 @@ struct Find {
 
 /// `POST /login` (form field `token`): on success sets the session cookie and redirects
 /// to `/`; otherwise 401 with the form again.
-async fn login(State(st): State<Shared>, Form(form): Form<LoginForm>) -> Response {
+async fn login(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Form(form): Form<LoginForm>,
+) -> Response {
     if !eclipse_core::token::constant_time_eq(form.token.trim(), &st.auth_token) {
-        return (StatusCode::UNAUTHORIZED, login_html("Wrong token.")).into_response();
+        // An opaque origin on the way in is the same story as an origin-less frame: the token may
+        // well be right, and the cookie is what will not survive.
+        let hint = match frame_hint(&headers) {
+            "" if headers.contains_key(header::ORIGIN) => {
+                "Your browser sent Origin: null, so it will not say which page submitted this \
+                 form (a sandboxed frame, an embedded pane, a file:// page, or an extension that \
+                 rewrites headers). If the token is right and you land back here, open the \
+                 dashboard in its own tab."
+            }
+            other => other,
+        };
+        return (StatusCode::UNAUTHORIZED, login_html("Wrong token.", hint)).into_response();
     }
     match st.logins.create() {
-        Some(id) => redirect_home(Some(session_cookie(&id, st.login_ttl.as_secs()))),
+        Some((id, _csrf)) => redirect_home(Some(session_cookie(&id, st.login_ttl.as_secs()))),
         None => error(StatusCode::INTERNAL_SERVER_ERROR, "cannot create a session").into_response(),
     }
 }
@@ -438,14 +528,52 @@ fn is_loopback_host(authority: &str) -> bool {
     host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost")
 }
 
+/// The header the page sends with every request that changes something.
+const CSRF_HEADER: &str = "x-eclipse-csrf";
+
+/// The token `with_login` attaches to the session a test starts pre-authenticated.
+#[cfg(test)]
+const TEST_CSRF: &str = "test-csrf-token";
+
+/// A header value as text, copied out so nothing borrows the request across an await.
+fn header_text(req: &Request, name: &str) -> Option<String> {
+    req.headers()
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+}
+
+/// The authority of an `Origin` value: `http://127.0.0.1:8787` → `127.0.0.1:8787`. `null` — the
+/// opaque origin a browser reports for a sandboxed frame, an embedded pane or a `file://` page —
+/// comes back as `null`, which never matches a host.
+fn authority_of(origin: &str) -> &str {
+    origin.split_once("://").map_or(origin, |(_, rest)| rest)
+}
+
 /// Why this request is not from the dashboard, in the words the page will show. `None` means it
 /// is allowed.
 ///
-/// The reason is the point. Every refusal used to read "non-local host or origin", which cannot
-/// tell a request that arrived through a wrong name from one a different page sent — so the one
-/// message a person is likely to see first told them nothing about which. Both are named, with
-/// what arrived.
-fn refusal_reason(host: Option<&str>, origin: Option<&str>) -> Option<String> {
+/// Three things can make a request legitimate, and being explicit about which one applied is what
+/// keeps the guard honest:
+///
+/// 1. it changes nothing (a GET), or it came from this origin, which is the ordinary path;
+/// 2. it is the login attempt, where the token in the body *is* the credential — a page on another
+///    site gains nothing by submitting it that guessing the token would not give it;
+/// 3. it carries this session's CSRF token, which only a page served from here could have read.
+///
+/// Rule 3 exists because rule 1 alone was too brittle: a browser that reports `Origin: null` is
+/// not necessarily hostile, it may be telling the truth about an embedded pane or an extension
+/// that rewrote the header, and refusing it with a sentence that accuses it of being cross-site
+/// leaves the person with a dashboard that will not let them in and no idea why.
+fn arrival_refusal(
+    logins: &Logins,
+    method: &Method,
+    path: &str,
+    host: Option<&str>,
+    origin: Option<&str>,
+    csrf: Option<&str>,
+    session: Option<&str>,
+) -> Option<String> {
     let Some(host) = host else {
         return Some("the request carried no Host header".to_string());
     };
@@ -457,37 +585,79 @@ fn refusal_reason(host: Option<&str>, origin: Option<&str>) -> Option<String> {
              dashboard is refused by design, because the token is the only thing guarding it"
         ));
     }
-    let origin = origin?;
-    let authority = origin.split_once("://").map_or(origin, |(_, rest)| rest);
-    if authority.eq_ignore_ascii_case(host) {
+
+    // Nothing that reads is what CSRF is about, and the session cookie is `SameSite=Strict`, so a
+    // cross-site navigation does not even arrive holding one.
+    if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
         return None;
     }
+
+    let stated = origin.map(authority_of);
+    let same_origin = match stated {
+        None => true, // no Origin at all: a form post from a page that declines to say, not a cross-site one
+        Some(authority) => authority.eq_ignore_ascii_case(host),
+    };
+    if same_origin {
+        return None;
+    }
+
+    // Signing in: the credential is in the body, so an anonymous sender can do nothing a guesser
+    // could not, and refusing here only locks out a browser whose pane reports no origin.
+    let anonymous_but_harmless = path == "/login" && stated == Some("null");
+    if anonymous_but_harmless {
+        return None;
+    }
+
+    // The origin was useless. Ask for the one thing a foreign page cannot produce.
+    if let (Some(id), Some(presented)) = (session, csrf) {
+        if logins.csrf_ok(id, presented) {
+            return None;
+        }
+    }
+
+    let what = match stated {
+        Some("null") => {
+            "Origin \"null\" means the browser would not name the page that sent this request: a \
+             sandboxed frame, an embedded preview pane, a file:// page, or an extension that \
+             rewrites headers all look like this"
+                .to_string()
+        }
+        Some(authority) => format!(
+            "Origin {authority:?} is not this dashboard ({host:?}); that mismatch is what a \
+             cross-site request looks like, or a proxy that rewrote the Host header"
+        ),
+        None => "the request says nothing about where it came from".to_string(),
+    };
     Some(format!(
-        "Origin {origin:?} is not this dashboard: the page that sent the request lives at \
-         {authority:?}, and the request arrived for {host:?}. That mismatch is what a cross-site \
-         request looks like — another local web app on a different port, or a proxy that \
-         rewrote the Host header"
+        "{what}. This request also carried no valid {CSRF_HEADER} token for its session, and a page \
+         served from here always does. Open the dashboard in a normal browser tab at \
+         http://127.0.0.1:<port>: a frame that cannot name its origin cannot keep the session \
+         cookie either, so signing in from one would bounce straight back to the form"
     ))
 }
 
-/// Defends the local dashboard against DNS-rebinding and cross-site requests: the
-/// `Host` header must name a loopback host and, if an `Origin` is sent, it must be the
-/// dashboard's own origin (so another local web app on a different port is rejected too).
+/// Defends the local dashboard against DNS-rebinding and cross-site requests: the `Host` header
+/// must name a loopback host, and a request that changes something must either come from this
+/// origin or carry the session's CSRF token (`arrival_refusal` explains the three ways through).
 /// All responses also get headers that stop framing, sniffing and external loads.
-async fn guard_local_origin(req: Request, next: Next) -> Response {
-    // Copied out before the request is handed on: the refusal is decided from these two values and
+async fn guard_local_origin(State(st): State<Shared>, req: Request, next: Next) -> Response {
+    // Copied out before the request is handed on: the decision is made from these values and
     // nothing borrows `req` across the await.
-    let host = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let origin = req
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let refusal = refusal_reason(host.as_deref(), origin.as_deref());
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let host = header_text(&req, "host");
+    let origin = header_text(&req, "origin");
+    let csrf = header_text(&req, CSRF_HEADER);
+    let session = header_text(&req, "cookie").and_then(|c| cookie_from(&c, SESSION_COOKIE));
+    let refusal = arrival_refusal(
+        &st.logins,
+        &method,
+        &path,
+        host.as_deref(),
+        origin.as_deref(),
+        csrf.as_deref(),
+        session.as_deref(),
+    );
     let mut resp = match refusal {
         None => next.run(req).await,
         Some(why) => (StatusCode::FORBIDDEN, format!("forbidden: {why}")).into_response(),
@@ -520,7 +690,12 @@ fn escape_html(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-async fn index(State(st): State<Shared>) -> Html<String> {
+async fn index(State(st): State<Shared>, headers: HeaderMap) -> Html<String> {
+    // The page echoes this in `X-Eclipse-CSRF` on anything that changes something, so a request
+    // that a browser will not attribute to this origin can still prove which page made it.
+    let csrf = cookie_value(&headers, SESSION_COOKIE)
+        .and_then(|id| st.logins.csrf_for(id))
+        .unwrap_or_default();
     let sessions = st
         .store
         .list()
@@ -539,6 +714,7 @@ async fn index(State(st): State<Shared>) -> Html<String> {
     let model = model.as_deref().unwrap_or("(not configured)");
     Html(
         INDEX_HTML
+            .replace("{{CSRF}}", &escape_html(&csrf))
             .replace("{{MODEL}}", &escape_html(model))
             .replace("{{STATUS}}", &escape_html(status))
             .replace("{{SESSIONS}}", &sessions),
@@ -1254,24 +1430,255 @@ mod tests {
 
     #[test]
     fn the_refusal_names_which_check_failed_and_what_arrived() {
-        let no_host = refusal_reason(None, None).expect("refused");
+        let logins = Logins::new(Duration::from_secs(60));
+        let post = Method::POST;
+        let at = |h: Option<&str>, o: Option<&str>| {
+            arrival_refusal(&logins, &post, "/api/chat", h, o, None, None)
+        };
+
+        let no_host = at(None, None).expect("refused");
         assert!(no_host.contains("no Host header"), "{no_host}");
-        let foreign = refusal_reason(Some("dash.example.com"), None).expect("refused");
+        let foreign = at(Some("dash.example.com"), None).expect("refused");
         assert!(foreign.contains("dash.example.com"), "{foreign}");
         let cross_site =
-            refusal_reason(Some("127.0.0.1:8787"), Some("http://127.0.0.1:9999")).expect("refused");
+            at(Some("127.0.0.1:8787"), Some("http://127.0.0.1:9999")).expect("refused");
         assert!(
             cross_site.contains("Origin") && cross_site.contains("9999"),
             "{cross_site}"
         );
 
+        // `null` is its own case and says what it means, because a person reading it has to decide
+        // whether they are in an embedded pane or under attack.
+        let anonymous = at(Some("127.0.0.1:8787"), Some("null")).expect("refused");
+        assert!(anonymous.contains("Origin \"null\""), "{anonymous}");
+        assert!(
+            anonymous.contains(CSRF_HEADER),
+            "and names the token that would have let it through: {anonymous}"
+        );
+
         // A plain navigation sends no Origin; the same authority under either scheme is this
-        // dashboard; anything else is not.
-        assert!(refusal_reason(Some("localhost:8787"), None).is_none());
-        assert!(refusal_reason(Some("127.0.0.1:8787"), Some("http://127.0.0.1:8787")).is_none());
-        assert!(refusal_reason(Some("127.0.0.1:8787"), Some("https://127.0.0.1:8787")).is_none());
-        assert!(refusal_reason(Some("localhost.:8787"), Some("http://localhost:8787")).is_some());
-        assert!(refusal_reason(Some("127.0.0.1:8787"), Some("null")).is_some());
+        // dashboard; a trailing dot is the same name.
+        assert!(at(Some("localhost:8787"), None).is_none());
+        assert!(at(Some("127.0.0.1:8787"), Some("http://127.0.0.1:8787")).is_none());
+        assert!(at(Some("127.0.0.1:8787"), Some("https://127.0.0.1:8787")).is_none());
+        assert!(at(Some("localhost.:8787"), Some("http://localhost.:8787")).is_none());
+    }
+
+    #[test]
+    fn reading_is_never_refused_and_signing_in_survives_a_null_origin() {
+        let logins = Logins::new(Duration::from_secs(60));
+        let at = |m: Method, path: &str, o: Option<&str>| {
+            arrival_refusal(&logins, &m, path, Some("127.0.0.1:8787"), o, None, None)
+        };
+        // A cross-site GET changes nothing, and `SameSite=Strict` means it does not even carry the
+        // cookie; refusing it would only break the page that a browser renders inside a frame.
+        assert!(at(Method::GET, "/api/sessions", Some("https://evil.example")).is_none());
+        // Signing in: the token in the body is the credential, so a sender with no origin gains
+        // nothing a guesser could not, and refusing it locks out an embedded pane for no reason.
+        assert!(at(Method::POST, "/login", Some("null")).is_none());
+        // A named foreign origin on the login route is still refused: nothing legitimate does that.
+        assert!(at(Method::POST, "/login", Some("https://evil.example")).is_some());
+    }
+
+    #[test]
+    fn the_csrf_token_is_what_lets_an_anonymous_origin_change_something() {
+        let logins = Logins::new(Duration::from_secs(60));
+        let (id, csrf) = logins.create().expect("session");
+        let at = |o: &str, presented: Option<&str>, session: &str| {
+            arrival_refusal(
+                &logins,
+                &Method::POST,
+                "/api/chat",
+                Some("127.0.0.1:8787"),
+                Some(o),
+                presented,
+                Some(session),
+            )
+        };
+        assert!(
+            at("null", Some(&csrf), &id).is_none(),
+            "the session token is the second lock"
+        );
+        assert!(at("https://evil.example", Some(&csrf), &id).is_none());
+        assert!(at("null", None, &id).is_some(), "no token, no entry");
+        assert!(at("null", Some("not-the-token"), &id).is_some());
+        assert!(at("null", Some(&csrf), "some-other-session").is_some());
+
+        // Another session's token is not this session's token.
+        let (other, other_csrf) = logins.create().expect("session");
+        assert_ne!(other, id);
+        assert!(at("null", Some(&other_csrf), &id).is_some());
+    }
+
+    #[tokio::test]
+    async fn a_browser_that_reports_no_origin_can_sign_in_and_then_act() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(state(dir.path(), true));
+
+        // The sign-in form post from a pane that reports `Origin: null`: the token decides.
+        let r = app
+            .clone()
+            .oneshot(
+                HttpRequest::post("/login")
+                    .header("host", "127.0.0.1:8787")
+                    .header("origin", "null")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from(format!("token={TOKEN}")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            StatusCode::SEE_OTHER,
+            "not refused at the guard"
+        );
+        let cookie = r
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("a session cookie")
+            .to_string();
+
+        // The page the browser lands on hands out this session's token; that token, not an Origin
+        // header, is what carries every later request from a pane that reports `null`.
+        let jar = cookie.split(';').next().unwrap().to_string();
+        let page = body_text(
+            app.clone()
+                .oneshot(
+                    HttpRequest::get("/")
+                        .header("host", "127.0.0.1:8787")
+                        .header("cookie", &jar)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let csrf = csrf_of(&page);
+        assert_eq!(csrf.len(), 64, "a real token, not an empty meta tag");
+
+        let r = app
+            .clone()
+            .oneshot(
+                HttpRequest::post("/api/chat")
+                    .header("host", "127.0.0.1:8787")
+                    .header("origin", "null")
+                    .header("cookie", &jar)
+                    .header(CSRF_HEADER, &csrf)
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "message": "hi" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(r.status(), StatusCode::FORBIDDEN, "the token opened it");
+
+        // The same request with another session's token is refused, so the token is bound to the
+        // cookie rather than being a shared secret handed to any page that asks.
+        let r = app
+            .clone()
+            .oneshot(
+                HttpRequest::post("/api/chat")
+                    .header("host", "127.0.0.1:8787")
+                    .header("origin", "null")
+                    .header("cookie", &jar)
+                    .header(CSRF_HEADER, TEST_CSRF)
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "message": "hi" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            StatusCode::FORBIDDEN,
+            "a foreign token is no token"
+        );
+
+        // And without the token it is refused, with the reason on the screen.
+        let r = app
+            .clone()
+            .oneshot(
+                HttpRequest::post("/api/model")
+                    .header("host", "127.0.0.1:8787")
+                    .header("origin", "null")
+                    .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "model": "picked" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        let said = body_text(r).await;
+        assert!(said.contains(CSRF_HEADER), "{said}");
+    }
+
+    #[tokio::test]
+    async fn the_page_hands_the_token_to_every_request_it_makes() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(state(dir.path(), true));
+        let page = body_text(
+            app.clone()
+                .oneshot(get_req("/", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            page.contains(&format!("<meta name=\"csrf\" content=\"{TEST_CSRF}\">")),
+            "the meta tag the script reads"
+        );
+        // Every POST in the page goes through the helper that adds the header: model, approval,
+        // chat, cancel and sign-out.
+        assert_eq!(
+            page.matches("await post(").count(),
+            5,
+            "model, approval, chat, cancel and logout"
+        );
+        assert!(page.contains("'X-Eclipse-CSRF': CSRF"), "{page:.0}");
+        assert!(page.contains("id=\"logout\""), "sign-out is a fetch too");
+    }
+
+    #[tokio::test]
+    async fn the_sign_in_page_says_when_it_is_inside_a_frame() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(state(dir.path(), false));
+        let framed = body_text(
+            app.clone()
+                .oneshot(
+                    HttpRequest::get("/login")
+                        .header("host", "127.0.0.1:8787")
+                        .header("sec-fetch-dest", "iframe")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(framed.contains("inside a frame"), "{framed}");
+        let plain = body_text(
+            app.oneshot(
+                HttpRequest::get("/login")
+                    .header("host", "127.0.0.1:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert!(!plain.contains("inside a frame"), "{plain}");
+    }
+
+    /// The token the served page carries in its `<meta name="csrf">`.
+    fn csrf_of(page: &str) -> String {
+        const AT: &str = "name=\"csrf\" content=\"";
+        let start = page.find(AT).expect("the page carries a csrf token") + AT.len();
+        page[start..].split('"').next().unwrap_or("").to_string()
     }
 
     fn get_req(uri: &str, host: &str) -> HttpRequest<Body> {
@@ -1585,15 +1992,19 @@ mod tests {
         let logins = Logins::new(Duration::from_secs(
             eclipse_core::config::DEFAULT_SESSION_TTL_HOURS * 60 * 60,
         ));
-        let first = logins.create().unwrap();
+        let first = logins.create().unwrap().0;
         assert!(logins.is_valid(&first));
         for _ in 0..MAX_LOGINS + 5 {
             logins.create().unwrap();
         }
         assert!(logins.lock().len() <= MAX_LOGINS);
-        logins
-            .lock()
-            .insert("old".into(), Instant::now() - Duration::from_secs(1));
+        logins.lock().insert(
+            "old".into(),
+            Session {
+                expires: Instant::now() - Duration::from_secs(1),
+                csrf: String::new(),
+            },
+        );
         assert!(!logins.is_valid("old"));
         assert!(!logins.is_valid(""));
     }
@@ -1646,6 +2057,9 @@ mod tests {
             "{said}"
         );
         assert!(said.contains("SSH tunnel"), "{said}");
+        // A read is never refused for its Origin: it changes nothing, and `SameSite=Strict` means a
+        // cross-site navigation does not even carry the cookie. Refusing it only broke pages that
+        // render inside a frame.
         let req = HttpRequest::get("/healthz")
             .header("host", "127.0.0.1:8787")
             .header("origin", "https://evil.example.com")
@@ -1653,14 +2067,17 @@ mod tests {
             .unwrap();
         assert_eq!(
             app.clone().oneshot(req).await.unwrap().status(),
-            StatusCode::FORBIDDEN
+            StatusCode::OK
         );
-        // Another loopback origin (a different local web app) is foreign too, and this refusal
-        // has to be distinguishable from the Host one: same port-less name, different port.
-        let req = HttpRequest::get("/healthz")
+
+        // A write from a named foreign origin is refused, and the refusal has to be
+        // distinguishable from the Host one: same port-less name, different port.
+        let req = HttpRequest::post("/api/model")
             .header("host", "127.0.0.1:8787")
             .header("origin", "http://127.0.0.1:9999")
-            .body(Body::empty())
+            .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+            .header("content-type", "application/json")
+            .body(Body::from(json!({ "model": "picked" }).to_string()))
             .unwrap();
         let r = app.clone().oneshot(req).await.unwrap();
         assert_eq!(r.status(), StatusCode::FORBIDDEN);
