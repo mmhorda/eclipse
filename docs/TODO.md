@@ -6,14 +6,21 @@ milestone below carries the design decisions already made so they are not re-lit
 
 - **Name:** Eclipse (repo, binaries, config/state directories, `ECLIPSE_*` env vars).
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
-- **Status:** 0.2.0, alpha, **public**. Core loop, CLI, dashboard, sessions, streaming,
-  cancellation, approvals, plugins, profiles, provider wire profiles, scheduled prompts, and
-  upgrades on both channels (a checkout, or a release tarball) all work and are tested. 1 085
-  tests, `fmt` + `clippy -D warnings` clean, CI green on every push.
+- **Status:** 0.4.1, alpha, **public**. M1–M22 are done: the core loop, the CLI, the full-screen
+  TUI, the loopback dashboard, sessions in SQLite with search, streaming, cancellation,
+  approvals (in and out of process), plugins (command and MCP), profiles, skills, scripts,
+  `execute_code`, deferred tools, compaction, provider routes and fallback, structured output,
+  scheduled prompts and upgrades on both channels (a checkout, or a release tarball). **1 102
+  tests**, `fmt` + `clippy -D warnings` clean, CI green on every push. **No open issue:** M8 was
+  the last one and closed with 0.4.1.
 - **Repo:** https://github.com/mmhorda/eclipse (Apache-2.0), **public since 2026-11-28**, with
-  `v0.1.0` and `v0.2.0` tagged and released (binaries for x86_64 Linux, both a static-ish glibc 2.34 floor and
-  the packaging guard that keeps it there). The repository is the only remote copy, so a push is
-  the backup. The update notice now works, because the URL answers without a token.
+  `v0.1.0`, `v0.2.0`, `v0.3.0`, `v0.3.1`, `v0.4.0` and `v0.4.1` tagged and released as x86_64
+  Linux tarballs with `SHA256SUMS`. The repository is the only remote copy, so a push is the
+  backup. The update notice works because the URL answers without a token.
+- **Since 0.3.0:** the dashboard takes a CSRF token for writes and no longer locks out a
+  browser reporting `Origin: null` (0.3.1); `shell` runs commands in a namespace through
+  bubblewrap — `process` by default, `fs` for a read-only machine (0.4.0–0.4.1). **Next:**
+  M23 sessions, M24 settings and `eclipse doctor`, M25 the gateway, then the auxiliaries.
 - **Read next:** [docs/USER.md](USER.md) for how it behaves today,
   [docs/TECHNICAL.md](TECHNICAL.md) for how it is built, [docs/RIG-STUDY.md](RIG-STUDY.md)
   for the gap analysis against rig.rs that M9–M15 come from.
@@ -22,13 +29,13 @@ milestone below carries the design decisions already made so they are not re-lit
 
 Four things live here, and each has its own kind of section:
 
-- **What is done and what is next** — the two tables under *Order of work*, then *Now*, which
-  names the next milestone in one paragraph and points at its blockers.
+- **What is done and what is next** — the tables under *Order of work* (shipped, loop maturity,
+  and what is still to build), then *Now*, which names the three that are next.
 - **The design of a milestone, and its "done when"** — its own `## M<n>` section.
 - **What a landed milestone did *not* deliver** — the matching `## M<n> state` section (M4, M5,
   M12 slices 1–3, M18, M9b, M19). Read it before re-opening anything.
-- **Requests with no design yet, and known defects** — *Later*, *Hardening leftovers* (M8), and
-  *Decisions already made* for the things settled once so they are not argued again.
+- **Requests with no design yet, and known defects** — *Later*, and *Decisions already made* for
+  the things settled once so they are not argued again. M8 is closed (decisions 15–18).
 
 Commit messages and `CHANGELOG.md` say what changed and when; this file says why.
 
@@ -36,14 +43,17 @@ Commit messages and `CHANGELOG.md` say what changed and when; this file says why
 
 `Order of work` · `Now` · M1 · M2 · M17 · M18 · M3 · M3b · M4 (+ state) · M5 (+ state) · M5.4 ·
 M5.5 · M6 · M16 · M7 · M8 · M9 (+ M9b state) · M10 · M11 · M12 (+ 3 state slices) · M13 · M14 ·
-M22 · M15 · M19 (+ state) · M20 · M21 · Later · Decisions · If this session is dead
+M22 · M15 · M19 (+ state) · M20 · M21 · M23 · M24 · M25 · Later · Decisions · If this session is dead
 
 ## Order of work
 
-**Shipped recently** (so nobody re-opens it): the startup panel and per-request readout
-(`7011ca5`), the full-screen TUI (`a8eae92`), sessions in SQLite with search (`bf8691a`),
-M1 in full — `.env`, `${VAR}`, precedence, redaction, `[cli]`, `[web]` — and M9's hook
-surface (`975318d`). Details in `CHANGELOG.md`.
+**Shipped recently** (so nobody re-opens it): 0.3.0 (the release channel, `upgrade` for both
+channels), 0.3.1 (the dashboard request guard — a CSRF token for writes, and a browser reporting
+`Origin: null` no longer locked out of its own dashboard), 0.4.0 (shell isolation: `process` by
+default through bubblewrap, `fs` for a read-only machine) and 0.4.1 (isolation reported by
+`tools list`, and a default hide path that could never apply removed). Before those: the startup
+panel and per-request readout, the full-screen TUI, sessions in SQLite with search, M1 in full,
+and M9's hook surface. Details in `CHANGELOG.md`.
 
 | # | Milestone | Why it is here | Size |
 |---|---|---|---|
@@ -52,7 +62,7 @@ surface (`975318d`). Details in `CHANGELOG.md`.
 | **M3** | Tools schema, one source of truth | **done** — `tools list`, `tools schema`, `[tools] disabled`; plugins, skills and docs all describe the one descriptor | M |
 | **M4** | Skills (`SKILL.md`) | **done** — the big capability multiplier, and the reason for M2's memory; the `script` tool followed in M5 | L |
 | **M5** | `scripts/` the agent writes | **done** — a workflow becomes a file: `script` tool, `eclipse scripts`, `write_file` into the directory, scripts on `shell`'s `PATH` | S |
-| **M6** | `install.sh`, versions, releases | **done** — one directory, one install script, a version that `--version` and the tag agree on, `v0.1.0` and `v0.2.0` published with binaries, repo public | S |
+| **M6** | `install.sh`, versions, releases | **done** — one directory, one install script, a version that `--version` and the tag agree on, every tag from `v0.1.0` to `v0.4.1` published with binaries, repo public | S |
 | **M16** | First run: `eclipse setup` | **done** — the door: no install should need a hand-edited TOML to start | M |
 | **M3b** | Approvals and model selection | **done** — the two things felt within an hour of installing: a y/N prompt for everything, and one model with no way to see what the server serves | S |
 | ~~M17~~ | ~~Resume and switch sessions~~ | **done** — `-c`, `/resume`, `/new`, `--last`; workspace scoping deliberately left out | S |
@@ -80,23 +90,40 @@ product around it). Order matters: M9 is the extension point every later milesto
 
 Recommended order is the table order. **Every milestone in both tables is closed**, M22 included:
 M7 (the MCP plugin kind) and M8 (the hardening list) were the last two product-side ones, and M8's
-work items — `config check`, the `ETXTBSY` retry, cancellation reach — are done, leaving only its
-stance entries. The follow-up tail is now closed too: **M5.4's leftovers** (the `/resume` filter and
-the dashboard's session search), **M15's `cron --schema`** (a job field, an `add` flag and a
-`cronjob_manage` argument, enforced by the same check) and **M7's `--no-mcp` and `[plugins]
-mcp_timeout_secs`**. What is left is the two *Later* requests below, neither of which has a
-design. **M5.5** (the dashboard's numbers) is closed — `## M5.5 state`.
+work items — `config check`, the `ETXTBSY` retry, cancellation reach — are done, and its four
+stance entries are decisions 15–18 below; 0.4.0 added the shell isolation it called the biggest
+gap, so nothing in M8 is open. The follow-up tail closed with it: **M5.4's leftovers**, **M15's
+`cron --schema`**, **M7's `--no-mcp` and `[plugins] mcp_timeout_secs`**, and **M5.5**.
+
+**The next three are new, and none of them is started.** M23, M24 and M25 below — sessions you
+can manage from the web, settings you can change without editing TOML, and the gateway that keeps
+the whole thing running. The *Later* list keeps the auxiliaries (search, sight, hands) and the
+session-recall and self-knowledge requests; none of those has a design yet.
+
+**Still to build** — the whole of it, in the order above:
+
+| # | Milestone | Why it is there | Size |
+|---|---|---|---|
+| **M23** | Sessions you can manage: delete, rename, pin, copy the id in the web | the CLI can tidy sessions; the dashboard — where they are actually read — cannot | S–M |
+| **M24** | Settings in the TUI and the web, and `eclipse doctor` | every setting is still a file edit, and a typo is found by a command nobody runs | L |
+| **M25** | The gateway: one process, one unit, the API and the web on one pid | cron, the dashboard and the upgrade check are three things a person must remember to start | L |
+| — | The auxiliaries — search, sight, hands — behind a setup wizard | after installing, three senses are missing; each is a client for something already running locally | L |
 
 M1 → M2 → M4 is the spine: config decides where the files live, M2 defines what goes into
 the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved.
 
-## Now — every milestone through M22 has landed
+## Now — M23, M24 and M25, in that order
+
+**State:** every milestone through M22 is done and released (0.4.1). The three below are the
+plan, agreed with Max on 2026-11-29, in the order he set: the two small user-facing ones first,
+the gateway after — it is the one that wants the other two already there, since a service that
+stays up is only worth having once there is something to configure and clean up.
 
 **State:** every milestone the tables below name is **done** — M1, M2, M3, M3b, M4, M5, M5.4, M5.5,
 M5.6, M6, M7, M8, M9, M9b, M10, M11, M12, M13, M14, M15, M16, M17, M18, M19, M20, M21, M22. `.env`, precedence
 and redaction, `[cli]`, `[web]`, the hook surface, the context files, skills, MCP, durable
 approvals, structured output and compaction are all in, and every one of them drives something
-real; 1 071 tests, `fmt` + `clippy -D warnings` clean, CI green on every push. M1's `[user]` section
+real; 1 102 tests, `fmt` + `clippy -D warnings` clean, CI green on every push. M1's `[user]` section
 landed with M2, which is what it was waiting for.
 
 **What "done" does not mean.** It means the milestone's own acceptance criteria are met and pinned
@@ -121,12 +148,17 @@ Next, in this order:
    checkable with `eclipse compact verify|compare`.
 4. ~~**M13 — durable runs and out-of-process approvals**~~ — **done** (`## M13 state`), and
    **M15 — structured output** with it (`## M15 state`). Nothing in the loop-maturity table is
-   open. ~~**M7** (MCP plugin kind)~~ and ~~**M8** (hardening leftovers)~~ are **done** as well —
-   the last two product-side milestones, both landing after this list was written; their state
-   sections record what they did not do. The **M5.4 leftovers** are closed too — dashboard search
-   (`d6bbfd6`) and the model picker (`## M5.6`) — as is `cron` gaining `--schema` (`815b8bd`).
-   There is no named follow-up left: what remains is the `## Later — asked for, not scheduled`
-   list, and both of its items need a design pass before they are work.
+   open. ~~**M7** (MCP plugin kind)~~ and ~~**M8** (hardening leftovers)~~ are **done** as well;
+   the **M5.4 leftovers** are closed too, as is `cron --schema`.
+5. **M23 — sessions you can manage.** Delete and rename already exist in the CLI; the web has
+   neither, and nothing pins anything. Small, and it removes a reason to open a terminal.
+6. **M24 — settings in both surfaces, and `eclipse doctor`.** `config` can write a starter file,
+   show the result and check it; it cannot change one key. A settings pane in the TUI, a page in
+   the web, one `config set` behind both, and a doctor that finds and fixes what is broken —
+   including disabling a plugin, skill or profile that will not load instead of failing the run.
+7. **M25 — the gateway.** One process, one systemd user unit, the API and the web on the same
+   pid, the upgrade check on a schedule. Cron keeps its own timer so a wedged tick cannot take
+   the dashboard with it.
 
 **State of the tree (2026-11-29, last session before the next).** M13 and M15 are closed: an
 approval survives the process that asked (`run --approvals-out` exits 3, `eclipse approve` answers
@@ -1089,12 +1121,13 @@ before it spawns anything, and a test asserts the process really is not started 
 file a canary server would have touched). Still open: a startup line saying which servers started
 and how long they took — the first `npx` call can take seconds the readout does not explain.
 
-## M8 — Hardening leftovers
+## M8 — Hardening leftovers — CLOSED in 0.4.1
 
-**Where this stands:** the three items that were *work* are done — `config check` (below), the
-`ETXTBSY` retry, and cancellation reach. What is left is **stance**: decisions to stay CLI-only, to
-run plugins as trusted local processes, to keep the dashboard on loopback with one token. They are
-listed so the choice is visible, not because they are queued.
+**Where this stands:** closed. The three work items were done earlier (`config check`, the
+`ETXTBSY` retry, cancellation reach); the four *stance* entries are decisions 15–18 below; and the
+one thing this section called the biggest remaining gap — **no shell isolation** — landed in 0.4.0
+and was corrected in 0.4.1. Nothing here is open, and `docs/USER.md` says what a person sees. The
+history below is kept because the reasoning is why the shape is what it is.
 
 **Cancellation reach — what was actually fixed.** The run's *state* was always right; the work was
 not. Now: the model request is dropped and the socket closed (`cancel_reach.rs` watches a server see
@@ -2325,39 +2358,100 @@ Behaviour in `docs/USER.md` → "The REPL" and the interface's *Commands*; desig
 - **In the REPL, Tab with nothing to complete rings the bell** (`rustyline`'s behaviour once a
   completer is installed); before, it was silent. Text is not touched either way.
 
-## M23 — The gateway: one thing that stays up
+## M23 — Sessions you can manage
 
-**Where this stands:** the pieces exist and none of them are supervised as one thing. `eclipse
-cron install-timer` writes a systemd **user** unit and timer that invoke `cron run` every minute,
-with a tick lock so a slow tick cannot overlap the next; `eclipse-web` is a separate binary that
-serves the dashboard and does nothing else; `upgrade` (and `upgrade --check`) can pull a git
-checkout or a release tarball and report what is behind. So scheduling, serving and updating are
-all present — they are just three things a person has to remember to start, and there is no
-process whose job is to keep them honest.
+**Where this stands:** half of it exists. The CLI has `sessions list`, `show`, `search`, `delete`,
+`rename`, `prune` and `export`. The dashboard has `GET /api/sessions`, `/api/sessions/:id` and
+`/api/search` and nothing else — so the one place a person actually reads sessions is the one place
+they cannot tidy them. **Pinning exists nowhere.**
 
-**What a gateway is here.** One long-lived process that owns the surfaces instead of leaving them
-to a person:
+What it needs:
 
-- runs the dashboard as a service, and restarts it if it dies — today `eclipse-web` is started by
-  hand and forgotten;
-- ticks cron on a timer it owns (or defers to the systemd timer, but says which, and fails loudly
-  if neither is running), reporting a job that failed instead of leaving it in a log nobody read;
-- checks for upgrades on a schedule and reports the commit or tag it found — never silently
-  installing, since a version change is a decision;
-- holds the health of the whole thing in one place: is the model reachable, is the dashboard up,
-  is the last tick recent, did a job fail;
-- grows channel adapters later (Telegram first, then WhatsApp), each a front-end into the same
-  runtime the CLI and the dashboard already use — an adapter is a way in, not a second brain.
+- **`pinned` as a field on the session**, not a title prefix and not a separate file. Pinned
+  sessions sort first in `sessions list`, in the `/resume` picker and in the dashboard, and survive
+  `prune` (a prune says how many it kept out of reach because they were pinned).
+- **The four actions in the web**: rename, pin/unpin, delete, copy id. Each is a `POST` on the
+  existing guard — the same `X-Eclipse-CSRF` header `/api/model` already sends — and each calls the
+  same store function the CLI calls, so a rename in the browser is a rename in the terminal and
+  there is no second write path to drift.
+- **Delete is the whole session**: transcript, title and memory, exactly what `sessions delete`
+  does today. No trash can: a soft delete means every query needs to remember to exclude it.
+- **Not in scope:** editing a transcript, merging sessions, folders or tags. Pin is the whole
+  ordering story.
 
-**Max, 2026-11-29:** "gateway that will run eclipse, check for upgrades, connect later on telegram,
-whatsapp, run web as a service, monitor crons and etc, etc. similar as hermes gateway does it."
+**Done when:** a session renamed in the dashboard shows its new title in `sessions list` and in
+`/resume`; a pinned one is first in all three surfaces and untouched by a `prune` that would
+otherwise take it; delete removes all three records; and every one of those writes is refused
+without the CSRF token, pinned by a test. Size **S–M**.
 
-**What has to be decided before code** (each changes the shape): whether the gateway is one
-process or a systemd user-unit set (a single process is simpler to reason about and harder to
-restart piecemeal); whether a channel adapter runs in-process or as a plugin speaking the existing
-plugin protocol (M7 already gives a process boundary, and a chat adapter is exactly a long-running
-plugin); and what the gateway does when the model endpoint is down — queue, drop, or retry with a
-backoff it can report. Not scheduled.
+## M24 — Settings in both surfaces, and `eclipse doctor`
+
+**Where this stands:** `eclipse config` can `init` a starter file, print its `path`, `show` the
+effective result (API key redacted) and `check` the keys nothing reads. It cannot **change one
+key**. Every setting is a file edit, which is why the answer to "how do I change X" is a document
+rather than a keystroke — and why a typo is found by a command nobody runs.
+
+What it needs:
+
+- **One `config set key = value` (and `--unset`)**, validated by the *same* schema `config check`
+  already derives by serialising the loaded config back to TOML — the setter and the checker cannot
+  disagree, because there is still only one list of key names. An unknown key is refused by name and
+  points at the table that does read it, which is what `check` already prints for `api_key` under
+  `[web]`.
+- **A settings pane in the TUI** over the keys this build knows: current value, whether it is the
+  default, and whether changing it needs a restart. A setting that only takes effect on restart says
+  so at the moment it is saved instead of leaving someone to wonder.
+- **A settings page in the web**, the same table over the same API. Secrets are never rendered —
+  `set` or `unset`, never the value — and the page is behind the same token and CSRF guard.
+- **`eclipse doctor`**: reach for each thing that can be wrong, and one line per finding with the
+  command that fixes it. The model endpoint answers? `bwrap` present when the isolate mode needs it?
+  the scripts directory writable? every plugin, skill and profile manifest loadable? the session
+  database sound? `--fix` applies the safe repairs (create a missing directory, restore a permission,
+  rewrite a malformed state file from its backup, clear a stale lock).
+- **A broken thing gets disabled, not re-reported.** A plugin, skill or profile that fails to load is
+  turned off in the config with the reason recorded, so the next run starts clean and says what it
+  skipped; `doctor --enable <name>` puts it back. That is Max's rule — "broke one, it can
+  automatically disable" — and it is the difference between a service that limps and one that works.
+
+**Done when:** every key in the sample config can be read and written from the TUI and the web, and
+  a value the loader would reject cannot be saved; a deliberately broken plugin is found by
+  `doctor`, disabled by `doctor --fix`, and the following run starts without it and names it; and
+  `doctor` on a healthy install prints one line and exits 0. Size **L**.
+
+## M25 — The gateway: one process that stays up
+
+**Decided (19 below): one process, one systemd user unit, `eclipse-gateway.service`, and the same pid
+serves the OpenAI-compatible API and the web UI — the shape Hermes proved, verified on this machine:
+one `hermes` pid holding both `:8642` and `:9121`.**
+
+**Where this stands:** the pieces exist and none of them is supervised as one thing. `eclipse cron
+install-timer` writes a systemd **user** unit and timer that invoke `cron run` every minute, with a
+tick lock so a slow tick cannot overlap the next; `eclipse-web` is a separate binary that serves the
+dashboard and does nothing else; `upgrade` (and `upgrade --check`) can pull a git checkout or a
+release tarball and report what is behind. Scheduling, serving and updating all work — they are
+three things a person has to remember to start, and no process owns them.
+
+What it needs:
+
+- **One binary that stays up** and serves both surfaces from one pid: the existing dashboard router
+  plus an OpenAI-compatible endpoint, so an external client (Open WebUI, a script, another agent)
+  talks to the same runtime the CLI does instead of to a second copy of it.
+- **`eclipse gateway install`** writes `eclipse-gateway.service` (a **user** unit, `Restart=always`,
+  and the exit status that means "do not restart me" so a deliberate stop stays stopped), enables
+  it and prints how to read its log. The cron timer keeps its own unit: a wedged tick must not take
+  the dashboard with it.
+- **The upgrade check on a schedule**, reporting the commit or tag it found and never installing
+  silently — a version change is a decision, and the gateway is not the place to make it.
+- **Health in one place**: model reachable, dashboard up, last tick recent, jobs that failed since
+  the last check. That is what `doctor` (M24) reads when it runs, and what the dashboard shows as one
+  line.
+- **Channels later, as plugins.** Telegram first, WhatsApp after; each is a long-running plugin
+  speaking the M7 process protocol into the same runtime — a way in, not a second brain.
+
+**Done when:** `eclipse gateway install` leaves a service that survives a reboot and a crash;
+`systemctl --user status eclipse-gateway` shows one pid serving the dashboard and the API; a stopped
+model endpoint is reported by health and by `doctor` rather than by a timeout in the middle of a
+conversation; and a scheduled upgrade check logs what it found without changing anything. Size **L**.
 
 ## Later — asked for, not scheduled
 
@@ -2436,25 +2530,6 @@ is a request rather than a plan: kept so it is not lost in a chat log.
     process or an OS sandbox is what makes it impossible. Never describe a hook as a sandbox.
 11. **Loop behaviour is data, not an edit.** After M9, a new policy is a hook or a config key.
     A change to `runtime.rs` that hardcodes a rule is the thing this list exists to prevent.
-15. **`shell` isolation is bubblewrap: probed, never bundled, never silent.** `process` by
-    default — a private PID namespace, so nothing a command starts outlives the call, which is
-    the half of cancellation no client could reach. `fs` is opt-in: read-only `/`, workspace and
-    scripts writable, the hide list emptied, network optional. `off` is the old behaviour. A mode
-    that needs `bwrap` **refuses** when it is missing instead of degrading, because a security
-    promise that decays quietly is worse than one never made. Shipping a static bwrap is a
-    separate decision; a distro package that receives CVE fixes is the right first answer.
-    Max, 2026-11-29.
-16. **The dashboard stays loopback-only: one token, no TLS, no multi-user.** A LAN name or a
-    proxy in front would need all three, so it is refused by design and an SSH tunnel is the
-    way in from another machine. 0.3.1 hardened the request guard — writes carry a session
-    CSRF token and an `Origin: null` browser is no longer locked out of its own dashboard.
-    Max, 2026-11-29.
-17. **Providers are OpenAI-compatible only.** A native Anthropic or Gemini API is a
-    provider-trait extension, not a patch in the request body. M8 stance, kept.
-18. **Channels are the CLI and the web; plugins are command-only** — no WASM, no embedded
-    scripting, no signing registry. A chat adapter, when it arrives, is a long-running plugin
-    under M23, not a second runtime. M8 stance, kept.
-
 12. **One compaction: compute plus model, and nothing else.** Max, 2026-11-29 (supersedes the
     earlier "summary is opt-in" decision of the same day): there is exactly one way a trimmed
     middle is described. `provider.context_summarize` is **deleted** — key, code, schema field and
@@ -2492,31 +2567,37 @@ is a request rather than a plan: kept so it is not lost in a chat log.
       or splitting the log into a fixed per-category cap like Hermes' anchor index. Both are
       follow-ups with numbers now.
 
-      15. **`shell` isolation is bubblewrap: probed, never bundled, never silent.** `process` by
-      default — a private PID namespace, so nothing a command starts outlives the call, which is
-      the half of cancellation no client could reach. `fs` is opt-in: read-only `/`, workspace and
-      scripts writable, the hide list emptied, network optional. `off` is the old behaviour. A mode
-      that needs `bwrap` **refuses** when it is missing instead of degrading, because a security
-      promise that decays quietly is worse than one never made. Shipping a static bwrap is a
-      separate decision; a distro package that receives CVE fixes is the right first answer.
-      Max, 2026-11-29.
-      16. **The dashboard stays loopback-only: one token, no TLS, no multi-user.** A LAN name or a
-      proxy in front would need all three, so it is refused by design and an SSH tunnel is the
-      way in from another machine. 0.3.1 hardened the request guard — writes carry a session
-      CSRF token and an `Origin: null` browser is no longer locked out of its own dashboard.
-      Max, 2026-11-29.
-      17. **Providers are OpenAI-compatible only.** A native Anthropic or Gemini API is a
-      provider-trait extension, not a patch in the request body. M8 stance, kept.
-      18. **Channels are the CLI and the web; plugins are command-only** — no WASM, no embedded
-      scripting, no signing registry. A chat adapter, when it arrives, is a long-running plugin
-      under M23, not a second runtime. M8 stance, kept.
+15. **`shell` isolation is bubblewrap: probed, never bundled, never silent.** `process` by
+    default — a private PID namespace, so nothing a command starts outlives the call, which is
+    the half of cancellation no client could reach. `fs` is opt-in: read-only `/`, the workspace
+    and scripts directory writable, the hide list emptied, network optional. `off` is what came
+    before. What happens without the package is decided per mode: `fs` **refuses**, because it
+    promised a read-only machine and running anyway is the one outcome it exists to prevent;
+    `process` runs the command plainly and appends a sentence to the result, because a default
+    that broke every command on a fresh machine would be an outage wearing safety's clothes.
+    Shipping a static bwrap is a separate decision; a distro package that receives CVE fixes is
+    the right first answer. Max, 2026-11-29.
+16. **The dashboard stays loopback-only: one token, no TLS, no multi-user.** A LAN name or a
+    proxy in front would need all three, so it is refused by design and an SSH tunnel is the way
+    in from another machine. 0.3.1 hardened the request guard — writes carry a session CSRF token
+    and a browser reporting `Origin: null` is no longer locked out of its own dashboard.
+    Max, 2026-11-29.
+17. **Providers are OpenAI-compatible only.** A native Anthropic or Gemini API is a
+    provider-trait extension, not a patch in the request body. M8 stance, kept.
+18. **Channels are the CLI and the web; plugins are command-only** — no WASM, no embedded
+    scripting, no signing registry. A chat adapter, when it arrives, is a long-running plugin
+    under M25, not a second runtime. M8 stance, kept.
+19. **The gateway is one process in one systemd user unit** (`eclipse-gateway.service`), and the
+    same pid serves the OpenAI-compatible API and the web UI — the shape Hermes proved. Cron keeps
+    its own timer rather than moving inside, so a wedged tick cannot take the dashboard with it.
+    Max, 2026-11-29.
 
-      ## If this session is dead
+## If this session is dead
 
 ```sh
 cd ~/src/eclipse
 git pull                              # repo: github.com/mmhorda/eclipse
-CARGO_NET_OFFLINE=1 ./verify.sh      # 992 tests, fmt + clippy, must be green
+CARGO_NET_OFFLINE=1 ./verify.sh      # 1 102 tests, fmt + clippy, must be green
 ./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why
 ```
 
