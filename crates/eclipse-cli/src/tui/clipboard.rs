@@ -228,6 +228,28 @@ pub(crate) fn tests_fixture(tag: &str) -> std::path::PathBuf {
     dir
 }
 
+/// Retry a clipboard call while the kernel says the script is busy.
+///
+/// `ETXTBSY` is a *test-process* artefact, not a product bug: `Command::spawn` in any thread forks,
+/// and a fork duplicates every descriptor the process holds open for writing — including one a
+/// sibling test opened a moment ago on its stand-in script. Until that child is gone, the kernel
+/// refuses to execute the inode. Writing beside the name and renaming does not help: it is the same
+/// inode behind a different name. So the fixture tests wait it out, and nothing in the program does.
+#[cfg(test)]
+pub(crate) fn retrying<T>(mut step: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    let mut last = String::new();
+    for _ in 0..100 {
+        match step() {
+            Err(why) if why.contains("Text file busy") => {
+                last = why;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            other => return other,
+        }
+    }
+    Err(last)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -290,7 +312,10 @@ mod tests {
         tools(&dir, "wl-copy", "cat > /dev/null");
         tools(&dir, "xclip", "exit 1");
         let found = dir.as_os_str();
-        assert_eq!(write("x", found).unwrap(), Method::Tool("wl-clipboard"));
+        assert_eq!(
+            retrying(|| write("x", found)).unwrap(),
+            Method::Tool("wl-clipboard")
+        );
     }
 
     #[test]
@@ -301,23 +326,28 @@ mod tests {
         tools(&dir, "wl-copy", "cat > /dev/null; exit 3");
         tools(&dir, "xsel", "cat > /dev/null");
         let found = dir.as_os_str();
-        assert_eq!(write("x", found).unwrap(), Method::Tool("xsel"));
+        assert_eq!(
+            retrying(|| write("x", found)).unwrap(),
+            Method::Tool("xsel")
+        );
     }
 
     #[test]
     fn no_tool_at_all_is_an_error_the_caller_can_fall_back_from() {
         let dir = fixture("nothing");
         let found = dir.as_os_str();
-        let why = write("x", found).unwrap_err();
+        let why = retrying(|| write("x", found)).unwrap_err();
         assert!(why.contains("no clipboard tool"), "{why}");
-        assert!(read(found).unwrap_err().contains("no clipboard tool"));
+        assert!(retrying(|| read(found))
+            .unwrap_err()
+            .contains("no clipboard tool"));
     }
 
     #[test]
     fn a_read_strips_the_newline_the_tool_adds_and_keeps_the_rest() {
         let dir = fixture("read");
         tools(&dir, "wl-paste", "printf 'two\\nlines\\n'");
-        assert_eq!(read(dir.as_os_str()).unwrap(), "two\nlines");
+        assert_eq!(retrying(|| read(dir.as_os_str())).unwrap(), "two\nlines");
     }
 
     /// An empty clipboard is a real answer: pasting nothing is what should happen. Its own
@@ -326,7 +356,7 @@ mod tests {
     fn an_empty_clipboard_is_an_empty_string_not_an_error() {
         let dir = fixture("read-empty");
         tools(&dir, "wl-paste", "printf ''");
-        assert_eq!(read(dir.as_os_str()).unwrap(), "");
+        assert_eq!(retrying(|| read(dir.as_os_str())).unwrap(), "");
     }
 
     /// The sequence is the protocol: an introducer, the selection, base64, and a terminator the
