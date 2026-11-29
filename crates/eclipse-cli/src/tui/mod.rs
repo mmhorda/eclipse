@@ -26,6 +26,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::crossterm::execute;
 use ratatui::widgets::Widget as _;
+use std::io::Write as _;
 use std::sync::mpsc::{RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::Duration;
@@ -115,6 +116,15 @@ pub const LIVE_HEIGHT: u16 = 10;
 
 impl Terminal {
     fn enter() -> anyhow::Result<(Self, ratatui::DefaultTerminal)> {
+        // A clean slate before the first line: `2J` clears the screen, `H` puts the cursor at the
+        // top of it, and `3J` clears the scrollback the shell left behind. Without the third one the
+        // banner starts under whatever the last command printed, and the two read as one document.
+        // It is also the anchor the inline viewport wants: after a clear-home the cursor is at a
+        // known row, so nothing has to be guessed from what was already on screen.
+        let mut out = std::io::stdout();
+        let _ = write!(out, "\x1b[2J\x1b[H\x1b[3J");
+        let _ = out.flush();
+
         // No alternate screen, and no mouse reporting, which is what makes the wheel, the text
         // selection, the right-click menu and the clipboard the terminal's own — the same bargain
         // Hermes makes, and the one a reader already knows how to use. The transcript lives in the
@@ -126,7 +136,6 @@ impl Terminal {
         // Bracketed paste, because without it every newline inside a paste arrives as `Enter`,
         // and this interface reads `Enter` as "submit". A 2 kB paste became a dozen attempts to
         // start a run, each one refused with "a run is in flight".
-        let mut out = std::io::stdout();
         let _ = execute!(out, EnableBracketedPaste);
         Ok((Self, terminal))
     }

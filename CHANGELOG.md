@@ -15,6 +15,11 @@ had to invent, the scrollback can be selected and copied like any other output, 
 no view of its own to scroll: `⇧↑`/`⇧↓`, `PageUp`/`PageDown`, `⌃Home`/`⌃End` and the `scroll` field
 behind them are gone, and `↑`/`↓` walk the prompt history again.
 
+The screen is cleared on entry — `ESC[2J`, home, `ESC[3J`, scrollback included — the way Hermes does
+it: without the third sequence the banner starts under whatever the last command printed and the two
+read as one document. It is also the anchor the inline viewport needs, since after a clear-home the
+cursor is at a row the program knows.
+
 Printing and drawing cannot both be true of one cell, so the transcript is append-only:
 `stable_line_count` marks where the finished lines end, the last block is held back until it stops
 changing, and a watermark in `App` stops anything being printed twice.
