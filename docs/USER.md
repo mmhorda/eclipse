@@ -1784,7 +1784,8 @@ shell_allowlist = ["date", "ls", "git", "cat"]
 shell syntax, so anything else is refused rather than asked.
 
 **The opening pane.** `eclipse` opens on a pane that says what the agent is before it says
-anything else: the name and version on one line, then the model, the endpoint it will talk
+anything else: the name, drawn in block letters when the terminal is at least 47 columns wide and
+spelled out on one line when it is not, then the version, the model, the endpoint it will talk
 to, the workspace it may touch, every tool the model is actually offered, grouped by where each
 one came from (`builtin`, `plugin:<name>`), and the skills that loaded, grouped by where they were
 found (`shared`, `profile:<name>`, `workspace`, `plugin:<name>`). The skills are counted apart
