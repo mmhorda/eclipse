@@ -153,6 +153,30 @@ fn line_prompt(style: &Style, tool: &str, summary: &str) -> Choice {
     }
 }
 
+/// A streak of unreadable terminal events, and the point at which the menu gives up.
+///
+/// One failure is noise; a run of them is a terminal that is gone, and the caller's line prompt (or
+/// a refusal) is the only honest answer left. Kept separate from the loop so the rule can be tested
+/// without a PTY that breaks in the middle of a prompt.
+#[derive(Debug, Default)]
+struct Unreadable(u8);
+
+impl Unreadable {
+    /// How many failures in a row before the menu stops and lets the caller fall back.
+    const GIVE_UP: u8 = 3;
+
+    /// Record a failure. `true` means stop trying.
+    fn failed(&mut self) -> bool {
+        self.0 = self.0.saturating_add(1);
+        self.0 >= Self::GIVE_UP
+    }
+
+    /// Record a key that arrived: the terminal is answering again.
+    fn readable(&mut self) {
+        self.0 = 0;
+    }
+}
+
 /// Draw the menu, read keys until one is confirmed. `None` means the terminal would not
 /// co-operate and the caller should fall back to the line prompt.
 fn menu(style: &Style, tool: &str, summary: &str) -> Option<Choice> {
@@ -178,6 +202,11 @@ fn menu(style: &Style, tool: &str, summary: &str) -> Option<Choice> {
     let summary = one_line(&summary, width.saturating_sub(4));
     let mut selected = Choice::default_index();
     let mut drawn = 0usize;
+    // A terminal that will not answer is not a terminal that said yes. `event::read` failing once is
+    // ordinary (a resize, a stray escape); failing for ever means the PTY is gone, and redrawing in
+    // raw mode on every iteration left the process spinning with the terminal unusable — in the one
+    // path that decides whether a dangerous call runs.
+    let mut unreadable = Unreadable::default();
 
     let choice = loop {
         let mut block = String::new();
@@ -207,8 +236,19 @@ fn menu(style: &Style, tool: &str, summary: &str) -> Option<Choice> {
         let _ = err.flush();
         drawn = count_lines(&block);
 
-        let Ok(Event::Key(key)) = event::read() else {
-            continue;
+        let key = match event::read() {
+            Ok(Event::Key(key)) => {
+                unreadable.readable();
+                key
+            }
+            // Not a key event (a resize, focus, paste): nothing to decide, ask again.
+            Ok(_) => continue,
+            Err(_) => {
+                if unreadable.failed() {
+                    return None;
+                }
+                continue;
+            }
         };
         if key.kind == KeyEventKind::Release {
             continue;
@@ -296,6 +336,24 @@ mod tests {
         // Anything unrecognised, including an empty line, is a refusal.
         for other in ["", "\n", "maybe", "yes please", "0"] {
             assert_eq!(Choice::from_line(other), Choice::Deny, "{other:?}");
+        }
+    }
+
+    /// A terminal that stops answering must not spin: the menu gives up after a short run of
+    /// failures and leaves it to the line prompt, and one good key means it was a hiccup.
+    #[test]
+    fn a_terminal_that_stops_answering_is_given_up_on_but_hiccups_are_not() {
+        let mut streak = Unreadable::default();
+        assert!(!streak.failed(), "one failure is not a verdict");
+        assert!(!streak.failed(), "nor two");
+        assert!(streak.failed(), "three in a row and the menu stops");
+
+        // A key in between resets the count: a resize during a prompt is not a broken terminal.
+        let mut streak = Unreadable::default();
+        for _ in 0..10 {
+            assert!(!streak.failed());
+            assert!(!streak.failed());
+            streak.readable();
         }
     }
 
