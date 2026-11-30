@@ -55,7 +55,13 @@ pub fn dashboard_config(
 
 /// The login token the dashboard and the API share: one secret, no second credential to keep.
 pub fn auth_token(cfg: &Config) -> Result<String> {
-    match cfg.web.auth_token.as_deref().map(str::trim) {
+    match cfg
+        .web
+        .auth_token
+        .as_deref()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+    {
         Some(t) if t.len() >= MIN_TOKEN_LEN => Ok(t.to_string()),
         Some(_) => bail!(
             "web.auth_token is too short (need at least {MIN_TOKEN_LEN} characters); \
