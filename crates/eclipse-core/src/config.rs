@@ -552,7 +552,12 @@ impl Default for ProviderConfig {
 impl fmt::Debug for ProviderConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ProviderConfig")
-            .field("base_url", &self.base_url)
+            // The same URL the redacted TOML scrubs: a `{cfg:?}` in a panic message must not be
+            // the one place a gateway password survives.
+            .field(
+                "base_url",
+                &redact_url(&self.base_url).unwrap_or_else(|| self.base_url.clone()),
+            )
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
             .field("api_key_env", &self.api_key_env)
             .field("model", &self.model)
@@ -1710,6 +1715,14 @@ fn redact(value: &mut toml::Value) {
                     *slot = toml::Value::String("<redacted>".into());
                     continue;
                 }
+                if is_url_key(key) {
+                    if let toml::Value::String(url) = slot {
+                        if let Some(clean) = redact_url(url) {
+                            *slot = toml::Value::String(clean);
+                            continue;
+                        }
+                    }
+                }
                 redact(slot);
             }
         }
@@ -1749,6 +1762,80 @@ pub(crate) fn is_secret_key(key: &str) -> bool {
         || k.contains("token")
         || k.contains("secret")
         || k.contains("password")
+}
+
+/// A key whose value is a URL the user wrote. Those are printed as they are — a base URL is how you
+/// check what you configured — but a URL can carry a secret of its own, so its userinfo and its
+/// secret-named query parameters are scrubbed first.
+fn is_url_key(key: &str) -> bool {
+    let k = key.to_ascii_lowercase();
+    k.ends_with("_url") || k == "remote" || k == "releases"
+}
+
+/// A URL with its secrets taken out, or `None` when there was nothing to take out.
+///
+/// Two shapes, both legitimate and both printed verbatim before this existed: a basic-auth gateway
+/// (`https://user:pw@gw.internal/v1`) and a token in the query
+/// (`https://mirror/releases?access_token=…`). The URL keeps its shape — scheme, host, path and the
+/// *names* of its parameters — because that is what makes the printout useful.
+fn redact_url(text: &str) -> Option<String> {
+    let (body, fragment) = match text.split_once('#') {
+        Some((b, f)) => (b, Some(f)),
+        None => (text, None),
+    };
+    let (before_query, query) = match body.split_once('?') {
+        Some((b, q)) => (b, Some(q)),
+        None => (body, None),
+    };
+    let mut changed = false;
+
+    // `scheme://user:pass@host/path`: everything between `//` and the last `@` of the authority is
+    // credentials. An `@` in the path is not one, which is why this stops at the first `/`.
+    let head = match before_query.find("://") {
+        Some(scheme_end) => {
+            let start = scheme_end + 3;
+            let rest = &before_query[start..];
+            let authority_end = rest.find('/').unwrap_or(rest.len());
+            match rest[..authority_end].rfind('@') {
+                Some(at) => {
+                    changed = true;
+                    format!("{}{}<redacted>{}", &before_query[..start], "", &rest[at..])
+                }
+                None => before_query.to_string(),
+            }
+        }
+        None => before_query.to_string(),
+    };
+
+    let query = query.map(|q| {
+        let pairs: Vec<String> = q
+            .split('&')
+            .map(|pair| {
+                let name = pair.split_once('=').map(|(n, _)| n).unwrap_or(pair);
+                if !name.is_empty() && is_secret_key(name) {
+                    changed = true;
+                    format!("{name}=<redacted>")
+                } else {
+                    pair.to_string()
+                }
+            })
+            .collect();
+        pairs.join("&")
+    });
+
+    if !changed {
+        return None;
+    }
+    let mut out = head;
+    if let Some(q) = query {
+        out.push('?');
+        out.push_str(&q);
+    }
+    if let Some(f) = fragment {
+        out.push('#');
+        out.push_str(f);
+    }
+    Some(out)
 }
 
 pub const STARTER_CONFIG: &str = r#"# eclipse configuration
@@ -2674,6 +2761,44 @@ mod tests {
         let t = c.to_toml_redacted().unwrap();
         assert!(!t.contains("hunter2"));
         assert_eq!(Config::from_toml_str(&t).unwrap().provider.model, "m");
+    }
+
+    /// A URL is printed as it is, because that is how you check what you configured — but a URL can
+    /// carry a secret, and both legitimate spellings were printed verbatim by `config show`.
+    #[test]
+    fn a_url_keeps_its_shape_and_loses_its_secrets() {
+        let mut c = Config::default();
+        c.provider.base_url = "https://user:hunter2@gw.internal/v1".into();
+        c.update.remote =
+            Some("https://mirror.internal/releases?access_token=abc123&page=2".into());
+        c.update.releases = Some("https://mirror.internal/api#frag".into());
+
+        let t = c.to_toml_redacted().unwrap();
+        assert!(
+            !t.contains("hunter2") && !t.contains("abc123"),
+            "the secrets are gone: {t}"
+        );
+        // The shape survives: scheme, host, path, and the *names* of the parameters.
+        assert!(
+            t.contains("https://<redacted>@gw.internal/v1"),
+            "the userinfo is replaced, not the URL: {t}"
+        );
+        assert!(
+            t.contains("access_token=<redacted>&page=2"),
+            "the secret parameter keeps its name and loses its value: {t}"
+        );
+        assert!(t.contains("https://mirror.internal/api#frag"), "{t}");
+
+        // And the same URL is not the one place a secret survives: `{cfg:?}` scrubs it too.
+        let debug = format!("{c:?}");
+        assert!(!debug.contains("hunter2"), "{debug}");
+
+        // A URL with nothing secret in it is left exactly as written.
+        let plain = Config::default();
+        assert!(plain
+            .to_toml_redacted()
+            .unwrap()
+            .contains(&plain.provider.base_url));
     }
 
     #[test]
