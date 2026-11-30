@@ -4825,3 +4825,82 @@ fn gateway_install_fails_when_the_unit_cannot_be_enabled() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("did not enable it"), "{err}");
 }
+
+/// `--profile` used to change nothing about where the write went: `config set` edited the base file
+/// every profile shares, while the profile's own overlay pinned the key — so the command printed the
+/// overlay's old value and the profile kept serving it.
+#[test]
+fn config_set_with_a_profile_writes_the_overlay_that_actually_wins() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(run(home.path(), &["config", "init"]).status.success());
+    let base = home.path().join(".eclipse/config.toml");
+    let before = std::fs::read_to_string(&base).unwrap();
+
+    // What the profile serves today: its overlay pins the model.
+    let overlay = home.path().join(".eclipse/profiles/work/config.toml");
+    std::fs::create_dir_all(overlay.parent().unwrap()).unwrap();
+    std::fs::write(&overlay, "[provider]\nmodel = \"old-model\"\n").unwrap();
+
+    let out = run(
+        home.path(),
+        &[
+            "--profile",
+            "work",
+            "config",
+            "set",
+            "provider.model",
+            "new-model",
+        ],
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        std::fs::read_to_string(&base).unwrap(),
+        before,
+        "the base file is shared by every profile and does not change"
+    );
+    let written = std::fs::read_to_string(&overlay).unwrap();
+    assert!(written.contains("model = \"new-model\""), "{written}");
+    // The echo is what the profile will serve next, not the value it shadowed.
+    let said = stdout(&out);
+    assert!(
+        said.contains("new-model") && said.contains(&overlay.display().to_string()),
+        "{said}"
+    );
+    let keys = stdout(&run(home.path(), &["--profile", "work", "config", "keys"]));
+    assert!(
+        keys.contains("provider.model = \"new-model\""),
+        "a fresh load under the profile agrees: {keys}"
+    );
+
+    // Unsetting goes to the same file, for the same reason.
+    let out = run(
+        home.path(),
+        &["--profile", "work", "config", "unset", "provider.model"],
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        std::fs::read_to_string(&overlay)
+            .unwrap()
+            .contains("# model = \"new-model\""),
+        "the overlay is where the line was commented out"
+    );
+
+    // A profile with no overlay yet gets one, rather than an error about the shared file.
+    let fresh = home.path().join(".eclipse/profiles/fresh/config.toml");
+    let out = run(
+        home.path(),
+        &["--profile", "fresh", "config", "set", "web.port", "9100"],
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        std::fs::read_to_string(&fresh)
+            .unwrap()
+            .contains("port = 9100"),
+        "the first set under a new profile creates its overlay"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&base).unwrap(),
+        before,
+        "and still leaves the shared file alone"
+    );
+}

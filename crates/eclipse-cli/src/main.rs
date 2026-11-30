@@ -1785,6 +1785,40 @@ fn config_target(cli: &Cli) -> Result<PathBuf> {
     }
 }
 
+/// The file `config set` and `config unset` write.
+///
+/// An explicit `--config` is that file and nothing else. `--profile` writes the profile's own overlay,
+/// because that is the file whose keys win for that profile: writing the shared base config while an
+/// overlay pinned the same key left the effective value untouched, so `config set provider.model …`
+/// printed the overlay's old value and the profile kept serving it. Which is also why the loader's
+/// answer is not what gets echoed — the value read back has to come from the file that was written.
+fn config_write_target(cli: &Cli) -> Result<PathBuf> {
+    if cli.config.is_some() {
+        return config_target(cli);
+    }
+    match cli.profile.as_deref() {
+        None | Some("default") => config_target(cli),
+        Some(name) => {
+            let dir = config::profile_dir(&process_env, name)
+                .with_context(|| format!("cannot find the directory for the profile `{name}`"))?;
+            // The first `config set` under a new profile creates the overlay; the writer opens the
+            // file, it does not build the directory for it.
+            std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+            Ok(dir.join("config.toml"))
+        }
+    }
+}
+
+/// The text of `path`, or empty for a file that is not there yet — an overlay is written into
+/// existence by the first `config set` that uses it.
+fn config_text_or_empty(path: &std::path::Path) -> Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
 /// `eclipse config check`: the keys in the files a load reads that nothing reads.
 ///
 /// Warning-first on purpose. A profile overlay may legitimately carry a key a given build does not
@@ -2373,8 +2407,8 @@ async fn real_main() -> Result<()> {
                 }
             }
             ConfigCmd::Set { key, value } => {
-                let path = config_target(&cli)?;
-                let text = read_config_text(&path)?;
+                let path = config_write_target(&cli)?;
+                let text = config_text_or_empty(&path)?;
                 // TOML first, string second: `config set provider.model qwen3.8-27b` has to do
                 // what it says, and `config set web.port 9000` has to be a number.
                 let typed = eclipse_core::config::parse_value(value);
@@ -2401,8 +2435,8 @@ async fn real_main() -> Result<()> {
                 }
             }
             ConfigCmd::Unset { key } => {
-                let path = config_target(&cli)?;
-                let text = read_config_text(&path)?;
+                let path = config_write_target(&cli)?;
+                let text = config_text_or_empty(&path)?;
                 let edited = eclipse_core::config::unset_in_text(&text, key)
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                 config::save_config_text(&path, &edited)?;
