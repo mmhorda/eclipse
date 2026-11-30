@@ -10,7 +10,7 @@
 //!
 //! History lives in `<state_dir>/history` (default `~/.eclipse/state/history`),
 //! owner-only (`0600`) because prompts can contain sensitive text. It keeps the most
-//! recent [`MAX_HISTORY`] entries and skips consecutive duplicates.
+//! recent `[cli] history_size` entries and skips consecutive duplicates.
 
 use crate::commands::{self, Completion, Front};
 use rustyline::completion::{Completer, Pair};
@@ -22,11 +22,6 @@ use rustyline::validate::Validator;
 use rustyline::{CompletionType, Config, Context, Editor, Helper};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
-
-/// How many entries the history keeps when `[cli] history_size` says nothing. Also what the
-/// tests use, so the cap has a single documented value.
-#[cfg_attr(not(test), allow(dead_code))]
-pub const MAX_HISTORY: usize = 1000;
 
 /// `<state>/history`. The state directory comes from the config, so a profile keeps its
 /// own REPL history beside its own sessions.
@@ -237,6 +232,12 @@ pub(crate) fn serial() -> std::sync::MutexGuard<'static, ()> {
 mod tests {
     use super::*;
 
+    /// The cap production gets when `[cli] history_size` is not set — the core config's default,
+    /// not a second copy of the number that can drift from it.
+    fn history_cap() -> usize {
+        eclipse_core::config::Config::default().cli.history_size
+    }
+
     #[test]
     fn history_path_is_under_the_given_state_dir() {
         assert_eq!(
@@ -251,7 +252,7 @@ mod tests {
         let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("state/eclipse/history");
-        let mut first = Editing::new(Some(path.clone()), MAX_HISTORY).unwrap();
+        let mut first = Editing::new(Some(path.clone()), history_cap()).unwrap();
         assert!(
             first.entries().is_empty(),
             "a missing file is an empty history"
@@ -263,7 +264,7 @@ mod tests {
         assert_eq!(first.entries(), ["hello", "/help", "two  words", "hello"]);
         assert!(path.exists());
 
-        let second = Editing::new(Some(path.clone()), MAX_HISTORY).unwrap();
+        let second = Editing::new(Some(path.clone()), history_cap()).unwrap();
         assert_eq!(second.entries(), first.entries());
 
         #[cfg(unix)]
@@ -293,13 +294,13 @@ mod tests {
         let _serial = serial();
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history");
-        let mut e = Editing::new(Some(path.clone()), MAX_HISTORY).unwrap();
-        for i in 0..MAX_HISTORY + 5 {
+        let mut e = Editing::new(Some(path.clone()), history_cap()).unwrap();
+        for i in 0..history_cap() + 5 {
             e.editor.add_history_entry(format!("line {i}")).unwrap();
         }
         e.remember("a\nb");
-        let reloaded = Editing::new(Some(path), MAX_HISTORY).unwrap().entries();
-        assert_eq!(reloaded.len(), MAX_HISTORY);
+        let reloaded = Editing::new(Some(path), history_cap()).unwrap().entries();
+        assert_eq!(reloaded.len(), history_cap());
         assert_eq!(reloaded.last().unwrap(), "a\nb");
         assert_eq!(reloaded[0], "line 6");
     }
@@ -310,7 +311,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("history");
         std::fs::write(&path, [0xff, 0xfe, 0x00, b'\n']).unwrap();
-        let e = Editing::new(Some(path), MAX_HISTORY).unwrap();
+        let e = Editing::new(Some(path), history_cap()).unwrap();
         assert!(e.entries().len() <= 1);
     }
 

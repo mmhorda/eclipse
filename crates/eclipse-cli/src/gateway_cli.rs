@@ -113,7 +113,6 @@ pub fn run(profile: Option<&str>, config: Option<&Path>) -> Result<()> {
 
 /// `eclipse gateway install`: write the unit and enable it.
 pub fn install(style: &Style, profile: Option<&str>, config: Option<&Path>) -> Result<()> {
-    let _ = std::env::current_exe();
     let gateway = web_bin()?;
     let dir = units_dir()?;
     std::fs::create_dir_all(&dir)?;
