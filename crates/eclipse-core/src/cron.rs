@@ -43,8 +43,9 @@ pub struct Job {
     pub enabled: bool,
     /// Run this route and no other. `None` follows the config's chain.
     pub route: Option<String>,
-    /// Start in this directory. `None` starts where the timer starts, which for a systemd unit
-    /// is `$HOME` — so a job that touches files should say.
+    /// This job's workspace: the file tools are confined to it, `shell` runs in it, and the
+    /// `AGENT.md` walk begins there. `None` keeps whatever `[tools] workspace_root` says. The
+    /// directory is checked at `add`; `~/` is expanded at both ends.
     pub workdir: Option<String>,
     /// Skills to load before the prompt runs.
     pub skills: Vec<String>,
