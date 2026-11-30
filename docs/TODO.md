@@ -2066,9 +2066,11 @@ judgement pass) and 22d (the verify/compare harness) after that.
 (absent = v1) and `handoff: Option<Handoff>` beside the model summary: `Handoff { text, version,
 covered_turns, covered_messages, generated_at_ms }`. The two halves have their own writers,
 `save_summary` and `save_handoff`, and each preserves the other; `save_memory` stays the raw
-whole-record setter. A handoff is reused only when `Handoff::covers(trimmed)` holds — same turn
-and message counts, same `compact::VERSION` — because a handoff for a larger range is a
-*re-render*, not a prefix: reusing it would describe messages that are still verbatim. Anything
+whole-record setter. A handoff is reused only when `Handoff::covers(trimmed, span)` holds — same turn
+and message counts, same `compact::VERSION`, same `covered_from`/`covered_to` message numbers —
+because a handoff for a larger range is a *re-render*, not a prefix: reusing it would describe
+messages that are still verbatim, and the counts alone cannot tell two windows of the same size
+apart. Anything
 else recompiles, and the fresh document replaces the stale one. A record whose `version` is newer
 than this build is refused (`usable_*` return `None`) and replaced on the next write rather than
 half-read. A v1 file loads as v1, keeps its summary, and becomes v2 the first time either half is

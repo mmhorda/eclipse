@@ -153,6 +153,16 @@ pub struct Handoff {
     pub covered_turns: usize,
     /// Middle messages this document stands in for.
     pub covered_messages: usize,
+    /// The `seq` of the first and last message the document stands in for, when the caller knew
+    /// them. The counts describe a *size*, not a window: [`crate::context::Trimmed`] is relative
+    /// to `head_end`, and `head_end` flips between `0` and `first_end` when the budget, the
+    /// model or `protect_last_n` changes while the tail shifts to compensate — so "1 turn, 2
+    /// messages" names several different windows, and a document reused for the wrong one
+    /// describes messages that are still verbatim in the same request.
+    #[serde(default)]
+    pub covered_from: Option<u64>,
+    #[serde(default)]
+    pub covered_to: Option<u64>,
     pub generated_at_ms: u64,
     /// The bounded judgement pass's answer, when one survived the validator and went into
     /// [`Handoff::text`]. Kept beside it so the readout and the harness can say what the model
@@ -175,10 +185,25 @@ impl Handoff {
     /// by this shape of compiler. A handoff for a *larger* range is not an extension of a
     /// smaller one — the sections are re-rendered, not appended — so a wider document would
     /// describe messages that are still present verbatim.
-    pub fn covers(&self, turns: usize, messages: usize) -> bool {
+    ///
+    /// The counts alone are not the range: the same pair of numbers names a different window
+    /// whenever `head_end` moves. `from`/`to` are the `seq` of the first and last covered
+    /// message, and a stored document that does not carry them is not reused — a recompile costs
+    /// milliseconds, and a wrong document costs the model's trust in its own history.
+    pub fn covers(
+        &self,
+        turns: usize,
+        messages: usize,
+        from: Option<u64>,
+        to: Option<u64>,
+    ) -> bool {
         self.version == crate::compact::VERSION
             && self.covered_turns == turns
             && self.covered_messages == messages
+            && match (self.covered_from, self.covered_to, from, to) {
+                (Some(a), Some(b), Some(c), Some(d)) => a == c && b == d,
+                _ => false,
+            }
     }
 }
 
@@ -949,6 +974,7 @@ impl SessionStore {
         &self,
         id: &str,
         covered: crate::context::Trimmed,
+        span: (Option<u64>, Option<u64>),
         text: &str,
         judgement: Option<Judgement>,
     ) -> Result<()> {
@@ -959,6 +985,8 @@ impl SessionStore {
             version: crate::compact::VERSION.to_string(),
             covered_turns: covered.turns,
             covered_messages: covered.messages,
+            covered_from: span.0,
+            covered_to: span.1,
             generated_at_ms: now_ms(),
             judgement,
         });
@@ -2232,12 +2260,18 @@ mod tests {
         assert!(out.starts_with("# a named session\n"), "{out}");
     }
 
+    /// No range endpoints. `Handoff::covers` refuses a document without them on purpose, and none
+    /// of these tests is about reuse — they are about what the file holds.
+    const NO_SPAN: (Option<u64>, Option<u64>) = (None, None);
+
     fn handoff(text: &str, turns: usize, messages: usize) -> Handoff {
         Handoff {
             text: text.into(),
             version: crate::compact::VERSION.into(),
             covered_turns: turns,
             covered_messages: messages,
+            covered_from: None,
+            covered_to: None,
             generated_at_ms: 1_700_000_000_000,
             judgement: None,
         }
@@ -2291,6 +2325,7 @@ mod tests {
                     turns: 2,
                     messages: 4,
                 },
+                NO_SPAN,
                 "## Log\n[#0]",
                 None,
             )
@@ -2330,6 +2365,7 @@ mod tests {
                     turns: 1,
                     messages: 2,
                 },
+                NO_SPAN,
                 "## Log\nA",
                 None,
             )
@@ -2348,6 +2384,7 @@ mod tests {
                     turns: 3,
                     messages: 6,
                 },
+                NO_SPAN,
                 "## Log\nB",
                 Some(Judgement {
                     text: "- because the first answer settled it".into(),
@@ -2383,6 +2420,34 @@ mod tests {
         );
     }
 
+    /// The counts describe a size, not a window. `Trimmed` is measured from `head_end`, so the
+    /// same pair of numbers can name a different drop once the budget moves — and a document
+    /// reused for the wrong one mentions messages that are still verbatim in the request.
+    #[test]
+    fn a_handoff_is_its_range_and_not_just_its_counts() {
+        let mut h = handoff("## Log\nsomeone decided something", 1, 2);
+        assert!(
+            !h.covers(1, 2, Some(2), Some(3)),
+            "a document with no endpoints cannot say which window it described"
+        );
+        h.covered_from = Some(0);
+        h.covered_to = Some(1);
+        assert!(h.covers(1, 2, Some(0), Some(1)));
+        assert!(
+            !h.covers(1, 2, Some(2), Some(3)),
+            "the same size and the same counts, a different window"
+        );
+        assert!(
+            !h.covers(1, 2, None, None),
+            "no endpoints on the caller's side either"
+        );
+        h.covered_to = Some(9);
+        assert!(
+            !h.covers(1, 2, Some(0), Some(1)),
+            "the end is part of the range"
+        );
+    }
+
     #[test]
     fn memory_round_trips_in_its_documented_shape_and_the_database_is_private() {
         let dir = tempfile::tempdir().unwrap();
@@ -2396,6 +2461,7 @@ mod tests {
                     turns: 2,
                     messages: 4,
                 },
+                NO_SPAN,
                 "## Log\nthey agreed on the plan",
                 None,
             )

@@ -175,6 +175,25 @@ impl RunOptions {
     }
 }
 
+/// The `seq` of the first and last message in `dropped`, when the history carries them.
+///
+/// A stored handoff is keyed by this range rather than by the counts beside it: the counts are
+/// relative to `head_end`, which moves when the budget moves, so the same pair of numbers can
+/// describe a different window. `None` means the transcript has no sequence numbers (a hand-built
+/// history in a test) — nothing is reused then, which is the cheap direction to be wrong in.
+fn span_of(history: &[Message], dropped: &std::ops::Range<usize>) -> (Option<u64>, Option<u64>) {
+    let first = history.get(dropped.start).and_then(|m| m.seq);
+    let last = dropped
+        .end
+        .checked_sub(1)
+        .and_then(|i| history.get(i))
+        .and_then(|m| m.seq);
+    match (first, last) {
+        (Some(a), Some(b)) => (Some(a), Some(b)),
+        _ => (None, None),
+    }
+}
+
 /// What a capped run is told as it runs out, if anything.
 ///
 /// Two turns left is the point where "finish, or hand over" is still possible. One turn left is the
@@ -1543,10 +1562,13 @@ Rules, and an answer that breaks them is thrown away whole:
         dropped: std::ops::Range<usize>,
         trimmed: crate::context::Trimmed,
     ) -> (String, JudgementStatus, MemoryStatus) {
+        // The window, by the store's own message numbers: the counts beside them say how big the
+        // drop was, not which drop it was.
+        let span = span_of(history, &dropped);
         let stored = session_id
             .and_then(|id| self.store.readable_memory(id))
             .and_then(|m| m.usable_handoff().cloned())
-            .filter(|h| h.covers(trimmed.turns, trimmed.messages));
+            .filter(|h| h.covers(trimmed.turns, trimmed.messages, span.0, span.1));
         if let Some(h) = stored {
             let status = match &h.judgement {
                 Some(j) => JudgementStatus::Used {
@@ -1614,7 +1636,7 @@ Rules, and an answer that breaks them is thrown away whole:
                 model: self.aux_name.clone().unwrap_or_else(|| "aux".to_string()),
                 generated_at_ms: crate::session::now_ms(),
             });
-            memory = match self.store.save_handoff(id, trimmed, &handoff, kept) {
+            memory = match self.store.save_handoff(id, trimmed, span, &handoff, kept) {
                 Ok(()) => MemoryStatus::Saved,
                 Err(e) => MemoryStatus::SaveFailed(e.to_string()),
             };
@@ -3670,6 +3692,10 @@ mod tests {
                 version: crate::compact::VERSION.into(),
                 covered_turns: 1,
                 covered_messages: 2,
+                // The window the first request of this run drops: the second turn of the seeded
+                // transcript, by the store's own numbering (the head keeps the first turn).
+                covered_from: Some(2),
+                covered_to: Some(3),
                 generated_at_ms: 7,
                 judgement: None,
             }),
@@ -3728,6 +3754,8 @@ mod tests {
                     version: crate::compact::VERSION.into(),
                     covered_turns: 1,
                     covered_messages: 2,
+                    covered_from: None,
+                    covered_to: None,
                     generated_at_ms: 1,
                     judgement: None,
                 }),
@@ -3739,6 +3767,8 @@ mod tests {
                     version: crate::compact::VERSION.into(),
                     covered_turns: 1,
                     covered_messages: 2,
+                    covered_from: None,
+                    covered_to: None,
                     generated_at_ms: 1,
                     judgement: None,
                 }),
