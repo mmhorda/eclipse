@@ -8,8 +8,12 @@
 //!
 //! Nothing is replaced until all three pass. The old binaries are kept beside the new ones as
 //! `<name>.old` (renaming one back is the rollback), the swap is a rename over a staged copy so
-//! there is no moment with no binary, and the marker is rewritten last: a failure at any point
-//! leaves an install that still runs what it ran before.
+//! there is no moment with no binary, and the marker is rewritten last.
+//!
+//! A swap is three renames over three binaries, so it is *not* atomic across them: a failure on the
+//! second leaves `eclipse` new and `eclipse-web` old. That is why the swap puts the binaries it has
+//! already replaced back before it returns — and why a rollback that itself fails names the binary
+//! still carrying the new one rather than pretending the install is whole.
 //!
 //! The network is asked from one short-lived runtime on its own thread. `eclipse upgrade` is a
 //! batch command that starts no other work, and this keeps [`run`] — and every test of it —
@@ -403,13 +407,17 @@ fn the_binary_says_its_version(runner: &dyn Runner, latest: &Release, dir: &Path
     Ok(())
 }
 
-/// Stage both binaries, then replace both: a copy that fails leaves the install untouched, and
-/// each replacement is a rename over the old file, so nothing ever runs without a binary.
+/// Stage every binary first, then replace them: a staging copy that fails leaves the install
+/// untouched, and each replacement is a rename over the old file, so nothing ever runs without a
+/// binary.
+///
+/// Replacing is the part that can stop half-way. `stage_and_swap` puts back what it already swapped
+/// before returning an error, so the only thing left to clean here is the staging copies.
 fn swap(bin_dir: &Path, from: &Path) -> Result<()> {
     let result = stage_and_swap(bin_dir, from);
     if result.is_err() {
-        // A half-done swap leaves a staging copy beside the binary it was going to replace.
-        // The target is untouched (that is the point of staging), so the copy is only junk.
+        // Staging copies are junk whatever happened: either they were never renamed over anything,
+        // or they were and the target holds the same bytes now. They are not the rollback.
         for name in BINARIES {
             let _ = std::fs::remove_file(bin_dir.join(format!(".{name}.new")));
         }
@@ -428,17 +436,60 @@ fn stage_and_swap(bin_dir: &Path, from: &Path) -> Result<()> {
             .with_context(|| format!("making {} executable", new.display()))?;
         staged.push((name, new));
     }
+    let mut replaced: Vec<&str> = Vec::new();
     for (name, new) in staged {
         let target = bin_dir.join(name);
         if target.is_file() {
             let old = bin_dir.join(format!("{name}.old"));
-            std::fs::copy(&target, &old)
-                .with_context(|| format!("keeping {} as {}", target.display(), old.display()))?;
+            if let Err(e) = std::fs::copy(&target, &old) {
+                return Err(roll_back(
+                    bin_dir,
+                    &replaced,
+                    anyhow!("keeping {} as {}: {e}", target.display(), old.display()),
+                ));
+            }
         }
-        std::fs::rename(&new, &target)
-            .with_context(|| format!("replacing {}", target.display()))?;
+        if let Err(e) = std::fs::rename(&new, &target) {
+            return Err(roll_back(
+                bin_dir,
+                &replaced,
+                anyhow!("replacing {}: {e}", target.display()),
+            ));
+        }
+        replaced.push(name);
     }
     Ok(())
+}
+
+/// Put the binaries this swap already replaced back, and report the original failure.
+///
+/// Without this a failure on the third binary left `eclipse` and `eclipse-web` new and
+/// `eclipse-gateway` old — a set that cannot be upgraded out of, because the marker still named the
+/// old version. A restore that fails is named: an install that is genuinely mixed must say which
+/// binary it is, not return a clean-looking error.
+fn roll_back(bin_dir: &Path, replaced: &[&str], cause: anyhow::Error) -> anyhow::Error {
+    let mut stuck = Vec::new();
+    for name in replaced.iter().rev() {
+        let old = bin_dir.join(format!("{name}.old"));
+        let target = bin_dir.join(name);
+        if !old.is_file() {
+            // No `.old` means there was nothing at the target before this swap; the new binary is
+            // the only copy, so there is nothing to put back.
+            continue;
+        }
+        if let Err(e) = std::fs::rename(&old, &target) {
+            stuck.push(format!("{name} ({e})"));
+        }
+    }
+    if stuck.is_empty() {
+        cause.context("the swap was undone; the install still runs what it ran before")
+    } else {
+        cause.context(format!(
+            "the swap could not be undone for {}: that binary is the new one and this install is \
+             mixed — reinstall from a tarball by hand",
+            stuck.join(", ")
+        ))
+    }
 }
 
 /// Rewrite the install record, atomically and last: an upgrade that crashed before this would
@@ -735,6 +786,60 @@ mod tests {
 
     fn refusal(r: Result<Verdict>) -> String {
         format!("{:#}", r.expect_err("expected a refusal"))
+    }
+
+    /// A swap is three renames, so it can stop after the first. `eclipse` new and `eclipse-web` old
+    /// is an install that cannot be upgraded out of — the marker still names the old version — so the
+    /// binaries already replaced are put back before the error is returned.
+    #[test]
+    fn a_swap_that_stops_half_way_puts_back_what_it_already_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        let from = dir.path().join("unpacked");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(&from).unwrap();
+        for (name, body) in [
+            ("eclipse", "old eclipse\n"),
+            ("eclipse-web", "old web\n"),
+            ("eclipse-gateway", "old gateway\n"),
+        ] {
+            std::fs::write(bin_dir.join(name), body).unwrap();
+            std::fs::write(from.join(name), body.replace("old", "new")).unwrap();
+        }
+        // Make the second replacement impossible: rename(2) over a non-empty directory fails, and by
+        // then `eclipse` has already been swapped.
+        std::fs::remove_file(bin_dir.join("eclipse-web")).unwrap();
+        std::fs::create_dir(bin_dir.join("eclipse-web")).unwrap();
+        std::fs::write(bin_dir.join("eclipse-web/keep"), "x").unwrap();
+
+        let err = swap(&bin_dir, &from).unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("eclipse-web"),
+            "the error names the binary: {msg}"
+        );
+        assert!(
+            msg.contains("undone"),
+            "and says the install was put back: {msg}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(bin_dir.join("eclipse")).unwrap(),
+            "old eclipse\n",
+            "the binary that was already swapped is the old one again"
+        );
+        assert_eq!(
+            std::fs::read_to_string(bin_dir.join("eclipse-gateway")).unwrap(),
+            "old gateway\n",
+            "and the one that was never reached is untouched"
+        );
+        assert!(
+            !bin_dir.join(".eclipse.new").exists(),
+            "no staging copy is left behind"
+        );
+        assert!(
+            !bin_dir.join("eclipse.old").exists(),
+            "the .old was consumed by the rollback, so nothing points at a binary that is now the target"
+        );
     }
 
     #[test]
