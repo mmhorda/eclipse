@@ -13,7 +13,7 @@
 //! deeper one opposite, the way the master's corona is lit from one side.
 //!
 //! Two numbers are deliberately not the masters': the rim is thicker, because 9 units of 512 is
-//! under two dots at this pitch and the line would break into beads, and the light never reaches
+//! under a dot at this pitch and the line would break into beads, and the light never reaches
 //! white or black — a white flare disappears on a light terminal and a deep one on a dark one, and
 //! either way the rim comes out as an arc of dots with a gap in it.
 
@@ -23,12 +23,17 @@ use std::sync::OnceLock;
 
 /// Cells across the mark.
 ///
-/// 28 rather than a rounder 32 so the whole splash — mark, gutter, seven-letter wordmark — fits
-/// inside eighty columns, which is what a default terminal or a tmux pane gives you.
-pub const MARK_COLS: usize = 28;
+/// Fourteen: half what it was. At 28 the ring was the tallest thing the pane drew and the
+/// seven-letter wordmark read as a caption hung under a logo. Halved, mark and name are one
+/// lockup of the same height band — and the splash now needs 64 columns instead of 78, so a
+/// pane that used to fall back to the text layout gets the picture.
+///
+/// The dot grid stays square: 14 cells of two dots across, 7 rows of four dots down, 28 dots
+/// either way.
+pub const MARK_COLS: usize = 14;
 /// Cells down the mark. Each cell is 2x4 dots, and a normal 8x16 font makes those dots square, so
 /// this is a square mark in cells of half the width.
-pub const MARK_ROWS: usize = 14;
+pub const MARK_ROWS: usize = 7;
 
 /// The master's geometry, in its 512-unit box (`assets/logo/build_logo.py`).
 const RING_R: f32 = 151.5;
@@ -68,9 +73,11 @@ fn build() -> Vec<Line<'static>> {
     // the rim in the middle of the cells and leave the mark smaller than the space it was given.
     let scale = (centre - 0.5) / (RING_R + RING_W / 2.0);
     let ring = RING_R * scale;
-    // The master's rim is a fortieth of the diameter, which is under two dots here: drawn at that
-    // width it comes out as beads with gaps between them, so it is thickened until it is a line.
-    let half = 1.7;
+    // The master's rim is a fortieth of the diameter, which is under one dot at this pitch: drawn
+    // at that width the ring comes out as beads with gaps between them. So it is thickened until
+    // it is a line — a band of two dots, which at the halved size is the same band held together
+    // across half the pitch it used to cover.
+    let half = 1.0;
 
     (0..MARK_ROWS)
         .map(|row| {
