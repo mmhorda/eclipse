@@ -668,15 +668,26 @@
         }
         endBlocks();
         break;
-      case 'context_trimmed':
-        add('tool', '[context: ' + data.turns + ' older turn(s) ' +
-          (data.summarized ? 'replaced by an approximate model-written summary' : 'not sent') +
-          ' to fit the context budget' +
-          (data.summary_error ? '; summary failed' : '') +
-          (data.memory === 'reused' ? '; reused from this session\'s stored memory' : '') +
-          (data.memory === 'saved' ? '; saved to this session\'s memory' : '') +
-          (data.memory === 'save_failed' ? '; could not save session memory' : '') + ']');
+      case 'context_trimmed': {
+        // What the server actually sends: `memory`, `memory_error` and the judgement pass. A
+        // `data.summarized` that nothing ever set used to make this line say "not sent" on every
+        // trim, including the ones where a handoff *was* compiled and sent.
+        let note = '[context: ' + data.turns + ' older turn(s) not sent to fit the context budget';
+        if (data.memory === 'reused') note += '; reused from this session\'s stored memory';
+        if (data.memory === 'saved') note += '; saved to this session\'s memory';
+        if (data.memory === 'save_failed') note += '; could not save session memory';
+        if (data.memory_error) note += '; memory error: ' + data.memory_error;
+        // `off` is the config not asking for a judgement pass: saying nothing is the truth there.
+        if (data.judgement === 'used') {
+          note += '; ' + data.judgement_bullets + ' handoff bullet(s) written by the model';
+        } else if (data.judgement === 'rejected') {
+          note += '; handoff notes rejected: ' + data.judgement_error;
+        } else if (data.judgement === 'failed') {
+          note += '; handoff notes failed: ' + data.judgement_error;
+        }
+        add('tool', note + ']');
         break;
+      }
       case 'tool_result': add(data.is_error ? 'error' : 'tool', '  ' + data.output); break;
       case 'message':
         // The final text is authoritative; it replaces whatever was streamed.
