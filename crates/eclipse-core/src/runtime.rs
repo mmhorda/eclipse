@@ -39,9 +39,9 @@ pub enum AgentEvent {
     Message(String),
     /// Older turns were left out of the request to respect
     /// `provider.context_budget_tokens`. Sent when the amount changes, not on every call.
-    /// `summarized` is true when the system prompt carries a model-written (approximate)
-    /// summary of them; otherwise it carries the plain trim note, and `summary_error` says
-    /// why a summary attempt failed (it is `None` if none was attempted, e.g. disabled).
+    /// `memory` reports what happened to the session's stored memory and `judgement` what the
+    /// bounded judgement pass did when the config asked for one — the two things that decide
+    /// whether the system prompt carries something model-written or only the plain trim note.
     ContextTrimmed {
         turns: usize,
         messages: usize,
