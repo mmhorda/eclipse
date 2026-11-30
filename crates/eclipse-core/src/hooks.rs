@@ -1471,13 +1471,14 @@ mod tests {
     const KEY: &str = "sk-abcdefghijklmnopqrstuvwxyz0123";
 
     #[test]
-    fn an_order_of_nothing_builds_no_hooks_and_the_default_builds_both() {
+    fn an_order_of_nothing_builds_no_hooks_and_the_default_builds_the_default_order() {
         assert!(
             from_config(&config("[hooks]\norder = []\n"), &scratch_store())
                 .unwrap()
                 .is_empty()
         );
-        // The default order is the memory and the filter: an absent `[hooks]` gets both.
+        // An absent `[hooks]` gets exactly `DEFAULT_ORDER`, which is redaction only: recall is
+        // implemented and available, but off unless `order` names it.
         assert_eq!(
             from_config(&config(""), &scratch_store()).unwrap().len(),
             DEFAULT_ORDER.len()
