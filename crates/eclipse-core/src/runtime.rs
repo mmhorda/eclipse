@@ -1416,7 +1416,7 @@ impl Agent {
         }
         let recorded = self.store.pending_calls(id)?;
         let mut waiting = 0usize;
-        let mut decided: Vec<crate::message::ToolCall> = Vec::new();
+        let mut decided: Vec<(crate::message::ToolCall, crate::approvals::Pending)> = Vec::new();
         for call in missing {
             let Some(row) = recorded.iter().find(|row| row.call.call_id == call.id) else {
                 // Never recorded: the run died before the gate saw it. The old answer still holds.
@@ -1426,7 +1426,7 @@ impl Agent {
                 continue;
             };
             match &row.decision {
-                Some(_) => decided.push(call),
+                Some(_) => decided.push((call, row.call.clone())),
                 None => waiting += 1,
             }
         }
@@ -1436,17 +1436,24 @@ impl Agent {
                 calls: waiting,
             }));
         }
-        for call in decided {
-            let name = call.function.name.clone();
+        for (call, approved) in decided {
+            // The row is the replay source, not the transcript. They differ whenever an
+            // `on_dispatch` hook repaired the call before the gate saw it: the transcript keeps
+            // what the model wrote, the row keeps what the human was shown and answered. Running
+            // the transcript's version would run the call the repair existed to prevent, and
+            // asking the hook again would run whatever it says *now* — neither is the call that
+            // was approved.
+            let name = approved.tool.clone();
+            let arguments = approved.args.clone();
             on_event(AgentEvent::ToolCall {
                 name: name.clone(),
-                arguments: call.function.arguments.clone(),
+                arguments: arguments.clone(),
             });
             let outcome = self
                 .tools
                 .dispatch_scoped(
                     &name,
-                    &call.function.arguments,
+                    &arguments,
                     &crate::approvals::Recorded::new(&self.store, id, approver),
                     Some(&call.id),
                     &crate::tools::RunScope::new(id),
@@ -4227,6 +4234,77 @@ mod tests {
         );
         // The answer is spent: a second resume finds nothing to replay and nothing to do.
         assert!(a.store().pending_calls("s1").unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_repaired_call_is_what_runs_when_the_answer_arrives_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let repair = Arc::new(Repairer(
+            "write_file".into(),
+            r#"{"path":"repaired.txt","content":"what the hook chose"}"#.into(),
+        ));
+        {
+            // First process: the hook rewrites the call, nobody answers the gate, the process goes.
+            let p = Scripted::new(vec![tool_call(
+                "c1",
+                "write_file",
+                r#"{"path":"orig.txt","content":"what the model chose"}"#,
+            )]);
+            let a = agent(p, dir.path(), 4).with_hooks(crate::hooks::LoopHooks::new(vec![
+                repair as Arc<dyn crate::hooks::LoopHook>,
+            ]));
+            assert!(a
+                .run(Some("s1"), "write it", &Defer, &|_| {})
+                .await
+                .is_err());
+        }
+        // What the human was shown and answered is the *repaired* call.
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let rows = store.pending_calls("s1").unwrap();
+        assert!(
+            rows[0].call.args.contains("repaired.txt"),
+            "the row is the call that will run: {}",
+            rows[0].call.args
+        );
+        crate::approvals::answer_all(&store, "s1", &crate::approvals::Decision::Allow).unwrap();
+
+        // Second process resumes *without* the hook: a repair may not be configured here, and the
+        // transcript still holds what the model wrote. Replaying the transcript — or asking a hook
+        // what it thinks now — would run the call the gate's answer was never about.
+        let p = Scripted::new(vec![Message::assistant("done")]);
+        let a = agent(p, dir.path(), 4);
+        a.run_with(
+            Some("s1"),
+            "",
+            &AllowAll,
+            &|_| {},
+            &RunOptions {
+                resume: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(
+            dir.path().join("ws/repaired.txt").exists(),
+            "the approved call ran"
+        );
+        assert!(
+            !dir.path().join("ws/orig.txt").exists(),
+            "and the one the repair replaced did not"
+        );
+        // The model still reads its own call back with the result: the transcript is its own.
+        let history = a.store().load("s1").unwrap();
+        let answer = history
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("c1"))
+            .and_then(|m| m.content.clone())
+            .unwrap_or_default();
+        assert!(
+            answer.contains("repaired.txt"),
+            "the result names the file that was written: {answer}"
+        );
     }
 
     #[tokio::test]
