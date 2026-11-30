@@ -182,9 +182,12 @@ fn the_budget_is_hard_at_any_size() {
     }
     for budget in [200, 400, 1_000, 4_000, 20_000, 200_000] {
         let text = compile(&messages, &Options::new("s", budget));
+        // Characters, because that is the unit the budget is documented in — the document carries
+        // multi-byte marks like "…" and "→", so byte length runs ahead of it.
         assert!(
-            text.len() <= budget,
-            "budget {budget} produced {} chars",
+            text.chars().count() <= budget,
+            "budget {budget} produced {} chars ({} bytes)",
+            text.chars().count(),
             text.len()
         );
         assert!(
@@ -835,5 +838,55 @@ fn a_false_result_is_empty_rather_than_content() {
         payload_text(&serde_json::json!({"result": true})),
         "true",
         "a positive answer is still content"
+    );
+}
+
+/// The budget is a character budget, as `compile` documents it ("at most `budget_chars`
+/// characters"), and it used to be compared against UTF-8 byte length. Czech, Cyrillic or CJK text
+/// is two or three bytes per character, so a handoff self-censored to roughly a third of the room it
+/// was given — conservative, but a knob that silently means something else.
+#[test]
+fn the_budget_is_characters_not_bytes() {
+    // Czech, because this project's own user writes it: two bytes for every accented character.
+    let line = "přesuň konfiguraci do nového adresáře a pak restartuj službu, \
+                protože jinak zůstane viset na starém portu a nebude odpovídat";
+    assert!(
+        line.len() > line.chars().count(),
+        "the fixture is multi-byte"
+    );
+    let messages = vec![Message::user(line)];
+
+    // The untrimmed document, and its size in the unit the budget claims.
+    let free = compile(&messages, &Options::new("s1", 100_000));
+    let size = free.chars().count();
+    assert!(
+        free.len() > size,
+        "the fixture document is multi-byte: {} bytes, {size} characters",
+        free.len()
+    );
+    assert!(size >= 200, "above the 200-character floor: {size}");
+
+    // A budget of exactly the document's character count must return the document unchanged.
+    let out = compile(&messages, &Options::new("s1", size));
+    assert!(
+        out.chars().count() <= size,
+        "the budget is a hard cap: {} > {size}",
+        out.chars().count()
+    );
+    assert_eq!(
+        out, free,
+        "a document that fits its character budget is not trimmed for being too many bytes"
+    );
+}
+
+/// `fit`'s helper measurements have to agree with the budget they are compared to: the offset of
+/// the log heading and the verbatim floor are characters too.
+#[test]
+fn the_fitting_measurements_are_characters() {
+    let text = format!("Česky psaný text. {LOG_HEADING}log");
+    assert_eq!(
+        prose_len(&text),
+        "Česky psaný text. ".chars().count(),
+        "the prose length is counted in characters"
     );
 }

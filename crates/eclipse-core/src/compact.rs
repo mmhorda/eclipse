@@ -2187,8 +2187,8 @@ fn trim_sections(
             text = render(&work, session_id, limits, lines);
         }
     }
-    while prose_len(&text) > prose_target && work.verbatim.len() > 400 {
-        let next = (work.verbatim.len() * 2 / 3).max(400);
+    while prose_len(&text) > prose_target && spent(&work.verbatim) > 400 {
+        let next = (spent(&work.verbatim) * 2 / 3).max(400);
         work.verbatim = elide(&work.verbatim, next);
         text = render(&work, session_id, limits, lines);
     }
@@ -2221,8 +2221,25 @@ const LOG_SHARE_PERCENT: usize = 40;
 /// Characters of the document that are not the Session Log. The log is rendered last, so this is
 /// the offset of its heading — one scan, no allocation, which matters because the fitting loop asks
 /// this question once per entry it gives up.
+///
+/// Counted in characters, like every other number compared to a budget: `str::len` is bytes, and
+/// comparing a byte offset to a character target trims multi-byte documents harder than the budget
+/// ever asked for.
 fn prose_len(text: &str) -> usize {
-    text.find(LOG_HEADING).unwrap_or(text.len())
+    match text.find(LOG_HEADING) {
+        Some(offset) => text[..offset].chars().count(),
+        None => spent(text),
+    }
+}
+
+/// What a document costs against a character budget.
+///
+/// `compile` documents the budget as "at most `budget_chars` characters", so every comparison here
+/// has to be in characters. `str::len` counts UTF-8 bytes: for Czech, Cyrillic or CJK text that is
+/// two or three times the character count, and the handoff silently censored itself to a fraction of
+/// the room it was given.
+fn spent(text: &str) -> usize {
+    text.chars().count()
 }
 
 fn fit(proj: &Projection, session_id: &str, limits: &Limits, budget: usize) -> String {
@@ -2235,7 +2252,7 @@ fn fit(proj: &Projection, session_id: &str, limits: &Limits, budget: usize) -> S
     // 1. The prose yields to its own budget, three entries at a time kept.
     let (mut working, mut text) =
         trim_sections(proj, session_id, limits, prose_target, &proj.lines, 3);
-    if text.len() <= budget {
+    if spent(&text) <= budget {
         return text;
     }
 
@@ -2245,7 +2262,7 @@ fn fit(proj: &Projection, session_id: &str, limits: &Limits, budget: usize) -> S
             trim_sections(proj, session_id, limits, prose_target, &proj.lines, 1);
         working = squeezed;
         text = squeezed_text;
-        if text.len() <= budget {
+        if spent(&text) <= budget {
             return text;
         }
     }
@@ -2253,18 +2270,18 @@ fn fit(proj: &Projection, session_id: &str, limits: &Limits, budget: usize) -> S
     // 3. The marker paragraph is prose about the document, not the document: under pressure it
     // becomes one line, which buys the log several rows before a single row is dropped.
     let tight = render_with(&working, session_id, limits, &working.lines, true);
-    if tight.len() <= budget {
+    if spent(&tight) <= budget {
         return tight;
     }
     text = tight;
 
     // 4. Then the oldest log lines, which is the pass that used to run first.
-    let mut overflow = text.len() as i64 - budget as i64 + omitted_room(&working.lines) as i64;
+    let mut overflow = spent(&text) as i64 - budget as i64 + omitted_room(&working.lines) as i64;
     let mut dropped = 0;
     let mut kept: Vec<Line> = Vec::new();
     for line in &working.lines {
         if overflow > 0 && !line.keep {
-            overflow -= line.text.len() as i64 + 1;
+            overflow -= spent(&line.text) as i64 + 1;
             dropped += 1;
             continue;
         }
@@ -2275,7 +2292,7 @@ fn fit(proj: &Projection, session_id: &str, limits: &Limits, budget: usize) -> S
     }
     working.lines = kept;
     let mut text = render(&working, session_id, limits, &working.lines);
-    if text.len() <= budget {
+    if spent(&text) <= budget {
         return text;
     }
 
@@ -2295,11 +2312,11 @@ fn fit(proj: &Projection, session_id: &str, limits: &Limits, budget: usize) -> S
         })
         .collect();
     text = render(&working, session_id, limits, &working.lines);
-    if text.len() <= budget {
+    if spent(&text) <= budget {
         return text;
     }
 
-    let mut overflow = text.len() as i64 - budget as i64 + omitted_room(&working.lines) as i64;
+    let mut overflow = spent(&text) as i64 - budget as i64 + omitted_room(&working.lines) as i64;
     let newest_user = working
         .lines
         .iter()
@@ -2309,7 +2326,7 @@ fn fit(proj: &Projection, session_id: &str, limits: &Limits, budget: usize) -> S
     let mut removed = 0;
     for (index, line) in working.lines.iter().enumerate() {
         if overflow > 0 && index != newest_user && line.kind != Kind::Note {
-            overflow -= line.text.len() as i64 + 1;
+            overflow -= spent(&line.text) as i64 + 1;
             removed += 1;
             continue;
         }
@@ -2330,16 +2347,16 @@ fn fit(proj: &Projection, session_id: &str, limits: &Limits, budget: usize) -> S
     }
     working.lines = final_lines;
     text = render(&working, session_id, limits, &working.lines);
-    if text.len() <= budget {
+    if spent(&text) <= budget {
         return text;
     }
 
     let (_, trimmed) = trim_sections(&working, session_id, limits, budget, &working.lines, 1);
-    if trimmed.len() <= budget {
+    if spent(&trimmed) <= budget {
         return trimmed;
     }
     let tight = render_with(&working, session_id, limits, &working.lines, true);
-    if tight.len() <= budget {
+    if spent(&tight) <= budget {
         return tight;
     }
     // Last resort, and it says so by cutting on a word boundary rather than mid-token.
