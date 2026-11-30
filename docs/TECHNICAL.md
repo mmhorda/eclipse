@@ -1051,10 +1051,14 @@ third.
 
 **A deferred call outlives the process that asked.** `crate::approvals` is one table
 (`approvals`: session, message seq, position, call id, tool, summary, args, decision) and no
-machinery around it. The loop writes the rows when a turn defers; `eclipse approve` writes the
-decision into the same rows; the next run reads them. Because a call's row is keyed by the message
-that carried it, "which calls are waiting" is a query, not a state machine — there is no run
-registry, no daemon, and no second copy of the transcript to keep in sync.
+machinery around it. The loop writes each row as the call is collected, not once the batch is
+done — a later call in the same turn can end the run through a hook's `Stop`, the malformed-call
+guard or a store error, and a batch written at the end loses exactly the intent the table exists
+to keep (the rows are `ON CONFLICT DO NOTHING`, so writing one twice is writing it once).
+`eclipse approve` writes the decision into the same rows; the next run reads them. Because a
+call's row is keyed by the message that carried it, "which calls are waiting" is a query, not a
+state machine — there is no run registry, no daemon, and no second copy of the transcript to keep
+in sync.
 
 Resuming is `RunOptions.resume`, which skips the user message and the `run_start` hook: the history
 already ends with the model's calls, and `resume_tool_calls` walks the unanswered ones before the

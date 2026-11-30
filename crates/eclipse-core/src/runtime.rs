@@ -2296,12 +2296,24 @@ Rules, and an answer that breaks them is thrown away whole:
                 // show. What the other calls of the turn did is still committed — they really ran —
                 // but the model never sees a half turn, and this call stays waiting for an answer.
                 if outcome.deferred {
-                    deferred.push(crate::approvals::Pending::new(
+                    let pending = crate::approvals::Pending::new(
                         call.id.clone(),
                         name.clone(),
                         self.tools.summary_of(name, &call.function.arguments),
                         call.function.arguments.clone(),
-                    ));
+                    );
+                    // Written now, not after the batch: a later call in this turn can end the run
+                    // through a hook's `Stop`, the malformed-call guard or a store error, and a
+                    // vector that is only recorded at the end loses the one intent this table
+                    // exists to keep. The rows are `ON CONFLICT DO NOTHING`, so a second write is
+                    // the same write.
+                    crate::approvals::record(
+                        &self.store,
+                        session_id,
+                        reply_seq,
+                        std::slice::from_ref(&pending),
+                    )?;
+                    deferred.push(pending);
                     continue;
                 }
                 // A hook may rewrite what the model will read. Redaction and repair are the
@@ -2353,10 +2365,9 @@ Rules, and an answer that breaks them is thrown away whole:
                 history.push(msg);
             }
             // The turn stops here: the calls that ran are in the transcript, the ones nobody
-            // answered are on record, and a later process can pick them up. Nothing pretends the
-            // turn finished.
+            // answered are already on record — written as each one was collected — and a later
+            // process can pick them up. Nothing pretends the turn finished.
             if !deferred.is_empty() {
-                crate::approvals::record(&self.store, session_id, reply_seq, &deferred)?;
                 *turns = turn + 1;
                 return Err(Error::AwaitingApproval(crate::approvals::Waiting {
                     session: session_id.to_string(),
@@ -4082,6 +4093,41 @@ mod tests {
             "write_file",
             &format!(r#"{{"path":"{path}","content":"written by a resumed call"}}"#),
         )
+    }
+
+    #[tokio::test]
+    async fn a_deferred_call_is_on_record_even_when_a_later_call_ends_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        // One turn, two calls: the first stops at a gate nobody answers, the second is unusable and
+        // trips the malformed-call guard, which ends the turn with an early return. The row for the
+        // first has to be on record anyway — an approvals table written only after the loop loses
+        // exactly the intent it exists to keep.
+        let mut reply = write_call("c1", "probe.txt");
+        reply.tool_calls.push(crate::message::ToolCall {
+            id: "c2".into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "no_such_tool".into(),
+                arguments: "{}".into(),
+            },
+        });
+        let p = Scripted::new(vec![reply]);
+        let a = agent(p, dir.path(), 4).with_max_malformed_calls(1);
+
+        let err = a
+            .run(Some("s1"), "write it", &Defer, &|_| {})
+            .await
+            .expect_err("the turn stopped on the unusable call");
+        assert!(matches!(err, Error::Stopped(_)), "{err:?}");
+
+        let rows = a.store().pending_calls("s1").unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "the deferred call is still on record: {rows:?}"
+        );
+        assert_eq!(rows[0].call.call_id, "c1");
+        assert!(rows[0].is_waiting());
     }
 
     #[tokio::test]
