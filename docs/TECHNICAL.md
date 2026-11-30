@@ -1123,7 +1123,10 @@ on `POST /api/runs/:id/cancel` or when the response body is dropped.
 
 ## Context management
 
-Disabled unless `provider.context_budget_tokens > 0`.
+**On by default, at 85% of the window.** `provider.context_budget_tokens` wins when it is set;
+otherwise the rail is `[context] compact_at` (0.85) times the window the endpoint advertised, or
+`[context] window_tokens` when the endpoint states none. Only two things turn compaction off:
+`compact_at = 0`, or a window nobody stated — a request is never shortened on a guess.
 
 - **Estimate**: `ceil(chars / 4)` per string plus 4 tokens of per-message overhead; the
   advertised tool specs (JSON, `/4`) count as fixed overhead. This is a heuristic, not a
