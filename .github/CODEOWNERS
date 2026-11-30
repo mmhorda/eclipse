@@ -1,0 +1,11 @@
+# Every path in the repository, so no pull request merges without the owner's review.
+#
+# One line on purpose. A per-directory list would say "@mmhorda owns `crates/`" and imply the
+# rest is fair game; the repository is one person's, and this file is what says so. It is also
+# what lets `require_code_owner_reviews` on both protected branches mean something: without a
+# CODEOWNERS file that setting matches nothing and the branch merges on CI alone.
+#
+# `enforce_admins` stays off, so the owner can bypass this for his own work. A contribution
+# from anyone else cannot: the branch takes pull requests only, and this review is one of the
+# conditions.
+* @mmhorda
