@@ -534,7 +534,7 @@ fn frame_hint(headers: &HeaderMap) -> &'static str {
 }
 
 /// How long a wrong token buys the next attempt. Nothing on this path had a delay, a counter or a
-/// 429: guessing was free, and `MIN_TOKEN_LEN` allows a 16-character token, which is not a number an
+/// 429: guessing was free, and `MIN_TOKEN_LEN` allows a 32-character token, which is not a number an
 /// attacker cannot reach given unlimited attempts.
 ///
 /// One bucket, not one per peer. The dashboard listens on loopback only, so the user's browser, a

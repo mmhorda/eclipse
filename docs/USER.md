@@ -2781,7 +2781,9 @@ Ctrl-C shuts it down gracefully.
 ### Startup rules
 
 - **Auth token required.** It refuses to start unless `web.auth_token` is set and at
-  least 16 characters long (after trimming). `eclipse config init` generates a
+  least 32 characters long (after trimming — the same floor Hermes sets for its dashboard
+  session token, and the strictest of the two tools here since Pi ships no dashboard at all).
+  `eclipse config init` generates a
   random 256-bit (64 hex characters) token. Nothing prints the token; read it from the
   config file (`config show` redacts it).
 - **Loopback only.** `--host`/`web.host` must be `localhost` or a loopback IP
