@@ -20,6 +20,7 @@ pub mod memory;
 pub mod message;
 pub mod migrate;
 pub mod netguard;
+pub mod palette;
 pub mod plugins;
 pub mod provider;
 pub mod redact;

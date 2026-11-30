@@ -2950,9 +2950,19 @@ the top of this file).
 
 - The page lists your sessions, lets you open one, and starts new chats. It shows plain
   text (no markdown rendering).
-- **The four actions on a session.** Each row in the sidebar carries `pin`/`unpin`, `rename`,
-  `copy id` and `delete`, faint until you hover or focus the row. Each is a `POST` on this page's
-  CSRF token
+- **One palette, two surfaces.** The dashboard is the terminal's amber, not a blue of its own:
+  `crates/eclipse-core/src/palette.rs` is the only place a brand or semantic colour is written
+  down. The full-screen interface converts those triples to terminal colours and the page is handed
+  them as CSS custom properties when it is rendered, so the page cannot spell a colour of its own —
+  a test asserts it. The page's surfaces are held to AA against the accent and the body text
+  (15.2:1 for text, 6.6:1 for the accent), and the numbers live in a test rather than in a comment,
+  because a colour that fails them has to change the surface and not the brand.
+- **The ⋮ menu on a session.** Each row carries one `⋮` instead of four buttons — at ten sessions
+  that was forty controls on screen, with the irreversible one at the same weight as the rest.
+  It opens `pin`/`unpin`, `rename`, `copy id` and `delete`, with `delete` last and in red. The
+  button is reachable by Tab, the menu opens with Enter or Space, Escape closes it and puts the
+  focus back on the `⋮`, and clicking anywhere else closes it. Each item is a `POST` on this
+  page's CSRF token
   (`POST /api/sessions/<id>/rename`, `/pin`, `/delete`) and each calls the same store function as
   the terminal, so a rename here is the rename `eclipse sessions rename` performs: the list, the
   `/resume` picker and `sessions list` all show the new title, and a pinned session heads all
@@ -2960,6 +2970,13 @@ the top of this file).
   transcript, the title and the memory with it; `copy id` puts the id on the clipboard so a web
   session can be opened in a terminal. `rename` uses the browser's own prompt, and a title the
   store refuses (empty, over 200 characters, control characters) is reported in its words.
+- **The list is sectioned by when.** `Pinned` first — a pin is a promise the session stays at the
+  top — then `Today`, `Yesterday`, `Last week`, `Last month` and `Older`, each with a hairline out
+  to the edge. An empty section is not drawn. The boundary is *your* midnight, not the gateway's:
+  the page buckets rows from the `updated_ms` the API already returns, because the person reading
+  may not be on the machine serving it. Within a section the order is the store's — the same one
+  `eclipse sessions list` prints — because a list that sorted by its own key would be a second
+  ordering rule to keep in step.
 - **Thinking and tool calls are folded.** A reasoning model can think for a page before it says
   anything, so `reasoning_content` arrives as one collapsed row — `💭 Thinking · 14 lines` —
   opened with a click or with Enter on the row, and one block at a time. The `expand all thinking`
@@ -2970,9 +2987,15 @@ the top of this file).
   server's (`eclipse_web::calls`), not the page's: a shell call is its command's first line, a
   write or a patch is its path and the size of what it wrote, a tool that addresses something
   shows what it addresses (`read_file src/main.rs`, `fetch https://…`), and anything else is its
-  arguments cut at 72 characters with an ellipsis. Tool *results* are unchanged, and nothing here
-  touches what is stored or sent: the reasoning stays in the session, in compaction and in the
-  handoff, and the request the model receives is byte-identical to before.
+  arguments cut at 72 characters with an ellipsis. The full arguments sit behind the row, and so
+  does what the call printed: the row is one line, `✓→ shell date` / `⊘→ shell rm -rf build`, and
+  the marks are the terminal's — `⏺` running, `✓` worked, `⊘` someone declined it, `✗` it broke.
+  That is the whole of a call in the conversation; the exit code and the stdout are one click away,
+  where the terminal keeps them in its tool log. On replay the marks are read from the stored
+  result (`eclipse_web::calls::outcome`: an exit code, a "declined", otherwise fine), so a session
+  looks the same after a reload as it did while it ran. Nothing here touches what is stored or
+  sent: the reasoning stays in the session, in compaction and in the handoff, and the request the
+  model receives is byte-identical to before.
 - **Find.** The box under the session list searches the *transcripts*, not just the titles:
   `store.search` answers per message, so a hit is a place in a session. While a query is up the
   rows become `session · #n role · the line that matched`, Enter (or any click) opens that
@@ -3009,8 +3032,8 @@ the top of this file).
   | `delta` | `{text}`: a fragment of the reply |
   | `reasoning` | `{text}`: a fragment of what the model thought before answering (`reasoning_content` on the wire) |
   | `tool_call_delta` | `{index, json}`: argument bytes for a call that is still being composed (the page shows that a call is being worked out, not the bytes) |
-  | `tool_call` | `{name, arguments, summary}`: `summary` is the one line the page puts on the row (`eclipse_web::calls`), and `arguments` is the whole JSON, for the row's toggle |
-  | `tool_result` | `{name, output, is_error}` |
+  | `tool_call` | `{name, arguments, summary}`: `summary` is the one line the page puts on the row (`eclipse_web::calls`), and `arguments` is the whole JSON, for the row's toggle; the row starts as `running` |
+  | `tool_result` | `{name, state, output, is_error}`: `state` is the row's mark — `ok`, `failed`, `refused` or `running` — decided on the server so a live row and the same row replayed carry the same one; `output` fills the row's toggle and is never printed in the conversation |
   | `stats` | `{prompt_tokens, completion_tokens, total_tokens, cached_tokens, prompt_ms, completion_ms, latency_ms, ttft_ms, tokens_per_sec, context_tokens, budget_tokens}`: what the turn cost, once per model call; a usage field the server did not report is `null`, and `ttft_ms` is measured by this client, not claimed by the provider |
   | `context_trimmed` | `{turns, messages, memory, memory_error, judgement, judgement_bullets, judgement_error}`; `memory` is `not_used`, `reused`, `saved` or `save_failed` |
   | `schema_rejected` | `{error, retrying}`: the reply did not parse, and whether a second request is being made |

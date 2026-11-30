@@ -13,18 +13,25 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block as Box_, BorderType, Clear, Paragraph, Wrap};
 use ratatui::Frame;
 
-const ACCENT: Color = Color::Rgb(214, 137, 58);
+const ACCENT: Color = rgb(eclipse_core::palette::ACCENT);
 /// The two ends of the wordmark's gradient: warm cream at the top of the letters, amber at the
 /// foot. The ring that used to sit beside them is gone; the letters keep the light, because a
 /// wordmark in one flat colour reads as a heading and this is meant to read as a mark.
-const WORDMARK_TOP: Color = Color::Rgb(255, 231, 200);
-const WORDMARK_FOOT: Color = Color::Rgb(232, 147, 64);
-const USER: Color = Color::Rgb(126, 176, 199);
-const OK: Color = Color::Rgb(126, 170, 126);
-const BAD: Color = Color::Rgb(198, 96, 96);
-const WARN: Color = Color::Rgb(214, 176, 90);
+const WORDMARK_TOP: Color = rgb(eclipse_core::palette::WORDMARK_TOP);
+const WORDMARK_FOOT: Color = rgb(eclipse_core::palette::WORDMARK_FOOT);
+const USER: Color = rgb(eclipse_core::palette::USER);
+const OK: Color = rgb(eclipse_core::palette::OK);
+const BAD: Color = rgb(eclipse_core::palette::BAD);
+const WARN: Color = rgb(eclipse_core::palette::WARN);
 const DIM: Color = Color::DarkGray;
-const FAINT: Color = Color::Rgb(96, 96, 96);
+const FAINT: Color = rgb(eclipse_core::palette::FAINT);
+
+/// One triple from [`eclipse_core::palette`], as the terminal's own colour. The table is the single
+/// definition — the dashboard is handed the same numbers as CSS when its page is rendered — so this
+/// is a conversion, not a second list that could drift away from it.
+const fn rgb((r, g, b): (u8, u8, u8)) -> Color {
+    Color::Rgb(r, g, b)
+}
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 

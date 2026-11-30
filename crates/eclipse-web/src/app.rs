@@ -879,6 +879,34 @@ fn escape_html(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
+/// The page's palette, as custom properties, built from the one table in `eclipse_core::palette` —
+/// the same triples the full-screen interface converts into terminal colours. A hex literal in the
+/// page would be a second definition of the brand, and a second definition is how the terminal and
+/// the dashboard ended up in two different colours.
+fn palette_css() -> String {
+    use eclipse_core::palette as p;
+    let rgb = |c: (u8, u8, u8)| format!("rgb({}, {}, {})", c.0, c.1, c.2);
+    format!(
+        ":root {{ color-scheme: dark; \
+         --bg:{}; --panel:{}; --line:{}; --hover:{}; \
+         --fg:{}; --dim:{}; --rule:{}; \
+         --accent:{}; --user:{}; --ok:{}; --warn:{}; --bad:{}; --ink:{}; }}",
+        rgb(p::BG),
+        rgb(p::PANEL),
+        rgb(p::LINE),
+        rgb(p::HOVER),
+        rgb(p::FG),
+        rgb(p::MUTED),
+        rgb(p::RULE),
+        rgb(p::ACCENT),
+        rgb(p::USER),
+        rgb(p::OK),
+        rgb(p::WARN),
+        rgb(p::BAD),
+        rgb(p::INK),
+    )
+}
+
 async fn index(State(st): State<Shared>, headers: HeaderMap) -> Html<String> {
     // The page echoes this in `X-Eclipse-CSRF` on anything that changes something, so a request
     // that a browser will not attribute to this origin can still prove which page made it.
@@ -891,9 +919,13 @@ async fn index(State(st): State<Shared>, headers: HeaderMap) -> Html<String> {
         .unwrap_or_default()
         .into_iter()
         .map(|s| {
+            // `data-updated` is what the page groups by: Today, Yesterday, and so on are the
+            // reader's own midnight, so the bucket is decided there and the server only says when.
             format!(
-                "<li data-id=\"{}\"><div class=\"name\">{}{}</div></li>",
+                "<li class=\"session\" data-id=\"{}\" data-updated=\"{}\" data-pinned=\"{}\"><div class=\"name\">{}{}</div></li>",
                 escape_html(&s.id),
+                s.updated_ms,
+                if s.pinned { "1" } else { "0" },
                 if s.pinned { "\u{2605} " } else { "" },
                 escape_html(&s.tagged_label())
             )
@@ -904,6 +936,7 @@ async fn index(State(st): State<Shared>, headers: HeaderMap) -> Html<String> {
     let model = model.as_deref().unwrap_or("(not configured)");
     Html(
         INDEX_HTML
+            .replace("{{PALETTE}}", &palette_css())
             .replace("{{CSRF}}", &escape_html(&csrf))
             .replace("{{MODEL}}", &escape_html(model))
             .replace("{{STATUS}}", &escape_html(status))
@@ -1259,21 +1292,42 @@ async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Respon
     };
     match loaded {
         Ok(msgs) => {
-            // The stored messages exactly as the provider would see them, plus `calls`: one
-            // statement per tool call, by index, for the page to put on the row while the
-            // arguments stay behind its toggle. Nothing is added inside the message itself —
-            // that shape belongs to the model, not to the dashboard.
+            // The stored messages exactly as the provider would see them, plus `calls`: for each
+            // tool call, by index, the one-line statement for its row and how the call ended.
+            // Nothing is added inside the message itself — that shape belongs to the model, not to
+            // the dashboard — and nothing here can reach a request.
+            //
+            // A stored result is a `tool` message of its own, carrying only its text and the id of
+            // the call it answers; the verdict is read off that text (`calls::outcome`) because the
+            // message has no `is_error` field and must not grow one. A call with no result yet is
+            // still running, which is also what a session that died mid-call should say.
+            let mut results: std::collections::HashMap<&str, &str> =
+                std::collections::HashMap::new();
+            for m in &msgs {
+                if let (Some(id), Some(text)) = (m.tool_call_id.as_deref(), m.content.as_deref()) {
+                    results.entry(id).or_insert(text);
+                }
+            }
             let shown: Vec<serde_json::Value> = msgs
                 .iter()
                 .filter_map(|m| {
                     let mut v = serde_json::to_value(m).ok()?;
-                    let calls: Vec<String> = m
+                    let calls: Vec<serde_json::Value> = m
                         .tool_calls
                         .iter()
-                        .map(|c| calls::statement(&c.function.name, &c.function.arguments))
+                        .map(|c| {
+                            let state = results
+                                .get(c.id.as_str())
+                                .map(|text| calls::outcome(text, None))
+                                .unwrap_or(calls::Outcome::Running);
+                            serde_json::json!({
+                                "summary": calls::statement(&c.function.name, &c.function.arguments),
+                                "state": state.as_str(),
+                            })
+                        })
                         .collect();
                     if !calls.is_empty() {
-                        v["calls"] = serde_json::json!(calls);
+                        v["calls"] = serde_json::Value::Array(calls);
                     }
                     Some(v)
                 })
@@ -1561,7 +1615,15 @@ async fn chat(
                 is_error,
             }) => sse(
                 "tool_result",
-                json!({"name": name, "output": output, "is_error": is_error}),
+                json!({
+                    "name": name,
+                    // The verdict is the server's, so a live row and the same row replayed from
+                    // the store carry the same mark: `⊘` for a refusal, `✗` for a break, `✓` for a
+                    // call that worked. The output travels for the row's toggle, not for the page.
+                    "state": calls::outcome(&output, Some(is_error)).as_str(),
+                    "output": output,
+                    "is_error": is_error,
+                }),
             ),
             Out::Event(AgentEvent::Delta(text)) => sse("delta", json!({"text": text})),
             Out::Event(AgentEvent::ReasoningDelta(text)) => sse("reasoning", json!({"text": text})),
@@ -2047,14 +2109,118 @@ mod tests {
             "a message with no calls grows no array"
         );
         assert_eq!(
-            body[1]["calls"][0], "write_file crates/x/src/session.rs · 3 B",
+            body[1]["calls"][0]["summary"], "write_file crates/x/src/session.rs · 3 B",
             "the statement the page puts on the row"
+        );
+        assert_eq!(
+            body[1]["calls"][0]["state"], "ok",
+            "and the verdict, so the row's mark is right on replay and not only live"
         );
         assert_eq!(
             body[1]["tool_calls"][0]["function"]["arguments"], arguments,
             "and the arguments are exactly what the store holds, for the toggle"
         );
         assert_eq!(body[2]["content"], "wrote it", "a result is unaffected");
+    }
+
+    /// The verdict is read off a stored result because the message carries no `is_error`: a shell
+    /// call opens with its exit code and a refusal says the user declined. A call with no result
+    /// yet is still running — the state a session that died mid-call should show.
+    #[tokio::test]
+    async fn a_replayed_session_marks_each_call_the_way_it_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent.as_ref().unwrap().store().clone();
+        let id = store.new_id();
+        let call = |id: &str| eclipse_core::message::ToolCall {
+            id: id.into(),
+            kind: "function".into(),
+            function: eclipse_core::message::FunctionCall {
+                name: "shell".into(),
+                arguments: r#"{"command":"date"}"#.into(),
+            },
+        };
+        store.append(&id, &Message::user("three of them")).unwrap();
+        store
+            .append(
+                &id,
+                &Message::assistant_tool_calls(None, vec![call("a"), call("b"), call("c")]),
+            )
+            .unwrap();
+        store
+            .append(
+                &id,
+                &Message::tool_result("a", "exit code: 0\nstdout:\nMon Nov 30\n"),
+            )
+            .unwrap();
+        store
+            .append(
+                &id,
+                &Message::tool_result("b", "exit code: 2\nstdout:\n\nstderr:\nno\n"),
+            )
+            .unwrap();
+        store
+            .append(
+                &id,
+                &Message::tool_result("c", "the user declined to run `shell`: that is a delete"),
+            )
+            .unwrap();
+        let app = router(st);
+
+        let r = app
+            .oneshot(get_req(&format!("/api/sessions/{id}"), "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        let body: Vec<serde_json::Value> = serde_json::from_str(&text(r).await).unwrap();
+        let states: Vec<&str> = body[1]["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["state"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            states,
+            ["ok", "failed", "refused"],
+            "the exit code and the refusal are read off the text, one mark each"
+        );
+        assert_eq!(
+            body[1]["calls"][2]["summary"], "shell date",
+            "and every row still has its statement"
+        );
+    }
+
+    /// A call whose result never landed is running, not ok: a session that ended mid-call must not
+    /// claim the call worked.
+    #[tokio::test]
+    async fn a_call_with_no_result_is_still_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent.as_ref().unwrap().store().clone();
+        let id = store.new_id();
+        store
+            .append(
+                &id,
+                &Message::assistant_tool_calls(
+                    None,
+                    vec![eclipse_core::message::ToolCall {
+                        id: "c1".into(),
+                        kind: "function".into(),
+                        function: eclipse_core::message::FunctionCall {
+                            name: "shell".into(),
+                            arguments: r#"{"command":"sleep 900"}"#.into(),
+                        },
+                    }],
+                ),
+            )
+            .unwrap();
+        let app = router(st);
+
+        let r = app
+            .oneshot(get_req(&format!("/api/sessions/{id}"), "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        let body: Vec<serde_json::Value> = serde_json::from_str(&text(r).await).unwrap();
+        assert_eq!(body[0]["calls"][0]["state"], "running");
     }
 
     #[test]
@@ -3021,7 +3187,47 @@ mod tests {
             html.contains("class=\"name\">&lt;b&gt;hi&lt;/b&gt;"),
             "the label is escaped text, not markup"
         );
+        assert!(
+            html.contains("data-updated=") && html.contains("class=\"session\""),
+            "a row says when it last moved, which is what the page sections by"
+        );
         assert!(!html.contains("{{"));
+    }
+
+    /// The palette is the table's, not the page's. `:root` is generated from `eclipse_core::palette`
+    /// at render time, so a hex literal in `index.html` would be a second definition of the brand —
+    /// which is exactly how the terminal and the dashboard ended up in two colours.
+    #[tokio::test]
+    async fn the_page_cannot_spell_a_colour_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let html = text(
+            router(state(dir.path(), true))
+                .oneshot(get_req("/", "localhost:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let accent = eclipse_core::palette::ACCENT;
+        assert!(
+            html.contains(&format!(
+                "--accent:rgb({}, {}, {})",
+                accent.0, accent.1, accent.2
+            )),
+            "the accent arrives as a custom property from the table"
+        );
+        assert!(
+            !html.to_lowercase().contains("#5aa9ff"),
+            "the blue the dashboard used to be is gone, not merely overridden"
+        );
+        let styles = html.split("</style>").next().unwrap_or_default();
+        assert!(
+            !styles.contains(":#") && !styles.contains(": #"),
+            "no colour literal in the stylesheet: {:?}",
+            styles
+                .match_indices(":#")
+                .map(|(i, _)| &styles[i..(i + 8).min(styles.len())])
+                .collect::<Vec<_>>()
+        );
     }
 
     #[tokio::test]

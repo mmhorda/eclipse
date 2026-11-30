@@ -6,7 +6,7 @@
 <meta name="csrf" content="{{CSRF}}">
 <title>eclipse</title>
 <style>
-  :root { color-scheme: dark; --bg:#111418; --panel:#1a1f26; --line:#2a313b; --fg:#e6e9ee; --dim:#8b95a3; --accent:#5aa9ff; --user:#24344a; --err:#ff7b72; }
+  {{PALETTE}}
   * { box-sizing: border-box; }
   body { margin:0; height:100vh; display:flex; background:var(--bg); color:var(--fg); font:15px/1.5 system-ui, sans-serif; }
   aside { width:260px; background:var(--panel); border-right:1px solid var(--line); display:flex; flex-direction:column; }
@@ -17,7 +17,7 @@
   #models { border-bottom:1px solid var(--line); max-height:45vh; overflow-y:auto; }
   #models[hidden] { display:none; }
   #modellist button { display:block; width:100%; text-align:left; background:transparent; border:0; border-left:3px solid transparent; color:var(--fg); font:12px/1.5 ui-monospace, monospace; padding:5px 13px; cursor:pointer; overflow-wrap:anywhere; }
-  #modellist button:hover:not(:disabled) { background:#222a34; }
+  #modellist button:hover:not(:disabled) { background:var(--hover); }
   #modellist button.current { border-left-color:var(--accent); color:var(--accent); }
   #modellist button.dim { color:var(--dim); }
   #settings { display:block; width:100%; margin:8px 0; background:transparent; color:var(--dim);
@@ -29,7 +29,7 @@
   #settingslist button { display:block; width:100%; text-align:left; background:transparent; border:0;
     color:var(--fg); font:12px/1.5 ui-monospace, monospace; padding:3px 10px; cursor:pointer;
     overflow-wrap:anywhere; }
-  #settingslist button:hover { background:#222a34; }
+  #settingslist button:hover { background:var(--hover); }
   #settingslist button.dim { color:var(--dim); }
   #settingsnote { color:var(--dim); font-size:11px; padding:5px 10px; }
   #modelnote { color:var(--dim); font-size:11px; line-height:1.4; padding:4px 13px 8px; }
@@ -38,17 +38,36 @@
   #logout button { width:100%; padding:6px; background:transparent; color:var(--dim); border:1px solid var(--line); border-radius:6px; cursor:pointer; }
   #sessions { list-style:none; margin:0; padding:0; overflow-y:auto; flex:1; }
   #sessions li { padding:8px 16px; cursor:pointer; border-bottom:1px solid var(--line); font-size:13px; }
-  #sessions li:hover, #sessions li.active { background:#222a34; }
+  #sessions li.group, #sessions li.session { border-bottom:0; }
+  #sessions li:hover, #sessions li.active { background:var(--hover); }
   #sessions .meta { color:var(--dim); font-size:11px; }
   #sessions .name { overflow-wrap:anywhere; }
-  /* Always in the DOM and always clickable: a `display:none` action row cannot be reached by
-     Tab, so it would be a mouse-only feature. Faint until the row is hovered or focused. */
-  #sessions .acts { display:flex; flex-wrap:wrap; gap:5px; margin-top:5px; opacity:.45; }
-  #sessions li:hover .acts, #sessions li:focus-within .acts { opacity:1; }
-  /* `font: 11px/1.4 inherit` is not valid CSS — `inherit` cannot stand in a shorthand's family
-     slot — so it was silently dropped and the buttons drew at the row's 13px and wrapped. */
-  #sessions .acts button { font-size:11px; font-family:inherit; line-height:1.4; white-space:nowrap; padding:1px 6px; background:transparent; color:var(--dim); border:1px solid var(--line); border-radius:4px; cursor:pointer; }
-  #sessions .acts button:hover { color:var(--fg); border-color:var(--dim); }
+  /* One control per row. The four buttons this replaces were forty controls on screen at ten
+     sessions, with the irreversible one at the same weight as the rest. The menu exists in the DOM
+     whether or not it is open — a node built on hover cannot be reached by Tab — and the ⋮ stays
+     faint until the row is hovered, focused, or the menu is open. */
+  #sessions li.session { display:flex; align-items:flex-start; gap:6px; position:relative; }
+  #sessions li.session .name { flex:1; min-width:0; }
+  #sessions .dots { flex:none; background:transparent; border:0; color:var(--dim);
+    font:14px/1 inherit; padding:0 2px; cursor:pointer; opacity:.35; }
+  #sessions li.session:hover .dots, #sessions li.session:focus-within .dots,
+  #sessions li.session.active .dots, #sessions .dots[aria-expanded="true"] { opacity:1; }
+  #sessions .dots:hover { color:var(--fg); }
+  #sessions .menu { position:absolute; right:8px; top:4px; z-index:6; min-width:150px;
+    background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:4px;
+    box-shadow:0 10px 30px rgba(0,0,0,.45); }
+  #sessions .menu[hidden] { display:none; }
+  #sessions .menu button { display:block; width:100%; text-align:left; background:transparent;
+    border:0; border-radius:5px; color:var(--fg); font:12px/1.5 inherit; padding:5px 9px;
+    cursor:pointer; }
+  #sessions .menu button:hover, #sessions .menu button:focus-visible { background:var(--hover); }
+  #sessions .menu button.danger { color:var(--bad); }
+  /* A section label: the day's name, and a hairline running out to the edge of the list. */
+  #sessions li.group { display:flex; align-items:center; gap:8px; padding:10px 16px 4px; border:0;
+    cursor:default; font:10px/1.4 ui-monospace, monospace; letter-spacing:.12em;
+    text-transform:uppercase; color:var(--dim); }
+  #sessions li.group:hover { background:transparent; }
+  #sessions li.group::after { content:''; flex:1; height:1px; background:var(--line); }
   #find { margin:0 10px 6px; padding:6px 8px; background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:6px; font:12px/1.4 inherit; }
   #findinfo { color:var(--dim); font-size:11px; padding:0 10px 6px; min-height:14px; }
   main { flex:1; display:flex; flex-direction:column; min-width:0; }
@@ -58,8 +77,8 @@
   #notice { position:relative; display:flex; justify-content:flex-end; padding:8px 20px 0; }
   #notice[hidden] { display:none; }
   #updatebadge { background:transparent; border:1px solid var(--line); border-radius:999px;
-    color:#e0b357; font:12px/1.4 ui-monospace, monospace; padding:2px 10px; cursor:pointer; }
-  #updatebadge:hover, #updatebadge[aria-expanded="true"] { border-color:#e0b357; }
+    color:var(--warn); font:12px/1.4 ui-monospace, monospace; padding:2px 10px; cursor:pointer; }
+  #updatebadge:hover, #updatebadge[aria-expanded="true"] { border-color:var(--warn); }
   #updatepop { position:absolute; right:20px; top:32px; z-index:5; width:min(340px, 86vw);
     background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:12px 14px;
     box-shadow:0 10px 30px rgba(0,0,0,.45); }
@@ -70,15 +89,17 @@
   #updatepop .why { color:var(--dim); font-size:12px; margin:8px 0 0; }
   #log { flex:1; overflow-y:auto; padding:20px; }
   .msg { max-width:800px; margin:0 auto 14px; padding:10px 14px; border-radius:8px; white-space:pre-wrap; overflow-wrap:anywhere; }
-  .msg.user { background:var(--user); }
+  /* The user's own words: the CLI's blue is the edge, not the fill — a filled block in a
+     second colour competed with the answer for the eye. */
+  .msg.user { background:var(--panel); border-left:3px solid var(--user); border-radius:0 8px 8px 0; }
   .msg.assistant { background:var(--panel); border:1px solid var(--line); }
   .msg.tool { font:12px/1.4 ui-monospace, monospace; color:var(--dim); border-left:3px solid var(--line); border-radius:0; padding:4px 10px; }
   .msg.approval { border:1px solid var(--accent); background:var(--panel); }
   .msg.approval .meta { color:var(--dim); font-size:12px; margin-top:4px; }
   .msg.approval .actions { margin-top:8px; display:flex; gap:8px; }
   .msg.approval button { border:1px solid var(--line); border-radius:6px; padding:4px 14px; cursor:pointer; color:var(--fg); background:transparent; }
-  .msg.approval button.yes { background:var(--accent); color:#04101f; border:0; font-weight:600; }
-  .msg.error { color:var(--err); border:1px solid var(--err); }
+  .msg.approval button.yes { background:var(--accent); color:var(--ink); border:0; font-weight:600; }
+  .msg.error { color:var(--bad); border:1px solid var(--bad); }
   /* Folds. A reasoning model can think for a page and a half before it says anything, and a
      write_file carries a whole file in its arguments: both belong behind a summary row, with the
      text one click (or one Enter, on the focused summary) away. <details> gives the keyboard for
@@ -88,12 +109,21 @@
   details.msg > summary::-webkit-details-marker { display:none; }
   details.msg > summary::marker { content:''; }
   details.msg > summary:hover { color:var(--fg); }
-  details.reasoning { font-size:13px; font-style:italic; color:var(--dim); border-left:3px solid var(--line); border-radius:0; }
+  details.reasoning { font-size:13px; font-style:italic; color:var(--dim); border-left:3px solid var(--rule); border-radius:0; }
   details.reasoning > summary { font-style:normal; }
   details.reasoning .think { padding:0 12px 8px; white-space:pre-wrap; overflow-wrap:anywhere; }
-  details.tool { font:12px/1.4 ui-monospace, monospace; color:var(--dim); border-left:3px solid var(--line); border-radius:0; }
+  details.tool { font:12px/1.4 ui-monospace, monospace; color:var(--dim); border-left:3px solid var(--rule); border-radius:0; }
   details.tool > summary { overflow-wrap:anywhere; }
-  details.tool .args { margin:0; padding:6px 12px 8px; color:var(--fg); font-size:11px; white-space:pre-wrap; overflow-wrap:anywhere; }
+  /* The mark is the whole verdict — what the call printed belongs behind the row, not in the
+     conversation, exactly as the terminal prints one line per call. */
+  details.tool .mark { margin-right:6px; }
+  details.tool.running .mark, details.tool.refused .mark { color:var(--warn); }
+  details.tool.ok .mark { color:var(--ok); }
+  details.tool.failed .mark { color:var(--bad); }
+  details.tool.failed > summary { color:var(--bad); }
+  details.tool .cap { color:var(--dim); font-size:10px; letter-spacing:.1em; text-transform:uppercase; padding:0 12px 2px; }
+  details.tool .args, details.tool .out { margin:0; padding:0 12px 8px; color:var(--fg); font-size:11px; white-space:pre-wrap; overflow-wrap:anywhere; }
+  details.tool .out { color:var(--dim); }
   #thinkbar { padding:8px 20px 0; }
   #thinkbar[hidden] { display:none; }
   #thinkall { background:transparent; border:1px solid var(--line); border-radius:999px;
@@ -102,7 +132,7 @@
   .msg.composing { opacity:.7; }
   #form { display:flex; gap:8px; padding:14px 20px; border-top:1px solid var(--line); max-width:840px; width:100%; margin:0 auto; }
   textarea { flex:1; resize:none; background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:10px; font:inherit; }
-  button.send { background:var(--accent); color:#04101f; border:0; border-radius:8px; padding:0 18px; font-weight:600; cursor:pointer; }
+  button.send { background:var(--accent); color:var(--ink); border:0; border-radius:8px; padding:0 18px; font-weight:600; cursor:pointer; }
   button.stop { background:transparent; color:var(--dim); border:1px solid var(--line); border-radius:8px; padding:0 12px; cursor:pointer; }
   button:disabled { opacity:.5; cursor:default; }
   #status { color:var(--dim); font-size:12px; text-align:center; padding-bottom:8px; }
@@ -247,18 +277,59 @@
   // reader did not ask for, so they sit behind the row. The statement is built on the server
   // (`eclipse_web::calls`) where it can be tested; a page that had to guess at `tool_calls`
   // would be the only implementation of that rule.
-  function addCall(name, args, summary) {
+  // The mark says how the call went, with the same four glyphs the terminal uses: `⏺` while it is
+  // running, `✓` when it worked, `⊘` when someone declined it, `✗` when it broke. The state comes
+  // from the server (`calls::outcome`), never from the page reading the result text.
+  const GLYPH = { running: '⏺', ok: '✓', refused: '⊘', failed: '✗' };
+
+  function addCall(name, args, summary, state) {
     const el = document.createElement('details');
     el.className = 'msg tool call';
+    el.dataset.name = name;
     const line = document.createElement('summary');
-    line.textContent = '→ ' + (summary || (name + '(' + args + ')'));
+    const mark = document.createElement('span');
+    mark.className = 'mark';
+    line.append(mark, document.createTextNode('→ ' + (summary || (name + '(' + args + ')'))));
     const body = document.createElement('pre');
     body.className = 'args';
     body.textContent = args;
     el.append(line, body);
+    callState(el, state || 'running');
     log.appendChild(el);
     log.scrollTop = log.scrollHeight;
     return el;
+  }
+
+  function callState(el, state) {
+    for (const known of Object.keys(GLYPH)) el.classList.remove(known);
+    el.classList.add(GLYPH[state] ? state : 'ok');
+    const mark = el.querySelector('summary .mark');
+    if (mark) mark.textContent = GLYPH[state] || GLYPH.ok;
+  }
+
+  // The output belongs to the call, behind its row — the dashboard's stand-in for the tool log the
+  // terminal writes. Never a block of its own in the conversation.
+  function attachOutput(el, text) {
+    if (!el || text == null) return;
+    let out = el.querySelector('.out');
+    if (!out) {
+      const cap = document.createElement('div');
+      cap.className = 'cap';
+      cap.textContent = 'output';
+      out = document.createElement('pre');
+      out.className = 'out';
+      el.append(cap, out);
+    }
+    out.textContent = text;
+  }
+
+  // A result names its tool but not which call, so it belongs to the newest row still running.
+  function runningCall(name) {
+    const rows = Array.from(log.querySelectorAll('details.tool.running'));
+    for (let i = rows.length - 1; i >= 0; i--) {
+      if (rows[i].dataset.name === name) return rows[i];
+    }
+    return null;
   }
 
   // One control for the whole transcript: expanding eleven blocks one at a time to read a run is
@@ -340,25 +411,122 @@
 
   function sessionRow(s) {
     const li = document.createElement('li');
+    li.className = 'session';
     li.dataset.id = s.id;
+    // When it last moved, for the date sections. A session a run just created has not been read
+    // back from the API yet, so it is now — which is the truth, and puts it under Today.
+    li.dataset.updated = String(s.updated_ms || Date.now());
+    li.dataset.pinned = s.pinned ? '1' : '0';
     const name = document.createElement('div');
     name.className = 'name';
     name.textContent = (s.pinned ? '★ ' : '') + labelOf(s);
-    const acts = document.createElement('div');
-    acts.className = 'acts';
-    const button = (act, text, title) => {
+
+    // One control per row. The menu is in the DOM whether it is open or not, because a control
+    // built on hover is a control the keyboard cannot reach; `data-act` is what the click handler
+    // dispatches on, so this changes the surface and not the behaviour.
+    const dots = document.createElement('button');
+    dots.type = 'button';
+    dots.className = 'dots';
+    dots.textContent = '⋮';
+    dots.title = 'rename, pin, copy or delete this session';
+    dots.setAttribute('aria-haspopup', 'menu');
+    dots.setAttribute('aria-expanded', 'false');
+    const menu = document.createElement('div');
+    menu.className = 'menu';
+    menu.hidden = true;
+    menu.setAttribute('role', 'menu');
+    const item = (act, text, title, cls) => {
       const b = document.createElement('button');
-      b.type = 'button'; b.dataset.act = act; b.textContent = text; b.title = title;
-      acts.appendChild(b);
+      b.type = 'button';
+      b.dataset.act = act;
+      b.setAttribute('role', 'menuitem');
+      b.textContent = text;
+      b.title = title;
+      if (cls) b.className = cls;
+      menu.appendChild(b);
     };
-    button(s.pinned ? 'unpin' : 'pin', s.pinned ? 'unpin' : 'pin',
+    item(s.pinned ? 'unpin' : 'pin', s.pinned ? 'unpin' : 'pin',
       s.pinned ? 'let a prune take this session again'
                : 'keep this session first, and out of reach of every prune');
-    button('rename', 'rename', 'give this session a title');
-    button('copy', 'copy id', 'copy the id to the clipboard');
-    button('delete', 'delete', 'delete the transcript, its title and its memory');
-    li.append(name, acts);
+    item('rename', 'rename', 'give this session a title');
+    item('copy', 'copy id', 'copy the id to the clipboard');
+    item('delete', 'delete', 'delete the transcript, its title and its memory', 'danger');
+    li.append(name, dots, menu);
     return li;
+  }
+
+  // One open menu at a time, and a way back to the button that opened it: Escape closes and
+  // returns focus, so a keyboard user is never left with a popup they cannot leave.
+  function closeMenus(except) {
+    for (const menu of list.querySelectorAll('.menu')) {
+      if (menu === except) continue;
+      menu.hidden = true;
+      const dots = menu.parentElement.querySelector('.dots');
+      if (dots) dots.setAttribute('aria-expanded', 'false');
+    }
+  }
+
+  function toggleMenu(menu, dots, force) {
+    const open = force === undefined ? menu.hidden : force;
+    closeMenus(open ? menu : null);
+    menu.hidden = !open;
+    dots.setAttribute('aria-expanded', String(open));
+    if (open) {
+      const first = menu.querySelector('button');
+      if (first) first.focus();
+    } else {
+      dots.focus();
+    }
+  }
+
+  // When a session happened is the reader's midnight, not the gateway's: the browser and the
+  // server are the same machine here, but the person reading may not be on it, and "Today" is a
+  // fact about their clock. The server says when (`data-updated`), the page says which section.
+  const DAY = 86400000;
+  const SECTIONS = ['Today', 'Yesterday', 'Last week', 'Last month', 'Older'];
+
+  function section(updated, now) {
+    if (!updated) return 'Older';
+    const then = new Date(updated); then.setHours(0, 0, 0, 0);
+    const today = new Date(now); today.setHours(0, 0, 0, 0);
+    const days = Math.round((today - then) / DAY);
+    if (days <= 0) return 'Today';
+    if (days === 1) return 'Yesterday';
+    if (days <= 7) return 'Last week';
+    if (days <= 31) return 'Last month';
+    return 'Older';
+  }
+
+  // Rows are partitioned, never re-sorted: the ordering rule is the store's, shared with the
+  // terminal, and a page that sorted by its own key would be a second rule. Pinned sessions come
+  // out of the date buckets and go first — that is what a pin promises.
+  function groupList() {
+    const rows = Array.from(list.children).filter(li => li.classList.contains('session'));
+    if (!rows.length) return;
+    const now = Date.now();
+    const pinned = [];
+    const buckets = new Map();
+    for (const li of rows) {
+      if (li.dataset.pinned === '1') { pinned.push(li); continue; }
+      const name = section(Number(li.dataset.updated) || 0, now);
+      if (!buckets.has(name)) buckets.set(name, []);
+      buckets.get(name).push(li);
+    }
+    const header = label => {
+      const li = document.createElement('li');
+      li.className = 'group';
+      li.setAttribute('role', 'presentation');
+      li.textContent = label;
+      return li;
+    };
+    const out = [];
+    if (pinned.length) out.push(header('Pinned'), ...pinned);
+    // An empty section is not a heading with nothing under it.
+    for (const name of SECTIONS) {
+      const inSection = buckets.get(name);
+      if (inSection && inSection.length) out.push(header(name), ...inSection);
+    }
+    list.replaceChildren(...out);
   }
 
   async function refreshSessions() {
@@ -367,7 +535,9 @@
     catch (e) { return; }
     if (r.status === 401) return location.reload();
     if (!r.ok) return;
-    list.replaceChildren(...(await r.json()).map(sessionRow));
+    const rows = (await r.json()).map(sessionRow);
+    list.replaceChildren(...rows);
+    groupList();
     markActive();
   }
 
@@ -405,13 +575,24 @@
     clearStats();
     // Oldest first, in the order a turn produced them: what the model thought, what it asked
     // for, what it said. The reasoning field is `reasoning_content` on the wire, and `calls`
-    // carries the server's one-line statement for each tool call in `tool_calls`, by index.
+    // carries the server's statement and verdict for each tool call in `tool_calls`, by index.
+    //
+    // A stored result is a message of its own, but it is not a block of its own: it is the answer
+    // to the call above it, so it goes behind that row. A turn with three calls is three lines,
+    // which is what the terminal prints and what this page is now matching.
+    const byCall = new Map();
     for (const m of await r.json()) {
       if (m.reasoning_content) addThinking(m.reasoning_content);
       const calls = m.calls || [];
-      (m.tool_calls || []).forEach((c, i) =>
-        addCall(c.function.name, c.function.arguments, calls[i]));
-      if (m.content) add(m.role === 'tool' ? 'tool' : m.role, m.content);
+      (m.tool_calls || []).forEach((c, i) => {
+        const info = calls[i] || {};
+        byCall.set(c.id, addCall(c.function.name, c.function.arguments, info.summary, info.state));
+      });
+      if (m.role === 'tool') {
+        attachOutput(byCall.get(m.tool_call_id), m.content);
+        continue;
+      }
+      if (m.content) add(m.role, m.content);
     }
     markActive();
   }
@@ -420,8 +601,16 @@
     const li = e.target.closest('li[data-id]');
     if (!li) return;
     const id = li.dataset.id;
+    // The ⋮ opens the row's menu; it is not a request to open the session.
+    const dots = e.target.closest('.dots');
+    if (dots) {
+      const menu = li.querySelector('.menu');
+      if (menu) toggleMenu(menu, dots);
+      return;
+    }
     const btn = e.target.closest('button[data-act]');
     if (!btn) return loadSession(id);
+    closeMenus();
     const act = btn.dataset.act;
     // Copy is the only one that changes nothing, so it needs no token and no reload.
     if (act === 'copy') {
@@ -759,6 +948,7 @@
           // without waiting for the reply to finish and the list to be read back.
           list.prepend(sessionRow({ id: sessionId, preview: input.dataset.last || '' }));
         }
+        groupList();
         markActive();
         break;
       case 'reasoning':
@@ -788,7 +978,7 @@
         log.scrollTop = log.scrollHeight;
         break;
       case 'tool_call': {
-        const row = addCall(data.name, data.arguments, data.summary);
+        const row = addCall(data.name, data.arguments, data.summary, 'running');
         if (composing) { composing.replaceWith(row); composing = null; }
         endBlocks();
         break;
@@ -813,7 +1003,17 @@
         add('tool', note + ']');
         break;
       }
-      case 'tool_result': add(data.is_error ? 'error' : 'tool', '  ' + data.output); break;
+      case 'tool_result': {
+        // The row the call already made gains its mark and its output; nothing is printed here.
+        // A result with no row (a call from a turn this tab did not see) is shown, because losing
+        // it silently would be worse than one line of text.
+        const row = runningCall(data.name);
+        if (!row) { add(data.is_error ? 'error' : 'tool', data.output); break; }
+        callState(row, data.state);
+        attachOutput(row, data.output);
+        log.scrollTop = log.scrollHeight;
+        break;
+      }
       case 'message':
         // The final text is authoritative; it replaces whatever was streamed.
         thinking = null; composing = null;
@@ -927,7 +1127,17 @@
     closeUpdate();
   });
   document.addEventListener('keydown', e => {
-    if (e.key === 'Escape' && !updatePop.hidden) { e.preventDefault(); closeUpdate(); }
+    if (e.key !== 'Escape') return;
+    if (!updatePop.hidden) { e.preventDefault(); closeUpdate(); return; }
+    // Escape leaves the menu the way Tab would: closed, with the ⋮ under the keyboard again.
+    const open = list.querySelector('.menu:not([hidden])');
+    if (open) {
+      e.preventDefault();
+      toggleMenu(open, open.parentElement.querySelector('.dots'), false);
+    }
+  });
+  document.addEventListener('click', e => {
+    if (!e.target.closest('#sessions .dots') && !e.target.closest('#sessions .menu')) closeMenus();
   });
   // Checked again half-hourly, not per repaint: an `eclipse upgrade` in a terminal should clear
   // this without a reload, and a tab left open overnight should not keep yesterday's news.
