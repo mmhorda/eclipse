@@ -2213,7 +2213,9 @@ It is:
   pass below contributed a section — and the file records which, and from which model;
 - not a substitute for the transcript;
 
-and there is **no long-term, cross-session memory**.
+and there is **no long-term, cross-session memory here** — the handoff belongs to its session and
+is compiled by this program. The cross-session store is the memory files, `AGENT.md`, `USER.md` and
+`MEMORY.md`, which you write or the `memory` tool writes.
 
 `[context] compact_at` (0.85) is the share of the *window* at which compaction starts; the status
 bar marks that point and keeps the window as its denominator, so `--/328K` means the model's own
