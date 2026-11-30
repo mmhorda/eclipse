@@ -81,7 +81,7 @@ jobs:
       - run: ./verify.sh
 
       - name: Build
-        run: cargo build --release --locked -p eclipse-cli -p eclipse-web
+        run: cargo build --release --locked -p eclipse-cli -p eclipse-web -p eclipse-gateway
 
       - name: Package
         run: |
@@ -99,6 +99,7 @@ jobs:
           mkdir -p "dist/$name"
           install -m 0755 target/release/eclipse "dist/$name/eclipse"
           install -m 0755 target/release/eclipse-web "dist/$name/eclipse-web"
+          install -m 0755 target/release/eclipse-gateway "dist/$name/eclipse-gateway"
           # What install.sh reads to record a release install. The directory name carries the
           # version too, but a name is not a file the script can trust after a rename.
           printf '%s\n' "${GITHUB_REF_NAME#v}" > "dist/$name/VERSION"

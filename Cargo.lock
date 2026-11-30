@@ -472,6 +472,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "eclipse-gateway"
+version = "0.5.5"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "axum",
+ "clap",
+ "eclipse-core",
+ "eclipse-web",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tower",
+]
+
+[[package]]
 name = "eclipse-web"
 version = "0.5.5"
 dependencies = [
