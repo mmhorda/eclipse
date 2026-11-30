@@ -349,12 +349,6 @@ impl DelegateTool {
         self
     }
 
-    /// The tools a child gets, for `eclipse tools list` and for tests that say it cannot
-    /// delegate.
-    pub fn child_tool_names(&self) -> Vec<String> {
-        self.tools.advertised_names()
-    }
-
     fn known_routes(&self) -> String {
         let names: Vec<String> = self
             .providers
@@ -1284,7 +1278,10 @@ mod tests {
         let offered = big.offered.lock().unwrap()[0].clone();
         assert!(offered.contains(&"read_file".to_string()), "{offered:?}");
         assert!(!offered.contains(&"delegate".to_string()), "{offered:?}");
-        assert!(!tool.child_tool_names().contains(&"delegate".to_string()));
+        assert!(!tool
+            .tools
+            .advertised_names()
+            .contains(&"delegate".to_string()));
     }
 
     const FAKE_KEY: &str = "sk-proj-ZmFrZWtleWZvcnRlc3RzMDEyMzQ1Njc4OQ";
