@@ -1262,12 +1262,14 @@ impl SessionStore {
         })
     }
 
-    /// Full-text search over the stored messages, newest session first.
+    /// Full-text search over the stored messages, newest first.
     ///
-    /// Uses SQLite's FTS5 when the bundled library has it and `LIKE` when it does not —
-    /// both are behind this one method, so callers never branch on it. FTS5 matches on
-    /// word boundaries and can rank; `LIKE` matches substrings, which is what a fallback
-    /// can honestly promise.
+    /// Uses SQLite's FTS5 when the bundled library has it and `LIKE` when it does not — both are
+    /// behind this one method, so callers never branch on it, and **both answer in the same order**:
+    /// newest message first, ties broken by position. Which backend runs depends on how SQLite was
+    /// compiled, and two installs must not disagree about what "the first 20 hits" means. FTS5
+    /// matches on word boundaries, `LIKE` matches substrings; that difference is the price of the
+    /// fallback, and it is one a searcher can see, unlike an arbitrary result order.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
         let q = query.trim();
         if q.is_empty() {
@@ -1293,8 +1295,15 @@ impl SessionStore {
                 .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
                 .collect();
             let mut stmt = db.conn.prepare(
-                "SELECT session_id, seq, content FROM messages_fts
-                 WHERE messages_fts MATCH ?1 LIMIT ?2",
+                // Joined back to `messages` for one reason: the ordering. FTS5 has no clock, and
+                // without an ORDER BY it answers in rowid order, so `LIMIT` would cut an arbitrary
+                // slice rather than the newest one.
+                "SELECT f.session_id, f.seq, f.content
+                 FROM messages_fts f
+                 JOIN messages m ON m.session_id = f.session_id AND m.seq = f.seq
+                 WHERE f.messages_fts MATCH ?1
+                 ORDER BY m.at_ms DESC, m.seq DESC
+                 LIMIT ?2",
             )?;
             let rows = stmt.query_map(params![terms.join(" "), limit], |r| {
                 Ok((
@@ -1312,7 +1321,8 @@ impl SessionStore {
             // `100%` finds the text `100%` and not everything containing `100`.
             let mut stmt = db.conn.prepare(
                 "SELECT session_id, seq, body FROM messages
-                 WHERE body LIKE '%' || ?1 || '%' ESCAPE '\\' ORDER BY at_ms DESC LIMIT ?2",
+                 WHERE body LIKE '%' || ?1 || '%' ESCAPE '\\'
+                 ORDER BY at_ms DESC, seq DESC LIMIT ?2",
             )?;
             let rows = stmt.query_map(params![like_literal(q), limit], |r| {
                 Ok((
@@ -2922,6 +2932,42 @@ mod tests {
 
         assert!(store.search("nothing-said-this", 10).unwrap().is_empty());
         assert!(store.search("   ", 10).unwrap().is_empty());
+    }
+
+    /// Both backends answer "newest first". Without the ORDER BY, FTS5 answers in rowid order — which
+    /// is insertion order — so a `LIMIT` cut the oldest hits and two installs disagreed.
+    #[test]
+    fn search_answers_newest_first_whichever_backend_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let older = store.new_id();
+        store
+            .append(&older, &Message::user("the older mention of gadget"))
+            .unwrap();
+        // Distinct milliseconds: `at_ms` is the write time, and a tie would make the assertion
+        // about the tie-breaker rather than about recency.
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        let newer = store.new_id();
+        store
+            .append(&newer, &Message::user("the newer mention of gadget"))
+            .unwrap();
+
+        store
+            .with_db(|db| {
+                for use_fts in [true, false] {
+                    if use_fts && !db.fts {
+                        continue;
+                    }
+                    let hits = SessionStore::search_in(db, "gadget", 1, use_fts).unwrap();
+                    assert_eq!(hits.len(), 1, "fts={use_fts}");
+                    assert_eq!(
+                        hits[0].session_id, newer,
+                        "a limit of one has to take the newest hit, not the first rowid (fts={use_fts})"
+                    );
+                }
+                Ok(())
+            })
+            .unwrap();
     }
 
     #[test]
