@@ -1415,6 +1415,11 @@ as a library) plus the OpenAI-compatible API, the health background probe and th
 upgrade check, served from one pid. `eclipse gateway` is the unit writer and the foreground
 spelling; it execs `eclipse-gateway` from the same directory as `eclipse`.
 
+`--profile` and `--config` are carried across both doors: into the unit as
+`Environment="ECLIPSE_PROFILE=…"` / `Environment="ECLIPSE_CONFIG=…"`, and into the exec'd process's
+environment. A systemd user unit inherits nothing from the shell that installed it, and the unit's
+working directory is not yours, so a relative `--config` is resolved before it is written down.
+
 ```sh
 eclipse gateway install     # write ~/.config/systemd/user/eclipse-gateway.service, enable it
 eclipse gateway run         # the foreground spelling of the same thing

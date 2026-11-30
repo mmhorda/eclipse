@@ -2201,14 +2201,10 @@ async fn real_main() -> Result<()> {
             }
         }
         Some(Cmd::Gateway { action }) => match action {
-            GatewayCmd::Run => {
-                let bin = gateway_cli::web_bin()?;
-                use std::os::unix::process::CommandExt;
-                let err = std::process::Command::new(&bin).exec();
-                eprintln!("could not start {}: {err}", bin.display());
-                std::process::exit(1);
+            GatewayCmd::Run => gateway_cli::run(cli.profile.as_deref(), cli.config.as_deref())?,
+            GatewayCmd::Install => {
+                gateway_cli::install(&style, cli.profile.as_deref(), cli.config.as_deref())?
             }
-            GatewayCmd::Install => gateway_cli::install(&style)?,
             GatewayCmd::Stop => gateway_cli::stop(&style)?,
             GatewayCmd::Uninstall => gateway_cli::uninstall(&style)?,
             GatewayCmd::Status => gateway_cli::status(&style)?,
