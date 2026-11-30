@@ -156,6 +156,24 @@ mod tests {
         assert_eq!(v["choices"][0]["message"]["content"], "canned reply");
     }
 
+    /// `/bg` needs a composer to return to and a registry of its own. A headless caller has
+    /// neither, so the line is refused here rather than answered as if it were a question.
+    #[tokio::test]
+    async fn a_v1_call_that_asks_for_a_background_task_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let resp = gateway_router(state(dir.path()))
+            .oneshot(req(
+                serde_json::json!({"messages": [{"role": "user", "content": "/bg count the files"}]}),
+                Some(TOKEN),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let said = body_text(resp).await;
+        assert!(said.contains("/bg"), "{said}");
+        assert!(said.contains("the gateway"), "{said}");
+    }
+
     /// The call is a run, and the loop stores every turn, so a session is left behind whatever the
     /// docs used to say. What matters is that it is *tagged*: a headless call must not look like a
     /// conversation in the listing, in `--continue`, or to the sweep that bounds the store.

@@ -51,6 +51,9 @@ pub enum Repair {
     ClearLock(PathBuf),
     /// Take a plugin out of `[plugins] enabled`, which is what makes the next run start clean.
     DisablePlugin(String),
+    /// Forget a background task whose process is gone. Its session and its log stay: what is
+    /// dropped is the registry entry that claims to be alive.
+    ForgetTask(PathBuf),
 }
 
 impl Repair {
@@ -63,6 +66,7 @@ impl Repair {
             Repair::DisablePlugin(name) => {
                 format!("removed `{name}` from [plugins] enabled (the directory stays)")
             }
+            Repair::ForgetTask(path) => format!("forgot the background task {}", path.display()),
         }
     }
 }
@@ -165,7 +169,71 @@ pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
     check_plugins(cfg, env, &mut found);
     check_skills(cfg, env, &mut found);
     check_shell(cfg, env, &mut found);
+    check_tasks(cfg, env, &mut found);
     found
+}
+
+/// The background tasks: an entry whose process is gone is a finding, because it is the one state
+/// nothing else can correct — the process that would have written `done` never got there.
+///
+/// The pid is read through, not believed: [`crate::tasks::Task::state_now`] turns a stored
+/// `running` beside a dead pid into `died`, which is the same answer `/tasks` prints. Nothing is
+/// said when no task was ever started: an `ok` line about a feature nobody used is noise.
+fn check_tasks(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
+    let Ok(state) = cfg.state_dir(env) else {
+        return;
+    };
+    let registry = crate::tasks::Registry::new(state);
+    let tasks = registry.list();
+    if tasks.is_empty() {
+        return;
+    }
+    let mut reported = 0;
+    for task in tasks.iter().filter(|t| t.died()) {
+        reported += 1;
+        found.push(
+            Finding::new(
+                Level::Warn,
+                "tasks",
+                format!(
+                    "background task {} died and its entry was never closed: it was last seen {}                      ({})",
+                    task.session,
+                    crate::session::ago_words(task.updated_ms),
+                    task.last
+                ),
+            )
+            .fix(format!(
+                "rm {} — the transcript stays in `eclipse sessions`",
+                registry.path(&task.session).display()
+            ))
+            .repair(Repair::ForgetTask(registry.path(&task.session))),
+        );
+    }
+    // A run parked on an approval is a person's decision, not a defect: named, never repaired.
+    for task in tasks
+        .iter()
+        .filter(|t| t.state == crate::tasks::State::Waiting)
+    {
+        reported += 1;
+        found.push(Finding::new(
+            Level::Note,
+            "tasks",
+            format!(
+                "background task {} is waiting for an approval: {}",
+                task.session, task.detail
+            ),
+        ));
+    }
+    if reported == 0 {
+        let running = tasks.iter().filter(|t| !t.settled()).count();
+        let done = tasks.len() - running;
+        found.push(Finding::ok(
+            "tasks",
+            format!(
+                "{running} background task(s) running, {done} finished, none with a missing process"
+            ),
+        ));
+    }
 }
 
 /// The directories an install is supposed to have. A missing `skills/` is harmless; a missing
@@ -566,6 +634,69 @@ mod tests {
             named.iter().all(|f| f.repair.is_none()),
             "a skill has no disabled list to repair into: {named:#?}"
         );
+    }
+
+    /// #225: the registry says `running` and the process is gone. That is the one state `/tasks`
+    /// cannot correct by itself, so `doctor` names it — and offers to forget the entry, not the
+    /// transcript.
+    #[test]
+    fn a_background_task_whose_process_died_is_a_warning_a_person_can_clear() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse")).unwrap();
+        let registry = crate::tasks::Registry::new(dir.path().join(".eclipse/state"));
+        let mut child = std::process::Command::new("true").spawn().expect("spawn");
+        let pid = child.id();
+        child.wait().expect("reap");
+        let mut gone = crate::tasks::Task::spawned("1700000000000-4242-0", pid, "summarise");
+        gone.state = crate::tasks::State::Running;
+        registry.write(&gone).unwrap();
+
+        let findings = check(&Config::default(), &env);
+        let tasks: Vec<&Finding> = areas(&findings, "tasks");
+        let warned = tasks
+            .iter()
+            .find(|f| f.level == Level::Warn)
+            .unwrap_or_else(|| panic!("no warning about the dead task: {tasks:#?}"));
+        assert!(
+            warned.detail.contains("1700000000000-4242-0") && warned.detail.contains("died"),
+            "{:?}",
+            warned.detail
+        );
+        assert_eq!(
+            warned.repair,
+            Some(Repair::ForgetTask(registry.path("1700000000000-4242-0")))
+        );
+        assert!(
+            warned
+                .fix
+                .as_deref()
+                .unwrap_or_default()
+                .contains("eclipse sessions"),
+            "the transcript stays: {:?}",
+            warned.fix
+        );
+    }
+
+    #[test]
+    fn a_task_still_running_is_reported_as_healthy_and_no_task_at_all_is_silent() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse")).unwrap();
+        let quiet = check(&Config::default(), &env);
+        assert!(
+            areas(&quiet, "tasks").is_empty(),
+            "nothing was ever started, so there is nothing to say"
+        );
+
+        let registry = crate::tasks::Registry::new(dir.path().join(".eclipse/state"));
+        let mut live = crate::tasks::Task::begun("1700000000001-4243-0", "count the files");
+        live.pid = std::process::id();
+        live.pid_since = None;
+        registry.write(&live).unwrap();
+        let findings = check(&Config::default(), &env);
+        let tasks = areas(&findings, "tasks");
+        assert_eq!(tasks.len(), 1, "{tasks:#?}");
+        assert_eq!(tasks[0].level, Level::Ok, "{tasks:#?}");
+        assert!(tasks[0].detail.contains("1 background task(s) running"));
     }
 
     #[test]

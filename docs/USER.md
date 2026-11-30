@@ -1604,6 +1604,8 @@ you> ...
 | `/id` | print the current session id (`(none yet)` before the first message) |
 | `/status` | tokens, cache and timings for this process |
 | `/compress`, `/compact` | compact this session now: from the next message on, the first turn and the newest turns stay verbatim and the middle is the compiled handoff |
+| `/bg <prompt>` | start it as a task that keeps running after this prompt comes back |
+| `/tasks` | the background runs, and what each one last did (`/tasks 2` opens one) |
 | `/exit`, `/quit` | leave (so does Ctrl-D / end of input) |
 
 `/help` prints this list from the same table the full-screen interface and Tab completion
@@ -1666,6 +1668,65 @@ appears in the transcript as a dim note — still not part of the session.
 - **Interactive only.** `eclipse run`, `eclipse cron add` and the gateway refuse a `!` line instead
   of running it: there is nobody at a keyboard there, and "run what the caller sent" is remote
   execution with a friendlier name.
+
+## Background tasks: `/bg` and `/tasks`
+
+The composer runs one turn at a time and holds the keyboard while it does. `/bg` is the way out of
+that without a second terminal you then have to look after:
+
+```console
+you> /bg read every open issue and write the release notes to notes.md
+background: 1795859530123-402458-0 — `/tasks` lists it; it runs until it finishes, whatever this prompt does
+you> /tasks
+id                     state    age    last
+1795859530123-402458-0 running  8s     tool read_file
+                                read every open issue and write the release notes to notes.md
+```
+
+It is the same run `eclipse run` would make — same workspace, same config, same profile, same tool
+policy, same `--yes` — but in a **detached process** of its own (`setsid`: no controlling terminal),
+with a session id `/bg` picks and prints. That is why the next line you type is accepted
+immediately, why `Ctrl-C` in the interface leaves it alone, and why closing the window does not end
+it either.
+
+**`/tasks` lists what those processes wrote.** One row per task: the session id, the state, how long
+ago it was last seen, and the last thing it did (a tool it called, or `replied`), with the prompt
+underneath. In the full-screen interface it is the same kind of list `/resume` puts up — type to
+narrow, `enter` opens that session's transcript. In the plain REPL `/tasks <n>` opens it: the next
+question continues that conversation. Opening a task that is **still running** is refused in the
+REPL, because that run holds the session until it finishes; the interface can show you the
+transcript it has written so far.
+
+| State | Means |
+|---|---|
+| `starting` | the process was spawned and has not written its first line yet |
+| `running` | it is working; `last` is what it did most recently |
+| `done` | the turn finished, and the answer is in that session |
+| `failed` | it stopped with an error; the reason is in the row and the whole run is in the log |
+| `waiting` | it parked on an approval nobody was there to answer — `eclipse approve <id>` picks it up |
+| `stopped` | something sent `SIGTERM`: the turn was cancelled the way `Ctrl-C` cancels one, so the question stays in the session with no answer beside it |
+| `died` | the process is gone and no final line was ever written (`kill -9`) |
+
+`died` is read from the **process**, not from the file: a task whose recorded pid is no longer
+running is `died` however long its entry says `running`, and the age column is when it was last
+seen. `eclipse doctor` reports the same entries, so a stale one is a finding rather than a mystery.
+
+**Stopping one.** A task is a detached process, so it is stopped the way any process is:
+`kill <pid>`, with the pid on the row while it is still running. `SIGTERM` is a request, not an
+instruction — the turn is cancelled the way `esc` cancels one, the entry says `stopped`, and the
+question stays in the session. `kill -9` cannot be caught, which is what `died` is for.
+
+**The log.** Each task's own stdout and stderr is at `<state>/tasks/<id>.log`, beside its entry
+(`<state>/tasks/<id>.json`). That is where a failure explains itself; the row only carries one line.
+
+**Two things a task is not.** It does not inherit this prompt's session — it is a new conversation
+with its own id, which is the point. And it does not grow into job control: no pausing, no live
+tail, no reattaching a terminal. It is a session you can open, and `/resume` already opens
+sessions.
+
+**Refused where there is no keyboard.** `eclipse run`, `eclipse cron add` and the gateway (the
+`/v1` endpoint and the dashboard's composer) all refuse a line starting with `/bg`, with the reason:
+`/bg` returns to a prompt, and a job that spawns background jobs is a fork bomb with a schedule.
 
 ## Where everything lives
 
@@ -2791,6 +2852,8 @@ row each (the command, its argument, one line of help; at most eight rows, then 
 | `/id` | show the current session id |
 | `/status` | tokens, cache, timings for this process |
 | `/retry` | run the last question again — one question, another answer, nothing stored twice |
+| `/bg <prompt>` | start it as a task that keeps running after this prompt comes back |
+| `/tasks` | the background runs: state, age and what each last did (↑↓, enter opens one) |
 | `/clear` | clear the transcript |
 | `/help` | list the commands |
 | `/exit` (also `/quit`) | quit |

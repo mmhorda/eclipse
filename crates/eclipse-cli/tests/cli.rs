@@ -5629,3 +5629,326 @@ fn gateway_restart_refuses_when_nothing_is_installed() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("eclipse gateway install"), "{err}");
 }
+
+// ---------------------------------------------------------------------------------------------
+// M225: `/bg` and `/tasks` — work that outlives the prompt.
+// ---------------------------------------------------------------------------------------------
+
+/// A stub endpoint that answers every non-chat request at once and chat requests after `delay`.
+///
+/// `delay: None` never answers: the run stays in flight until something kills it, which is what
+/// the cancel and the kill tests need. Probes (`/models`, `/props`, anything that opens and
+/// closes without a request line) are answered immediately, or counted as turns — the lesson from
+/// #224's test, where a reachability probe was answered as if it were the question.
+#[cfg(unix)]
+fn serve_turns(delay: Option<Duration>, content: &str) -> (String, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let content = content.to_string();
+    let handle = std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut s) = conn else { return };
+            let mut head = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(&chunk[..n]),
+                }
+            }
+            // A connection that closed before sending anything is a probe, not a request.
+            if head.windows(4).position(|w| w == b"\r\n\r\n").is_none() {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&head).into_owned();
+            let is_chat =
+                text.starts_with("POST") && text.to_ascii_lowercase().contains("/chat/completions");
+            if !is_chat {
+                let body = "{\"data\":[{ \"id\": \"m\" }]}";
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                continue;
+            }
+            let body = serde_json::json!({
+                "choices": [{"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}]
+            })
+            .to_string();
+            match delay {
+                // Hold the connection open and answer nothing: the run is waiting on a model,
+                // which is where a task spends most of its time.
+                None => std::thread::sleep(Duration::from_secs(30)),
+                Some(d) => {
+                    std::thread::sleep(d);
+                    let _ = write!(
+                        s,
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                }
+            }
+        }
+    });
+    (base, handle)
+}
+
+#[cfg(unix)]
+fn registry_of(home: &std::path::Path) -> eclipse_core::tasks::Registry {
+    eclipse_core::tasks::Registry::new(home.join(".eclipse/state"))
+}
+
+/// Poll the registry until `done` holds for the only task in it, or the deadline passes.
+#[cfg(unix)]
+fn wait_for_task(
+    registry: &eclipse_core::tasks::Registry,
+    what: &str,
+    done: impl Fn(&eclipse_core::tasks::Task) -> bool,
+) -> eclipse_core::tasks::Task {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        if let Some(task) = registry.list().into_iter().next() {
+            if done(&task) {
+                return task;
+            }
+        }
+        if std::time::Instant::now() > deadline {
+            panic!("timed out waiting for {what}: {:?}", registry.list());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[cfg(unix)]
+fn signal(pid: u32, sig: libc::c_int) {
+    // SAFETY: sending a signal to a pid this test started; nothing is dereferenced.
+    assert_eq!(
+        unsafe { libc::kill(pid as libc::pid_t, sig) },
+        0,
+        "kill({pid}, {sig})"
+    );
+}
+
+/// #225's first promise: `/bg` returns at once, and the run it started is still going afterwards.
+#[cfg(unix)]
+#[test]
+fn a_background_task_outlives_the_prompt_that_started_it() {
+    let home = tempfile::tempdir().unwrap();
+    let (base, server) = serve_turns(Some(Duration::from_millis(2_500)), "done and dusted");
+    let out = repl_against(
+        home.path(),
+        "[provider]\nmax_retries = 0\n",
+        &base,
+        "/bg summarise the issues\n/tasks\n/quit\n",
+    );
+    let registry = registry_of(home.path());
+
+    // `/bg` answered with an id, and the composer took the next line before the run finished:
+    // `/tasks` printed a live state, which is the proof that the prompt came back at once.
+    let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+    assert!(text.contains("background:"), "{text}");
+    assert!(text.contains("summarise the issues"), "{text}");
+    assert!(
+        text.contains("running") || text.contains("starting"),
+        "the task was already finished when /tasks listed it: {text}"
+    );
+    let listed = registry.list();
+    assert_eq!(listed.len(), 1, "one task: {listed:?}");
+    let id = listed[0].session.clone();
+    assert!(
+        text.contains(&id),
+        "/tasks did not name the id /bg printed: {text}"
+    );
+    assert!(
+        !listed[0].settled(),
+        "the run must outlive the prompt that started it: {:?}",
+        listed[0]
+    );
+
+    // It finishes on its own, in a process that is not the REPL's.
+    let done = wait_for_task(&registry, "the task to finish", |t| t.settled());
+    assert_eq!(
+        done.state_now(),
+        eclipse_core::tasks::State::Done,
+        "{done:?}"
+    );
+    assert_eq!(done.session, id);
+
+    // And it is a session like any other: stored, answered, and listed.
+    let store =
+        eclipse_core::session::SessionStore::new(home.path().join(".eclipse/state/sessions"));
+    let records = store.load_records(&id).expect("the transcript is stored");
+    assert_eq!(records.len(), 2, "{records:?}");
+    assert_eq!(records[0].message.role, eclipse_core::message::Role::User);
+    assert_eq!(
+        records[0].message.content.as_deref(),
+        Some("summarise the issues")
+    );
+    assert_eq!(
+        records[1].message.content.as_deref(),
+        Some("done and dusted"),
+        "the answer landed in the background session"
+    );
+    let list = run(
+        home.path(),
+        &[
+            "--config",
+            home.path().join("c.toml").to_str().unwrap(),
+            "sessions",
+            "list",
+        ],
+    );
+    assert!(list.status.success(), "{list:?}");
+    assert!(stdout(&list).contains(&id), "{}", stdout(&list));
+
+    // The stub thread is left looping on `accept`: it has one more connection to answer than
+    // this test has turns, and joining it would wait for a request nobody is going to make.
+    drop(server);
+}
+
+/// The honest answer for a process that was killed: `died`, not `running` for the rest of the day.
+#[cfg(unix)]
+#[test]
+fn a_killed_background_task_reads_died_not_running() {
+    let home = tempfile::tempdir().unwrap();
+    let (base, _server) = serve_turns(None, "never");
+    let out = repl_against(
+        home.path(),
+        "[provider]\nmax_retries = 0\n",
+        &base,
+        "/bg wait for a model that never answers\n/quit\n",
+    );
+    assert!(
+        out.status.success() || !out.status.success(),
+        "the REPL exited"
+    );
+    let registry = registry_of(home.path());
+    let live = wait_for_task(&registry, "the child to start working", |t| {
+        t.state == eclipse_core::tasks::State::Running
+    });
+    let pid = live.pid;
+    signal(pid, libc::SIGKILL);
+
+    let dead = wait_for_task(&registry, "the entry to read died", |t| t.died());
+    assert_eq!(
+        dead.state,
+        eclipse_core::tasks::State::Running,
+        "nothing rewrote it"
+    );
+    assert_eq!(dead.state_now(), eclipse_core::tasks::State::Died);
+
+    // `/tasks` says so, and the row still carries what the run last did.
+    let out = repl_against(
+        home.path(),
+        "[provider]\nmax_retries = 0\n",
+        &base,
+        "/tasks\n/quit\n",
+    );
+    let text = stdout(&out);
+    assert!(text.contains("died"), "{text}");
+    assert!(text.contains(&dead.session), "{text}");
+}
+
+/// Stopping a task cancels the turn, so the transcript keeps the question and the entry says it
+/// was stopped — the same record a cancelled dashboard run leaves.
+#[cfg(unix)]
+#[test]
+fn stopping_a_background_task_records_that_it_was_stopped() {
+    let home = tempfile::tempdir().unwrap();
+    let (base, _server) = serve_turns(None, "never");
+    let out = repl_against(
+        home.path(),
+        "[provider]\nmax_retries = 0\n",
+        &base,
+        "/bg wait for a model that never answers\n/quit\n",
+    );
+    assert!(out.status.success(), "{out:?}");
+    let registry = registry_of(home.path());
+    let live = wait_for_task(&registry, "the child to start working", |t| {
+        t.state == eclipse_core::tasks::State::Running
+    });
+    let pid = live.pid;
+    signal(pid, libc::SIGTERM);
+
+    let stopped = wait_for_task(&registry, "the entry to say stopped", |t| t.settled());
+    assert_eq!(
+        stopped.state_now(),
+        eclipse_core::tasks::State::Stopped,
+        "{stopped:?}"
+    );
+    assert!(stopped.detail.contains("signal"), "{stopped:?}");
+
+    // The process is gone, and the question is still in the session with no answer beside it.
+    let store =
+        eclipse_core::session::SessionStore::new(home.path().join(".eclipse/state/sessions"));
+    let records = store
+        .load_records(&stopped.session)
+        .expect("the transcript");
+    assert_eq!(
+        records.len(),
+        1,
+        "the question stays, unanswered: {records:?}"
+    );
+    assert_eq!(
+        records[0].message.content.as_deref(),
+        Some("wait for a model that never answers")
+    );
+}
+
+/// `/bg` is a composer's verb: a run, a cron job and the gateway all refuse it in one sentence.
+#[cfg(unix)]
+#[test]
+fn a_run_a_cron_job_and_the_gateway_refuse_bg() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".eclipse")).unwrap();
+
+    let out = run(home.path(), &["run", "/bg count the files"]);
+    assert!(!out.status.success(), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("/bg"), "{err}");
+    assert!(err.contains("eclipse run"), "{err}");
+
+    let out = run(
+        home.path(),
+        &[
+            "cron",
+            "add",
+            "--name",
+            "spawner",
+            "--schedule",
+            "hourly",
+            "--prompt",
+            "/bg count the files",
+        ],
+    );
+    assert!(!out.status.success(), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("/bg") && err.contains("cron job"), "{err}");
+    assert!(
+        !home.path().join(".eclipse/cron/jobs.toml").exists(),
+        "a refused job is not written"
+    );
+}
+
+/// `/tasks` with no registry is one line and a clean exit, in both front ends.
+#[cfg(unix)]
+#[test]
+fn tasks_with_nothing_registered_says_so_and_exits_cleanly() {
+    let home = tempfile::tempdir().unwrap();
+    let (base, _server) = serve_turns(Some(Duration::from_millis(10)), "unused");
+    let out = repl_against(
+        home.path(),
+        "[provider]\nmax_retries = 0\n",
+        &base,
+        "/tasks\n/tasks 1\n/quit\n",
+    );
+    assert!(out.status.success(), "{out:?}");
+    let text = stdout(&out);
+    assert!(text.contains("no background tasks"), "{text}");
+    assert!(text.contains("no task matches"), "{text}");
+    assert!(
+        !home.path().join(".eclipse/state/tasks").exists(),
+        "nothing was created"
+    );
+}

@@ -805,6 +805,9 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
                     crate::tui::app::PickerKind::Model => "Switch ",
                     crate::tui::app::PickerKind::Provider => "Ask ",
                     crate::tui::app::PickerKind::Sessions => "Resume ",
+                    // Opening a task opens the session it runs in: the same verb, and the one the
+                    // reader is about to do.
+                    crate::tui::app::PickerKind::Tasks => "Open ",
                 },
                 Style::default().fg(DIM),
             ),
@@ -883,6 +886,14 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
                     Style::default().fg(FAINT),
                 )));
             }
+            // A task's detail is where it lives and what it last did: the id is what
+            // `eclipse --plain -s <id>` needs, and the last line is why a row is worth opening.
+            if picker.kind == crate::tui::app::PickerKind::Tasks && detail {
+                lines.push(Line::from(Span::styled(
+                    format!("     {} · {}", item.id, item.preview),
+                    Style::default().fg(FAINT),
+                )));
+            }
         } else if picker.kind == crate::tui::app::PickerKind::Provider && detail {
             lines.push(Line::from(Span::styled(
                 format!("     {}", item.preview),
@@ -929,6 +940,7 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
                 crate::tui::app::PickerKind::Sessions => " resume ",
                 crate::tui::app::PickerKind::Provider => " provider ",
                 crate::tui::app::PickerKind::Model => " model ",
+                crate::tui::app::PickerKind::Tasks => " tasks ",
             },
             Style::default().fg(ACCENT),
         ));
@@ -1908,8 +1920,11 @@ mod tests {
             .iter()
             .map(|c| c.symbol())
             .collect();
+        // The rows are capped and overrun is counted, so the last commands are not on this
+        // frame: what this asserts is a frame that draws the title, a row near the top, and the
+        // count of what did not fit.
         assert!(
-            screen.contains("commands") && screen.contains("/status"),
+            screen.contains("commands") && screen.contains("/bg") && screen.contains("more"),
             "{screen}"
         );
     }

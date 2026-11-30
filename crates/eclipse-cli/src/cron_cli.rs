@@ -433,6 +433,11 @@ pub fn add(
             crate::bang::refusal(crate::bang::Surface::Cron).expect("a job has no keyboard")
         );
     }
+    // A schedule that spawns background jobs is a fork bomb with a schedule: a job has no
+    // composer to return to, so the line is refused rather than stored to fail every tick.
+    if eclipse_core::tasks::bg_prompt(prompt).is_some() {
+        bail!("{}", eclipse_core::tasks::bg_refusal("a cron job"));
+    }
     if let Some(source) = schema {
         crate::read_schema(source)?;
     }

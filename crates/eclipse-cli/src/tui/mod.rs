@@ -186,6 +186,9 @@ pub struct Setup {
     /// What a `!command` runs under: the same `[tools] shell_isolate` the model's `shell` gets.
     /// Built by the caller, which has the config, so the two cannot disagree about the mode.
     pub sandbox: eclipse_core::sandbox::Sandbox,
+    /// `/bg` and `/tasks`: the registry and the flags a background run inherits. `None` when this
+    /// session has no state directory, and then both verbs say so instead of guessing.
+    pub spawner: Option<crate::bg::Spawner>,
 }
 
 /// Run the interface until the user quits. Blocking: call it from `block_in_place` (or a
@@ -206,6 +209,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
         clear_on_exit,
         hook_notes,
         sandbox,
+        spawner,
     } = setup;
     let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
     spawn_input(tx.clone());
@@ -253,6 +257,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
         agent: Arc::clone(&agent),
         allows: SessionAllows::new(),
         sandbox,
+        spawner,
     };
 
     let (guard, mut terminal) = Terminal::enter()?;
@@ -469,6 +474,32 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                                     }
                                 }
                             }
+                            Command::Bg(text) => match &l.spawner {
+                                None => app.note(
+                                    NoteKind::Warn,
+                                    "this session has no state directory, so `/bg` has nowhere to \
+                                     record a task",
+                                ),
+                                Some(spawner) => match spawner.spawn(&text, Some(app.model.as_str()))
+                                {
+                                    Ok(id) => app.note(
+                                        NoteKind::Info,
+                                        format!(
+                                            "background {id} — `/tasks` lists it; it keeps running \
+                                             whatever this prompt does"
+                                        ),
+                                    ),
+                                    Err(why) => app.note(NoteKind::Warn, format!("{why:#}")),
+                                },
+                            },
+                            Command::Tasks => match &l.spawner {
+                                None => app.note(
+                                    NoteKind::Warn,
+                                    "this session has no state directory, so there are no tasks to \
+                                     list",
+                                ),
+                                Some(spawner) => app.set_tasks(spawner.registry.list()),
+                            },
                             Command::Compress => {
                                 l.agent.compress_now();
                                 app.note(
@@ -527,6 +558,9 @@ struct Loop {
     allows: SessionAllows,
     /// For `!command`: the human types it, so the allowlist does not apply, but the sandbox does.
     sandbox: eclipse_core::sandbox::Sandbox,
+    /// `/bg` starts a process; `/tasks` reads what those processes wrote. One struct holds both,
+    /// because the registry and the spawner must be the same directory.
+    spawner: Option<crate::bg::Spawner>,
 }
 
 /// `/resume`: ask the store for the recent sessions and hand them to the picker.
@@ -821,7 +855,11 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                     .map(|p| (p.kind, p.current().cloned()))
                     .and_then(|(kind, item)| item.map(|i| (kind, i)));
                 return match chosen {
-                    Some((app::PickerKind::Sessions, item)) => Action::Resume(item.id),
+                    // A task is a session: opening it reads that transcript, whether the run
+                    // behind it is still writing or long finished.
+                    Some((app::PickerKind::Sessions | app::PickerKind::Tasks, item)) => {
+                        Action::Resume(item.id)
+                    }
                     // The list closes here; switching the model is the loop's job, because it
                     // holds the agent.
                     // Step one: the route names the next list, so the menu closes and a request
@@ -1187,6 +1225,11 @@ enum Command {
     /// `/retry`: the last question, again, against the same stored row (#224). The text is read in
     /// the loop, because the store is the loop's to reach for.
     Retry,
+    /// `/bg <prompt>`: start it as a task the composer returns from at once (#225). The spawn is
+    /// the loop's, because it holds the handles a child inherits.
+    Bg(String),
+    /// `/tasks`: list the background runs. Also the loop's: it reads the registry.
+    Tasks,
     /// Nothing ran: no such command here. The note saying so is already in the transcript.
     Unknown,
 }
@@ -1258,6 +1301,20 @@ fn command(app: &mut App, cmd: &str) -> Command {
         }
         "/clear" => app.clear_transcript(),
         "/retry" => return Command::Retry,
+        // The spawn and the registry read are the loop's: it owns the handles a child inherits,
+        // and the same one `/tasks` reads back. A missing argument is said here, where the
+        // composer can still be corrected.
+        "/bg" => {
+            if arg.trim().is_empty() {
+                app.note(
+                    NoteKind::Warn,
+                    "usage: /bg <prompt> — the run continues after this prompt returns",
+                );
+                return Command::Keep;
+            }
+            return Command::Bg(arg.to_string());
+        }
+        "/tasks" => return Command::Tasks,
         "/compress" => return Command::Compress,
         "/resume" => return Command::Sessions,
         "/model" => return Command::Ask(arg.to_string()),
@@ -1792,6 +1849,8 @@ mod tests {
                 "/new",
                 "/resume",
                 "/retry",
+                "/bg",
+                "/tasks",
                 "/model",
                 "/id",
                 "/settings",
@@ -1885,7 +1944,7 @@ mod tests {
         act(&mut a, key(KeyCode::Backspace));
         assert_eq!(menu_names(&a), ["/resume", "/settings", "/set", "/status"]);
         act(&mut a, key(KeyCode::Backspace));
-        assert_eq!(menu_names(&a).len(), 12, "back to the bare slash");
+        assert_eq!(menu_names(&a).len(), 14, "back to the bare slash");
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "an empty line has no menu");
 
@@ -2015,6 +2074,68 @@ mod tests {
             assert!(text.contains(c.name), "{} missing from\n{text}", c.name);
         }
         assert!(text.contains("tab") && text.contains("↑↓"), "{text}");
+    }
+
+    /// #225: `/tasks` is a list of sessions, so `enter` does what `enter` does on any list — and a
+    /// `/bg` with no question is said here, where the composer can still be corrected.
+    #[test]
+    fn tasks_opens_a_list_whose_enter_resumes_the_session_and_bg_needs_a_prompt() {
+        let mut a = app();
+        let mut live =
+            eclipse_core::tasks::Task::begun("1700000000000-1-0", "summarise the issues");
+        live.pid = std::process::id();
+        live.last = "tool read_file".into();
+        a.set_tasks(vec![live]);
+
+        let picker = a.picker.as_ref().expect("the list is up");
+        assert_eq!(picker.kind, app::PickerKind::Tasks);
+        assert_eq!(picker.title, "task");
+        assert_eq!(picker.count_label(), "1 tasks");
+        assert_eq!(picker.items[0].id, "1700000000000-1-0");
+        assert!(
+            picker.items[0].note.contains("running"),
+            "the state is beside the row: {:?}",
+            picker.items[0].note
+        );
+        assert!(
+            picker.items[0]
+                .preview
+                .contains(&format!("pid {}", std::process::id())),
+            "a live task prints the pid that stops it: {:?}",
+            picker.items[0].preview
+        );
+        assert_eq!(
+            act(&mut a, key(KeyCode::Enter)),
+            Action::Resume("1700000000000-1-0".into())
+        );
+
+        // Nothing registered: a note, and no list.
+        let mut empty = app();
+        empty.set_tasks(Vec::new());
+        assert!(empty.picker.is_none());
+        assert!(matches!(
+            empty.blocks.last(),
+            Some(Block::Note {
+                kind: NoteKind::Info,
+                ..
+            })
+        ));
+
+        // `/bg` with nothing after it, and with a question.
+        let mut a = app();
+        assert_eq!(command(&mut a, "/bg"), Command::Keep);
+        assert!(matches!(
+            a.blocks.last(),
+            Some(Block::Note {
+                kind: NoteKind::Warn,
+                ..
+            })
+        ));
+        assert_eq!(
+            command(&mut a, "/bg summarise the issues"),
+            Command::Bg("summarise the issues".into())
+        );
+        assert_eq!(command(&mut a, "/tasks"), Command::Tasks);
     }
 
     #[test]

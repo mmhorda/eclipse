@@ -345,6 +345,8 @@ mod tests {
             [
                 "/new",
                 "/retry",
+                "/bg",
+                "/tasks",
                 "/id",
                 "/settings",
                 "/set",

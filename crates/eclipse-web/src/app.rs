@@ -1789,6 +1789,14 @@ async fn chat(
     if req.message.trim().is_empty() {
         return Err(error(StatusCode::BAD_REQUEST, "message is empty"));
     }
+    // `/bg` needs a composer to return to and a registry of its own. The dashboard has neither,
+    // and sending the line to the model as prose would be a silent no.
+    if eclipse_core::tasks::bg_prompt(&req.message).is_some() {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            eclipse_core::tasks::bg_refusal("the dashboard"),
+        ));
+    }
     if req.max_iterations == Some(0) {
         return Err(error(
             StatusCode::BAD_REQUEST,
@@ -4117,10 +4125,20 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
         let r = app
+            .clone()
             .oneshot(chat_req(json!({"message": "x", "session_id": "../x"})))
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        // `/bg` is the composer's verb and its registry is the CLI's: refused here, in the same
+        // sentence `eclipse run` uses, rather than sent to the model as prose.
+        let r = app
+            .oneshot(chat_req(json!({"message": "/bg count the files"})))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let said = text(r).await;
+        assert!(said.contains("/bg") && said.contains("dashboard"), "{said}");
 
         let r = router(state(dir.path(), false))
             .oneshot(chat_req(json!({"message": "x"})))
