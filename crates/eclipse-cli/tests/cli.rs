@@ -4710,3 +4710,118 @@ fn gateway_status_exits_non_zero_when_the_unit_is_down() {
     assert!(out.status.success(), "{out:?}");
     assert!(stdout(&out).contains("is up"), "{}", stdout(&out));
 }
+
+/// One shared shape for the three unit commands: a fake `systemctl` on `PATH` that answers whatever
+/// the test needs, and a HOME with no units in it.
+#[cfg(unix)]
+fn with_fake_systemctl(exits_zero: bool, args: &[&str]) -> (Output, tempfile::TempDir) {
+    use std::os::unix::fs::PermissionsExt;
+
+    // The fake lives inside the same temp dir as HOME, so one TempDir owns both and nothing leaks.
+    let home = tempfile::tempdir().unwrap();
+    let bin = home.path().join("fake-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let fake = bin.join("systemctl");
+    std::fs::write(
+        &fake,
+        if exits_zero {
+            "#!/bin/sh\nexit 0\n"
+        } else {
+            "#!/bin/sh\necho 'Failed to disable unit: Interactive authentication required.' >&2\nexit 1\n"
+        },
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .args(args)
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .env("PATH", &bin)
+        .output()
+        .unwrap();
+    (out, home)
+}
+
+/// `stop` ignored the `disable --now` status and printed "stopped and disabled" either way: a
+/// gateway that refused to stop looked like a successful one.
+#[cfg(unix)]
+#[test]
+fn gateway_stop_says_it_failed_when_systemctl_did_not_take_it() {
+    let (out, _home) = with_fake_systemctl(false, &["gateway", "stop"]);
+    assert!(
+        !out.status.success(),
+        "a stop that did not happen is not a success: {out:?}"
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("may still be running"),
+        "the failure says what state the gateway may be in: {err}"
+    );
+    assert!(
+        !stdout(&out).contains("stopped and disabled"),
+        "and it does not claim it stopped: {}",
+        stdout(&out)
+    );
+
+    let (out, _home) = with_fake_systemctl(true, &["gateway", "stop"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("stopped and disabled"));
+}
+
+/// `cron install-timer` wrote both units, failed to enable the timer, printed the manual steps and
+/// exited 0 — a provisioning script saw a working schedule that does not tick.
+#[cfg(unix)]
+#[test]
+fn cron_install_timer_fails_when_the_timer_cannot_be_enabled() {
+    let (out, home) = with_fake_systemctl(false, &["cron", "install-timer"]);
+    assert!(
+        !out.status.success(),
+        "a timer that is written but not enabled is a failed install: {out:?}"
+    );
+    // The files are still written — the error is about enabling, and it names the directory.
+    let unit = home
+        .path()
+        .join(".config/systemd/user/eclipse-cron.service");
+    assert!(unit.is_file(), "the unit still lands on disk: {out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("did not enable the timer"),
+        "stderr names what failed: {err}"
+    );
+    assert!(
+        stdout(&out).contains("systemctl --user enable --now eclipse-cron.timer"),
+        "stdout carries the two commands to run: {}",
+        stdout(&out)
+    );
+}
+
+/// The same rule for the gateway unit. Needs the sibling `eclipse-gateway` binary, which the gate
+/// builds (`verify.sh` builds the workspace before the tests), so a tree that only built this crate
+/// says so instead of failing for the wrong reason.
+#[cfg(unix)]
+#[test]
+fn gateway_install_fails_when_the_unit_cannot_be_enabled() {
+    let beside =
+        std::path::Path::new(env!("CARGO_BIN_EXE_eclipse")).with_file_name("eclipse-gateway");
+    if !beside.is_file() {
+        eprintln!(
+            "skipped: {} is not built (run ./verify.sh)",
+            beside.display()
+        );
+        return;
+    }
+    let (out, home) = with_fake_systemctl(false, &["gateway", "install"]);
+    assert!(
+        !out.status.success(),
+        "a unit that is written but not enabled is a failed install: {out:?}"
+    );
+    assert!(
+        home.path()
+            .join(".config/systemd/user/eclipse-gateway.service")
+            .is_file(),
+        "the unit is still written, so the message can point at it: {out:?}"
+    );
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("did not enable it"), "{err}");
+}
