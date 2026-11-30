@@ -85,10 +85,10 @@ or keys. The one request it makes that is not a model call or yours is a daily u
 
 ## Where it stands
 
-**2026-11-29 · `v0.4.1` + M23 · 1 119 tests · `./verify.sh` green, and CI runs that script.** Every
-milestone in the plan has landed, and so has every named follow-up; what is left is M24 and M25 in
-`docs/TODO.md` and the `Later` list — requests that need a design pass before they are work, not a
-queue of features. The line to read if you are tracking progress is this one — it is updated with
+**2026-11-30 · `v0.5.5` + M25 · tests green, `./verify.sh` green.** The gateway is the one
+addition: one pid, one user unit, the dashboard and the OpenAI-compatible `/v1/chat/completions`
+endpoint in the same process, the scheduled upgrade check, and one-line health. What is left is the
+`Later` list — requests that need a design pass before they are work, not a queue of features. The line to read if you are tracking progress is this one — it is updated with
 the code, and `docs/TODO.md` is the long form with each milestone's acceptance criteria and its own
 "what it did not deliver" section.
 
@@ -120,6 +120,7 @@ the code, and `docs/TODO.md` is the long form with each milestone's acceptance c
 | M22 | Compaction: compiled handoff plus one bounded judgement pass | done |
 | M23 | Pinned sessions, tidy, rename, delete — in the CLI and the dashboard | done |
 | M24 | One catalogue of settings (`config set`, `/set`, dashboard), `eclipse doctor` | done |
+| M25 | The gateway: one process, one unit, the API and the web on one pid | done |
 | M26 | Cross-session recall: the archive injected as memory, on by default | done |
 | M23 | Sessions you can manage: pin, rename, delete, copy the id — terminal and web | done |
 | M26 | Cross-session recall: the archive injected as memory, `session_search` over it | done |

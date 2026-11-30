@@ -1408,6 +1408,55 @@ schedule forever.
 your user, with no root. To have jobs run while you are logged out, `loginctl enable-linger
 $USER` (that one needs root). `install.sh --with-timer` does the same thing during install.
 
+## The gateway (`eclipse gateway`)
+
+The gateway is the dashboard with the OpenAI-compatible API and the health readout inside
+one process — one pid serving both surfaces. It runs the same binary the dashboard runs
+(`eclipse-web`); the `gateway` subcommand is the unit writer and the foreground spelling.
+
+```sh
+eclipse gateway install     # write ~/.config/systemd/user/eclipse-gateway.service, enable it
+eclipse gateway run         # the foreground spelling of the same thing
+eclipse gateway status      # is the service up?
+eclipse gateway stop        # stop the service and disable the unit
+eclipse gateway uninstall   # stop, disable and remove the unit
+```
+
+The unit is a **user** unit (`Restart=always`, `RestartSec=5`, `WantedBy=default.target`), the
+same shape as the cron timer — no root, no system unit. A *deliberate stop* is
+`systemctl --user disable --now`: a stop is a fact about you, not a failure, and the unit must
+not restart you out of it. A crash does restart, by design. To run while you are logged out:
+`loginctl enable-linger $USER` (needs root).
+
+### The API: `/v1/chat/completions`
+
+The same process serves an OpenAI-shape endpoint, for a script or a chat client that talks
+to an OpenAI-compatible provider. It is headless — each call is one run:
+
+```sh
+curl -H "Authorization: Bearer <web.auth_token>" \
+     -H "Content-Type: application/json" \
+     -d '{"messages": [{"role": "user", "content": "hello"}]}' \
+     http://127.0.0.1:8787/v1/chat/completions
+```
+
+- Auth is the same `web.auth_token`, as `Authorization: Bearer <token>`, compared in
+  constant time. A browser cookie does **not** ride an API call.
+- `stream` is refused (HTTP 400) — a partial stream wearing an OpenAI shape is worse than a
+  flat one. `max_completion_tokens`/`max_tokens` are accepted and ignored rather than
+  mis-mapped onto the iteration budget; `model` is accepted and the configured model answers.
+- A fresh session per call, tools that need approval are **declined**, and the conversation is
+  flattened into one prompt with roles told to the model (not trusted as real roles).
+- `/healthz` reports `configured`, the cached model reachability probe (`model_reachable`,
+  refreshed once a minute) and `cron` (failed jobs, last tick) — one line, read, not probed.
+
+### The scheduled upgrade check
+
+The gateway runs `eclipse upgrade --check` on a schedule — `[gateway] check_interval_hours`
+(default 6; `0` turns it off) — and logs what it found. It **never installs anything**: a
+version change is a decision, and the gateway is not the place to make it. The check runs in
+the same process that serves the dashboard, so a wedged tick cannot take the dashboard with it.
+
 ## The REPL
 
 Run `eclipse` with no subcommand (optionally `eclipse -s <id>` to resume or name
