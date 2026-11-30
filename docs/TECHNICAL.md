@@ -560,8 +560,9 @@ untouched rather than faked.
 `OpenAiProvider` posts to the chat-completions endpoint with `reqwest` (rustls). The
 request carries `model`, `messages`, `temperature` (only if set), `stream: true` when
 streaming, and `tools` plus `tool_choice` when at least one tool is advertised. A bearer
-header is sent only if an API key is set. The client timeout is `provider.timeout_secs`
-for the **whole request, including a streamed body**.
+header is sent only if an API key is set. `provider.timeout_secs` is a **silence budget**: a
+connect timeout, plus a per-read idle timeout, never a whole-request deadline — a reply that keeps
+arriving is never cut (see "A timeout is a silence budget, not a deadline").
 
 **Request options.** `[provider]` exposes `top_p`, `seed`, `stop`, `reasoning_effort`,
 `parallel_tool_calls` and `tool_choice` as typed fields, and `extra_body` (JSON) as the
@@ -2153,8 +2154,9 @@ mitigated and not tested.
 
 ### Provider requests
 
-All provider calls have a total timeout (`provider.timeout_secs`, default 120 s, also
-bounding a streamed reply). The API key is sent only as a bearer header to the configured
+Every provider call is bounded by `provider.timeout_secs` (default 120 s) as a *silence budget*:
+a connect timeout and a per-read idle timeout, so a stream that stalls that long fails and a reply
+that keeps arriving is never cut. The API key is sent only as a bearer header to the configured
 `base_url` and is redacted in `Debug`/`config show` (the code has no logging layer).
 Error bodies from the provider are truncated to 300 characters before being shown.
 
