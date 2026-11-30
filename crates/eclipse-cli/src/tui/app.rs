@@ -176,11 +176,21 @@ impl History {
 
 pub struct App {
     pub blocks: Vec<Block>,
-    /// How many transcript lines have already been printed into the terminal's own scrollback.
-    /// The screen shows only the lines after this one; everything before is history the terminal
-    /// owns, which is why scrolling, selecting and copying are the terminal's business and not
-    /// this program's.
-    pub committed: usize,
+    /// How many transcript **blocks** have already been printed into the terminal's own
+    /// scrollback. The screen shows only what comes after them; everything before is history the
+    /// terminal owns, which is why scrolling, selecting and copying are the terminal's business
+    /// and not this program's.
+    ///
+    /// A count of blocks rather than of lines, because a line count is not a place: `^T` and a
+    /// resize both change the height of what was already printed, and a number that meant "line
+    /// 412" would then point into a transcript rearranged around it. Block boundaries do not move.
+    pub printed: usize,
+    /// The fold state each printed block was rendered at — `None` until it is printed. A block in
+    /// the scrollback cannot be folded or unfolded (a terminal has no way to rewrite it), so it
+    /// keeps rendering as it was printed, and `^T` governs the tail. Without this, unfolding a
+    /// block above the watermark inserts lines the printer has already passed, and the next frame
+    /// prints them again.
+    pub fold: Vec<Option<bool>>,
     pub input: String,
     /// Cursor position in `input`, as a character index.
     pub cursor: usize,
@@ -624,7 +634,8 @@ impl App {
             input: String::new(),
             cursor: 0,
             history: History::default(),
-            committed: 0,
+            printed: 0,
+            fold: Vec::new(),
             show_thinking: false,
             session: status.session.clone(),
             status,
@@ -755,7 +766,8 @@ impl App {
     /// replaced — kept, it makes the next transcript start at line N of a list that has fewer.
     pub fn clear_transcript(&mut self) {
         self.blocks.clear();
-        self.committed = 0;
+        self.printed = 0;
+        self.fold.clear();
     }
 
     /// Replace the transcript with a loaded session. The welcome pane goes: it describes a
@@ -1290,9 +1302,32 @@ impl App {
         }
     }
 
-    /// Show reasoning in full, or fold it back to its preview.
+    /// Show reasoning in full, or fold it back to its preview. Printed blocks keep the state they
+    /// were printed at; this governs the tail and everything printed from now on.
     pub fn toggle_thinking(&mut self) {
         self.show_thinking = !self.show_thinking;
+    }
+
+    /// The fold state block `index` renders at: its frozen one once printed, else the live flag.
+    pub fn fold_for(&self, index: usize) -> bool {
+        self.fold
+            .get(index)
+            .copied()
+            .flatten()
+            .unwrap_or(self.show_thinking)
+    }
+
+    /// Freeze everything before `upto` at the fold state it is about to be printed with.
+    pub fn freeze_printed(&mut self, upto: usize) {
+        if self.fold.len() < self.blocks.len() {
+            self.fold.resize(self.blocks.len(), None);
+        }
+        for slot in self.fold.iter_mut().take(upto) {
+            if slot.is_none() {
+                *slot = Some(self.show_thinking);
+            }
+        }
+        self.printed = upto;
     }
 }
 
