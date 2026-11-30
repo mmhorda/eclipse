@@ -17,6 +17,11 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   `SIGTERM` cancels the turn so the entry says `stopped` and the question stays in the session.
   `eclipse doctor` reports the stale ones. Refused by `eclipse run`, `cron add` and the gateway,
   where there is no composer to return to. (#225)
+- **`/profile`** — which profile this session is, from which file it was loaded, under which home,
+  and where its sessions are written; `/profile list` prints the same table `eclipse profiles list`
+  does. The four answers come from the same code `eclipse doctor` and `/settings` read, so the three
+  cannot disagree about a path. `/profile <name>` is refused: switching would mean a new config
+  file, a new home and a new store under one transcript. (#228)
 
 ## [0.7.0] — 2026-11-30
 

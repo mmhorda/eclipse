@@ -173,6 +173,9 @@ pub struct Setup {
     pub yes: bool,
     /// The config file this process read, for `/settings` and `/set`.
     pub config_path: Option<std::path::PathBuf>,
+    /// Which profile, from which file, under which home, writing sessions where — filled once by
+    /// the caller that read the config, so `/profile` cannot disagree with `eclipse doctor`.
+    pub place: Option<eclipse_core::config::Where>,
     /// Where the update badge is read from, when there is anything to watch. A watch rather than
     /// a string: the badge lasts as long as the install is behind, so the interface asks again
     /// instead of printing a notice that scrolls away.
@@ -205,6 +208,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
         history,
         yes,
         config_path,
+        place,
         update,
         clear_on_exit,
         hook_notes,
@@ -247,7 +251,8 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     app.update = app.update_watch.as_ref().and_then(|w| w.read());
     app.session = session;
     app.status.session = app.session.clone();
-    app.config_path = config_path.clone();
+    app.config_path = config_path;
+    app.place = place;
     let agent = Arc::new(agent);
     // One set for the whole interface session: "allow shell for this session" has to answer
     // the next `shell` without a modal, including the one in the next turn.
@@ -1286,6 +1291,21 @@ fn command(app: &mut App, cmd: &str) -> Command {
             app.note(NoteKind::Info, detail.trim_start().to_string());
         }
         "/settings" => app.note(NoteKind::Info, settings_table(app)),
+        // `#228`: which profile, from which file, under which home. `list` is the same renderer
+        // `eclipse profiles list` prints, and a name is refused because a profile is a config
+        // file, a home and a store — none of which this transcript can change underneath itself.
+        "/profile" => match (&app.place, arg.trim()) {
+            (None, _) => app.note(
+                NoteKind::Info,
+                "this interface was started without a config file: nothing to report",
+            ),
+            (Some(place), "") => app.note(NoteKind::Info, crate::profiles_cli::one(place)),
+            (Some(place), "list") => app.note(
+                NoteKind::Info,
+                crate::profiles_cli::list(place, &eclipse_core::config::process_env),
+            ),
+            (Some(_), name) => app.note(NoteKind::Warn, crate::profiles_cli::refusal(name)),
+        },
         "/set" => {
             let words: Vec<&str> = arg.split_whitespace().collect();
             match words.split_first() {
@@ -1853,6 +1873,7 @@ mod tests {
                 "/tasks",
                 "/model",
                 "/id",
+                "/profile",
                 "/settings",
                 "/set",
                 "/status",
@@ -1944,7 +1965,7 @@ mod tests {
         act(&mut a, key(KeyCode::Backspace));
         assert_eq!(menu_names(&a), ["/resume", "/settings", "/set", "/status"]);
         act(&mut a, key(KeyCode::Backspace));
-        assert_eq!(menu_names(&a).len(), 14, "back to the bare slash");
+        assert_eq!(menu_names(&a).len(), 15, "back to the bare slash");
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "an empty line has no menu");
 

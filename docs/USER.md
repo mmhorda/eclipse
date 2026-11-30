@@ -1602,6 +1602,7 @@ you> ...
 | `/help` | list the commands |
 | `/new` | start a new session on the next message |
 | `/id` | print the current session id (`(none yet)` before the first message) |
+| `/profile` | which profile this session is, from which file, under which home (`/profile list` shows every profile) |
 | `/status` | tokens, cache and timings for this process |
 | `/compress`, `/compact` | compact this session now: from the next message on, the first turn and the newest turns stay verbatim and the middle is the compiled handoff |
 | `/bg <prompt>` | start it as a task that keeps running after this prompt comes back |
@@ -1668,6 +1669,45 @@ appears in the transcript as a dim note — still not part of the session.
 - **Interactive only.** `eclipse run`, `eclipse cron add` and the gateway refuse a `!` line instead
   of running it: there is nobody at a keyboard there, and "run what the caller sent" is remote
   execution with a friendlier name.
+
+## Which profile, which home: `/profile`
+
+A profile is three things at once — a config file, a home and a session store — and every one of
+them can be wrong in a way that reads as a different bug: a question answered by another provider,
+a session `/resume` cannot find because it was written under another store, a skill or plugin that
+is not there because it lives in the other profile. `eclipse --profile lab` says which profile it
+picked once, in the launch panel, and then never again. `/profile` asks it from inside the session:
+
+```console
+you> /profile
+profile: lab
+  config    /home/you/.eclipse/config.toml
+  overlay   /home/you/.eclipse/profiles/lab/config.toml — this profile's own, read after the base so it wins
+  home      /home/you/.eclipse
+  sessions  /home/you/.eclipse/profiles/lab/state/sessions (18 sessions)
+
+note: this session cannot switch profiles; `/new` starts a fresh session and `--profile <name>` starts one in that profile
+```
+
+These are the paths `eclipse doctor` and `/settings` report, computed by the same code: the base
+file this process actually read (`--config` if you gave one, not the default path), the profile's
+own overlay when it has one (`profiles/<name>/config.toml` — the file that wins, and the one
+`config set --profile` writes), the root (`~/.eclipse`, or `$ECLIPSE_HOME`), and the sessions
+directory (`[sessions] dir` when it is set, so a profile pointed at another disk says so). The
+count is what `/resume` will offer you: the sessions in that profile's store, read from the store
+itself (an install that has not been opened since sessions moved to a database has its `.jsonl`
+files counted instead, because opening it to count would import them).
+
+- `/profile` — this session. `profile: default (the default profile)` when none was chosen.
+- `/profile list` — the same table `eclipse profiles list` prints: every profile, its session
+  count, and whether it has a config overlay and its own plugins. Marks the one in effect with `*`.
+- `/profile <name>` — refused. Switching would mean a new model, a new home and a new store under
+  one transcript, and the transcript is the thing that must not be ambiguous. `/new` starts a fresh
+  session in the profile you are already in; `--profile <name>` (or `ECLIPSE_PROFILE`) starts a
+  session in another.
+
+Nothing about a session changes: `/profile` and `/profile list` print, and `/profile <name>`
+refuses without touching the transcript or the store.
 
 ## Background tasks: `/bg` and `/tasks`
 
@@ -2850,6 +2890,7 @@ row each (the command, its argument, one line of help; at most eight rows, then 
 | `/resume` (also `/sessions`) | open a stored session (↑↓ move, type to filter, enter) |
 | `/model` | pick a model, and the route it comes from (↑↓ move, enter) |
 | `/id` | show the current session id |
+| `/profile` | which profile, from which file, under which home (`/profile list` shows every profile) |
 | `/status` | tokens, cache, timings for this process |
 | `/retry` | run the last question again — one question, another answer, nothing stored twice |
 | `/bg <prompt>` | start it as a task that keeps running after this prompt comes back |

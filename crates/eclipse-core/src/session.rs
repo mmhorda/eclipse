@@ -1817,6 +1817,14 @@ impl Db {
 /// The database file inside the session directory.
 const DB_FILE: &str = "sessions.db";
 
+/// The file a store keeps its sessions in, under the directory it was given.
+///
+/// Public because a verb that only *counts* them must not open one: [`SessionStore::list`]
+/// creates the directory, the database and its schema on first use, and a report is not a write.
+pub fn db_path(dir: &Path) -> PathBuf {
+    dir.join(DB_FILE)
+}
+
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS sessions (
   id          TEXT PRIMARY KEY,
