@@ -404,12 +404,23 @@ impl OpenAiProvider {
         tools: &[ToolSpec],
         patch: &crate::hooks::RequestPatch,
     ) -> Value {
-        // Reasoning is kept off the wire unless the profile says the backend wants it.
+        // Reasoning is echoed only as far as it can still do any work. Inside the turn that
+        // produced it, a backend with interleaved thinking needs it to continue its own plan.
+        // On a turn that has already finished, it is text the model spent and acted on: sending
+        // it again is charged to the window every request, for the rest of the session, and a
+        // long session ends up paying for every thought it ever had. `send_reasoning` decides
+        // whether the current turn's thinking goes out at all; this decides how far back it
+        // reaches, and it reaches no further than the newest user message.
+        let live_from = messages
+            .iter()
+            .rposition(|m| m.role == Role::User)
+            .unwrap_or(0);
         let wire_messages: Vec<Value> = messages
             .iter()
-            .map(|m| {
+            .enumerate()
+            .map(|(i, m)| {
                 let mut v = serde_json::to_value(m).expect("a message serializes");
-                if !self.profile.send_reasoning {
+                if !self.profile.send_reasoning || i < live_from {
                     if let Some(obj) = v.as_object_mut() {
                         obj.remove("reasoning_content");
                     }
@@ -1173,6 +1184,39 @@ mod tests {
         assert!(
             body["messages"][0].get("reasoning_content").is_none(),
             "a backend that did not ask for it must not see it: {body}"
+        );
+    }
+
+    /// Reasoning belongs to the turn that produced it. Once the user has spoken again, that
+    /// thinking is text the model already spent and acted on — re-sending it charges every later
+    /// request for a decision that has been made, and a long session pays for all of them.
+    #[test]
+    fn reasoning_stops_at_the_end_of_its_turn() {
+        let p = OpenAiProvider::new(&cfg("http://h/v1")).unwrap();
+
+        let mut first = Message::assistant("worked on the old thing");
+        first.reasoning = Some("old thinking".into());
+        let mut second = Message::assistant("tool call in the live turn");
+        second.reasoning = Some("live thinking".into());
+
+        let history = [
+            Message::user("do the old thing"),
+            first,
+            Message::tool_result("c1", "ok"),
+            Message::user("now do the new thing"),
+            second,
+        ];
+        let body = p.request_body(&history, &[]);
+        let msgs = body["messages"].as_array().unwrap();
+
+        assert!(
+            msgs[1].get("reasoning_content").is_none(),
+            "the finished turn's thinking is not sent again: {body}"
+        );
+        assert_eq!(
+            msgs[4]["reasoning_content"],
+            json!("live thinking"),
+            "the turn in progress still carries its own plan: {body}"
         );
     }
 

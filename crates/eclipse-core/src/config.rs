@@ -673,6 +673,12 @@ pub struct ToolsConfig {
     pub workspace_root: Option<PathBuf>,
     pub read_file: Policy,
     pub write_file: Policy,
+    /// Above this many bytes, clobbering an existing file with `write_file` needs `force`.
+    /// A rewrite carries the whole file as a tool-call argument, and that argument stays in the
+    /// conversation for the rest of the session — the single most expensive way to change a line.
+    /// `0` switches the guard off.
+    #[serde(default = "default_rewrite_guard")]
+    pub rewrite_guard_bytes: usize,
     /// The `patch` tool: a targeted edit of a file that already exists. Same default as
     /// `write_file`, because it is the same side effect, more carefully aimed.
     pub patch: Policy,
@@ -756,6 +762,13 @@ fn default_hidden_paths() -> Vec<PathBuf> {
         .collect()
 }
 
+/// 32 KB: large enough that no honest one-shot rewrite trips it (a README, a config file, a
+/// script), small enough that the files worth patching — a single-file app, a long document —
+/// are guarded. A rewrite of something bigger is a decision, not an accident.
+fn default_rewrite_guard() -> usize {
+    32 * 1024
+}
+
 impl Default for ToolsConfig {
     fn default() -> Self {
         Self {
@@ -765,6 +778,7 @@ impl Default for ToolsConfig {
             // refuse the rest, so the refusal — not a prompt — is what keeps them honest. Asking
             // on top of a boundary that already holds is the noise that teaches `y`.
             write_file: Policy::Allow,
+            rewrite_guard_bytes: default_rewrite_guard(),
             patch: Policy::Allow,
             shell: Policy::Ask,
             fetch: Policy::Ask,
