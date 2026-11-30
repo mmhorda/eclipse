@@ -2371,9 +2371,14 @@ on the next render, not only in the tab that made it. The picker's rows are buil
 1. `guard_local_origin` (applies to every route, `/healthz` included):
    - the `Host` header must be `127.0.0.1`, `::1` or `localhost` (hostname compared; any
      port) else **403**; a missing Host is also 403;
-   - if an `Origin` header is present it must be `http://<the Host authority>`
-     (case-insensitive comparison, port included), else 403 (so `Origin: null`, `https://`
-     origins and other local ports are rejected);
+   - `GET`/`HEAD`/`OPTIONS` are exempt from the origin half — nothing that reads is what CSRF is
+     about — and a request with **no** `Origin` header passes it as a form post;
+   - otherwise the `Origin` authority must equal the `Host` authority (case-insensitive, port
+     included). `POST /login` with `Origin: null` is allowed: the credential is in the body, and
+     refusing only locks out a browser pane that reports no origin;
+   - a foreign origin is still allowed when the request carries that session's valid
+     `x-eclipse-csrf` token (`logins.csrf_ok`), which only a page served from here can read;
+   - everything else is 403;
    - it adds `Content-Security-Policy: default-src 'none'; script-src 'unsafe-inline';
      style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; form-action 'self';
      frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`,
