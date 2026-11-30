@@ -1665,7 +1665,16 @@ mod tests {
             text.contains("/resume") && text.contains("open a stored session"),
             "{text}"
         );
-        assert!(text.contains("/model [number|name]"), "{text}");
+        // `/model` takes an argument but the menu does not spell it: the way in is the picker, and
+        // `[number|name]` was the first thing a reader learned instead of the thing to press.
+        assert!(
+            text.contains("/model") && !text.contains("[number|name]"),
+            "{text}"
+        );
+        assert!(
+            text.contains("pick a model (↑↓, enter)"),
+            "the row says what happens, in the shape /resume already had: {text}"
+        );
         let marked: Vec<&Line> = lines
             .iter()
             .filter(|l| l.spans.iter().any(|s| s.content.starts_with("› ")))

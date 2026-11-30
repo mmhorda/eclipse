@@ -29,14 +29,38 @@ impl Front {
     }
 }
 
+/// Whether a command takes an argument, and how `/help` spells it.
+///
+/// The two are not the same question. `/model 3` still switches a model, but the way in is the
+/// picker, and `[number|name]` in the table taught the syntax first — a reader memorised a shape
+/// they never need. So a command can take an argument without the table advertising one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Args {
+    /// Takes none, and `parse` refuses a trailing word: `/new something` must not start a session
+    /// called "something".
+    None,
+    /// Takes one, and the table spells the shape after the name: `/set <key> <value>`.
+    Shown(&'static str),
+    /// Takes one, but the table does not spell it: the interactive way in is the one to learn.
+    Unshown,
+}
+
+impl Args {
+    /// Whether a trailing word is accepted at all. `Shown` and `Unshown` both say yes; they differ
+    /// only in whether `/help` teaches the shape.
+    pub fn takes(self) -> bool {
+        !matches!(self, Args::None)
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Command {
     /// The canonical word, with its slash: `/new`.
     pub name: &'static str,
     /// Other words that run the same command; `/resume` is also `/sessions`.
     pub aliases: &'static [&'static str],
-    /// Set where the command takes an argument, written as it should read in `/help`.
-    pub args: Option<&'static str>,
+    /// Whether an argument is accepted, and whether the table spells it. See [`Args`].
+    pub args: Args,
     /// One line, no trailing full stop.
     pub help: &'static str,
     pub front: Front,
@@ -50,88 +74,89 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "/new",
         aliases: &[],
-        args: None,
+        args: Args::None,
         help: "start a new session",
         front: Front::Both,
     },
     Command {
         name: "/resume",
         aliases: &["/sessions"],
-        args: None,
+        args: Args::None,
         help: "open a stored session (↑↓, enter)",
         front: Front::Tui,
     },
     Command {
         name: "/model",
         aliases: &[],
-        args: Some("[number|name]"),
-        help: "list the models this endpoint serves, or switch to one",
+        args: Args::Unshown,
+        help: "pick a model (↑↓, enter)",
         front: Front::Tui,
     },
     Command {
         name: "/id",
         aliases: &[],
-        args: None,
+        args: Args::None,
         help: "show the current session id",
         front: Front::Both,
     },
     Command {
         name: "/settings",
         aliases: &[],
-        args: None,
+        args: Args::None,
         help: "the keys this build reads, and what each is set to",
         front: Front::Both,
     },
     Command {
         name: "/set",
         aliases: &[],
-        args: Some("<key> <value>"),
+        args: Args::Shown("<key> <value>"),
         help: "write one setting; the next run uses it",
         front: Front::Both,
     },
     Command {
         name: "/status",
         aliases: &[],
-        args: None,
+        args: Args::None,
         help: "tokens, cache, timings for this process",
         front: Front::Both,
     },
     Command {
         name: "/compress",
         aliases: &["/compact"],
-        args: None,
+        args: Args::None,
         help: "replace this session's older turns with the compiled handoff now",
         front: Front::Both,
     },
     Command {
         name: "/clear",
         aliases: &[],
-        args: None,
+        args: Args::None,
         help: "clear the transcript",
         front: Front::Tui,
     },
     Command {
         name: "/help",
         aliases: &[],
-        args: None,
+        args: Args::None,
         help: "list the commands",
         front: Front::Both,
     },
     Command {
         name: "/exit",
         aliases: &["/quit"],
-        args: None,
+        args: Args::None,
         help: "quit",
         front: Front::Both,
     },
 ];
 
 impl Command {
-    /// `/model [number|name]`: the name and its argument, as `/help` and the menu show it.
+    /// `/set <key> <value>`: the name and its argument, as `/help` and the menu show it. A command
+    /// whose arguments are `Unshown` is just its name — the table does not teach that syntax.
     pub fn label(&self) -> String {
         match self.args {
-            Some(args) => format!("{} {args}", self.name),
-            None => self.name.to_string(),
+            Args::Shown(args) => format!("{} {args}", self.name),
+            Args::None | Args::Unshown => self.name.to_string(),
         }
     }
 
@@ -152,7 +177,7 @@ impl Command {
     /// argument gets a space after it, so the next key is the argument.
     pub fn fill(&self, prefix: &str) -> String {
         let word = self.spelling(prefix);
-        if self.args.is_some() {
+        if self.args.takes() {
             format!("{word} ")
         } else {
             word.to_string()
@@ -227,7 +252,7 @@ pub fn parse(line: &str, front: Front) -> Parsed<'_> {
     match lookup(word) {
         None => Parsed::Unknown(line),
         Some(c) if !c.front.serves(front) => Parsed::Elsewhere(c),
-        Some(c) if !rest.is_empty() && c.args.is_none() => Parsed::Unknown(line),
+        Some(c) if !rest.is_empty() && !c.args.takes() => Parsed::Unknown(line),
         Some(c) => Parsed::Run(c, rest),
     }
 }
@@ -268,6 +293,50 @@ mod tests {
 
     fn names(found: &[&Command]) -> Vec<&'static str> {
         found.iter().map(|c| c.name).collect()
+    }
+
+    /// An argument a command accepts but the table does not advertise still parses.
+    ///
+    /// `/model 3` is kept because a name is not always easy to type; what changed is the *hint*,
+    /// so `/help` no longer teaches the positional form as the way to switch a model.
+    #[test]
+    fn an_unshown_argument_still_parses_but_is_not_in_the_table() {
+        let help = help(Front::Tui);
+        let model_row = help
+            .lines()
+            .find(|l| l.starts_with("/model"))
+            .unwrap_or_default();
+        assert!(
+            model_row.contains("pick a model (↑↓, enter)"),
+            "the row says what happens, in /resume's shape: {model_row:?}"
+        );
+        assert!(
+            !help.contains("[number|name]"),
+            "and no longer teaches the syntax the picker replaced:\n{help}"
+        );
+        assert!(
+            help.contains("/set <key> <value>"),
+            "a command whose arguments are the way in still spells them:\n{help}"
+        );
+
+        // Behaviour is untouched: a number or a name still resolves, and a command that takes no
+        // argument still refuses one.
+        match parse("/model 3", Front::Tui) {
+            Parsed::Run(c, rest) => {
+                assert_eq!(c.name, "/model");
+                assert_eq!(rest, "3");
+            }
+            other => panic!("/model 3 must still run: {other:?}"),
+        }
+        assert!(matches!(
+            parse("/new something", Front::Tui),
+            Parsed::Unknown(_)
+        ));
+        assert!(matches!(parse("/model", Front::Tui), Parsed::Run(..)));
+        // Completing it leaves a space, because the picker is not the only way in.
+        let model = lookup("/model").expect("in the table");
+        assert_eq!(model.fill("/mo"), "/model ");
+        assert_eq!(model.label(), "/model", "and the label is just its name");
     }
 
     #[test]
@@ -403,7 +472,7 @@ mod tests {
         let col = |l: &str, needle: &str| l.find(needle);
         assert_eq!(
             col(tui.lines().nth(1).unwrap_or(""), "open a stored"),
-            col(tui.lines().nth(2).unwrap_or(""), "list the models")
+            col(tui.lines().nth(2).unwrap_or(""), "pick a model")
         );
         assert!(tui.lines().all(|l| l == l.trim_end()));
 
