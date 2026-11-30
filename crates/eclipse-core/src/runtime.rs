@@ -1950,6 +1950,10 @@ Rules, and an answer that breaks them is thrown away whole:
         let mut malformed_in_a_row = 0usize;
         // Whether this run already spent its one retry on a reply that was not the right shape.
         let mut schema_refused = false;
+        // The reply the schema refused and why, kept for the case where the budget runs out before
+        // the retry can happen: the run then reports the parse error rather than a budget error it
+        // did not really hit.
+        let mut schema_miss: Option<(String, String)> = None;
         // The budget this run was given, not the agent's default: `run --max-iterations 3`
         // and the dashboard's POST body are per run, and the error has to name the number
         // that actually applied.
@@ -2176,6 +2180,7 @@ Rules, and an answer that breaks them is thrown away whole:
                         // into a negotiation.
                         if !schema_refused {
                             schema_refused = true;
+                            schema_miss = Some((error.clone(), text.clone()));
                             on_event(AgentEvent::SchemaRejected {
                                 error: error.clone(),
                                 retrying: true,
@@ -2401,6 +2406,16 @@ Rules, and an answer that breaks them is thrown away whole:
             }
         }
         *turns = budget;
+        // The retry was announced but the loop had no request left to spend on it. Close the pair
+        // the event doc promises (`retrying: true` then `false`) and report what actually went
+        // wrong: a `--schema` run that produced unparseable JSON did not fail on its budget.
+        if let Some((error, reply)) = schema_miss {
+            on_event(AgentEvent::SchemaRejected {
+                error: error.clone(),
+                retrying: false,
+            });
+            return Err(Error::Unparsed { error, reply });
+        }
         Err(Error::MaxIterations(budget))
     }
 }
@@ -4545,6 +4560,59 @@ mod tests {
             .collect();
         // The system prompt is assembled per request, never stored, so it is not in here.
         assert_eq!(roles, ["user", "assistant", "user", "assistant"]);
+    }
+
+    /// A budget of one request cannot fund the retry it just announced, and the run says so.
+    ///
+    /// `max_iterations = 1` + `--schema`: the first unparseable reply emits `SchemaRejected
+    /// { retrying: true }`, `continue`s, and the loop ends. It used to end at `MaxIterations`, so
+    /// the caller was told `retrying: false` never came and the error kind was the budget's when the
+    /// reply — not the budget — was the problem.
+    #[tokio::test]
+    async fn an_unparseable_reply_out_of_budget_reports_the_parse_error_not_the_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![Message::assistant(r#"{"goal": "ship M15"}"#)]);
+        let a = agent(p.clone(), dir.path(), 4);
+        let events = std::sync::Mutex::new(Vec::new());
+        let outcome: Result<Typed<Plan>> = a
+            .run_typed(
+                Some("t1"),
+                "plan it",
+                plan_schema(),
+                &AllowAll,
+                &|e| events.lock().unwrap().push(e),
+                &RunOptions {
+                    max_iterations: Some(1),
+                    ..Default::default()
+                },
+            )
+            .await;
+        match outcome {
+            Err(Error::Unparsed { error, reply }) => {
+                assert!(
+                    error.contains("missing field `steps`"),
+                    "the parse error is the answer: {error}"
+                );
+                assert!(
+                    reply.contains("ship M15"),
+                    "and it carries the reply that missed: {reply}"
+                );
+            }
+            other => panic!("expected the parse error, got {other:?}"),
+        }
+        // The pair the event doc promises: announced, then closed. A `true` with no `false` leaves a
+        // dashboard showing a retry forever.
+        let events = events.into_inner().unwrap();
+        let rejections: Vec<bool> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::SchemaRejected { retrying, .. } => Some(*retrying),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(rejections, vec![true, false]);
+        // And no second request was made — the budget was one.
+        assert_eq!(p.seen.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]
