@@ -1274,51 +1274,61 @@ impl SessionStore {
             return Ok(Vec::new());
         }
         let limit = limit.clamp(1, 1000) as i64;
-        self.with_db(|db| {
-            let mut out = Vec::new();
-            if db.fts {
-                // Every term quoted: a search box is not a place to raise a syntax error,
-                // and doubled quotes are how FTS5 escapes one.
-                let terms: Vec<String> = q
-                    .split_whitespace()
-                    .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
-                    .collect();
-                let mut stmt = db.conn.prepare(
-                    "SELECT session_id, seq, content FROM messages_fts
-                     WHERE messages_fts MATCH ?1 LIMIT ?2",
-                )?;
-                let rows = stmt.query_map(params![terms.join(" "), limit], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                })?;
-                for row in rows {
-                    let (session_id, seq, content) = row?;
-                    out.push(hit(&db.conn, session_id, seq, &content)?);
-                }
-            } else {
-                let mut stmt = db.conn.prepare(
-                    "SELECT session_id, seq, body FROM messages
-                     WHERE body LIKE '%' || ?1 || '%' ORDER BY at_ms DESC LIMIT ?2",
-                )?;
-                let rows = stmt.query_map(params![q, limit], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, i64>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                })?;
-                for row in rows {
-                    let (session_id, seq, body) = row?;
-                    let message: Message = serde_json::from_str(&body)
-                        .map_err(|e| Error::Session(format!("{session_id}:{seq}: {e}")))?;
-                    out.push(hit(&db.conn, session_id, seq, &searchable(&message))?);
-                }
+        self.with_db(|db| Self::search_in(db, q, limit, db.fts))
+    }
+
+    /// Search one backend's way.
+    ///
+    /// `use_fts = false` is the fallback a build without FTS5 takes. It is a parameter rather than
+    /// a read of `db.fts` so the tests can hold the fallback to the same answers on a build that
+    /// has FTS5 — the two must agree, because which one runs depends on how SQLite was compiled
+    /// and nobody should get different results from two installs.
+    fn search_in(db: &Db, q: &str, limit: i64, use_fts: bool) -> Result<Vec<SearchHit>> {
+        let mut out = Vec::new();
+        if use_fts {
+            // Every term quoted: a search box is not a place to raise a syntax error,
+            // and doubled quotes are how FTS5 escapes one.
+            let terms: Vec<String> = q
+                .split_whitespace()
+                .map(|t| format!("\"{}\"", t.replace('"', "\"\"")))
+                .collect();
+            let mut stmt = db.conn.prepare(
+                "SELECT session_id, seq, content FROM messages_fts
+                 WHERE messages_fts MATCH ?1 LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![terms.join(" "), limit], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (session_id, seq, content) = row?;
+                out.push(hit(&db.conn, session_id, seq, &content)?);
             }
-            Ok(out)
-        })
+        } else {
+            // `ESCAPE '\'` and an escaped literal: `%` and `_` mean themselves in a search box, so
+            // `100%` finds the text `100%` and not everything containing `100`.
+            let mut stmt = db.conn.prepare(
+                "SELECT session_id, seq, body FROM messages
+                 WHERE body LIKE '%' || ?1 || '%' ESCAPE '\\' ORDER BY at_ms DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(params![like_literal(q), limit], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })?;
+            for row in rows {
+                let (session_id, seq, body) = row?;
+                let message: Message = serde_json::from_str(&body)
+                    .map_err(|e| Error::Session(format!("{session_id}:{seq}: {e}")))?;
+                out.push(hit(&db.conn, session_id, seq, &searchable(&message))?);
+            }
+        }
+        Ok(out)
     }
 
     /// Whether full-text search is available (the bundled library normally has it).
@@ -1352,6 +1362,19 @@ fn hit(conn: &Connection, session_id: String, seq: i64, content: &str) -> Result
         role,
         snippet: snippet(content, 160),
     })
+}
+
+/// A search string as a `LIKE` literal: `\`, `%` and `_` mean themselves in a search box, and the
+/// query's `ESCAPE '\'` is what keeps them from being wildcards.
+fn like_literal(q: &str) -> String {
+    let mut out = String::with_capacity(q.len());
+    for c in q.chars() {
+        if matches!(c, '\\' | '%' | '_') {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// The text a message contributes to search: its content plus any tool call arguments,
@@ -2899,6 +2922,59 @@ mod tests {
 
         assert!(store.search("nothing-said-this", 10).unwrap().is_empty());
         assert!(store.search("   ", 10).unwrap().is_empty());
+    }
+
+    #[test]
+    fn search_treats_percent_and_underscore_as_text_not_wildcards() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.new_id();
+        store
+            .append(&id, &Message::user("disk is 100% full"))
+            .unwrap();
+        store
+            .append(&id, &Message::user("disk is 100 percent full"))
+            .unwrap();
+        store
+            .append(&id, &Message::user("the file a_b.txt is here"))
+            .unwrap();
+        store
+            .append(&id, &Message::user("the file axb.txt is not"))
+            .unwrap();
+
+        // The fallback is the branch that can promise substrings, so this is the branch where a
+        // wildcard would be a lie. (FTS5 is token-based: it would match `100` inside `100 percent`,
+        // which is its documented behaviour, not a wildcard.)
+        store
+            .with_db(|db| {
+                let percent = SessionStore::search_in(db, "100%", 10, false).unwrap();
+                assert_eq!(
+                    percent.len(),
+                    1,
+                    "`100%` is a substring, not `100` plus a wildcard: {percent:?}"
+                );
+                assert!(percent[0].snippet.contains("100% full"));
+
+                let underscore = SessionStore::search_in(db, "a_b.txt", 10, false).unwrap();
+                assert_eq!(
+                    underscore.len(),
+                    1,
+                    "`_` is a character, not any character: {underscore:?}"
+                );
+                assert!(underscore[0].snippet.contains("a_b.txt"));
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// The escaping itself, where it can be seen: `\`, `%` and `_` each gain one backslash, and the
+    /// query's `ESCAPE '\'` is what makes them text again.
+    #[test]
+    fn a_like_literal_escapes_every_wildcard_character() {
+        assert_eq!(like_literal("plain"), "plain");
+        assert_eq!(like_literal("100%"), r"100\%");
+        assert_eq!(like_literal("a_b"), r"a\_b");
+        assert_eq!(like_literal(r"C:\temp"), r"C:\\temp");
     }
 
     #[test]
