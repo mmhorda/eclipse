@@ -363,11 +363,11 @@ impl Registry {
         };
         task.state = state;
         task.detail = detail.to_string();
-        task.last = if detail.is_empty() {
-            state.word().to_string()
-        } else {
-            detail.to_string()
-        };
+        // An empty detail means the run simply ended: `last` keeps what it actually did
+        // (`replied`), because a row that says `done` beside `done` says it twice.
+        if !detail.is_empty() {
+            task.last = detail.to_string();
+        }
         task.updated_ms = now_ms();
         self.write(&task)
     }
@@ -659,6 +659,16 @@ mod tests {
         assert_eq!(ended.state, State::Failed);
         assert_eq!(ended.detail, "the model refused the shape");
         assert_eq!(ended.last, "the model refused the shape");
+
+        // A clean finish keeps what the run last *did*: the row already says `done`, and
+        // `done` beside `done` is the same word twice.
+        let clean = Task::begun("701-7-1", "do the thing");
+        registry.write(&clean).unwrap();
+        Tracker::new(registry.clone(), "701-7-1").finish(State::Done, "");
+        let finished = registry.load("701-7-1").unwrap();
+        assert_eq!(finished.state, State::Done);
+        assert_eq!(finished.last, "thinking", "what it was doing when it ended");
+        assert!(finished.detail.is_empty());
     }
 
     #[test]
