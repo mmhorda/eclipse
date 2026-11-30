@@ -260,11 +260,24 @@ pub enum ShellAsk {
 ///
 /// Only the file *names* are ever printed (`config show`); values are secrets by
 /// assumption, since that is what this file is for.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct Dotenv {
     /// Files that existed and were read, in read order.
     pub files: Vec<PathBuf>,
     pub values: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for Dotenv {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // The file names, and the *names* of what they set — never the values. This file exists
+        // to hold secrets, `Config` derives `Debug`, and `Config` holds this: one `{cfg:?}` in a
+        // panic message or a failing `assert_eq!` would otherwise print the whole secrets file.
+        // The key names stay, because "which variables came from where" is the useful half.
+        f.debug_struct("Dotenv")
+            .field("files", &self.files)
+            .field("keys", &self.values.keys().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 impl Dotenv {
@@ -2751,6 +2764,42 @@ mod tests {
         c.web.auth_token = Some("s3cret-token-value".into());
         assert!(!format!("{c:?}").contains("s3cret"));
         assert!(!c.to_toml_redacted().unwrap().contains("s3cret"));
+    }
+
+    /// `Config` derives `Debug` and holds the loaded `.env`; the values in it are the whole point of
+    /// the file. `config show` was safe, `{cfg:?}` was not — and a panic message or a failing
+    /// `assert_eq!` is exactly where it would have gone out.
+    #[test]
+    fn debug_never_prints_a_dotenv_value() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join(".env"),
+            "ECLIPSE_API_KEY=dotenvvalue123\nMY_PRIVATE_MIRROR=mirrorvalue456\n",
+        )
+        .unwrap();
+        let cfg_path = root.join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\napi_key = \"${ECLIPSE_API_KEY}\"\n",
+        )
+        .unwrap();
+        let env = env_of(&[
+            ("ECLIPSE_HOME", root.to_str().unwrap()),
+            ("HOME", dir.path().to_str().unwrap()),
+        ]);
+
+        let cfg = Config::load_with_profile(Some(&cfg_path), None, &env).unwrap();
+        let debug = format!("{cfg:?}");
+        assert!(
+            !debug.contains("dotenvvalue123") && !debug.contains("mirrorvalue456"),
+            "the .env values must never be printed: {debug}"
+        );
+        assert!(debug.contains("ECLIPSE_API_KEY"), "{debug}");
+        assert!(debug.contains("Dotenv"), "{debug}");
+        // And the token reached the provider, so this is a real loaded .env, not an empty one.
+        assert_eq!(cfg.provider.api_key.as_deref(), Some("dotenvvalue123"));
     }
 
     #[test]
