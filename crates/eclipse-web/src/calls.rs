@@ -16,6 +16,79 @@ use serde_json::{Map, Value};
 /// cannot wrap into a paragraph of its own in a half-width window.
 pub const WIDTH: usize = 72;
 
+/// How a call ended, which is what the row's glyph says — the same four marks the full-screen
+/// interface uses (`⏺`, `✓`, `⊘`, `✗`).
+///
+/// The live run knows this from the tool's own `is_error`; a stored session only has the result
+/// text, because the message that carries it has no such field and must not grow one (that shape
+/// belongs to the model). So the inference lives here, once, next to the statement — a rule in the
+/// page would be a rule no test in this repository can check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outcome {
+    /// Still running: no result yet, or a session that ended mid-call.
+    Running,
+    Ok,
+    /// Nothing broke; someone said no. The interface gives it its own mark because a refusal is
+    /// not a failure.
+    Refused,
+    Failed,
+}
+
+impl Outcome {
+    /// The mark, exactly as the terminal draws it.
+    pub fn glyph(self) -> &'static str {
+        match self {
+            Outcome::Running => "\u{23fa}",
+            Outcome::Ok => "\u{2713}",
+            Outcome::Refused => "\u{2298}",
+            Outcome::Failed => "\u{2717}",
+        }
+    }
+
+    /// The word the page puts in a class name and the API puts in `state`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Outcome::Running => "running",
+            Outcome::Ok => "ok",
+            Outcome::Refused => "refused",
+            Outcome::Failed => "failed",
+        }
+    }
+}
+
+/// The verdict on one result. `live` is the tool's own `is_error` when the caller has it; a stored
+/// result has none, and the verdict is read off the text.
+pub fn outcome(result: &str, live: Option<bool>) -> Outcome {
+    match live {
+        Some(true) if refused(result) => Outcome::Refused,
+        Some(true) => Outcome::Failed,
+        Some(false) => Outcome::Ok,
+        // Replay: the two things a result says about itself. A shell call opens with its exit code
+        // (`exit code: 0\nstdout:\n…`), and a refusal opens with "declined".
+        None if refused(result) => Outcome::Refused,
+        None => match exit_code(result) {
+            Some(0) => Outcome::Ok,
+            Some(_) => Outcome::Failed,
+            None => Outcome::Ok,
+        },
+    }
+}
+
+/// A refusal is the tool declining, not the tool breaking. The sentence a denied call produces is
+/// `the user declined to run \`shell\`: …` — the reason is the user's, so the wording lives in
+/// `tools` and the check here is the same one the full-screen interface makes, `contains`: live and
+/// replayed rows have to agree on the mark, or a session looks different after a reload.
+fn refused(result: &str) -> bool {
+    result.contains("declined")
+}
+
+/// `exit code: 3` on the first line, if there is one.
+fn exit_code(result: &str) -> Option<i32> {
+    let first = result.lines().next()?.trim();
+    let rest = first.strip_prefix("exit code:")?.trim();
+    rest.parse().ok()
+}
+
 /// One line describing a call: the tool's name and the part of its arguments worth reading.
 pub fn statement(name: &str, arguments: &str) -> String {
     let parsed = serde_json::from_str::<Value>(arguments);
@@ -239,5 +312,58 @@ mod tests {
             at("execute_code", "{\"code\":\"a\"}"),
             "execute_code · 1 line"
         );
+    }
+
+    /// A replayed row has no `is_error` to lean on — the stored result is text and nothing else —
+    /// so the verdict is read off what the result says: a shell call opens with its exit code.
+    #[test]
+    fn a_stored_result_says_how_the_call_went() {
+        assert_eq!(
+            outcome("exit code: 0\nstdout:\nMon Nov 30\n\nstderr:\n", None),
+            Outcome::Ok
+        );
+        assert_eq!(
+            outcome("exit code: 2\nstdout:\n\nstderr:\nno such file\n", None),
+            Outcome::Failed
+        );
+        // No exit code and no refusal: a tool that returned normally. Reading that as a failure
+        // would paint every `read_file` red.
+        assert_eq!(outcome("wrote 46080 bytes", None), Outcome::Ok);
+        assert_eq!(outcome("", None), Outcome::Ok);
+    }
+
+    /// A refusal is not a failure: nothing broke, someone said no. It gets the third mark, and the
+    /// same sentence produces it live and on replay.
+    #[test]
+    fn a_declined_call_is_its_own_mark() {
+        let text = "the user declined to run `shell`: that would delete the tree";
+        assert_eq!(outcome(text, Some(true)), Outcome::Refused);
+        assert_eq!(
+            outcome(text, None),
+            Outcome::Refused,
+            "a reload has to agree with the turn it is replaying"
+        );
+    }
+
+    /// While a call is running there is no result, and the mark says so. Live, the tool's own flag
+    /// is authoritative even when the text would read differently.
+    #[test]
+    fn the_live_flag_wins_over_the_text() {
+        assert_eq!(outcome("exit code: 1", Some(false)), Outcome::Ok);
+        assert_eq!(outcome("all good", Some(true)), Outcome::Failed);
+        assert_eq!(Outcome::Running.as_str(), "running");
+    }
+
+    /// The marks are the terminal's, character for character, because the two surfaces are read as
+    /// one product.
+    #[test]
+    fn the_marks_are_the_terminals_own() {
+        assert_eq!(Outcome::Running.glyph(), "⏺");
+        assert_eq!(Outcome::Ok.glyph(), "✓");
+        assert_eq!(Outcome::Refused.glyph(), "⊘");
+        assert_eq!(Outcome::Failed.glyph(), "✗");
+        assert_eq!(Outcome::Ok.as_str(), "ok");
+        assert_eq!(Outcome::Refused.as_str(), "refused");
+        assert_eq!(Outcome::Failed.as_str(), "failed");
     }
 }
