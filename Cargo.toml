@@ -1,9 +1,14 @@
 [workspace]
 resolver = "2"
-members = ["crates/eclipse-core", "crates/eclipse-cli", "crates/eclipse-web"]
+members = [
+    "crates/eclipse-core",
+    "crates/eclipse-cli",
+    "crates/eclipse-web",
+    "crates/eclipse-gateway",
+]
 
 [workspace.package]
-version = "0.5.5"
+version = "0.6.0"
 edition = "2021"
 license = "Apache-2.0"
 rust-version = "1.75"

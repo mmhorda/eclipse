@@ -6,7 +6,7 @@ milestone below carries the design decisions already made so they are not re-lit
 
 - **Name:** Eclipse (repo, binaries, config/state directories, `ECLIPSE_*` env vars).
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
-- **Status:** 0.5.1, alpha, **public**. M1–M24 and M26 are done: the core loop, the CLI, the full-screen
+- **Status:** 0.5.1, alpha, **public**. M1–M24, M25 (endpoint, unit, scheduled check, health) and M26 are done: the core loop, the CLI, the full-screen
   TUI, the loopback dashboard, sessions in SQLite with search, streaming, cancellation,
   approvals (in and out of process), plugins (command and MCP), profiles, skills, scripts,
   `execute_code`, deferred tools, compaction, provider routes and fallback, structured output,
@@ -21,8 +21,8 @@ milestone below carries the design decisions already made so they are not re-lit
   browser reporting `Origin: null` (0.3.1); `shell` runs commands in a namespace through
   bubblewrap — `process` by default, `fs` for a read-only machine (0.4.0–0.4.1). **Since 0.4.1
   and unreleased:** M23 — sessions pinned, renamed and deleted from the dashboard — and M26 — the
-  archive injected as memory, on by default. **Next:** M24 settings and `eclipse doctor`, M25 the
-  gateway, then the auxiliaries.
+  archive injected as memory, on by default. **Next:** the release; the auxiliaries and the
+  session-recall/self-knowledge requests remain in the *Later* list.
 - **Read next:** [docs/USER.md](USER.md) for how it behaves today,
   [docs/TECHNICAL.md](TECHNICAL.md) for how it is built, [docs/RIG-STUDY.md](RIG-STUDY.md)
   for the gap analysis against rig.rs that M9–M15 come from.
@@ -114,7 +114,12 @@ session-recall and self-knowledge requests; none of those has a design yet.
 M1 → M2 → M4 is the spine: config decides where the files live, M2 defines what goes into
 the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved.
 
-## Now — M25, then the release
+## Now — the release
+
+**Released: 0.6.0 (2026-11-30)** — M23, M24, M25 and M26 are in it, and M25 shipped as the
+third binary (`eclipse-gateway`, its own crate; `eclipse-web` is the library plus a thin
+dashboard binary). What is left of the plan is the `Later` list, which starts with the
+auxiliaries (search, sight, hands) and the setup wizard that walks through them.
 
 **State:** every milestone through **M23** is done. M23 landed after 0.4.1 and is unreleased; the
 plan for the three was agreed with Max on 2026-11-29, in the order he set: the two small
@@ -2527,12 +2532,29 @@ quiet and exits 0.
 serves the OpenAI-compatible API and the web UI — the shape Hermes proved, verified on this machine:
 one `hermes` pid holding both `:8642` and `:9121`.**
 
-**Where this stands:** the pieces exist and none of them is supervised as one thing. `eclipse cron
-install-timer` writes a systemd **user** unit and timer that invoke `cron run` every minute, with a
-tick lock so a slow tick cannot overlap the next; `eclipse-web` is a separate binary that serves the
-dashboard and does nothing else; `upgrade` (and `upgrade --check`) can pull a git checkout or a
-release tarball and report what is behind. Scheduling, serving and updating all work — they are
-three things a person has to remember to start, and no process owns them.
+**State (2026-11-30): partly landed.** The endpoint and the scheduled check are in the
+process; the systemd unit is in the CLI; the health readout is extended; the cron timer keeps
+its own unit. Deliberately not in this slice: channels as plugins (M25's last bullet) and a
+`--repair` path for a stopped model endpoint — both keep the shape, deferred to a later slice.
+
+What landed, in one commit set:
+
+- **`POST /v1/chat/completions`** in the same router as the dashboard: bearer-only (the same
+  `web.auth_token`), fresh session per call, `DenyAll` approvals, streaming refused (`stream:true`
+  → 400), `model`/`max_completion_tokens`/`max_tokens` accepted and ignored rather than mis-mapped
+  onto the iteration budget. The conversation is flattened into one prompt with roles told to the
+  model; the system message becomes its prefix.
+- **`eclipse gateway` in the CLI**: `run` (execs the sibling `eclipse-web`), `install` (writes the
+  user unit, `Restart=always`, `RestartSec=5`, enables it, prints how to read its log), `stop`
+  (disable + `--now` — a deliberate stop stays stopped), `uninstall`, `status`.
+- **`[gateway] check_interval_hours`** (default 6, `0` = off): the dashboard runs
+  `eclipse upgrade --check` on a schedule and logs the verdict. Never installs — a version
+  change is a decision, and the gateway is not the place to make it. In-process, so a wedged tick
+  cannot take the dashboard down with it.
+- **Health in one place**: `/healthz` reports the cached model probe (`model_reachable`, null until
+  the first probe, refreshed every 60 s so the endpoint is a read) and `cron` (failed jobs, last
+  tick). Cron keeps its own unit.
+- The config catalogue gained one key: `gateway.check_interval_hours`.
 
 What it needs:
 

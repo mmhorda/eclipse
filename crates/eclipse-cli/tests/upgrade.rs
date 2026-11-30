@@ -374,7 +374,7 @@ impl Script {
             "[workspace.package]\nversion = \"9.9.9\"\n",
         )
         .unwrap();
-        for bin in ["eclipse", "eclipse-web"] {
+        for bin in ["eclipse", "eclipse-web", "eclipse-gateway"] {
             let path = release.join(bin);
             std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap();
             Command::new("chmod").arg("+x").arg(&path).status().unwrap();

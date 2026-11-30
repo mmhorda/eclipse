@@ -2255,9 +2255,34 @@ silent — one failed attempt per period, never a retry per run. The default URL
 repository and answers normally. `upgrade --check` is the way to know: it runs `git fetch` in
 the checkout with the user's credentials, and it does not go through this URL.
 
+## The gateway (`eclipse-gateway`)
+
+A separate crate and binary: `eclipse-web` is a library (router, `AppState`, startup) plus a
+thin dashboard binary; `eclipse-gateway` depends on that library, serves the dashboard's
+routes unmodified, and merges its own on top. One pid, one unit (`eclipse-gateway.service`,
+`Restart=always`), one credential (`web.auth_token`).
+
+| Method and path | Auth | Behaviour |
+|-----------------|------|-----------|
+| `POST /v1/chat/completions` | bearer | OpenAI-shaped non-streaming completion: flattened conversation, fresh session, `DenyAll` approvals, `stream:true` refused (400), `max_completion_tokens`/`max_tokens`/`model` accepted and ignored (not mis-mapped), bearer = the same `web.auth_token` as the dashboard |
+
+**Layering detail.** `eclipse_web::app::routes(state)` applies the login and origin layers to
+the dashboard routes only; a layer applied before a merge does not reach what is merged after
+it, so the gateway layers `guard_local_origin` onto its own sub-router before merging. Both
+halves therefore refuse a non-loopback `Host` and a foreign `Origin`.
+
+**Background work** (`crates/eclipse-gateway/src/schedule.rs`): a minute probe of the provider
+(`provider::advertised_context_window`, 2 s) cached on `AppState::model_probe` so `/healthz`
+is a read; and `eclipse upgrade --check` every `[gateway] check_interval_hours`, logging the
+verdict and never installing.
+
+**Where the CLI fits.** `eclipse gateway install|run|stop|uninstall|status` lives in
+`crates/eclipse-cli/src/gateway_cli.rs`; `run` execs the sibling `eclipse-gateway` binary, and
+`install` points the unit at that sibling.
+
 ## Web dashboard internals
 
-Binary `eclipse-web`, router in `eclipse-web/src/app.rs`.
+Binary `eclipse-web` (library `eclipse_web`), router in `eclipse-web/src/app.rs`.
 
 **Startup**: loads config; refuses to start without `web.auth_token` of at least 16
 characters (trimmed); `bind_addr` accepts `localhost` or any loopback IP and otherwise
@@ -2273,7 +2298,7 @@ config does not stop startup: the agent is absent, `/healthz` reports
 | `GET /login` | – | Login form; redirects to `/` if already logged in |
 | `POST /login` | – | Form field `token`, trimmed, constant-time compare; 303 to `/` + cookie, or 401 + form |
 | `POST /logout` | – | Revokes the login, `Max-Age=0`, 303 |
-| `GET /healthz` | **none** | `{"status","version","configured"}` |
+| `GET /healthz` | **none** | `{"status","version","configured","model_reachable","cron"}` — `model_reachable` is the cached probe (`{reachable, at_secs_ago}`, null until the first probe), `cron` is `{failed_jobs: [name], last_tick_ms}` or null without a root |
 | `GET /api/sessions` | login | `[{id, messages, updated_ms, preview, title, pinned, subagent}]`, pinned first |
 | `POST /api/sessions/:id/rename` | login + CSRF | `{"title": "…"}` → the store's `rename`; 400 on the store's own refusal (empty, over 200 chars, control characters), 404 unknown id |
 | `POST /api/sessions/:id/pin` | login + CSRF | `{"pinned": bool}` → `set_pinned`; 404 unknown id |

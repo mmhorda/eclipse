@@ -1,6 +1,7 @@
 mod commands;
 mod compact_cli;
 mod cron_cli;
+mod gateway_cli;
 mod markdown;
 mod release;
 mod repl;
@@ -137,6 +138,11 @@ enum Cmd {
     Cron {
         #[command(subcommand)]
         action: CronCmd,
+    },
+    /// Keep the dashboard and the API up as one process
+    Gateway {
+        #[command(subcommand)]
+        action: GatewayCmd,
     },
     /// Manage configuration
     Config {
@@ -403,6 +409,20 @@ enum CronCmd {
     InstallTimer,
     /// Disable and remove that timer
     RemoveTimer,
+}
+
+#[derive(Subcommand)]
+enum GatewayCmd {
+    /// Run in the foreground: the same thing the service does, in this terminal
+    Run,
+    /// Write the user unit and enable it
+    Install,
+    /// Stop the service and disable the unit
+    Stop,
+    /// Stop, disable and remove the unit
+    Uninstall,
+    /// Is the service up?
+    Status,
 }
 
 #[derive(Subcommand)]
@@ -2180,6 +2200,19 @@ async fn real_main() -> Result<()> {
                 CronCmd::RemoveTimer => cron_cli::remove_timer(&style)?,
             }
         }
+        Some(Cmd::Gateway { action }) => match action {
+            GatewayCmd::Run => {
+                let bin = gateway_cli::web_bin()?;
+                use std::os::unix::process::CommandExt;
+                let err = std::process::Command::new(&bin).exec();
+                eprintln!("could not start {}: {err}", bin.display());
+                std::process::exit(1);
+            }
+            GatewayCmd::Install => gateway_cli::install(&style)?,
+            GatewayCmd::Stop => gateway_cli::stop(&style)?,
+            GatewayCmd::Uninstall => gateway_cli::uninstall(&style)?,
+            GatewayCmd::Status => gateway_cli::status(&style)?,
+        },
         Some(Cmd::Profiles { action }) => match action {
             ProfilesCmd::List => {
                 let cfg = load_config(&cli)?;

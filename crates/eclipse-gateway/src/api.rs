@@ -1,0 +1,249 @@
+//! The OpenAI-compatible API (`/v1/*`), served from the same process as the dashboard.
+//!
+//! One endpoint for now: `POST /v1/chat/completions`. It is a **headless** door into the same
+//! agent the dashboard runs — each call is one run, not a session the caller resumes. The
+//! conversation is flattened into a single prompt (roles are told to the model, not trusted
+//! as real roles), tools that need approval are **declined** (a non-interactive run never
+//! answers), and nothing is written to the store under the caller's name.
+//!
+//! Auth is a bearer token — the same `web.auth_token` the dashboard login uses. The loopback
+//! origin guard applies to `/v1/*` exactly as to everything else. `stream: true` is refused
+//! with an honest 400: a partial stream wearing an OpenAI shape is worse than a flat one.
+
+use axum::extract::State;
+use axum::http::HeaderMap;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use eclipse_core::tools::DenyAll;
+use eclipse_web::app::Shared;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+#[derive(Deserialize)]
+#[allow(dead_code)] // the OpenAI shape is the contract; the agent does not use the extras
+pub struct ChatCompletionsRequest {
+    pub model: Option<String>,
+    pub messages: Vec<ApiMessage>,
+    pub max_completion_tokens: Option<u32>,
+    pub max_tokens: Option<u32>,
+    pub stream: Option<bool>,
+}
+
+#[derive(Deserialize)]
+pub struct ApiMessage {
+    pub role: String,
+    pub content: Option<Value>,
+}
+
+/// A content either as a string, or as the array of parts OpenAI sends. Only text parts are
+/// kept; anything else is dropped rather than guessed at.
+fn text_of(content: Option<Value>) -> String {
+    match content {
+        None => String::new(),
+        Some(Value::String(s)) => s,
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|p| {
+                let ty = p.get("type").and_then(|t| t.as_str())?;
+                if ty != "text" {
+                    return None;
+                }
+                p.get("text")
+                    .and_then(|t| t.as_str())
+                    .map(|t| t.to_string())
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        Some(Value::Object(_)) => String::new(),
+        Some(other) => other.to_string(),
+    }
+}
+
+/// Flatten an OpenAI conversation into one prompt. System content is kept as its prefix so a
+/// caller's system instruction is not silently dropped; everything else keeps its role label.
+/// This is not a message list — the model sees one instruction, and the roles are told rather
+/// than trusted.
+pub fn flatten(messages: &[ApiMessage]) -> String {
+    let mut out = String::new();
+    for m in messages {
+        let text = text_of(m.content.clone());
+        if text.trim().is_empty() {
+            continue;
+        }
+        let role = match m.role.as_str() {
+            "system" => "system",
+            "assistant" => "assistant",
+            _ => "user",
+        };
+        if role == "system" {
+            if !out.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str(&format!("[system instruction]\n{text}"));
+        } else {
+            out.push_str(&format!("\n\n[{role}]\n{text}"));
+        }
+    }
+    out.trim().to_string()
+}
+
+/// Authorization: Bearer <web.auth_token>, constant-time. The dashboard login cookie is not
+/// accepted here: an API call that silently rides a browser session is a surprise for a
+/// script that should send its own credential.
+pub fn bearer_ok(headers: &HeaderMap, token: &str) -> bool {
+    let Some(value) = headers.get("authorization").and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Some(stripped) = value.strip_prefix("Bearer ") else {
+        return false;
+    };
+    eclipse_core::token::constant_time_eq(stripped.trim(), token)
+}
+
+pub async fn chat_completions(
+    State(st): State<Shared>,
+    headers: HeaderMap,
+    Json(body): Json<ChatCompletionsRequest>,
+) -> Response {
+    if !bearer_ok(&headers, st.token()) {
+        return (
+            axum::http::StatusCode::UNAUTHORIZED,
+            Json(json!({"error": {"message": "missing or invalid bearer token", "type": "auth_error"}})),
+        )
+            .into_response();
+    }
+    if body.stream == Some(true) {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": "streaming is not supported yet; omit stream or set it to false", "type": "invalid_request_error"}})),
+        )
+            .into_response();
+    }
+    let Some(agent) = st.agent.clone() else {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": {"message": st.config_error.clone().unwrap_or_else(|| "provider not configured".to_string()), "type": "server_error"}})),
+        )
+            .into_response();
+    };
+    let prompt = flatten(&body.messages);
+    if prompt.trim().is_empty() {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": "messages must contain non-empty text", "type": "invalid_request_error"}})),
+        )
+            .into_response();
+    }
+    // A fresh session per call: the API is stateless in shape, and reusing a browser session
+    // id would leak one caller's conversation into another's by id.
+    let session_id = agent.store().new_id();
+    let opts = eclipse_core::runtime::RunOptions {
+        // `max_completion_tokens` is a token budget, not an iteration budget; the agent's own
+        // iteration budget is kept rather than mapped onto a number that means something else.
+        max_iterations: None,
+        resume: false,
+        output_schema: None,
+    };
+    let result = agent
+        .run_with(Some(&session_id), &prompt, &DenyAll, &|_event| {}, &opts)
+        .await;
+    match result {
+        Ok(run) => {
+            let created = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let body = json!({
+                "id": format!("chatcmpl-{}", session_id),
+                "object": "chat.completion",
+                "created": created,
+                "model": st.model,
+                "choices": [{
+                    "index": 0,
+                    "message": {
+                        "role": "assistant",
+                        "content": run.reply,
+                    },
+                    "finish_reason": "stop",
+                }],
+            });
+            (axum::http::StatusCode::OK, Json(body)).into_response()
+        }
+        Err(e) => (
+            axum::http::StatusCode::BAD_GATEWAY,
+            Json(json!({"error": {"message": e.to_string(), "type": "server_error"}})),
+        )
+            .into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flatten_keeps_roles_and_system_prefix() {
+        let messages = vec![
+            ApiMessage {
+                role: "system".into(),
+                content: Some(json!("be brief")),
+            },
+            ApiMessage {
+                role: "user".into(),
+                content: Some(json!("hi")),
+            },
+            ApiMessage {
+                role: "assistant".into(),
+                content: Some(json!("hello")),
+            },
+            ApiMessage {
+                role: "user".into(),
+                content: Some(json!("again")),
+            },
+        ];
+        let out = flatten(&messages);
+        assert!(out.starts_with("[system instruction]\nbe brief"));
+        assert!(out.contains("[user]\nhi"));
+        assert!(out.contains("[assistant]\nhello"));
+        assert!(out.ends_with("[user]\nagain"));
+    }
+
+    #[test]
+    fn flatten_drops_empty_parts() {
+        let messages = vec![
+            ApiMessage {
+                role: "user".into(),
+                content: None,
+            },
+            ApiMessage {
+                role: "user".into(),
+                content: Some(json!("real")),
+            },
+        ];
+        assert_eq!(flatten(&messages), "[user]\nreal");
+    }
+
+    #[test]
+    fn flatten_text_parts_only() {
+        let messages = vec![ApiMessage {
+            role: "user".into(),
+            content: Some(json!([
+                {"type": "text", "text": "one"},
+                {"type": "image_url", "image_url": {"url": "x"}},
+                {"type": "text", "text": "two"},
+            ])),
+        }];
+        assert_eq!(flatten(&messages), "[user]\none\ntwo");
+    }
+
+    #[test]
+    fn bearer_requires_the_token() {
+        use axum::http::HeaderMap;
+        let mut h = HeaderMap::new();
+        assert!(!bearer_ok(&h, "tok"));
+        h.insert("authorization", "Bearer wrong".parse().unwrap());
+        assert!(!bearer_ok(&h, "tok"));
+        h.insert("authorization", "Bearer tok".parse().unwrap());
+        assert!(bearer_ok(&h, "tok"));
+    }
+}
