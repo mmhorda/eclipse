@@ -105,6 +105,11 @@ case "$PREFIX" in
     *) PREFIX="$PWD/$PREFIX" ;;
 esac
 PREFIX="${PREFIX%/}"
+# Trimming the slash is what turns `/` into nothing at all, so the emptiness check above cannot see
+# it: BIN_DIR became `/bin` and STATE_DIR `/state`. As root that writes into the OS it is running on.
+case "$PREFIX" in
+    "" | /) die "--prefix must be a directory to install into, not the filesystem root" ;;
+esac
 BIN_DIR="$PREFIX/bin"
 
 # The root *is* the config directory; `state/` inside it is what the old layout called the state
