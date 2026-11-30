@@ -1372,11 +1372,17 @@ name = "brief"
 schedule = "daily 07:30"
 deliver = "~/notes/brief.md"   # optional: also write the reply here
 route = "local"                # optional: pin to one route, no fallback
-workdir = "~/src"              # optional: where the job starts
+workdir = "~/src"              # optional: the job's workspace — its tools write here
 skills = ["weekly-digest"]     # optional: loaded with skill_view before the prompt
 schema = '{"type":"object","required":["headline","items"]}'   # optional: a shape
 prompt = "..."
 ```
+
+`workdir` is the job's **workspace**, not just a starting directory: the file tools are confined to
+it, `shell` runs in it, and the `AGENT.md` search begins there, so a job that touches files writes
+where you said and not into whatever the config's workspace is. `--workdir` is checked at `add` — a
+directory that does not exist is refused there rather than discovered at 07:30 — and `~/` is
+expanded the same way at both ends.
 
 **A shape, for work something else parses.** `--schema <file|json>` (or `schema =` in the file,
 or the `schema` argument to the `cronjob_manage` tool) puts a JSON Schema into the request as

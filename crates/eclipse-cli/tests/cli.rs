@@ -4544,6 +4544,87 @@ fn a_cron_job_with_a_schema_fails_when_the_answer_is_prose() {
     assert!(text.contains("schema"), "the log says why: {text}");
 }
 
+/// `--workdir` is where the job's tools run. It was parsed, stored and written to `jobs.toml`, and
+/// nothing read it: a job scoped to a directory wrote into the default workspace instead, while the
+/// flag read as working.
+#[cfg(unix)]
+#[test]
+fn a_cron_job_starts_in_the_directory_it_was_given() {
+    let home = tempfile::tempdir().unwrap();
+    let notes = home.path().join("notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    let config = "[tools]\nwrite_file = \"allow\"\n";
+    let (base, _bodies, server) = serve_replies(vec![
+        tool_call_reply(
+            "c1",
+            "write_file",
+            serde_json::json!({"path": "where.txt", "content": "here"}),
+        ),
+        text_reply("wrote it"),
+    ]);
+
+    let added = run_cmd(
+        home.path(),
+        config,
+        &base,
+        &[
+            "cron",
+            "add",
+            "--name",
+            "scoped",
+            "--schedule",
+            "every 1m",
+            "--prompt",
+            "write where.txt",
+            "--workdir",
+            notes.to_str().unwrap(),
+        ],
+    );
+    assert!(added.status.success(), "{added:?}");
+
+    let ran = run_cmd(home.path(), config, &base, &["cron", "run", "scoped"]);
+    server.join().unwrap();
+    assert!(ran.status.success(), "{ran:?}");
+    assert!(
+        notes.join("where.txt").is_file(),
+        "the job's own directory is where its files land: {:?}",
+        ran
+    );
+}
+
+/// A directory that does not exist is caught at `add`: a job that starts somewhere else than the
+/// person asked is worse than a job that refuses to be written.
+#[cfg(unix)]
+#[test]
+fn a_cron_job_refuses_a_workdir_that_is_not_a_directory() {
+    let home = tempfile::tempdir().unwrap();
+    let missing = home.path().join("no/such/place");
+    let out = run_cmd(
+        home.path(),
+        "",
+        "http://127.0.0.1:1/v1",
+        &[
+            "cron",
+            "add",
+            "--name",
+            "nowhere",
+            "--schedule",
+            "every 1m",
+            "--prompt",
+            "touch things",
+            "--workdir",
+            missing.to_str().unwrap(),
+        ],
+    );
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(err.contains("no/such/place"), "{err}");
+    assert!(
+        !home.path().join(".eclipse/cron/jobs.toml").exists(),
+        "nothing is written for a job that could never run where it was told"
+    );
+}
+
 /// `--no-mcp` takes the servers out of the process, not out of a menu: with the flag nothing is
 /// spawned and nothing is reported, so a server that hangs or is missing cannot cost a startup.
 #[cfg(unix)]

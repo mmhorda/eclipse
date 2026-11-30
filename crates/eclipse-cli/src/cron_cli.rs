@@ -217,12 +217,26 @@ pub async fn run(
     Ok(if failures > 0 { 1 } else { 0 })
 }
 
-/// Run one job and return its reply. The hop line is what the run said about fallback, if any.
-async fn run_one(cfg: &Config, job: &Job, _style: Style) -> Result<(String, Option<String>)> {
+/// The config a job runs with: its own route pinned, and its own directory as the workspace.
+///
+/// `workdir` is "the directory the job starts in, when it needs to touch files", and in this agent
+/// the workspace root is what that means: the file tools are confined to it, `shell` runs in it, and
+/// the `AGENT.md` walk begins there. Applied through the same field the rest of the program uses, so
+/// there is one rule for "where a tool may write" and not two.
+fn job_config(cfg: &Config, job: &Job) -> Result<Config> {
     let mut job_cfg = cfg.clone();
     if let Some(route) = &job.route {
         job_cfg.pin_route(Some(route), &process_env)?;
     }
+    if let Some(workdir) = &job.workdir {
+        job_cfg.tools.workspace_root = Some(expand_path(workdir));
+    }
+    Ok(job_cfg)
+}
+
+/// Run one job and return its reply. The hop line is what the run said about fallback, if any.
+async fn run_one(cfg: &Config, job: &Job, _style: Style) -> Result<(String, Option<String>)> {
+    let job_cfg = job_config(cfg, job)?;
     let agent = Agent::from_config(&job_cfg)?;
 
     // A job may demand a shape, exactly as `run --schema` does: its own field wins, then the
@@ -296,6 +310,14 @@ pub fn add(
     style: &Style,
 ) -> Result<()> {
     let parsed = Schedule::parse(schedule)?;
+    // A job's directory is checked now, not at 07:30 in a log nobody reads: a workspace that is a
+    // typo is a job whose files land somewhere else, or nowhere.
+    if let Some(dir) = workdir {
+        let path = expand_path(dir);
+        if !path.is_dir() {
+            bail!("--workdir {} is not a directory", path.display());
+        }
+    }
     // Resolved here, so a schema that is a typo fails at `add` — not at 07:30 in a log nobody
     // reads. `None` leaves the job on `[agent] output_schema`, like every other run.
     if let Some(source) = schema {
@@ -554,4 +576,61 @@ fn expand_path(text: &str) -> std::path::PathBuf {
         }
     }
     std::path::PathBuf::from(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn job(workdir: Option<&str>) -> Job {
+        Job {
+            name: "brief".into(),
+            schedule: Schedule::parse("every 1h").unwrap(),
+            prompt: "summarise".into(),
+            enabled: true,
+            route: None,
+            workdir: workdir.map(|s| s.to_string()),
+            skills: Vec::new(),
+            deliver: None,
+            schema: None,
+        }
+    }
+
+    /// The flag was stored and never read, so a job scoped to a directory wrote into the default
+    /// workspace while the flag read as working.
+    #[test]
+    fn a_job_runs_in_the_workspace_it_was_given() {
+        let cfg = Config::default();
+        let scoped = job_config(&cfg, &job(Some("/srv/notes"))).unwrap();
+        assert_eq!(
+            scoped.tools.workspace_root,
+            Some(std::path::PathBuf::from("/srv/notes"))
+        );
+    }
+
+    /// No directory named, no change: the job keeps whatever the config already said.
+    #[test]
+    fn a_job_without_a_directory_keeps_the_configured_workspace() {
+        let mut cfg = Config::default();
+        cfg.tools.workspace_root = Some(std::path::PathBuf::from("/work"));
+        let plain = job_config(&cfg, &job(None)).unwrap();
+        assert_eq!(
+            plain.tools.workspace_root,
+            Some(std::path::PathBuf::from("/work"))
+        );
+    }
+
+    /// `~/notes` is what a person types, and `add` accepts it — so `run` has to expand it too, or
+    /// the flag means one thing when it is checked and another when the job runs.
+    #[test]
+    fn a_tilde_is_expanded_the_same_way_at_add_and_at_run() {
+        let mut cfg = Config::default();
+        cfg.tools.workspace_root = None;
+        let scoped = job_config(&cfg, &job(Some("~/notes"))).unwrap();
+        assert_eq!(
+            scoped.tools.workspace_root,
+            Some(expand_path("~/notes")),
+            "one expansion, both ends"
+        );
+    }
 }
