@@ -1931,8 +1931,10 @@ history_size = 1000
 host = "127.0.0.1"
 port = 8787
 # The dashboard login token. The value lives in .env (ECLIPSE_WEB_AUTH_TOKEN), which
-# `config init` writes with mode 0600; the dashboard refuses to start without it.
-auth_token = "${ECLIPSE_WEB_AUTH_TOKEN}"
+# `config init` writes with mode 0600; the dashboard refuses to start without it. The `:-`
+# default keeps a missing .env from failing every other command: an unset token loads as an
+# empty string, and only the dashboard refuses it.
+auth_token = "${ECLIPSE_WEB_AUTH_TOKEN:-}"
 # How long a browser stays signed in (hours). 0 is read as the default, 12.
 # session_ttl_hours = 12
 # Which profile the dashboard serves when no --profile/ECLIPSE_PROFILE is given.
@@ -2506,6 +2508,26 @@ mod tests {
             .web;
         assert_eq!(w.session_ttl_hours, 1);
         assert_eq!(w.default_profile.as_deref(), Some("work"));
+    }
+
+    /// A `config.toml` on its own has to load: copying the starter file to another host, or
+    /// losing `.env`, must not take every command down behind a dashboard credential. The token
+    /// loads empty and only the dashboard refuses it.
+    #[test]
+    fn the_starter_config_loads_without_a_dotenv_and_leaves_the_token_empty() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, STARTER_CONFIG).unwrap();
+        // `|_| None` is the whole environment: nothing set, and no config dir to find a `.env`
+        // in, which is exactly what a copied file sees on a new machine.
+        let c = Config::load_with(Some(&path), &|_| None)
+            .expect("the starter config loads with no .env at all");
+        assert_eq!(
+            c.web.auth_token.as_deref(),
+            Some(""),
+            "an unset token is an empty value, not a load error"
+        );
+        assert_eq!(c.provider.model, Config::default().provider.model);
     }
 
     #[test]

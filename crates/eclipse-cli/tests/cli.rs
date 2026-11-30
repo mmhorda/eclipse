@@ -61,8 +61,9 @@ fn config_init_stores_a_random_dashboard_token_and_never_prints_it() {
     assert!(
         std::fs::read_to_string(&cfg)
             .unwrap()
-            .contains("${ECLIPSE_WEB_AUTH_TOKEN}"),
-        "the config refers to the variable rather than carrying the value"
+            .contains("${ECLIPSE_WEB_AUTH_TOKEN:-}"),
+        "the config refers to the variable rather than carrying the value, and gives it an \
+         empty default so a missing .env is not a load error"
     );
     #[cfg(unix)]
     {
