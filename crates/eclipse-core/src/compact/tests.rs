@@ -755,3 +755,60 @@ fn a_failure_that_no_longer_fits_is_counted_not_silently_dropped() {
         "{bullets} blocked bullets: the shrink floor is 1 and the cap is 12"
     );
 }
+
+/// Two compactions in a row: the first round's verbatim quotes are still in the second document.
+/// Every other section merges the previous round; this one used to keep only the newest, so the
+/// user's exact words from the first dropped middle were gone after two rounds — invisibly, and
+/// only for that section.
+#[test]
+fn the_previous_rounds_verbatim_user_messages_survive_a_second_compaction() {
+    let first = compile(
+        &transcript(),
+        &Options {
+            verbatim_users: Some("round one: keep the port at 8787"),
+            ..Options::new("s1", 20_000)
+        },
+    );
+    assert!(first.contains("round one"), "{first}");
+
+    let later = transcript();
+    let second = compile(
+        &later,
+        &Options {
+            previous: Some(&first),
+            verbatim_users: Some("round two: the name is NOX"),
+            ..Options::new("s1", 20_000)
+        },
+    );
+    assert!(
+        second.contains("round two"),
+        "this round's quotes: {second}"
+    );
+    assert!(
+        second.contains("round one"),
+        "the previous round's quotes survived the merge: {second}"
+    );
+    assert!(
+        second.find("round two") < second.find("round one"),
+        "the heading promises newest first: {second}"
+    );
+
+    // A third round does not double anything: the same quote appears once.
+    let third = compile(
+        &later,
+        &Options {
+            previous: Some(&second),
+            verbatim_users: Some("round two: the name is NOX"),
+            ..Options::new("s1", 20_000)
+        },
+    );
+    assert_eq!(
+        third.matches("round two: the name is NOX").count(),
+        1,
+        "a merged quote is not repeated: {third}"
+    );
+    assert!(
+        third.contains("round one"),
+        "and the oldest is still there: {third}"
+    );
+}

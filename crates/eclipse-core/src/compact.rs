@@ -68,7 +68,7 @@ pub const MEMORY_NOTE: &str =
 
 /// Every heading this module owns, so a previous handoff can be parsed back into sections and
 /// nothing outside this list is ever mistaken for one.
-pub const OWN_HEADINGS: [&str; 13] = [
+pub const OWN_HEADINGS: [&str; 14] = [
     TASK_HEADING,
     GOAL_HEADING,
     CONSTRAINTS_HEADING,
@@ -82,6 +82,7 @@ pub const OWN_HEADINGS: [&str; 13] = [
     EARLIER_HEADING,
     MEMORY_HEADING,
     LOG_HEADING,
+    VERBATIM_HEADING,
 ];
 
 /// Per-item character caps. Every truncation is marked and stays recoverable by ref.
@@ -1701,6 +1702,14 @@ fn merge_previous(previous: &str, proj: &mut Projection, limits: &Limits, budget
                     proj.memory = block(&body, cap.max(400));
                 }
             }
+            VERBATIM_HEADING => {
+                // The previous round's quotes, kept as text: the newest round's are added on top
+                // below, so the section's "newest first" order holds across rounds. Without this
+                // arm every round silently discarded the one before it.
+                if proj.verbatim.trim().is_empty() {
+                    proj.verbatim = block(&body, cap.max(400));
+                }
+            }
             LOG_HEADING => {
                 for line in body.lines() {
                     let line = line.trim();
@@ -1720,6 +1729,30 @@ fn merge_previous(previous: &str, proj: &mut Projection, limits: &Limits, budget
             }
             _ => {}
         }
+    }
+}
+
+/// This round's quotes, then the older ones — deduped by line, bounded by `cap`.
+///
+/// The head of the section is what the model reads first, so the newest round goes first; the
+/// previous rounds follow in their own order. Lines are compared trimmed and whole, so a quote
+/// that appears twice costs one slot.
+fn merge_verbatim(fresh: String, previous: &str, cap: usize) -> String {
+    let mut lines: Vec<String> = fresh.lines().map(str::to_string).collect();
+    let mut seen: std::collections::BTreeSet<String> =
+        lines.iter().map(|l| l.trim().to_string()).collect();
+    for line in previous.lines() {
+        let key = line.trim().to_string();
+        if key.is_empty() || !seen.insert(key) {
+            continue;
+        }
+        lines.push(line.to_string());
+    }
+    let joined = lines.join("\n");
+    if joined.chars().count() > cap {
+        elide(&joined, cap)
+    } else {
+        joined
     }
 }
 
@@ -2360,7 +2393,7 @@ pub fn compile(messages: &[Message], options: &Options<'_>) -> String {
         }
         if let Some(text) = options.verbatim_users {
             if !text.trim().is_empty() {
-                proj.verbatim = block(text, budget);
+                proj.verbatim = merge_verbatim(block(text, budget), &proj.verbatim, budget);
             }
         }
         if let Some(text) = options.judgement {
