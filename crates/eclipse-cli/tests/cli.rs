@@ -3306,7 +3306,14 @@ fn config_show_prints_the_aux_key_and_the_role_table() {
         "{shown}"
     );
     assert!(shown.contains("# delegate: (not set)"), "{shown}");
-    assert!(!shown.contains("title"), "{shown}");
+    // No `title` key of its own: the sessions table has `autotitle`, which is a different key and
+    // a different promise, so what is refused here is a line that *starts* with `title`.
+    assert!(
+        !shown
+            .lines()
+            .any(|l| l.starts_with("title") || l.starts_with("title ")),
+        "{shown}"
+    );
 
     let text = std::fs::read_to_string(&cfg).unwrap();
     std::fs::write(

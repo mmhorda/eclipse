@@ -854,6 +854,10 @@ pub struct SessionsConfig {
     /// How long a run waits for another *process* to release the same session before it
     /// fails. 0 = do not wait at all (fail on the first refusal).
     pub lock_wait_secs: u64,
+    /// Name sessions: a name derived from the opening message before the first request, and at
+    /// most one small-model call per session to replace it with a better one. The call goes to
+    /// `provider.aux` when there is one, so it costs the cheap route and never the turn's model.
+    pub autotitle: bool,
 }
 
 impl Default for SessionsConfig {
@@ -864,6 +868,7 @@ impl Default for SessionsConfig {
             retention_keep_count: 0,
             auto_prune: false,
             lock_wait_secs: 30,
+            autotitle: true,
         }
     }
 }

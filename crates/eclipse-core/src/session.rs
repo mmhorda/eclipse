@@ -84,6 +84,29 @@ impl SessionInfo {
     }
 }
 
+/// Who wrote a session's title. The order is the precedence: a name a person typed is never
+/// replaced, a name a model wrote is replaced only by a person, and the derived name is a
+/// placeholder that either of the other two may take over.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TitleSource {
+    /// [`crate::naming::derive`]: the opening message's first line, written before any call.
+    Derived,
+    /// The one small-model call, when its answer survived `naming::clean_reply`.
+    Llm,
+    /// Typed by a person with `rename` (or the dashboard's ⋮ → rename).
+    User,
+}
+
+impl TitleSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TitleSource::Derived => "derived",
+            TitleSource::Llm => "llm",
+            TitleSource::User => "user",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportFormat {
     Json,
@@ -930,6 +953,10 @@ impl SessionStore {
 
     /// Give an existing session a title (trimmed; 1-200 characters, no control
     /// characters). The transcript is left untouched.
+    ///
+    /// A human's title outranks anything the machine writes, so this is the one path that sets
+    /// [`TitleSource::User`] — and a later [`set_title`](Self::set_title) from the naming pass
+    /// cannot take it back.
     pub fn rename(&self, id: &str, title: &str) -> Result<()> {
         validate_id(id)?;
         let title = title.trim();
@@ -944,14 +971,106 @@ impl SessionStore {
         if title.chars().any(char::is_control) {
             return Err(Error::Session("title contains control characters".into()));
         }
+        let landed = self.set_title(id, title, TitleSource::User)?;
+        if !landed {
+            return Err(Error::Session(format!("no such session {id:?}")));
+        }
+        Ok(())
+    }
+
+    /// Write a title written by the machine, unless a better-sourced one is already there.
+    ///
+    /// `derived < llm < user`, enforced here rather than by whoever calls: the naming pass runs in
+    /// a task of its own, so a rename landing between the read and the write is normal, and the
+    /// database is the only place where "the user's name wins" can be a fact instead of a hope.
+    /// Returns whether the row changed.
+    pub fn set_title(&self, id: &str, title: &str, source: TitleSource) -> Result<bool> {
+        validate_id(id)?;
         self.with_db(|db| {
             let n = db.conn.execute(
-                "UPDATE sessions SET title = ?2 WHERE id = ?1",
-                params![id, title],
+                // `derived < llm < user`, spelled out rather than looked up: a CASE here is one
+                // statement with the rule inside it, where a helper function would be a second
+                // place for the ranking to live.
+                "UPDATE sessions SET title = ?2, title_source = ?3, title_note = NULL
+                  WHERE id = ?1
+                    AND (CASE title_source WHEN 'user' THEN 3 WHEN 'llm' THEN 2
+                                           WHEN 'derived' THEN 1 ELSE 0 END)
+                      < (CASE ?3 WHEN 'user' THEN 3 WHEN 'llm' THEN 2
+                                 WHEN 'derived' THEN 1 ELSE 0 END)",
+                params![id, title, source.as_str()],
             )?;
-            if n == 0 {
-                return Err(Error::Session(format!("no such session {id:?}")));
-            }
+            Ok(n > 0)
+        })
+    }
+
+    /// [`set_title`](Self::set_title) for a session found by id, only if nothing names it yet.
+    ///
+    /// This is stage one: it runs on the turn's own path, costs nothing, and cannot fail. A title
+    /// that already exists is left alone whatever wrote it, so an imported or renamed session is
+    /// never relabelled by the machine.
+    pub fn title_if_unnamed(&self, id: &str, name: &str) -> Result<bool> {
+        validate_id(id)?;
+        let name = name.trim();
+        if name.is_empty() || name.chars().any(char::is_control) {
+            return Ok(false);
+        }
+        self.with_db(|db| {
+            let n = db.conn.execute(
+                "UPDATE sessions SET title = ?2, title_source = 'derived'
+                  WHERE id = ?1 AND title IS NULL",
+                params![id, name],
+            )?;
+            Ok(n > 0)
+        })
+    }
+
+    /// Take the one naming attempt this session is allowed, or `None` when it has had it.
+    ///
+    /// The claim is a single `UPDATE`, so two processes racing on the same fresh session cannot
+    /// both decide to spend a call — one gets the row, the other gets nothing.
+    ///
+    /// Two kinds of session are never claimed. A child of `delegate` has a name nobody reads
+    /// outside the parent's list, and an `api` session is a headless call: naming one would put a
+    /// second request on every programmatic turn, which is exactly the cost the cheap route exists
+    /// to avoid. Both still get the derived name, which is free.
+    ///
+    /// Returns whether this caller owns the one call.
+    pub fn claim_title_upgrade(&self, id: &str) -> Result<bool> {
+        validate_id(id)?;
+        self.with_db(|db| {
+            let n = db.conn.execute(
+                "UPDATE sessions SET title_note = 'trying'
+                  WHERE id = ?1 AND title_source = 'derived' AND title_note IS NULL
+                    AND origin NOT LIKE 'subagent:%' AND origin <> 'api'",
+                params![id],
+            )?;
+            Ok(n > 0)
+        })
+    }
+
+    /// Record why the naming attempt did not land. The derived title stays, and the note is what
+    /// stops a second call: the failure is remembered rather than retried on every resume.
+    pub fn title_attempt_failed(&self, id: &str, why: &str) -> Result<()> {
+        validate_id(id)?;
+        let why: String = why.chars().take(300).collect();
+        self.with_db(|db| {
+            db.conn.execute(
+                "UPDATE sessions SET title_note = ?2 WHERE id = ?1",
+                params![id, why],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Give up the claim without recording a failure: nothing was tried, so the session is still
+    /// eligible if a later run is configured to name it.
+    pub fn release_title_claim(&self, id: &str) -> Result<()> {
+        validate_id(id)?;
+        self.with_db(|db| {
+            db.conn.execute(
+                "UPDATE sessions SET title_note = NULL WHERE id = ?1 AND title_note = 'trying'",
+                params![id],
+            )?;
             Ok(())
         })
     }
@@ -1294,6 +1413,33 @@ impl SessionStore {
     /// and nobody should get different results from two installs.
     fn search_in(db: &Db, q: &str, limit: i64, use_fts: bool) -> Result<Vec<SearchHit>> {
         let mut out = Vec::new();
+        // The names first, because "the session I called X" is the strongest thing a search box
+        // can be told: a session named `gateway restart loop` should answer to those words even
+        // if nothing in its transcript ever used them together. A name hit points at `seq` 0 —
+        // the name was made from the opening message, so that is where to read from — and says
+        // `title` in the role column rather than pretending to be a message.
+        let mut named = db.conn.prepare(
+            "SELECT id, title, updated_ms FROM sessions
+              WHERE title LIKE '%' || ?1 || '%' ESCAPE '\\'
+              ORDER BY pinned DESC, updated_ms DESC LIMIT ?2",
+        )?;
+        let rows = named.query_map(params![like_literal(q), limit], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (session_id, title, updated_ms) = row?;
+            out.push(SearchHit {
+                session_id,
+                seq: 0,
+                at_ms: updated_ms.max(0) as u64,
+                role: "title".to_string(),
+                snippet: title,
+            });
+        }
         if use_fts {
             // Every term quoted: a search box is not a place to raise a syntax error,
             // and doubled quotes are how FTS5 escapes one.
@@ -1514,6 +1660,28 @@ impl Db {
             conn.execute_batch("ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
                 .map_err(db_err(&path))?;
         }
+        // `title_source` says who wrote a title and `title_note` says what happened to the naming
+        // attempt, which is also what stops a second one. Added as a pair: a database with one and
+        // not the other would open and then fail on the first `NULL` it read.
+        let title_source_added =
+            !has_column(&conn, "sessions", "title_source").map_err(db_err(&path))?;
+        if title_source_added {
+            conn.execute_batch(
+                "ALTER TABLE sessions ADD COLUMN title_source TEXT;
+                 ALTER TABLE sessions ADD COLUMN title_note TEXT;",
+            )
+            .map_err(db_err(&path))?;
+        } else if !has_column(&conn, "sessions", "title_note").map_err(db_err(&path))? {
+            conn.execute_batch("ALTER TABLE sessions ADD COLUMN title_note TEXT")
+                .map_err(db_err(&path))?;
+        }
+        if title_source_added {
+            // Every title that exists before this column came into being was typed by a person:
+            // `rename` was the only thing that wrote one. Saying so once, here, is what keeps the
+            // naming pass from relabelling somebody's session as machine-named.
+            conn.execute_batch("UPDATE sessions SET title_source = 'user' WHERE title IS NOT NULL")
+                .map_err(db_err(&path))?;
+        }
 
         let fts = match conn.execute_batch(FTS_SCHEMA) {
             Ok(()) => true,
@@ -1658,7 +1826,9 @@ CREATE TABLE IF NOT EXISTS sessions (
   preview     TEXT,
   messages    INTEGER NOT NULL DEFAULT 0,
   origin      TEXT NOT NULL DEFAULT 'native',
-  pinned      INTEGER NOT NULL DEFAULT 0
+  pinned      INTEGER NOT NULL DEFAULT 0,
+  title_source TEXT,
+  title_note  TEXT
 );
 CREATE INDEX IF NOT EXISTS sessions_by_activity ON sessions(updated_ms DESC);
 CREATE TABLE IF NOT EXISTS messages (
@@ -2171,6 +2341,215 @@ mod tests {
             store.prune_candidates(0, 1, 1_700_000_000_000).unwrap(),
             PrunePlan::default(),
             "one session, newest one kept"
+        );
+    }
+
+    /// `derived < llm < user`, and the rule lives in the store because the naming pass runs in a
+    /// task of its own: a rename that lands between the read and the write has to win.
+    #[test]
+    fn a_persons_name_outranks_the_machines_and_outlives_a_later_attempt() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.new_id();
+        transcript(&store, &id);
+
+        assert!(
+            store.title_if_unnamed(&id, "the opening message").unwrap(),
+            "nothing names it yet, so the derived name lands"
+        );
+        assert!(
+            !store
+                .title_if_unnamed(&id, "a second derived name")
+                .unwrap(),
+            "stage one never relabels a session it has already named"
+        );
+        assert_eq!(
+            store.title(&id).unwrap().as_deref(),
+            Some("the opening message")
+        );
+
+        assert!(
+            store
+                .set_title(&id, "the model's name", TitleSource::Llm)
+                .unwrap(),
+            "a model name replaces a derived one"
+        );
+        assert!(
+            !store
+                .set_title(&id, "a second model name", TitleSource::Llm)
+                .unwrap(),
+            "one naming call means one name: it is not renamed by trying again"
+        );
+
+        store.rename(&id, "what I called it").unwrap();
+        for source in [TitleSource::Llm, TitleSource::Derived] {
+            assert!(
+                !store.set_title(&id, "the machine again", source).unwrap(),
+                "a person's name is final to {source:?}"
+            );
+        }
+        assert_eq!(
+            store.title(&id).unwrap().as_deref(),
+            Some("what I called it")
+        );
+        assert_eq!(
+            store.list().unwrap()[0].label(),
+            "what I called it",
+            "and the listing shows it"
+        );
+    }
+
+    /// One call per session is a fact about the database: the claim is a single `UPDATE`, so a
+    /// resume, a second process or a retry finds it taken. A failure is remembered as the reason
+    /// the claim was spent, which is also what keeps the session from being tried again.
+    #[test]
+    fn the_naming_attempt_is_claimed_once_per_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.new_id();
+        transcript(&store, &id);
+        store.title_if_unnamed(&id, "a derived name").unwrap();
+
+        assert!(
+            store.claim_title_upgrade(&id).unwrap(),
+            "the first caller owns it"
+        );
+        assert!(
+            !store.claim_title_upgrade(&id).unwrap(),
+            "and nobody else does"
+        );
+        store
+            .title_attempt_failed(&id, "the reply was not a JSON object")
+            .unwrap();
+        assert!(
+            !store.claim_title_upgrade(&id).unwrap(),
+            "a refused answer is not retried on the next run"
+        );
+        assert_eq!(
+            store.title(&id).unwrap().as_deref(),
+            Some("a derived name"),
+            "and the name is still there: a failure never leaves it empty"
+        );
+
+        // Nothing was tried here, so giving the claim back leaves the session eligible.
+        let other = store.new_id();
+        transcript(&store, &other);
+        store.title_if_unnamed(&other, "another name").unwrap();
+        assert!(store.claim_title_upgrade(&other).unwrap());
+        store.release_title_claim(&other).unwrap();
+        assert!(
+            store.claim_title_upgrade(&other).unwrap(),
+            "released, not failed"
+        );
+    }
+
+    /// A child session's name is read by the parent's list and nobody types it in. The claim
+    /// refuses those, so delegation never spends a call per child.
+    #[test]
+    fn a_delegated_child_session_is_never_named_by_a_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let parent = store.new_id();
+        let child = store.new_id();
+        store.append(&parent, &Message::user("big job")).unwrap();
+        store.begin_subagent(&child, &parent, "fast").unwrap();
+        store
+            .append(&child, &Message::user("summarise this"))
+            .unwrap();
+        store.title_if_unnamed(&child, "summarise this").unwrap();
+        assert!(
+            !store.claim_title_upgrade(&child).unwrap(),
+            "a child is named by its opening message and left alone"
+        );
+
+        let api = store.new_id();
+        store.begin_api(&api).unwrap();
+        store.append(&api, &Message::user("headless turn")).unwrap();
+        store.title_if_unnamed(&api, "headless turn").unwrap();
+        assert!(
+            !store.claim_title_upgrade(&api).unwrap(),
+            "a headless API session is named for free and never costs a call"
+        );
+    }
+
+    /// The name answers a search: the session I called X is a lookup, not a scroll, even when no
+    /// message in it ever used those words together.
+    #[test]
+    fn a_search_finds_a_session_by_the_name_it_was_given() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.new_id();
+        store
+            .append(&id, &Message::user("something else entirely"))
+            .unwrap();
+        store.append(&id, &Message::assistant("noted")).unwrap();
+        store.rename(&id, "gateway restart loop").unwrap();
+
+        for fts in [true, false] {
+            // Both backends, because which one runs depends on how SQLite was compiled and the
+            // two must answer the same question the same way.
+            let hits = store
+                .with_db(|db| SessionStore::search_in(db, "restart loop", 10, fts))
+                .unwrap();
+            let named: Vec<_> = hits.iter().filter(|h| h.role == "title").collect();
+            assert_eq!(named.len(), 1, "fts={fts}: {:?}", hits);
+            assert_eq!(named[0].session_id, id);
+            assert_eq!(named[0].snippet, "gateway restart loop");
+            assert_eq!(
+                named[0].seq, 0,
+                "a name is read from the top of the transcript"
+            );
+        }
+        // A query that matches no name still searches the transcript.
+        let hits = store.search("noted", 10).unwrap();
+        assert!(hits.iter().all(|h| h.role != "title"));
+        assert_eq!(hits.len(), 1);
+    }
+
+    /// A database from before names existed gains the two columns in place, and every title it
+    /// already holds is taken to be a person's: nothing else wrote one.
+    #[test]
+    fn a_database_from_before_names_keeps_its_titles_and_learns_who_wrote_them() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let dir = dir.path().join("sessions");
+            std::fs::create_dir_all(&dir).unwrap();
+            let conn = Connection::open(dir.join(DB_FILE)).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (
+                   id TEXT PRIMARY KEY, created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL,
+                   title TEXT, preview TEXT, messages INTEGER NOT NULL DEFAULT 0,
+                   origin TEXT NOT NULL DEFAULT 'native', pinned INTEGER NOT NULL DEFAULT 0);
+                 INSERT INTO sessions (id, created_ms, updated_ms, title, preview, messages, origin)
+                   VALUES ('named', 1, 2, 'what I called it', 'first words', 2, 'native'),
+                          ('bare', 1, 2, NULL, 'first words', 2, 'native');",
+            )
+            .unwrap();
+        }
+        let store = store(dir.path());
+        let list = store.list().unwrap();
+        let named = list.iter().find(|s| s.id == "named").unwrap();
+        assert_eq!(
+            named.title.as_deref(),
+            Some("what I called it"),
+            "the title survives"
+        );
+
+        assert!(
+            !store.title_if_unnamed("named", "a derived name").unwrap(),
+            "an old title is a person's, so stage one leaves it"
+        );
+        assert!(
+            !store.claim_title_upgrade("named").unwrap(),
+            "and no call is spent on it either"
+        );
+        assert!(
+            store.title_if_unnamed("bare", "a derived name").unwrap(),
+            "a session that had no name gets one"
+        );
+        assert_eq!(
+            store.title("bare").unwrap().as_deref(),
+            Some("a derived name")
         );
     }
 

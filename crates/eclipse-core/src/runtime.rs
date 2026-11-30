@@ -150,7 +150,7 @@ struct RunProvider {
 
 /// What one run may differ in from the agent and the config. `Default` means "nothing
 /// differs" — the agent's own budget and gate.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct RunOptions {
     /// Stop after this many model <-> tool round-trips. `None` uses the agent's own budget
     /// (which comes from `[agent] max_iterations`). 0 is read as 1: a run allowed no request
@@ -166,12 +166,28 @@ pub struct RunOptions {
     /// shapes the request only — rejecting a reply is the validator's job, because only the
     /// caller knows what it is parsing into.
     pub output_schema: Option<serde_json::Value>,
+    /// Allow the one naming call for this session's name. On by default — a session someone will
+    /// read a list of deserves a name a model wrote — and turned off by the batch entry points
+    /// (`run`, a cron job), whose process is usually gone before the call could return and whose
+    /// sessions are named by their opening message either way.
+    pub title: bool,
 }
 
 impl RunOptions {
     /// The budget a run actually gets.
     fn budget(&self, configured: usize) -> usize {
         self.max_iterations.unwrap_or(configured).max(1)
+    }
+}
+
+impl Default for RunOptions {
+    fn default() -> Self {
+        Self {
+            max_iterations: None,
+            resume: false,
+            output_schema: None,
+            title: true,
+        }
     }
 }
 
@@ -279,6 +295,10 @@ pub struct Agent {
     /// [`crate::compact::JUDGEMENT_BULLET_CHARS`] characters), not by a token knob: the provider
     /// trait has no per-call cap, and a fake one in the config would be a lie.
     judge_timeout: std::time::Duration,
+    /// Name a session from its opening message on the turn's own path, and allow one small call
+    /// to replace that name. Off in [`Agent::new`] and on from the config: a test that builds an
+    /// agent by hand expects the requests it wrote to be the only ones its provider sees.
+    autotitle: bool,
     /// Turns kept verbatim at the tail when a request no longer fits; the first turn is kept
     /// whole as well when what is left can pay for it.
     protect_last_n: usize,
@@ -584,6 +604,7 @@ impl Agent {
             handoff_chars: 6_000,
             advertised_window: std::sync::atomic::AtomicUsize::new(0),
             judge: true,
+            autotitle: false,
             compact_forced: std::sync::atomic::AtomicBool::new(false),
             judge_timeout: std::time::Duration::from_secs(20),
             lock_wait: crate::session::LOCK_WAIT,
@@ -859,6 +880,15 @@ impl Agent {
     pub fn with_judgement(mut self, on: bool, timeout: std::time::Duration) -> Self {
         self.judge = on;
         self.judge_timeout = timeout;
+        self
+    }
+
+    /// Let sessions be named: the derived name on the turn's own path, and at most one small call
+    /// to replace it. Called by [`Agent::from_config_with_env`] from `[sessions] autotitle`; an
+    /// agent built by hand is left off, because the tests that build one are asserting on the
+    /// exact requests their provider was given.
+    pub fn with_autotitle(mut self, on: bool) -> Self {
+        self.autotitle = on;
         self
     }
 
@@ -1334,6 +1364,7 @@ impl Agent {
             cfg.context.handoff_chars,
         )
         .with_lock_wait(std::time::Duration::from_secs(cfg.sessions.lock_wait_secs))
+        .with_autotitle(cfg.sessions.autotitle)
         .with_routes(routes, chain.source)
         .with_model_cell(model_cell)
         .with_delegate_route(chain.delegate.as_ref().map(|r| r.name.clone()))
@@ -1513,6 +1544,108 @@ Rules, and an answer that breaks them is thrown away whole:
 - no preamble, no headings, no description of your own task;
 - if the digest does not support a reason, do not write it.
 ";
+
+    /// How long the one naming call may take. Short on purpose: a name that arrives after the
+    /// session has been read twice is worth nothing, and the derived name is already on screen.
+    const TITLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+    /// The schema the naming call is held to, if the backend honours `response_format`.
+    fn title_schema() -> serde_json::Value {
+        serde_json::json!({
+            "type": "object",
+            "properties": { "title": { "type": "string" } },
+            "required": ["title"],
+            "additionalProperties": false,
+        })
+    }
+
+    /// Name the session from its opening message, then hand one small call the job of doing
+    /// better.
+    ///
+    /// The derived name is written here, before the first request leaves, so no listing ever shows
+    /// a session by its id waiting for a model to answer. The upgrade runs in a task of its own:
+    /// it is not on the turn's path, a turn that ends first simply leaves the derived name in
+    /// place, and nothing about the reply the user is waiting for depends on it.
+    ///
+    /// The attempt is claimed in the store with one `UPDATE`, so "one call per session" is a fact
+    /// about the database rather than a hope about who called what: a second process on the same
+    /// fresh session, a resume, or a retry after a failure all find the claim taken.
+    fn name_session(&self, session_id: &str, opening: &str) {
+        let Some(derived) = crate::naming::derive(opening) else {
+            return;
+        };
+        if let Err(e) = self.store.title_if_unnamed(session_id, &derived) {
+            tracing::debug!(session = session_id, "no derived name: {e}");
+            return;
+        }
+        match self.store.claim_title_upgrade(session_id) {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => {
+                tracing::debug!(session = session_id, "no naming claim: {e}");
+                return;
+            }
+        }
+        tokio::spawn(Self::upgrade_title(
+            Arc::clone(&self.aux),
+            self.store.clone(),
+            session_id.to_string(),
+            opening.to_string(),
+        ));
+    }
+
+    /// The one naming call, as a future rather than a task so it can be awaited by a test without
+    /// a sleep: what it writes is a store fact and the store is the only thing that decides
+    /// whether it lands.
+    async fn upgrade_title(
+        aux: Arc<dyn ChatProvider>,
+        store: SessionStore,
+        session_id: String,
+        opening: String,
+    ) {
+        let request = crate::naming::upgrade_prompt(&opening);
+        const NO_DELTAS: crate::stream::DeltaFn<'_> = &|_| {};
+        let mut patch = crate::hooks::RequestPatch::default();
+        patch.extra_params.insert(
+            "response_format".to_string(),
+            serde_json::json!({
+                "type": "json_schema",
+                "json_schema": { "name": "title", "schema": Agent::title_schema(), "strict": true },
+            }),
+        );
+        let asked = tokio::time::timeout(
+            Agent::TITLE_TIMEOUT,
+            aux.chat_stream_patched(&request, &[], NO_DELTAS, &patch),
+        )
+        .await;
+        let outcome = match asked {
+            Err(_) => Err(format!(
+                "the naming call did not answer within {}s",
+                Agent::TITLE_TIMEOUT.as_secs()
+            )),
+            Ok(Err(e)) => Err(format!("the naming call failed: {e}")),
+            Ok(Ok(reply)) => {
+                crate::naming::clean_reply(reply.content.as_deref().unwrap_or_default(), &opening)
+            }
+        };
+        match outcome {
+            Ok(name) => {
+                if let Err(e) =
+                    store.set_title(&session_id, &name, crate::session::TitleSource::Llm)
+                {
+                    tracing::debug!(session = session_id, "could not store the name: {e}");
+                }
+            }
+            Err(why) => {
+                // Recorded, not retried, and the derived name stays: a failure on this path must
+                // not leave a session unnamed or spend a second call on the same words.
+                tracing::debug!(session = session_id, "the naming call was refused: {why}");
+                if let Err(e) = store.title_attempt_failed(&session_id, &why) {
+                    tracing::debug!(session = session_id, "could not record the refusal: {e}");
+                }
+            }
+        }
+    }
 
     /// Ask one model one bounded question about the dropped turns, and keep only what survives
     /// [`crate::compact::clean_judgement`].
@@ -1915,6 +2048,16 @@ Rules, and an answer that breaks them is thrown away whole:
             let user = Message::user(prompt);
             self.store.append(session_id, &user)?;
             history.push(user);
+            if self.autotitle && opts.title {
+                // The opening message, not this turn's: a session resumed from before this
+                // existed is named by what it was started with.
+                let opening = history
+                    .iter()
+                    .find(|m| m.role == crate::message::Role::User)
+                    .and_then(|m| m.content.as_deref())
+                    .unwrap_or_default();
+                self.name_session(session_id, opening);
+            }
         }
 
         let specs = self.tools.specs();
@@ -2493,6 +2636,199 @@ mod tests {
         fn take_usage(&self) -> Option<crate::usage::TurnUsage> {
             Some(self.usage.clone())
         }
+    }
+
+    /// Stage one lands on the turn's own path: a session is named by its opening message before
+    /// the first request leaves, so a listing is never a column of ids waiting for a model.
+    #[tokio::test]
+    async fn the_opening_message_names_the_session_before_the_first_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::new(vec![Message::assistant("on it")]);
+        let a = agent_with(
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            dir.path(),
+            5,
+        )
+        .with_autotitle(true);
+        let run = a
+            .run(
+                Some("fresh"),
+                "fix the gateway  restart loop\n\nit happens on boot",
+                &DenyAll,
+                &|_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            a.store().title(&run.session_id).unwrap().as_deref(),
+            Some("fix the gateway restart loop"),
+            "the first line, collapsed, on the store before the reply"
+        );
+        assert_eq!(
+            provider.seen.lock().unwrap().len(),
+            1,
+            "and naming did not add a request to the turn"
+        );
+    }
+
+    /// A session that predates naming, or one resumed from before a config change, is named from
+    /// the message it was actually started with rather than from whatever is being typed now.
+    #[tokio::test]
+    async fn a_session_resumed_from_before_naming_is_named_by_its_first_message() {
+        let dir = tempfile::tempdir().unwrap();
+        // The agent's own store is `dir/sessions`, so this is the same session it will resume.
+        let store = crate::session::SessionStore::new(dir.path().join("sessions"));
+        store
+            .append("old", &Message::user("the original ask about the gateway"))
+            .unwrap();
+        store.append("old", &Message::assistant("done")).unwrap();
+        let provider = Scripted::new(vec![Message::assistant("and now this")]);
+        let a = agent_with(provider, dir.path(), 5).with_autotitle(true);
+        a.run(Some("old"), "something unrelated", &DenyAll, &|_| {})
+            .await
+            .unwrap();
+        assert_eq!(
+            store.title("old").unwrap().as_deref(),
+            Some("the original ask about the gateway"),
+            "named by what it opened with, not by the newest prompt"
+        );
+    }
+
+    /// The one call, run directly so the test does not have to wait on a task: its answer replaces
+    /// the derived name, and it goes out asking for JSON.
+    #[tokio::test]
+    async fn the_naming_call_replaces_the_derived_name_and_asks_for_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::session::SessionStore::new(dir.path().join("sessions"));
+        store
+            .append("s", &Message::user("rename sessions"))
+            .unwrap();
+        store.title_if_unnamed("s", "rename sessions").unwrap();
+        assert!(store.claim_title_upgrade("s").unwrap());
+        let provider = Scripted::new(vec![Message::assistant(
+            "{\"title\": \"session names from a model\"}",
+        )]);
+
+        Agent::upgrade_title(
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            store.clone(),
+            "s".to_string(),
+            "rename sessions".to_string(),
+        )
+        .await;
+
+        assert_eq!(
+            store.title("s").unwrap().as_deref(),
+            Some("session names from a model")
+        );
+        let patches = provider.patches.lock().unwrap();
+        let format = patches[0]
+            .extra_params
+            .get("response_format")
+            .expect("the call asks for JSON");
+        assert_eq!(format["type"], "json_schema");
+        assert_eq!(format["json_schema"]["schema"]["required"][0], "title");
+    }
+
+    /// A reply that is not a name is thrown away whole: the derived name stays, and the reason is
+    /// recorded so the same session is not asked twice.
+    #[tokio::test]
+    async fn a_refused_naming_answer_leaves_the_derived_name_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::session::SessionStore::new(dir.path().join("sessions"));
+        store
+            .append("s", &Message::user("rename sessions"))
+            .unwrap();
+        store.title_if_unnamed("s", "rename sessions").unwrap();
+        assert!(store.claim_title_upgrade("s").unwrap());
+        let provider = Scripted::new(vec![Message::assistant(
+            "Sure! The session is about renaming, so I would call it that.",
+        )]);
+
+        Agent::upgrade_title(
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            store.clone(),
+            "s".to_string(),
+            "rename sessions".to_string(),
+        )
+        .await;
+
+        assert_eq!(
+            store.title("s").unwrap().as_deref(),
+            Some("rename sessions"),
+            "a name is never truncated into being"
+        );
+        assert!(
+            !store.claim_title_upgrade("s").unwrap(),
+            "and the attempt is spent, not retried on the next run"
+        );
+    }
+
+    /// A person's name survives the attempt: the call may land after a `rename`, and it may not
+    /// take the name back.
+    #[tokio::test]
+    async fn a_rename_that_lands_first_is_not_undone_by_the_naming_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::session::SessionStore::new(dir.path().join("sessions"));
+        store
+            .append("s", &Message::user("rename sessions"))
+            .unwrap();
+        store.title_if_unnamed("s", "rename sessions").unwrap();
+        assert!(store.claim_title_upgrade("s").unwrap());
+        store.rename("s", "what I called it").unwrap();
+        let provider = Scripted::new(vec![Message::assistant("{\"title\": \"a model name\"}")]);
+
+        Agent::upgrade_title(
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            store.clone(),
+            "s".to_string(),
+            "rename sessions".to_string(),
+        )
+        .await;
+
+        assert_eq!(
+            store.title("s").unwrap().as_deref(),
+            Some("what I called it")
+        );
+    }
+
+    /// An agent built by hand does not name anything: the tests that build one are asserting on
+    /// the exact requests their provider was given, and a call nobody asked for would break them.
+    #[tokio::test]
+    async fn an_agent_built_by_hand_does_not_name_a_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::new(vec![Message::assistant("ok")]);
+        let a = agent_with(
+            Arc::clone(&provider) as Arc<dyn ChatProvider>,
+            dir.path(),
+            5,
+        );
+        let run = a
+            .run(
+                Some("plain"),
+                "a prompt that would make a fine name",
+                &DenyAll,
+                &|_| {},
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            a.store().title(&run.session_id).unwrap(),
+            None,
+            "no derived name, and no claim to spend"
+        );
+    }
+
+    /// A store from before this build is the same agent's store: the derived name is written into
+    /// the existing row rather than creating a second session.
+    #[test]
+    fn the_naming_pass_never_creates_a_session_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::session::SessionStore::new(dir.path().join("sessions"));
+        store.append("only", &Message::user("one session")).unwrap();
+        let before = store.list().unwrap().len();
+        store.title_if_unnamed("only", "one session").unwrap();
+        assert_eq!(store.list().unwrap().len(), before);
     }
 
     #[tokio::test]

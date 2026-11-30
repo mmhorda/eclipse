@@ -691,6 +691,7 @@ retention_keep_days = 0       # 0 = no age limit
 retention_keep_count = 0      # 0 = no count limit
 auto_prune = false            # opt in to pruning at CLI startup
 lock_wait_secs = 30           # how long to wait for another process using the same session
+autotitle = true              # name each session from its opening message, then at most one call
 
 [plugins]
 dir = ...                     # default: <config dir>/plugins
@@ -1940,7 +1941,7 @@ provider configured.
 
 ```sh
 eclipse sessions list                       # newest first, with titles and previews
-eclipse sessions search nginx               # find a message by what it said or ran
+eclipse sessions search nginx               # find a message, or a session by its name
 eclipse sessions search "deploy key" --limit 5
 eclipse sessions show <id>                  # print the transcript
 eclipse sessions show <id> --last 20        # just the end, before switching into it
@@ -1984,6 +1985,43 @@ shapes: `query` alone searches *every* session in the profile and names the ones
 conversation can answer "what did we decide about the deploy key" from an archive it never had in
 context — and the [recall hook](#memory-across-sessions-recall-sessions) usually puts the answer
 in front of it before it needs to ask.
+
+**Every session has a name.** Two stages, and the order is the point.
+
+The first is free and cannot fail: the first line of what you typed, whitespace collapsed, cut at
+60 characters on a word boundary. It is written *before the first request leaves*, so a list is
+never a column of ids waiting for a model to get round to it.
+
+The second is one small-model call, and it can only ever replace the first. It runs in a task of
+its own — not on the turn's path, so nothing you are waiting for depends on it — asks for a JSON
+object (`{"title": ...}`) with `response_format` set, and reads about 1000 characters of your
+opening message. An answer that reads like an explanation rather than a name is thrown away whole:
+more than eight words, a trailing full stop, two lines, the opening message handed back with the
+edges trimmed, or prose where the object should be. The derived name stays, and the refusal is
+recorded on the row rather than replaced with nothing.
+
+**One call per session, and it is the database that says so.** The attempt is claimed with a single
+`UPDATE` on `title_note`, so a resume, a second process, or a retry after a failure finds the claim
+taken and spends nothing. Two kinds of session are never claimed at all: a `delegate` child (its
+name is for the parent's list, and one call per child is a token nobody reads) and an `api` session
+(a headless call would otherwise put a second request on every programmatic turn). Both still get
+the derived name.
+
+**Provenance is enforced, not agreed.** `derived < llm < user`: the rule lives in the store, not in
+the caller, because the naming call lands whenever it lands — `rename` may land first. A name you
+typed is never replaced, by anything. A database written before this existed keeps its titles and
+they are recorded as yours, because `rename` was the only thing that ever wrote one.
+
+The name is what `sessions list`, the `/resume` picker, `sessions search` and the dashboard all
+show; `sessions search` matches it before it matches any message, so "the session I called X" is a
+lookup rather than a scroll.
+
+**Where the second stage runs, and where it does not.** The interface, the REPL and the dashboard
+make the call; `eclipse run` and a cron job do not. Both of those are processes that are usually
+gone before a call could return — a request whose answer nobody waits for is paid for nothing — and
+the session still gets its derived name, which is the part that costs no tokens. `[sessions]
+autotitle = false` turns off both stages everywhere, and a session with no name then falls back to
+its preview exactly as it did before.
 
 **Pinning.** `sessions pin <id>` puts a session at the top of every listing — `sessions list`, the
 `/resume` picker and the dashboard — and takes it out of reach of every retention policy, manual
@@ -2957,6 +2995,12 @@ the top of this file).
   a test asserts it. The page's surfaces are held to AA against the accent and the body text
   (15.2:1 for text, 6.6:1 for the accent), and the numbers live in a test rather than in a comment,
   because a colour that fails them has to change the surface and not the brand.
+- **The pane says which session you are reading.** Above the transcript, the session's name with
+  its id in small grey type — the sidebar scrolls away from the row you clicked, and "which session
+  am I in" is not a question the list can answer once it has scrolled. It is the same `title` the
+  store keeps, read off the row the list already drew, so a rename and a name that lands a few
+  seconds after the first turn both appear without a reload. The list gets one more read five
+  seconds after a turn ends for exactly that reason: the naming call runs beside the turn.
 - **The ⋮ menu on a session.** Each row carries one `⋮` instead of four buttons — at ten sessions
   that was forty controls on screen, with the irreversible one at the same weight as the rest.
   It opens `pin`/`unpin`, `rename`, `copy id` and `delete`, with `delete` last and in red. The

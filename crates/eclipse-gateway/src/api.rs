@@ -190,6 +190,9 @@ pub async fn chat_completions(
         max_iterations: None,
         resume: false,
         output_schema: None,
+        // A headless call: the session is tagged `api` and named from its opening message, and no
+        // naming call is spent on a turn nobody is going to read in a list.
+        title: false,
     };
     let result = agent
         .run_with(Some(&session_id), &prompt, &DenyAll, &|_event| {}, &opts)

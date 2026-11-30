@@ -136,6 +136,10 @@
   button.stop { background:transparent; color:var(--dim); border:1px solid var(--line); border-radius:8px; padding:0 12px; cursor:pointer; }
   button:disabled { opacity:.5; cursor:default; }
   #status { color:var(--dim); font-size:12px; text-align:center; padding-bottom:8px; }
+  #open { display:flex; gap:10px; align-items:baseline; padding:2px 20px 8px; font-size:13px; color:var(--fg); }
+  #open[hidden] { display:none; }
+  #openname { font-weight:600; overflow-wrap:anywhere; }
+  #openid { color:var(--faint); font:11px/1.4 ui-monospace, monospace; }
   #stats { font:12px/1.4 ui-monospace, monospace; color:var(--dim); padding:6px 20px 0; text-align:center; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 </style>
 </head>
@@ -177,6 +181,7 @@
       process you are reading this in on the old binary.</p>
     </div>
   </div>
+  <div id="open" hidden><span id="openname"></span><small id="openid"></small></div>
   <div id="log"></div>
   <div id="stats" title="the same numbers the CLI prints above its prompt">ctx -- · first -- · wall -- · ↑-- t/s · ⚡--</div>
   <div id="status">{{STATUS}}</div>
@@ -205,6 +210,9 @@
   const send = document.getElementById('send');
   const status = document.getElementById('status');
   const list = document.getElementById('sessions');
+  const openbar = document.getElementById('open');
+  const openname = document.getElementById('openname');
+  const openid = document.getElementById('openid');
   const stop = document.getElementById('stop');
   const stats = document.getElementById('stats');
   let sessionId = null;
@@ -398,6 +406,19 @@
 
   function markActive() {
     for (const li of list.children) li.classList.toggle('active', li.dataset.id === sessionId);
+    showOpen();
+  }
+
+  // The name of the session being read, above its transcript: the sidebar scrolls away from the
+  // row you clicked, and "which session am I in" is the question the header answers. It is read
+  // off the row rather than fetched, so a rename and a name that lands a second after the first
+  // turn both show up the next time the list is rebuilt.
+  function showOpen() {
+    const row = [...list.children].find(li => li.dataset.id === sessionId);
+    const name = row && row.querySelector('.name');
+    openbar.hidden = !sessionId;
+    openname.textContent = name ? name.textContent.replace(/^\u2605 /, '') : '';
+    openid.textContent = sessionId || '';
   }
 
   // The session list is server-rendered so the sidebar paints with the page; from then on it is
@@ -1071,8 +1092,13 @@
     } finally {
       busy = false; send.disabled = false; stop.disabled = true; runId = null;
       status.textContent = ''; input.focus();
-      // The store now has the reply, and with it the preview or title the row should show.
-      if (!find.value) refreshSessions();
+      // The store now has the reply, and with it the preview or title the row should show. A
+      // session named by a model gets its name from a call that runs beside this turn, so one more
+      // read a few seconds later is what makes that name appear without the user doing anything.
+      if (!find.value) {
+        refreshSessions();
+        setTimeout(() => { if (!find.value && !busy) refreshSessions(); }, 5000);
+      }
     }
   }
 

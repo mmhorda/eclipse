@@ -19,6 +19,7 @@ pub mod mcp;
 pub mod memory;
 pub mod message;
 pub mod migrate;
+pub mod naming;
 pub mod netguard;
 pub mod palette;
 pub mod plugins;
