@@ -42,6 +42,7 @@ pub mod tools_exec;
 pub mod tools_memory;
 pub mod tools_patch;
 pub mod tools_script;
+pub mod tools_search;
 pub mod tools_session;
 pub mod tools_skills;
 pub mod update;

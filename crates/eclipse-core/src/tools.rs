@@ -381,6 +381,13 @@ impl ToolRegistry {
             cfg.read_file,
         );
         r.register(
+            Arc::new(crate::tools_search::SearchFiles::new(
+                root.clone(),
+                cfg.max_output_bytes,
+            )),
+            cfg.search_files,
+        );
+        r.register(
             Arc::new(
                 WriteFile::new(root.clone(), scripts_dir.clone())
                     .guard_bytes(cfg.rewrite_guard_bytes),
@@ -2191,7 +2198,14 @@ mod tests {
         let r = ToolRegistry::from_config(&ToolsConfig::default(), dir.path().to_path_buf());
         assert_eq!(
             r.names(),
-            ["fetch", "patch", "read_file", "shell", "write_file"]
+            [
+                "fetch",
+                "patch",
+                "read_file",
+                "search_files",
+                "shell",
+                "write_file"
+            ]
         );
         // `echo hi` runs; a command that cannot be undone is the one a front-end is asked about.
         let out = r
@@ -2213,6 +2227,43 @@ mod tests {
             .dispatch(
                 "write_file",
                 r#"{"path":"/tmp/escape","content":"b"}"#,
+                &DenyAll,
+            )
+            .await;
+        assert!(
+            out.is_error && out.output.contains("outside the workspace"),
+            "{}",
+            out.output
+        );
+    }
+
+    /// `search_files` is a read of the tree the file tools already confine: offered, never asked
+    /// about, and refused — by the tool, not a prompt — when the path leaves the workspace.
+    #[tokio::test]
+    async fn search_files_is_offered_unasked_and_fenced_by_the_workspace() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/a.rs"), "let needle = 1;\n").unwrap();
+        let r = ToolRegistry::from_config(&ToolsConfig::default(), dir.path().to_path_buf());
+
+        let listed = r
+            .descriptors()
+            .into_iter()
+            .find(|d| d.name == "search_files")
+            .expect("the tool is registered");
+        assert_eq!(listed.policy, Policy::Allow);
+        assert!(listed.advertised);
+
+        let out = r
+            .dispatch("search_files", r#"{"pattern":"needle"}"#, &DenyAll)
+            .await;
+        assert!(!out.is_error, "{}", out.output);
+        assert!(out.output.contains("a.rs:1"), "{}", out.output);
+
+        let out = r
+            .dispatch(
+                "search_files",
+                r#"{"pattern":"needle","path":".."}"#,
                 &DenyAll,
             )
             .await;
