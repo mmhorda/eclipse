@@ -434,7 +434,9 @@ reading `repo/sub/../../home/...` helps nobody, and the label exists precisely s
 can be traced to the file that carried it.
 
 **Discovery.** The walk starts at `tools.workspace_root` (the current directory by default) and
-goes up, taking `AGENT.md`, or `.eclipse/AGENT.md` when there is no plain one. It stops *after*
+goes up, taking `AGENT.md`, or `.eclipse/AGENT.md` when there is no plain one, and `AGENTS.md` /
+`.eclipse/AGENTS.md` as a last-resort alias (`AGENT.md` is the documented name and wins; the dotted
+copy beats a plain alias, because `.eclipse/` is this program's own shelf). It stops *after*
 the directory holding `.git` — that directory is the project root and its file belongs to the
 project — and never above `$HOME`. The list is reversed before injection so the innermost file
 is applied last. `MAX_WALK = 64` bounds a pathological tree.
