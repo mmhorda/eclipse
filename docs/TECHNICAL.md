@@ -1786,6 +1786,11 @@ watermark with `insert_before`, once. Nothing is ever reprinted, which is also w
 scroll keys left: the transcript above the composer is the terminal's, and its own keys move through
 it. ↑/↓ are the **prompt history** again, which is what they were before any of this.
 
+The watermark counts lines of *this* transcript, so `App::clear_transcript` resets it to zero
+whenever the list is replaced — `/clear`, `Ctrl+L`, `/new` and `/resume` all go through it. Left to
+grow, it made a new session invisible: the painter took `skip(N)` of a list shorter than `N`, so
+nothing new reached the scrollback until the new turn was longer than the old session.
+
 `App::take_paste` decides what a paste becomes: one line and under `PASTE_INLINE_LIMIT` characters
 goes into the composer, anything else becomes a numbered chip (`[Pasted #1: 4 line(s), 96 chars]`)
 with the text held in `App::pastes`. `expand_pastes` substitutes the chips back on submit, so the

@@ -724,10 +724,21 @@ impl App {
         ));
     }
 
+    /// Empty the transcript and forget the watermark.
+    ///
+    /// The scrollback keeps what it already has; what changes is which lines the painter has yet to
+    /// print. The watermark is a count into *this* list, so it cannot survive the list being
+    /// replaced — kept, it makes the next transcript start at line N of a list that has fewer.
+    pub fn clear_transcript(&mut self) {
+        self.blocks.clear();
+        self.committed = 0;
+    }
+
     /// Replace the transcript with a loaded session. The welcome pane goes: it describes a
     /// fresh start, and this is not one.
     pub fn apply_session(&mut self, id: String, blocks: Vec<Block>, interrupted: bool) {
         self.picker = None;
+        self.clear_transcript();
         self.blocks = blocks;
         self.session = Some(id.clone());
         self.status.session = Some(id);
@@ -745,7 +756,7 @@ impl App {
         self.picker = None;
         self.session = None;
         self.status.session = None;
-        self.blocks.clear();
+        self.clear_transcript();
         if let Some(welcome) = welcome {
             self.blocks.push(Block::Welcome(welcome));
         }
