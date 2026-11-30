@@ -53,16 +53,49 @@ pub fn spawn_upgrade_check(cfg: &Config) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(every).await;
-            let bin = eclipse_bin.clone();
-            let out = tokio::task::spawn_blocking(move || {
-                std::process::Command::new(bin)
-                    .args(["upgrade", "--check"])
-                    .output()
-            })
-            .await;
-            log_verdict(out);
+            match run_check(eclipse_bin.clone(), CHECK_TIMEOUT).await {
+                Ok(out) => log_verdict(out),
+                Err(why) => eprintln!("[upgrade] {why}"),
+            }
         }
     });
+}
+
+/// How long `upgrade --check` gets. It talks to the releases API, and a check that never returns
+/// used to take the whole schedule with it: `output()` on a blocking thread that never comes back,
+/// a loop that never reaches its `sleep` again, and not one line in the log to say why the
+/// scheduled check stopped happening.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Run one `upgrade --check` and bring back what it said, or why there is nothing.
+///
+/// `kill_on_drop` is what makes the timeout real: the `Child` owns the process, so dropping it when
+/// the timer fires kills the check instead of leaving an orphan holding the old binary.
+async fn run_check(bin: PathBuf, limit: Duration) -> Result<std::process::Output, String> {
+    let mut command = tokio::process::Command::new(&bin);
+    command
+        .args(["upgrade", "--check"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let child = command.spawn().map_err(|e| format!("could not run: {e}"))?;
+    collect(child, limit).await
+}
+
+/// Wait for a started check, up to `limit`. Split from `run_check` so the waiting rules can be
+/// tested against a process a test controls.
+///
+/// The caller must have piped stdout and stderr: `wait_with_output` returns empty buffers for
+/// handles that were never captured, and an empty "verdict" would read as a clean check.
+async fn collect(
+    child: tokio::process::Child,
+    limit: Duration,
+) -> Result<std::process::Output, String> {
+    match tokio::time::timeout(limit, child.wait_with_output()).await {
+        Ok(Ok(out)) => Ok(out),
+        Ok(Err(e)) => Err(format!("could not run: {e}")),
+        Err(_) => Err(format!("timed out after {}s", limit.as_secs())),
+    }
 }
 
 /// Sweep the sessions the API left behind.
@@ -94,29 +127,94 @@ pub fn spawn_session_prune(state: Shared, cfg: Config) {
     });
 }
 
-fn log_verdict(out: Result<std::io::Result<std::process::Output>, tokio::task::JoinError>) {
-    match out {
-        Ok(Ok(o)) => {
-            let stdout = String::from_utf8_lossy(&o.stdout);
-            let stderr = String::from_utf8_lossy(&o.stderr);
-            eprintln!(
-                "[upgrade] {} (exit {}) {}",
-                if o.status.success() {
-                    "current"
-                } else {
-                    "behind"
-                },
-                o.status
-                    .code()
-                    .map(|c| c.to_string())
-                    .unwrap_or_else(|| "?".into()),
-                stdout.trim()
-            );
-            if !stderr.trim().is_empty() && !o.status.success() {
-                eprintln!("[upgrade] {}", stderr.trim());
+fn log_verdict(o: std::process::Output) {
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    eprintln!(
+        "[upgrade] {} (exit {}) {}",
+        if o.status.success() {
+            "current"
+        } else {
+            "behind"
+        },
+        o.status
+            .code()
+            .map(|c| c.to_string())
+            .unwrap_or_else(|| "?".into()),
+        stdout.trim()
+    );
+    if !stderr.trim().is_empty() && !o.status.success() {
+        eprintln!("[upgrade] {}", stderr.trim());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A check that never returns used to lose its blocking thread and the whole schedule, with
+    /// nothing in the log. It now has a deadline, and `kill_on_drop` makes the deadline real.
+    #[tokio::test]
+    async fn a_check_that_hangs_is_given_up_on() {
+        let mut command = tokio::process::Command::new("sleep");
+        command
+            .arg("30")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let child = command.spawn().unwrap();
+        let pid = child.id().expect("a spawned child has a pid");
+        let started = std::time::Instant::now();
+        let out = collect(child, Duration::from_millis(100)).await;
+        let err = out.expect_err("a hanging check does not come back Ok");
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "giving up is not the same as waiting: {:?}",
+            started.elapsed()
+        );
+        // Giving up on the wait is only half of it: the process itself has to go, or every hung
+        // check leaves one behind. `kill_on_drop` is what does that, and this is what notices if
+        // someone drops it. (Tokio reaps the child, so give it a moment; a zombie counts as gone.)
+        let mut gone = false;
+        for _ in 0..100 {
+            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
+            // "pid (name) Z …" — the state is the first field after the parenthesised name.
+            let state = stat
+                .rsplit(')')
+                .next()
+                .and_then(|s| s.split_whitespace().next());
+            if stat.is_empty() || state == Some("Z") {
+                gone = true;
+                break;
             }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        Ok(Err(e)) => eprintln!("[upgrade] could not run: {e}"),
-        Err(e) => eprintln!("[upgrade] task failed: {e}"),
+        assert!(gone, "the check is killed, not left running");
+    }
+
+    /// And a check that answers is still read, stdout and all.
+    #[tokio::test]
+    async fn a_check_that_answers_is_read() {
+        let mut command = tokio::process::Command::new("echo");
+        command
+            .arg("0.6.0")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        let child = command.spawn().unwrap();
+        let out = collect(child, Duration::from_secs(10)).await.unwrap();
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "0.6.0");
+    }
+
+    /// A binary that is not there is a sentence, not a panic.
+    #[tokio::test]
+    async fn a_missing_binary_is_reported() {
+        let err = run_check(PathBuf::from("/nonexistent/eclipse"), CHECK_TIMEOUT)
+            .await
+            .expect_err("nothing to run");
+        assert!(err.contains("could not run"), "{err}");
     }
 }
