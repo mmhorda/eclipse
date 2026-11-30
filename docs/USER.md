@@ -50,7 +50,10 @@ repository; where something is approximate or missing, it says so.
 - network-facing. The dashboard refuses to bind to anything but loopback and speaks
   plain HTTP (no TLS). Do not put it behind a reverse proxy or tunnel;
 - a sandbox. The `shell` tool has a timeout, an output cap and (optionally) an
-  allowlist, but no filesystem or network isolation;
+  allowlist, and `[tools] shell_isolate` gives it a private process view (`process`,
+  the default) or a read-only root, a hidden-path list and an optional network switch
+  (`fs`, under bubblewrap). Still not a complete sandbox: no resource limits, and a
+  double-forked daemon survives the kill;
 - a multi-channel bot framework (no chat, email or messaging gateways), and it speaks
   only the OpenAI-compatible protocol (no native Anthropic/Gemini/etc. APIs);
 - published. No crate is on crates.io; the install this document describes is a build from

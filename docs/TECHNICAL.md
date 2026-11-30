@@ -2096,8 +2096,12 @@ mitigated and not tested.
 - **Output cap**: stdout and stderr are each capped at `max_output_bytes`; when the cap is
   hit the reader pipe is dropped, so a child that keeps writing gets `SIGPIPE`. Result
   format: `exit code: N`, `stdout:`, `stderr:`, with `[truncated]` notes.
-- There is **no** filesystem or network isolation, no resource limits (CPU, memory,
-  processes).
+- `[tools] shell_isolate` decides what a command can touch: `off` (a plain process), `process`
+  (the default — a private PID namespace, filesystem unchanged) or `fs` (the same namespace plus
+  `/` read-only, a fresh `/tmp`, the workspace and scripts directory writable, `shell_isolate_hide`
+  emptied and the network optional — bubblewrap, refused if it is missing). It is a partial
+  sandbox in both modes, not a complete one: no resource limits (CPU, memory,
+  processes), and a daemon that double-forks is reparented to init and survives the kill.
 
 ### `fetch` and SSRF classification
 
@@ -2447,7 +2451,9 @@ Deliberately not implemented (the authoritative list is the README TODO):
 - Published crates (`cargo publish` has not been run). Release binaries and automation are
   **done** — `release.yml` builds a tarball plus `SHA256SUMS` on a tag, and `v0.1.0` is public
   with both attached.
-- A real `shell` sandbox (no filesystem/network isolation, no resource limits). The kill now
+- A complete `shell` sandbox: `[tools] shell_isolate` names a private process view (`process`) or
+  a read-only root with a hidden-path list and an optional network switch (`fs`), both under
+  bubblewrap — but no resource limits. The kill
   walks `/proc` for descendants, so a child that leaves the process group dies *while it is
   still a child of something visible*; a daemon that double-forks and is reparented to init
   survives, and on non-Unix only the direct child is killed.

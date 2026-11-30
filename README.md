@@ -347,9 +347,10 @@ Honest list of what is **not** implemented:
       decision on crate names, so nothing is on crates.io. Release **binaries** are a different
       story and are done: `.github/workflows/release.yml` builds a tarball and `SHA256SUMS` on a
       tag, and `v0.2.0` is public with both attached.
-- [ ] Real sandboxing for `shell`: a timeout, an output cap, a process-group kill (plus a `/proc`
-      walk for descendants) and an optional allowlist are the whole of it. No filesystem or
-      network isolation; a daemon that double-forks and is reparented to init survives both the
+- [ ] Real sandboxing for `shell`: `[tools] shell_isolate` ships with its own namespaces —
+      `process` (default) isolates the process view, `fs` adds a read-only root, a hidden-path list
+      and an optional network switch, both under bubblewrap. Still not a complete sandbox: no
+      resource limits, and a daemon that double-forks and is reparented to init survives the
       timeout and the cancel, because finding it needs cgroups.
 - [ ] A cancellation that reaches past the client: the request is dropped and its socket closed,
       but a provider that ignores a hang-up keeps generating, and nothing here can stop it.
