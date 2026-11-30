@@ -168,13 +168,18 @@ pub fn project_files(workspace: &Path, home: Option<&Path>) -> Vec<PathBuf> {
         if dir.join(".git").exists() {
             break;
         }
-        if home.as_deref() == Some(dir.as_path()) {
-            break;
+        let Some(parent) = dir.parent() else { break };
+        // Never above `$HOME`. Written as `starts_with`, not `==`: a workspace that is not under
+        // `$HOME` at all (a mount, a sandbox, a sibling tree) never equals it, and equality let the
+        // walk climb to `/`, collecting the `AGENT.md` of every unrelated project on the way. The
+        // guard sits on the step *down* the tree, so a workspace outside `$HOME` still contributes
+        // its own file before the walk stops.
+        if let Some(ref home) = home {
+            if !parent.starts_with(home) {
+                break;
+            }
         }
-        match dir.parent() {
-            Some(parent) => dir = parent.to_path_buf(),
-            None => break,
-        }
+        dir = parent.to_path_buf();
     }
     found.reverse();
     found
@@ -505,6 +510,25 @@ mod tests {
         let found = project_files(&deep, Some(&home));
         assert_eq!(found.len(), 2, "{found:?}");
         assert!(found.iter().all(|p| p.starts_with(&home)));
+        // A directory that is not under `home` at all: the walk must stop there. Comparing for
+        // equality with `home` never fires in that case, and the loop used to climb to `/`,
+        // collecting the `AGENT.md` of every unrelated project above the workspace.
+        let elsewhere = tmp.path().join("elsewhere/a/b/proj");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        write(
+            &tmp.path().join("elsewhere/AGENT.md"),
+            "an unrelated project",
+        );
+        write(
+            &tmp.path().join("elsewhere/a/AGENT.md"),
+            "another unrelated project",
+        );
+        write(&elsewhere.join("AGENT.md"), "project rules");
+        assert_eq!(
+            project_files(&elsewhere, Some(&home)),
+            [elsewhere.join("AGENT.md")],
+            "the workspace's own file, and nothing from the trees above it"
+        );
     }
 
     #[test]
