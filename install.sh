@@ -216,6 +216,20 @@ link_binary() {
         say "  not linked: $to exists and is not a symlink"
         return 0
     fi
+    # A symlink is only ours if it points into this install — the same test `--uninstall` uses
+    # before it removes one. A link a dev checkout or a distro package put on PATH is not this
+    # script's to re-point, and silently repointing it is how someone's working binary vanishes.
+    if [ -L "$to" ]; then
+        local existing
+        existing="$(readlink -- "$to")"
+        case "$existing" in
+            "$BIN_DIR"/*) ;;
+            *)
+                say "  not linked: $to points at $existing, not into $BIN_DIR"
+                return 0
+                ;;
+        esac
+    fi
     run mkdir -p "$(dirname -- "$to")"
     run ln -sfn "$from" "$to"
     if [ "$DRY_RUN" = 1 ]; then
