@@ -4960,3 +4960,85 @@ fn approvals_out_is_refused_when_approvals_are_automatic() {
             .success());
     }
 }
+
+/// A delivery path that cannot be written is a fact about one job, not a reason to abandon the tick.
+/// The `?` on the write skipped every other due job and lost this one's outcome, so `cron list` kept
+/// reporting the run before it — a job that ran, invisibly, every minute.
+#[cfg(unix)]
+#[test]
+fn one_jobs_failed_delivery_does_not_abort_the_tick() {
+    let home = tempfile::tempdir().unwrap();
+    let config = "[tools]\nwrite_file = \"allow\"\n";
+    let (base, bodies, server) =
+        serve_replies(vec![text_reply("first reply"), text_reply("second reply")]);
+
+    // The delivery target is itself a directory: the write fails every time.
+    let blocked = home.path().join("blocked");
+    std::fs::create_dir_all(&blocked).unwrap();
+    for (name, deliver) in [("alpha", blocked), ("beta", home.path().join("beta.md"))] {
+        let added = run_cmd(
+            home.path(),
+            config,
+            &base,
+            &[
+                "cron",
+                "add",
+                "--name",
+                name,
+                "--schedule",
+                "every 1m",
+                "--prompt",
+                "say something",
+                "--deliver",
+                deliver.to_str().unwrap(),
+            ],
+        );
+        assert!(added.status.success(), "{added:?}");
+    }
+
+    let ran = run_cmd(home.path(), config, &base, &["cron", "run", "--force"]);
+    // The mock server is still waiting for the second job's request when the tick gave up on it, so
+    // joining it here would hang a broken build instead of failing it. Wait a bounded time for it to
+    // finish and carry on either way: the assertions below say what actually happened.
+    let (done, waited) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(server.join().is_ok());
+    });
+    let _ = waited.recv_timeout(Duration::from_secs(10));
+    let out = String::from_utf8_lossy(&ran.stdout).to_string();
+    let err = String::from_utf8_lossy(&ran.stderr).to_string();
+
+    // Both jobs ran, even though the first could not deliver.
+    assert_eq!(
+        // `try_iter`, not `iter`: draining the channel to its end would wait for a message that a
+        // broken tick never sends, hanging the test instead of failing it.
+        bodies.try_iter().count(),
+        2,
+        "both jobs reached the model: {out}"
+    );
+    assert!(out.contains("beta"), "the second job still ran: {out}");
+    assert!(
+        out.contains("the delivery to") && out.contains("failed"),
+        "the problem is said out loud: {out}{err}"
+    );
+    assert!(
+        home.path().join("beta.md").is_file(),
+        "the second job's delivery landed"
+    );
+
+    // The tick reports the failure, and the job whose delivery failed still recorded its outcome.
+    assert_eq!(ran.status.code(), Some(1), "{out}{err}");
+    let listed = run_cmd(home.path(), config, &base, &["cron", "list"]);
+    let listed = String::from_utf8_lossy(&listed.stdout).to_string();
+    assert!(listed.contains("alpha"), "{listed}");
+    assert!(
+        !listed.contains("never run"),
+        "a job that ran is not listed as never run: {listed}"
+    );
+
+    // And the run log for the job whose delivery failed carries the problem.
+    let runs = home.path().join(".eclipse/cron/runs/alpha");
+    let log = std::fs::read_dir(&runs).unwrap().next().unwrap().unwrap();
+    let text = std::fs::read_to_string(log.path()).unwrap();
+    assert!(text.contains("the delivery to"), "{text}");
+}
