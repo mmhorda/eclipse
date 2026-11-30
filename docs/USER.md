@@ -1974,9 +1974,11 @@ endpoint: http://127.0.0.1:18045/v1
   2) gemma-4-12b
 ```
 
-`eclipse --model NAME run "…"` uses that model for one run, and `/model` inside the CLI
-or the interface does the same for the rest of the session (`/model` lists, `/model 2` or
-`/model NAME` switches). The configuration file is not changed by either: `[provider]
+`eclipse --model NAME run "…"` uses that model for one run, and `/model` inside the interface
+does the same for the rest of the session: it puts up the list and you pick with ↑↓ and enter. The
+positional form still works and is not advertised — `/model 2` or `/model NAME` switches without
+opening anything, for a name that is awkward to type — but the picker is the way in, which is what
+`/help` teaches. The configuration file is not changed by either: `[provider]
 model` stays the default, and a new session starts from it again. If the name is not one
 the server offers, the switch fails immediately with the reason rather than mid-turn.
 
@@ -2777,7 +2779,7 @@ row each (the command, its argument, one line of help; at most eight rows, then 
 |---|---|
 | `/new` | start a new session |
 | `/resume` (also `/sessions`) | open a stored session (↑↓ move, type to filter, enter) |
-| `/model [number\|name]` | list the models this endpoint serves, or switch to one |
+| `/model` | pick a model, and the route it comes from (↑↓ move, enter) |
 | `/id` | show the current session id |
 | `/status` | tokens, cache, timings for this process |
 | `/clear` | clear the transcript |
