@@ -2028,13 +2028,19 @@ pub struct InitReport {
     pub dotenv_written: bool,
 }
 
-/// Write the starter config and the `.env` beside it, with a freshly generated dashboard
-/// token (the token is never returned or printed).
+/// Write the starter config, and the `.env` **where the loader will read it**, with a freshly
+/// generated dashboard token (the token is never returned or printed).
 ///
 /// Refuses to overwrite the config unless `force`. The `.env` is *never* overwritten: it
 /// holds the user's secrets, and consent to replace a config is not consent to lose those.
 /// Both files are created `0600` on Unix.
-pub fn write_starter_config(path: &Path, force: bool) -> Result<InitReport> {
+///
+/// The two files are not always neighbours: `[dotenv]` is read from the config *directory*
+/// (`$ECLIPSE_HOME`, or `~/.eclipse`) whatever `--config` points at, so a `.env` written beside a
+/// `--config /other/config.toml` would never be opened — `config init` would report a token that
+/// the next start cannot see. Without a home directory there is no place the loader reads, and the
+/// file goes beside the config as before.
+pub fn write_starter_config(path: &Path, force: bool, env: EnvFn) -> Result<InitReport> {
     if path.exists() && !force {
         return Err(Error::Config(format!(
             "{} already exists (use --force to overwrite)",
@@ -2045,7 +2051,9 @@ pub fn write_starter_config(path: &Path, force: bool) -> Result<InitReport> {
     std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
     write_private(path, STARTER_CONFIG)?;
 
-    let dotenv = dir.join(".env");
+    let secrets_dir = config_dir(env).unwrap_or_else(|| dir.to_path_buf());
+    std::fs::create_dir_all(&secrets_dir).map_err(|e| Error::io(&secrets_dir, e))?;
+    let dotenv = secrets_dir.join(".env");
     let mut dotenv_written = false;
     if !dotenv.exists() {
         let token = crate::token::generate()?;
@@ -2728,9 +2736,14 @@ mod tests {
     fn config_init_writes_a_private_dotenv_and_the_config_refers_to_it() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("a/b/config.toml");
-        let report = write_starter_config(&p, false).unwrap();
+        let env = env_of(&[("ECLIPSE_HOME", dir.path().to_str().unwrap())]);
+        let report = write_starter_config(&p, false, &env).unwrap();
         assert!(report.dotenv_written);
-        assert_eq!(report.dotenv, dir.path().join("a/b/.env"));
+        assert_eq!(
+            report.dotenv,
+            dir.path().join(".env"),
+            "the .env goes where the loader reads it, not beside a config elsewhere"
+        );
 
         let dotenv = std::fs::read_to_string(&report.dotenv).unwrap();
         let token = dotenv
@@ -2758,11 +2771,11 @@ mod tests {
         let cfg_dir = root.clone();
         std::fs::create_dir_all(&cfg_dir).unwrap();
         let real = cfg_dir.join("config.toml");
-        let written = write_starter_config(&real, false).unwrap();
         let env = env_of(&[
             ("ECLIPSE_HOME", root.to_str().unwrap()),
             ("HOME", dir.path().to_str().unwrap()),
         ]);
+        let written = write_starter_config(&real, false, &env).unwrap();
         let cfg = Config::load_with_profile(Some(&real), None, &env).unwrap();
         let token = std::fs::read_to_string(&written.dotenv)
             .unwrap()
@@ -2846,23 +2859,57 @@ mod tests {
         );
     }
 
+    /// `--config /other/config.toml`: the config is there, the secrets are in the config
+    /// directory. Writing the `.env` beside the config put it where no start would ever read it —
+    /// `config init` reported a dashboard token that the next launch did not have.
+    #[test]
+    fn config_init_puts_the_dotenv_where_a_start_with_that_config_will_read_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let elsewhere = dir.path().join("other");
+        let path = elsewhere.join("config.toml");
+        let env = env_of(&[
+            ("ECLIPSE_HOME", home.to_str().unwrap()),
+            ("HOME", dir.path().to_str().unwrap()),
+        ]);
+
+        let report = write_starter_config(&path, false, &env).unwrap();
+        let token = std::fs::read_to_string(&report.dotenv)
+            .unwrap()
+            .lines()
+            .find_map(|l| l.strip_prefix("ECLIPSE_WEB_AUTH_TOKEN="))
+            .expect("the token lives in .env")
+            .to_string();
+        assert_eq!(report.dotenv, home.join(".env"));
+
+        let cfg = Config::load_with_profile(Some(&path), None, &env).unwrap();
+        assert_eq!(
+            cfg.web.auth_token.as_deref(),
+            Some(token.as_str()),
+            "the token `config init` reported is the token the next start reads"
+        );
+    }
+
     #[test]
     fn config_init_refuses_to_overwrite_a_config_without_force() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("c/config.toml");
-        write_starter_config(&p, false).unwrap();
-        assert!(write_starter_config(&p, false).is_err());
+        let env = env_of(&[("ECLIPSE_HOME", dir.path().to_str().unwrap())]);
+        write_starter_config(&p, false, &env).unwrap();
+        assert!(write_starter_config(&p, false, &env).is_err());
     }
 
     #[test]
     fn config_init_never_overwrites_an_existing_dotenv() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("d/config.toml");
-        let first = write_starter_config(&p, false).unwrap();
+        let env = env_of(&[("ECLIPSE_HOME", dir.path().to_str().unwrap())]);
+        let first = write_starter_config(&p, false, &env).unwrap();
         let before = std::fs::read_to_string(&first.dotenv).unwrap();
 
         // `--force` replaces the config. It is not consent to lose the user's secrets.
-        let again = write_starter_config(&p, true).unwrap();
+        let again = write_starter_config(&p, true, &env).unwrap();
         assert!(!again.dotenv_written);
         assert_eq!(std::fs::read_to_string(&again.dotenv).unwrap(), before);
     }
