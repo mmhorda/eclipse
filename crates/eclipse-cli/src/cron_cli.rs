@@ -429,7 +429,7 @@ pub fn install_timer(style: &Style) -> Result<()> {
          # A tick with nothing due exits in milliseconds; the timer wakes every minute.\n\
          Nice=5\n",
         cron::jobs_path(&config::home_root(&process_env).unwrap_or_default()).display(),
-        exe.display()
+        crate::gateway_cli::systemd_word(&exe)
     );
     let timer = "[Unit]\n\
                  Description=Tick Eclipse's scheduled prompts every minute\n\
