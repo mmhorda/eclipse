@@ -4715,6 +4715,186 @@ fn a_cron_job_refuses_a_workdir_that_is_not_a_directory() {
     );
 }
 
+/// The pane and the terminal read one struct: `cron list --json` is the same shape the dashboard
+/// renders, so a field added for the page cannot exist only in the page.
+#[test]
+fn cron_list_json_is_the_struct_the_dashboard_renders() {
+    let home = tempfile::tempdir().unwrap();
+    let added = run_cmd(
+        home.path(),
+        "",
+        "http://127.0.0.1:1/v1",
+        &[
+            "cron",
+            "add",
+            "--name",
+            "brief",
+            "--schedule",
+            "daily 07:30",
+            "--prompt",
+            "brief me",
+        ],
+    );
+    assert!(
+        added.status.success(),
+        "{}",
+        String::from_utf8_lossy(&added.stderr)
+    );
+
+    let out = run_cmd(
+        home.path(),
+        "",
+        "http://127.0.0.1:1/v1",
+        &["cron", "list", "--json"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json on stdout");
+    let jobs = parsed["jobs"].as_array().expect("a jobs array");
+    assert_eq!(jobs.len(), 1, "{parsed}");
+    assert_eq!(jobs[0]["name"], "brief");
+    assert_eq!(jobs[0]["schedule"], "daily 07:30");
+    assert_eq!(jobs[0]["prompt"], "brief me");
+    assert_eq!(jobs[0]["enabled"], true);
+    assert!(jobs[0]["next_ms"].as_i64().is_some(), "{parsed}");
+    assert!(parsed["now_ms"].as_i64().unwrap_or(0) > 0);
+    assert!(
+        parsed["jobs_file"]
+            .as_str()
+            .unwrap_or("")
+            .ends_with("jobs.toml"),
+        "{parsed}"
+    );
+}
+
+/// Switching a job off is not removing it: the file keeps the prompt, and `--json` says so.
+#[test]
+fn cron_disable_keeps_the_job_and_enable_brings_it_back() {
+    let home = tempfile::tempdir().unwrap();
+    let added = run_cmd(
+        home.path(),
+        "",
+        "http://127.0.0.1:1/v1",
+        &[
+            "cron",
+            "add",
+            "--name",
+            "brief",
+            "--schedule",
+            "hourly",
+            "--prompt",
+            "brief me",
+        ],
+    );
+    assert!(added.status.success());
+
+    let off = run_cmd(
+        home.path(),
+        "",
+        "http://127.0.0.1:1/v1",
+        &["cron", "disable", "brief"],
+    );
+    assert!(
+        off.status.success(),
+        "{}",
+        String::from_utf8_lossy(&off.stderr)
+    );
+    let out = run_cmd(
+        home.path(),
+        "",
+        "http://127.0.0.1:1/v1",
+        &["cron", "list", "--json"],
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(parsed["jobs"][0]["enabled"], false, "{parsed}");
+    assert_eq!(parsed["jobs"][0]["prompt"], "brief me");
+    assert!(
+        parsed["jobs"][0]["next_ms"].is_null(),
+        "a disabled job has no next fire"
+    );
+
+    let on = run_cmd(
+        home.path(),
+        "",
+        "http://127.0.0.1:1/v1",
+        &["cron", "enable", "brief"],
+    );
+    assert!(on.status.success());
+    let out = run_cmd(
+        home.path(),
+        "",
+        "http://127.0.0.1:1/v1",
+        &["cron", "list", "--json"],
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(parsed["jobs"][0]["enabled"], true);
+
+    let missing = run_cmd(
+        home.path(),
+        "",
+        "http://127.0.0.1:1/v1",
+        &["cron", "disable", "nope"],
+    );
+    assert!(!missing.status.success());
+    let err = String::from_utf8_lossy(&missing.stderr);
+    assert!(err.contains("no job named `nope`"), "{err}");
+}
+
+/// `cron logs --json`: the answer, the text, and how much of it was left on disk.
+#[test]
+fn cron_logs_json_hands_over_the_answer_and_the_text() {
+    let home = tempfile::tempdir().unwrap();
+    let added = run_cmd(
+        home.path(),
+        "",
+        "http://127.0.0.1:1/v1",
+        &[
+            "cron",
+            "add",
+            "--name",
+            "brief",
+            "--schedule",
+            "hourly",
+            "--prompt",
+            "brief me",
+        ],
+    );
+    assert!(added.status.success());
+    let runs = home.path().join(".eclipse/cron/runs/brief");
+    std::fs::create_dir_all(&runs).unwrap();
+    std::fs::write(
+        runs.join("1700000000000.md"),
+        "# brief \u{2014} 2026-11-14 22:13\n\nschedule every 1h\n\n---\n\nthe answer\n",
+    )
+    .unwrap();
+
+    let out = run_cmd(
+        home.path(),
+        "",
+        "http://127.0.0.1:1/v1",
+        &["cron", "logs", "brief", "--json"],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(parsed["job"], "brief");
+    let runs = parsed["runs"].as_array().expect("runs");
+    assert_eq!(runs.len(), 1, "{parsed}");
+    assert_eq!(runs[0]["answer"], "the answer");
+    assert_eq!(runs[0]["truncated"], false);
+    assert!(runs[0]["text"].as_str().unwrap().contains("the answer"));
+    assert!(runs[0]["path"]
+        .as_str()
+        .unwrap()
+        .ends_with("1700000000000.md"));
+}
+
 /// `--no-mcp` takes the servers out of the process, not out of a menu: with the flag nothing is
 /// spawned and nothing is reported, so a server that hangs or is missing cannot cost a startup.
 #[cfg(unix)]

@@ -7,7 +7,7 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Form, Json, Router};
 use eclipse_core::cancel::Cancel;
 use eclipse_core::runtime::{Agent, AgentEvent, RunOptions};
@@ -448,6 +448,14 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/api/chat", post(chat))
         .route("/api/approvals/:id", post(decide_approval))
         .route("/api/runs/:id/cancel", post(cancel_run))
+        // Cron: the same jobs `eclipse cron` reads and the timer runs. Every write goes through
+        // the store functions the CLI calls, and the layer's CSRF/origin guard covers these
+        // routes with no per-handler ceremony.
+        .route("/api/cron", get(list_cron).post(create_cron))
+        .route("/api/cron/:name", put(update_cron).delete(delete_cron))
+        .route("/api/cron/:name/enabled", post(set_cron_enabled))
+        .route("/api/cron/:name/run", post(run_cron_now))
+        .route("/api/cron/:name/logs", get(cron_logs))
         .layer(middleware::from_fn_with_state(state.clone(), require_login))
         .layer(middleware::from_fn_with_state(
             state.clone(),
@@ -1411,6 +1419,282 @@ fn error(status: StatusCode, msg: impl Into<String>) -> ApiError {
     (status, Json(json!({"error": msg.into()})))
 }
 
+// ---------------------------------------------------------------------------------------------
+// Cron: the same jobs the timer runs, seen and edited from the dashboard
+// ---------------------------------------------------------------------------------------------
+
+/// The install root the cron files live under, or the refusal that says this process has none.
+///
+/// Every handler below goes through here, so there is one answer to "which jobs does this page
+/// mean" and it is the root `cron::load` is called with by the CLI. The error is the pair, not the
+/// built response: a `Response` is a large value to carry in a `Result` (clippy's
+/// `result_large_err`), and the handler turns it into one at the point it returns.
+type Refusal = (StatusCode, String);
+
+fn cron_root(st: &AppState) -> Result<std::path::PathBuf, Refusal> {
+    st.cron_root.clone().ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "this dashboard was started without an install root, so it has no cron files to show"
+            .to_string(),
+    ))
+}
+
+/// The job called `name`, or a 404 naming it.
+fn cron_job(root: &std::path::Path, name: &str) -> Result<eclipse_core::cron::Job, Refusal> {
+    let jobs = eclipse_core::cron::load(root)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    jobs.into_iter().find(|j| j.name == name).ok_or((
+        StatusCode::NOT_FOUND,
+        format!("no job named `{name}`; the list shows the names"),
+    ))
+}
+
+/// `GET /api/cron` — every job with its next fire and what last ran, plus `now_ms` so the page can
+/// say "in 8h 12m" without trusting the browser's clock.
+async fn list_cron(State(st): State<Shared>) -> Response {
+    let root = match cron_root(&st) {
+        Ok(root) => root,
+        Err((status, why)) => return error(status, why).into_response(),
+    };
+    let now = eclipse_core::session::now_ms() as i64;
+    match eclipse_core::cron::views(&root, now) {
+        Ok(jobs) => Json(json!({
+            "now_ms": now,
+            "jobs_file": eclipse_core::cron::jobs_path(&root).display().to_string(),
+            "runs_dir": eclipse_core::cron::runs_root(&root).display().to_string(),
+            "jobs": jobs,
+        }))
+        .into_response(),
+        // The file is the store's, and a file it cannot parse is the answer — not an empty list,
+        // which would read as "nothing is scheduled" and invite a job that already exists.
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// `POST /api/cron` — one new job, through the same `Draft` the CLI fills in.
+async fn create_cron(
+    State(st): State<Shared>,
+    Json(draft): Json<eclipse_core::cron::Draft>,
+) -> Response {
+    let root = match cron_root(&st) {
+        Ok(root) => root,
+        Err((status, why)) => return error(status, why).into_response(),
+    };
+    let job = match draft.to_job() {
+        Ok(job) => job,
+        // The parser's own sentence, so the page and `cron add` refuse in the same words.
+        Err(e) => return error(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
+    let existing = match eclipse_core::cron::load(&root) {
+        Ok(jobs) => jobs,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    if existing.iter().any(|j| j.name == job.name) {
+        return error(
+            StatusCode::CONFLICT,
+            format!("a job named `{}` already exists", job.name),
+        )
+        .into_response();
+    }
+    if let Err(e) = eclipse_core::cron::append_job(&root, &job) {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+    }
+    // Loading it back is the check that what was written is what this build reads.
+    let now = eclipse_core::session::now_ms() as i64;
+    match eclipse_core::cron::views(&root, now)
+        .map(|all| all.into_iter().find(|v| v.name == job.name))
+    {
+        Ok(Some(view)) => (StatusCode::CREATED, Json(view)).into_response(),
+        Ok(None) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the job was written but does not read back",
+        )
+        .into_response(),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// `PUT /api/cron/:name` — replace the editable fields of one job.
+///
+/// A name is the job's identity in the file the timer reads, so a rename here would be a delete and
+/// an add wearing one request; the page keeps the field fixed while editing and this refuses a body
+/// that disagrees rather than doing half of that.
+async fn update_cron(
+    State(st): State<Shared>,
+    Path(name): Path<String>,
+    Json(draft): Json<eclipse_core::cron::Draft>,
+) -> Response {
+    let root = match cron_root(&st) {
+        Ok(root) => root,
+        Err((status, why)) => return error(status, why).into_response(),
+    };
+    if draft.name != name {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "a job's name is its identity: remove this one and add the new name",
+        )
+        .into_response();
+    }
+    if let Err((status, why)) = cron_job(&root, &name) {
+        return error(status, why).into_response();
+    }
+    let job = match draft.to_job() {
+        Ok(job) => job,
+        Err(e) => return error(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
+    if let Err(e) = eclipse_core::cron::replace_job(&root, &job) {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+    }
+    let now = eclipse_core::session::now_ms() as i64;
+    match eclipse_core::cron::views(&root, now).map(|all| all.into_iter().find(|v| v.name == name))
+    {
+        Ok(Some(view)) => Json(view).into_response(),
+        Ok(None) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the job was written but does not read back",
+        )
+        .into_response(),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct EnabledBody {
+    enabled: bool,
+}
+
+/// `POST /api/cron/:name/enabled` — the row's switch, through `cron::set_enabled`.
+///
+/// Its own route rather than a field of `PUT`: a toggle is one bit, and sending the whole form back
+/// to flip it would overwrite whatever was typed in another tab since.
+async fn set_cron_enabled(
+    State(st): State<Shared>,
+    Path(name): Path<String>,
+    Json(body): Json<EnabledBody>,
+) -> Response {
+    let root = match cron_root(&st) {
+        Ok(root) => root,
+        Err((status, why)) => return error(status, why).into_response(),
+    };
+    let job = match eclipse_core::cron::set_enabled(&root, &name, body.enabled) {
+        Ok(Some(job)) => job,
+        Ok(None) => {
+            return error(StatusCode::NOT_FOUND, format!("no job named `{name}`")).into_response()
+        }
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let now = eclipse_core::session::now_ms() as i64;
+    let state = eclipse_core::cron::load_state(&root).unwrap_or_default();
+    Json(eclipse_core::cron::view(&job, &state, now)).into_response()
+}
+
+/// `DELETE /api/cron/:name` — forget a job; its run logs stay on disk.
+async fn delete_cron(State(st): State<Shared>, Path(name): Path<String>) -> Response {
+    let root = match cron_root(&st) {
+        Ok(root) => root,
+        Err((status, why)) => return error(status, why).into_response(),
+    };
+    match eclipse_core::cron::remove_job(&root, &name) {
+        Ok(true) => Json(json!({ "name": name, "removed": true })).into_response(),
+        Ok(false) => error(StatusCode::NOT_FOUND, format!("no job named `{name}`")).into_response(),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// Where the `eclipse` binary is, for the one thing this process cannot do in-process.
+///
+/// The tick lives in the CLI (`cron_cli::run` drives an agent, which is the CLI's job), and this
+/// crate is the dashboard. `ECLIPSE_BIN` first so a test can point at a stand-in; then the sibling
+/// of this executable, which is how `install.sh` lays the three binaries out; then `PATH`.
+fn eclipse_bin() -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os("ECLIPSE_BIN") {
+        return std::path::PathBuf::from(path);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let beside = dir.join("eclipse");
+            if beside.is_file() {
+                return beside;
+            }
+        }
+    }
+    std::path::PathBuf::from("eclipse")
+}
+
+/// `POST /api/cron/:name/run` — start that job now and answer at once.
+///
+/// Not in the request thread: a job is a model turn, and the #112 defect is exactly a handler that
+/// waits for one. The tick takes the cron lock itself, so a second click while it runs is a
+/// sentence in the run log rather than a second run.
+async fn run_cron_now(State(st): State<Shared>, Path(name): Path<String>) -> Response {
+    let root = match cron_root(&st) {
+        Ok(root) => root,
+        Err((status, why)) => return error(status, why).into_response(),
+    };
+    let job = match cron_job(&root, &name) {
+        Ok(job) => job,
+        Err((status, why)) => return error(status, why).into_response(),
+    };
+    let spawned = std::process::Command::new(eclipse_bin())
+        .arg("cron")
+        .arg("run")
+        .arg(&name)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    match spawned {
+        // 202: the work exists, its result does not. The page polls the job until
+        // `last_started_ms` moves — the tick writes it before the model is asked anything.
+        Ok(child) => (
+            StatusCode::ACCEPTED,
+            Json(json!({
+                "name": name,
+                "started": true,
+                "pid": child.id(),
+                "enabled": job.enabled,
+            })),
+        )
+            .into_response(),
+        Err(e) => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!(
+                "could not start `{} cron run {name}`: {e}",
+                eclipse_bin().display()
+            ),
+        )
+        .into_response(),
+    }
+}
+
+/// `GET /api/cron/:name/logs?limit=3` — what the last runs answered.
+async fn cron_logs(
+    State(st): State<Shared>,
+    Path(name): Path<String>,
+    Query(q): Query<LogsQuery>,
+) -> Response {
+    let root = match cron_root(&st) {
+        Ok(root) => root,
+        Err((status, why)) => return error(status, why).into_response(),
+    };
+    if let Err((status, why)) = cron_job(&root, &name) {
+        return error(status, why).into_response();
+    }
+    // Bounded: a page that asks for a thousand runs gets six, and the CLI can still ask for more.
+    let limit = q.limit.unwrap_or(3).clamp(1, 20);
+    Json(json!({
+        "job": name,
+        "runs_dir": eclipse_core::cron::runs_dir(&root, &name).display().to_string(),
+        "runs": eclipse_core::cron::runs(&root, &name, limit),
+    }))
+    .into_response()
+}
+
+#[derive(Deserialize)]
+struct LogsQuery {
+    limit: Option<usize>,
+}
+
 #[derive(Deserialize)]
 struct ChatRequest {
     message: String,
@@ -1961,8 +2245,13 @@ mod tests {
     }
 
     /// The response body as text: the refusals are read by a person, so what they say is tested.
+    ///
+    /// The cap is generous because the page itself is one: it carries the CSS, the palette and the
+    /// script, so it grew past 64 KB when the cron pane moved in — and a body over the limit is
+    /// silently empty here, which reads as "the server said nothing" rather than "the test was
+    /// too small".
     async fn body_text(r: Response) -> String {
-        let bytes = axum::body::to_bytes(r.into_body(), 64 * 1024)
+        let bytes = axum::body::to_bytes(r.into_body(), 512 * 1024)
             .await
             .unwrap_or_default();
         String::from_utf8_lossy(&bytes).into_owned()
@@ -3937,6 +4226,32 @@ mod tests {
     }
 
     #[test]
+    fn the_page_has_a_cron_pane_that_talks_to_the_cron_routes() {
+        for needle in [
+            "id=\"cron\"",
+            "id=\"cronpane\"",
+            "id=\"cronrows\"",
+            "id=\"cronform\"",
+            "id=\"cr-schedule\"",
+        ] {
+            assert!(INDEX_HTML.contains(needle), "the pane has {needle}");
+        }
+        // Every button has a route, and the write carries the token like the rest of the page.
+        for route in [
+            "'/api/cron'",
+            "'/api/cron/' + encodeURIComponent(name) + '/run'",
+            "'/api/cron/' + encodeURIComponent(name) + '/enabled'",
+            "'/api/cron/' + encodeURIComponent(name) + '/logs?limit=3'",
+        ] {
+            assert!(INDEX_HTML.contains(route), "the pane calls {route}");
+        }
+        // A job's own text — its name, its answer, its run body — is written as text, never as
+        // markup: `cronrows` and the log body are model- and person-written.
+        assert!(!INDEX_HTML.contains("cronRows.innerHTML"));
+        assert!(INDEX_HTML.contains("pre.textContent = body.trim()"));
+    }
+
+    #[test]
     fn the_page_has_a_find_box_that_draws_hits_as_text() {
         assert!(INDEX_HTML.contains("id=\"find\""), "a box to type in");
         assert!(INDEX_HTML.contains("/api/search?q="), "wired to the route");
@@ -4513,5 +4828,371 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // Cron: the same jobs the timer runs
+    // -----------------------------------------------------------------------------------------
+
+    /// A dashboard whose cron root is the temp directory the test writes jobs into.
+    fn cron_state(dir: &std::path::Path) -> Shared {
+        match Arc::try_unwrap(state(dir, true)) {
+            Ok(st) => Arc::new(st.with_cron_root(dir.to_path_buf())),
+            Err(_) => panic!("a state built here is not shared yet"),
+        }
+    }
+
+    fn cron_req(
+        method: &str,
+        path: &str,
+        csrf: Option<&str>,
+        body: Option<serde_json::Value>,
+    ) -> HttpRequest<Body> {
+        let mut b = HttpRequest::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "127.0.0.1:8787")
+            // A page in an embedded pane reports an opaque origin, and the guard treats that as
+            // foreign unless the request carries the token it read from this page.
+            .header("origin", "null")
+            .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"));
+        if let Some(token) = csrf {
+            b = b.header(CSRF_HEADER, token);
+        }
+        match body {
+            Some(v) => b
+                .header("content-type", "application/json")
+                .body(Body::from(v.to_string()))
+                .unwrap(),
+            None => b.body(Body::empty()).unwrap(),
+        }
+    }
+
+    fn seed_job(dir: &std::path::Path, name: &str, prompt: &str) {
+        let job = eclipse_core::cron::Draft {
+            name: name.to_string(),
+            schedule: "every 30m".to_string(),
+            prompt: prompt.to_string(),
+            ..Default::default()
+        }
+        .to_job()
+        .unwrap();
+        eclipse_core::cron::append_job(dir, &job).unwrap();
+    }
+
+    #[tokio::test]
+    async fn the_cron_list_is_the_same_job_the_cli_prints() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_job(dir.path(), "brief", "summarise yesterday");
+        let app = router(cron_state(dir.path()));
+        let body = body_text(
+            app.oneshot(cron_req("GET", "/api/cron", None, None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert!(parsed["now_ms"].as_i64().unwrap_or(0) > 0, "{body}");
+        let jobs = parsed["jobs"].as_array().expect("a jobs array");
+        assert_eq!(jobs.len(), 1, "{body}");
+        assert_eq!(jobs[0]["name"], "brief");
+        // The schedule goes out in the form an editor can submit back, not as a struct the page
+        // would have to know how to print.
+        assert_eq!(jobs[0]["schedule"], "every 30m");
+        assert_eq!(jobs[0]["prompt"], "summarise yesterday");
+        assert_eq!(jobs[0]["enabled"], true);
+        assert!(jobs[0]["next_ms"].as_i64().is_some(), "{body}");
+        assert_eq!(jobs[0]["runs"], 0);
+    }
+
+    #[tokio::test]
+    async fn a_cron_write_without_the_token_is_refused_and_changes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(cron_state(dir.path()));
+        let r = app
+            .oneshot(cron_req(
+                "POST",
+                "/api/cron",
+                None,
+                Some(json!({"name": "brief", "schedule": "hourly", "prompt": "x"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        let left = eclipse_core::cron::load(dir.path()).unwrap();
+        assert!(left.is_empty(), "a refused write wrote {:?}", left.len());
+    }
+
+    #[tokio::test]
+    async fn a_new_job_is_written_into_the_file_the_timer_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(cron_state(dir.path()));
+        let r = app
+            .oneshot(cron_req(
+                "POST",
+                "/api/cron",
+                Some(TEST_CSRF),
+                Some(json!({
+                    "name": "brief",
+                    "schedule": "daily 07:30",
+                    "prompt": "what happened yesterday",
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CREATED);
+        let body = body_text(r).await;
+        let created: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(created["schedule"], "daily 07:30", "{body}");
+        // Through the store, not a second writer: `cron::load` is what `cron list` and the tick
+        // both read, so a file it can read is a job the timer will run.
+        let jobs = eclipse_core::cron::load(dir.path()).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].name, "brief");
+        assert_eq!(jobs[0].prompt, "what happened yesterday");
+        assert!(jobs[0].enabled);
+    }
+
+    #[tokio::test]
+    async fn a_schedule_the_parser_refuses_is_refused_in_the_parsers_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(cron_state(dir.path()));
+        let r = app
+            .oneshot(cron_req(
+                "POST",
+                "/api/cron",
+                Some(TEST_CSRF),
+                Some(json!({"name": "brief", "schedule": "every tuesday-ish", "prompt": "x"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let body = body_text(r).await;
+        // The same sentence `cron add` gives, because it is the same parser saying it — compared
+        // decoded, since the JSON escapes the quotes the sentence is built from.
+        let from_parser = eclipse_core::cron::Schedule::parse("every tuesday-ish")
+            .unwrap_err()
+            .to_string();
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(parsed["error"], from_parser.as_str(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn a_job_whose_name_is_taken_is_a_conflict_rather_than_a_second_block() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_job(dir.path(), "brief", "the first one");
+        let app = router(cron_state(dir.path()));
+        let r = app
+            .oneshot(cron_req(
+                "POST",
+                "/api/cron",
+                Some(TEST_CSRF),
+                Some(json!({"name": "brief", "schedule": "hourly", "prompt": "the second"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        let jobs = eclipse_core::cron::load(dir.path()).unwrap();
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].prompt, "the first one");
+    }
+
+    #[tokio::test]
+    async fn editing_a_job_rewrites_it_and_keeps_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_job(dir.path(), "brief", "the old prompt");
+        let app = router(cron_state(dir.path()));
+        let r = app
+            .oneshot(cron_req(
+                "PUT",
+                "/api/cron/brief",
+                Some(TEST_CSRF),
+                Some(json!({
+                    "name": "brief",
+                    "schedule": "weekly mon 09:00",
+                    "prompt": "the new prompt",
+                })),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let jobs = eclipse_core::cron::load(dir.path()).unwrap();
+        assert_eq!(jobs.len(), 1, "an edit is not an append");
+        assert_eq!(
+            jobs[0].schedule,
+            eclipse_core::cron::Schedule::parse("weekly mon 09:00").unwrap()
+        );
+        assert_eq!(jobs[0].prompt, "the new prompt");
+    }
+
+    #[tokio::test]
+    async fn a_rename_through_the_edit_route_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_job(dir.path(), "brief", "keep me");
+        let app = router(cron_state(dir.path()));
+        let r = app
+            .oneshot(cron_req(
+                "PUT",
+                "/api/cron/brief",
+                Some(TEST_CSRF),
+                Some(json!({"name": "digest", "schedule": "hourly", "prompt": "moved"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let jobs = eclipse_core::cron::load(dir.path()).unwrap();
+        assert_eq!(jobs[0].name, "brief");
+        assert_eq!(jobs[0].prompt, "keep me");
+    }
+
+    #[tokio::test]
+    async fn a_job_switched_off_stays_in_the_file_and_stops_firing() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_job(dir.path(), "brief", "keep me");
+        let app = router(cron_state(dir.path()));
+        let r = app
+            .clone()
+            .oneshot(cron_req(
+                "POST",
+                "/api/cron/brief/enabled",
+                Some(TEST_CSRF),
+                Some(json!({"enabled": false})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body = body_text(r).await;
+        let view: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(view["enabled"], false, "{body}");
+        assert!(
+            view["next_ms"].is_null(),
+            "a disabled job has no next fire: {body}"
+        );
+        let jobs = eclipse_core::cron::load(dir.path()).unwrap();
+        assert_eq!(jobs.len(), 1, "switching off is not deleting");
+        assert_eq!(jobs[0].prompt, "keep me");
+    }
+
+    #[tokio::test]
+    async fn removing_a_job_keeps_its_run_logs() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_job(dir.path(), "brief", "x");
+        eclipse_core::cron::write_run(
+            dir.path(),
+            "brief",
+            1_700_000_000_000,
+            "# brief\n\n---\n\nit ran\n",
+        )
+        .unwrap();
+        let app = router(cron_state(dir.path()));
+        let r = app
+            .clone()
+            .oneshot(cron_req("DELETE", "/api/cron/brief", Some(TEST_CSRF), None))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(eclipse_core::cron::load(dir.path()).unwrap().is_empty());
+        assert_eq!(
+            eclipse_core::cron::recent_runs(dir.path(), "brief", 5).len(),
+            1,
+            "the record of what ran outlives the job"
+        );
+        // And a second removal is a 404, not a silent success.
+        let r = app
+            .oneshot(cron_req("DELETE", "/api/cron/brief", Some(TEST_CSRF), None))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn the_logs_route_answers_with_the_text_after_the_header() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_job(dir.path(), "brief", "x");
+        eclipse_core::cron::write_run(
+            dir.path(),
+            "brief",
+            1_700_000_000_000,
+            "# brief — 2026-11-13 23:13\n\nschedule every 30m\n\n---\n\nthe answer\n",
+        )
+        .unwrap();
+        let app = router(cron_state(dir.path()));
+        let body = body_text(
+            app.oneshot(cron_req("GET", "/api/cron/brief/logs?limit=3", None, None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("json");
+        let runs = parsed["runs"].as_array().expect("runs");
+        assert_eq!(runs.len(), 1, "{body}");
+        assert_eq!(runs[0]["answer"], "the answer");
+        assert_eq!(runs[0]["truncated"], false);
+        assert!(runs[0]["text"].as_str().unwrap().contains("the answer"));
+    }
+
+    #[tokio::test]
+    async fn run_now_answers_before_the_tick_finishes() {
+        // A stand-in for `eclipse`, in the tree rather than /tmp, that records its arguments and
+        // takes a second — long enough that a handler waiting for it would time the request out.
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/fixtures")
+            .join(std::process::id().to_string())
+            .join("cron-run");
+        std::fs::create_dir_all(&fixture).unwrap();
+        let stub = fixture.join("eclipse");
+        let seen = fixture.join("seen.txt");
+        let _ = std::fs::remove_file(&seen);
+        std::fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\nsleep 2\n",
+                seen.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        seed_job(dir.path(), "brief", "x");
+        // SAFETY-adjacent: the variable is read only by `eclipse_bin`, and this is the only test
+        // that starts a process.
+        std::env::set_var("ECLIPSE_BIN", &stub);
+        let app = router(cron_state(dir.path()));
+        let started = std::time::Instant::now();
+        let r = app
+            .oneshot(cron_req(
+                "POST",
+                "/api/cron/brief/run",
+                Some(TEST_CSRF),
+                None,
+            ))
+            .await
+            .unwrap();
+        let took = started.elapsed();
+        std::env::remove_var("ECLIPSE_BIN");
+        assert_eq!(r.status(), StatusCode::ACCEPTED);
+        assert!(
+            took < std::time::Duration::from_millis(1500),
+            "the handler waited for the tick ({took:?})"
+        );
+        // The process did start, with the arguments the tick takes.
+        let mut seen_text = String::new();
+        for _ in 0..50 {
+            if let Ok(t) = std::fs::read_to_string(&seen) {
+                if t.contains("cron run brief") {
+                    seen_text = t;
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(
+            seen_text.contains("cron run brief"),
+            "the stub saw: {seen_text:?}"
+        );
     }
 }

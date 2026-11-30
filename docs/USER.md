@@ -1397,10 +1397,17 @@ eclipse cron add --name brief --schedule "daily 07:30" \
 eclipse cron list          # what is scheduled, when each fires next, what it did last
 eclipse cron run brief     # run it now, whatever the schedule says
 eclipse cron logs brief    # the last five runs, newest first
+eclipse cron disable brief # stop it firing, keeping the prompt and its history
+eclipse cron enable brief  # let it fire again
 eclipse cron remove brief
 
 eclipse cron install-timer # a systemd user timer that ticks once a minute
 ```
+
+`list`, `run` and `logs` take `--json`, and print the same structs the dashboard's pane renders —
+`jobs` with their schedule, next fire and last outcome; a run with its answer, its text and how
+much of the text was left on disk. `eclipse cron list --json | jq '.jobs[] | select(.enabled)'` is
+one way to ask what will fire tonight.
 
 Schedules, in **local** time:
 
@@ -1467,6 +1474,31 @@ schedule forever.
 `install-timer` writes `~/.config/systemd/user/eclipse-cron.{service,timer}` and enables it, as
 your user, with no root. To have jobs run while you are logged out, `loginctl enable-linger
 $USER` (that one needs root). `install.sh --with-timer` does the same thing during install.
+
+**Disabling is not deleting.** A disabled job stays in `jobs.toml` with its prompt, its schedule
+and its run history; it is simply not due, and its "next" reads `—`. Removing is the destructive
+one, and even that leaves the run logs where they are.
+
+### The same jobs in the dashboard
+
+The dashboard's sidebar carries **scheduled jobs**, and the pane behind it is a viewer and an
+editor of the same file the timer reads — not a second scheduler. Each row says the schedule, when
+it fires next and what the last run did, with `run`, `off`/`on`, `logs`, `edit` and `remove`
+beside it.
+
+- **A schedule is typed the way `cron add` takes it** (`every 30m`, `hourly`, `daily 07:30`,
+  `weekly mon 09:00`) and is parsed by the same parser, so a typo is refused on the page in the
+  words the terminal would have used.
+- **A name is a job's identity**, so it is fixed while editing: rename is remove-and-add, and the
+  page says so rather than doing half of it.
+- **`run` does not wait.** It starts one tick in a separate process and answers immediately; the
+  pane polls and shows the row as running until the tick records that it started, then that it
+  finished — the run log holds the answer.
+- **`logs`** shows the last three runs with the answer and the text; a run whose text was longer
+  than the pane carries says how much more is on disk and where.
+- The pane re-reads both files every ten seconds while it is open, so a job that fired on its
+  schedule shows up without a reload. Nothing is written until you press something: the page never
+  edits a job behind you.
 
 ## The gateway (`eclipse gateway`)
 

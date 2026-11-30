@@ -141,6 +141,50 @@
   #openname { font-weight:600; overflow-wrap:anywhere; }
   #openid { color:var(--faint); font:11px/1.4 ui-monospace, monospace; }
   #stats { font:12px/1.4 ui-monospace, monospace; color:var(--dim); padding:6px 20px 0; text-align:center; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  #cron { display:block; width:100%; margin:0 0 8px; background:transparent; color:var(--dim);
+    border:1px solid var(--line); border-radius:8px; padding:5px 0; cursor:pointer; }
+  #cron:hover, #cron.on { color:var(--fg); border-color:var(--accent); }
+  main.cron #log, main.cron #stats, main.cron #status, main.cron #form,
+  main.cron #thinkbar, main.cron #notice, main.cron #open { display:none; }
+  #cronpane { display:none; flex:1; overflow-y:auto; padding:16px 20px; }
+  main.cron #cronpane { display:block; }
+  #cronpane h2 { font-size:15px; margin:0 0 2px; font-weight:600; }
+  #cronpane header { display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; margin-bottom:12px; }
+  #cronpane header small { color:var(--dim); font:11px ui-monospace, monospace; overflow-wrap:anywhere; }
+  #cronpane header .grow { flex:1; }
+  #cronpane button { background:transparent; color:var(--dim); border:1px solid var(--line);
+    border-radius:6px; padding:3px 9px; cursor:pointer; font:12px/1.4 inherit; }
+  #cronpane button:hover:not(:disabled) { color:var(--fg); border-color:var(--accent); }
+  #cronpane button:disabled { opacity:.45; cursor:default; }
+  #cronpane button.go { color:var(--accent); }
+  #cronpane button.bad:hover { color:var(--bad); border-color:var(--bad); }
+  #crontable { width:100%; border-collapse:collapse; font-size:13px; }
+  #crontable th { text-align:left; color:var(--dim); font-weight:normal; font-size:11px;
+    text-transform:uppercase; letter-spacing:.06em; border-bottom:1px solid var(--rule); padding:4px 8px 4px 0; }
+  #crontable td { border-bottom:1px solid var(--line); padding:6px 8px 6px 0; vertical-align:top; }
+  #crontable td.name { font-family:ui-monospace, monospace; color:var(--accent); overflow-wrap:anywhere; }
+  #crontable td.when { color:var(--dim); white-space:nowrap; }
+  #crontable td.acts { text-align:right; white-space:nowrap; }
+  #crontable td.acts button { margin-left:4px; padding:2px 7px; }
+  #crontable tr.off td.name, #crontable tr.off td.when { color:var(--dim); text-decoration:line-through; }
+  #crontable td.last.ok { color:var(--ok); }
+  #crontable td.last.failed { color:var(--bad); }
+  #cronmsg { font-size:12px; min-height:1.2em; margin:0 0 10px; color:var(--dim); }
+  #cronmsg.bad { color:var(--bad); }
+  #cronform { border:1px solid var(--line); border-radius:8px; padding:12px; margin:14px 0; }
+  #cronform label { display:block; color:var(--dim); font-size:12px; margin-bottom:8px; }
+  #cronform input, #cronform textarea { display:block; width:100%; margin-top:3px; background:var(--bg);
+    color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:5px 8px;
+    font:13px/1.5 ui-monospace, monospace; }
+  #cronform input:focus, #cronform textarea:focus { outline:1px solid var(--accent); }
+  #cronform .row { display:flex; gap:8px; margin-top:8px; }
+  #cronlogs { margin-top:16px; }
+  #cronlogs h3 { font-size:13px; margin:0 0 6px; }
+  #cronlogs article { border-left:2px solid var(--line); padding:2px 0 2px 10px; margin-bottom:10px; }
+  #cronlogs .at { color:var(--dim); font:11px ui-monospace, monospace; }
+  #cronlogs pre { margin:4px 0 0; white-space:pre-wrap; overflow-wrap:anywhere;
+    font:12px/1.5 ui-monospace, monospace; color:var(--fg); }
+  #cronlogs .more { color:var(--warn); font-size:11px; }
 </style>
 </head>
 <body>
@@ -161,6 +205,8 @@
     <div id="settingslist"></div>
     <div id="settingsnote">click a key to change it; `/set` does the same in the terminal</div>
   </div>
+  <button id="cron" type="button" aria-expanded="false"
+          title="the jobs the timer runs — the same ones `eclipse cron` shows">scheduled jobs</button>
   <form id="logout"><button type="submit">Sign out</button></form>
 </aside>
 <main>
@@ -182,6 +228,41 @@
     </div>
   </div>
   <div id="open" hidden><span id="openname"></span><small id="openid"></small></div>
+  <section id="cronpane" hidden aria-label="scheduled jobs">
+    <header>
+      <h2>scheduled jobs</h2>
+      <small id="cronfile"></small>
+      <span class="grow"></span>
+      <button id="cronnew" type="button">+ new job</button>
+      <button id="cronrefresh" type="button">refresh</button>
+    </header>
+    <div id="cronmsg"></div>
+    <table id="crontable">
+      <thead><tr><th>job</th><th>schedule</th><th>next</th><th>last</th><th></th></tr></thead>
+      <tbody id="cronrows"></tbody>
+    </table>
+    <form id="cronform" hidden>
+      <label>name
+        <input id="cr-name" autocomplete="off" spellcheck="false" placeholder="brief">
+      </label>
+      <label>schedule
+        <input id="cr-schedule" autocomplete="off" spellcheck="false"
+               placeholder="every 30m · hourly · daily 07:30 · weekly mon 09:00">
+      </label>
+      <label>prompt
+        <textarea id="cr-prompt" rows="3" placeholder="what to ask when it fires"></textarea>
+      </label>
+      <label>workdir (optional)
+        <input id="cr-workdir" autocomplete="off" spellcheck="false" placeholder="~/notes">
+      </label>
+      <div class="row">
+        <button type="submit" class="go" id="cronsave">save</button>
+        <button type="button" id="croncancel">cancel</button>
+        <span id="cronediting"></span>
+      </div>
+    </form>
+    <div id="cronlogs" hidden></div>
+  </section>
   <div id="log"></div>
   <div id="stats" title="the same numbers the CLI prints above its prompt">ctx -- · first -- · wall -- · ↑-- t/s · ⚡--</div>
   <div id="status">{{STATUS}}</div>
@@ -1169,6 +1250,290 @@
   // this without a reload, and a tab left open overnight should not keep yesterday's news.
   refreshUpdate();
   setInterval(refreshUpdate, 30 * 60 * 1000);
+
+  // ---------------------------------------------------------------------------------------
+  // Scheduled jobs. The pane is a viewer and an editor of the same file the timer reads: every
+  // button here calls a route that calls a `cron::*` function, and nothing schedules anything of
+  // its own. `run now` starts a process and answers at once (#112: the tick is a model turn, and a
+  // handler that waits for one is a handler that hangs); the pane polls until the tick records
+  // that it started.
+  // ---------------------------------------------------------------------------------------
+  const cronBtn = document.getElementById('cron');
+  const cronPane = document.getElementById('cronpane');
+  const cronRows = document.getElementById('cronrows');
+  const cronMsg = document.getElementById('cronmsg');
+  const cronFile = document.getElementById('cronfile');
+  const cronForm = document.getElementById('cronform');
+  const crName = document.getElementById('cr-name');
+  const crSchedule = document.getElementById('cr-schedule');
+  const crPrompt = document.getElementById('cr-prompt');
+  const crWorkdir = document.getElementById('cr-workdir');
+  const crEditing = document.getElementById('cronediting');
+  const cronLogsBox = document.getElementById('cronlogs');
+  let cronOpen = false;
+  let cronJobs = [];
+  let cronNow = 0;
+  let cronBusy = new Set();   // job names whose run has not started yet
+  let cronEditingName = null; // null = the form is creating
+
+  // A write with a verb: the same CSRF header as `post`, and a body only when there is one.
+  const write = (method, url, body) => fetch(url, {
+    method,
+    headers: body === undefined
+      ? { 'X-Eclipse-CSRF': CSRF }
+      : { 'X-Eclipse-CSRF': CSRF, 'content-type': 'application/json' },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+
+  function cronSay(text, bad) {
+    cronMsg.textContent = text || '';
+    cronMsg.className = bad ? 'bad' : '';
+  }
+
+  // The server's `now_ms`, not the browser's clock: a laptop whose clock is ten minutes off would
+  // otherwise say a job fires in ten minutes when it fires now.
+  function inWords(ms) {
+    const delta = ms - cronNow;
+    if (delta < 0) return 'due';
+    const mins = Math.round(delta / 60000);
+    if (mins < 60) return 'in ' + mins + 'm';
+    const hours = Math.floor(mins / 60);
+    if (hours < 24) return 'in ' + hours + 'h ' + (mins % 60) + 'm';
+    return 'in ' + Math.floor(hours / 24) + 'd ' + (hours % 24) + 'h';
+  }
+
+  function agoWords(ms) {
+    const delta = cronNow - ms;
+    if (delta < 60000) return 'just now';
+    const mins = Math.floor(delta / 60000);
+    if (mins < 60) return mins + 'm ago';
+    const hours = Math.floor(mins / 60);
+    if (hours < 24) return hours + 'h ago';
+    return Math.floor(hours / 24) + 'd ago';
+  }
+
+  function cronCell(td, text, cls) {
+    td.textContent = text;
+    if (cls) td.className = cls;
+    return td;
+  }
+
+  function rowButton(label, title, handler, cls) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.textContent = label;
+    b.title = title;
+    if (cls) b.className = cls;
+    b.addEventListener('click', handler);
+    return b;
+  }
+
+  function renderCron() {
+    cronRows.textContent = '';
+    if (!cronJobs.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 5;
+      td.className = 'when';
+      td.textContent = 'no jobs are scheduled — “+ new job” writes the first one';
+      tr.appendChild(td);
+      cronRows.appendChild(tr);
+      return;
+    }
+    for (const job of cronJobs) {
+      const tr = document.createElement('tr');
+      if (!job.enabled) tr.className = 'off';
+      tr.appendChild(cronCell(document.createElement('td'), job.name, 'name'));
+      tr.appendChild(cronCell(document.createElement('td'), job.schedule));
+      tr.appendChild(cronCell(document.createElement('td'),
+        job.enabled ? (job.next_ms ? inWords(job.next_ms) : '—') : 'off', 'when'));
+      const last = job.last_outcome
+        ? job.last_outcome + (job.last_started_ms ? ' · ' + agoWords(job.last_started_ms) : '')
+        : 'never';
+      tr.appendChild(cronCell(document.createElement('td'), last,
+        'last ' + (job.last_outcome === 'failed' ? 'failed' : job.last_outcome ? 'ok' : '')));
+      const acts = document.createElement('td');
+      acts.className = 'acts';
+      const running = cronBusy.has(job.name) ||
+        (job.last_started_ms && job.last_finished_ms && job.last_started_ms > job.last_finished_ms);
+      const run = rowButton(running ? 'running…' : 'run', 'run it now, whether or not it is due',
+        () => runNow(job.name), 'go');
+      run.disabled = Boolean(running);
+      acts.appendChild(run);
+      acts.appendChild(rowButton(job.enabled ? 'off' : 'on',
+        job.enabled ? 'stop it firing, keeping the job' : 'let it fire again',
+        () => toggleJob(job.name, !job.enabled)));
+      acts.appendChild(rowButton('logs', 'the last runs and what they answered',
+        () => showLogs(job.name)));
+      acts.appendChild(rowButton('edit', 'change the schedule or the prompt', () => editJob(job)));
+      acts.appendChild(rowButton('remove', 'delete the job; its run logs stay on disk',
+        () => removeJob(job.name), 'bad'));
+      tr.appendChild(acts);
+      cronRows.appendChild(tr);
+    }
+  }
+
+  async function loadCron(quiet) {
+    let r;
+    try { r = await fetch('/api/cron'); } catch (e) { cronSay('the dashboard is not answering', true); return; }
+    if (r.status === 401) return location.reload();
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) { cronSay(data.error || ('could not read the jobs (' + r.status + ')'), true); return; }
+    cronJobs = data.jobs || [];
+    cronNow = data.now_ms || Date.now();
+    cronFile.textContent = data.jobs_file || '';
+    // A run that has started is no longer pending: the state moved between two polls.
+    if (cronBusy.size) {
+      for (const job of cronJobs) {
+        if (cronBusy.has(job.name) && job.last_started_ms && job.last_started_ms > job.last_finished_ms) {
+          cronBusy.delete(job.name);
+        }
+      }
+    }
+    renderCron();
+    if (!quiet) cronSay('');
+  }
+
+  async function runNow(name) {
+    cronBusy.add(name);
+    renderCron();
+    let r;
+    try { r = await write('POST', '/api/cron/' + encodeURIComponent(name) + '/run'); }
+    catch (e) { cronBusy.delete(name); renderCron(); return cronSay('the dashboard is not answering', true); }
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) { cronBusy.delete(name); renderCron(); return cronSay(data.error || 'could not start it', true); }
+    cronSay('started ' + name + ' — the answer lands in its run log');
+    // The tick writes `last_started_ms` before it asks the model anything, so a poll every two
+    // seconds shows it begin; the pane also has a slow poll of its own.
+    setTimeout(() => loadCron(true), 2500);
+    setTimeout(() => loadCron(true), 8000);
+  }
+
+  async function toggleJob(name, enabled) {
+    const r = await write('POST', '/api/cron/' + encodeURIComponent(name) + '/enabled', { enabled });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) return cronSay(data.error || 'could not change it', true);
+    cronSay((enabled ? 'enabled ' : 'disabled ') + name);
+    loadCron(true);
+  }
+
+  async function removeJob(name) {
+    if (!confirm('remove the job “' + name + '”? its run logs stay on disk.')) return;
+    const r = await write('DELETE', '/api/cron/' + encodeURIComponent(name));
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) return cronSay(data.error || 'could not remove it', true);
+    if (cronEditingName === name) cancelForm();
+    if (!cronLogsBox.hidden && cronLogsBox.dataset.job === name) cronLogsBox.hidden = true;
+    cronSay('removed ' + name);
+    loadCron(true);
+  }
+
+  async function showLogs(name) {
+    const r = await fetch('/api/cron/' + encodeURIComponent(name) + '/logs?limit=3');
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) return cronSay(data.error || 'could not read its logs', true);
+    cronLogsBox.textContent = '';
+    cronLogsBox.dataset.job = name;
+    const h = document.createElement('h3');
+    h.textContent = 'last runs · ' + name;
+    cronLogsBox.appendChild(h);
+    const runs = data.runs || [];
+    if (!runs.length) {
+      const p = document.createElement('div');
+      p.className = 'when';
+      p.textContent = 'no runs yet — “run” starts one now';
+      cronLogsBox.appendChild(p);
+    }
+    for (const run of runs) {
+      const art = document.createElement('article');
+      // The body after the tick's header; the header repeats the name, the moment and the schedule,
+      // all of which the row above already says. The line is the moment only — putting the answer
+      // here would print it twice, once as a summary and again as the first line of the text.
+      const body = run.text.indexOf('---\n') >= 0 ? run.text.slice(run.text.indexOf('---\n') + 4) : run.text;
+      const at = document.createElement('div');
+      at.className = 'at';
+      at.textContent = run.at;
+      art.appendChild(at);
+      const pre = document.createElement('pre');
+      pre.textContent = body.trim() || run.answer || '(no output)';
+      art.appendChild(pre);
+      if (run.truncated) {
+        const more = document.createElement('div');
+        more.className = 'more';
+        more.textContent = 'showing the first ' + body.trim().length + ' of ' + run.chars +
+          ' characters — the rest is in ' + run.path;
+        art.appendChild(more);
+      }
+      cronLogsBox.appendChild(art);
+    }
+    const where = document.createElement('div');
+    where.className = 'at';
+    where.textContent = data.runs_dir;
+    cronLogsBox.appendChild(where);
+    cronLogsBox.hidden = false;
+  }
+
+  function editJob(job) {
+    cronEditingName = job.name;
+    crName.value = job.name;
+    crName.disabled = true;   // the name is the job's identity in the file the timer reads
+    crSchedule.value = job.schedule;
+    crPrompt.value = job.prompt;
+    crWorkdir.value = job.workdir || '';
+    crEditing.textContent = 'editing “' + job.name + '”';
+    cronForm.hidden = false;
+    cronPane.scrollTop = 0;
+    crSchedule.focus();
+  }
+
+  function cancelForm() {
+    cronEditingName = null;
+    cronForm.hidden = true;
+    crName.disabled = false;
+    cronForm.reset();
+    crEditing.textContent = '';
+  }
+
+  cronForm.addEventListener('submit', async e => {
+    e.preventDefault();
+    const body = {
+      name: crName.value.trim(),
+      schedule: crSchedule.value.trim(),
+      prompt: crPrompt.value,
+      workdir: crWorkdir.value.trim() || null,
+    };
+    const r = cronEditingName
+      ? await write('PUT', '/api/cron/' + encodeURIComponent(cronEditingName), body)
+      : await write('POST', '/api/cron', body);
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) return cronSay(data.error || 'could not save it', true);
+    cronSay((cronEditingName ? 'saved ' : 'added ') + data.name + ' (' + data.schedule + ')');
+    cancelForm();
+    loadCron(true);
+  });
+
+  document.getElementById('croncancel').addEventListener('click', cancelForm);
+  document.getElementById('cronrefresh').addEventListener('click', () => loadCron());
+  document.getElementById('cronnew').addEventListener('click', () => {
+    cancelForm();
+    cronForm.hidden = false;
+    crEditing.textContent = '';
+    crName.focus();
+  });
+
+  function showCron(open) {
+    cronOpen = open;
+    cronPane.hidden = !open;
+    document.querySelector('main').classList.toggle('cron', open);
+    cronBtn.classList.toggle('on', open);
+    cronBtn.setAttribute('aria-expanded', String(open));
+    if (open) loadCron(); else cancelForm();
+  }
+
+  cronBtn.addEventListener('click', () => showCron(!cronOpen));
+  // While the pane is open: the same two files re-read every ten seconds, so a job that fired on
+  // its schedule while you watched shows up without a reload.
+  setInterval(() => { if (cronOpen) loadCron(true); }, 10000);
 
   // The server-rendered rows carry no actions (no JavaScript ran to build them), so the list is
   // read back once on load and from then on it is the API's.

@@ -25,6 +25,11 @@ pub fn jobs_path(root: &Path) -> PathBuf {
 }
 
 /// Where a job's run history goes: `<root>/cron/runs/<name>/`.
+/// Every job's run logs: `<root>/cron/runs`, before a job name is appended.
+pub fn runs_root(root: &Path) -> PathBuf {
+    root.join("cron").join("runs")
+}
+
 pub fn runs_dir(root: &Path, name: &str) -> PathBuf {
     root.join("cron").join("runs").join(name)
 }
@@ -801,6 +806,272 @@ pub fn recent_runs(root: &Path, job: &str, limit: usize) -> Vec<PathBuf> {
     paths
 }
 
+// ---------------------------------------------------------------------------------------------
+// A job as a surface reads it
+// ---------------------------------------------------------------------------------------------
+
+/// How much of a run's text a surface is handed. A job that answers in ten thousand words is a
+/// job whose log is an essay; the page shows the beginning and says the rest is on disk in
+/// `path`, rather than shipping a megabyte of JSON to a browser to render four lines of it.
+pub const RUN_TEXT_CAP: usize = 4000;
+
+/// How much of a run's first line fits in a table: enough to know what happened, short enough to
+/// sit in one row. The rest is in [`RunView::text`].
+pub const ANSWER_CAP: usize = 160;
+
+/// One job, plus what has run and when it fires next.
+///
+/// This is the shape `cron list --json` prints and the dashboard renders. It is deliberately not
+/// the file's shape: the store's keys (`[[job]]` in TOML) stay where they are so a field renamed
+/// for a page cannot move a key in a file somebody wrote by hand.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct JobView {
+    pub name: String,
+    /// As [`Schedule::parse`] accepts it back — the same string an editor shows and submits, so a
+    /// page never has to know that `hourly` and `every 1h` are one schedule.
+    pub schedule: String,
+    pub enabled: bool,
+    pub prompt: String,
+    pub route: Option<String>,
+    pub workdir: Option<String>,
+    pub skills: Vec<String>,
+    pub deliver: Option<String>,
+    pub schema: Option<String>,
+    /// The next fire, or `None` for a disabled job.
+    pub next_ms: Option<i64>,
+    pub last_started_ms: Option<i64>,
+    pub last_finished_ms: Option<i64>,
+    /// `ok`, `failed`, or the first line of what went wrong.
+    pub last_outcome: Option<String>,
+    pub runs: u64,
+}
+
+pub fn view(job: &Job, state: &State, now_ms: i64) -> JobView {
+    let s = state.get(&job.name);
+    JobView {
+        name: job.name.clone(),
+        schedule: job.schedule.describe(),
+        enabled: job.enabled,
+        prompt: job.prompt.clone(),
+        route: job.route.clone(),
+        workdir: job.workdir.clone(),
+        skills: job.skills.clone(),
+        deliver: job.deliver.clone(),
+        schema: job.schema.clone(),
+        next_ms: next_due_for(job, state, now_ms),
+        last_started_ms: s.last_started_ms,
+        last_finished_ms: s.last_finished_ms,
+        last_outcome: s.last_outcome,
+        runs: s.runs,
+    }
+}
+
+/// Every job, in the order the file has them, as a surface reads them.
+pub fn views(root: &Path, now_ms: i64) -> Result<Vec<JobView>> {
+    let state = load_state(root)?;
+    Ok(load(root)?
+        .iter()
+        .map(|job| view(job, &state, now_ms))
+        .collect())
+}
+
+/// One run of a job, as a surface reads it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RunView {
+    pub at_ms: i64,
+    /// The same moment for a person, in local time.
+    pub at: String,
+    /// The first non-empty line of the answer — what a table column shows.
+    pub answer: String,
+    /// The whole text, capped at [`RUN_TEXT_CAP`] characters.
+    pub text: String,
+    /// How long the whole text is, so a truncated `text` says so instead of just stopping.
+    pub chars: usize,
+    pub truncated: bool,
+    pub path: String,
+}
+
+/// `2026-11-29 07:30`, in local time.
+pub fn iso_local(ms: i64) -> String {
+    let (y, mo, d, h, mi) = local_parts(ms);
+    format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}")
+}
+
+/// The newest runs of one job, read off the files the tick wrote.
+pub fn runs(root: &Path, job: &str, limit: usize) -> Vec<RunView> {
+    recent_runs(root, job, limit)
+        .into_iter()
+        .map(|path| {
+            let body = std::fs::read_to_string(&path).unwrap_or_default();
+            let at_ms = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| s.parse::<i64>().ok())
+                .unwrap_or(0);
+            // Everything after the first `---` is the answer; before it is the header the tick
+            // wrote (`# name — when`, the schedule, the route it took).
+            // One line, short enough to sit in a table cell: a job whose answer opens with a
+            // paragraph of prose still has to fit beside a schedule and a date. What is cut is
+            // marked, and the whole thing is in `text`.
+            let first = body
+                .split_once("---\n")
+                .map(|(_, rest)| rest)
+                .unwrap_or(&body)
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("(no output)")
+                .trim();
+            let answer = if first.chars().count() > ANSWER_CAP {
+                let mut cut: String = first.chars().take(ANSWER_CAP).collect();
+                cut.push('…');
+                cut
+            } else {
+                first.to_string()
+            };
+            let chars = body.chars().count();
+            let text: String = if chars > RUN_TEXT_CAP {
+                body.chars().take(RUN_TEXT_CAP).collect()
+            } else {
+                body.clone()
+            };
+            RunView {
+                at_ms,
+                at: iso_local(at_ms),
+                answer,
+                text,
+                chars,
+                truncated: chars > RUN_TEXT_CAP,
+                path: path.display().to_string(),
+            }
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------------------------
+// What a surface may write
+// ---------------------------------------------------------------------------------------------
+
+fn yes() -> bool {
+    true
+}
+
+/// A job as a surface submits it: `cron add`'s arguments, or a page's form.
+///
+/// One struct and one set of checks, because the two front ends must not disagree about what a job
+/// is. `enabled` is the only field a create does not have to mention; everything else is the
+/// caller's, and the errors are the parsers' own words so the two surfaces say the same sentence.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Draft {
+    pub name: String,
+    pub schedule: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub deliver: Option<String>,
+    #[serde(default)]
+    pub route: Option<String>,
+    #[serde(default)]
+    pub workdir: Option<String>,
+    #[serde(default)]
+    pub skills: Vec<String>,
+    #[serde(default)]
+    pub schema: Option<String>,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
+impl Default for Draft {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            schedule: String::new(),
+            prompt: String::new(),
+            deliver: None,
+            route: None,
+            workdir: None,
+            skills: Vec::new(),
+            schema: None,
+            enabled: true,
+        }
+    }
+}
+
+impl Draft {
+    /// The job this describes, or why it does not describe one.
+    ///
+    /// A prompt is required and a schedule is parsed here rather than at 07:30 in a log nobody
+    /// reads; a `workdir` is checked to be a directory for the same reason — a workspace that is a
+    /// typo is a job whose files land somewhere else, or nowhere.
+    pub fn to_job(&self) -> Result<Job> {
+        validate_job_name(&self.name)?;
+        if self.prompt.trim().is_empty() {
+            return Err(Error::Config("a job needs a prompt".to_string()));
+        }
+        let schedule = Schedule::parse(&self.schedule)?;
+        if let Some(dir) = &self.workdir {
+            let path = expand_tilde(dir);
+            if !path.is_dir() {
+                return Err(Error::Config(format!(
+                    "`{dir}` is not a directory, so the job would have no workspace"
+                )));
+            }
+        }
+        Ok(Job {
+            name: self.name.clone(),
+            schedule,
+            prompt: self.prompt.clone(),
+            enabled: self.enabled,
+            route: self.route.clone(),
+            workdir: self.workdir.clone(),
+            skills: self.skills.clone(),
+            deliver: self.deliver.clone(),
+            schema: self.schema.clone(),
+        })
+    }
+
+    /// The same job as [`Draft`], for editing: what an editor loads into its form.
+    pub fn from_job(job: &Job) -> Self {
+        Self {
+            name: job.name.clone(),
+            schedule: job.schedule.describe(),
+            prompt: job.prompt.clone(),
+            deliver: job.deliver.clone(),
+            route: job.route.clone(),
+            workdir: job.workdir.clone(),
+            skills: job.skills.clone(),
+            schema: job.schema.clone(),
+            enabled: job.enabled,
+        }
+    }
+}
+
+/// `~/x` and `$HOME/x` as the path they mean.
+///
+/// The tick resolves a job's own directory the same way (`cron_cli::expand_path`), so a `workdir`
+/// that is a directory when it is checked is a directory when it is used.
+pub fn expand_tilde(text: &str) -> PathBuf {
+    if let Some(rest) = text.strip_prefix("~/") {
+        if let Some(home) = crate::config::process_env("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    PathBuf::from(text)
+}
+
+/// Turn a job on or off, in place. `false` when no job has that name.
+pub fn set_enabled(root: &Path, name: &str, enabled: bool) -> Result<Option<Job>> {
+    let jobs = load(root)?;
+    let Some(mut job) = jobs.into_iter().find(|j| j.name == name) else {
+        return Ok(None);
+    };
+    if job.enabled == enabled {
+        return Ok(Some(job));
+    }
+    job.enabled = enabled;
+    replace_job(root, &job)?;
+    // Loading it back is the check that the file it wrote is a file this build can read.
+    Ok(load(root)?.into_iter().find(|j| j.name == name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1189,5 +1460,182 @@ mod tests {
             assert!(validate_job_name(bad).is_err(), "{bad:?} must be refused");
         }
         assert!(validate_job_name("nightly-backup_2").is_ok());
+    }
+
+    #[test]
+    fn a_view_carries_the_next_fire_and_what_last_ran() {
+        let root = temp_root();
+        let job = job("brief", "every 30m");
+        append_job(&root, &job).unwrap();
+        let now = 1_700_000_000_000_i64;
+
+        let fresh = views(&root, now).unwrap();
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].schedule, "every 30m");
+        // Never run and an interval: due immediately, which is what `due` says too.
+        assert_eq!(fresh[0].next_ms, Some(now));
+        assert_eq!(fresh[0].last_outcome, None);
+        assert_eq!(fresh[0].runs, 0);
+
+        let mut state = load_state(&root).unwrap();
+        let entry = state.jobs.entry("brief".into()).or_default();
+        entry.last_started_ms = Some(now);
+        entry.last_finished_ms = Some(now + 1000);
+        entry.last_outcome = Some("ok".into());
+        entry.runs = 3;
+        save_state(&root, &state).unwrap();
+
+        let after = views(&root, now + 1000).unwrap();
+        assert_eq!(after[0].runs, 3);
+        assert_eq!(after[0].last_outcome.as_deref(), Some("ok"));
+        assert_eq!(after[0].next_ms, Some(now + 30 * 60 * 1000));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_schedule_a_job_is_shown_with_is_the_one_an_editor_can_submit_back() {
+        for text in [
+            "every 30m",
+            "every 2h",
+            "hourly",
+            "daily 07:30",
+            "weekly mon 09:00",
+        ] {
+            let draft = Draft {
+                name: "brief".into(),
+                schedule: text.into(),
+                prompt: "p".into(),
+                ..Default::default()
+            };
+            let job = draft.to_job().unwrap();
+            // What the view shows is what comes back to `to_job` as the same schedule.
+            let shown = Draft::from_job(&job);
+            assert_eq!(shown.schedule, job.schedule.describe());
+            let again = shown.to_job().unwrap();
+            assert_eq!(again.schedule, job.schedule, "{text} did not round-trip");
+        }
+        // And the one that means an hour twice says so once: `hourly` is `every 1h`.
+        let hourly = Schedule::parse("hourly").unwrap();
+        assert_eq!(hourly.describe(), "every 1h");
+    }
+
+    #[test]
+    fn a_draft_refuses_a_job_nothing_could_run() {
+        let base = Draft {
+            name: "brief".into(),
+            schedule: "hourly".into(),
+            prompt: "p".into(),
+            ..Default::default()
+        };
+        assert!(base.to_job().is_ok());
+
+        let empty_prompt = Draft {
+            prompt: "  \n ".into(),
+            ..base.clone()
+        };
+        assert!(empty_prompt
+            .to_job()
+            .unwrap_err()
+            .to_string()
+            .contains("prompt"));
+
+        let bad_schedule = Draft {
+            schedule: "every tuesday".into(),
+            ..base.clone()
+        };
+        assert_eq!(
+            bad_schedule.to_job().unwrap_err().to_string(),
+            Schedule::parse("every tuesday").unwrap_err().to_string(),
+            "the parser's own sentence, not a paraphrase"
+        );
+
+        let bad_name = Draft {
+            name: "a/b".into(),
+            ..base.clone()
+        };
+        assert!(bad_name.to_job().is_err());
+
+        let missing_dir = Draft {
+            workdir: Some("/nonexistent/eclipse-cron-test".into()),
+            ..base
+        };
+        let why = missing_dir.to_job().unwrap_err().to_string();
+        assert!(why.contains("not a directory"), "{why}");
+    }
+
+    #[test]
+    fn a_draft_keeps_being_enabled_unless_it_says_otherwise() {
+        // A create that says nothing about `enabled` gets a job that fires: the default belongs in
+        // the shared struct, not in whichever front end remembered to set it.
+        let draft: Draft = serde_json::from_value(serde_json::json!({
+            "name": "brief",
+            "schedule": "hourly",
+            "prompt": "p",
+        }))
+        .unwrap();
+        assert!(draft.enabled);
+        assert!(draft.to_job().unwrap().enabled);
+    }
+
+    #[test]
+    fn a_run_reads_back_with_its_answer_and_how_much_more_there_is() {
+        let root = temp_root();
+        let header = "# brief — 2026-11-30 07:30\n\nschedule every 30m\n\n---\n\n";
+        write_run(
+            &root,
+            "brief",
+            1_700_000_000_000,
+            &format!("{header}it ran\n"),
+        )
+        .unwrap();
+
+        let long = format!("{header}{}", "x".repeat(RUN_TEXT_CAP + 500));
+        write_run(&root, "brief", 1_700_000_100_000, &long).unwrap();
+
+        let runs = runs(&root, "brief", 5);
+        assert_eq!(runs.len(), 2);
+        // Newest first, and the answer is the first line after the tick's header.
+        assert_eq!(runs[0].at_ms, 1_700_000_100_000);
+        assert_eq!(
+            runs[0].answer.chars().count(),
+            ANSWER_CAP + 1,
+            "the answer is the first line, cut at the cap and marked"
+        );
+        assert!(runs[0].answer.ends_with('…'), "{}", runs[0].answer);
+        assert!(runs[0].answer.starts_with("xxx"));
+        assert!(runs[0].truncated, "a capped text must say it is capped");
+        assert_eq!(runs[0].chars, long.chars().count());
+        assert_eq!(runs[0].text.chars().count(), RUN_TEXT_CAP);
+
+        assert_eq!(runs[1].answer, "it ran");
+        assert!(!runs[1].truncated);
+        assert_eq!(runs[1].at, iso_local(1_700_000_000_000));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_job_switched_off_leaves_its_prompt_and_schedule_where_they_were() {
+        let root = temp_root();
+        append_job(&root, &job("brief", "every 30m")).unwrap();
+        let off = set_enabled(&root, "brief", false)
+            .unwrap()
+            .expect("the job");
+        assert!(!off.enabled);
+
+        let on_disk = load(&root).unwrap();
+        assert_eq!(on_disk.len(), 1);
+        assert_eq!(on_disk[0].prompt, "say something");
+        assert_eq!(on_disk[0].schedule, Schedule::parse("every 30m").unwrap());
+        assert!(!on_disk[0].enabled);
+        // A disabled job is not due and has no next fire, which is what the pane shows.
+        assert!(due(&on_disk, &State::default(), 1_700_000_000_000).is_empty());
+        assert_eq!(
+            next_due_for(&on_disk[0], &State::default(), 1_700_000_000_000),
+            None
+        );
+
+        assert!(set_enabled(&root, "nothing", false).unwrap().is_none());
+        assert!(set_enabled(&root, "brief", true).unwrap().unwrap().enabled);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
