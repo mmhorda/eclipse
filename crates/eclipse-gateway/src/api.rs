@@ -134,6 +134,16 @@ pub async fn chat_completions(
         )
             .into_response();
     }
+    // The same cap the dashboard route takes, from the same semaphore: this call drives a full
+    // agent run, and a bearer-token holder firing N of them must queue like any other client
+    // rather than starve the one local model. The permit lives until the response is ready.
+    let Some(_slot) = st.try_chat_slot() else {
+        return (
+            axum::http::StatusCode::TOO_MANY_REQUESTS,
+            Json(json!({"error": {"message": "too many chats in progress; try again shortly", "type": "rate_limit_error"}})),
+        )
+            .into_response();
+    };
     // A fresh session per call: the API is stateless in shape, and reusing a browser session
     // id would leak one caller's conversation into another's by id.
     let session_id = agent.store().new_id();

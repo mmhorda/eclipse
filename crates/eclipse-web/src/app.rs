@@ -32,8 +32,10 @@ const SESSION_COOKIE: &str = "eclipse_session";
 /// login lifetime lives in `eclipse_core::config` so the server and the docs cannot drift.
 const MAX_LOGINS: usize = 32;
 
-/// Agent runs allowed in flight at once; further chat requests get HTTP 429.
-const MAX_CONCURRENT_CHATS: usize = 4;
+/// Agent runs allowed in flight at once; further chat requests get HTTP 429. One semaphore for
+/// every route that can start a run: the dashboard and the gateway must not each believe they
+/// are the only caller.
+pub const MAX_CONCURRENT_CHATS: usize = 4;
 
 /// How long a tool approval may stay unanswered before it counts as declined.
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(120);
@@ -329,6 +331,15 @@ impl AppState {
             cron_root: None,
             model_probe: Arc::new(std::sync::Mutex::default()),
         }
+    }
+
+    /// Take one of the [`MAX_CONCURRENT_CHATS`] slots, or `None` when the cap is reached. The
+    /// permit is held for the length of the run, so a caller takes it before starting the agent
+    /// and drops it when the response is done. Every route that can start a run goes through
+    /// here — the dashboard's own handler included — so the cap is one number and not one per
+    /// surface.
+    pub fn try_chat_slot(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        self.chat_slots.clone().try_acquire_owned().ok()
     }
 
     /// The shared credential the API checks as `Authorization: Bearer`. A getter rather than a
@@ -1247,7 +1258,7 @@ async fn chat(
         None => agent.store().new_id(),
     };
 
-    let Ok(permit) = st.chat_slots.clone().try_acquire_owned() else {
+    let Some(permit) = st.try_chat_slot() else {
         return Err(error(
             StatusCode::TOO_MANY_REQUESTS,
             "too many chats in progress; try again shortly",
