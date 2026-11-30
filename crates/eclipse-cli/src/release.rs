@@ -125,6 +125,15 @@ pub fn run(
                 bin_dir.join(name).display()
             )?;
         }
+        // The plan names the restart too: the binaries on disk are not the ones a running
+        // gateway is executing, which is the whole reason an upgrade needs a second half.
+        if !opts.no_restart && crate::gateway_cli::installed_unit().is_some() {
+            writeln!(
+                term.out,
+                "  systemctl --user restart {} (it is serving the old build until it does)",
+                crate::gateway_cli::SERVICE_NAME
+            )?;
+        }
         writeln!(
             term.out,
             "Config and sessions are not touched: an upgrade replaces the binaries and the install record."
@@ -152,6 +161,11 @@ pub fn run(
     std::fs::create_dir_all(&work).with_context(|| format!("creating {}", work.display()))?;
 
     let done = perform(runner, &latest, &bin_dir, &work, setup, marker, term);
+    // The binaries are new; a process that is already running is not. Do the restart here rather
+    // than printing a reminder: this is the reason the upgrade was asked for.
+    if matches!(done, Ok(Verdict::Upgraded)) {
+        crate::upgrade::after_the_binaries(term, runner, opts)?;
+    }
     // The unpacked tree is scaffolding either way; the tarball is the only trace worth keeping,
     // and it is not worth keeping.
     let _ = std::fs::remove_dir_all(&work);
@@ -195,13 +209,15 @@ fn perform(
 
     writeln!(
         term.out,
-        "{} {} \u{2192} {} ({}). A running eclipse or eclipse-web keeps the old version until \
-         it is restarted.",
+        "{} {} \u{2192} {} ({}).",
         term.style.green("upgraded:"),
         marker.version.as_deref().unwrap_or("?"),
         latest.version,
         latest.tag
     )?;
+    // The binaries are new; a process that is already running is not. The restart belongs to this
+    // half of the upgrade, not to a reminder printed at the end of it.
+    // (It is called by the caller once `perform` has returned `Upgraded`.)
     // Both halves of a rollback, in one place: the binaries carry their `.old` beside them and the
     // record is kept as `install.json.old`. Restoring only the binaries left the marker naming the
     // new version, and the next `upgrade` called that install up to date.
@@ -806,14 +822,17 @@ mod tests {
     const UPGRADE: Opts = Opts {
         check: false,
         dry_run: false,
+        no_restart: false,
     };
     const CHECK: Opts = Opts {
         check: true,
         dry_run: false,
+        no_restart: false,
     };
     const PLAN: Opts = Opts {
         check: false,
         dry_run: true,
+        no_restart: false,
     };
 
     fn refusal(r: Result<Verdict>) -> String {

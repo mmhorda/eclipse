@@ -30,6 +30,9 @@ pub struct Opts {
     pub check: bool,
     /// Print every command that would run and run none that changes anything.
     pub dry_run: bool,
+    /// Leave the gateway process alone. It holds the old build in memory, so without this the
+    /// upgrade ends with one command that the person did not have to remember to run.
+    pub no_restart: bool,
 }
 
 /// Where the facts live, resolved by the caller so tests can point them anywhere.
@@ -371,12 +374,17 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
     let log_cmd = repo.cmd(&["log", "--oneline", "-n", &LOG_CAP.to_string(), "HEAD..@{u}"]);
 
     if opts.dry_run {
-        let plan = [
+        let mut plan = vec![
             repo.cmd(&["fetch"]),
             log_cmd,
             repo.cmd(&["pull", "--ff-only"]),
             install_cmd,
         ];
+        // A plan that stops at the install would leave out the half of the upgrade the reader
+        // has to notice: the process that keeps the old build until it is restarted.
+        if !opts.no_restart && crate::gateway_cli::installed_unit().is_some() {
+            plan.push(systemctl(&["restart", crate::gateway_cli::SERVICE_NAME]));
+        }
         writeln!(
             term.out,
             "dry run: nothing below is run. An upgrade would run:"
@@ -501,13 +509,81 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
     }
     writeln!(
         term.out,
-        "{} {} \u{2192} {}. A running eclipse or eclipse-web keeps the old version until it is \
-         restarted.",
+        "{} {} \u{2192} {}.",
         term.style.green("upgraded:"),
         short(installed.as_deref().unwrap_or(&head)),
         short(&now)
     )?;
+    // The binaries are new; the process is not. Say it and do it — the line that used to stand
+    // here told the reader to remember to restart, which is the one thing a command should not do.
+    after_the_binaries(term, runner, opts)?;
     Ok(Verdict::Upgraded)
+}
+
+/// `systemctl --user …` for the gateway, in the shape the rest of this module runs commands in.
+pub(crate) fn systemctl(args: &[&str]) -> Cmd {
+    let mut full: Vec<String> = vec!["--user".to_string()];
+    full.extend(args.iter().map(|a| a.to_string()));
+    Cmd {
+        program: "systemctl".into(),
+        args: full,
+        dir: None,
+        stream: false,
+        no_prompt: false,
+    }
+}
+
+/// What an upgrade owes the machine once the binaries are in place: the gateway process holds the
+/// old build in memory, and nothing else is going to replace it.
+pub(crate) fn after_the_binaries(term: &mut Term, runner: &dyn Runner, opts: &Opts) -> Result<()> {
+    if crate::gateway_cli::installed_unit().is_none() {
+        // No unit, no daemon to be stale — the common case on a machine that only runs the CLI,
+        // and it should say nothing at all.
+        return Ok(());
+    }
+    if opts.no_restart {
+        writeln!(
+            term.out,
+            "{}",
+            term.style.dim(
+                "--no-restart: the gateway still holds the old build; `eclipse gateway restart` \
+                 when you want it on the new one"
+            )
+        )?;
+        return Ok(());
+    }
+    let active = runner.run(&systemctl(&["is-active", crate::gateway_cli::SERVICE_NAME]))?;
+    if !(active.success && crate::gateway_cli::is_active_text(&active.stdout)) {
+        writeln!(
+            term.out,
+            "{}",
+            term.style.dim(
+                "the gateway is installed but not running; `eclipse gateway start` brings up the \
+                 new build"
+            )
+        )?;
+        return Ok(());
+    }
+    let restarted = runner.run(&systemctl(&["restart", crate::gateway_cli::SERVICE_NAME]))?;
+    if !restarted.success {
+        // The upgrade itself succeeded, so this is a warning and not a failure: the binaries are
+        // in place and the next restart picks them up. Failing here would report an upgrade that
+        // did happen as one that did not.
+        writeln!(
+            term.err,
+            "{} the gateway did not restart ({}). It is still serving the old build; \
+             `eclipse gateway restart` says why",
+            term.err_style.yellow("warning:"),
+            restarted.stderr.trim()
+        )?;
+        return Ok(());
+    }
+    writeln!(
+        term.out,
+        "{} the new binary is the one serving now",
+        term.style.green("gateway restarted:")
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -679,10 +755,12 @@ mod tests {
     const UPGRADE: Opts = Opts {
         check: false,
         dry_run: false,
+        no_restart: false,
     };
     const CHECK: Opts = Opts {
         check: true,
         dry_run: false,
+        no_restart: false,
     };
 
     fn refusal(r: Result<Verdict>) -> String {
@@ -843,6 +921,7 @@ mod tests {
         let opts = Opts {
             check: false,
             dry_run: true,
+            no_restart: false,
         };
         let (verdict, out, _) = f.go(opts, &run);
         assert_eq!(verdict.unwrap(), Verdict::Planned);

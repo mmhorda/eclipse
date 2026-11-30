@@ -181,6 +181,63 @@ pub fn install(style: &Style, profile: Option<&str>, config: Option<&Path>) -> R
     Ok(())
 }
 
+/// Where the unit file is, when it is installed. Callers that have to decide *before* printing a
+/// plan (an upgrade that would restart it, a status that explains which command is missing) ask
+/// this rather than re-deriving the path from the environment.
+pub fn installed_unit() -> Option<PathBuf> {
+    let dir = units_dir().ok()?;
+    let path = dir.join(SERVICE_NAME);
+    path.exists().then_some(path)
+}
+
+/// `eclipse gateway restart`: restart the unit, and touch nothing about whether it is enabled.
+///
+/// Not stop-then-start. `stop` is `disable --now`, so composing restart out of those two verbs
+/// would disable the gateway on the way past and leave the next boot without one.
+pub fn restart(style: &Style) -> Result<()> {
+    let service_path = units_dir()?.join(SERVICE_NAME);
+    if !service_path.exists() {
+        bail!(
+            "no unit at {} — `eclipse gateway install` writes one and enables it",
+            service_path.display()
+        );
+    }
+    // `systemctl restart` on a stopped unit starts it. That is not what "restart" means when
+    // someone stopped the gateway on purpose, so the verb says which of the two it did.
+    let was_active = is_active();
+    let took_it = std::process::Command::new("systemctl")
+        .args(["--user", "restart", SERVICE_NAME])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !took_it {
+        bail!(
+            "systemctl could not restart {SERVICE_NAME}; it may still be running the old binary — \
+             `journalctl --user -u {SERVICE_NAME} --no-pager -n 30` says why"
+        );
+    }
+    match wait_active(Duration::from_secs(10)) {
+        Some(ms) => {
+            let verb = if was_active { "restarted" } else { "started" };
+            println!(
+                "{} {} (active after {ms} ms)",
+                style.green(verb),
+                SERVICE_NAME
+            );
+            Ok(())
+        }
+        None => bail!(
+            "{SERVICE_NAME} was restarted but is not active after 10s — \
+             `journalctl --user -u {SERVICE_NAME} --no-pager -n 30` says why"
+        ),
+    }
+}
+
+/// `systemctl --user is-active` answering `active`, for callers that already have a [`Runner`].
+pub(crate) fn is_active_text(stdout: &str) -> bool {
+    stdout.trim() == "active"
+}
+
 /// `eclipse gateway stop`: stop the service and disable it. A deliberate stop stays stopped.
 pub fn stop(style: &Style) -> Result<()> {
     let took_it = std::process::Command::new("systemctl")

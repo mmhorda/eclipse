@@ -597,3 +597,105 @@ fn config_show_prints_the_update_section_and_config_init_writes_it() {
     let written = std::fs::read_to_string(home.path().join(".eclipse/config.toml")).unwrap();
     assert!(written.contains("[update]"), "{written}");
 }
+
+/// `eclipse upgrade` must not leave the gateway holding the old build. It has one command to run
+/// afterwards, and printing a reminder instead is what the issue was about.
+///
+/// The unit file lives under the test's own HOME, so nothing here can reach a real systemd; the
+/// `systemctl` the binary runs is a fake on PATH that records its argv and answers honestly.
+fn home_with_gateway(i: &Install) -> (tempfile::TempDir, String) {
+    let unit = i.home.join(".config/systemd/user/eclipse-gateway.service");
+    std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+    std::fs::write(&unit, "[Unit]\nDescription=test\n").unwrap();
+
+    let bin = tempfile::tempdir().unwrap();
+    let log = bin.path().join("calls.txt");
+    // Active once the restart has landed: a restart that never reached systemd would leave
+    // is-active answering `active` (so the restart is attempted) and the log without it.
+    std::fs::write(
+        bin.path().join("systemctl"),
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log}\n\
+             case \"$*\" in\n  *is-active*) echo active; exit 0;;\nesac\nexit 0\n",
+            log = log.display()
+        ),
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+        bin.path().join("systemctl"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    let path = format!(
+        "{}:{}",
+        bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    (bin, path)
+}
+
+#[test]
+fn an_upgrade_restarts_the_gateway_that_is_running_the_old_build() {
+    let i = Install::new();
+    i.publish("second");
+    let (_bin, path) = home_with_gateway(&i);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .args(["upgrade"])
+        .current_dir(&i.home)
+        .env_clear()
+        .env("HOME", &i.home)
+        .env("PATH", &path)
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let shown = text(&out.stdout);
+    assert!(shown.contains("gateway restarted"), "{shown}");
+    let calls = std::fs::read_to_string(_bin.path().join("calls.txt")).unwrap_or_default();
+    assert!(
+        calls.contains("--user restart eclipse-gateway.service"),
+        "the upgrade restarts it rather than telling the reader to: {calls}"
+    );
+    assert!(
+        !calls.contains("enable"),
+        "and does not change enablement: {calls}"
+    );
+}
+
+#[test]
+fn a_no_restart_upgrade_says_what_it_left_running() {
+    let i = Install::new();
+    i.publish("second");
+    let (_bin, path) = home_with_gateway(&i);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .args(["upgrade", "--no-restart"])
+        .current_dir(&i.home)
+        .env_clear()
+        .env("HOME", &i.home)
+        .env("PATH", &path)
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let shown = text(&out.stdout);
+    assert!(shown.contains("--no-restart"), "{shown}");
+    assert!(shown.contains("eclipse gateway restart"), "{shown}");
+    let calls = std::fs::read_to_string(_bin.path().join("calls.txt")).unwrap_or_default();
+    assert!(!calls.contains("restart"), "nothing restarted: {calls}");
+}
+
+#[test]
+fn a_machine_with_no_gateway_unit_is_not_told_about_one() {
+    // The common case: the CLI alone. No unit, so nothing to restart and nothing to say.
+    let i = Install::new();
+    i.publish("second");
+    let out = i.upgrade(&[]);
+    assert!(out.status.success(), "{out:?}");
+    let shown = text(&out.stdout);
+    assert!(!shown.contains("gateway"), "{shown}");
+}
