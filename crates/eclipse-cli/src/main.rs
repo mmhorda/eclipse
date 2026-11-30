@@ -751,6 +751,13 @@ fn json_kind(v: &serde_json::Value) -> &'static str {
 
 /// `schema` shapes the request (`response_format`) and `check` judges the reply; both come from
 /// `--schema` or `[agent] output_schema`, and both are `None` for an ordinary run.
+/// One prompt, printed as it arrives.
+///
+/// `title` says whether this process will still be here when the naming call could return. It is
+/// on for the interactive loop, which is read by someone looking at a list afterwards, and off for
+/// `eclipse run`, whose process usually exits before the call does: a request whose answer nobody
+/// waits for is a request paid for nothing, and the session is named by its opening message either
+/// way.
 async fn run_prompt(
     agent: &Agent,
     cfg: &Config,
@@ -758,6 +765,7 @@ async fn run_prompt(
     prompt: &str,
     gate: Gate,
     shape: Option<Shape>,
+    title: bool,
 ) -> Result<PromptOutcome> {
     let err_style = Style::for_stderr().with_color_pref(cfg.cli.color);
     let out_style = Style::for_stdout().with_color_pref(cfg.cli.color);
@@ -802,6 +810,7 @@ async fn run_prompt(
     };
     let opts = RunOptions {
         output_schema: shape.as_ref().map(|s| s.schema.clone()),
+        title,
         ..Default::default()
     };
     let check: Option<&Validator> = shape.as_ref().map(|s| &*s.check);
@@ -1019,7 +1028,7 @@ async fn repl(
         } else {
             Gate::Terminal(session_allows.clone())
         };
-        match run_prompt(&agent, cfg, Some(&id), line, gate, None).await {
+        match run_prompt(&agent, cfg, Some(&id), line, gate, None, true).await {
             Ok(PromptOutcome::Replied {
                 session: id,
                 samples,
@@ -3157,7 +3166,7 @@ async fn real_main() -> Result<()> {
                 Gate::Terminal(SessionAllows::new())
             };
             let prompt_result =
-                run_prompt(&agent, &cfg, session.as_deref(), &text, gate, shape).await;
+                run_prompt(&agent, &cfg, session.as_deref(), &text, gate, shape, false).await;
             // `run_prompt` speaks `anyhow` (its own errors and the core's both), so the one core
             // error with a status of its own is dug back out here.
             let prompt_result = match prompt_result {

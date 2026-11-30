@@ -113,8 +113,10 @@ async fn run(hooks_toml: &str, through_delegate: bool) -> Run {
     std::fs::write(
         home.join(".eclipse/config.toml"),
         format!(
+            // Naming is off: these tests count requests, and the one naming call a fresh session
+            // is allowed would be a third request nothing here is about.
             "[provider]\nbase_url = \"{base}\"\nmodel = \"m\"\nstream = false\nmax_retries = 0\n\
-             [tools]\nworkspace_root = \"{}\"\n{hooks_toml}",
+             [tools]\nworkspace_root = \"{}\"\n[sessions]\nautotitle = false\n{hooks_toml}",
             ws.display()
         ),
     )

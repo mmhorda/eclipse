@@ -313,6 +313,9 @@ async fn run_one(cfg: &Config, job: &Job) -> Result<(String, Option<String>)> {
             &eclipse_core::cancel::Cancel::new(),
             &eclipse_core::runtime::RunOptions {
                 output_schema: shape.as_ref().map(|s| s.schema.clone()),
+                // A scheduled job runs in a process that is gone before a naming call could
+                // return, and its session carries the name its opening message gave it.
+                title: false,
                 ..Default::default()
             },
             shape.as_ref().map(|s| &*s.check),

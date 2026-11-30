@@ -1553,6 +1553,9 @@ async fn chat(
         // promise nobody checks. `[agent] output_schema` and `run --schema` are the typed door,
         // and both judge what they ask for.
         output_schema: None,
+        // The dashboard process outlives the turn, and the name it writes shows up in the sidebar
+        // a few seconds later: this is exactly the surface the naming call is for.
+        title: true,
     };
     tokio::spawn(async move {
         let _permit = permit;
@@ -4104,6 +4107,31 @@ mod tests {
         panic!(
             "the window still reads {} after a pick",
             agent.context_window()
+        );
+    }
+
+    /// The pane says which session is being read. The sidebar scrolls away from the row that was
+    /// clicked, so "which session am I in" cannot be answered by looking at the list — and the name
+    /// there is the same `title` the store keeps, so a rename or a name that lands after the first
+    /// turn shows up without another route.
+    #[test]
+    fn the_pane_names_the_session_that_is_open() {
+        assert!(
+            INDEX_HTML.contains("id=\"openname\"") && INDEX_HTML.contains("id=\"openid\""),
+            "a name and its id, above the transcript"
+        );
+        let script = INDEX_HTML.split("<script>").nth(1).unwrap_or_default();
+        assert!(
+            script.contains("row.querySelector('.name')"),
+            "the name is read off the row the list already drew, not fetched again"
+        );
+        assert!(
+            script.contains("showOpen()"),
+            "and it follows every rebuild of the list"
+        );
+        assert!(
+            INDEX_HTML.contains("#open[hidden] { display:none; }"),
+            "an empty bar takes no height"
         );
     }
 

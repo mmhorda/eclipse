@@ -129,7 +129,10 @@ impl Fixture {
         std::fs::create_dir_all(home.join(".eclipse")).unwrap();
         std::fs::write(
             home.join(".eclipse/config.toml"),
-            format!("{toml}\n[tools]\nworkspace_root = \".\"\n"),
+            // Naming is off because these tests count the requests a route actually received: the
+            // one naming call a fresh session is allowed would be a request no route test asked
+            // for, and it would land on whichever route the chain puts first.
+            format!("{toml}\n[tools]\nworkspace_root = \".\"\n[sessions]\nautotitle = false\n"),
         )
         .unwrap();
         let mut env = vec![("HOME".to_string(), home.display().to_string())];
