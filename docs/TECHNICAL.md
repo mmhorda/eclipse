@@ -947,6 +947,24 @@ The scale is set so the rim's outer edge lands on the edge of the cell grid: the
 the master's box is not drawn, so scaling to it would leave the mark in the middle of the space it
 was given.
 
+## What goes back in the request
+
+A message carries `reasoning_content`, and the provider profile decides whether any of it returns
+to the backend (`send_reasoning`). The `openai` built-in sets it, because a backend with interleaved
+thinking needs its own plan back to continue a turn. That is a claim about *the turn*, not about the
+session: `request_body_with` sends reasoning only from the newest user message onward, and drops it
+from every message before that. Past thinking is text the model already acted on; re-sending it
+charges every later request for a decision that has been made, and a session left open for an
+afternoon pays for every thought it ever had. Measured on a real single-turn session, thinking was
+35% of the window — the same order as the work itself.
+
+`write_file` guards the other half of the same bill. A rewrite carries the whole file as a tool-call
+argument, and that argument stays in the conversation afterwards: a 44 KB file rewritten once is
+about 12k tokens of context for the rest of the session. Above `[tools] rewrite_guard_bytes`
+(32 KB, `0` off) clobbering an existing file needs `force: true`, and the refusal names `patch` and
+the size it would have cost. Nothing is written when it refuses, so the model loses one round trip
+and keeps its context.
+
 ## The turn budget
 
 `[agent] max_iterations` is `usize::MAX` by default, which is to say no cap. It is not an `Option`

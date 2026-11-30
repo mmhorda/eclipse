@@ -6,6 +6,25 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.5.5] — 2026-11-30
+
+### The window holds the work, not the thinking
+
+Two things were being paid for that could not do any more work.
+
+Reasoning was echoed back for the whole session, not just the turn that produced it: the `openai`
+profile asks for `reasoning_content` because a backend with interleaved thinking needs its plan
+back, and that was read as an instruction to keep every earlier thought in every later request. It
+now stops at the newest user message. On a real session measured here, thinking was 35% of the
+window, and in a multi-turn session all of the finished turns' share of it was waste.
+
+`write_file` would clobber a large existing file without a word. A rewrite carries the whole file as
+a tool-call argument and that argument stays in the conversation: rewriting a 44 KB file to change
+two lines costs about 12k tokens of context for the rest of the session, and the same file was
+rewritten twice in the session that prompted this. Past `[tools] rewrite_guard_bytes` (32 KB; `0`
+turns it off) an overwrite needs `force: true`, and the refusal names `patch` and the size it would
+have cost. Creating a file is never guarded, and neither is a rewrite below the threshold.
+
 ## [0.5.4] — 2026-11-30
 
 ### A turn is not capped at ten tool calls
