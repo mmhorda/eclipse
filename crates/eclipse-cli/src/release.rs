@@ -34,7 +34,7 @@ const MAX_SUMS_BYTES: u64 = 64 * 1024;
 /// One asset over a slow link, not a notice.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
-const BINARIES: [&str; 2] = ["eclipse", "eclipse-web"];
+const BINARIES: [&str; 3] = ["eclipse", "eclipse-web", "eclipse-gateway"];
 
 /// Run `eclipse upgrade` for an install that came from a release tarball.
 pub fn run(
@@ -106,7 +106,7 @@ pub fn run(
         )?;
         writeln!(
             term.out,
-            "  tar -xzf {} (must hold eclipse and eclipse-web)",
+            "  tar -xzf {} (must hold eclipse, eclipse-web and eclipse-gateway)",
             latest.tarball_name
         )?;
         writeln!(
@@ -371,7 +371,10 @@ fn unpack(runner: &dyn Runner, tarball: &Path, into: &Path) -> Result<PathBuf> {
 /// platform, or a truncated one, is caught here rather than after the swap.
 fn the_binary_says_its_version(runner: &dyn Runner, latest: &Release, dir: &Path) -> Result<()> {
     let binary = dir.join("eclipse");
-    if !binary.is_file() || !dir.join("eclipse-web").is_file() {
+    if !binary.is_file()
+        || !dir.join("eclipse-web").is_file()
+        || !dir.join("eclipse-gateway").is_file()
+    {
         bail!(
             "the tarball for {} does not hold eclipse and eclipse-web at its top level. Nothing \
              was replaced",
@@ -515,6 +518,7 @@ mod tests {
         for (file, body) in [
             ("eclipse", format!("#!/bin/sh\necho \"eclipse {says}\"\n")),
             ("eclipse-web", "#!/bin/sh\nexit 0\n".to_string()),
+            ("eclipse-gateway", "#!/bin/sh\nexit 0\n".to_string()),
         ] {
             let path = inside.join(file);
             std::fs::write(&path, body).unwrap();

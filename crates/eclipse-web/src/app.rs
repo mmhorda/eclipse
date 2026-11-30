@@ -23,8 +23,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, Semaphore};
 
-mod v1;
-
 const INDEX_HTML: &str = include_str!("index.html");
 const LOGIN_HTML: &str = include_str!("login.html");
 
@@ -333,6 +331,12 @@ impl AppState {
         }
     }
 
+    /// The shared credential the API checks as `Authorization: Bearer`. A getter rather than a
+    /// public field: the token is a credential, and the only readers should be auth checks.
+    pub fn token(&self) -> &str {
+        &self.auth_token
+    }
+
     /// Where cron state lives, for the health check.
     pub fn with_cron_root(mut self, root: std::path::PathBuf) -> Self {
         self.cron_root = Some(root);
@@ -401,7 +405,9 @@ impl AppState {
 
 pub type Shared = Arc<AppState>;
 
-pub fn router(state: Shared) -> Router {
+/// The dashboard's routes, without the state applied: the gateway merges its own routes on
+/// before calling `.with_state`, so the origin guard is the only layer either side adds.
+pub fn routes(state: Shared) -> Router<Shared> {
     Router::new()
         .route("/", get(index))
         .route("/login", get(login_page).post(login))
@@ -419,13 +425,16 @@ pub fn router(state: Shared) -> Router {
         .route("/api/chat", post(chat))
         .route("/api/approvals/:id", post(decide_approval))
         .route("/api/runs/:id/cancel", post(cancel_run))
-        .route("/v1/chat/completions", post(v1::chat_completions))
         .layer(middleware::from_fn_with_state(state.clone(), require_login))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             guard_local_origin,
         ))
-        .with_state(state)
+}
+
+/// The dashboard on its own: every route above with its state.
+pub fn router(state: Shared) -> Router {
+    routes(state.clone()).with_state(state)
 }
 
 /// The same lookup over a bare `Cookie:` header value, for callers that hold the string rather
@@ -477,13 +486,6 @@ fn login_html(error: &str, hint: &str) -> Html<String> {
 /// Without one, `/` answers 401 with the login form and everything else 401 with JSON.
 async fn require_login(State(st): State<Shared>, req: Request, next: Next) -> Response {
     let path = req.uri().path();
-    if path.starts_with("/v1/") {
-        // The API is bearer-only; a browser cookie must not ride an API call.
-        if v1::bearer_ok(req.headers(), &st.auth_token) {
-            return next.run(req).await;
-        }
-        return error(StatusCode::UNAUTHORIZED, "missing or invalid bearer token").into_response();
-    }
     if matches!(path, "/healthz" | "/login" | "/logout") || is_logged_in(&st, req.headers()) {
         return next.run(req).await;
     }
@@ -699,7 +701,7 @@ fn arrival_refusal(
 /// must name a loopback host, and a request that changes something must either come from this
 /// origin or carry the session's CSRF token (`arrival_refusal` explains the three ways through).
 /// All responses also get headers that stop framing, sniffing and external loads.
-async fn guard_local_origin(State(st): State<Shared>, req: Request, next: Next) -> Response {
+pub async fn guard_local_origin(State(st): State<Shared>, req: Request, next: Next) -> Response {
     // Copied out before the request is handed on: the decision is made from these values and
     // nothing borrows `req` across the await.
     let method = req.method().clone();
@@ -2154,92 +2156,6 @@ mod tests {
             .await
             .unwrap();
         String::from_utf8(bytes.to_vec()).unwrap()
-    }
-
-    fn v1_req(body: serde_json::Value, bearer: Option<&str>) -> HttpRequest<Body> {
-        let mut b = HttpRequest::post("/v1/chat/completions")
-            .header("host", "127.0.0.1:8787")
-            .header("content-type", "application/json");
-        if let Some(token) = bearer {
-            b = b.header("authorization", format!("Bearer {token}"));
-        }
-        b.body(Body::from(body.to_string())).unwrap()
-    }
-
-    #[tokio::test]
-    async fn a_v1_call_with_the_bearer_token_gets_a_completion() {
-        let dir = tempfile::tempdir().unwrap();
-        let st = state(dir.path(), true);
-        let resp = router(st)
-            .oneshot(v1_req(
-                json!({"messages": [{"role": "user", "content": "hello"}]}),
-                Some(TOKEN),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
-        let v: serde_json::Value = serde_json::from_str(&text(resp).await).unwrap();
-        assert_eq!(v["object"], "chat.completion");
-        assert_eq!(v["choices"][0]["message"]["role"], "assistant");
-        assert_eq!(v["choices"][0]["message"]["content"], "canned reply");
-    }
-
-    #[tokio::test]
-    async fn a_v1_call_with_only_a_browser_cookie_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let st = state(dir.path(), true);
-        let mut req = v1_req(
-            json!({"messages": [{"role": "user", "content": "hello"}]}),
-            None,
-        );
-        req.headers_mut().insert(
-            "cookie",
-            format!("{SESSION_COOKIE}={LOGIN_ID}").parse().unwrap(),
-        );
-        let resp = router(st).oneshot(req).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    }
-
-    #[tokio::test]
-    async fn a_v1_call_without_auth_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let st = state(dir.path(), true);
-        let resp = router(st)
-            .oneshot(v1_req(
-                json!({"messages": [{"role": "user", "content": "hello"}]}),
-                None,
-            ))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
-    }
-
-    #[tokio::test]
-    async fn a_v1_call_asking_for_a_stream_is_refused_honestly() {
-        let dir = tempfile::tempdir().unwrap();
-        let st = state(dir.path(), true);
-        let resp = router(st)
-            .oneshot(v1_req(
-                json!({"messages": [{"role": "user", "content": "hello"}], "stream": true}),
-                Some(TOKEN),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
-    }
-
-    #[tokio::test]
-    async fn a_v1_call_with_no_text_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let st = state(dir.path(), true);
-        let resp = router(st)
-            .oneshot(v1_req(
-                json!({"messages": [{"role": "user", "content": ""}]}),
-                Some(TOKEN),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
     fn anon(method: &str, uri: &str) -> axum::http::request::Builder {

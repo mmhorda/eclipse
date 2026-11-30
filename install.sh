@@ -8,7 +8,7 @@
 #
 # One directory, everything in it:
 #
-#   ~/.eclipse/bin/       eclipse, eclipse-web   (symlinked from ~/.local/bin)
+#   ~/.eclipse/bin/       eclipse, eclipse-web, eclipse-gateway   (symlinked from ~/.local/bin)
 #   ~/.eclipse/config.toml, .env
 #   ~/.eclipse/memory/    AGENT.md, USER.md, MEMORY.md
 #   ~/.eclipse/{skills,plugins,profiles,workspace}/
@@ -30,6 +30,7 @@ set -euo pipefail
 
 NAME="eclipse"
 WEB="eclipse-web"
+GATEWAY="eclipse-gateway"
 PREFIX="${ECLIPSE_PREFIX:-${ECLIPSE_HOME:-$HOME/.eclipse}}"
 ACTION="install"
 PURGE=0
@@ -120,7 +121,7 @@ cd "$here"
 # next tag instead of trying to rebuild a tree that has no Cargo.toml in it.
 CHANNEL="source"
 RELEASE_VERSION=""
-if [ -x "$here/$NAME" ] && [ -x "$here/$WEB" ] && [ ! -f "$here/Cargo.toml" ]; then
+if [ -x "$here/$NAME" ] && [ -x "$here/$WEB" ] && [ -x "$here/$GATEWAY" ] && [ ! -f "$here/Cargo.toml" ]; then
     CHANNEL="release"
     SKIP_BUILD=1
     [ -f "$here/VERSION" ] || die "this is a release tarball but it carries no VERSION file — download it again"
@@ -198,8 +199,9 @@ write_marker() {
 installed_paths() {
     # `.old` is the previous binary a release upgrade kept for a rollback: removing the install
     # means removing it, or a stale executable stays behind with nothing pointing at it.
-    printf '%s\n%s\n%s\n%s\n' \
-        "$BIN_DIR/$NAME" "$BIN_DIR/$WEB" "$BIN_DIR/$NAME.old" "$BIN_DIR/$WEB.old"
+    printf '%s\n%s\n%s\n%s\n%s\n%s\n' \
+        "$BIN_DIR/$NAME" "$BIN_DIR/$WEB" "$BIN_DIR/$GATEWAY" \
+        "$BIN_DIR/$NAME.old" "$BIN_DIR/$WEB.old" "$BIN_DIR/$GATEWAY.old"
 }
 
 # What is on PATH: a symlink in ~/.local/bin pointing into the root. One directory to keep, and
@@ -246,7 +248,7 @@ do_uninstall() {
     [ "$removed" -gt 0 ] || say "  nothing to remove"
 
     # The symlinks are ours to take back: a dangling link on PATH is the worst of both worlds.
-    for p in "$LINK_DIR/$NAME" "$LINK_DIR/$WEB"; do
+    for p in "$LINK_DIR/$NAME" "$LINK_DIR/$WEB" "$LINK_DIR/$GATEWAY"; do
         [ -L "$p" ] || continue
         local target
         target="$(readlink -- "$p")"
@@ -333,7 +335,7 @@ do_install() {
     if [ "$CHANNEL" = "release" ]; then
         say "  a release tarball: installing the binaries it ships, not building anything"
     elif [ "$DRY_RUN" = 1 ]; then
-        say "  would run: cargo build ${build_flags[*]-} --locked -p eclipse-cli -p eclipse-web"
+        say "  would run: cargo build ${build_flags[*]-} --locked -p eclipse-cli -p eclipse-web -p eclipse-gateway"
     elif [ "$SKIP_BUILD" = 0 ]; then
         command -v cargo >/dev/null 2>&1 || die "cargo not found: install Rust from https://rustup.rs (or re-run with --no-build to install a build you already have)"
         # A rustup with no default toolchain answers every command with an error that does not
@@ -342,7 +344,7 @@ do_install() {
             die "cargo is installed but has no toolchain to run — run: rustup default stable"
         fi
         step "building (cargo build $PROFILE)"
-        cargo build ${build_flags[@]+"${build_flags[@]}"} --locked -p eclipse-cli -p eclipse-web
+        cargo build ${build_flags[@]+"${build_flags[@]}"} --locked -p eclipse-cli -p eclipse-web -p eclipse-gateway
     else
         say "  --no-build: using whatever is already in target/$PROFILE"
     fi
@@ -355,15 +357,18 @@ do_install() {
     [ "$DRY_RUN" = 1 ] || {
         [ -x "$src/$NAME" ] || die "build produced no $src/$NAME"
         [ -x "$src/$WEB" ] || die "build produced no $src/$WEB"
+        [ -x "$src/$GATEWAY" ] || die "build produced no $src/$GATEWAY"
     }
 
     step "installing binaries into $BIN_DIR"
     run mkdir -p "$BIN_DIR"
     run install -m 0755 "$src/$NAME" "$BIN_DIR/$NAME"
     run install -m 0755 "$src/$WEB" "$BIN_DIR/$WEB"
+    run install -m 0755 "$src/$GATEWAY" "$BIN_DIR/$GATEWAY"
     step "linking into $LINK_DIR"
     link_binary "$NAME" "$BIN_DIR/$NAME" "$LINK_DIR/$NAME"
     link_binary "$WEB" "$BIN_DIR/$WEB" "$LINK_DIR/$WEB"
+    link_binary "$GATEWAY" "$BIN_DIR/$GATEWAY" "$LINK_DIR/$GATEWAY"
 
     step "config"
     if [ "$UPGRADE" = 1 ]; then

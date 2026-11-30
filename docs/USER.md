@@ -1410,9 +1410,10 @@ $USER` (that one needs root). `install.sh --with-timer` does the same thing duri
 
 ## The gateway (`eclipse gateway`)
 
-The gateway is the dashboard with the OpenAI-compatible API and the health readout inside
-one process — one pid serving both surfaces. It runs the same binary the dashboard runs
-(`eclipse-web`); the `gateway` subcommand is the unit writer and the foreground spelling.
+The gateway is its own binary, `eclipse-gateway`: the dashboard's routes (from `eclipse-web`,
+as a library) plus the OpenAI-compatible API, the health background probe and the scheduled
+upgrade check, served from one pid. `eclipse gateway` is the unit writer and the foreground
+spelling; it execs `eclipse-gateway` from the same directory as `eclipse`.
 
 ```sh
 eclipse gateway install     # write ~/.config/systemd/user/eclipse-gateway.service, enable it
@@ -1511,7 +1512,7 @@ One directory. `$ECLIPSE_HOME`, or `~/.eclipse`:
 
 ```
 ~/.eclipse/
-├── bin/              eclipse, eclipse-web      (symlinked from ~/.local/bin)
+├── bin/              eclipse, eclipse-web, eclipse-gateway   (symlinked from ~/.local/bin)
 ├── config.toml       the settings              (see [Configuration](#configuration))
 ├── .env              secrets, mode 0600
 ├── memory/           AGENT.md, USER.md, MEMORY.md

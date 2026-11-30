@@ -10,12 +10,12 @@
 //! origin guard applies to `/v1/*` exactly as to everything else. `stream: true` is refused
 //! with an honest 400: a partial stream wearing an OpenAI shape is worse than a flat one.
 
-use crate::app::Shared;
 use axum::extract::State;
 use axum::http::HeaderMap;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use eclipse_core::tools::DenyAll;
+use eclipse_web::app::Shared;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -105,7 +105,7 @@ pub async fn chat_completions(
     headers: HeaderMap,
     Json(body): Json<ChatCompletionsRequest>,
 ) -> Response {
-    if !bearer_ok(&headers, &st.auth_token) {
+    if !bearer_ok(&headers, st.token()) {
         return (
             axum::http::StatusCode::UNAUTHORIZED,
             Json(json!({"error": {"message": "missing or invalid bearer token", "type": "auth_error"}})),

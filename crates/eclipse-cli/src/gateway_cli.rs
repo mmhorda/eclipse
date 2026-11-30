@@ -29,7 +29,7 @@ fn units_dir() -> Result<PathBuf> {
 /// The unit text. `Restart=always` is the point: a crash must not strand the dashboard.
 /// `SuccessExitStatus` is not used — a deliberate stop is `systemctl stop`, which is not a
 /// restart trigger.
-fn unit_text(web_bin: &Path, docs: &Path) -> String {
+fn unit_text(gateway_bin: &Path, docs: &Path) -> String {
     format!(
         "[Unit]\n\
          Description=Eclipse gateway — dashboard and API on one pid\n\
@@ -44,32 +44,29 @@ fn unit_text(web_bin: &Path, docs: &Path) -> String {
          [Install]\n\
          WantedBy=default.target\n",
         docs.display(),
-        web_bin.display()
+        gateway_bin.display()
     )
 }
 
-/// The `eclipse-web` binary the unit invokes: the sibling of the `eclipse` this process is.
+/// The `eclipse-gateway` binary the unit invokes: the sibling of the `eclipse` this process is.
 /// Same install, same directory, same version — never a guess.
 pub fn web_bin() -> Result<PathBuf> {
     let exe = std::env::current_exe()
         .map_err(|e| anyhow::anyhow!("cannot find this program to point the unit at: {e}"))?;
-    let sibling = exe.with_file_name("eclipse-web");
+    let sibling = exe.with_file_name("eclipse-gateway");
     if sibling.is_file() {
         return Ok(sibling);
     }
     bail!(
-        "no eclipse-web next to {}; the gateway needs the sibling binary that serves the dashboard",
+        "no eclipse-gateway next to {}; re-run install.sh so the install has the gateway binary",
         exe.display()
     )
 }
 
-/// `eclipse gateway run`'s target: the sibling `eclipse-web` binary.
-///
-/// `eclipse gateway run` execs it; never fall back to a guess.
 /// `eclipse gateway install`: write the unit and enable it.
 pub fn install(style: &Style) -> Result<()> {
     let _ = std::env::current_exe();
-    let web = web_bin()?;
+    let gateway = web_bin()?;
     let dir = units_dir()?;
     std::fs::create_dir_all(&dir)?;
     let home = std::env::var("HOME").unwrap_or_else(|_| "".into());
@@ -78,7 +75,7 @@ pub fn install(style: &Style) -> Result<()> {
         .join("docs")
         .join("USER.md");
     let service_path = dir.join(SERVICE_NAME);
-    std::fs::write(&service_path, unit_text(&web, &docs))?;
+    std::fs::write(&service_path, unit_text(&gateway, &docs))?;
     println!("{} {}", style.green("wrote"), service_path.display());
 
     let ran = std::process::Command::new("systemctl")
@@ -104,7 +101,7 @@ pub fn install(style: &Style) -> Result<()> {
             "{}",
             style.dim(&format!(
                 "  the unit runs `{}` — re-install after an upgrade with `eclipse gateway install`",
-                web.display()
+                gateway.display()
             ))
         );
         println!(
@@ -181,11 +178,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_unit_points_at_the_web_binary_and_restarts() {
-        let path = Path::new("/usr/local/bin/eclipse-web");
+    fn the_unit_points_at_the_gateway_binary_and_restarts() {
+        let path = Path::new("/usr/local/bin/eclipse-gateway");
         let docs = Path::new("/home/x/.eclipse/docs/USER.md");
         let text = unit_text(path, docs);
-        assert!(text.contains("ExecStart=/usr/local/bin/eclipse-web"));
+        assert!(text.contains("ExecStart=/usr/local/bin/eclipse-gateway"));
         assert!(text.contains("Restart=always"));
         assert!(text.contains("WantedBy=default.target"));
     }

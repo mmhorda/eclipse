@@ -1,0 +1,220 @@
+//! `eclipse-gateway`: the dashboard, the OpenAI-compatible API and the scheduled upgrade
+//! check, served from **one pid**.
+//!
+//! The dashboard's routes come from `eclipse_web` so the two binaries cannot drift; this
+//! crate owns the API, the health extension's background probe and the schedule. The unit a
+//! user installs (`eclipse gateway install`) runs this binary.
+
+mod api;
+mod schedule;
+
+use axum::middleware;
+use axum::routing::post;
+use axum::Router;
+use clap::Parser;
+use eclipse_web::app::{self, Shared};
+use eclipse_web::startup::{self, Options};
+use std::path::PathBuf;
+
+#[derive(Parser)]
+#[command(
+    name = "eclipse-gateway",
+    version,
+    about = "Dashboard, API and scheduled checks on one pid"
+)]
+struct Args {
+    /// Path to config file (default: $XDG_CONFIG_HOME/eclipse/config.toml)
+    #[arg(long, env = "ECLIPSE_CONFIG")]
+    config: Option<PathBuf>,
+    /// Override web.host (must be a loopback address)
+    #[arg(long)]
+    host: Option<String>,
+    /// Override web.port
+    #[arg(long)]
+    port: Option<u16>,
+    /// Use a profile: its config overlay, its own sessions, its own plugins
+    #[arg(long, env = "ECLIPSE_PROFILE")]
+    profile: Option<String>,
+}
+
+/// The dashboard's routes plus the API's, all behind the same loopback origin guard. The
+/// dashboard's own layers already cover its routes; the API is merged in with its own copy of
+/// the guard, because a layer applied before a merge does not reach what is merged after it.
+fn gateway_router(state: Shared) -> Router {
+    let api = Router::new()
+        .route("/v1/chat/completions", post(api::chat_completions))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            app::guard_local_origin,
+        ));
+    app::routes(state.clone()).merge(api).with_state(state)
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let args = Args::parse();
+    let opts = Options {
+        config: args.config,
+        host: args.host,
+        port: args.port,
+        profile: args.profile,
+    };
+    let prepared = startup::prepare(&opts).await?;
+    let state = prepared.state.clone();
+    let addr = prepared.addr;
+    schedule::spawn_model_probe(state.clone(), prepared.cfg.clone());
+    schedule::spawn_upgrade_check(&prepared.cfg);
+    startup::serve(
+        prepared,
+        gateway_router(state),
+        &format!("eclipse gateway on http://{addr} — dashboard, /v1/chat/completions, health"),
+    )
+    .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use eclipse_core::error::Result as CoreResult;
+    use eclipse_core::message::Message;
+    use eclipse_core::provider::ChatProvider;
+    use eclipse_core::runtime::Agent;
+    use eclipse_core::session::SessionStore;
+    use eclipse_core::tools::{ToolRegistry, ToolSpec};
+    use eclipse_web::app::AppState;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+
+    struct Canned;
+
+    #[async_trait]
+    impl ChatProvider for Canned {
+        async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> CoreResult<Message> {
+            Ok(Message::assistant("canned reply"))
+        }
+    }
+
+    fn state(dir: &std::path::Path) -> Shared {
+        let store = SessionStore::new(dir.join("sessions"));
+        let agent = Arc::new(Agent::new(
+            Arc::new(Canned),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            "sys".into(),
+            3,
+        ));
+        Arc::new(AppState::new(
+            Some(agent),
+            store,
+            "test-<model>".into(),
+            None,
+            TOKEN.into(),
+            std::time::Duration::from_secs(3600),
+        ))
+    }
+
+    fn req(body: serde_json::Value, bearer: Option<&str>) -> Request<Body> {
+        let mut b = Request::post("/v1/chat/completions")
+            .header("host", "127.0.0.1:8787")
+            .header("content-type", "application/json");
+        if let Some(t) = bearer {
+            b = b.header("authorization", format!("Bearer {t}"));
+        }
+        b.body(Body::from(body.to_string())).unwrap()
+    }
+
+    async fn body_text(r: axum::response::Response) -> String {
+        let bytes = axum::body::to_bytes(r.into_body(), 64 * 1024)
+            .await
+            .unwrap_or_default();
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[tokio::test]
+    async fn a_v1_call_with_the_bearer_token_gets_a_completion() {
+        let dir = tempfile::tempdir().unwrap();
+        let resp = gateway_router(state(dir.path()))
+            .oneshot(req(
+                serde_json::json!({"messages": [{"role": "user", "content": "hello"}]}),
+                Some(TOKEN),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert_eq!(v["object"], "chat.completion");
+        assert_eq!(v["choices"][0]["message"]["content"], "canned reply");
+    }
+
+    #[tokio::test]
+    async fn a_v1_call_without_a_bearer_token_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let resp = gateway_router(state(dir.path()))
+            .oneshot(req(
+                serde_json::json!({"messages": [{"role": "user", "content": "hello"}]}),
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_v1_call_with_a_browser_cookie_only_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = req(
+            serde_json::json!({"messages": [{"role": "user", "content": "hello"}]}),
+            None,
+        );
+        r.headers_mut()
+            .insert("cookie", "eclipse_session=whatever".parse().unwrap());
+        let resp = gateway_router(state(dir.path())).oneshot(r).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn a_v1_call_asking_for_a_stream_is_refused_honestly() {
+        let dir = tempfile::tempdir().unwrap();
+        let resp = gateway_router(state(dir.path()))
+            .oneshot(req(
+                serde_json::json!({"messages": [{"role": "user", "content": "hi"}], "stream": true}),
+                Some(TOKEN),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn a_v1_call_with_no_text_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let resp = gateway_router(state(dir.path()))
+            .oneshot(req(
+                serde_json::json!({"messages": [{"role": "user", "content": ""}]}),
+                Some(TOKEN),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn the_dashboard_is_still_served_from_the_same_router() {
+        let dir = tempfile::tempdir().unwrap();
+        let resp = gateway_router(state(dir.path()))
+            .oneshot(
+                Request::get("/healthz")
+                    .header("host", "127.0.0.1:8787")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+}
