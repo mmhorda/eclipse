@@ -173,24 +173,58 @@ pub async fn run(
                 (body, true)
             }
         };
-        let path = cron::write_run(root, &job.name, started, &body)?;
+        // The reply has already run and been paid for. A file this tick cannot write is a problem to
+        // report, not a reason to abandon the rest of the tick: the `?` here used to skip every other
+        // due job, and to lose this one's outcome, so `cron list` kept showing the run before it.
+        let mut problems: Vec<String> = Vec::new();
+        let path = match cron::write_run(root, &job.name, started, &body) {
+            Ok(path) => Some(path),
+            Err(e) => {
+                failures += 1;
+                problems.push(format!("the run log could not be written: {e}"));
+                None
+            }
+        };
         if let Some(deliver) = &job.deliver {
             let target = expand_path(deliver);
-            if let Some(dir) = target.parent() {
-                std::fs::create_dir_all(dir).ok();
+            let written = match target.parent() {
+                Some(dir) => std::fs::create_dir_all(dir)
+                    .map_err(|e| format!("creating {}: {e}", dir.display())),
+                None => Ok(()),
             }
-            if failed {
-                std::fs::write(
-                    &target,
+            .and_then(|()| {
+                let text = if failed {
                     format!(
                         "# {} failed at {}\n\n{}\n",
                         job.name,
                         iso_local(started),
                         body
-                    ),
-                )?;
-            } else {
-                std::fs::write(&target, &body)?;
+                    )
+                } else {
+                    body.clone()
+                };
+                std::fs::write(&target, text)
+                    .map_err(|e| format!("writing {}: {e}", target.display()))
+            });
+            if let Err(e) = written {
+                failures += 1;
+                problems.push(format!("the delivery to {deliver} failed: {e}"));
+            }
+        }
+        if !problems.is_empty() {
+            // Into the run log, where the next reader looks, and onto the terminal: the log is the
+            // record, the line is so an unattended tick's damage is visible in a journal.
+            if let Some(path) = &path {
+                let mut text = String::from("\n");
+                for problem in &problems {
+                    text.push_str(&format!("- {problem}\n"));
+                }
+                if let Ok(mut file) = std::fs::OpenOptions::new().append(true).open(path) {
+                    let _ = std::io::Write::write_all(&mut file, text.as_bytes());
+                }
+            }
+            for problem in &problems {
+                println!("{} {}", style.red("problem:"), problem);
             }
         }
         let entry = state.jobs.entry(job.name.clone()).or_default();
@@ -211,7 +245,8 @@ pub async fn run(
             "{} {} {}",
             mark,
             job.name,
-            style.dim(&path.display().to_string())
+            style
+                .dim(&path.map_or_else(|| "<no run log>".to_string(), |p| p.display().to_string()))
         );
     }
     Ok(if failures > 0 { 1 } else { 0 })
