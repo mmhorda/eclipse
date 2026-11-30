@@ -2645,7 +2645,7 @@ answer to "how do I copy from a shell": use the terminal.
 ### A new session is a new session
 
 Nothing from earlier sessions is put in front of the model automatically. A fresh session starts
-empty apart from what you have written down deliberately: `AGENTS.md`, `USER.md` and `MEMORY.md`,
+empty apart from what you have written down deliberately: `AGENT.md`, `USER.md` and `MEMORY.md`,
 plus the skill index. If an old session would help, the agent has to reach for it —
 `session_search(query="…")` is the tool, and it decides when the archive is worth a look.
 
