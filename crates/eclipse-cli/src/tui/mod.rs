@@ -874,7 +874,7 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                         let keep: String = app.input.chars().take(app.cursor).collect();
                         app.input = keep;
                     }
-                    'l' => app.blocks.clear(),
+                    'l' => app.clear_transcript(),
                     // Folding reasoning lives here because this is where the control keys are
                     // dispatched; an arm after this one would never be reached.
                     't' => app.toggle_thinking(),
@@ -1106,7 +1106,7 @@ fn command(app: &mut App, cmd: &str, running_cancel: &mut Option<Cancel>) -> Com
                 ),
             }
         }
-        "/clear" => app.blocks.clear(),
+        "/clear" => app.clear_transcript(),
         "/compress" => return Command::Compress,
         "/resume" => return Command::Sessions,
         "/model" => return Command::Ask(arg.to_string()),
@@ -1380,6 +1380,7 @@ mod tests {
         let mut a = app();
         a.session = Some("s1".into());
         a.blocks.push(Block::User("hi".into()));
+        a.committed = 40; // a long previous session, already in the scrollback
         let mut cancel = None;
         // The command only asks; the loop owns the switch, because clearing the screen is a
         // decision the loop makes once rather than something a key handler does behind its back.
@@ -1393,6 +1394,66 @@ mod tests {
             "the pane, and nothing from the old session"
         );
         assert!(matches!(a.blocks[0], Block::Welcome(_)));
+        assert_eq!(
+            a.committed, 0,
+            "the watermark belongs to the session it counted"
+        );
+    }
+
+    /// The watermark counts lines of *this* transcript. Kept across a switch, it hides the new
+    /// one: the painter would skip the first N lines of a list that no longer has them.
+    #[test]
+    fn a_cleared_transcript_prints_the_next_one_from_its_first_line() {
+        let mut a = app();
+        a.blocks.push(Block::User("old".into()));
+        a.committed = 7; // what the printer had already handed to the scrollback
+        let mut cancel = None;
+
+        assert_eq!(command(&mut a, "/clear", &mut cancel), Command::Keep);
+        assert_eq!(a.committed, 0, "a cleared screen has nothing committed");
+        assert!(a.blocks.is_empty());
+
+        a.blocks.push(Block::User("new".into()));
+        let printed = view::transcript_lines(&a, 80, 24)
+            .into_iter()
+            .skip(a.committed)
+            .count();
+        assert!(
+            printed > 0,
+            "the first line after a clear has to reach the screen"
+        );
+    }
+
+    /// Ctrl+L is the same clear by another door, and it went through the same non-reset.
+    #[test]
+    fn ctrl_l_clears_the_screen_and_the_watermark_with_it() {
+        let mut a = app();
+        a.blocks.push(Block::User("old".into()));
+        a.committed = 7;
+        assert_eq!(
+            act(
+                &mut a,
+                KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL)
+            ),
+            Action::None
+        );
+        assert!(a.blocks.is_empty());
+        assert_eq!(a.committed, 0);
+    }
+
+    /// `/resume` replaces the transcript too: the loaded conversation has to start on screen, not
+    /// after however many lines the previous one happened to print.
+    #[test]
+    fn a_resumed_session_is_shown_from_its_first_line() {
+        let mut a = app();
+        a.committed = 120;
+        a.apply_session(
+            "s1".into(),
+            vec![Block::User("one".into()), Block::User("two".into())],
+            false,
+        );
+        assert_eq!(a.committed, 0);
+        assert_eq!(a.blocks.len(), 2);
     }
 
     #[test]
