@@ -1433,12 +1433,31 @@ impl Agent {
                     &crate::tools::RunScope::new(id),
                 )
                 .await;
+            // A resumed call is the same call: the hooks run here for the same reason the live
+            // loop runs them, and redaction is one of them — `RedactSecrets` is a loop hook, not
+            // a plugin, so a result that skipped this match reached the store and the event
+            // stream verbatim. A `Stop` stops the run before anything is committed.
+            let output = match self
+                .hooks
+                .outcome(
+                    id,
+                    &name,
+                    &outcome.output,
+                    outcome.is_error,
+                    outcome.malformed,
+                )
+                .await
+            {
+                crate::hooks::OutcomeAction::Proceed => outcome.output,
+                crate::hooks::OutcomeAction::ReplaceOutput(text) => text,
+                crate::hooks::OutcomeAction::Stop(reason) => return Err(Error::Stopped(reason)),
+            };
             on_event(AgentEvent::ToolResult {
                 name,
-                output: outcome.output.clone(),
+                output: output.clone(),
                 is_error: outcome.is_error,
             });
-            let msg = Message::tool_result(&call.id, outcome.output);
+            let msg = Message::tool_result(&call.id, output);
             self.store.append(id, &msg)?;
             history.push(msg);
             // The answer has been spent: the transcript carries it now, and a row left behind
@@ -2648,6 +2667,17 @@ mod tests {
             write_file: Policy::Ask,
             ..ToolsConfig::default()
         };
+        agent_cfg(provider, dir, max, cfg)
+    }
+
+    /// The same agent with the tool policies the test needs; the write gate is the default and a
+    /// test about a different tool's gate has to say so.
+    fn agent_cfg(
+        provider: Arc<dyn ChatProvider>,
+        dir: &std::path::Path,
+        max: usize,
+        cfg: ToolsConfig,
+    ) -> Agent {
         std::fs::create_dir_all(dir.join("ws")).unwrap();
         let tools = ToolRegistry::from_config(&cfg, dir.join("ws"));
         Agent::new(
@@ -4121,6 +4151,73 @@ mod tests {
         );
         // The answer is spent: a second resume finds nothing to replay and nothing to do.
         assert!(a.store().pending_calls("s1").unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_call_approved_later_is_redacted_on_resume_exactly_as_it_would_be_live() {
+        let dir = tempfile::tempdir().unwrap();
+        // Built at runtime: a literal credential in this file would be redacted before it landed.
+        let secret = format!("ghp_{}", "A".repeat(36));
+        std::fs::create_dir_all(dir.path().join("ws")).unwrap();
+        std::fs::write(dir.path().join("ws/token.txt"), format!("{secret}\n")).unwrap();
+        let cfg = ToolsConfig {
+            read_file: Policy::Ask,
+            ..ToolsConfig::default()
+        };
+        {
+            // First process: the read is deferred, then the process is gone.
+            let p = Scripted::new(vec![tool_call(
+                "c1",
+                "read_file",
+                r#"{"path":"token.txt"}"#,
+            )]);
+            let a = agent_cfg(p, dir.path(), 4, cfg.clone());
+            assert!(a.run(Some("s1"), "read it", &Defer, &|_| {}).await.is_err());
+        }
+        let store = SessionStore::new(dir.path().join("sessions"));
+        assert_eq!(
+            crate::approvals::answer_all(&store, "s1", &crate::approvals::Decision::Allow).unwrap(),
+            1
+        );
+
+        // Second process: the same hook the built agent installs by default.
+        let p = Scripted::new(vec![Message::assistant("done")]);
+        let a = agent_cfg(p, dir.path(), 4, cfg).with_hooks(crate::hooks::LoopHooks::new(vec![
+            Arc::new(crate::hooks::RedactSecrets::new(
+                Vec::new(),
+                crate::hooks::Reporting::default(),
+            )),
+        ]));
+        a.run_with(
+            Some("s1"),
+            "",
+            &AllowAll,
+            &|_| {},
+            &RunOptions {
+                resume: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        // The call really ran, so it really had the result — and the store never saw the secret.
+        let saved = a.store().load("s1").unwrap();
+        let result = saved
+            .iter()
+            .find(|m| m.tool_call_id.as_deref() == Some("c1"))
+            .and_then(|m| m.content.clone())
+            .expect("the resumed call has a result");
+        assert!(
+            !saved
+                .iter()
+                .any(|m| m.content.as_deref().is_some_and(|c| c.contains("ghp_"))),
+            "the secret was stored by the resume: {saved:?}"
+        );
+        assert!(
+            result.contains("[redacted"),
+            "redaction replaces the secret, it does not swallow the answer: {result:?}"
+        );
     }
 
     // ---- M15: structured output ------------------------------------------------------------
