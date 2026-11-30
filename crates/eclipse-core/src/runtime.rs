@@ -1397,6 +1397,8 @@ impl Agent {
         history: &mut Vec<Message>,
         approver: &dyn Approver,
         on_event: &(dyn Fn(AgentEvent) + Send + Sync),
+        cancel: &crate::cancel::Cancel,
+        scope: &crate::tools::RunScope,
     ) -> Result<()> {
         let Some(last_call) = history.iter().rposition(|m| !m.tool_calls.is_empty()) else {
             return Ok(());
@@ -1437,6 +1439,12 @@ impl Agent {
             }));
         }
         for (call, approved) in decided {
+            // The same guard the live loop keeps: a resumed replay is work done for this run, so a
+            // cancel that lands between two replayed calls stops it, and the remaining rows stay
+            // pending for the next attempt rather than running under a killed run.
+            if cancel.is_cancelled() {
+                return Err(Error::Cancelled);
+            }
             // The row is the replay source, not the transcript. They differ whenever an
             // `on_dispatch` hook repaired the call before the gate saw it: the transcript keeps
             // what the model wrote, the row keeps what the human was shown and answered. Running
@@ -1456,7 +1464,11 @@ impl Agent {
                     &arguments,
                     &crate::approvals::Recorded::new(&self.store, id, approver),
                     Some(&call.id),
-                    &crate::tools::RunScope::new(id),
+                    // The run's own scope, not a fresh one: a replayed `delegate` has to inherit
+                    // the run's cancellation flag and record its child in the run's ledger, or the
+                    // subagent it starts can neither be cancelled with the run nor appear in
+                    // `RunResult.children` — which claims to be "the subagents this run started".
+                    scope,
                 )
                 .await;
             // A resumed call is the same call: the hooks run here for the same reason the live
@@ -1898,7 +1910,7 @@ Rules, and an answer that breaks them is thrown away whole:
         } else {
             Vec::new()
         };
-        self.resume_tool_calls(session_id, &mut history, approver, on_event)
+        self.resume_tool_calls(session_id, &mut history, approver, on_event, cancel, scope)
             .await?;
         if !opts.resume {
             if let Some(reason) = self
@@ -4762,6 +4774,112 @@ mod tests {
         assert!(
             !contents.iter().any(|c| c.contains("go")),
             "the original user prompt must be gone once history is replaced: {contents:?}"
+        );
+    }
+
+    /// Cancels the run the first time a replayed call comes back.
+    struct CancelOnFirstOutcome(crate::cancel::Cancel);
+    #[async_trait]
+    impl crate::hooks::LoopHook for CancelOnFirstOutcome {
+        async fn on_outcome(&self, _ev: crate::hooks::Outcome<'_>) -> crate::hooks::OutcomeAction {
+            self.0.cancel();
+            crate::hooks::OutcomeAction::Proceed
+        }
+    }
+
+    /// A cancel that lands *during* a replay stops the replay.
+    ///
+    /// `resume_tool_calls` took no cancel at all and built a fresh `RunScope`, so it ran every
+    /// recorded call whatever the run's state was — the flag the docs describe as checked "before
+    /// every tool call" was not consulted here at all. The first call's outcome is what cancels this
+    /// run, so the second call is the one that has to notice.
+    #[tokio::test]
+    async fn a_cancel_during_a_replay_stops_the_next_approved_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        // The state a killed process leaves: one assistant message carrying two calls, both approved,
+        // neither run.
+        let id = store.new_id();
+        store.append(&id, &Message::user("write both")).unwrap();
+        let both = Message::assistant_tool_calls(
+            None,
+            vec![
+                ToolCall {
+                    id: "c1".into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "write_file".into(),
+                        arguments: r#"{"path":"first.txt","content":"one"}"#.into(),
+                    },
+                },
+                ToolCall {
+                    id: "c2".into(),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name: "write_file".into(),
+                        arguments: r#"{"path":"second.txt","content":"two"}"#.into(),
+                    },
+                },
+            ],
+        );
+        let seq = store.append_seq(&id, &both).unwrap();
+        store
+            .record_pending(
+                &id,
+                seq,
+                &[
+                    crate::approvals::Pending::new(
+                        "c1",
+                        "write_file",
+                        "write first.txt".into(),
+                        r#"{"path":"first.txt","content":"one"}"#.into(),
+                    ),
+                    crate::approvals::Pending::new(
+                        "c2",
+                        "write_file",
+                        "write second.txt".into(),
+                        r#"{"path":"second.txt","content":"two"}"#.into(),
+                    ),
+                ],
+            )
+            .unwrap();
+        crate::approvals::answer_all(&store, &id, &crate::approvals::Decision::Allow).unwrap();
+
+        let cancel = crate::cancel::Cancel::new();
+        let p = Scripted::new(vec![Message::assistant("done")]);
+        let a = agent(p, dir.path(), 4)
+            .with_hooks(crate::hooks::LoopHooks::new(vec![
+                Arc::new(CancelOnFirstOutcome(cancel.clone())) as Arc<dyn crate::hooks::LoopHook>,
+            ]));
+        let outcome = a
+            .run_cancellable_with(
+                Some(&id),
+                "",
+                &AllowAll,
+                &|_| {},
+                &cancel,
+                &RunOptions {
+                    resume: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+        assert!(
+            matches!(outcome, Err(Error::Cancelled)),
+            "the replay reports the cancel: {outcome:?}"
+        );
+        assert!(
+            dir.path().join("ws/first.txt").exists(),
+            "the call that ran before the cancel did run"
+        );
+        assert!(
+            !dir.path().join("ws/second.txt").exists(),
+            "the next approved call did not run under a cancelled run"
+        );
+        assert_eq!(
+            store.pending_calls(&id).unwrap().len(),
+            1,
+            "the unspent answer stays pending for the next run"
         );
     }
 }
