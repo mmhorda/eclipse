@@ -420,6 +420,8 @@ enum GatewayCmd {
     Run,
     /// Write the user unit and enable it
     Install,
+    /// Start the service and enable it: the inverse of `stop`
+    Start,
     /// Stop the service and disable the unit
     Stop,
     /// Stop, disable and remove the unit
@@ -2251,6 +2253,7 @@ async fn real_main() -> Result<()> {
             GatewayCmd::Install => {
                 gateway_cli::install(&style, cli.profile.as_deref(), cli.config.as_deref())?
             }
+            GatewayCmd::Start => gateway_cli::start(&style)?,
             GatewayCmd::Stop => gateway_cli::stop(&style)?,
             GatewayCmd::Uninstall => gateway_cli::uninstall(&style)?,
             GatewayCmd::Status => gateway_cli::status(&style)?,
