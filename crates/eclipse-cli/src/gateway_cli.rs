@@ -52,7 +52,7 @@ fn unit_text(gateway_bin: &Path, docs: &Path, env: &[(String, String)]) -> Strin
          [Install]\n\
          WantedBy=default.target\n",
         docs.display(),
-        gateway_bin.display()
+        systemd_word(gateway_bin)
     )
 }
 
@@ -220,11 +220,34 @@ pub fn status(style: &Style) -> Result<()> {
                     .status();
             } else {
                 println!("{} {}", style.dim("eclipse-gateway:"), stdout);
+                // A status subcommand exists so a script can branch on it: `is-active` answering
+                // `inactive`/`failed` (exit 3/4) is a real answer, not a success. `doctor` and
+                // `cron run` already propagate their failure — this one printed and exited 0.
+                std::process::exit(1);
             }
         }
         Err(e) => bail!("systemctl did not answer: {e}"),
     }
     Ok(())
+}
+
+/// A path as one systemd word.
+///
+/// systemd splits `ExecStart` on whitespace, so an install under `~/My Apps/eclipse` produced a unit
+/// that failed 203/EXEC — and `Restart=always` turned that into a crash loop instead of one clear
+/// failure. Quoting is systemd's own: the whole word in double quotes, with `"` and `\` escaped.
+pub(crate) fn systemd_word(path: &std::path::Path) -> String {
+    let raw = path.display().to_string();
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for c in raw.chars() {
+        if c == '"' || c == '\\' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('"');
+    out
 }
 
 #[cfg(test)]
@@ -236,7 +259,10 @@ mod tests {
         let path = Path::new("/usr/local/bin/eclipse-gateway");
         let docs = Path::new("/home/x/.eclipse/docs/USER.md");
         let text = unit_text(path, docs, &[]);
-        assert!(text.contains("ExecStart=/usr/local/bin/eclipse-gateway"));
+        assert!(
+            text.contains("ExecStart=\"/usr/local/bin/eclipse-gateway\""),
+            "{text}"
+        );
         assert!(text.contains("Restart=always"));
         assert!(text.contains("WantedBy=default.target"));
         // A plain install pins nothing: the gateway then reads the configured default.
@@ -263,8 +289,33 @@ mod tests {
         // In the environment, not the argv: `ExecStart` stays the bare binary, as the test above
         // pins, and a value with a space needs no quoting of its own.
         assert!(
-            text.contains("ExecStart=/usr/local/bin/eclipse-gateway\n"),
+            text.contains("ExecStart=\"/usr/local/bin/eclipse-gateway\"\n"),
             "{text}"
+        );
+    }
+
+    /// systemd splits `ExecStart` on whitespace, so an install under a path with a space produced a
+    /// unit that failed 203/EXEC — and `Restart=always` turned that into a crash loop. The path is
+    /// one quoted word now, and a quote or backslash inside it is escaped the way systemd expects.
+    #[test]
+    fn a_path_with_spaces_or_quotes_survives_as_one_word() {
+        let spaced = Path::new("/home/ann/My Apps/eclipse/bin/eclipse-gateway");
+        let docs = Path::new("/home/ann/My Apps/eclipse/docs/USER.md");
+        let text = unit_text(spaced, docs, &[]);
+        assert!(
+            text.contains("ExecStart=\"/home/ann/My Apps/eclipse/bin/eclipse-gateway\""),
+            "the path is one quoted word: {text}"
+        );
+
+        let odd = Path::new("/tmp/we\"ird\\dir/eclipse-gateway");
+        assert_eq!(
+            systemd_word(odd),
+            "\"/tmp/we\\\"ird\\\\dir/eclipse-gateway\""
+        );
+        // A plain path gains nothing but the quotes.
+        assert_eq!(
+            systemd_word(Path::new("/usr/local/bin/x")),
+            "\"/usr/local/bin/x\""
         );
     }
 

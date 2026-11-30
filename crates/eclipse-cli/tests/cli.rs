@@ -4668,3 +4668,45 @@ fn no_mcp_means_no_server_is_started_and_nothing_is_reported() {
         "--no-mcp still mentioned the server it was told to skip: {b}"
     );
 }
+
+/// A status subcommand exists so a script can branch on it. `systemctl is-active` answering
+/// `inactive` (exit 3) printed a line and returned success — exit 0 for a gateway that is down.
+#[cfg(unix)]
+#[test]
+fn gateway_status_exits_non_zero_when_the_unit_is_down() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let bin = tempfile::tempdir().unwrap();
+    let fake = bin.path().join("systemctl");
+    let write_fake = |body: &str| {
+        std::fs::write(&fake, body).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    let run_status = || {
+        Command::new(env!("CARGO_BIN_EXE_eclipse"))
+            .args(["gateway", "status"])
+            .env_clear()
+            .env("HOME", home.path())
+            .env("NO_COLOR", "1")
+            .env("PATH", bin.path())
+            .output()
+            .unwrap()
+    };
+
+    // Down: systemctl says so with its own exit status, and the CLI must not call that success.
+    write_fake("#!/bin/sh\necho inactive\nexit 3\n");
+    let out = run_status();
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "a gateway that is not running is a failure for a script: {out:?}"
+    );
+    assert!(stdout(&out).contains("inactive"), "{}", stdout(&out));
+
+    // Up: the same call is a success.
+    write_fake("#!/bin/sh\necho active\nexit 0\n");
+    let out = run_status();
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("is up"), "{}", stdout(&out));
+}
