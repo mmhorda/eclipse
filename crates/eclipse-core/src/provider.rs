@@ -115,6 +115,8 @@ pub struct OpenAiProvider {
     profile: ProviderProfile,
     stream: bool,
     max_retries: u32,
+    /// Repeat a request that failed after it went out. See `ProviderConfig::retry_after_send`.
+    retry_after_send: bool,
     retry_base_delay: Duration,
     /// How long a *silent* connection is tolerated, not how long a reply may take. Measured
     /// between body reads, so a reply that keeps streaming can run for as long as the model
@@ -268,9 +270,10 @@ fn with_attempts(failure: ProviderFailure, attempts: u32) -> ProviderFailure {
     }
     let note = format!("{attempts} attempts, with backoff");
     match failure {
-        ProviderFailure::Transport { url, message } => ProviderFailure::Transport {
+        ProviderFailure::Transport { url, message, sent } => ProviderFailure::Transport {
             url,
             message: format!("{message} ({note})"),
+            sent,
         },
         ProviderFailure::Unauthorized(mut h) => {
             h.hint = Some(join_hint(h.hint.take(), &note));
@@ -380,6 +383,7 @@ impl OpenAiProvider {
             profile,
             stream: cfg.stream,
             max_retries: cfg.max_retries,
+            retry_after_send: cfg.retry_after_send,
             retry_base_delay: Duration::from_millis(cfg.retry_base_delay_ms),
             idle,
             last_usage: std::sync::Mutex::new(None),
@@ -573,6 +577,7 @@ impl OpenAiProvider {
                     return Err(Error::Provider(ProviderFailure::Transport {
                         url: self.url.clone(),
                         message: format!("the endpoint said nothing for {} s", self.idle.as_secs()),
+                        sent: true,
                     }));
                 }
             };
@@ -582,6 +587,7 @@ impl OpenAiProvider {
                 Err(e) => ProviderFailure::Transport {
                     url: self.url.clone(),
                     message: describe_transport(&e),
+                    sent: !e.is_connect(),
                 },
             };
             match self.wait_before_retry(retries, &failure) {
@@ -595,8 +601,18 @@ impl OpenAiProvider {
     }
 
     /// How long to wait before repeating a failed attempt, or `None` to stop trying.
+    ///
+    /// A failure that happened **after the request went out** is only repeated when the config says
+    /// so: `/chat/completions` is billed and not idempotent, so repeating a dropped connection pays
+    /// for the same generation twice, up to `max_retries + 1` times per turn. A connect-stage failure
+    /// never reached the server and is always worth repeating.
     fn wait_before_retry(&self, retries: u32, failure: &ProviderFailure) -> Option<Duration> {
-        if !failure.is_retryable() || self.max_retries == 0 || retries >= self.max_retries {
+        let may_repeat = if failure.after_send() {
+            self.retry_after_send
+        } else {
+            failure.is_retryable()
+        };
+        if !may_repeat || self.max_retries == 0 || retries >= self.max_retries {
             return None;
         }
         match failure.retry_after_secs().map(Duration::from_secs) {
@@ -694,12 +710,14 @@ impl OpenAiProvider {
                     return Err(Error::Provider(ProviderFailure::Transport {
                         url: "the reply body".into(),
                         message: format!("the connection dropped while reading it: {e}"),
+                        sent: true,
                     }))
                 }
                 Err(_) => {
                     return Err(Error::Provider(ProviderFailure::Transport {
                         url: "the reply body".into(),
                         message: format!("the endpoint sent nothing for {} s", idle.as_secs()),
+                        sent: true,
                     }))
                 }
             }
@@ -936,6 +954,7 @@ pub async fn list_models(
         Error::Provider(ProviderFailure::Transport {
             url: url.clone(),
             message: describe_transport(&e),
+            sent: !e.is_connect(),
         })
     })?;
     let status = resp.status();
@@ -1903,20 +1922,42 @@ mod tests {
         (base, h)
     }
 
+    /// The connection drops *after* the request body went out. `/chat/completions` is billed and not
+    /// idempotent, so repeating it may pay for the same generation twice — off by default, and the
+    /// failure says which knob turns it on rather than leaving the operator to guess.
     #[tokio::test]
-    async fn a_connection_that_drops_before_answering_is_retried_and_then_succeeds() {
+    async fn a_drop_after_the_request_went_out_is_not_repeated_by_default() {
         let (base, server) = serve_drop_then_ok().await;
-        let reply = OpenAiProvider::new(&cfg(&base))
+        let failed = OpenAiProvider::new(&cfg(&base))
             .unwrap()
             .chat(&[Message::user("x")], &[])
             .await
-            .expect("a dropped connection is transport trouble, so it is worth repeating");
-        assert_eq!(reply.content.as_deref(), Some("ok"));
+            .expect_err("a drop after the send is not repeated unless the config says so");
+        let failure = failed.provider_failure().expect("a provider failure");
+        assert!(
+            failure.after_send(),
+            "the failure knows the request had gone out: {failure}"
+        );
         assert_eq!(
             server.await.unwrap(),
-            2,
-            "the dropped connection was repeated"
+            1,
+            "exactly one request reached the server"
         );
+    }
+
+    /// The same drop, with the cost accepted on purpose: `retry_after_send = true` buys the retry.
+    #[tokio::test]
+    async fn a_drop_after_the_send_is_repeated_when_the_config_allows_it() {
+        let (base, server) = serve_drop_then_ok().await;
+        let mut c = cfg(&base);
+        c.retry_after_send = true;
+        let reply = OpenAiProvider::new(&c)
+            .unwrap()
+            .chat(&[Message::user("x")], &[])
+            .await
+            .expect("the config allows repeating a request that was already sent");
+        assert_eq!(reply.content.as_deref(), Some("ok"));
+        assert_eq!(server.await.unwrap(), 2, "the drop was repeated as asked");
     }
 
     #[tokio::test]

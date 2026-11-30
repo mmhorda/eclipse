@@ -604,6 +604,7 @@ temperature = ...             # optional; sent only if set
 timeout_secs = 120            # silence budget: a stall this long fails (not a whole-reply deadline)
 stream = true                 # token streaming
 max_retries = 3               # what is worth repeating (see Provider failures below)
+retry_after_send = false      # repeat a request that failed after it went out (billed twice)
 retry_base_delay_ms = 2000    # backoff base: 2 s, 4 s, 8 s ...
 context_budget_tokens = 0     # 0 = no explicit rail: see Context compaction
 context_file_max_chars = 6000 # truncate a single AGENT/USER/MEMORY file past this
@@ -944,12 +945,19 @@ What you are told, and what gets retried:
 
 | What happened | Retried? |
 |---|---|
-| No answer at all: connection refused, reset, timeout | yes, with backoff |
+| Could not be sent at all: refused, DNS, TLS | yes, with backoff |
+| Sent, then reset or silent for `timeout_secs` | only with `retry_after_send = true` |
 | 408, 429, 5xx | yes, with backoff |
 | 401, 403 (wrong or missing key) | no |
 | 400, 404, 422 (a field or model the server rejects) | no |
 | The reply broke off before it finished | once, and only if no text had been shown yet |
 | A reply we cannot read | no |
+
+A request that was already written to the socket is not repeated by default, even though the
+connection error looks the same: `/chat/completions` is billed and not idempotent, so a reset
+mid-generation may already have produced — and charged for — a reply that a retry pays for
+twice. `retry_after_send = true` accepts that cost. A request that never went out is always
+worth repeating, because nothing happened on the other side.
 
 A cut stream is retried only while nothing has reached your screen: repeating a reply you
 have already started reading would print its beginning twice. Each retry costs a whole model

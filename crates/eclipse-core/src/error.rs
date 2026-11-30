@@ -81,10 +81,17 @@ impl Error {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ProviderFailure {
-    /// No answer at all: DNS, connection refused or reset, TLS, timeout. The request may
-    /// never have reached the server, which is exactly why it is safe to repeat.
+    /// No answer at all: DNS, connection refused or reset, TLS, timeout.
+    ///
+    /// `sent` says whether the request had already gone out when this happened, because that is the
+    /// difference between a free retry and a billed one: a connect-stage failure never reached the
+    /// server, while a reset after the body was written may have been read, charged, or half-run.
     #[error("could not reach {url}: {message}")]
-    Transport { url: String, message: String },
+    Transport {
+        url: String,
+        message: String,
+        sent: bool,
+    },
 
     /// 401 or 403: the key is missing, wrong, or not allowed to use this model.
     #[error("unauthorized: {0}")]
@@ -240,11 +247,29 @@ impl ProviderFailure {
         }
     }
 
+    /// Whether the request had already been written to the socket when this failure happened.
+    ///
+    /// `/chat/completions` is not idempotent and it is billed, so a drop after the body went out may
+    /// cost a whole generation that repeating will pay for again. A connect-stage failure costs
+    /// nothing to repeat. Everything that is not a transport failure answers `false`: it has its own
+    /// retry rule.
+    pub fn after_send(&self) -> bool {
+        match self {
+            ProviderFailure::Transport { sent, .. } => *sent,
+            ProviderFailure::Routed { cause, .. } => cause.after_send(),
+            _ => false,
+        }
+    }
+
     /// Whether repeating the request could plausibly work. Deliberately conservative: a
     /// wrong key or a rejected option will fail the same way every time, and retrying it
     /// only wastes the operator's morning.
     pub fn is_retryable(&self) -> bool {
         match self {
+            // Both stages are *trouble*, which is what this answers: whether another route is worth
+            // trying. Whether the same request may be repeated is a narrower question, and the
+            // provider answers it with [`Self::after_send`] because only it knows whether repeating
+            // has been allowed.
             ProviderFailure::Transport { .. } => true,
             ProviderFailure::Truncated { .. } => true,
             ProviderFailure::Http(h) => is_retryable_status(h.status),
@@ -394,6 +419,7 @@ mod tests {
         let transport = ProviderFailure::Transport {
             url: "http://127.0.0.1:9/v1".into(),
             message: "connection reset by peer".into(),
+            sent: true,
         };
         assert_eq!(transport.kind(), ProviderFailureKind::Transport);
         assert_eq!(transport.kind().as_str(), "transport");

@@ -440,6 +440,7 @@ mod tests {
         Err(Error::Provider(ProviderFailure::Transport {
             url: "http://x/v1".into(),
             message: "the connection could not be established: refused".into(),
+            sent: false,
         }))
     }
 
@@ -447,6 +448,7 @@ mod tests {
         Err(Error::Provider(ProviderFailure::Transport {
             url: "http://x/v1".into(),
             message: "the request timed out: deadline".into(),
+            sent: true,
         }))
     }
 
