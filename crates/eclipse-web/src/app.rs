@@ -305,6 +305,10 @@ pub struct AppState {
     /// Last model-reachability probe, cached so /healthz is not a slow request every hit.
     /// `(when, reachable)`; `None` when no probe has run yet.
     pub model_probe: Arc<std::sync::Mutex<Option<(std::time::Instant, bool)>>>,
+    /// Where the update badge is read from, when this process has an install to report on.
+    /// `None` in unit tests and in a checkout with no marker: the page then shows nothing rather
+    /// than inventing a version. A read, never a check — the gateway's schedule owns the network.
+    pub update: Option<eclipse_core::update::Watch>,
 }
 
 impl AppState {
@@ -333,6 +337,7 @@ impl AppState {
             profile: None,
             cron_root: None,
             model_probe: Arc::new(std::sync::Mutex::default()),
+            update: None,
         }
     }
 
@@ -430,6 +435,7 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/login", get(login_page).post(login))
         .route("/logout", post(logout))
         .route("/healthz", get(health))
+        .route("/api/update", get(update_state))
         .route("/api/sessions", get(list_sessions))
         .route("/api/sessions/:id", get(get_session))
         .route("/api/sessions/:id/rename", post(rename_session))
@@ -937,6 +943,21 @@ async fn health(State(st): State<Shared>) -> Json<serde_json::Value> {
         "model_reachable": model_probe,
         "cron": cron,
     }))
+}
+
+/// `GET /api/update` — what the install has and what the newest answer is, compared on the same
+/// rule the CLI uses. Read-only by design: a badge is not an upgrade button, and the network
+/// check belongs to the gateway's schedule rather than to a page load (three open tabs would
+/// otherwise ask GitHub three times).
+async fn update_state(State(st): State<Shared>) -> Json<eclipse_core::update::Snapshot> {
+    let Some(watch) = st.update.clone() else {
+        return Json(eclipse_core::update::Snapshot::default());
+    };
+    let now = eclipse_core::session::now_ms() / 1000;
+    match blocking(move || watch.snapshot(now)).await {
+        Some(snapshot) => Json(snapshot),
+        None => Json(eclipse_core::update::Snapshot::default()),
+    }
 }
 
 async fn list_sessions(State(st): State<Shared>) -> Response {
@@ -1854,6 +1875,105 @@ mod tests {
         String::from_utf8_lossy(&bytes).into_owned()
     }
 
+    /// The same state, with an update watch over a state directory the test can fill.
+    fn state_watching(dir: &std::path::Path, check: eclipse_core::config::UpdateCheck) -> Shared {
+        let store = SessionStore::new(dir.join("sessions"));
+        let mut st = authed(None, store, "test-<model>", None);
+        st.update = Some(eclipse_core::update::Watch::at(
+            dir.join("state"),
+            &eclipse_core::config::UpdateConfig {
+                check,
+                remote: None,
+                releases: Some("http://127.0.0.1:1/latest".into()),
+            },
+        ));
+        Arc::new(st)
+    }
+
+    /// `GET /api/update` is a read of the two files the CLI reads, and it says the same thing
+    /// they say: same numbers, same comparison, no request of its own.
+    #[tokio::test]
+    async fn api_update_reports_the_cache_the_cli_would_show() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            state.join("install.json"),
+            r#"{"channel":"release","prefix":"/x","installed_at":"t","version":"0.2.0"}"#,
+        )
+        .unwrap();
+        let now = eclipse_core::session::now_ms() / 1000;
+        std::fs::write(
+            state.join("update.json"),
+            format!(r#"{{"checked_at":{now},"latest":"v0.3.0"}}"#),
+        )
+        .unwrap();
+
+        let app = router(state_watching(
+            dir.path(),
+            eclipse_core::config::UpdateCheck::Daily,
+        ));
+        let resp = app
+            .clone()
+            .oneshot(get_req("/api/update", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&text(resp).await).unwrap();
+        assert_eq!(body["installed"], "0.2.0");
+        assert_eq!(body["latest"], "v0.3.0");
+        assert_eq!(body["behind"], true, "the same answer the CLI badges");
+        assert_eq!(body["channel"], "release");
+        assert_eq!(body["checked_at"], now);
+
+        // Read-only: the path answers GET and nothing else, so a badge cannot be a button.
+        let post = HttpRequest::post("/api/update")
+            .header("host", "127.0.0.1:8787")
+            .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+            .header("origin", "http://127.0.0.1:8787")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(post).await.unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::METHOD_NOT_ALLOWED,
+            "nothing writes this endpoint"
+        );
+    }
+
+    /// The switch the user asked for: `[update] check = "off"` means no badge, even though the
+    /// cache still holds an answer that would otherwise be one.
+    #[tokio::test]
+    async fn api_update_shows_nothing_when_the_check_is_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            state.join("install.json"),
+            r#"{"channel":"release","prefix":"/x","installed_at":"t","version":"0.2.0"}"#,
+        )
+        .unwrap();
+        let now = eclipse_core::session::now_ms() / 1000;
+        std::fs::write(
+            state.join("update.json"),
+            format!(r#"{{"checked_at":{now},"latest":"v0.3.0"}}"#),
+        )
+        .unwrap();
+
+        let app = router(state_watching(
+            dir.path(),
+            eclipse_core::config::UpdateCheck::Off,
+        ));
+        let resp = app
+            .oneshot(get_req("/api/update", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_str(&text(resp).await).unwrap();
+        assert_eq!(body["behind"], false, "the user said not to be told");
+        assert_eq!(body["latest"], serde_json::Value::Null);
+    }
+
     #[test]
     fn the_refusal_names_which_check_failed_and_what_arrived() {
         let logins = Logins::new(Duration::from_secs(60));
@@ -2533,6 +2653,7 @@ mod tests {
             ("GET", "/api/sessions"),
             ("GET", "/api/sessions/s1"),
             ("GET", "/api/models"),
+            ("GET", "/api/update"),
             ("POST", "/api/model"),
             ("POST", "/api/chat"),
             ("POST", "/api/approvals/deadbeef"),

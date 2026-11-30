@@ -37,7 +37,12 @@ const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "�
 /// scroll off, so the pane is told the truth and picks a shape that fits.
 pub fn draw(f: &mut Frame, app: &App, committed: usize, room: usize) {
     let area = f.area();
+    // The badge owns a row, and only while there is something to say: it is the top right of
+    // the one region that is reliably on screen, and the readout below is already full at 80
+    // columns with the context bar, the cache share and the keys.
+    let badge_row = u16::from(app.update.is_some());
     let rows = Layout::vertical([
+        Constraint::Length(badge_row),
         Constraint::Min(0),    // the running turn, as far as it fits
         Constraint::Length(1), // rule
         Constraint::Length(1), // composer
@@ -45,18 +50,41 @@ pub fn draw(f: &mut Frame, app: &App, committed: usize, room: usize) {
     ])
     .split(area);
 
-    transcript(f, app, rows[0], committed, room);
-    rule(f, rows[1]);
-    composer(f, app, rows[2]);
-    readout(f, app, rows[3]);
+    if badge_row > 0 {
+        badge(f, app, rows[0]);
+    }
+    transcript(f, app, rows[1], committed, room);
+    rule(f, rows[2]);
+    composer(f, app, rows[3]);
+    readout(f, app, rows[4]);
 
     if let Some(p) = &app.picker {
         picker(f, area, p);
     } else if let Some(a) = &app.approval {
         approval(f, area, &a.tool, &a.summary, a.choice);
     } else if let Some(m) = &app.menu {
-        menu(f, area, rows[2], m);
+        menu(f, area, rows[3], m);
     }
+}
+
+/// The update badge: `↑ 0.6.1 available · eclipse upgrade`, right-aligned on its own row at the
+/// top of the live region. Amber, because it is a thing to do rather than a thing that went
+/// wrong, and the command is dimmed so the version is what the eye lands on.
+fn badge(f: &mut Frame, app: &App, area: Rect) {
+    let Some(behind) = &app.update else {
+        return;
+    };
+    let text = behind.line();
+    let pad = (area.width as usize).saturating_sub(text.chars().count());
+    let spans = vec![
+        Span::raw(" ".repeat(pad)),
+        Span::styled(
+            format!("↑ {} available", behind.shown_latest()),
+            Style::default().fg(WARN),
+        ),
+        Span::styled(" · eclipse upgrade", Style::default().fg(FAINT)),
+    ];
+    f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 /// The header's line: the version, the profile, the session and the workspace. Printed once above
@@ -1757,6 +1785,76 @@ mod tests {
         assert!(
             model_line.contains("current"),
             "the current mark is on the model's own row: {model_line:?}"
+        );
+    }
+
+    /// The screen, row by row, as a reader would see it.
+    fn rows_of(term: &ratatui::Terminal<ratatui::backend::TestBackend>) -> Vec<String> {
+        let buffer = term.backend().buffer();
+        let area = buffer.area;
+        (area.y..area.y + area.height)
+            .map(|y| {
+                (area.x..area.x + area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect()
+    }
+
+    /// The badge is a standing row, not a note in the scrollback: it takes the top row of the
+    /// live region, right-aligned, and the composer and the readout keep the rows they had.
+    /// The row is only there while the install is behind — a current install pays nothing.
+    #[test]
+    fn the_update_badge_takes_one_row_and_never_displaces_the_readout() {
+        use ratatui::backend::TestBackend;
+
+        let mut app = App::new(
+            status::Status::new("inkling-2-mini", "h:1", 327_680, "/w".into()),
+            "inkling-2-mini",
+            "/w",
+            None,
+        );
+        app.update = Some(eclipse_core::update::Behind {
+            installed: "0.7.0".into(),
+            latest: "v0.8.0".into(),
+        });
+        let mut term = ratatui::Terminal::new(TestBackend::new(80, 24)).expect("test terminal");
+        term.draw(|f| draw(f, &app, 0, usize::MAX)).expect("draw");
+
+        let rows = rows_of(&term);
+        assert!(
+            rows[0].contains("↑ 0.8.0 available"),
+            "the badge is on the first row, without the tag's v: {:?}",
+            rows[0]
+        );
+        assert!(
+            rows[0].trim_end().ends_with("eclipse upgrade"),
+            "and it is right-aligned to the edge: {:?}",
+            rows[0]
+        );
+        assert!(
+            rows[0].chars().count() <= 80,
+            "one row at eighty columns: {:?}",
+            rows[0]
+        );
+        assert!(
+            rows[23].contains("inkling-2-mini"),
+            "the readout still names the model on the last row: {:?}",
+            rows[23]
+        );
+
+        // A current install pays nothing: the row is gone, and nothing else moved with it.
+        app.update = None;
+        term.draw(|f| draw(f, &app, 0, usize::MAX)).expect("draw");
+        let rows = rows_of(&term);
+        assert!(
+            !rows.iter().any(|r| r.contains("available")),
+            "no badge, no row: {rows:?}"
+        );
+        assert!(
+            rows[23].contains("inkling-2-mini"),
+            "the readout is where it was: {:?}",
+            rows[23]
         );
     }
 }

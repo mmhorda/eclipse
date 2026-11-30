@@ -173,9 +173,10 @@ pub struct Setup {
     pub yes: bool,
     /// The config file this process read, for `/settings` and `/set`.
     pub config_path: Option<std::path::PathBuf>,
-    /// The update notice, if there is one to say: shown once as a note, because a line printed
-    /// to the terminal before the screen is taken over would be gone before anyone read it.
-    pub notice: Option<String>,
+    /// Where the update badge is read from, when there is anything to watch. A watch rather than
+    /// a string: the badge lasts as long as the install is behind, so the interface asks again
+    /// instead of printing a notice that scrolls away.
+    pub update: Option<eclipse_core::update::Watch>,
     /// What the exit does to the screen: `[cli] clear_on_exit`.
     pub clear_on_exit: eclipse_core::config::ClearOnExit,
     /// Where `[hooks]` hooks put their one-line reports. The full-screen UI owns the terminal,
@@ -201,7 +202,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
         history,
         yes,
         config_path,
-        notice,
+        update,
         clear_on_exit,
         hook_notes,
         sandbox,
@@ -236,9 +237,10 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
             skills,
         })),
     }
-    if let Some(text) = notice {
-        app.note(NoteKind::Info, text);
-    }
+    // The badge comes from the disk, not from a line the caller was told: a run that is behind
+    // stays behind, and the check that fills the cache may answer after this first frame.
+    app.update_watch = update;
+    app.update = app.update_watch.as_ref().and_then(|w| w.read());
     app.session = session;
     app.status.session = app.session.clone();
     app.config_path = config_path.clone();
@@ -275,8 +277,14 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
         match event {
             Ok(UiEvent::Tick) => {
                 app.ticks = app.ticks.wrapping_add(1);
+                // The badge is read once a second rather than every tick: it changes about as
+                // often as a release is cut, and an idle screen should stay idle. Reading it is
+                // how an answer that lands mid-run reaches the row without anything waiting.
+                if app.ticks % 10 == 0 && app.reread_update() {
+                    redraw = true;
+                }
                 // Only worth a repaint when something is actually moving.
-                redraw = app.busy() || app.approval.is_some();
+                redraw = redraw || app.busy() || app.approval.is_some();
             }
             Ok(UiEvent::Agent(e)) => {
                 app.on_event(e);

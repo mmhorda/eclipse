@@ -63,7 +63,11 @@ async fn main() -> anyhow::Result<()> {
     let state = prepared.state.clone();
     let addr = prepared.addr;
     schedule::spawn_model_probe(state.clone(), prepared.cfg.clone());
-    schedule::spawn_upgrade_check(&prepared.cfg);
+    // The plain state directory, not a profile's: the install marker and the update cache belong
+    // to the machine user, and the dashboard reads the same two files.
+    if let Some(dir) = eclipse_core::config::state_dir(&eclipse_core::config::process_env) {
+        schedule::spawn_upgrade_check(prepared.cfg.clone(), dir);
+    }
     schedule::spawn_session_prune(state.clone(), prepared.cfg.clone());
     startup::serve(
         prepared,
