@@ -3009,6 +3009,6 @@ approvals, structured output and compaction all work end to end and are covered 
 described in [TECHNICAL.md](TECHNICAL.md#test-coverage-map). What is deliberately not there:
 multi-channel gateways, non-OpenAI provider protocols, any plugin runtime other than "run a
 command" (MCP over stdio is the one protocol it speaks), a real sandbox for `shell`, TLS and
-multi-user auth, and published crates. Release binaries do exist (`v0.2.0`). The authoritative list
+multi-user auth, and published crates. Release binaries do exist (through `v0.6.0`). The authoritative list
 is the [TODO section of the README](../README.md#todo); this guide describes the code as it is and
 should be updated together with it.
