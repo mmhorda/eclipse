@@ -2571,7 +2571,7 @@ stops the run.
 | `esc`, `⌃C` | stop the run in flight; on an empty line, clear what you typed |
 | `⌃D` | quit (deletes forward if the line is not empty) |
 | `↑` `↓` | previous/next prompt from history |
-| `⇧↑` `⇧↓`, `PageUp` `PageDown` | scroll the transcript; scroll to the bottom to follow again |
+| the wheel, `⇧PageUp` `⇧PageDown` | scroll the transcript — it is the terminal's own scrollback, not a viewport this program draws |
 | `⌃A` `⌃E` `⌃U` `⌃K` | start/end of line, clear line, cut to end |
 | `⌃L` | clear the transcript |
 
