@@ -921,19 +921,21 @@ impl LoopHook for RecallSessions {
             return CallAction::Proceed;
         };
 
-        let first_time = self
-            .announced
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(ev.session.to_string());
-        if first_time
-            && self.reporting.once_per_process
-            && self
+        // One announcement per process, or one per run — and the per-run set is only kept in the
+        // mode that needs it. In `once_per_process` a run after the first is never announced, so a
+        // session set there would only grow: one `String` per session ever recalled for, inside a
+        // hook the dashboard holds for days.
+        let announce = if self.reporting.once_per_process {
+            !self
                 .said_once
                 .swap(true, std::sync::atomic::Ordering::SeqCst)
-        {
-            // Already said once for this process: the dashboard serves runs for days.
-        } else if first_time {
+        } else {
+            self.announced
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(ev.session.to_string())
+        };
+        if announce {
             let noun = if shown == 1 { "excerpt" } else { "excerpts" };
             (self.reporting.sink)(&format!(
                 "note: recall-sessions added {shown} {noun} from {from} earlier session(s) to this \
@@ -1857,6 +1859,33 @@ mod tests {
         let lines = lines.lock().unwrap();
         assert_eq!(lines.len(), 1);
         assert!(lines[0].contains("said once per process"), "{}", lines[0]);
+    }
+
+    /// `once_per_process` needs no per-session set: after the first run nothing is announced, so the
+    /// set could only grow — one `String` per session recalled for, in a hook held for days.
+    #[tokio::test]
+    async fn once_per_process_announces_once_and_remembers_no_sessions() {
+        let (mut reporting, lines) = collecting();
+        reporting.once_per_process = true;
+        let hook = RecallSessions::new(memory_store(), RecallSettings::default(), reporting);
+
+        for session in ["current", "other", "third"] {
+            let messages = vec![Message::system("you are eclipse"), Message::user(PROMPT)];
+            let action = hook
+                .on_completion_call(call_event(session, &messages))
+                .await;
+            assert!(
+                matches!(action, CallAction::Patch(_)),
+                "every prompt still gets its patch — suppressing the note must not suppress the memory"
+            );
+        }
+
+        assert_eq!(lines.lock().unwrap().len(), 1, "one line for the process");
+        assert!(
+            hook.announced.lock().unwrap().is_empty(),
+            "and no session set: {:?}",
+            hook.announced.lock().unwrap()
+        );
     }
 
     #[tokio::test]
