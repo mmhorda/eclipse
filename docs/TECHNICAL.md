@@ -1704,6 +1704,35 @@ because that is the only door a terminal's own paste can come through and the on
 names mouse reporting or a clipboard tool again. A handler is invisible to a behavioural test until
 the day it comes back, and the day it comes back is the day the terminal loses its selection.
 
+## `/yolo`: one switch, read once per turn (#226)
+
+`yolo::Yolo` is an `Arc<AtomicBool>` cloned into both front ends and into `bg::Spawner`. It
+starts at `allow_all(cli.yes, &cfg)` — the decision `--yes` and `[cli] approval = "auto"` already
+made — and `/yolo` is the only thing that changes it afterwards.
+
+The whole point is *where* it is read. `Gate` (the REPL) and the `approver` trait object (the
+interface) are chosen at the top of a turn, so a flag read there applies to the next turn rather
+than to the next process; that is the difference from `--yes`, which is read once when the
+session opens. The spawner reads the same flag when it builds a child's argv, so a `/bg` typed
+after `/yolo on` inherits `--yes` and one typed after `/yolo off` does not — the flag is the
+switch, not a copy of its value.
+
+Nothing is written. There is no config key for the toggle and `settings_cli` is not involved: a
+mode you forgot about must not become what tomorrow's session starts with, and a file is exactly
+where a forgotten mode survives. The tests assert the file is byte-identical after a toggle, and
+that a *fresh* process with the same config parks the same call again.
+
+On screen, twice, because two things are true: the launch panel's `approvals` fact is the state at
+startup (drawn once, and the only warning a `--yes` run gets before its first tool call), and the
+readout — `Status::line` in the plain REPL, the bar in the interface — carries the live value,
+in the accent colour, only while it is on. `ask` is the ordinary answer and stays undressed.
+
+`/yolo` is refused by `cron add`: a stored line runs with nobody at a composer, so the mode could
+not be turned off, and "every approval pre-answered" is not something a job's log can show.
+
+`Style::coloured()` exists for the one test that asserts an escape sequence: `plain()` cannot
+carry colour and `for_stdout()` drops it in a pipe, which is where the tests run.
+
 ## `/profile`: one struct, four answers (#228)
 
 `config::Where` is `profile` (the `Option`, so `default` is the absence of a directory), `config`
@@ -2825,6 +2854,7 @@ script CI runs. Numbers move; the shape does not. What the tests actually exerci
 | Slash commands | `eclipse-cli/src/commands.rs`, `main.rs`, `repl.rs`, `tui/mod.rs`, `tui/view.rs` | the table (no word listed twice), `lookup`, `matching` in table order and per front end, `complete` unique/several/none and only inside the command word, alias and argument spelling, `help` aligned and per front end, `parse`; **drift**: every command the table gives each front end is handled there, and neither front end runs a near-miss the table does not list; REPL completer: candidates for `/ne`, none for prose; TUI key map: `/` opens, arrows move, Tab fills, Enter runs, Esc closes, a letter re-filters, no menu for prose, a paste, or while an approval or picker is up; the menu's rows, window and width at any size |
 | CLI presentation | `eclipse-cli/src/status.rs` (13) | token and duration shortening, the bar (clamping and the sub-cell sliver), a fresh status admitting it knows nothing, context/speed/cache on the line, a silent server showing `--`, session totals appearing on the second request, the panel's rows, and empty sections omitted |
 | Opening pane | `eclipse-cli/src/tui/view.rs` (10) | the wordmark at 47 columns and the name in words below that, no braille, the facts one blank line under the art and never on an art row, no line past the width at any width from 20 to 140, the tool count, skills listed by source without being counted as tools, no skills section when there are none, the session column following the app, and the wrapping and truncation rules the transcript shares |
+| `/yolo` | `eclipse-cli/src/yolo.rs` (7), `main.rs` (gate per turn, the repl verb, the spawner), `tui/mod.rs` (the approver per turn, the verb), `status.rs` (panel + readout), `tui/view.rs` (fact + bar), `cron_cli.rs` (refusal), `eclipse-cli/tests/cli.rs` | the assertions are on the tool outcome, not the screen: a `read_file` under `ask` with nobody at a keyboard is declined, and under `/yolo on` the model is sent its content; `/yolo off` inside a `--yes` session declines it again; `config.toml` is byte-identical after a toggle and a fresh process with the same file is back to `ask`; `cron add` refuses a stored `/yolo`; the panel says `approvals auto` against `ask` and the value is amber only when automatic; the readout says `approvals: auto` only while on |
 | `/profile` | `eclipse-core/src/config.rs` (`Where`, `where_am_i`), `eclipse-cli/src/profiles_cli.rs` (7), `main.rs`, `tui/mod.rs`, `eclipse-cli/tests/cli.rs` | the four paths come from the loader's own functions — the test configures `[sessions] dir` with a `~`, then asserts `/profile`'s text contains `cfg.sessions_dir`, the path `doctor::check` names in its own finding, and the header `settings_cli::table` prints, so a second derivation fails here; the overlay line appears only when the profile has its own `config.toml`, and says it wins; a session with no config file and no `HOME` says so instead of printing empty values; a named profile does not claim to be the default; the list marks the profile in effect and counts each store (`2 sessions`, `no sessions yet`), counting a store the profile moved with `[sessions] dir` where it actually is (`3 sessions`, with the default state directory empty); the refusal names `/new` and `--profile <name>`; the REPL answers all three (`/profile`, `/profile list` — asserted **equal** to `profiles_cli::list`, `/profile work` refused) and leaves the session untouched; the end-to-end binary test runs a session started with `--config` and asserts the config line is that file, not the default path |
 | `/retry` | `eclipse-cli/src/retry.rs`, `main.rs`, `tui/mod.rs` | the last **user** row is found under the debris of a failed turn; a run parked on a tool call is refused and named; no session and no question are two different refusals; and the end-to-end test drives a 502 then an answer and asserts on the store that the question is stored once with one answer against it |
 | `/bg` and `/tasks` | `eclipse-core/src/tasks.rs` (13), `eclipse-cli/src/bg.rs` (3), `main.rs`, `cron_cli.rs`, `doctor.rs`, `tui/app.rs`, `tui/mod.rs`, `tui/view.rs`, `eclipse-web/src/app.rs`, `eclipse-gateway/src/api.rs`, `eclipse-cli/tests/cli.rs` | the registry round trip (write, list newest-first, load, a rejected id, a file that does not parse skipped, a temp file ignored); the pid rule in three cases — a stored `running` whose process has exited is `died`, a recycled pid with a different start time is not the same task, and the live process is; `Tracker` writing each distinct line once and finishing with a reason; the report (empty, a running row with its state/age/last, and the prompt); `/bg` as a word rather than a prefix; the refusal sentence; a prompt cut on a word boundary; `choose` by row number, full id and unambiguous prefix (and refusing an ambiguous one); the end-to-end binary tests: **`/bg` returns before the run finishes** (`/tasks` on the very next line prints a live state, the entry does not settle, and the run then completes on its own into a stored session that `sessions list` names), `kill -9` leaving an entry that reads `died` while the file still says `running`, `SIGTERM` cancelling the turn so the entry says `stopped` and the session keeps the question with no answer, a run/cron job/gateway refusing `/bg` (and the refused job not being written), and `/tasks` with no registry printing one line without creating the directory; `doctor` naming a died entry with a repair that removes the entry and not the transcript, staying quiet when no task was ever started, and reporting a live task as healthy |

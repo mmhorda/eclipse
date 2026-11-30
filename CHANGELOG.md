@@ -17,6 +17,11 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   `SIGTERM` cancels the turn so the entry says `stopped` and the question stays in the session.
   `eclipse doctor` reports the stale ones. Refused by `eclipse run`, `cron add` and the gateway,
   where there is no composer to return to. (#225)
+- **`/yolo`** — approvals off for the rest of this session, and visibly: `/yolo` toggles,
+  `/yolo on|off` sets, the readout says `approvals: auto` in amber for as long as it lasts, and
+  nothing is written to `config.toml`, so a forgotten toggle cannot outlive the process. Applies to
+  the next turn (the gate is chosen per turn); `/yolo off` also undoes a `--yes` session, and a
+  `/bg` task inherits the mode at the moment it is spawned. `cron add` refuses it. (#226)
 - **`/profile`** — which profile this session is, from which file it was loaded, under which home,
   and where its sessions are written; `/profile list` prints the same table `eclipse profiles list`
   does. The four answers come from the same code `eclipse doctor` and `/settings` read, so the three

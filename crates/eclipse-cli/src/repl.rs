@@ -351,6 +351,7 @@ mod tests {
                 "/profile",
                 "/settings",
                 "/set",
+                "/yolo",
                 "/status",
                 "/compress",
                 "/help",

@@ -554,6 +554,13 @@ fn facts(welcome: &Welcome, session: Option<&str>) -> Vec<(&'static str, String)
     if let Some(profile) = &welcome.profile {
         facts.insert(1, ("profile", profile.clone()));
     }
+    // The state, not the history: this block is drawn once, and the readout under the prompt is
+    // what keeps saying it. A `--yes` run has to be visible from the first frame, though — it is
+    // the only warning before the first tool call.
+    facts.push((
+        "approvals",
+        if welcome.approvals { "auto" } else { "ask" }.to_string(),
+    ));
     facts
 }
 
@@ -669,7 +676,7 @@ fn pane(
         out.push(fitting(
             vec![
                 (format!("{label:<label_width$}"), Style::default().fg(FAINT)),
-                (value.clone(), Style::default().fg(colour_for(label))),
+                (value.clone(), Style::default().fg(colour_for(label, value))),
             ],
             width,
         ));
@@ -740,10 +747,12 @@ fn wrapped_group(out: &mut Vec<Line<'static>>, source: &str, names: &[String], w
 }
 
 /// Which fact is worth the reader's eye: the model answers, everything else is provenance.
-fn colour_for(label: &str) -> Color {
-    match label {
-        "model" => USER,
-        "profile" => OK,
+fn colour_for(label: &str, value: &str) -> Color {
+    match (label, value) {
+        ("model", _) => USER,
+        ("profile", _) => OK,
+        // Amber, and only when it is on: `ask` is the ordinary answer and must not be dressed up.
+        ("approvals", "auto") => ACCENT,
         _ => DIM,
     }
 }
@@ -1109,6 +1118,14 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(FAINT),
         ));
     }
+    // One field, in the accent colour, for as long as it is on. This is the whole point of
+    // `/yolo`: an interface that can skip every dangerous call says so while it is skipping them.
+    if app.yolo.on() {
+        left.push(Span::styled(
+            " · approvals: auto",
+            Style::default().fg(ACCENT),
+        ));
+    }
 
     let mut right: Vec<Span> = Vec::new();
     // The compaction tripwire is the one cell of the bar that is not "how full" but "when does
@@ -1434,6 +1451,7 @@ mod tests {
 
     fn sample_welcome() -> Welcome {
         Welcome {
+            approvals: false,
             version: "0.1.0".into(),
             model: "basalt-inkling2".into(),
             endpoint: "127.0.0.1:18045".into(),
@@ -1566,13 +1584,40 @@ mod tests {
         }
     }
 
+    /// `#226`: the launch panel says it for a `--yes` run, and `ask` is drawn plainly — this is the
+    /// only warning a person gets before the first tool call answers itself.
+    #[test]
+    fn the_pane_says_approvals_and_ambers_the_automatic_one() {
+        let mut welcome = sample_welcome();
+        welcome.approvals = false;
+        let said = text_of(&welcome_lines(&welcome, None, 96));
+        assert!(said.contains("approvals"), "{said}");
+        assert!(
+            said.lines()
+                .any(|l| l.contains("approvals") && l.contains("ask")),
+            "{said}"
+        );
+        assert_eq!(colour_for("approvals", "ask"), DIM);
+        assert_eq!(colour_for("approvals", "auto"), ACCENT, "amber while on");
+
+        welcome.approvals = true;
+        let said = text_of(&welcome_lines(&welcome, None, 96));
+        assert!(
+            said.lines()
+                .any(|l| l.contains("approvals") && l.contains("auto")),
+            "{said}"
+        );
+    }
+
     #[test]
     fn a_short_terminal_gives_up_the_lists_then_the_letters() {
         // The wordmark and the facts are what the pane is for; the lists are an aside. Then, when
         // even the letters do not fit, the name goes back to one line rather than a scrolled pane.
         let roomy = welcome_fitted(&sample_welcome(), None, 96, 30);
         assert!(text_of(&roomy).contains("skills"));
-        let tight = welcome_fitted(&sample_welcome(), None, 96, 16);
+        // 17 rows, not 16: the pane gained a fact (`approvals`) and the rung where the lists go
+        // and the letters stay is one row lower for it.
+        let tight = welcome_fitted(&sample_welcome(), None, 96, 17);
         let shown = text_of(&tight);
         assert!(shown.contains('█'), "the letters stay:\n{shown}");
         assert!(shown.contains("workspace"), "the facts stay:\n{shown}");

@@ -508,6 +508,40 @@ it means a tool whose policy is `ask` runs without showing you what it is about 
 `ask` and no terminal to prompt on (a script, a pipe), the call is **refused** rather than
 allowed — nobody was there to say yes.
 
+### Approvals off for a while: `/yolo`
+
+Both of those are decided *before* a session starts and cannot be undone without starting
+another one. `/yolo` is the same switch, from inside the session, and the one that says so on
+screen:
+
+```console
+you> /yolo
+approvals: auto — a tool that needs permission runs instead of parking, until `/yolo off` or
+this session ends. Nothing was written to `config.toml`.
+you> /yolo off
+approvals: ask — a tool that needs permission parks again, as the session started.
+```
+
+`/yolo` with no argument toggles, `/yolo on` and `/yolo off` set it explicitly. It applies to the
+**next** turn — a toggle takes effect when the turn after it starts, not retroactively — and it
+is a *process* setting: `config.toml` is never written, so a mode you forgot about cannot become
+what tomorrow's session starts with. A session started with `--yes` (or `approval = "auto"`)
+starts on, and `/yolo off` turns that off for the rest of the session, because "this session" is
+what the flag meant. A `/bg` task started while it is on inherits it; one started after
+`/yolo off` does not.
+
+**It says so while it is on.** The status line above the prompt gains `approvals: auto` in amber,
+and the full-screen interface shows the same word in its readout for as long as it lasts. A
+launch panel for a `--yes` run says `approvals  auto` from the first frame. That is the point of
+the verb: an interface that can skip every dangerous call has to say so while it is skipping them,
+not in `--help`. The store already records which calls ran and which were approved, so the
+transcript stays honest without a new field.
+
+Two doors refuse it. `cron add` refuses a stored line that starts with `/yolo` — a job has no
+session to turn the mode back off in — and the same goes for anything that runs without a
+composer. Approvals for those are decided up front with `--yes` or `approval = "auto"`, which is
+a file or a flag somebody can find later.
+
 ### When nobody can answer: pending approvals
 
 A refusal is not always what you want. A cron job, a script, a dashboard tab you closed — in
@@ -1603,6 +1637,7 @@ you> ...
 | `/new` | start a new session on the next message |
 | `/id` | print the current session id (`(none yet)` before the first message) |
 | `/profile` | which profile this session is, from which file, under which home (`/profile list` shows every profile) |
+| `/yolo` | stop asking before every tool call, until `/yolo off` (`on` and `off` also work) |
 | `/status` | tokens, cache and timings for this process |
 | `/compress`, `/compact` | compact this session now: from the next message on, the first turn and the newest turns stay verbatim and the middle is the compiled handoff |
 | `/bg <prompt>` | start it as a task that keeps running after this prompt comes back |
@@ -2891,6 +2926,7 @@ row each (the command, its argument, one line of help; at most eight rows, then 
 | `/model` | pick a model, and the route it comes from (↑↓ move, enter) |
 | `/id` | show the current session id |
 | `/profile` | which profile, from which file, under which home (`/profile list` shows every profile) |
+| `/yolo` | stop asking before every tool call, until `/yolo off` (`on` and `off` also work) |
 | `/status` | tokens, cache, timings for this process |
 | `/retry` | run the last question again — one question, another answer, nothing stored twice |
 | `/bg <prompt>` | start it as a task that keeps running after this prompt comes back |

@@ -19,6 +19,7 @@ mod status;
 mod tui;
 mod ui;
 mod upgrade;
+mod yolo;
 
 use anyhow::{bail, Context, Result};
 use approve::{DeferAll, SessionAllows, TtyApprover};
@@ -914,11 +915,17 @@ enum ReplStep {
 /// The words come from `commands::COMMANDS`, so `/help` and Tab cannot name something this
 /// does not do. The `match` stays a `match` (the handlers need the REPL's own state); the drift
 /// test in this module is what holds it to the table.
+/// Eight arguments, one per capability a verb might need: the session, the readout it reports
+/// (`status`), how to style the answer (`out`), the switch `/yolo` flips, where this session's
+/// profile is, the update badge and the spawner. A struct would be a second name for the REPL's
+/// own state that each arm reaches through to touch one field.
+#[allow(clippy::too_many_arguments)]
 fn repl_command(
     line: &str,
     session: &mut Option<String>,
     status: &status::Status,
     out: &Style,
+    yolo: &yolo::Yolo,
     place: Option<&eclipse_core::config::Where>,
     update: Option<&eclipse_core::update::Watch>,
     spawner: Option<&bg::Spawner>,
@@ -940,6 +947,12 @@ fn repl_command(
             "{}\ntab completes a command",
             commands::help(Front::Repl)
         )),
+        // `#226`: a process setting, not a file. `/yolo` toggles, `on`/`off` set, and nothing is
+        // written — a mode you forgot about must not become what the next session starts with.
+        "/yolo" => match yolo.apply(arg) {
+            Ok(said) => ReplStep::Say(said),
+            Err(why) => ReplStep::Refused(why),
+        },
         "/status" => {
             let mut detail = status.detail(out);
             // Asked again, not remembered: an `eclipse upgrade` in another terminal rewrites the
@@ -1041,7 +1054,7 @@ async fn repl(
     cfg: &Config,
     config_path: Option<std::path::PathBuf>,
     mut session: Option<String>,
-    yes: bool,
+    yolo: yolo::Yolo,
     history: Option<PathBuf>,
     spawner: Option<bg::Spawner>,
 ) -> Result<()> {
@@ -1059,7 +1072,7 @@ async fn repl(
     print!(
         "{}",
         if out.tty {
-            build_panel(&agent, cfg, budget).render(&out)
+            build_panel(&agent, cfg, budget, yolo.on()).render(&out)
         } else {
             String::new()
         }
@@ -1076,6 +1089,9 @@ async fn repl(
     let plain_prompt = format!("{} ", out.cyan("you>"));
     loop {
         // Above the prompt, like a readout: rewritten each turn, never scrolled away mid-reply.
+        // The readout is the honest place for it: `/yolo on` is a mode this session is in, and a
+        // mode the next turn acts on has to be visible above the prompt that starts it.
+        status.approvals = yolo.on();
         if out.tty {
             eprintln!("{}", status.line(&out));
         }
@@ -1124,6 +1140,7 @@ async fn repl(
             &mut session,
             &status,
             &out,
+            &yolo,
             place,
             update.as_ref(),
             spawner.as_ref(),
@@ -1171,7 +1188,9 @@ async fn repl(
             .clone();
         // The REPL has no schema: a conversation whose every answer must be JSON is not a
         // conversation. `eclipse run --schema` is the typed door.
-        let gate = if yes {
+        // Read here, not at startup: `/yolo` flips the flag between turns and the policy is
+        // chosen per turn, which is the whole difference from `--yes`.
+        let gate = if yolo.on() {
             Gate::Everything
         } else {
             Gate::Terminal(session_allows.clone())
@@ -1337,7 +1356,7 @@ fn endpoint_short(url: &str) -> String {
         .to_string()
 }
 
-fn build_panel(agent: &Agent, cfg: &Config, budget: usize) -> status::Panel {
+fn build_panel(agent: &Agent, cfg: &Config, budget: usize, approvals: bool) -> status::Panel {
     let plugins = agent.plugins();
     let routes = agent.route_infos();
     let (model, endpoint) = match routes.first() {
@@ -1362,6 +1381,7 @@ fn build_panel(agent: &Agent, cfg: &Config, budget: usize) -> status::Panel {
         stream: agent
             .selected_config()
             .map_or(cfg.provider.stream, |c| c.stream),
+        approvals,
         tools: agent.tool_names(),
         plugins: plugins
             .plugins
@@ -3455,7 +3475,10 @@ async fn real_main() -> Result<()> {
             warn_about_skills(&agent);
             startup_auto_prune(&cfg, cli.session.as_deref());
             let history = cfg.state_dir(&process_env).ok();
-            let cfg = load_config(&cli)?;
+            // One switch for both front ends and for the spawner. What it starts as is what
+            // `--yes` and `[cli] approval = "auto"` already decided; `/yolo` is the only thing
+            // that changes it afterwards, and nothing writes it down.
+            let yolo = yolo::Yolo::new(allow_all(cli.yes, &cfg));
             // The registry and the spawner come from the same state directory, so a `/bg` typed
             // here is the one `/tasks` and `doctor` read. `None` when there is no state directory:
             // both verbs then refuse in one sentence instead of writing somewhere unexpected.
@@ -3469,7 +3492,9 @@ async fn real_main() -> Result<()> {
                         route: cli.route.clone(),
                         model: cli.model.clone(),
                         no_mcp: cli.no_mcp,
-                        yes: allow_all(cli.yes, &cfg),
+                        // The same switch, not a copy of its value: a `/bg` typed after
+                        // `/yolo on` inherits auto, and one typed after `/yolo off` does not.
+                        yes: yolo.clone(),
                         registry: tasks::Registry::new(state),
                         sessions,
                     })
@@ -3513,7 +3538,7 @@ async fn real_main() -> Result<()> {
                     workspace: cfg.workspace_root(&process_env).display().to_string(),
                     profile: cfg.profile.clone(),
                     session: cli.session.clone(),
-                    yes: allow_all(cli.yes, &cfg),
+                    yolo: yolo.clone(),
                     // `/settings` reads this file and `/set` writes it, so it has to be the file
                     // this process actually read, not the default one.
                     config_path: read_from.clone(),
@@ -3542,7 +3567,7 @@ async fn real_main() -> Result<()> {
                     &cfg,
                     config_target(&cli).ok(),
                     cli.session.clone(),
-                    allow_all(cli.yes, &cfg),
+                    yolo,
                     history,
                     spawner,
                 )
@@ -3668,6 +3693,7 @@ mod tests {
                     &mut session,
                     &status,
                     &Style::plain(),
+                    &yolo::Yolo::new(false),
                     None,
                     None,
                     None,
@@ -3731,6 +3757,7 @@ mod tests {
                 &mut session,
                 &status,
                 &Style::plain(),
+                &yolo::Yolo::new(false),
                 None,
                 None,
                 None,
@@ -3751,6 +3778,7 @@ mod tests {
                 &mut session,
                 &status,
                 &Style::plain(),
+                &yolo::Yolo::new(false),
                 None,
                 None,
                 None
@@ -3767,6 +3795,7 @@ mod tests {
             &mut session,
             &repl_status(),
             &Style::plain(),
+            &yolo::Yolo::new(false),
             None,
             None,
             None,
@@ -3799,6 +3828,7 @@ mod tests {
             &mut session,
             &status,
             &Style::plain(),
+            &yolo::Yolo::new(false),
             Some(&place),
             None,
             None,
@@ -3821,6 +3851,7 @@ mod tests {
             &mut session,
             &status,
             &Style::plain(),
+            &yolo::Yolo::new(false),
             Some(&place),
             None,
             None,
@@ -3838,6 +3869,7 @@ mod tests {
             &mut session,
             &status,
             &Style::plain(),
+            &yolo::Yolo::new(false),
             Some(&place),
             None,
             None,
@@ -3866,7 +3898,7 @@ mod tests {
             route: None,
             model: None,
             no_mcp: false,
-            yes: false,
+            yes: yolo::Yolo::new(false),
             registry: registry.clone(),
             sessions: dir.path().join("sessions"),
         };
@@ -3878,6 +3910,7 @@ mod tests {
             &mut session,
             &status,
             &Style::plain(),
+            &yolo::Yolo::new(false),
             None,
             None,
             Some(&spawner),
@@ -3894,6 +3927,7 @@ mod tests {
             &mut session,
             &status,
             &Style::plain(),
+            &yolo::Yolo::new(false),
             None,
             None,
             Some(&spawner),
@@ -3911,6 +3945,7 @@ mod tests {
             &mut session,
             &status,
             &Style::plain(),
+            &yolo::Yolo::new(false),
             None,
             None,
             Some(&spawner),
@@ -3926,6 +3961,7 @@ mod tests {
             &mut session,
             &status,
             &Style::plain(),
+            &yolo::Yolo::new(false),
             None,
             None,
             Some(&spawner),
@@ -3944,6 +3980,7 @@ mod tests {
             &mut session,
             &status,
             &Style::plain(),
+            &yolo::Yolo::new(false),
             None,
             None,
             None,
@@ -3957,6 +3994,7 @@ mod tests {
                 &mut session,
                 &status,
                 &Style::plain(),
+                &yolo::Yolo::new(false),
                 None,
                 None,
                 None

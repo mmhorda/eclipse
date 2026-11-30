@@ -231,6 +231,9 @@ pub struct App {
     /// Which profile, from which file, under which home, writing sessions where. Filled by the
     /// caller that read the config — `/profile` reports it rather than working out a path again.
     pub place: Option<eclipse_core::config::Where>,
+    /// `/yolo`: the shared switch the readout reads. The value is the caller's flag, not a copy,
+    /// so `/yolo off` takes the amber word off the bar on the next frame.
+    pub yolo: crate::yolo::Yolo,
     /// The config file this interface was started with. `/settings` lists it, `/set` writes it.
     /// A field rather than an argument because `act` is called from tests all over the tree and
     /// threading a path through every one of them would be churn for one command.
@@ -277,6 +280,10 @@ pub struct Welcome {
     /// `workspace`, `plugin:<name>`. The same shape as `groups`, but kept apart because a skill
     /// is not a tool and `tool_count` must not count it.
     pub skills: Vec<(String, Vec<String>)>,
+    /// Whether approvals were automatic when the interface opened — `--yes` or
+    /// `[cli] approval = "auto"`. The launch panel says it; the readout carries the live value,
+    /// because a `/yolo` after this block was drawn would leave the block stale.
+    pub approvals: bool,
 }
 
 impl Welcome {
@@ -664,6 +671,7 @@ impl App {
             ticks: 0,
             last_error: None,
             place: None,
+            yolo: crate::yolo::Yolo::new(false),
             config_path: None,
             pastes: Vec::new(),
             update: None,

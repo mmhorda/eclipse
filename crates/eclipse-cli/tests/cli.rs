@@ -1530,6 +1530,91 @@ fn serve_tool_then_reply(
     (base, rx, handle)
 }
 
+/// A REPL-shaped endpoint: the composer asks the provider for its model list before the first
+/// turn, so a stub that answers exactly two connections answers the wrong two. This one answers
+/// every `GET` with a model list, the first `POST` with a tool call and the second with `content`,
+/// and hands back each `POST` **whole** — head and body — because the assertion these tests make is
+/// about what the model was sent, and the composer's requests must not be assumed to carry a
+/// `content-length`.
+fn serve_tool_for_repl(
+    tool: &str,
+    args: &str,
+    content: &str,
+) -> (String, mpsc::Receiver<String>, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (tx, rx) = mpsc::channel::<String>();
+    let tool = tool.to_string();
+    let args = args.to_string();
+    let content = content.to_string();
+    listener.set_nonblocking(true).unwrap();
+    let handle = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(15);
+        let mut posts = 0;
+        while posts < 2 && std::time::Instant::now() < deadline {
+            let Ok((mut s, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(20));
+                continue;
+            };
+            s.set_nonblocking(false).unwrap();
+            s.set_read_timeout(Some(Duration::from_millis(300)))
+                .unwrap();
+            let mut req = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => req.extend_from_slice(&chunk[..n]),
+                }
+            }
+            // Whatever follows the head: with a `content-length` it is the body, and a client that
+            // chunks is read to the end of what it sent rather than to a header it did not write.
+            loop {
+                match s.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => req.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let head = String::from_utf8_lossy(&req[..req.len().min(64)]).to_ascii_lowercase();
+            let text = String::from_utf8_lossy(&req).to_ascii_lowercase();
+            let reply = if head.starts_with("get") {
+                serde_json::json!({"data": [{"id": "m"}]}).to_string()
+            } else if !text.contains("\"tools\":") {
+                // The composer asks the model to name the session before the first turn. A stub
+                // that answered that with a tool call would spend the scripted turn on a title.
+                serde_json::json!({"choices": [
+                    {"message": {"role": "assistant", "content": "a session"}, "finish_reason": "stop"}
+                ]})
+                .to_string()
+            } else {
+                posts += 1;
+                let _ = tx.send(String::from_utf8_lossy(&req).into_owned());
+                if posts == 1 {
+                    serde_json::json!({"choices": [{
+                        "message": {"role": "assistant", "content": null, "tool_calls": [{
+                            "id": "c1", "type": "function",
+                            "function": {"name": tool, "arguments": args}
+                        }]},
+                        "finish_reason": "tool_calls"
+                    }]})
+                    .to_string()
+                } else {
+                    serde_json::json!({"choices": [
+                        {"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}
+                    ]})
+                    .to_string()
+                }
+            };
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+        }
+    });
+    (base, rx, handle)
+}
+
 /// Run `run hi` against `base` with `config_toml`, stdin closed so nothing can be typed at an
 /// approval prompt.
 fn run_against(home: &std::path::Path, config_toml: &str, base: &str) -> Output {
@@ -3196,10 +3281,23 @@ fn repl_against(
     base: &str,
     input: &str,
 ) -> std::process::Output {
+    repl_with_args(home, config_toml, base, &[], input)
+}
+
+/// The same session with flags in front of `--config` — `--yes` is the one these tests need,
+/// because `/yolo off` has to be able to undo a flag the process was started with.
+fn repl_with_args(
+    home: &std::path::Path,
+    config_toml: &str,
+    base: &str,
+    args: &[&str],
+    input: &str,
+) -> std::process::Output {
     use std::process::Stdio;
     let cfg = home.join("c.toml");
     std::fs::write(&cfg, config_toml).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .args(args)
         .args(["--config", cfg.to_str().unwrap()])
         .current_dir(home)
         .env_clear()
@@ -5973,6 +6071,138 @@ fn a_run_a_cron_job_and_the_gateway_refuse_bg() {
     assert!(!out.status.success(), "{out:?}");
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("/bg") && err.contains("cron job"), "{err}");
+    assert!(
+        !home.path().join(".eclipse/cron/jobs.toml").exists(),
+        "a refused job is not written"
+    );
+}
+
+/// `#226`: `/yolo on` is a mode this *process* enters, and the assertion is the tool outcome —
+/// `read_file` is under `ask`, so with no keyboard it would be declined; under `/yolo on` it runs
+/// and the model is sent its output.
+#[cfg(unix)]
+#[test]
+fn yolo_on_runs_a_tool_the_ask_policy_would_have_declined() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("a.txt"), "FILE-CONTENT-BY-NOX").unwrap();
+    let config = "[tools]\nread_file = \"ask\"\n[provider]\nmax_retries = 0\n";
+    let (base, bodies, server) = serve_tool_for_repl("read_file", "{\"path\":\"a.txt\"}", "done");
+    let out = repl_against(home.path(), config, &base, "/yolo on\nread a.txt\n/quit\n");
+    server.join().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let sent: Vec<String> = bodies.iter().collect();
+    assert_eq!(sent.len(), 2, "one tool call, one follow-up");
+    assert!(
+        sent[1].contains("FILE-CONTENT-BY-NOX"),
+        "the call should have run; the model was sent: {}",
+        sent[1]
+    );
+}
+
+/// And `/yolo off` takes it back inside a session a `--yes` flag started: "this session" is what
+/// the flag meant, so the switch has to work in both directions.
+#[cfg(unix)]
+#[test]
+fn yolo_off_parks_the_call_again_in_a_yes_session() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(home.path().join("a.txt"), "FILE-CONTENT-BY-NOX").unwrap();
+    let config = "[tools]\nread_file = \"ask\"\n[provider]\nmax_retries = 0\n";
+    let (base, bodies, server) = serve_tool_for_repl("read_file", "{\"path\":\"a.txt\"}", "done");
+    let out = repl_with_args(
+        home.path(),
+        config,
+        &base,
+        &["--yes"],
+        "/yolo off\nread a.txt\n/quit\n",
+    );
+    server.join().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let sent: Vec<String> = bodies.iter().collect();
+    assert_eq!(sent.len(), 2, "one tool call, one follow-up");
+    assert!(
+        !sent[1].contains("FILE-CONTENT-BY-NOX"),
+        "the call should have parked: {}",
+        sent[1]
+    );
+    assert!(
+        sent[1].contains("declined to run"),
+        "expected a refusal, got: {}",
+        sent[1]
+    );
+}
+
+/// The mode lives in the process and nowhere else: toggling it twice leaves the config
+/// byte-identical, which is the whole reason a forgotten `/yolo on` cannot become the next
+/// session's policy.
+#[cfg(unix)]
+#[test]
+fn yolo_writes_nothing_to_the_config_and_a_new_process_is_back_to_the_file() {
+    let home = tempfile::tempdir().unwrap();
+    let config =
+        "[tools]\nread_file = \"ask\"\n[cli]\napproval = \"ask\"\n[provider]\nmax_retries = 0\n";
+    let before = {
+        let out = repl_against(
+            home.path(),
+            config,
+            "http://127.0.0.1:1/v1",
+            "/yolo on\n/quit\n",
+        );
+        assert!(out.status.success(), "{out:?}");
+        std::fs::read(home.path().join("c.toml")).unwrap()
+    };
+    let out = repl_against(
+        home.path(),
+        config,
+        "http://127.0.0.1:1/v1",
+        "/yolo on\n/yolo off\n/quit\n",
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        std::fs::read(home.path().join("c.toml")).unwrap(),
+        before,
+        "`/yolo` is a process setting: the file is untouched"
+    );
+
+    // A fresh session from the same config, with no `/yolo` and no `--yes`, is back to `ask` —
+    // asserted the same way, through what the tool did.
+    std::fs::write(home.path().join("a.txt"), "FILE-CONTENT-BY-NOX").unwrap();
+    let (base, bodies, server) = serve_tool_for_repl("read_file", "{\"path\":\"a.txt\"}", "done");
+    let out = repl_against(home.path(), config, &base, "read a.txt\n/quit\n");
+    server.join().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let sent: Vec<String> = bodies.iter().collect();
+    assert!(
+        sent[1].contains("declined to run") && !sent[1].contains("FILE-CONTENT-BY-NOX"),
+        "the mode did not survive the process: {}",
+        sent[1]
+    );
+}
+
+/// A job that starts with every approval pre-answered is a mode nobody can see and nobody can
+/// undo, so `cron add` refuses the line instead of storing it.
+#[cfg(unix)]
+#[test]
+fn cron_add_refuses_yolo() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".eclipse")).unwrap();
+    let out = run(
+        home.path(),
+        &[
+            "cron",
+            "add",
+            "--name",
+            "yolo",
+            "--schedule",
+            "hourly",
+            "--prompt",
+            "/yolo on",
+        ],
+    );
+    assert!(!out.status.success(), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("/yolo"), "{err}");
+    assert!(err.contains("cron job"), "{err}");
+    assert!(err.contains("--yes"), "{err}");
     assert!(
         !home.path().join(".eclipse/cron/jobs.toml").exists(),
         "a refused job is not written"
