@@ -7,7 +7,6 @@
 
 use eclipse_core::config::Config;
 use eclipse_web::app::Shared;
-use std::path::PathBuf;
 use std::time::Duration;
 
 /// Probe the provider once a minute and cache the answer on the state. `/healthz` reads the
@@ -39,62 +38,46 @@ pub fn spawn_model_probe(state: Shared, cfg: Config) {
     });
 }
 
-/// The scheduled upgrade check: run `eclipse upgrade --check`, log the verdict, change
-/// nothing. A version change is a decision, and the gateway is not the place to make it.
-pub fn spawn_upgrade_check(cfg: &Config) {
+/// The scheduled upgrade check: ask through the library, log the verdict, change nothing. A
+/// version change is a decision, and the gateway is not the place to make it.
+///
+/// It writes the same `update.json` a CLI run reads, so whichever of them asked first spares the
+/// other the request — which is what keeps three open dashboard tabs from counting as three
+/// clients. `refresh` is what decides whether a question is due, so the first tick after a
+/// restart costs a file read when the answer is still fresh, and catches a machine that has
+/// been off instead of showing it nothing for a whole interval.
+pub fn spawn_upgrade_check(cfg: Config, state: std::path::PathBuf) {
     if cfg.gateway.check_interval_hours == 0 {
         return;
     }
     let every = Duration::from_secs(cfg.gateway.check_interval_hours * 3600);
-    let eclipse_bin = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("eclipse")))
-        .unwrap_or_else(|| PathBuf::from("eclipse"));
     tokio::spawn(async move {
         loop {
+            log_outcome(eclipse_core::update::refresh(&state, &cfg.update).await);
             tokio::time::sleep(every).await;
-            match run_check(eclipse_bin.clone(), CHECK_TIMEOUT).await {
-                Ok(out) => log_verdict(out),
-                Err(why) => eprintln!("[upgrade] {why}"),
-            }
         }
     });
 }
 
-/// How long `upgrade --check` gets. It talks to the releases API, and a check that never returns
-/// used to take the whole schedule with it: `output()` on a blocking thread that never comes back,
-/// a loop that never reaches its `sleep` again, and not one line in the log to say why the
-/// scheduled check stopped happening.
-const CHECK_TIMEOUT: Duration = Duration::from_secs(120);
-
-/// Run one `upgrade --check` and bring back what it said, or why there is nothing.
-///
-/// `kill_on_drop` is what makes the timeout real: the `Child` owns the process, so dropping it when
-/// the timer fires kills the check instead of leaving an orphan holding the old binary.
-async fn run_check(bin: PathBuf, limit: Duration) -> Result<std::process::Output, String> {
-    let mut command = tokio::process::Command::new(&bin);
-    command
-        .args(["upgrade", "--check"])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true);
-    let child = command.spawn().map_err(|e| format!("could not run: {e}"))?;
-    collect(child, limit).await
+/// One line per tick that did something. `NotDue` is the ordinary case once the answer is
+/// cached, and saying so every six hours would be noise in a journal — so it is silent, and the
+/// caller writes whatever this returns.
+fn verdict_line(outcome: &eclipse_core::update::Outcome) -> Option<String> {
+    use eclipse_core::update::Outcome;
+    match outcome {
+        Outcome::NotDue => None,
+        Outcome::Current => Some("[upgrade] current".to_string()),
+        Outcome::Behind(behind) => Some(format!(
+            "[upgrade] behind: {} available, installed {}",
+            behind.latest, behind.installed
+        )),
+        Outcome::Failed(why) => Some(format!("[upgrade] {why}")),
+    }
 }
 
-/// Wait for a started check, up to `limit`. Split from `run_check` so the waiting rules can be
-/// tested against a process a test controls.
-///
-/// The caller must have piped stdout and stderr: `wait_with_output` returns empty buffers for
-/// handles that were never captured, and an empty "verdict" would read as a clean check.
-async fn collect(
-    child: tokio::process::Child,
-    limit: Duration,
-) -> Result<std::process::Output, String> {
-    match tokio::time::timeout(limit, child.wait_with_output()).await {
-        Ok(Ok(out)) => Ok(out),
-        Ok(Err(e)) => Err(format!("could not run: {e}")),
-        Err(_) => Err(format!("timed out after {}s", limit.as_secs())),
+fn log_outcome(outcome: eclipse_core::update::Outcome) {
+    if let Some(line) = verdict_line(&outcome) {
+        eprintln!("{line}");
     }
 }
 
@@ -127,94 +110,28 @@ pub fn spawn_session_prune(state: Shared, cfg: Config) {
     });
 }
 
-fn log_verdict(o: std::process::Output) {
-    let stdout = String::from_utf8_lossy(&o.stdout);
-    let stderr = String::from_utf8_lossy(&o.stderr);
-    eprintln!(
-        "[upgrade] {} (exit {}) {}",
-        if o.status.success() {
-            "current"
-        } else {
-            "behind"
-        },
-        o.status
-            .code()
-            .map(|c| c.to_string())
-            .unwrap_or_else(|| "?".into()),
-        stdout.trim()
-    );
-    if !stderr.trim().is_empty() && !o.status.success() {
-        eprintln!("[upgrade] {}", stderr.trim());
-    }
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use eclipse_core::update::{Behind, Outcome};
 
-    /// A check that never returns used to lose its blocking thread and the whole schedule, with
-    /// nothing in the log. It now has a deadline, and `kill_on_drop` makes the deadline real.
-    #[tokio::test]
-    async fn a_check_that_hangs_is_given_up_on() {
-        let mut command = tokio::process::Command::new("sleep");
-        command
-            .arg("30")
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        let child = command.spawn().unwrap();
-        let pid = child.id().expect("a spawned child has a pid");
-        let started = std::time::Instant::now();
-        let out = collect(child, Duration::from_millis(100)).await;
-        let err = out.expect_err("a hanging check does not come back Ok");
-        assert!(err.contains("timed out"), "{err}");
+    /// A tick that asked and found something newer says what it found, with both numbers. A tick
+    /// that asked nothing (the ordinary case once the cache is fresh) says nothing at all: a
+    /// journal line every six hours saying "still current" is noise, not information.
+    #[test]
+    fn a_tick_reports_what_it_found_and_stays_quiet_when_it_asked_nothing() {
+        let behind = Outcome::Behind(Behind {
+            installed: "0.7.0".into(),
+            latest: "v0.8.0".into(),
+        });
+        let line = verdict_line(&behind).expect("a behind tick says so");
         assert!(
-            started.elapsed() < Duration::from_secs(10),
-            "giving up is not the same as waiting: {:?}",
-            started.elapsed()
+            line.contains("v0.8.0") && line.contains("0.7.0"),
+            "both numbers, or the operator cannot tell what to do: {line}"
         );
-        // Giving up on the wait is only half of it: the process itself has to go, or every hung
-        // check leaves one behind. `kill_on_drop` is what does that, and this is what notices if
-        // someone drops it. (Tokio reaps the child, so give it a moment; a zombie counts as gone.)
-        let mut gone = false;
-        for _ in 0..100 {
-            let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap_or_default();
-            // "pid (name) Z …" — the state is the first field after the parenthesised name.
-            let state = stat
-                .rsplit(')')
-                .next()
-                .and_then(|s| s.split_whitespace().next());
-            if stat.is_empty() || state == Some("Z") {
-                gone = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(gone, "the check is killed, not left running");
-    }
-
-    /// And a check that answers is still read, stdout and all.
-    #[tokio::test]
-    async fn a_check_that_answers_is_read() {
-        let mut command = tokio::process::Command::new("echo");
-        command
-            .arg("0.6.0")
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
-        let child = command.spawn().unwrap();
-        let out = collect(child, Duration::from_secs(10)).await.unwrap();
-        assert!(out.status.success());
-        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "0.6.0");
-    }
-
-    /// A binary that is not there is a sentence, not a panic.
-    #[tokio::test]
-    async fn a_missing_binary_is_reported() {
-        let err = run_check(PathBuf::from("/nonexistent/eclipse"), CHECK_TIMEOUT)
-            .await
-            .expect_err("nothing to run");
-        assert!(err.contains("could not run"), "{err}");
+        assert_eq!(verdict_line(&Outcome::NotDue), None);
+        assert!(verdict_line(&Outcome::Failed("no route".into()))
+            .expect("a failure is worth a line")
+            .contains("no route"));
     }
 }

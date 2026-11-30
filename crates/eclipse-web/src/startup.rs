@@ -160,6 +160,12 @@ pub async fn prepare(opts: &Options) -> Result<Prepared> {
         // The cron state the health check reads.
         state = state.with_cron_root(root);
     }
+    // The install marker and the update cache live in the plain state directory, never a
+    // profile's: an install belongs to the machine user. A read only — the gateway's schedule
+    // is what asks the repository.
+    if let Some(dir) = eclipse_core::config::state_dir(&process_env) {
+        state.update = Some(eclipse_core::update::Watch::at(dir, &cfg.update));
+    }
     Ok(Prepared {
         cfg,
         state: Arc::new(state),

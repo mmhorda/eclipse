@@ -12,6 +12,11 @@
 //! a 2 s timeout, no credentials, every failure silent, and `check = "off"` makes no request at
 //! all. It also only runs for an install that has an `install.json` with a commit, because
 //! without one there is nothing to compare the answer to.
+//!
+//! The notice and the badge are two readings of one comparison. The notice happens once per
+//! answer (`notified`); the badge is the comparison itself, [`behind`], and lasts as long as the
+//! install is behind — which is why a surface that repaints asks [`Watch`] again instead of
+//! remembering what it was told.
 
 use crate::config::{state_dir, EnvFn, UpdateCheck, UpdateConfig};
 use crate::error::{Error, Result};
@@ -406,12 +411,6 @@ fn is_news(marker: &InstallMarker, installed: &str, latest: &str) -> bool {
     !contains
 }
 
-/// A release install answers with a tag, and the comparison is the version, so an answer that is
-/// not a version (an older cached commit id, a captive portal) is not news rather than an error.
-fn version_is_news(installed: &Version, latest: &str) -> bool {
-    Version::parse(latest).is_some_and(|l| l > *installed)
-}
-
 /// What the marker says is installed, in the shape that channel compares. A marker that cannot
 /// answer for its own channel has nothing to check against, and the notice stays silent.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -439,6 +438,229 @@ impl Installed {
     }
 }
 
+/// A newer version exists and the install has not taken it yet.
+///
+/// This is what a surface keeps on screen: a comparison, not an event. The same install stays
+/// behind the same answer across any number of runs until `eclipse upgrade` rewrites
+/// `install.json`, which is why it cannot be gated by the cache's `notified` field — that field
+/// makes a line happen once, and the badge is a fact that lasts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Behind {
+    /// What the install has, in the shape its channel compares: a version, or a short commit.
+    pub installed: String,
+    /// The newest answer, the same shape: a tag as the release names it, or a short commit.
+    pub latest: String,
+}
+
+impl Behind {
+    /// `0.6.1` or `3f2a1c9`: the badge names the version, not the tag's `v` and not the whole
+    /// forty-character commit id.
+    pub fn shown_latest(&self) -> String {
+        Version::parse(&self.latest)
+            .map(|v| v.to_string())
+            .unwrap_or_else(|| self.latest.clone())
+    }
+
+    /// The badge as one line, for a surface with one colour to give it: the terminal's plain
+    /// REPL, and anything that logs.
+    pub fn line(&self) -> String {
+        format!("↑ {} available · eclipse upgrade", self.shown_latest())
+    }
+}
+
+/// The marker and the cache compared: `Some` exactly while the installed thing is behind the
+/// cached answer. One rule, so the badge, the REPL, the dashboard and the gateway cannot
+/// disagree about what "behind" means.
+pub fn behind(marker: &InstallMarker, cache: &UpdateCache) -> Option<Behind> {
+    let latest = cache.latest.as_deref()?;
+    match Installed::of(marker)? {
+        Installed::Commit(commit) => is_news(marker, &commit, latest).then(|| Behind {
+            installed: short(&commit).to_string(),
+            latest: short(latest).to_string(),
+        }),
+        Installed::Version(version) => {
+            // An answer that is not a version (an old commit id from a source install, a
+            // captive portal) is not news rather than an error, exactly as the notice treats it.
+            let newest = Version::parse(latest)?;
+            (newest > version).then(|| Behind {
+                installed: version.to_string(),
+                latest: latest.trim().to_string(),
+            })
+        }
+    }
+}
+
+/// How long an answer may stand before a surface that cannot refresh it stops repeating it. A
+/// week is longer than either `[update] check` period, so only a machine that has stopped
+/// asking reaches this.
+pub const STALE_AFTER_SECS: u64 = 7 * 86_400;
+
+/// What the dashboard renders: the cache's own numbers, with the comparison already made.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Snapshot {
+    /// The version (release install) or short commit (source install) the marker names.
+    pub installed: Option<String>,
+    /// The newest answer cached, in the same shape. `None` when nothing was ever cached.
+    pub latest: Option<String>,
+    /// Whether this install is behind *and* the answer is fresh enough to still mean it.
+    pub behind: bool,
+    /// Unix seconds of the last attempt, successful or not. `0` when never asked.
+    pub checked_at: u64,
+    pub channel: Option<Channel>,
+}
+
+/// Where a badge is read from, for a surface that asks more than once per process: the state
+/// directory (the plain one, never a profile's — an install belongs to the machine user) and the
+/// `[update]` section that decides whether there is anything to say. Reading it is two small
+/// files, so a frame or a request may ask again rather than cache the answer in memory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Watch {
+    state: PathBuf,
+    cfg: UpdateConfig,
+}
+
+impl Watch {
+    /// The watch for a process's own environment. `None` when the user asked not to be told
+    /// (`check = "off"`) or when there is no state directory to look in: both mean no badge.
+    pub fn for_env(env: EnvFn, cfg: &UpdateConfig) -> Option<Watch> {
+        if cfg.check == UpdateCheck::Off {
+            return None;
+        }
+        Some(Watch {
+            state: state_dir(env)?,
+            cfg: cfg.clone(),
+        })
+    }
+
+    /// The watch for a process that resolved its own state directory — the gateway, whose
+    /// environment is the unit's, not a shell's.
+    pub fn at(state: PathBuf, cfg: &UpdateConfig) -> Watch {
+        Watch {
+            state,
+            cfg: cfg.clone(),
+        }
+    }
+
+    /// The badge as the files stand now, or `None` when there is nothing to say.
+    pub fn read(&self) -> Option<Behind> {
+        if self.cfg.check == UpdateCheck::Off {
+            return None;
+        }
+        let marker = InstallMarker::load(&self.state.join(MARKER_FILE))
+            .ok()
+            .flatten()?;
+        let cache = UpdateCache::load(&self.state.join(CACHE_FILE));
+        behind(&marker, &cache)
+    }
+
+    /// The same numbers, for a page: `checked_at` is kept so a stale claim can be recognised
+    /// rather than shown, and the channel because the two channels upgrade differently.
+    pub fn snapshot(&self, now_secs: u64) -> Snapshot {
+        if self.cfg.check == UpdateCheck::Off {
+            return Snapshot::default();
+        }
+        let marker = InstallMarker::load(&self.state.join(MARKER_FILE))
+            .ok()
+            .flatten();
+        let cache = UpdateCache::load(&self.state.join(CACHE_FILE));
+        let behind = marker.as_ref().and_then(|m| behind(m, &cache));
+        let fresh = now_secs.saturating_sub(cache.checked_at) <= STALE_AFTER_SECS;
+        Snapshot {
+            installed: behind
+                .as_ref()
+                .map(|b| b.installed.clone())
+                .or_else(|| marker.as_ref().and_then(installed_text)),
+            latest: behind
+                .as_ref()
+                .map(|b| b.latest.clone())
+                .or_else(|| cache.latest.clone()),
+            behind: behind.is_some() && fresh,
+            checked_at: cache.checked_at,
+            channel: marker.as_ref().map(|m| m.channel),
+        }
+    }
+}
+
+/// What the marker says it has, as a reader would write it: the version a release install
+/// reports, or the short commit a source install was built from.
+fn installed_text(marker: &InstallMarker) -> Option<String> {
+    match Installed::of(marker)? {
+        Installed::Commit(commit) => Some(short(&commit).to_string()),
+        Installed::Version(version) => Some(version.to_string()),
+    }
+}
+
+/// What one refresh did, for a caller that logs or tests it. `Behind` carries the badge, so a
+/// caller that only renders does not have to ask the disk again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// Nothing was asked: `check = "off"`, no install marker, or the answer is still inside
+    /// the period and the install is current.
+    NotDue,
+    Current,
+    Behind(Behind),
+    Failed(String),
+}
+
+/// Ask the repository, if the cache says it is time, and leave the answer where every reader
+/// looks. This is what a long-lived process runs on its schedule: the CLI's per-run check and
+/// the gateway's tick write the same `update.json`, so one of them answering spares the other
+/// the request.
+///
+/// Nothing here installs anything: a version change is a decision, and a background timer is
+/// not the place to make it.
+pub async fn refresh(state: &Path, cfg: &UpdateConfig) -> Outcome {
+    if cfg.check == UpdateCheck::Off {
+        return Outcome::NotDue;
+    }
+    let Ok(Some(marker)) = InstallMarker::load(&state.join(MARKER_FILE)) else {
+        return Outcome::NotDue;
+    };
+    let Some(installed) = Installed::of(&marker) else {
+        return Outcome::NotDue;
+    };
+    let cache_path = state.join(CACHE_FILE);
+    let mut cache = UpdateCache::load(&cache_path);
+    let now = crate::session::now_ms() / 1000;
+    if !cache.is_due(cfg.check, now) {
+        return match behind(&marker, &cache) {
+            Some(b) => Outcome::Behind(b),
+            None => Outcome::NotDue,
+        };
+    }
+    // The attempt is recorded before the question. A server that is down must not be asked on
+    // every tick, and a process killed mid-request must not leave the next one asking either.
+    cache.checked_at = now;
+    cache.save(&cache_path);
+    match ask_and_cache(state, cfg, &installed).await {
+        Ok(_) => match behind(&marker, &UpdateCache::load(&cache_path)) {
+            Some(b) => Outcome::Behind(b),
+            None => Outcome::Current,
+        },
+        Err(why) => Outcome::Failed(why),
+    }
+}
+
+/// The one question this module asks on a schedule, answered into the cache. Returns the
+/// answer it wrote, which is what the caller's log line names.
+async fn ask_and_cache(
+    state: &Path,
+    cfg: &UpdateConfig,
+    installed: &Installed,
+) -> std::result::Result<String, String> {
+    let latest = match installed {
+        Installed::Version(_) => fetch_release(cfg).await.map(|release| release.tag),
+        Installed::Commit(_) => fetch_latest(cfg).await,
+    }?;
+    // Re-read before writing: another process may have recorded an attempt meanwhile, and its
+    // `checked_at` is the one that keeps the next run quiet.
+    let path = state.join(CACHE_FILE);
+    let mut cache = UpdateCache::load(&path);
+    cache.latest = Some(latest.clone());
+    cache.save(&path);
+    Ok(latest)
+}
+
 /// The marker's `installed_at`: RFC 3339 in UTC, the same shape `install.sh` writes with
 /// `date -u`, so the two cannot disagree about what a timestamp looks like.
 pub fn rfc3339_utc(ms: u64) -> String {
@@ -457,12 +679,15 @@ fn short(id: &str) -> &str {
     id.get(..7).unwrap_or(id)
 }
 
-/// What a front door (`run`, the interactive interface) does about the notice: the line to
-/// print now, if any, and the refresh that may still be in flight.
+/// What a front door (`run`, the interactive interface) does about the notice: the line to say
+/// once, if any, the badge, and the refresh that may still be in flight.
 #[derive(Default)]
 pub struct Check {
     /// The one-line notice, already marked as shown in the cache.
     pub notice: Option<String>,
+    /// The badge as the disk stood when the run started. A surface that repaints reads its
+    /// [`Watch`] again instead of this, so an answer that lands mid-run still shows up.
+    pub badge: Option<Behind>,
     refresh: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -488,31 +713,22 @@ impl Check {
         let Some(installed) = Installed::of(&marker) else {
             return Check::idle();
         };
-        let by_tag = matches!(installed, Installed::Version(_));
         let cache_path = state.join(CACHE_FILE);
         let mut cache = UpdateCache::load(&cache_path);
 
+        // The badge is the comparison; the notice is that comparison being said for the first
+        // time, which is what `notified` still keeps to one line per answer. The badge itself
+        // is not gated by it: an install that stays behind stays behind across every run.
+        let badge = behind(&marker, &cache);
         let mut notice = None;
-        if let Some(latest) = cache.latest.clone() {
-            let news = match &installed {
-                Installed::Commit(commit) => is_news(&marker, commit, &latest),
-                Installed::Version(version) => version_is_news(version, &latest),
-            };
-            if news && cache.notified.as_deref() != Some(latest.as_str()) {
-                notice = Some(match &installed {
-                    Installed::Commit(commit) => format!(
-                        "a newer eclipse is available ({}, installed {}): run `eclipse upgrade` \
-                         \u{2014} this notice is `[update] check`, set it to \"off\" to stop it",
-                        short(&latest),
-                        short(commit)
-                    ),
-                    Installed::Version(version) => format!(
-                        "a newer eclipse is available ({latest}, installed {version}): run \
-                         `eclipse upgrade` \u{2014} this notice is `[update] check`, set it to \
-                         \"off\" to stop it"
-                    ),
-                });
-                cache.notified = Some(latest);
+        if let Some(behind) = &badge {
+            if cache.latest.as_deref() != cache.notified.as_deref() {
+                notice = Some(format!(
+                    "a newer eclipse is available ({}, installed {}): run `eclipse upgrade` \
+                     \u{2014} this notice is `[update] check`, set it to \"off\" to stop it",
+                    behind.latest, behind.installed
+                ));
+                cache.notified = cache.latest.clone();
             }
         }
 
@@ -527,21 +743,16 @@ impl Check {
 
         let refresh = due.then(|| {
             let cfg = cfg.clone();
+            let state = state.clone();
             tokio::spawn(async move {
-                let answer = if by_tag {
-                    fetch_release(&cfg).await.map(|release| release.tag)
-                } else {
-                    fetch_latest(&cfg).await
-                };
-                if let Ok(latest) = answer {
-                    // Re-read: a run that finished meanwhile may have marked the notice shown.
-                    let mut cache = UpdateCache::load(&cache_path);
-                    cache.latest = Some(latest);
-                    cache.save(&cache_path);
-                }
+                let _ = ask_and_cache(&state, &cfg, &installed).await;
             })
         });
-        Check { notice, refresh }
+        Check {
+            notice,
+            badge,
+            refresh,
+        }
     }
 
     /// Give a refresh still in flight its chance to land before the process exits. It was
@@ -930,6 +1141,216 @@ mod tests {
         assert!(
             is_news(&marker, &second, NEW),
             "so is one this checkout has never seen"
+        );
+    }
+
+    /// A release answer for `tag`, as a static body a loopback server can hand back.
+    fn release_body(tag: &str) -> &'static str {
+        Box::leak(
+            format!(
+                r#"{{"tag_name":"{tag}","assets":[{{"name":"eclipse-{tag}{TARBALL_SUFFIX}","browser_download_url":"https://x/linux"}},{{"name":"{SUMS_NAME}","browser_download_url":"https://x/sums"}}]}}"#
+            )
+            .into_boxed_str(),
+        )
+    }
+
+    /// The same run `one_run` makes, keeping the badge as well as the notice.
+    async fn one_run_check(home: &Path, cfg: &UpdateConfig) -> (Option<String>, Option<Behind>) {
+        let env = env_of(home);
+        let check = Check::start(&env, cfg);
+        let seen = (check.notice.clone(), check.badge.clone());
+        check.finish().await;
+        seen
+    }
+
+    fn state_of(home: &Path) -> PathBuf {
+        home.join(".eclipse/state")
+    }
+
+    /// The file `eclipse upgrade` rewrites, for the test that moves an install forward.
+    fn rewrite_marker_version(home: &Path, version: &str) {
+        std::fs::write(
+            state_of(home).join(MARKER_FILE),
+            format!(
+                r#"{{"channel":"release","prefix":"/x","installed_at":"2026-01-01T00:00:00Z","version":"{version}"}}"#
+            ),
+        )
+        .unwrap();
+    }
+
+    fn write_cache(home: &Path, latest: &str, checked_at: u64) {
+        let cache = UpdateCache {
+            checked_at,
+            latest: Some(latest.to_string()),
+            notified: None,
+        };
+        cache.save(&state_of(home).join(CACHE_FILE));
+    }
+
+    fn now_secs() -> u64 {
+        crate::session::now_ms() / 1000
+    }
+
+    /// The issue's headline: the notice is a one-shot, the badge is not. An install that stays
+    /// behind says so on every run, and says it without asking again.
+    #[tokio::test]
+    async fn the_badge_lasts_across_runs_while_the_notice_is_only_said_once() {
+        let (url, hits) = serve(release_body("v0.3.0"));
+        let (home, cfg) = installed_release("0.2.0", &url);
+
+        // The first run asks, and there is nothing cached to badge yet.
+        assert_eq!(one_run_check(home.path(), &cfg).await, (None, None));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // The second run says it, and shows it.
+        let (notice, badge) = one_run_check(home.path(), &cfg).await;
+        assert!(
+            notice.expect("a notice").contains("v0.3.0"),
+            "the notice still names the tag"
+        );
+        let badge = badge.expect("a badge");
+        assert_eq!(badge.installed, "0.2.0");
+        assert_eq!(
+            badge.line(),
+            "↑ 0.3.0 available · eclipse upgrade",
+            "one version, without the tag's v"
+        );
+
+        // The third run is the whole point: the notice is spent, the badge is not.
+        let (notice, badge) = one_run_check(home.path(), &cfg).await;
+        assert_eq!(notice, None, "a notice happens once per answer");
+        assert!(
+            badge.is_some(),
+            "a badge lasts as long as the install is behind"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "neither run asked again");
+    }
+
+    /// And it goes when the install moves, from the marker alone: no timer, no acknowledgement.
+    #[tokio::test]
+    async fn the_badge_clears_when_the_install_reaches_the_new_version() {
+        let (url, _hits) = serve(release_body("v0.3.0"));
+        let (home, cfg) = installed_release("0.2.0", &url);
+        assert_eq!(one_run_check(home.path(), &cfg).await, (None, None));
+        assert!(one_run_check(home.path(), &cfg).await.1.is_some());
+
+        rewrite_marker_version(home.path(), "0.3.0");
+        let env = env_of(home.path());
+        let watch = Watch::for_env(&env, &cfg).expect("a watch");
+        assert_eq!(watch.read(), None, "the upgrade is what clears it");
+    }
+
+    /// A source install has no version, so the badge names the short commit it was built from.
+    #[test]
+    fn a_source_install_badges_the_short_commit_it_has_never_seen() {
+        let marker = InstallMarker {
+            channel: Channel::Source,
+            prefix: "/x".into(),
+            workspace: None,
+            commit: Some(OLD.into()),
+            installed_at: "t".into(),
+            build: None,
+            version: None,
+        };
+        let cache = UpdateCache {
+            checked_at: 1,
+            latest: Some(NEW.into()),
+            notified: Some(NEW.into()),
+        };
+        let badge = behind(&marker, &cache).expect("a badge");
+        assert_eq!(badge.installed, "1111111");
+        assert_eq!(badge.line(), "↑ 2222222 available · eclipse upgrade");
+    }
+
+    /// `check = "off"` is not "do not ask" — it is "do not tell me", so a cached answer from
+    /// before the switch cannot bring the badge back on either surface.
+    #[tokio::test]
+    async fn check_off_produces_no_badge_even_from_a_cached_answer() {
+        let (home, mut cfg) = installed_release("0.2.0", "http://127.0.0.1:1/latest");
+        write_cache(home.path(), "v0.3.0", now_secs());
+        cfg.check = UpdateCheck::Off;
+
+        let env = env_of(home.path());
+        assert!(Watch::for_env(&env, &cfg).is_none(), "nothing to watch");
+        assert_eq!(Check::start(&env, &cfg).badge, None);
+
+        // The dashboard asks the same question through a state directory it already resolved.
+        let snapshot = Watch::at(state_of(home.path()), &cfg).snapshot(now_secs());
+        assert!(
+            !snapshot.behind,
+            "the answer is there and must not be shown"
+        );
+        assert_eq!(snapshot.latest, None);
+    }
+
+    /// A gateway that has stopped asking must stop claiming: a week-old answer is a stale
+    /// answer, and the page shows nothing rather than a version that may long since be gone.
+    #[test]
+    fn a_snapshot_stops_claiming_an_answer_older_than_a_week() {
+        let (home, cfg) = installed_release("0.2.0", "http://127.0.0.1:1/latest");
+        let now = now_secs();
+        write_cache(home.path(), "v0.3.0", now - STALE_AFTER_SECS - 60);
+
+        let snapshot = Watch::at(state_of(home.path()), &cfg).snapshot(now);
+        assert!(!snapshot.behind, "eight days old is not a claim to make");
+        assert_eq!(snapshot.installed.as_deref(), Some("0.2.0"));
+        assert_eq!(
+            snapshot.latest.as_deref(),
+            Some("v0.3.0"),
+            "the number is still reported, it is the claim that is withheld"
+        );
+        assert_eq!(snapshot.channel, Some(Channel::Release));
+
+        // Inside the week, the same cache is the badge the CLI would show.
+        write_cache(home.path(), "v0.3.0", now - 3600);
+        let fresh = Watch::at(state_of(home.path()), &cfg).snapshot(now);
+        assert!(fresh.behind);
+        assert_eq!(fresh.checked_at, now - 3600);
+    }
+
+    /// The gateway's tick and the CLI's run share one cache: whoever asks first spares the
+    /// other the request, which is what keeps three dashboard tabs from hammering GitHub.
+    #[tokio::test]
+    async fn a_scheduled_refresh_writes_the_cache_and_asks_once_a_period() {
+        let (url, hits) = serve(release_body("v0.3.0"));
+        let (home, cfg) = installed_release("0.2.0", &url);
+        let state = state_of(home.path());
+
+        match refresh(&state, &cfg).await {
+            Outcome::Behind(badge) => assert_eq!(badge.latest, "v0.3.0"),
+            other => panic!("expected a badge, got {other:?}"),
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let cache = UpdateCache::load(&state.join(CACHE_FILE));
+        assert!(cache.checked_at > 0, "the attempt is recorded");
+        assert_eq!(cache.latest.as_deref(), Some("v0.3.0"));
+
+        // Inside the period: the answer is read, nothing is asked.
+        assert!(matches!(refresh(&state, &cfg).await, Outcome::Behind(_)));
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "one request per period");
+        assert_eq!(
+            Watch::at(state.clone(), &cfg).read().map(|b| b.latest),
+            Some("v0.3.0".to_string()),
+            "and the CLI's reader sees exactly what the gateway wrote"
+        );
+    }
+
+    /// A check that cannot reach the repository says why, and still counts as the period's
+    /// attempt so a downed server is not asked on every tick.
+    #[tokio::test]
+    async fn a_refresh_that_fails_reports_it_and_records_the_attempt() {
+        let (home, cfg) = installed_release("0.2.0", &dead_url());
+        let state = state_of(home.path());
+        match refresh(&state, &cfg).await {
+            Outcome::Failed(why) => assert!(!why.is_empty(), "{why}"),
+            other => panic!("expected a failure, got {other:?}"),
+        }
+        let cache = UpdateCache::load(&state.join(CACHE_FILE));
+        assert!(cache.checked_at > 0, "a failure is still an attempt");
+        assert_eq!(cache.latest, None);
+        assert!(
+            matches!(refresh(&state, &cfg).await, Outcome::NotDue),
+            "and the next tick inside the period asks nothing"
         );
     }
 }

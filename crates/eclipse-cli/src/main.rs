@@ -847,6 +847,7 @@ fn repl_command(
     status: &status::Status,
     out: &Style,
     settings: Option<(&std::path::Path, Option<&str>)>,
+    update: Option<&eclipse_core::update::Watch>,
 ) -> Option<ReplStep> {
     use commands::{Front, Parsed};
     if !line.starts_with('/') {
@@ -865,7 +866,16 @@ fn repl_command(
             "{}\ntab completes a command",
             commands::help(Front::Repl)
         )),
-        "/status" => ReplStep::Say(status.detail(out)),
+        "/status" => {
+            let mut detail = status.detail(out);
+            // Asked again, not remembered: an `eclipse upgrade` in another terminal rewrites the
+            // marker, and the next `/status` is where the badge goes away.
+            if let Some(line) = update.and_then(|w| w.read()).map(|b| b.line()) {
+                detail.push('\n');
+                detail.push_str(&out.dim(&line));
+            }
+            ReplStep::Say(detail)
+        }
         "/new" => {
             *session = None;
             ReplStep::Say(out.dim("new session"))
@@ -923,6 +933,13 @@ async fn repl(
     );
     let _ = std::io::stdout().flush();
     let mut reader = repl::LineReader::detect(repl::history_path(history), cfg.cli.history_size);
+    // The badge, once at startup: the plain REPL has no fixed region to repaint, so a line above
+    // the first prompt is the whole of the honest behaviour here. `/status` asks the same files
+    // again, which is how it clears after an upgrade without restarting the session.
+    let update = eclipse_core::update::Watch::for_env(&process_env, &cfg.update);
+    if let Some(line) = update.as_ref().and_then(|w| w.read()).map(|b| b.line()) {
+        eprintln!("{}", out.dim(&line));
+    }
     let plain_prompt = format!("{} ", out.cyan("you>"));
     loop {
         // Above the prompt, like a readout: rewritten each turn, never scrolled away mid-reply.
@@ -967,7 +984,7 @@ async fn repl(
         let settings = config_path
             .as_deref()
             .map(|path| (path, cfg.profile.as_deref()));
-        match repl_command(line, &mut session, &status, &out, settings) {
+        match repl_command(line, &mut session, &status, &out, settings, update.as_ref()) {
             None => {}
             Some(ReplStep::Quit) => break,
             Some(ReplStep::Say(text)) => {
@@ -1993,18 +2010,11 @@ fn run_upgrade(cli: &Cli, opts: upgrade::Opts) -> Result<upgrade::Verdict> {
     verdict
 }
 
-/// The update notice for a front door. With `print`, the one line it has (if any) goes to
-/// stderr — stdout stays the reply; the full-screen interface passes `false` and shows the line
-/// itself. The check comes back so the caller can let its refresh land before the process exits.
-fn start_update_notice(cfg: &Config, print: bool) -> eclipse_core::update::Check {
-    let check = eclipse_core::update::Check::start(&process_env, &cfg.update);
-    if let (true, Some(line)) = (print, &check.notice) {
-        eprintln!(
-            "{}",
-            Style::for_stderr().with_color_pref(cfg.cli.color).dim(line)
-        );
-    }
-    check
+/// The update check for a front door: the notice, which is said once per answer, and the
+/// refresh that may still be in flight. The badge is not here — it is the same comparison read
+/// again from the same cache, by whichever surface has a line to keep it on.
+fn start_update(cfg: &Config) -> eclipse_core::update::Check {
+    eclipse_core::update::Check::start(&process_env, &cfg.update)
 }
 
 async fn real_main() -> Result<()> {
@@ -3101,7 +3111,13 @@ async fn real_main() -> Result<()> {
                      `[cli] approval = \"ask\"` for the run that parks, or drop the flag"
                 );
             }
-            let update_check = start_update_notice(&cfg, true);
+            let update_check = start_update(&cfg);
+            if let Some(line) = update_check.notice.as_deref() {
+                eprintln!(
+                    "{}",
+                    Style::for_stderr().with_color_pref(cfg.cli.color).dim(line)
+                );
+            }
             let state = cfg.state_dir(&process_env)?;
             let agent = Agent::from_config(&cfg)?;
             let agent = match (cassette.as_deref(), replay_cassette.as_deref()) {
@@ -3281,7 +3297,7 @@ async fn real_main() -> Result<()> {
             let cfg = load_config(&cli)?;
             // The full-screen interface needs both ends of a terminal; a pipe, a script or
             // `--plain` gets the REPL, which is also what every test drives.
-            let update_check = start_update_notice(&cfg, !tui_ok);
+            let update_check = start_update(&cfg);
             if tui_ok {
                 let budget = resolved_budget_tokens(&agent, &cfg).await;
                 let mut status = build_status(&agent, &cfg, budget);
@@ -3319,7 +3335,7 @@ async fn real_main() -> Result<()> {
                     // `/settings` reads this file and `/set` writes it, so it has to be the file
                     // this process actually read, not the default one.
                     config_path: config_target(&cli).ok(),
-                    notice: update_check.notice.clone(),
+                    update: eclipse_core::update::Watch::for_env(&process_env, &cfg.update),
                     clear_on_exit: cfg.cli.clear_on_exit,
                     hook_notes,
                     // The same sandbox the model's `shell` gets: a bang command is the human's,
@@ -3460,7 +3476,7 @@ mod tests {
         for c in COMMANDS {
             for word in std::iter::once(c.name).chain(c.aliases.iter().copied()) {
                 let mut session = Some("s1".to_string());
-                let got = repl_command(word, &mut session, &status, &Style::plain(), None);
+                let got = repl_command(word, &mut session, &status, &Style::plain(), None, None);
                 if c.front.serves(Front::Repl) {
                     // `/set` with no argument is handled and says how to use it, which is not the
                     // same thing as unimplemented.
@@ -3506,7 +3522,7 @@ mod tests {
             "/exit now",
         ] {
             let mut session = None;
-            match repl_command(word, &mut session, &status, &Style::plain(), None) {
+            match repl_command(word, &mut session, &status, &Style::plain(), None, None) {
                 Some(ReplStep::Refused(why)) => assert!(why.contains("unknown"), "{word}: {why}"),
                 _ => panic!("{word:?} ran"),
             }
@@ -3518,16 +3534,23 @@ mod tests {
         let mut session = None;
         let status = repl_status();
         for line in ["hello", "hello /new", "what does /new do"] {
-            assert!(repl_command(line, &mut session, &status, &Style::plain(), None).is_none());
+            assert!(
+                repl_command(line, &mut session, &status, &Style::plain(), None, None).is_none()
+            );
         }
     }
 
     #[test]
     fn the_repl_help_is_the_table_for_the_repl_and_names_no_full_screen_command() {
         let mut session = None;
-        let Some(ReplStep::Say(help)) =
-            repl_command("/help", &mut session, &repl_status(), &Style::plain(), None)
-        else {
+        let Some(ReplStep::Say(help)) = repl_command(
+            "/help",
+            &mut session,
+            &repl_status(),
+            &Style::plain(),
+            None,
+            None,
+        ) else {
             panic!("/help did not print");
         };
         for name in ["/new", "/id", "/status", "/help", "/exit"] {
@@ -3543,13 +3566,13 @@ mod tests {
         let status = repl_status();
         let mut session = Some("abc".to_string());
         let Some(ReplStep::Say(id)) =
-            repl_command("/id", &mut session, &status, &Style::plain(), None)
+            repl_command("/id", &mut session, &status, &Style::plain(), None, None)
         else {
             panic!("/id did not print");
         };
         assert_eq!(id, "abc");
         assert!(matches!(
-            repl_command("/new", &mut session, &status, &Style::plain(), None),
+            repl_command("/new", &mut session, &status, &Style::plain(), None, None),
             Some(ReplStep::Say(_))
         ));
         assert!(session.is_none());

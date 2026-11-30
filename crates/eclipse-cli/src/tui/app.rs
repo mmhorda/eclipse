@@ -221,6 +221,13 @@ pub struct App {
     /// Pastes that were too big, or too multi-line, to sit in a one-line composer. The line shows
     /// a chip and this keeps the text, which goes back in on submit.
     pub pastes: Vec<Paste>,
+    /// The update badge, while the installed version is behind the newest answer. This is a
+    /// comparison, not a notice: it stays for as long as the install is behind, which is why it
+    /// is a field the loop re-reads rather than a line pushed into the transcript.
+    pub update: Option<eclipse_core::update::Behind>,
+    /// Where the badge is read from. `None` when there is nothing to watch: `[update] check =
+    /// "off"`, no install marker, or no state directory.
+    pub update_watch: Option<eclipse_core::update::Watch>,
 }
 
 /// A paste held aside. `chip` is what the composer shows, and is what the line is searched for
@@ -636,7 +643,24 @@ impl App {
             last_error: None,
             config_path: None,
             pastes: Vec::new(),
+            update: None,
+            update_watch: None,
         }
+    }
+
+    /// Ask the disk whether the badge has changed, and say so. Called on a tick: the check that
+    /// fills the cache runs in the background, so an answer that lands a second into the run has
+    /// to reach the screen without the loop waiting for it.
+    pub fn reread_update(&mut self) -> bool {
+        let Some(watch) = &self.update_watch else {
+            return false;
+        };
+        let now = watch.read();
+        if now == self.update {
+            return false;
+        }
+        self.update = now;
+        true
     }
 
     /// Show the session list. Replaces whatever the screen held: this is a switch, not a layer.

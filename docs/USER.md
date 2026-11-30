@@ -199,12 +199,25 @@ report of what is behind still follows.
 
 ### The update notice
 
-`eclipse run` and the interactive front door print one line, at most once per new commit,
-when a newer commit exists upstream:
+`eclipse run` prints one line, at most once per new commit, when a newer commit exists upstream:
 
 ```
 a newer eclipse is available (a1b2c3d, installed 9f8e7d6): run `eclipse upgrade` — this notice is `[update] check`, set it to "off" to stop it
 ```
+
+The interactive surfaces do not say it once, because once is not enough to act on. The
+full-screen interface keeps a line of its own at the top of the live region, right-aligned, for as
+long as the install is behind:
+
+```
+                                                              ↑ 0.6.1 available · eclipse upgrade
+```
+
+It is still there on the tenth run, and it goes on the first run after `eclipse upgrade` has
+replaced the install — the line is a comparison of `install.json` against the cached answer, not an
+acknowledgement you have to click. A source install names the seven-character commit instead of a
+version. The plain REPL has no region to repaint, so it prints the same line above its first prompt
+and again whenever `/status` runs.
 
 **This is the only outbound request Eclipse makes that is not a model call or something you
 asked for** (`fetch`, a plugin you installed, `eclipse upgrade`). It is one unauthenticated `GET`
@@ -214,10 +227,13 @@ identifier and no configuration — only the `User-Agent: eclipse/<version>` Git
 and, as with any request, the server sees your address.
 The answer and the time of the check are kept in `<state>/update.json`. A failure is silent
 and never delays or blocks a run, and it is not retried until the period is up. The line you
-see comes from the previous run's answer, so the first run after a check prints nothing.
+see comes from the previous run's answer, so the first run after a check prints nothing; the
+full-screen interface re-reads that cache about once a second, so an answer that lands during a
+session shows up in that session rather than the next one.
 
 To turn it off, set `check = "off"` under `[update]` in `config.toml`; nothing is requested
-then. It also stays quiet without an `install.json`, because there is nothing to compare.
+then, and no badge is shown — a cached answer from before the switch does not bring it back. It
+also stays quiet without an `install.json`, because there is nothing to compare.
 
 The question depends on the channel. A **source** install asks for the newest commit and says
 `a newer eclipse is available (a1b2c3d, installed 9f8e7d6)`; a **release** install asks for the
@@ -1517,10 +1533,26 @@ curl -H "Authorization: Bearer <web.auth_token>" \
 
 ### The scheduled upgrade check
 
-The gateway runs `eclipse upgrade --check` on a schedule — `[gateway] check_interval_hours`
-(default 6; `0` turns it off) — and logs what it found. It **never installs anything**: a
-version change is a decision, and the gateway is not the place to make it. The check runs in
-the same process that serves the dashboard, so a wedged tick cannot take the dashboard with it.
+The gateway asks on a schedule — `[gateway] check_interval_hours` (default 6; `0` turns it
+off) — and logs what it found. It **never installs anything**: a version change is a decision,
+and the gateway is not the place to make it. It asks through the library, not by running
+`eclipse upgrade --check`, and it writes the same `update.json` a CLI run reads: whichever asked
+first spares the other the request. The first check happens when the gateway starts if the cached
+answer is older than the period, so a machine that was off catches up instead of showing nothing
+for six hours.
+
+The dashboard reads that answer through `GET /api/update`, behind the same login as the rest of
+the API:
+
+```json
+{"installed": "0.7.0", "latest": "v0.8.0", "behind": true, "checked_at": 1796000000, "channel": "release"}
+```
+
+It is read-only — the path answers `GET` and nothing else — and the page uses it for one thing: a
+badge in the top right while `behind` is true, which opens a small panel naming both commands,
+`eclipse upgrade` and then `eclipse gateway restart`, because the first installs the new build and
+the second is what makes the dashboard run it. An answer older than a week is not a claim the page
+repeats, and `check = "off"` produces `behind: false` no matter what the cache holds.
 
 ## The REPL
 
