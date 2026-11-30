@@ -1441,10 +1441,14 @@ working directory is not yours, so a relative `--config` is resolved before it i
 ```sh
 eclipse gateway install     # write ~/.config/systemd/user/eclipse-gateway.service, enable it
 eclipse gateway run         # the foreground spelling of the same thing
-eclipse gateway status      # is the service up?
+eclipse gateway status      # is the service up? exit 1 when it is not
 eclipse gateway stop        # stop the service and disable the unit
 eclipse gateway uninstall   # stop, disable and remove the unit
 ```
+
+These exit non-zero when systemd did not do what was asked — an install that wrote the unit but
+could not enable it, a stop that left the process running. So a provisioning script can tell a
+half-install from an install instead of reading a green line over a gateway that is not serving.
 
 The unit is a **user** unit (`Restart=always`, `RestartSec=5`, `WantedBy=default.target`), the
 same shape as the cron timer — no root, no system unit. A *deliberate stop* is

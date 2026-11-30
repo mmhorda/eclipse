@@ -482,6 +482,11 @@ pub fn install_timer(style: &Style) -> Result<()> {
         );
         println!("  systemctl --user daemon-reload");
         println!("  systemctl --user enable --now {TIMER_NAME}");
+        // Both files are on disk and nothing ticks: a half-install that used to exit 0.
+        bail!(
+            "the units are written to {} but systemctl did not enable the timer — run the two commands above",
+            dir.display()
+        );
     }
     Ok(())
 }

@@ -171,22 +171,40 @@ pub fn install(style: &Style, profile: Option<&str>, config: Option<&Path>) -> R
         );
         println!("  systemctl --user daemon-reload");
         println!("  systemctl --user enable --now {SERVICE_NAME}");
+        // The unit file is on disk but nothing runs it: a half-install. Printing that and exiting 0
+        // told a provisioning script everything was fine.
+        bail!(
+            "the unit is written to {} but systemctl did not enable it — run the two commands above",
+            service_path.display()
+        );
     }
     Ok(())
 }
 
 /// `eclipse gateway stop`: stop the service and disable it. A deliberate stop stays stopped.
 pub fn stop(style: &Style) -> Result<()> {
-    let _ = std::process::Command::new("systemctl")
+    let took_it = std::process::Command::new("systemctl")
         .args(["--user", "disable", "--now", SERVICE_NAME])
-        .status();
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !took_it {
+        // The exit status was ignored here, so a failed stop printed a green "stopped and disabled"
+        // over a gateway that was still running and still reachable.
+        bail!(
+            "systemctl could not stop {SERVICE_NAME}; it may still be running — \
+             `eclipse gateway status` and `journalctl --user -u {SERVICE_NAME}` say what happened"
+        );
+    }
     println!("{} {}", style.green("stopped and disabled"), SERVICE_NAME);
     Ok(())
 }
 
 /// `eclipse gateway uninstall`: stop, disable, remove the unit.
 pub fn uninstall(style: &Style) -> Result<()> {
-    stop(style)?;
+    // Stopping first is the intent, but refusing to remove the unit because systemctl is
+    // unavailable leaves the files behind and fixes nothing. Remove them, then report the stop.
+    let stopped = stop(style);
     let path = units_dir()?.join(SERVICE_NAME);
     if path.exists() {
         std::fs::remove_file(&path)?;
@@ -195,7 +213,9 @@ pub fn uninstall(style: &Style) -> Result<()> {
     let _ = std::process::Command::new("systemctl")
         .args(["--user", "daemon-reload"])
         .status();
-    Ok(())
+    // The unit is gone, so it cannot come back on its own — but a process may still be running, and
+    // a green exit would hide it.
+    stopped
 }
 
 /// `eclipse gateway install --help`-style status line: is the service up?
