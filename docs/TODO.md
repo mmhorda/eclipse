@@ -116,6 +116,11 @@ the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved
 
 ## Now — the release
 
+**Released: 0.6.0 (2026-11-30)** — M23, M24, M25 and M26 are in it, and M25 shipped as the
+third binary (`eclipse-gateway`, its own crate; `eclipse-web` is the library plus a thin
+dashboard binary). What is left of the plan is the `Later` list, which starts with the
+auxiliaries (search, sight, hands) and the setup wizard that walks through them.
+
 **State:** every milestone through **M23** is done. M23 landed after 0.4.1 and is unreleased; the
 plan for the three was agreed with Max on 2026-11-29, in the order he set: the two small
 user-facing ones first, the gateway after — it is the one that wants the other two already there,

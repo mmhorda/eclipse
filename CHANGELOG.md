@@ -6,6 +6,39 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.6.0] — 2026-11-30
+
+### The whole thing stays up
+
+The dashboard, the API and the scheduled check are one process now, and that process is what a
+user unit runs. Before this, three things had to be started by hand and remembered: the
+dashboard, the update check and nothing at all that answered an OpenAI-shaped request.
+
+**The gateway (`eclipse-gateway`).** A new binary and its own crate. It serves the dashboard's
+routes unmodified, merges `POST /v1/chat/completions`, and runs two background jobs: a minute
+probe of the provider so `/healthz` is a read rather than a timeout inside a conversation, and
+`eclipse upgrade --check` every `[gateway] check_interval_hours` whose verdict is logged and
+nothing more — a version change stays a decision. `eclipse gateway install` writes and enables
+`eclipse-gateway.service` (`Restart=always`, `WantedBy=default.target`, `Documentation=` the
+installed `USER.md`); `run`, `stop`, `status` and `uninstall` are the rest of the family. Cron
+keeps its own systemd timer, so a wedged tick still cannot take the dashboard with it.
+
+**The layout.** `eclipse-web` is a library (`eclipse_web::{app,startup}`) plus a thin dashboard
+binary; the gateway depends on that library, so the two can never disagree about what a profile
+or a login token means. Three binaries ship: `eclipse`, `eclipse-web`, `eclipse-gateway` — in
+`install.sh`, in the release tarball, and in the `upgrade` path that verifies them.
+
+**The API.** `Authorization: Bearer <token>` — the same `web.auth_token` the dashboard uses, so
+there is no second credential to keep. A browser cookie does not ride an API call. A
+conversation is flattened to one prompt, each call gets a fresh session with `DenyAll` approvals,
+`stream: true` is refused with a 400 instead of a silently non-streamed 200, and `model` /
+`max_tokens` / `max_completion_tokens` are accepted and ignored rather than mis-mapped. The
+loopback origin guard covers both halves: a foreign `Host` or `Origin` is refused with a 403.
+
+**Verified live**, not only in tests: installed on a second box from a source checkout, unit
+enabled and running, one pid answering dashboard + API + health, `kill -9` bringing it back on a
+new pid, and a real completion through the API with the token from `.env`.
+
 ## [0.5.5] — 2026-11-30
 
 ### The window holds the work, not the thinking
