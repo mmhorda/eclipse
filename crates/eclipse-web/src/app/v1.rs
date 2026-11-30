@@ -48,7 +48,9 @@ fn text_of(content: Option<Value>) -> String {
                 if ty != "text" {
                     return None;
                 }
-                p.get("text").and_then(|t| t.as_str()).map(|t| t.to_string())
+                p.get("text")
+                    .and_then(|t| t.as_str())
+                    .map(|t| t.to_string())
             })
             .collect::<Vec<_>>()
             .join("\n"),
@@ -89,10 +91,7 @@ pub fn flatten(messages: &[ApiMessage]) -> String {
 /// accepted here: an API call that silently rides a browser session is a surprise for a
 /// script that should send its own credential.
 pub fn bearer_ok(headers: &HeaderMap, token: &str) -> bool {
-    let Some(value) = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-    else {
+    let Some(value) = headers.get("authorization").and_then(|v| v.to_str().ok()) else {
         return false;
     };
     let Some(stripped) = value.strip_prefix("Bearer ") else {
@@ -146,13 +145,7 @@ pub async fn chat_completions(
         output_schema: None,
     };
     let result = agent
-        .run_with(
-            Some(&session_id),
-            &prompt,
-            &DenyAll,
-            &|_event| {},
-            &opts,
-        )
+        .run_with(Some(&session_id), &prompt, &DenyAll, &|_event| {}, &opts)
         .await;
     match result {
         Ok(run) => {
@@ -191,10 +184,22 @@ mod tests {
     #[test]
     fn flatten_keeps_roles_and_system_prefix() {
         let messages = vec![
-            ApiMessage { role: "system".into(), content: Some(json!("be brief")) },
-            ApiMessage { role: "user".into(), content: Some(json!("hi")) },
-            ApiMessage { role: "assistant".into(), content: Some(json!("hello")) },
-            ApiMessage { role: "user".into(), content: Some(json!("again")) },
+            ApiMessage {
+                role: "system".into(),
+                content: Some(json!("be brief")),
+            },
+            ApiMessage {
+                role: "user".into(),
+                content: Some(json!("hi")),
+            },
+            ApiMessage {
+                role: "assistant".into(),
+                content: Some(json!("hello")),
+            },
+            ApiMessage {
+                role: "user".into(),
+                content: Some(json!("again")),
+            },
         ];
         let out = flatten(&messages);
         assert!(out.starts_with("[system instruction]\nbe brief"));
@@ -206,8 +211,14 @@ mod tests {
     #[test]
     fn flatten_drops_empty_parts() {
         let messages = vec![
-            ApiMessage { role: "user".into(), content: None },
-            ApiMessage { role: "user".into(), content: Some(json!("real")) },
+            ApiMessage {
+                role: "user".into(),
+                content: None,
+            },
+            ApiMessage {
+                role: "user".into(),
+                content: Some(json!("real")),
+            },
         ];
         assert_eq!(flatten(&messages), "[user]\nreal");
     }

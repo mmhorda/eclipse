@@ -298,6 +298,11 @@ pub struct AppState {
     /// run loads is the file, so what a page shows has to be the file too.
     pub config_path: Option<std::path::PathBuf>,
     pub profile: Option<String>,
+    /// The install root whose cron state is probed by /healthz. `None` in unit tests.
+    pub cron_root: Option<std::path::PathBuf>,
+    /// Last model-reachability probe, cached so /healthz is not a slow request every hit.
+    /// `(when, reachable)`; `None` when no probe has run yet.
+    pub model_probe: Arc<std::sync::Mutex<Option<(std::time::Instant, bool)>>>,
 }
 
 impl AppState {
@@ -323,7 +328,15 @@ impl AppState {
             logins: Logins::new(login_ttl),
             config_path: None,
             profile: None,
+            cron_root: None,
+            model_probe: Arc::new(std::sync::Mutex::default()),
         }
+    }
+
+    /// Where cron state lives, for the health check.
+    pub fn with_cron_root(mut self, root: std::path::PathBuf) -> Self {
+        self.cron_root = Some(root);
+        self
     }
 
     /// Where this process reads its config from, for the settings page.
@@ -769,10 +782,29 @@ async fn index(State(st): State<Shared>, headers: HeaderMap) -> Html<String> {
 }
 
 async fn health(State(st): State<Shared>) -> Json<serde_json::Value> {
+    let model_probe = (*st.model_probe.lock().unwrap_or_else(|e| e.into_inner()))
+        .map(|(when, ok)| json!({"reachable": ok, "at_secs_ago": when.elapsed().as_secs()}));
+    let cron = st.cron_root.as_ref().and_then(|root| {
+        eclipse_core::cron::load_state(root).ok().map(|state| {
+            let failed: Vec<&str> = state
+                .jobs
+                .iter()
+                .filter(|(_, j)| j.last_outcome.as_deref() == Some("failed"))
+                .map(|(name, _)| name.as_str())
+                .collect();
+            let last_tick = state.jobs.values().filter_map(|j| j.last_started_ms).max();
+            json!({
+                "failed_jobs": failed,
+                "last_tick_ms": last_tick,
+            })
+        })
+    });
     Json(json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
         "configured": st.agent.is_some(),
+        "model_reachable": model_probe,
+        "cron": cron,
     }))
 }
 
@@ -2160,8 +2192,10 @@ mod tests {
             json!({"messages": [{"role": "user", "content": "hello"}]}),
             None,
         );
-        req.headers_mut()
-            .insert("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}").parse().unwrap());
+        req.headers_mut().insert(
+            "cookie",
+            format!("{SESSION_COOKIE}={LOGIN_ID}").parse().unwrap(),
+        );
         let resp = router(st).oneshot(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
@@ -2461,6 +2495,36 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&text(resp).await).unwrap();
         assert_eq!(v["status"], "ok");
         assert_eq!(v["configured"], true);
+    }
+
+    #[tokio::test]
+    async fn health_reports_the_cron_state_when_a_root_is_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("state");
+        std::fs::create_dir_all(&root).unwrap();
+        let jobs = root.join("cron.json");
+        std::fs::write(
+            &jobs,
+            r#"{"jobs": {"brief": {"runs": 1, "last_started_ms": 1000, "last_finished_ms": 1100, "last_outcome": "failed"}}}"#,
+        ).unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let agent = Some(Arc::new(Agent::new(
+            Arc::new(Canned),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            "sys".into(),
+            3,
+        )));
+        let st = Arc::new(
+            authed(agent, store, "test-<model>", None).with_cron_root(dir.path().to_path_buf()),
+        );
+        let resp = router(st)
+            .oneshot(get_req("/healthz", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text(resp).await).unwrap();
+        assert_eq!(v["cron"]["failed_jobs"][0], "brief");
+        assert_eq!(v["cron"]["last_tick_ms"], 1000);
     }
 
     #[tokio::test]

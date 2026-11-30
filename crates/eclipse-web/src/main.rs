@@ -135,19 +135,98 @@ async fn main() -> Result<()> {
             (None, Some(e.to_string()))
         }
     };
-    let state = Arc::new(
-        AppState::new(agent, store, model_name, config_error, token, login_ttl)
-            // The settings page reads and writes this file, so the process has to say which one
-            // it was started with — including the overlay, which is where a profile's writes go.
-            .with_config_path(
-                args.config
-                    .clone()
-                    .or_else(|| eclipse_core::config::config_path(&process_env)),
-                // The profile actually served: `default_profile` may have chosen it, and a write
-                // belongs in the overlay of the profile whose settings the page is showing.
-                Some(cfg.profile_name().to_string()).filter(|p| p != "default"),
-            ),
-    );
+    let cron_root = eclipse_core::config::home_root(&process_env);
+    let mut state = AppState::new(agent, store, model_name, config_error, token, login_ttl)
+        // The settings page reads and writes this file, so the process has to say which one
+        // it was started with — including the overlay, which is where a profile's writes go.
+        .with_config_path(
+            args.config
+                .clone()
+                .or_else(|| eclipse_core::config::config_path(&process_env)),
+            // The profile actually served: `default_profile` may have chosen it, and a write
+            // belongs in the overlay of the profile whose settings the page is showing.
+            Some(cfg.profile_name().to_string()).filter(|p| p != "default"),
+        );
+    if let Some(root) = cron_root {
+        // The cron state the health check reads.
+        state = state.with_cron_root(root);
+    }
+    let state = Arc::new(state);
+
+    // Probe the provider once a minute so /healthz stays a read, never a slow request.
+    if let Some(agent) = state.agent.clone() {
+        let cfg = cfg.clone();
+        let probe_state = state.clone();
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop {
+                interval.tick().await;
+                let (model, endpoint) = match agent.route_infos().into_iter().next() {
+                    Some(r) => (r.model, r.endpoint),
+                    None => (cfg.provider.model.clone(), cfg.provider.base_url.clone()),
+                };
+                let reachable = eclipse_core::provider::advertised_context_window(
+                    &endpoint,
+                    cfg.provider.api_key.as_deref(),
+                    &model,
+                    std::time::Duration::from_secs(2),
+                )
+                .await
+                .is_some();
+                *probe_state
+                    .model_probe
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) =
+                    Some((std::time::Instant::now(), reachable));
+            }
+        });
+    }
+
+    // The scheduled upgrade check: log what it found, never install it. A version change is a
+    // decision, and the gateway is not the place to make it.
+    if cfg.gateway.check_interval_hours > 0 {
+        let interval = std::time::Duration::from_secs(cfg.gateway.check_interval_hours * 3600);
+        let eclipse_bin = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("eclipse")))
+            .unwrap_or_else(|| std::path::PathBuf::from("eclipse"));
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(interval).await;
+                let bin = eclipse_bin.clone();
+                let out = tokio::task::spawn_blocking(move || {
+                    std::process::Command::new(bin)
+                        .args(["upgrade", "--check"])
+                        .output()
+                })
+                .await;
+                match out {
+                    Ok(Ok(o)) => {
+                        let stdout = String::from_utf8_lossy(&o.stdout);
+                        let stderr = String::from_utf8_lossy(&o.stderr);
+                        eprintln!(
+                            "[upgrade] {} (exit {}) {}",
+                            if o.status.success() {
+                                "current"
+                            } else {
+                                "behind"
+                            },
+                            o.status
+                                .code()
+                                .map(|c| c.to_string())
+                                .unwrap_or_else(|| "?".into()),
+                            stdout.trim()
+                        );
+                        if !stderr.trim().is_empty() && !o.status.success() {
+                            eprintln!("[upgrade] {}", stderr.trim());
+                        }
+                    }
+                    Ok(Err(e)) => eprintln!("[upgrade] could not run: {e}"),
+                    Err(e) => eprintln!("[upgrade] task failed: {e}"),
+                }
+            }
+        });
+    }
 
     let listener = tokio::net::TcpListener::bind(addr)
         .await

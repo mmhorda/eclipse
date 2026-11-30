@@ -866,6 +866,24 @@ impl Default for WebConfig {
     }
 }
 
+/// `[gateway]`: the one long-lived process that keeps the whole thing running.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GatewayConfig {
+    /// How often the gateway runs the update check and logs what it found. Log-only: a version
+    /// change is a decision, and the gateway is not the place to make it. `0` turns the check
+    /// off.
+    pub check_interval_hours: u64,
+}
+
+impl Default for GatewayConfig {
+    fn default() -> Self {
+        Self {
+            check_interval_hours: 6,
+        }
+    }
+}
+
 /// How long a dashboard login lasts before the browser has to sign in again.
 pub const DEFAULT_SESSION_TTL_HOURS: u64 = 12;
 
@@ -997,6 +1015,7 @@ pub struct Config {
     pub sessions: SessionsConfig,
     pub plugins: PluginsConfig,
     pub web: WebConfig,
+    pub gateway: GatewayConfig,
     pub cli: CliConfig,
     pub update: UpdateConfig,
     pub hooks: HooksConfig,
