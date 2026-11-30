@@ -2295,7 +2295,11 @@ verdict and never installing.
 
 **Where the CLI fits.** `eclipse gateway install|run|stop|uninstall|status` lives in
 `crates/eclipse-cli/src/gateway_cli.rs`; `run` execs the sibling `eclipse-gateway` binary, and
-`install` points the unit at that sibling.
+`install` points the unit at that sibling. Both go through `service_env`: `--profile` and `--config`
+become `ECLIPSE_PROFILE`/`ECLIPSE_CONFIG` — as `Environment=` lines in the unit, and as the exec'd
+process's environment in `run` — because a user unit inherits nothing from the shell that installed
+it and served the default profile under another name without saying so. `service_env` also resolves
+a relative `--config` against the install-time working directory, since the unit does not run in it.
 
 ## Web dashboard internals
 

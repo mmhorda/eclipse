@@ -29,7 +29,15 @@ fn units_dir() -> Result<PathBuf> {
 /// The unit text. `Restart=always` is the point: a crash must not strand the dashboard.
 /// `SuccessExitStatus` is not used — a deliberate stop is `systemctl stop`, which is not a
 /// restart trigger.
-fn unit_text(gateway_bin: &Path, docs: &Path) -> String {
+///
+/// The profile and the config path ride in `Environment=`, not in `ExecStart`: the gateway reads
+/// both from the environment already (`ECLIPSE_PROFILE`, `ECLIPSE_CONFIG`), and a systemd value
+/// quoted as one string survives a path with a space, which an unquoted argv does not.
+fn unit_text(gateway_bin: &Path, docs: &Path, env: &[(String, String)]) -> String {
+    let environment: String = env
+        .iter()
+        .map(|(key, value)| format!("Environment=\"{key}={value}\"\n"))
+        .collect();
     format!(
         "[Unit]\n\
          Description=Eclipse gateway — dashboard and API on one pid\n\
@@ -37,7 +45,7 @@ fn unit_text(gateway_bin: &Path, docs: &Path) -> String {
          \n\
          [Service]\n\
          Type=simple\n\
-         ExecStart={}\n\
+         {environment}ExecStart={}\n\
          Restart=always\n\
          RestartSec=5\n\
          \n\
@@ -46,6 +54,30 @@ fn unit_text(gateway_bin: &Path, docs: &Path) -> String {
         docs.display(),
         gateway_bin.display()
     )
+}
+
+/// The `ECLIPSE_*` settings the gateway has to be given to serve the profile that was named.
+///
+/// `--profile` and `--config` are the same two settings spelled as flags, and a user unit inherits
+/// nothing from the shell that installed it — so an install that drops them serves whatever the
+/// default happens to be, under the name of a profile the person thinks they installed. A relative
+/// config path is made absolute here, because the unit's working directory is not this one.
+fn service_env(profile: Option<&str>, config: Option<&Path>) -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    if let Some(profile) = profile {
+        env.push(("ECLIPSE_PROFILE".to_string(), profile.to_string()));
+    }
+    if let Some(config) = config {
+        let absolute = if config.is_absolute() {
+            config.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(config))
+                .unwrap_or_else(|_| config.to_path_buf())
+        };
+        env.push(("ECLIPSE_CONFIG".to_string(), absolute.display().to_string()));
+    }
+    env
 }
 
 /// The `eclipse-gateway` binary the unit invokes: the sibling of the `eclipse` this process is.
@@ -63,8 +95,24 @@ pub fn web_bin() -> Result<PathBuf> {
     )
 }
 
+/// `eclipse gateway run`: the foreground spelling of what the unit does, in this terminal.
+///
+/// The same `ECLIPSE_*` the unit carries are set here, so "run it now" and "install it" serve the
+/// same profile — that is the promise the two spellings make to each other.
+pub fn run(profile: Option<&str>, config: Option<&Path>) -> Result<()> {
+    let bin = web_bin()?;
+    let mut command = std::process::Command::new(&bin);
+    for (key, value) in service_env(profile, config) {
+        command.env(key, value);
+    }
+    use std::os::unix::process::CommandExt;
+    // `exec` replaces this process when it works; it returns only when it could not.
+    let err = command.exec();
+    bail!("could not start {}: {err}", bin.display())
+}
+
 /// `eclipse gateway install`: write the unit and enable it.
-pub fn install(style: &Style) -> Result<()> {
+pub fn install(style: &Style, profile: Option<&str>, config: Option<&Path>) -> Result<()> {
     let _ = std::env::current_exe();
     let gateway = web_bin()?;
     let dir = units_dir()?;
@@ -75,8 +123,14 @@ pub fn install(style: &Style) -> Result<()> {
         .join("docs")
         .join("USER.md");
     let service_path = dir.join(SERVICE_NAME);
-    std::fs::write(&service_path, unit_text(&gateway, &docs))?;
+    let env = service_env(profile, config);
+    std::fs::write(&service_path, unit_text(&gateway, &docs, &env))?;
     println!("{} {}", style.green("wrote"), service_path.display());
+    // Named, because this is what the unit will serve — an install that quietly served the default
+    // profile was the whole defect.
+    for (key, value) in &env {
+        println!("{} {key}={value}", style.dim("  pinned"));
+    }
 
     let ran = std::process::Command::new("systemctl")
         .args(["--user", "daemon-reload"])
@@ -181,9 +235,58 @@ mod tests {
     fn the_unit_points_at_the_gateway_binary_and_restarts() {
         let path = Path::new("/usr/local/bin/eclipse-gateway");
         let docs = Path::new("/home/x/.eclipse/docs/USER.md");
-        let text = unit_text(path, docs);
+        let text = unit_text(path, docs, &[]);
         assert!(text.contains("ExecStart=/usr/local/bin/eclipse-gateway"));
         assert!(text.contains("Restart=always"));
         assert!(text.contains("WantedBy=default.target"));
+        // A plain install pins nothing: the gateway then reads the configured default.
+        assert!(!text.contains("Environment="), "{text}");
+    }
+
+    /// The profile named on the command line is the profile the unit serves. A user unit inherits
+    /// nothing from the shell that wrote it, so dropping the flag installed the default under
+    /// another name.
+    #[test]
+    fn the_unit_carries_the_profile_and_the_config_it_was_installed_for() {
+        let path = Path::new("/usr/local/bin/eclipse-gateway");
+        let docs = Path::new("/home/x/.eclipse/docs/USER.md");
+        let env = service_env(Some("work"), Some(Path::new("/srv/eclipse/work.toml")));
+        let text = unit_text(path, docs, &env);
+        assert!(
+            text.contains("Environment=\"ECLIPSE_PROFILE=work\"\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Environment=\"ECLIPSE_CONFIG=/srv/eclipse/work.toml\"\n"),
+            "{text}"
+        );
+        // In the environment, not the argv: `ExecStart` stays the bare binary, as the test above
+        // pins, and a value with a space needs no quoting of its own.
+        assert!(
+            text.contains("ExecStart=/usr/local/bin/eclipse-gateway\n"),
+            "{text}"
+        );
+    }
+
+    /// A profile on its own is a complete claim; the config keeps whatever the loader picks.
+    #[test]
+    fn a_profile_alone_pins_only_the_profile() {
+        let env = service_env(Some("work"), None);
+        assert_eq!(
+            env,
+            vec![("ECLIPSE_PROFILE".to_string(), "work".to_string())]
+        );
+    }
+
+    /// The unit's working directory is not this one, so a relative `--config` has to be resolved
+    /// before it is written down — otherwise the unit reads a different file, or none.
+    #[test]
+    fn a_relative_config_path_is_made_absolute() {
+        let env = service_env(None, Some(Path::new("conf/eclipse.toml")));
+        assert_eq!(env.len(), 1);
+        assert_eq!(env[0].0, "ECLIPSE_CONFIG");
+        let written = Path::new(&env[0].1);
+        assert!(written.is_absolute(), "{}", env[0].1);
+        assert!(written.ends_with("conf/eclipse.toml"), "{}", env[0].1);
     }
 }
