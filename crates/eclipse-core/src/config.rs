@@ -702,6 +702,10 @@ pub struct ToolsConfig {
     /// File tools are confined to this directory. Defaults to the current directory.
     pub workspace_root: Option<PathBuf>,
     pub read_file: Policy,
+    /// The `search_files` tool: a read-only walk of the workspace. `allow` for the same reason as
+    /// `read_file` — the tree it walks is confined, and a prompt per search is the noise that
+    /// teaches people to approve without reading.
+    pub search_files: Policy,
     pub write_file: Policy,
     /// Above this many bytes, clobbering an existing file with `write_file` needs `force`.
     /// A rewrite carries the whole file as a tool-call argument, and that argument stays in the
@@ -804,6 +808,7 @@ impl Default for ToolsConfig {
         Self {
             workspace_root: None,
             read_file: Policy::Allow,
+            search_files: Policy::Allow,
             // The file tools confine every path to the workspace (and the scripts directory) and
             // refuse the rest, so the refusal — not a prompt — is what keeps them honest. Asking
             // on top of a boundary that already holds is the noise that teaches `y`.

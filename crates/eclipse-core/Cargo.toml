@@ -10,6 +10,7 @@ rust-version.workspace = true
 async-trait.workspace = true
 futures-util.workspace = true
 getrandom.workspace = true
+regex-automata = "0.4"
 reqwest.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

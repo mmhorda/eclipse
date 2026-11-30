@@ -1715,6 +1715,7 @@ The model can call:
 | Tool | Default | What it does |
 |------|---------|--------------|
 | `read_file` | `allow` | Read a UTF-8 regular file inside the workspace (output capped at `max_output_bytes`). |
+| `search_files` | `allow` | Find where something is, without reading files one at a time: a regex over the lines of every file under a path, or a glob over their names (see [Finding things](#finding-things)). |
 | `write_file` | `allow` | Create or overwrite a file inside the workspace, or inside the scripts directory (creates parent directories; no size limit on the content). |
 | `patch` | `allow` | Edit part of a file that already exists: the text to replace and the text to put there instead. The old text must occur exactly once, or `replace_all` says it meant every one. Returns a small diff. Indentation and trailing spaces are forgiven when nothing matches verbatim, and it says so. |
 | `shell` | `ask` | Run a command in the workspace root with a timeout and output cap. An optional `cwd` runs it in another directory inside the workspace, in the scripts directory or inside a skill's own directory; any other directory is refused. The scripts directory is first on `PATH`. |
@@ -1727,6 +1728,40 @@ The model can call:
 
 Policies: `deny` hides the tool from the model and refuses to run it; `ask` runs it
 only if the front-end approver says yes; `allow` runs it without asking.
+
+### Finding things
+
+`search_files` answers the question `read_file` cannot — "where does this appear?" — and it is
+the one tool whose *answer* is shaped like a grep, because that is what a model can act on:
+
+```
+search_files {"pattern": "fn confine", "file_glob": "*.rs"}
+crates/eclipse-core/src/tools.rs:817:pub fn confine(root: &Path, requested: &str) -> Result<PathBuf, ToolError> {
+
+search_files {"pattern": "confine", "output_mode": "count"}
+crates/eclipse-core/src/tools.rs:9
+crates/eclipse-core/src/tools_search.rs:6
+
+search_files {"target": "files", "pattern": "*.toml", "order": "modified"}
+Cargo.toml
+crates/eclipse-cli/Cargo.toml
+```
+
+- **`pattern` is a regex, matched one line at a time** (`(?i)` for case, `foo|bar` for either).
+  A pattern that will not compile is refused with the parser's own sentence, before anything is
+  walked. `target: "files"` matches *names* instead: `*.rs` is a glob, and a pattern with no `*`
+  or `?` in it is a plain substring.
+- **It is a read, so it is not asked about.** The walk is rooted at
+  `[tools] workspace_root` exactly like a read is, and a `path` that leaves it is refused by the
+  tool rather than put to you as a question.
+- **It stops, and says where.** `limit` defaults to 50 matches (100 files); the last line of an
+  answer that hit it reads `[stopped at 50 matches — more may remain]`. `offset` pages through a
+  wide result, `context` prints lines either side of a match (`path-line-text` for context,
+  `path:line:text` for the match, the way `grep -C` does), and a `count` answer is a per-file
+  histogram.
+- **It does not walk `.git`, `node_modules`, `target`, `.venv`, `venv`, `__pycache__`** and it
+  does not follow symlinks. Files over 2 MiB and files that look binary are skipped, and the
+  answer says how many were, so "no match" never means "no match in what I happened to read".
 
 ### What a shell command may reach
 

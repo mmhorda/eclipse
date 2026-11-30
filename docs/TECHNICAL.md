@@ -1927,9 +1927,9 @@ fetch, and a loopback-only dashboard. **They reduce risk; they are not a sandbox
 Each built-in tool has `deny`, `ask` or `allow` (`[tools]`). `deny`: not advertised and
 dispatch refuses ("disabled by policy"). `ask`: the front-end `Approver` is consulted
 with a one-line summary; a negative answer returns "the user declined to run" to the
-model. `allow`: runs directly. Defaults: `read_file`, `write_file` and `patch` are `allow` — the
-workspace boundary, not a prompt, is what keeps them honest — and `shell`, `fetch`, `script`,
-`execute_code` and `delegate` are `ask`. The
+model. `allow`: runs directly. Defaults: `read_file`, `search_files`, `write_file` and `patch` are
+`allow` — the workspace boundary, not a prompt, is what keeps them honest — and `shell`, `fetch`,
+`script`, `execute_code` and `delegate` are `ask`. The
 dashboard approver and the CLI approver both decline on anything but an explicit
 approval (see below).
 
@@ -2050,7 +2050,7 @@ Three rules, in `tools_patch.rs`:
 `skill_manage patch` calls the same `hits()` and `splice()`: two tools that edit text must not
 end up forgiving different things.
 
-### Workspace confinement (`read_file`, `write_file`, `patch`)
+### Workspace confinement (`read_file`, `search_files`, `write_file`, `patch`)
 
 `confine` joins the requested path to the workspace root, normalises it lexically (so
 `..` is resolved), finds the **deepest existing ancestor** with `symlink_metadata`,
@@ -2071,6 +2071,22 @@ refused with a message naming **both** roots. This is not a hole in the workspac
 directory is the user's own config directory, and the approval prompt for such a write says
 "(scripts directory)". `read_file` has no such root, because the agent can read a script with
 `shell`. `write_file` does not set the executable bit; the agent runs `chmod +x`.
+
+`search_files` is confined by the same function and for the same reason, once per call: a
+`path` argument goes through `confine`, so a walk cannot start outside the workspace, and the walk
+itself **does not follow symlinks** — `confine` already refuses a path that leaves, but a walk that
+follows links can leave and come back, and "the file is in the workspace" is worth keeping a
+property of the path rather than of what it points at. Inside the walk it is bounded three ways,
+each reported in the answer rather than applied silently: `limit` matches (50) or files (100),
+with `offset` paging; `MAX_ENTRIES` (50 000) directory entries; `MAX_FILE_BYTES` (2 MiB) and a NUL
+sniff on the first 8 KiB per file. The output is stopped inside the tool at `max_output_bytes`
+minus a margin, so a page ends on a whole match and says which cap it hit instead of being cut
+mid-line by the registry's truncation.
+
+The matcher is `regex-automata`'s `meta::Regex` — the engine the `regex` crate wraps, already in
+the tree as a transitive dependency, so the tool costs no new code to build. Patterns are applied
+**one line at a time**: `(?m)` and a pattern spanning two lines do nothing, which is documented in
+the tool's own description rather than left to be discovered.
 
 Confinement is a check-then-use: a time-of-check/time-of-use window exists if something
 else swaps a path component for a symlink between the check and the open. This is not
@@ -2666,7 +2682,8 @@ script CI runs. Numbers move; the shape does not. What the tests actually exerci
 | Naming | `naming.rs` (5) | the first line becoming the name (collapsed, markdown noise stripped, punctuation-only refused), the cap cutting at a word and never inside a character, and `clean_reply` taking a JSON object while throwing away prose, the wrong key, eleven words, a full stop and the opening message handed back |
 | Cron | `cron.rs` (29) | a view carrying the next fire and what last ran, a schedule shown in the form an editor submits back (and `hourly` = `every 1h`), a draft refusing an empty prompt, a bad schedule (in the parser's words), a bad name and a `workdir` that is not a directory, a draft that says nothing about `enabled` still being enabled, a run reading back with its answer, its capped text and the count of what was cut, and a job switched off keeping its prompt and schedule while leaving `due` empty |
 | Session store | `session.rs` (59) | a person's title outranking the machine's and surviving a later attempt, the naming claim taken once and spent by a failure, a `delegate` child and an `api` session never claimed, a search finding a session by its name on both backends, the migration that adds the title columns to a hand-written old schema and records every existing title as a person's, message round trip (content, tool calls, tool call ids), dense `seq` ordering, persistence across handles, listing order/preview/title, corrupt row naming its `seq`, export (JSON shape, Markdown turns/calls/results/title), id and title validation, prune candidates (age/count/fallback), `auto_prune` outcomes incl. the 10 boundary and the protected session, memory round trip and validation and corruption, per-session scoping, `0600` database, lock exclusion (second holder refused, holder pid named, released on drop, per-session), the wait deadline, legacy import (once, idempotent, files kept, truncated tail dropped, mid-file corruption refused, sidecars imported verbatim, deleted sessions staying deleted), and search (text, tool arguments, hostile query syntax, hit position) |
-| Tools | `tools.rs` (39), `netguard.rs` (5), `html.rs` (5) | dispatch/policy (deny, ask, unknown, bad JSON), confinement (`..`, absolute, symlink, dangling symlink), `read_file` bounds, shell output cap, timeout, grandchild kill, SIGKILL escalation, allowlist; shell `cwd` accepted in the workspace and in a skill's directory (and a skill's own script running there) and refused for `/etc`, `..`, an escaping symlink, a missing path, a file, an empty value and a broken skill's directory; fetch scheme checks, SSRF rejection, no-redirect, HTML conversion, raw, non-HTML; pure IP classification; HTML-to-text; `shell` finding a script as a bare command with `ECLIPSE_SCRIPTS_DIR` set, an allowlisted `shell` not letting a script stand in for a program, `cwd` accepting the scripts directory with the refusal naming it, `write_file` writing the scripts directory (before it exists too), staying in the workspace otherwise, refusing every other path (absolute, `..`, symlink, sibling prefix) with both roots named, and the approval line saying "(scripts directory)" |
+| Tools | `tools.rs` (48), `netguard.rs` (5), `html.rs` (5) | dispatch/policy (deny, ask, unknown, bad JSON), confinement (`..`, absolute, symlink, dangling symlink), `read_file` bounds, shell output cap, timeout, grandchild kill, SIGKILL escalation, allowlist; shell `cwd` accepted in the workspace and in a skill's directory (and a skill's own script running there) and refused for `/etc`, `..`, an escaping symlink, a missing path, a file, an empty value and a broken skill's directory; fetch scheme checks, SSRF rejection, no-redirect, HTML conversion, raw, non-HTML; pure IP classification; HTML-to-text; `shell` finding a script as a bare command with `ECLIPSE_SCRIPTS_DIR` set, an allowlisted `shell` not letting a script stand in for a program, `cwd` accepting the scripts directory with the refusal naming it, `write_file` writing the scripts directory (before it exists too), staying in the workspace otherwise, refusing every other path (absolute, `..`, symlink, sibling prefix) with both roots named, and the approval line saying "(scripts directory)" |
+| Search | `tools_search.rs` (8) | a regex match with its line and `file_glob` narrowing it, the ignored directories not walked and a path above the workspace refused, `limit` reported rather than silently short (and `offset` paging to the next page), context lines marked `-` against the match's `:`, file names found by glob and `count`/`files_only` modes, a pattern that is not a regex refused by name before anything is walked, binary files skipped and said to be, and the glob matcher itself (`*`, `?`, `*.tar.gz`, no over-match) |
 | Context files | `context_files.rs` (13) | discovery from a nested directory to the repo root, the `$HOME` boundary, `.eclipse/AGENT.md`, plain-file precedence, per-layer placement and injection order, head+tail truncation with its marker, multi-byte safety, the total budget's drop order, a missing config directory, the skills index as the last labelled layer after `MEMORY.md` and outside the file budget, and the config reaching shared, profile and workspace skills and the index budget |
 | Memory | `memory.rs` (9) | parse/render round trip, add/patch/remove/list outcomes, the budget refusing and handing back entries, atomic replace with no temp files left, `0600`, two writers in sequence losing nothing, a missing file, removing the last entry, multi-line entries |
 | Skills | `skills.rs` (23) | every frontmatter shape the parser accepts (plain, quoted, flow, block, comments, empty, CRLF, BOM), nested and unknown keys ignored, each reported error (missing `name`, unterminated fence, empty body, unclosed quote or bracket, a directory, invalid UTF-8) and its reason, a broken skill kept out of the index and not shadowing a working one, precedence across the four roots with the winner's path named, category folders, the index's contents and its budget (drop order, the note, no index when nothing fits), the Hermes fixture loading unmodified, linked files, and path confinement including a symlink that leaves the directory |
