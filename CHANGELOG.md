@@ -6,6 +6,8 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.5.5] — 2026-11-30
+
 ### The window holds the work, not the thinking
 
 Two things were being paid for that could not do any more work.
