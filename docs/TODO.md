@@ -6,23 +6,22 @@ milestone below carries the design decisions already made so they are not re-lit
 
 - **Name:** Eclipse (repo, binaries, config/state directories, `ECLIPSE_*` env vars).
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
-- **Status:** 0.5.1, alpha, **public**. M1–M24, M25 (endpoint, unit, scheduled check, health) and M26 are done: the core loop, the CLI, the full-screen
-  TUI, the loopback dashboard, sessions in SQLite with search, streaming, cancellation,
-  approvals (in and out of process), plugins (command and MCP), profiles, skills, scripts,
-  `execute_code`, deferred tools, compaction, provider routes and fallback, structured output,
-  scheduled prompts and upgrades on both channels (a checkout, or a release tarball). **1 164
-  tests** at 0.5.1, `fmt` + `clippy -D warnings` clean, CI green on every push. **No open
-  issue:** M8 was the last one and closed with 0.4.1.
+- **Status:** 0.6.0, alpha, **public**. M1–M26 are done — the core loop, the CLI, the
+  full-screen TUI, the loopback dashboard, sessions in SQLite with search, streaming,
+  cancellation, approvals (in and out of process), plugins (command and MCP), profiles, skills,
+  scripts, `execute_code`, deferred tools, compaction, provider routes and fallback, structured
+  output, scheduled prompts and upgrades on both channels (a checkout, or a release tarball),
+  sessions pinned/renamed/deleted from the dashboard (M23) and the archive injected as memory
+  (M26, shipped off by default) — plus M25: the gateway, one process carrying the dashboard, the
+  OpenAI-compatible `/v1/chat/completions` endpoint, the scheduled upgrade check and one-line
+  health. **1 246 tests**, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (Apache-2.0), **public since 2026-11-28**, with
-  `v0.1.0`, `v0.2.0`, `v0.3.0`, `v0.3.1`, `v0.4.0` and `v0.4.1` tagged and released as x86_64
-  Linux tarballs with `SHA256SUMS`. The repository is the only remote copy, so a push is the
-  backup. The update notice works because the URL answers without a token.
-- **Since 0.3.0:** the dashboard takes a CSRF token for writes and no longer locks out a
-  browser reporting `Origin: null` (0.3.1); `shell` runs commands in a namespace through
-  bubblewrap — `process` by default, `fs` for a read-only machine (0.4.0–0.4.1). **Since 0.4.1
-  and unreleased:** M23 — sessions pinned, renamed and deleted from the dashboard — and M26 — the
-  archive injected as memory, shipped and off by default. **Next:** the release; the auxiliaries
-  and the session-recall/self-knowledge requests remain in the *Later* list.
+  `v0.1.0` through `v0.6.0` tagged and released as x86_64 Linux tarballs with `SHA256SUMS`.
+  The repository is the only remote copy, so a push is the backup. The update notice works
+  because the URL answers without a token.
+- **Since 0.4.1:** the dashboard can pin, rename and delete sessions (M23); the archive injects
+  as memory (M26); the gateway ships as its own binary (M25). **Next:** the *Later* list —
+  requests that need a design pass before they are work, not a queue of features.
 - **Read next:** [docs/USER.md](USER.md) for how it behaves today,
   [docs/TECHNICAL.md](TECHNICAL.md) for how it is built, [docs/RIG-STUDY.md](RIG-STUDY.md)
   for the gap analysis against rig.rs that M9–M15 come from.

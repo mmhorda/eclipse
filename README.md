@@ -189,15 +189,16 @@ disagree, the code wins; please fix the README.
 **No crate is published.** Nothing from this workspace is on crates.io or any other registry —
 `cargo publish` needs a registry, credentials and a decision on crate names, so it has not been run.
 Release **binaries** do exist: `.github/workflows/release.yml` builds `eclipse-v<version>-x86_64-
-unknown-linux-gnu.tar.gz` plus `SHA256SUMS` on a tag, and `v0.1.0` (2026-11-28) and `v0.2.0`
-(2026-11-29) carry both. What follows is the *crate packaging* that has been checked to work locally, and the
+unknown-linux-gnu.tar.gz` plus `SHA256SUMS` on a tag, and every tag from `v0.1.0` (2026-11-28)
+through `v0.6.0` carries both. What follows is the *crate packaging* that has been checked to work locally, and the
 reason the binary crates cannot be verified until `eclipse-core` is in a registry:
 
 - The manifests carry no `repository`/`homepage`/`documentation` URL (an invented one
   was removed; cargo warns about the missing metadata until a real URL is added).
-- `eclipse-cli` and `eclipse-web` depend on `eclipse-core` with both a path and
-  `version = "0.2.0"`, which is what a packaged manifest needs. Bump the three versions
-  together (`[workspace.package] version`) and that `version` requirement with them.
+- The internal dependencies are path-only (`eclipse-cli`, `eclipse-web` and
+  `eclipse-gateway` on `eclipse-core`; the gateway on `eclipse-web` as well). A packaged
+  manifest needs a `version` beside each path, so publishing means adding one requirement per
+  path and bumping `[workspace.package] version` with them.
 - Each crate lists a sensible file set with `cargo package --list -p <crate>`
   (sources, `Cargo.toml`, `Cargo.lock`; `eclipse-cli` also ships `tests/cli.rs`).
 - `cargo package --workspace --allow-dirty` was run offline earlier and succeeded for
@@ -332,12 +333,13 @@ Done (see the documentation above):
 - [x] Release packaging: fabricated repository URL removed, `eclipse-core` version requirement
       added, packaging verified locally where it can be (`eclipse-core` verifies green; the binary
       crates package via `--no-verify` but cannot be verified offline — see
-      [Release packaging](#release-packaging)). `v0.2.0` is tagged and public with a
+      [Release packaging](#release-packaging)). `v0.6.0` is the current tag, public, with an
       `x86_64-unknown-linux-gnu` tarball plus `SHA256SUMS`; no crate is published to a registry.
 
 Honest list of what is **not** implemented:
 
-- [ ] Multi-channel gateways (chat bots, email, messaging apps) — currently only CLI and web.
+- [ ] Multi-channel gateways (chat bots, email, messaging apps) — currently the CLI, the
+      dashboard and the gateway's OpenAI-compatible API, and nothing that speaks a chat network.
 - [ ] Native (non-OpenAI-compatible) provider APIs. The wire profile can reshape a request, not
       speak Anthropic's or Gemini's own protocol.
 - [ ] Any plugin runtime other than a command: no WASM, no embedded scripting, no plugin
@@ -346,7 +348,7 @@ Honest list of what is **not** implemented:
 - [ ] Published crates: `cargo publish` has not been run and needs a registry, credentials and a
       decision on crate names, so nothing is on crates.io. Release **binaries** are a different
       story and are done: `.github/workflows/release.yml` builds a tarball and `SHA256SUMS` on a
-      tag, and `v0.2.0` is public with both attached.
+      tag, and the tags from `v0.1.0` through `v0.6.0` are public with both attached.
 - [ ] Real sandboxing for `shell`: `[tools] shell_isolate` ships with its own namespaces —
       `process` (default) isolates the process view, `fs` adds a read-only root, a hidden-path list
       and an optional network switch, both under bubblewrap. Still not a complete sandbox: no

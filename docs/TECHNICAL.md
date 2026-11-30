@@ -27,25 +27,24 @@ not be verified are marked **(unverified)** and collected under
 
 ## Workspace and crate layout
 
-Cargo workspace, version `0.2.0`, edition 2021, `rust-version = 1.75` (declared, not
+Cargo workspace, version `0.6.0`, edition 2021, `rust-version = 1.75` (declared, not
 checked in CI), licence `Apache-2.0`.
 
 ```
-            ┌────────────┐   ┌─────────────────┐
-            │ eclipse-cli  │   │    eclipse-web    │
-            │ REPL / run │   │ axum, 127.0.0.1 │
-            └─────┬──────┘   └────────┬────────┘
-                  └────────┬──────────┘
-                     ┌─────▼──────┐
-                     │ eclipse-core │
-                     └────────────┘
+eclipse-cli      → eclipse-core
+eclipse-web      → eclipse-core
+eclipse-gateway  → eclipse-web, eclipse-core
 ```
+
+Three binaries over one library: `eclipse` (the CLI and the TUI), `eclipse-web` (the dashboard
+alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 
 | Crate | Kind | Responsibility |
 |-------|------|----------------|
 | `eclipse-core` | library | Everything that is not UI: config, wire types, provider client, tool registry and built-in tools, SSRF classification, HTML conversion, context management, the agent loop, the session store. |
-| `eclipse-cli` | binary `eclipse` | `clap` front-end: `setup`, `run`, the REPL and TUI, `config`, `sessions`, `skills`. Terminal approval prompt, ANSI styling, markdown rendering, line editing/history. |
+| `eclipse-cli` | binary `eclipse` | `clap` front-end: `setup`, `run`, `approve`, the REPL and TUI, `config`, `doctor`, `sessions`, `plugins`, `profiles`, `context`, `compact`, `memory`, `skills`, `scripts`, `models`, `tools`, `cron`, `upgrade`, `migrate`. Terminal approval prompt, ANSI styling, markdown rendering, line editing/history. |
 | `eclipse-web` | binary `eclipse-web` | `axum` loopback-only dashboard: login, session API, SSE chat, browser approvals. |
+| `eclipse-gateway` | binary `eclipse-gateway` | One process for the dashboard, the OpenAI-compatible `/v1/chat/completions` endpoint, the scheduled upgrade check and one-line health. |
 
 ### `eclipse-core` modules
 
