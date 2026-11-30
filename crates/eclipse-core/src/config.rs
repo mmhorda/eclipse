@@ -1210,8 +1210,21 @@ impl Config {
         // `.env` is read before the TOML is parsed, because the TOML can reference it:
         // `api_key = "${OPENAI_API_KEY}"` needs the value to exist by the time it is resolved.
         let dotenv = Dotenv::load(env, profile.as_deref())?;
-        // One lookup for the whole load: the real environment wins, `.env` fills the gaps.
-        let lookup = |k: &str| env(k).or_else(|| dotenv.values.get(k).cloned());
+        // One lookup for the whole load: the real environment wins, `.env` fills the gaps — and an
+        // empty `.env` value is a gap, not an answer. `process_env`, `${VAR}` interpolation and
+        // `pin_route` all treat empty as absent; a raw `.env` value was the one layer that did not,
+        // so a half-typed `ECLIPSE_API_KEY=` blanked the key the file already had and requests went
+        // out unauthenticated while looking like a server problem.
+        let lookup = |k: &str| {
+            env(k).or_else(|| {
+                dotenv
+                    .values
+                    .get(k)
+                    .filter(|v| !v.is_empty())
+                    .map(String::as_str)
+                    .map(str::to_string)
+            })
+        };
         let lookup: EnvFn<'_> = &lookup;
 
         let base_path = match explicit {
@@ -2761,6 +2774,44 @@ mod tests {
             .unwrap();
         assert_eq!(cfg.web.auth_token.as_deref(), Some(token.as_str()));
         assert_eq!(cfg.dotenv.files, vec![written.dotenv]);
+    }
+
+    /// A `.env` line with no value is a half-typed line, not a setting: every other layer treats
+    /// empty as absent, and the loader used to hand the raw empty string through — which blanked the
+    /// key the config file already had and made requests go out unauthenticated.
+    #[test]
+    fn an_empty_dotenv_value_is_absent_not_an_empty_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("root");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join(".env"),
+            "ECLIPSE_API_KEY=\nECLIPSE_MODEL=\nECLIPSE_BASE_URL=\n",
+        )
+        .unwrap();
+        let cfg_path = root.join("config.toml");
+        std::fs::write(
+            &cfg_path,
+            "[provider]\napi_key = \"sk-from-the-file\"\nmodel = \"keep-me\"\n\
+             base_url = \"http://127.0.0.1:9999/v1\"\n",
+        )
+        .unwrap();
+        let env = env_of(&[
+            ("ECLIPSE_HOME", root.to_str().unwrap()),
+            ("HOME", dir.path().to_str().unwrap()),
+        ]);
+
+        let cfg = Config::load_with_profile(Some(&cfg_path), None, &env).unwrap();
+        assert_eq!(
+            cfg.provider.api_key.as_deref(),
+            Some("sk-from-the-file"),
+            "an empty .env value must not blank the key"
+        );
+        assert_eq!(cfg.provider.model, "keep-me", "nor the model");
+        assert_eq!(
+            cfg.provider.base_url, "http://127.0.0.1:9999/v1",
+            "nor the base URL"
+        );
     }
 
     #[test]
