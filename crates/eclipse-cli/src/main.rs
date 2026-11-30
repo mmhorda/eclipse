@@ -1,6 +1,7 @@
 mod commands;
 mod compact_cli;
 mod cron_cli;
+mod farewell;
 mod gateway_cli;
 mod markdown;
 mod release;
@@ -1006,6 +1007,12 @@ async fn repl(
             Err(e) => eprintln!("{} {e:#}", out.red("error:")),
         }
     }
+    // The REPL draws no screen of its own, so there is nothing to clear: the same one line, with
+    // no escapes, so a session that ended cleanly says so instead of just going quiet.
+    farewell::print(
+        eclipse_core::config::ClearOnExit::Off,
+        &farewell::line(&status),
+    );
     Ok(())
 }
 
@@ -3268,6 +3275,7 @@ async fn real_main() -> Result<()> {
                     // this process actually read, not the default one.
                     config_path: config_target(&cli).ok(),
                     notice: update_check.notice.clone(),
+                    clear_on_exit: cfg.cli.clear_on_exit,
                     hook_notes,
                 };
                 tokio::task::block_in_place(|| tui::run(handle, agent, setup))?;

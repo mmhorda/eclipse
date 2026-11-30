@@ -688,6 +688,17 @@ fn repl_ends_cleanly_on_eof() {
         .output()
         .unwrap();
     assert!(out.status.success(), "{out:?}");
+    // A run that ends cleanly says so instead of going quiet — and the REPL draws no screen, so
+    // it says it without a single escape: the clearing is the full-screen interface's business.
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        text.contains("no turns"),
+        "the goodbye line says what happened: {text}"
+    );
+    assert!(
+        !text.contains('\u{1b}'),
+        "no escapes in a line-based exit: {text:?}"
+    );
 }
 
 /// A stub that answers every request it is given, and keeps listening until the test is done.

@@ -951,6 +951,8 @@ pub struct CliConfig {
     pub approval: Approval,
     /// How many commands the REPL remembers for arrow-up.
     pub history_size: usize,
+    /// What an interactive exit does to the screen.
+    pub clear_on_exit: ClearOnExit,
 }
 
 impl Default for CliConfig {
@@ -961,8 +963,27 @@ impl Default for CliConfig {
             approval: Approval::Ask,
             // Matches the constant the REPL used before this was configurable.
             history_size: 1000,
+            clear_on_exit: ClearOnExit::Screen,
         }
     }
+}
+
+/// What an interactive exit does to the screen: `[cli] clear_on_exit`.
+///
+/// The interface draws in the terminal's ordinary buffer, so its last frame survives the process
+/// and the shell prompt lands underneath it — which reads exactly like a crash. Clearing and
+/// printing one line says which of the two happened.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ClearOnExit {
+    /// Clear the visible screen and keep the scrollback. The default: what was scrolled past is
+    /// the reader's own copy/paste history, and this program deliberately does not own it.
+    #[default]
+    Screen,
+    /// Clear the visible screen and the scrollback behind it.
+    All,
+    /// Clear nothing; the goodbye line is simply printed where the frame ended.
+    Off,
 }
 
 /// How often the update notice asks the public repository for its latest commit.
@@ -2061,6 +2082,10 @@ deferred = []
 approval = "ask"
 # Commands remembered for arrow-up in the REPL.
 history_size = 1000
+# What an interactive exit does to the screen: "screen" clears what the interface drew and keeps
+# the scrollback, "all" clears that too, "off" clears nothing. Either way one line is printed, so
+# a clean exit cannot be mistaken for a crash.
+clear_on_exit = "screen"
 
 [web]
 host = "127.0.0.1"
