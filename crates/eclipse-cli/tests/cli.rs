@@ -4904,3 +4904,59 @@ fn config_set_with_a_profile_writes_the_overlay_that_actually_wins() {
         "and still leaves the shared file alone"
     );
 }
+
+/// `--approvals-out` promises "record the calls that wait, write them here, exit 3". With `--yes` —
+/// or `[cli] approval = "auto"` in the config, the same decision written down — nothing waits, so the
+/// run did not park, wrote no file, and exited 0. Accepted with no warning.
+#[test]
+fn approvals_out_is_refused_when_approvals_are_automatic() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(run(home.path(), &["config", "init"]).status.success());
+    let out_file = home.path().join("waiting.json");
+
+    for (args, why) in [
+        (
+            vec![
+                "-y",
+                "run",
+                "--approvals-out",
+                out_file.to_str().unwrap(),
+                "hello",
+            ],
+            "--yes",
+        ),
+        (
+            vec![
+                "run",
+                "--approvals-out",
+                out_file.to_str().unwrap(),
+                "hello",
+            ],
+            "[cli] approval = auto",
+        ),
+    ] {
+        if why == "[cli] approval = auto" {
+            assert!(run(home.path(), &["config", "set", "cli.approval", "auto"])
+                .status
+                .success());
+        }
+        let out = run(home.path(), &args);
+        assert!(
+            !out.status.success(),
+            "{why}: the pair is not a run that can park: {out:?}"
+        );
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        assert!(
+            err.contains("--approvals-out") && err.contains("nothing waits"),
+            "{why}: {err}"
+        );
+        assert!(
+            !out_file.exists(),
+            "{why}: and no file is written by a run that refused to start"
+        );
+        // Back to asking, so the next round tests its own spelling and not this one.
+        assert!(run(home.path(), &["config", "set", "cli.approval", "ask"])
+            .status
+            .success());
+    }
+}
