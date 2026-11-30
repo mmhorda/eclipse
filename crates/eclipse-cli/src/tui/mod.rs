@@ -18,7 +18,7 @@ use crate::farewell;
 use app::{Action, Activity, App, Approval, Block, NoteKind};
 use eclipse_core::approvals::{Decision, Pending};
 use eclipse_core::cancel::Cancel;
-use eclipse_core::runtime::{Agent, AgentEvent};
+use eclipse_core::runtime::{Agent, AgentEvent, RunOptions};
 use eclipse_core::tools::{AllowAll, Approver};
 use eclipse_core::Error;
 use ratatui::crossterm::event::{
@@ -448,6 +448,27 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                                 ask_models(&l, &mut app, &arg, &mut model);
                             }
                             Command::Sessions => ask_sessions(&l, &mut app),
+                            Command::Retry => {
+                                match crate::retry::target(l.agent.store(), app.session.as_deref())
+                                {
+                                    crate::retry::Retry::Refused(why) => {
+                                        app.note(NoteKind::Warn, why);
+                                    }
+                                    crate::retry::Retry::Ask(text) => {
+                                        // Not a question the transcript shows twice: the one on screen
+                                        // is the one being answered again, and the note says so.
+                                        app.note(NoteKind::Info, "retrying the last question");
+                                        submit_as(
+                                            &l,
+                                            &mut app,
+                                            &mut running_cancel,
+                                            text,
+                                            yes,
+                                            Sent::Again,
+                                        );
+                                    }
+                                }
+                            }
                             Command::Compress => {
                                 l.agent.compress_now();
                                 app.note(
@@ -1064,12 +1085,36 @@ fn paint(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Resu
     Ok(())
 }
 
+/// How this turn relates to the session: a question, or the last one sent again (#224).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Sent {
+    /// Becomes a user row in the store and a question in the transcript.
+    New,
+    /// It is already both. The attempt adds only what it produces — which is what keeps the store
+    /// holding one copy of the question however many times the answer was tried.
+    Again,
+}
+
 fn submit(l: &Loop, app: &mut App, running_cancel: &mut Option<Cancel>, text: String, yes: bool) {
-    // The line carried chips where the paste was; the model gets the paste.
+    submit_as(l, app, running_cancel, text, yes, Sent::New);
+}
+
+fn submit_as(
+    l: &Loop,
+    app: &mut App,
+    running_cancel: &mut Option<Cancel>,
+    text: String,
+    yes: bool,
+    how: Sent,
+) {
+    // The line carried chips where the paste was; the model gets the paste. A retry's text comes
+    // back from the store already expanded, and the chips it belonged to are long gone.
     let text = app.expand_pastes(&text);
-    app.pastes.clear();
-    app.history.push(&text);
-    app.blocks.push(Block::User(text.clone()));
+    if how == Sent::New {
+        app.pastes.clear();
+        app.history.push(&text);
+        app.blocks.push(Block::User(text.clone()));
+    }
     app.running = true;
     app.activity = Activity::Requesting;
     app.ticks = 0;
@@ -1102,8 +1147,15 @@ fn submit(l: &Loop, app: &mut App, running_cancel: &mut Option<Cancel>, text: St
             allows,
         };
         let approver: &dyn Approver = if yes { &allow } else { &ask };
+        // `resume` is the whole of the store's half: with it, no user row is appended and no
+        // `run_start` hook fires, so the request is built from the history that already holds the
+        // question. The attempt's own rows join that same question.
+        let opts = RunOptions {
+            resume: how == Sent::Again,
+            ..RunOptions::default()
+        };
         let result = agent
-            .run_cancellable(Some(&id), &text, approver, &sink, &cancel)
+            .run_cancellable_with(Some(&id), &text, approver, &sink, &cancel, &opts)
             .await;
         let outcome = match result {
             Ok(run) => {
@@ -1132,6 +1184,9 @@ enum Command {
     New,
     /// `/compress`: compact this session from the next request on.
     Compress,
+    /// `/retry`: the last question, again, against the same stored row (#224). The text is read in
+    /// the loop, because the store is the loop's to reach for.
+    Retry,
     /// Nothing ran: no such command here. The note saying so is already in the transcript.
     Unknown,
 }
@@ -1202,6 +1257,7 @@ fn command(app: &mut App, cmd: &str) -> Command {
             }
         }
         "/clear" => app.clear_transcript(),
+        "/retry" => return Command::Retry,
         "/compress" => return Command::Compress,
         "/resume" => return Command::Sessions,
         "/model" => return Command::Ask(arg.to_string()),
@@ -1448,6 +1504,18 @@ mod tests {
         // `2` is the session answer, reachable without counting arrows.
         assert_eq!(act(&mut a, key(KeyCode::Char('2'))), Action::None);
         assert_eq!(rx.try_recv(), Ok(Choice::Session));
+    }
+
+    /// `/retry` is a loop action, not a note: the text comes from the store, so the command has to
+    /// leave the app's hands (#224).
+    #[test]
+    fn retry_is_a_command_the_loop_answers() {
+        let mut a = app();
+        assert_eq!(command(&mut a, "/retry"), Command::Retry);
+        assert!(
+            a.blocks.is_empty(),
+            "it says nothing by itself: the loop has the store"
+        );
     }
 
     #[test]
@@ -1723,6 +1791,7 @@ mod tests {
             [
                 "/new",
                 "/resume",
+                "/retry",
                 "/model",
                 "/id",
                 "/settings",
@@ -1748,7 +1817,8 @@ mod tests {
         assert_eq!(act(&mut a, key(KeyCode::Char('j'))), Action::None);
         assert_eq!(
             a.menu.as_ref().and_then(|m| m.current()).map(|c| c.name),
-            Some("/model")
+            Some("/retry"),
+            "down, then j: /new, /resume, /retry"
         );
         assert_eq!(act(&mut a, key(KeyCode::Char('k'))), Action::None);
         assert_eq!(act(&mut a, key(KeyCode::BackTab)), Action::None);
@@ -1815,7 +1885,7 @@ mod tests {
         act(&mut a, key(KeyCode::Backspace));
         assert_eq!(menu_names(&a), ["/resume", "/settings", "/set", "/status"]);
         act(&mut a, key(KeyCode::Backspace));
-        assert_eq!(menu_names(&a).len(), 11, "back to the bare slash");
+        assert_eq!(menu_names(&a).len(), 12, "back to the bare slash");
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "an empty line has no menu");
 

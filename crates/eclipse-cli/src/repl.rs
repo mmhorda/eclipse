@@ -344,6 +344,7 @@ mod tests {
             shown,
             [
                 "/new",
+                "/retry",
                 "/id",
                 "/settings",
                 "/set",
