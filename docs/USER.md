@@ -148,11 +148,14 @@ then:
 2. Unpacks it and runs the unpacked `eclipse --version`, which has to name the tag just
    downloaded. A tarball for another platform, a truncated one, or one that is not what it says
    it is, is refused **before** anything is replaced.
-3. Copies the two binaries into `<prefix>/bin` and renames each over its target, so there is no
-   moment where a binary is missing. The previous binary is kept beside it as
-   `<name>.old`.
-4. Rewrites the install record last. A failure at any earlier point leaves an install that still
-   runs what it ran before.
+3. Copies the binaries into `<prefix>/bin` and renames each over its target, so there is no
+   moment where a binary is missing. The previous binary is kept beside it as `<name>.old`.
+   Replacing three files is three renames, not one: if one of them fails, the ones already
+   replaced are put back before the command returns, so a refused upgrade leaves the install as
+   it was. If even that restore fails, the error names the binary still carrying the new
+   version — a mixed install is reported, never silently left.
+4. Rewrites the install record last. A failure before this point leaves the marker naming the
+   version that is still installed.
 
 **Rollback** is the file the upgrade kept: `mv <prefix>/bin/eclipse.old <prefix>/bin/eclipse`
 (and the same for `eclipse-web`), then check `eclipse --version`. Nothing else is needed.

@@ -2240,14 +2240,18 @@ Then four checks, in this order, each of which leaves the install untouched when
    hand-written hash code is one more thing to get wrong, and a missing `sha256sum` is a named
    error rather than a silent skip.
 2. **Shape.** `tar -xzf` under `<state>/upgrade-<pid>/`, then the single directory it must contain,
-   then `eclipse` and `eclipse-web` at its top level — checked before either is copied.
+   then all three binaries (`eclipse`, `eclipse-web`, `eclipse-gateway`) at its top level — checked
+   before any of them is copied.
 3. **Identity.** The *unpacked* `eclipse --version` must print `eclipse <the tag's version>`. This
    is the check that catches a wrong-platform or truncated tarball, and the one that would catch a
    mirror serving something else under the right name.
-4. **Swap.** Both binaries are copied to a staging name beside each target (`.eclipse.new`), then
-   each is `rename`d over its target — atomic on one filesystem, so no moment has no binary — with
-   the previous file copied to `<name>.old` first. A failure while staging leaves both old
-   binaries in place.
+4. **Swap.** Every binary is copied to a staging name beside its target (`.eclipse.new`), then each
+   is `rename`d over its target — atomic on one filesystem, so no moment has no binary — with the
+   previous file copied to `<name>.old` first. A failure while *staging* leaves every old binary in
+   place. Replacing is three renames and cannot be atomic across them, so a failure there puts the
+   binaries already replaced back (renaming `<name>.old` over the target) before returning; if that
+   restore also fails, the error names the binary still carrying the new version instead of
+   reporting a clean rollback that did not happen.
 
 The record is rewritten last, atomically, with `version` set and `workspace`/`commit` null: an
 upgrade that died before this line is still reported as the version it replaced. The scratch tree
