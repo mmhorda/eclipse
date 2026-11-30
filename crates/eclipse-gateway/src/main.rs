@@ -152,6 +152,35 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_v1_route_takes_the_same_concurrency_slot_as_the_dashboard() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path());
+        // Everything the cap allows, held — as if four dashboard chats were in flight.
+        let held: Vec<_> = (0..eclipse_web::app::MAX_CONCURRENT_CHATS)
+            .map(|n| {
+                st.try_chat_slot()
+                    .unwrap_or_else(|| panic!("slot {n} is free"))
+            })
+            .collect();
+        let body = serde_json::json!({"messages": [{"role": "user", "content": "hello"}]});
+        let resp = gateway_router(st.clone())
+            .oneshot(req(body.clone(), Some(TOKEN)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        let text = body_text(resp).await;
+        assert!(text.contains("too many chats"), "{text}");
+
+        // The permits come back when the runs end, and the route works again.
+        drop(held);
+        let resp = gateway_router(st)
+            .oneshot(req(body, Some(TOKEN)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
     async fn a_v1_call_without_a_bearer_token_is_refused() {
         let dir = tempfile::tempdir().unwrap();
         let resp = gateway_router(state(dir.path()))
