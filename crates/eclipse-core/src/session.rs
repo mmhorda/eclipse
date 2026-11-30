@@ -1088,18 +1088,25 @@ impl SessionStore {
     pub fn delete(&self, id: &str) -> Result<()> {
         validate_id(id)?;
         self.with_db(|db| {
-            let n = db
-                .conn
-                .execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
+            // One transaction, because the two statements are one decision. `messages` rows go with
+            // the session by `ON DELETE CASCADE`, but `messages_fts` is a separate virtual table
+            // with no foreign key to lean on: a crash between the two deletes used to leave index
+            // rows pointing at messages that no longer existed, and every later `search()` then
+            // failed on the first one instead of answering.
+            let tx = db.conn.unchecked_transaction()?;
+            let n = tx.execute("DELETE FROM sessions WHERE id = ?1", params![id])?;
             if n == 0 {
+                // The transaction is dropped, which rolls it back: nothing was deleted, so there is
+                // nothing to commit.
                 return Err(Error::Session(format!("no such session {id:?}")));
             }
             if db.fts {
-                db.conn.execute(
+                tx.execute(
                     "DELETE FROM messages_fts WHERE session_id = ?1",
                     params![id],
                 )?;
             }
+            tx.commit()?;
             Ok(())
         })?;
         // The lock file is not in the database, and a stale one would keep naming a
@@ -1314,7 +1321,9 @@ impl SessionStore {
             })?;
             for row in rows {
                 let (session_id, seq, content) = row?;
-                out.push(hit(&db.conn, session_id, seq, &content)?);
+                if let Some(found) = hit(&db.conn, session_id, seq, &content)? {
+                    out.push(found);
+                }
             }
         } else {
             // `ESCAPE '\'` and an escaped literal: `%` and `_` mean themselves in a search box, so
@@ -1335,7 +1344,9 @@ impl SessionStore {
                 let (session_id, seq, body) = row?;
                 let message: Message = serde_json::from_str(&body)
                     .map_err(|e| Error::Session(format!("{session_id}:{seq}: {e}")))?;
-                out.push(hit(&db.conn, session_id, seq, &searchable(&message))?);
+                if let Some(found) = hit(&db.conn, session_id, seq, &searchable(&message))? {
+                    out.push(found);
+                }
             }
         }
         Ok(out)
@@ -1359,19 +1370,39 @@ pub struct SearchHit {
     pub snippet: String,
 }
 
-fn hit(conn: &Connection, session_id: String, seq: i64, content: &str) -> Result<SearchHit> {
-    let (at_ms, role): (i64, String) = conn.query_row(
-        "SELECT at_ms, role FROM messages WHERE session_id = ?1 AND seq = ?2",
-        params![session_id, seq],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    Ok(SearchHit {
+/// One hit, or `None` when the message it points at is gone.
+///
+/// The FTS index can name a row the `messages` table no longer holds — an index written by a build
+/// whose delete was two statements, or a crash inside one. That is a stale index entry, not a
+/// failure of the query, so it is dropped rather than turned into an error that would take every
+/// other hit with it.
+fn hit(
+    conn: &Connection,
+    session_id: String,
+    seq: i64,
+    content: &str,
+) -> Result<Option<SearchHit>> {
+    let found: Option<(i64, String)> = conn
+        .query_row(
+            "SELECT at_ms, role FROM messages WHERE session_id = ?1 AND seq = ?2",
+            params![session_id, seq],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        })?;
+    let Some((at_ms, role)) = found else {
+        return Ok(None);
+    };
+    Ok(Some(SearchHit {
         session_id,
         seq: seq.max(0) as usize,
         at_ms: at_ms.max(0) as u64,
         role,
         snippet: snippet(content, 160),
-    })
+    }))
 }
 
 /// A search string as a `LIKE` literal: `\`, `%` and `_` mean themselves in a search box, and the
@@ -2932,6 +2963,134 @@ mod tests {
 
         assert!(store.search("nothing-said-this", 10).unwrap().is_empty());
         assert!(store.search("   ", 10).unwrap().is_empty());
+    }
+
+    /// A delete that fails halfway leaves the session alone.
+    ///
+    /// The index delete is made to fail (here: the index table is gone, which is what a corrupt or
+    /// read-only index looks like from the caller's side). On a delete split across two unguarded
+    /// statements the session row is already gone by then — by way of `ON DELETE CASCADE`, its
+    /// messages too — so the caller is told the delete failed while it has in fact half-happened.
+    /// Inside one transaction the rollback takes it back.
+    #[test]
+    fn a_delete_that_fails_halfway_leaves_the_session_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.new_id();
+        store
+            .append(&id, &Message::user("an undeletable mention of widget"))
+            .unwrap();
+        if !store.with_db(|db| Ok(db.fts)).unwrap() {
+            return; // nothing to fail without an index
+        }
+        store
+            .with_db(|db| {
+                db.conn.execute_batch("DROP TABLE messages_fts")?;
+                Ok(())
+            })
+            .unwrap();
+
+        assert!(
+            store.delete(&id).is_err(),
+            "the failed delete is reported to the caller"
+        );
+
+        store
+            .with_db(|db| {
+                let sessions: i64 = db.conn.query_row(
+                    "SELECT count(*) FROM sessions WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(
+                    sessions, 1,
+                    "a delete that failed must not have half-happened"
+                );
+                let messages: i64 = db.conn.query_row(
+                    "SELECT count(*) FROM messages WHERE session_id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(messages, 1, "its messages are still there too");
+                Ok(())
+            })
+            .unwrap();
+
+        // And a second delete is not confused by the corpse: it still reports the session as live.
+        assert!(store.delete(&id).is_err());
+    }
+
+    /// A stale index row is not a search failure. Index entries can outlive the messages they name —
+    /// written by a build whose delete was two statements, or by a crash between them — and the old
+    /// `hit()` turned the first such row into an error that took every other hit with it.
+    #[test]
+    fn a_stale_index_row_is_skipped_rather_than_failing_the_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.new_id();
+        store
+            .append(&id, &Message::user("the live mention of widget"))
+            .unwrap();
+
+        // Simulate the half-deleted past: the message goes, its index row stays.
+        store
+            .with_db(|db| {
+                db.conn
+                    .execute("DELETE FROM messages WHERE session_id = ?1", params![id])?;
+                Ok(())
+            })
+            .unwrap();
+
+        let hits = store.search("widget", 10).unwrap();
+        assert!(
+            hits.is_empty(),
+            "the orphan is dropped, not fatal: {hits:?}"
+        );
+    }
+
+    /// Deleting a session takes its messages and its index rows together, in one transaction.
+    #[test]
+    fn deleting_a_session_leaves_nothing_of_it_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.new_id();
+        store
+            .append(&id, &Message::user("a deletable mention of widget"))
+            .unwrap();
+        let keep = store.new_id();
+        store
+            .append(&keep, &Message::user("a kept mention of widget"))
+            .unwrap();
+
+        store.delete(&id).unwrap();
+
+        store
+            .with_db(|db| {
+                let messages: i64 = db.conn.query_row(
+                    "SELECT count(*) FROM messages WHERE session_id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(messages, 0, "messages go with the session");
+                if db.fts {
+                    let indexed: i64 = db.conn.query_row(
+                        "SELECT count(*) FROM messages_fts WHERE session_id = ?1",
+                        params![id],
+                        |r| r.get(0),
+                    )?;
+                    assert_eq!(indexed, 0, "and so does the index, in the same transaction");
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let hits = store.search("widget", 10).unwrap();
+        assert_eq!(hits.len(), 1, "the other session is untouched: {hits:?}");
+        assert_eq!(hits[0].session_id, keep);
+        assert!(
+            store.delete(&id).is_err(),
+            "deleting it twice still says there is no such session"
+        );
     }
 
     /// Both backends answer "newest first". Without the ORDER BY, FTS5 answers in rowid order — which
