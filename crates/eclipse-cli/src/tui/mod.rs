@@ -939,8 +939,21 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                     }
                     'l' => app.clear_transcript(),
                     // Folding reasoning lives here because this is where the control keys are
-                    // dispatched; an arm after this one would never be reached.
-                    't' => app.toggle_thinking(),
+                    // dispatched; an arm after this one would never be reached. When everything
+                    // is already printed there is nothing to open in place, so the next paint
+                    // prints the last folded block's reasoning again, below it (#217).
+                    't' => {
+                        let opening = !app.show_thinking;
+                        app.toggle_thinking();
+                        // Only on the way open, and only when nothing is left on screen to open:
+                        // with a run in flight the block above is still being drawn, and `^T`
+                        // can reach it.
+                        app.echo = if opening && view::finished_blocks(app) == app.blocks.len() {
+                            view::last_folded_printed_reasoning(app)
+                        } else {
+                            None
+                        };
+                    }
                     _ => {}
                 }
                 return Action::None;
@@ -1031,6 +1044,18 @@ fn paint(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Resu
             let height = chunk.len() as u16;
             terminal.insert_before(height, move |buf| {
                 ratatui::widgets::Paragraph::new(ratatui::text::Text::from(chunk))
+                    .render(buf.area, buf);
+            })?;
+        }
+    }
+    // `^T` for history: a block that is already in the scrollback cannot be opened in place, so
+    // it is printed again below — a copy under a rule, appended, never an edit of what is above.
+    if let Some(index) = app.echo.take() {
+        let lines = view::reasoning_echo(app, index, width);
+        if !lines.is_empty() {
+            let height = lines.len() as u16;
+            terminal.insert_before(height, move |buf| {
+                ratatui::widgets::Paragraph::new(ratatui::text::Text::from(lines))
                     .render(buf.area, buf);
             })?;
         }
@@ -1546,6 +1571,42 @@ mod tests {
                 "so the next frame would print nothing"
             );
         }
+    }
+
+    /// `^T` after a finished run has nothing on screen to open, so it asks for the echo — and
+    /// still does not move the watermark (#217).
+    #[test]
+    fn a_toggle_on_a_finished_run_asks_for_the_echo() {
+        let mut a = app();
+        a.blocks.push(Block::Reasoning {
+            text: (1..=30).map(|i| format!("thought {i}\n")).collect(),
+            done: true,
+        });
+        a.blocks.push(Block::Reply {
+            text: "the answer".into(),
+            done: true,
+        });
+        a.freeze_printed(view::finished_blocks(&a));
+        let printed = view::line_offset_of(&a, a.printed, 80, 24);
+
+        act(
+            &mut a,
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+        );
+        assert!(a.show_thinking, "the toggle still flips the flag");
+        assert_eq!(a.echo, Some(0), "and asks the paint to print block 0 again");
+        assert_eq!(
+            view::line_offset_of(&a, a.printed, 80, 24),
+            printed,
+            "which is a copy below, not a reprint of what is above"
+        );
+
+        // Folding back asks for nothing: there is nothing to show.
+        act(
+            &mut a,
+            KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL),
+        );
+        assert_eq!(a.echo, None);
     }
 
     /// What `^T` does govern: the tail, which has not been printed yet.
