@@ -886,15 +886,22 @@ fn result_from(text: &str, limits: &Limits) -> Outcome {
     }
 }
 
+/// Whether a payload value is worth carrying into the handoff.
+///
+/// Written as a match, not an or-pattern: in `matches!(v, A | B | C(_) if guard)` the guard applies
+/// to every alternative, so a guard that asks `v.as_str()` silently makes the `Bool(false)`
+/// alternative unreachable. That is how `{"result": false}` came to count as content while a bare
+/// `null` did not.
 fn is_empty(value: &serde_json::Value) -> bool {
-    matches!(
-        value,
-        serde_json::Value::Null
-            | serde_json::Value::Bool(false)
-            | serde_json::Value::String(_) if value.as_str().map(str::is_empty).unwrap_or(false)
-    ) || matches!(value, serde_json::Value::Null)
-        || matches!(value, serde_json::Value::Array(items) if items.is_empty())
-        || matches!(value, serde_json::Value::Object(map) if map.is_empty())
+    match value {
+        serde_json::Value::Null => true,
+        serde_json::Value::Bool(false) => true,
+        serde_json::Value::String(text) => text.is_empty(),
+        serde_json::Value::Array(items) => items.is_empty(),
+        serde_json::Value::Object(map) => map.is_empty(),
+        // `true` and `0` are answers: a tool that says either said something.
+        serde_json::Value::Bool(true) | serde_json::Value::Number(_) => false,
+    }
 }
 
 fn payload_text(data: &serde_json::Value) -> String {
