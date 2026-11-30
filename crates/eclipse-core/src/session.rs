@@ -992,6 +992,18 @@ impl SessionStore {
             return Err(Error::Session(format!("no such session {id:?}")));
         }
         let body = serde_json::to_string(memory).map_err(|e| Error::Session(e.to_string()))?;
+        // The reader refuses a body over the cap, and `readable_memory` turns that error into "no
+        // memory" — so a record written past it is unreadable for the life of the session, and
+        // every later `memory()` call errors while the agent silently recompiles on each request.
+        // The store may not write what it cannot read back.
+        if body.len() as u64 > MAX_MEMORY_FILE_BYTES {
+            return Err(Error::Session(format!(
+                "{id}: memory would be {} bytes, over the {MAX_MEMORY_FILE_BYTES}-byte record \
+                 limit; store less, or raise `MAX_MEMORY_FILE_BYTES` in both the writer and the \
+                 reader",
+                body.len()
+            )));
+        }
         self.with_db(|db| {
             db.conn.execute(
                 "INSERT INTO memory (session_id, body) VALUES (?1, ?2)
@@ -2402,6 +2414,35 @@ mod tests {
             store.save_memory(&id, &m).is_err(),
             "a record this build cannot read is not written either"
         );
+    }
+
+    /// The store may not write a record its own reader refuses. Past the cap, `memory()` errors
+    /// for ever and `readable_memory` reports "no memory", so the session recompiles on every
+    /// request with no way back.
+    #[test]
+    fn a_memory_too_large_to_read_back_is_refused_at_the_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.new_id();
+        transcript(&store, &id);
+        let mut big = memory("## Log\n", 1, 2);
+        big.handoff.as_mut().unwrap().text = "x".repeat(MAX_MEMORY_FILE_BYTES as usize);
+        let err = store
+            .save_memory(&id, &big)
+            .expect_err("a record the reader would refuse is not written");
+        assert!(err.to_string().contains("record limit"), "{err}");
+        assert!(
+            store.memory(&id).unwrap().is_none(),
+            "nothing was stored, and the row did not become unreadable"
+        );
+
+        // The boundary itself is allowed: a record that serialises to exactly the cap reads back.
+        let mut fits = memory("## Log\n", 1, 2);
+        let overhead =
+            serde_json::to_string(&fits).unwrap().len() - fits.handoff.as_ref().unwrap().text.len();
+        fits.handoff.as_mut().unwrap().text = "x".repeat(MAX_MEMORY_FILE_BYTES as usize - overhead);
+        store.save_memory(&id, &fits).expect("the cap itself fits");
+        assert!(store.readable_memory(&id).is_some(), "and it reads back");
     }
 
     #[test]
