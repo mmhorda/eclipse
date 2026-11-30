@@ -106,30 +106,83 @@ pub fn danger(command: &str) -> Option<&'static str> {
 /// Leading `VAR=value` assignments and wrappers (`nohup`, `time`, `command`, `nice`, `env`) are
 /// skipped because they are not the program doing the work; a path is stripped to its last
 /// component, so `/bin/rm` is `rm`.
+///
+/// A shell is followed into its `-c` argument: `bash -c "rm -rf ./target"` deletes the directory
+/// exactly as the bare command does, and is the spelling a model reaches for as soon as there is a
+/// pipe. `bash script.sh` is deliberately not followed — that is a file, and reading it is the
+/// parser this module refuses to be.
 fn programs(lower: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for segment in lower.split(|c: char| ";|&()<>`\n".contains(c)) {
-        for word in segment.split_whitespace() {
-            if word.contains('=') && !word.starts_with('-') {
-                continue; // VAR=value
+    programs_into(lower, &mut out, 0);
+    out
+}
+
+/// How many `bash -c 'bash -c …'` layers are followed. Each layer is a shorter string, so this
+/// bounds absurd input rather than deciding what counts.
+const SHELL_DEPTH: usize = 4;
+
+/// The shells whose `-c` argument is a command line of its own.
+const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "mksh", "ash", "fish"];
+
+fn programs_into(command: &str, out: &mut Vec<String>, depth: usize) {
+    for segment in command.split(|c: char| ";|&()<>`\n".contains(c)) {
+        let words: Vec<&str> = segment.split_whitespace().collect();
+        let Some(at) = program_position(&words) else {
+            continue;
+        };
+        let name = words[at].rsplit('/').next().unwrap_or(words[at]);
+        out.push(name.to_string());
+        if depth < SHELL_DEPTH && SHELLS.contains(&name) {
+            if let Some(payload) = shell_payload(&words[at + 1..]) {
+                programs_into(&payload, out, depth + 1);
             }
-            if matches!(
-                word,
-                "nohup" | "time" | "command" | "exec" | "env" | "nice" | "xargs"
-            ) {
-                // A wrapper runs the word after it, so the program is still ahead.
-                continue;
-            }
-            if word.starts_with('-') {
-                // A wrapper's flag: `xargs -0 /bin/rm` is `rm`.
-                continue;
-            }
-            let name = word.rsplit('/').next().unwrap_or(word);
-            out.push(name.to_string());
-            break; // only the first real word of a segment can be its program
         }
     }
-    out
+}
+
+/// Where the program starts in a segment: past `VAR=value`, the wrappers and their flags.
+fn program_position(words: &[&str]) -> Option<usize> {
+    words.iter().position(|word| {
+        !(word.contains('=') && !word.starts_with('-'))
+            && !matches!(
+                *word,
+                "nohup" | "time" | "command" | "exec" | "env" | "nice" | "xargs"
+            )
+            && !word.starts_with('-')
+    })
+}
+
+/// The command line a shell was told to run: what follows a `-c`-style flag.
+///
+/// The flag may be combined with others (`-lc`, `-ic`) and may be glued to its payload
+/// (`-c"rm -rf x"`); the shell reads both the same way. `None` means the shell was given a file
+/// (`bash script.sh`) or no `-c` at all, and there is nothing to follow.
+fn shell_payload(rest: &[&str]) -> Option<String> {
+    for (i, word) in rest.iter().enumerate() {
+        let flags = word.strip_prefix('-')?;
+        if flags.starts_with('-') {
+            continue; // `--norc` and friends carry no command
+        }
+        let letters = &flags[..flags
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(flags.len())];
+        if !letters.contains('c') {
+            continue;
+        }
+        let mut parts: Vec<&str> = Vec::new();
+        let glued = &flags[letters.len()..];
+        if !glued.is_empty() {
+            parts.push(glued);
+        }
+        parts.extend_from_slice(&rest[i + 1..]);
+        let payload = parts.join(" ");
+        return Some(
+            payload
+                .trim_matches(|c: char| c == '"' || c == '\'' || c == '\\')
+                .to_string(),
+        );
+    }
+    None
 }
 
 /// The programs whose mere presence earns a question, and the reason to show.
@@ -242,5 +295,43 @@ mod tests {
         // The word only counts in the program position: mentioning it is not running it.
         assert_eq!(danger("grep -rn 'rm -rf' docs/"), None);
         assert_eq!(danger("echo 'never sudo anything'"), None);
+    }
+
+    /// A shell wrapper is not a laundering service: its `-c` argument is a command line, and the
+    /// program that runs there is the program that runs.
+    #[test]
+    fn a_shell_does_not_launder_the_command_it_is_given() {
+        assert_eq!(danger("bash -c \"rm -rf ./target\""), Some("deletes files"));
+        assert_eq!(danger("sh -c 'rm -rf ./target'"), Some("deletes files"));
+        assert_eq!(
+            danger("/bin/bash -c \"rm -rf ./target\""),
+            Some("deletes files")
+        );
+        assert_eq!(danger("nohup bash -c 'rm -rf out'"), Some("deletes files"));
+        // The flag and its payload can be one word: `-c"rm -rf out"` is how a person writes it.
+        assert_eq!(danger("bash -c\"rm -rf out\""), Some("deletes files"));
+        // A combined flag still carries the `c`.
+        assert_eq!(
+            danger("bash -ic 'chmod 600 secret'"),
+            Some("changes permissions or ownership")
+        );
+        assert_eq!(
+            danger("zsh -c 'mkfs.ext4 /dev/sdb1'"),
+            Some("formats a filesystem")
+        );
+    }
+
+    /// Wrapping ordinary work in a shell is still ordinary work — the prompt has to be worth reading.
+    #[test]
+    fn a_shell_running_harmless_work_just_runs() {
+        for cmd in [
+            "bash -c \"ls -la\"",
+            "sh -c 'cargo fmt --all'",
+            "bash -lc 'git status'",
+            "bash script.sh",
+            "python3 -c 'print(1)'",
+        ] {
+            assert_eq!(danger(cmd), None, "this should just run: {cmd}");
+        }
     }
 }
