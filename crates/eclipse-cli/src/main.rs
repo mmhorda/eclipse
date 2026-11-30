@@ -7,6 +7,7 @@ mod cron_cli;
 mod farewell;
 mod gateway_cli;
 mod markdown;
+mod profiles_cli;
 mod release;
 mod repl;
 mod retry;
@@ -918,7 +919,7 @@ fn repl_command(
     session: &mut Option<String>,
     status: &status::Status,
     out: &Style,
-    settings: Option<(&std::path::Path, Option<&str>)>,
+    place: Option<&eclipse_core::config::Where>,
     update: Option<&eclipse_core::update::Watch>,
     spawner: Option<&bg::Spawner>,
 ) -> Option<ReplStep> {
@@ -954,12 +955,22 @@ fn repl_command(
             ReplStep::Say(out.dim("new session"))
         }
         "/id" => ReplStep::Say(session.as_deref().unwrap_or("(none yet)").to_string()),
-        "/settings" => ReplStep::Say(match settings {
-            Some((path, profile)) => settings_cli::table(path, profile),
-            None => "this session was started without a config file: nothing to list".to_string(),
+        "/settings" => ReplStep::Say(match place.map(|p| (p, p.config.as_deref())) {
+            Some((at, Some(path))) => settings_cli::table(path, at.profile.as_deref()),
+            _ => "this session was started without a config file: nothing to list".to_string(),
         }),
+        // `#228`: which profile, from which file, under which home. The paths come from the one
+        // struct the loader filled, not from a second derivation here.
+        "/profile" => match (place, arg.trim()) {
+            (None, _) => {
+                ReplStep::Refused("this session was started without a config file".to_string())
+            }
+            (Some(place), "") => ReplStep::Say(profiles_cli::one(place)),
+            (Some(place), "list") => ReplStep::Say(profiles_cli::list(place, &process_env)),
+            (Some(_), name) => ReplStep::Refused(profiles_cli::refusal(name)),
+        },
         "/set" => {
-            let Some((path, profile)) = settings else {
+            let Some((at, Some(path))) = place.map(|p| (p, p.config.as_deref())) else {
                 return Some(ReplStep::Refused(
                     "this session was started without a config file".into(),
                 ));
@@ -967,7 +978,7 @@ fn repl_command(
             let words: Vec<&str> = line.split_whitespace().skip(1).collect();
             match words.split_first() {
                 Some((key, rest)) if !rest.is_empty() => {
-                    match settings_cli::set_one(path, profile, key, &rest.join(" ")) {
+                    match settings_cli::set_one(path, at.profile.as_deref(), key, &rest.join(" ")) {
                         Ok(said) => ReplStep::Say(out.dim(&said)),
                         Err(why) => ReplStep::Refused(why),
                     }
@@ -1035,6 +1046,9 @@ async fn repl(
     spawner: Option<bg::Spawner>,
 ) -> Result<()> {
     let out = Style::for_stdout().with_color_pref(cfg.cli.color);
+    // Four answers, worked out once: which profile, from which file, under which home, writing
+    // sessions where. `/profile` and `/settings` read this rather than deriving a path each.
+    let place = cfg.where_am_i(&process_env, config_path.as_deref());
     // One set for the whole session: "allow shell for this session" has to survive the turn
     // that answered it, or the menu is a longer way of typing `y`.
     let session_allows = SessionAllows::new();
@@ -1100,9 +1114,7 @@ async fn repl(
             println!("{}", out.dim(&ran.summary()));
             continue;
         }
-        let settings = config_path
-            .as_deref()
-            .map(|path| (path, cfg.profile.as_deref()));
+        let place = Some(&place);
         // A slash command can replace the line with a different question: `/retry` sends the one
         // already stored. Both kinds reach the run through the call below, so how a result is
         // reported cannot drift between them.
@@ -1112,7 +1124,7 @@ async fn repl(
             &mut session,
             &status,
             &out,
-            settings,
+            place,
             update.as_ref(),
             spawner.as_ref(),
         ) {
@@ -1622,72 +1634,6 @@ fn print_plugins(cfg: &Config, style: &Style) {
     for problem in &problems {
         println!("{} {problem}", style.yellow("problem:"));
     }
-}
-
-fn print_profiles(cfg: &Config, style: &Style) {
-    let current = cfg.profile_name();
-    let mut names = vec!["default".to_string()];
-    if let Some(config_dir) = config::config_dir(&process_env) {
-        let root = config_dir.join("profiles");
-        if let Ok(entries) = std::fs::read_dir(&root) {
-            let mut found: Vec<String> = entries
-                .flatten()
-                .filter(|e| e.path().is_dir())
-                .map(|e| e.file_name().to_string_lossy().to_string())
-                .collect();
-            found.sort();
-            for name in found {
-                if !names.contains(&name) {
-                    names.push(name);
-                }
-            }
-        }
-    }
-    for name in names {
-        let here = name == current;
-        let marker = if here {
-            style.green("*")
-        } else {
-            " ".to_string()
-        };
-        let mut bits = Vec::new();
-        if let Some(config_dir) = config::config_dir(&process_env) {
-            let overlay = config_dir.join("profiles").join(&name).join("config.toml");
-            let plugins = config_dir.join("profiles").join(&name).join("plugins");
-            if overlay.exists() {
-                bits.push("config overlay".to_string());
-            }
-            if plugins.is_dir() {
-                bits.push("own plugins".to_string());
-            }
-        }
-        let sessions = config::state_dir_for(&process_env, Some(&name))
-            .map(|d| d.join("sessions"))
-            .and_then(|d| std::fs::read_dir(d).ok())
-            .map(|entries| {
-                entries
-                    .flatten()
-                    .filter(|e| e.file_name().to_string_lossy().ends_with(".jsonl"))
-                    .count()
-            })
-            .unwrap_or(0);
-        println!(
-            "{} {}  {} session(s){}",
-            marker,
-            style.cyan(&name),
-            sessions,
-            if bits.is_empty() {
-                String::new()
-            } else {
-                format!(" — {}", bits.join(", "))
-            }
-        );
-    }
-    println!(
-        "{} the profile is chosen with --profile or ECLIPSE_PROFILE; `default` uses the \
-         plain state directory",
-        style.dim("note:")
-    );
 }
 
 /// Where `setup` writes: the main config, or a named profile's overlay.
@@ -2459,7 +2405,8 @@ async fn real_main() -> Result<()> {
         Some(Cmd::Profiles { action }) => match action {
             ProfilesCmd::List => {
                 let cfg = load_config(&cli)?;
-                print_profiles(&cfg, &style);
+                let place = cfg.where_am_i(&process_env, config_target(&cli).ok().as_deref());
+                println!("{}", profiles_cli::list(&place, &process_env));
             }
         },
         Some(Cmd::Setup) => {
@@ -3554,6 +3501,9 @@ async fn real_main() -> Result<()> {
                     _ => None,
                 };
                 let model = status.model.clone();
+                // Read once: `/settings` names it, `/set` writes it, and `/profile` reports the
+                // same file — three verbs, one answer.
+                let read_from = config_target(&cli).ok();
                 let setup = tui::Setup {
                     status,
                     groups: by_source.into_iter().collect(),
@@ -3566,7 +3516,10 @@ async fn real_main() -> Result<()> {
                     yes: allow_all(cli.yes, &cfg),
                     // `/settings` reads this file and `/set` writes it, so it has to be the file
                     // this process actually read, not the default one.
-                    config_path: config_target(&cli).ok(),
+                    config_path: read_from.clone(),
+                    // The same four answers the plain REPL gets, from the same call, so the two
+                    // front ends cannot describe one profile differently.
+                    place: Some(cfg.where_am_i(&process_env, read_from.as_deref())),
                     update: eclipse_core::update::Watch::for_env(&process_env, &cfg.update),
                     clear_on_exit: cfg.cli.clear_on_exit,
                     hook_notes,
@@ -3826,6 +3779,74 @@ mod tests {
         for name in ["/clear", "/resume", "/model"] {
             assert!(!help.contains(name), "{name} is full-screen only:\n{help}");
         }
+    }
+
+    /// `#228`: `/profile` answers with the struct the loader filled, `list` is the same renderer
+    /// `eclipse profiles list` prints, and a name is refused with the two ways to switch.
+    #[test]
+    fn profile_says_where_this_session_is_and_refuses_to_switch() {
+        let place = eclipse_core::config::Where {
+            profile: Some("lab".into()),
+            config: Some(PathBuf::from("/h/.eclipse/config.toml")),
+            overlay: Some(PathBuf::from("/h/.eclipse/profiles/lab/config.toml")),
+            home: Some(PathBuf::from("/h/.eclipse")),
+            sessions: Some(PathBuf::from("/h/.eclipse/profiles/lab/state/sessions")),
+        };
+        let status = repl_status();
+        let mut session: Option<String> = None;
+        let Some(ReplStep::Say(said)) = repl_command(
+            "/profile",
+            &mut session,
+            &status,
+            &Style::plain(),
+            Some(&place),
+            None,
+            None,
+        ) else {
+            panic!("/profile did not answer");
+        };
+        assert!(said.contains("profile: lab"), "{said}");
+        assert!(
+            said.contains("/h/.eclipse/profiles/lab/config.toml"),
+            "{said}"
+        );
+        assert!(
+            said.contains("/h/.eclipse/profiles/lab/state/sessions"),
+            "{said}"
+        );
+        assert!(said.contains("home      /h/.eclipse"), "{said}");
+
+        let Some(ReplStep::Say(listed)) = repl_command(
+            "/profile list",
+            &mut session,
+            &status,
+            &Style::plain(),
+            Some(&place),
+            None,
+            None,
+        ) else {
+            panic!("/profile list did not answer");
+        };
+        assert_eq!(
+            listed,
+            profiles_cli::list(&place, &process_env),
+            "the composer prints what `eclipse profiles list` prints"
+        );
+
+        let Some(ReplStep::Refused(no)) = repl_command(
+            "/profile work",
+            &mut session,
+            &status,
+            &Style::plain(),
+            Some(&place),
+            None,
+            None,
+        ) else {
+            panic!("a profile cannot be switched into");
+        };
+        assert!(no.contains("/new"), "{no}");
+        assert!(no.contains("--profile work"), "{no}");
+        assert!(session.is_none(), "and nothing was changed");
     }
 
     /// #225: `/tasks` in the plain REPL — the table, the refusal to open a run that is still

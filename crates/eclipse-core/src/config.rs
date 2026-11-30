@@ -1675,6 +1675,31 @@ impl Config {
         Ok(self.state_dir(env)?.join("sessions"))
     }
 
+    /// The four answers a person needs when a profile surprises them: which profile, from which
+    /// file, under which home, writing sessions where.
+    ///
+    /// Every one of them comes from the function that already answers it — `home_root`,
+    /// `config_path`, `sessions_dir` — so `/profile`, `/settings` and `eclipse doctor` cannot
+    /// disagree the first time `[sessions] dir` or `ECLIPSE_HOME` moves. `loaded` is the file the
+    /// caller actually read: `--config` may point outside the root, and naming the default path
+    /// while running from another one is exactly the mistake this reports.
+    pub fn where_am_i(&self, env: EnvFn, loaded: Option<&Path>) -> Where {
+        let overlay = self
+            .profile
+            .as_deref()
+            .filter(|name| *name != "default")
+            .and_then(|name| profile_dir(env, name))
+            .map(|dir| dir.join("config.toml"))
+            .filter(|path| path.exists());
+        Where {
+            profile: self.profile.clone(),
+            config: loaded.map(Path::to_path_buf).or_else(|| config_path(env)),
+            overlay,
+            home: home_root(env),
+            sessions: self.sessions_dir(env).ok(),
+        }
+    }
+
     /// The directory this profile's own files live in: `<config>/profiles/<name>` for a named
     /// profile, the config directory itself for the default one.
     pub fn context_dir(&self, env: EnvFn) -> Option<PathBuf> {
@@ -1729,6 +1754,39 @@ impl Config {
             Some(p) => expand_tilde(p, env),
             None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         }
+    }
+}
+
+/// Where this process is running from — the four answers [`Config::where_am_i`] fills in.
+///
+/// One struct rather than four calls at each site, because four answers worked out in four places
+/// is how `/profile` and `eclipse doctor` come to name different session directories the first
+/// time `[sessions] dir` moves.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Where {
+    /// `None` for the default profile: `default` is not a directory, it is the absence of one.
+    pub profile: Option<String>,
+    /// The base file this process read — `--config`, else the default path. `None` when it was
+    /// started without one. A profile is an overlay *on top of* this, not a replacement.
+    pub config: Option<PathBuf>,
+    /// The profile's own `config.toml`, when it has one. Read after the base, so it wins.
+    pub overlay: Option<PathBuf>,
+    /// The root everything lives under: `~/.eclipse`, or `$ECLIPSE_HOME`.
+    pub home: Option<PathBuf>,
+    /// `[sessions] dir`, else `<state>/sessions`.
+    pub sessions: Option<PathBuf>,
+}
+
+impl Where {
+    /// The name to print: `default` when none was chosen.
+    pub fn name(&self) -> &str {
+        self.profile.as_deref().unwrap_or("default")
+    }
+
+    /// Whether this is the default profile — the one whose files sit in the root itself rather
+    /// than under `profiles/<name>`.
+    pub fn is_default(&self) -> bool {
+        matches!(self.profile.as_deref(), None | Some("default"))
     }
 }
 

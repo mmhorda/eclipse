@@ -1408,9 +1408,57 @@ fn profiles_list_marks_the_current_one_and_counts_sessions() {
 
     let out = stdout(&run(home.path(), &["profiles", "list", "--profile", "lab"]));
     assert!(out.contains("default"), "{out}");
-    assert!(out.contains("lab"), "{out}");
-    assert!(out.contains("1 session(s)"), "{out}");
+    assert!(
+        out.lines().any(|l| l.starts_with("* lab")),
+        "the profile in effect is marked: {out}"
+    );
+    assert!(out.contains("1 session"), "{out}");
     assert!(out.contains("config overlay"), "{out}");
+}
+
+/// `#228`: `/profile` in a running session names the profile, the file it was **started with**
+/// (`--config`, which is not the default path), the home and the sessions directory — and refuses
+/// a name, because a profile is a config file, a home and a store, none of which this transcript
+/// can change underneath itself.
+#[test]
+fn profile_in_the_repl_names_the_file_the_home_and_the_store() {
+    let home = tempfile::tempdir().unwrap();
+    let (base, _server) = serve_turns(Some(Duration::from_millis(10)), "unused");
+    let out = repl_against(
+        home.path(),
+        "[provider]\nmax_retries = 0\n",
+        &base,
+        "/profile\n/profile list\n/profile work\n/quit\n",
+    );
+    assert!(out.status.success(), "{out:?}");
+    let text = stdout(&out);
+    let cfg = home.path().join("c.toml");
+    let root = home.path().join(".eclipse");
+    assert!(
+        text.contains("profile: default (the default profile)"),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("config    {}", cfg.display())),
+        "the file this process read, not the default one: {text}"
+    );
+    assert!(
+        text.contains(&format!("home      {}", root.display())),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!(
+            "sessions  {}",
+            root.join("state/sessions").display()
+        )),
+        "{text}"
+    );
+    // `/profile list` is the same renderer `eclipse profiles list` prints.
+    assert!(text.contains("--profile or ECLIPSE_PROFILE"), "{text}");
+    // A name is refused, and the refusal names both ways to switch.
+    assert!(text.contains("not switching to work"), "{text}");
+    assert!(text.contains("`/new`"), "{text}");
+    assert!(text.contains("`--profile work`"), "{text}");
 }
 
 /// Serve a tool call and then a reply, handing back the request bodies the CLI sent. The

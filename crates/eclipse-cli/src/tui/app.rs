@@ -228,6 +228,9 @@ pub struct App {
     pub ticks: u64,
     /// Set when the last run failed, so the composer keeps the text that failed.
     pub last_error: Option<String>,
+    /// Which profile, from which file, under which home, writing sessions where. Filled by the
+    /// caller that read the config — `/profile` reports it rather than working out a path again.
+    pub place: Option<eclipse_core::config::Where>,
     /// The config file this interface was started with. `/settings` lists it, `/set` writes it.
     /// A field rather than an argument because `act` is called from tests all over the tree and
     /// threading a path through every one of them would be churn for one command.
@@ -660,6 +663,7 @@ impl App {
             quit: false,
             ticks: 0,
             last_error: None,
+            place: None,
             config_path: None,
             pastes: Vec::new(),
             update: None,

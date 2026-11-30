@@ -348,6 +348,7 @@ mod tests {
                 "/bg",
                 "/tasks",
                 "/id",
+                "/profile",
                 "/settings",
                 "/set",
                 "/status",
