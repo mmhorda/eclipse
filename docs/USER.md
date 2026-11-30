@@ -1678,6 +1678,19 @@ from the tools: a skill is Markdown the agent reads, not something it calls. It 
 `Block` like any other, so it scrolls away as soon as there is a conversation — on a short
 terminal a pane that stays put would eat the screen.
 
+A turn runs until the work is done. There is no cap on how many tool calls one turn may take, the
+way Hermes' engine has none: the number that fits a one-line answer is not the number that fits a
+file plus its tests plus a retry, and a cap that binds is a cap that makes the model abandon a plan
+halfway. If the box wants one, `[agent] max_iterations = 40` is a number, and `unlimited` is the
+word; `0` and `-1` mean the same thing. When a cap *is* set, the model is told with two calls left
+and again on the last one, so it delivers instead of verifying. A config written before this change
+has `max_iterations = 10` in it and keeps that number — the default only moves for a fresh install,
+so delete the line (or set it to `unlimited`) to lift it.
+
+`write_file` and `patch` say where they may write — the workspace path is in the tool's own
+description, not only in the refusal. If a file belongs outside it, the model is expected to write
+it inside the workspace and move it with `shell`.
+
 A turn is framed. Your question sits between two rules, the answer sits under a line that names it
 (`◐ eclipse`) and is closed by a rule of its own, and tool calls sit between them as one line each —
 `✓ shell({"command": "date"})`. The glyph is the whole verdict: `✓` ran, `✗` failed, `⊘` was declined,

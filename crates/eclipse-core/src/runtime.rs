@@ -175,6 +175,30 @@ impl RunOptions {
     }
 }
 
+/// What a capped run is told as it runs out, if anything.
+///
+/// Two turns left is the point where "finish, or hand over" is still possible. One turn left is the
+/// point where the only honest thing to do is deliver whatever exists. Neither sentence goes to an
+/// uncapped run, which is the default: a budget note on a run that has no budget is noise.
+fn budget_note(turn: usize, budget: usize) -> Option<String> {
+    if budget == usize::MAX {
+        return None;
+    }
+    let note = match budget.saturating_sub(turn) {
+        2 => {
+            "You have two tool calls left in this turn. Finish the deliverable — the file the user \
+asked for, in the place they asked for it — before starting any new check. A verification that \
+costs the last call is worth less than the thing being verified arriving."
+        }
+        1 => {
+            "This is your last tool call in this turn. Deliver what you have: write the file, move \
+it into place, or say plainly what is done and what is not."
+        }
+        _ => return None,
+    };
+    Some(note.to_string())
+}
+
 /// The configured system prompt followed by each plugin's prompt fragments, separated by a
 /// blank line. Fragments are additive only: a plugin cannot rewrite or drop the prompt.
 pub struct Agent {
@@ -1851,6 +1875,9 @@ Rules, and an answer that breaks them is thrown away whole:
         } else {
             self.tool_spec_tokens()
         };
+        // An uncapped run needs no sentence about its budget. A capped one is told when the end is
+        // in sight, because a model that discovers the cap only by dying mid-plan spends its last
+        // turns verifying what it already built and never delivers it.
         let system = Message::system(&self.system_prompt);
         let mut last_trimmed = crate::context::Trimmed::default();
         // Consecutive unusable tool calls; reset by any call that parses.
@@ -1868,6 +1895,12 @@ Rules, and an answer that breaks them is thrown away whole:
             }
             // A manual compaction (`/compress`) takes the budget out of the decision for the
             // rest of this process: the middle goes, whatever it would have cost.
+            // Rebuilt per turn only when a cap makes it mean something: an uncapped run reuses the
+            // same message, so the default costs nothing.
+            let system = match budget_note(turn, budget) {
+                Some(note) => Message::system(format!("{}\n\n{note}", self.system_prompt)),
+                None => system.clone(),
+            };
             let windows = if self
                 .compact_forced
                 .load(std::sync::atomic::Ordering::Relaxed)
@@ -3364,6 +3397,30 @@ mod tests {
         let seen = p.seen.lock().unwrap();
         assert_eq!(seen[1].len(), 4);
         assert!(!seen[1][0].content.as_deref().unwrap().contains("[trimmed"));
+    }
+
+    /// A capped run is warned while the warning can still change what it does; an uncapped run —
+    /// the default — is told nothing, because a budget note on a run with no budget is noise in
+    /// every single request.
+    #[test]
+    fn a_capped_run_is_told_when_the_end_is_in_sight() {
+        assert_eq!(budget_note(0, usize::MAX), None);
+        assert_eq!(budget_note(0, 10), None);
+        assert_eq!(budget_note(7, 10), None);
+
+        let two = budget_note(8, 10).expect("two calls left is worth a sentence");
+        assert!(two.contains("two tool calls"), "{two}");
+        assert!(
+            two.contains("before starting any new check"),
+            "it says to deliver rather than verify: {two}"
+        );
+
+        let last = budget_note(9, 10).expect("the last call is worth a sentence");
+        assert!(last.contains("last tool call"), "{last}");
+        assert!(last.contains("Deliver"), "{last}");
+
+        // A one-turn run has no room for a note that changes nothing.
+        assert_eq!(budget_note(0, 1), budget_note(0, 1));
     }
 
     #[tokio::test]

@@ -574,6 +574,15 @@ pub struct AgentConfig {
     /// slips once should get another chance, and only a repeat is a pattern.
     pub max_consecutive_malformed_tool_calls: usize,
     pub system_prompt: String,
+    /// How many model <-> tool round trips one turn may take. No cap by default: the same
+    /// default Hermes' engine uses, and the honest one, because the number that is right for a
+    /// one-line answer is not the number that is right for a file-plus-tests-plus-a-retry. A cap
+    /// is a policy for the box it runs on, so it is set there, not imposed here.
+    #[serde(
+        default = "unlimited_turns",
+        deserialize_with = "de_turn_limit",
+        serialize_with = "ser_turn_limit"
+    )]
     pub max_iterations: usize,
     /// A JSON Schema every reply must satisfy, as a path (relative to the working directory, like
     /// `workspace_root`) or an inline JSON document. A default for `eclipse run`; a schema is a
@@ -590,6 +599,56 @@ pub struct AgentConfig {
     pub trace_content: bool,
 }
 
+/// No cap. `usize::MAX` rather than an `Option` so every caller that multiplies, counts or
+/// compares a budget keeps working: `for turn in 0..budget` simply never reaches the end.
+fn unlimited_turns() -> usize {
+    usize::MAX
+}
+
+/// A turn budget is written as a number when someone wants a cap and as a word when they do not.
+/// `0` and `-1` mean no cap too — they are what people type when they mean "off", and answering
+/// "your run gets one request" would be a trap.
+fn de_turn_limit<'de, D>(d: D) -> std::result::Result<usize, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Raw {
+        Number(i64),
+        Word(String),
+    }
+    let n = match Raw::deserialize(d)? {
+        Raw::Number(n) => n,
+        Raw::Word(word) => match word.trim().to_ascii_lowercase().as_str() {
+            "unlimited" | "none" | "null" | "inf" | "infinite" | "infinity" | "∞" => 0,
+            other => other.parse::<i64>().map_err(|_| {
+                serde::de::Error::custom(format!(
+                    "`max_iterations` takes a whole number or `unlimited`, not `{other}`"
+                ))
+            })?,
+        },
+    };
+    Ok(if n <= 0 {
+        unlimited_turns()
+    } else {
+        n as usize
+    })
+}
+
+/// Printed as the word, so `config show` and the starter file both say what they mean instead of
+/// `18446744073709551615`.
+fn ser_turn_limit<S>(value: &usize, s: S) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    if *value == usize::MAX {
+        s.serialize_str("unlimited")
+    } else {
+        s.serialize_u64(*value as u64)
+    }
+}
+
 impl Default for AgentConfig {
     fn default() -> Self {
         Self {
@@ -597,7 +656,7 @@ impl Default for AgentConfig {
                 "You are a helpful personal assistant running locally on the user's machine. \
 Use tools only when they are needed, and explain briefly what you did."
                     .into(),
-            max_iterations: 10,
+            max_iterations: unlimited_turns(),
             output_schema: None,
             max_consecutive_malformed_tool_calls: 0,
             context_file_max_chars: crate::context_files::DEFAULT_MAX_FILE_CHARS,
@@ -1682,7 +1741,11 @@ timeout_secs = 120
 # max_tokens = 4096
 
 [agent]
-max_iterations = 10
+# Model <-> tool round trips allowed in one turn. No cap by default, the way Hermes' engine
+# defaults: the number that fits a one-line answer is not the number that fits a file plus its
+# tests plus a retry. A cap is a policy for the box, so it is set there — a number, or the word
+# `unlimited`. `0` and `-1` also mean no cap, because that is what people type when they mean off.
+# max_iterations = 40
 # Stop after this many tool calls in a row that could not be used at all (an unknown tool, or
 # arguments that are not JSON). 0 is off: one slip deserves another try, a repeat is a pattern.
 # max_consecutive_malformed_tool_calls = 3
@@ -2431,8 +2494,39 @@ mod tests {
         assert_eq!(c.provider.base_url, "http://x/v1");
         assert_eq!(c.tools.shell, Policy::Deny);
         assert_eq!(c.tools.write_file, Policy::Allow);
-        assert_eq!(c.agent.max_iterations, 10);
+        assert_eq!(
+            c.agent.max_iterations,
+            usize::MAX,
+            "no cap unless the box asks for one"
+        );
         assert!(c.require_provider().is_ok());
+
+        for word in ["unlimited", "none", "inf", "0", "-1"] {
+            let raw = format!("[agent]\nmax_iterations = {word}\n");
+            let raw = if word.parse::<i64>().is_ok() {
+                raw
+            } else {
+                format!("[agent]\nmax_iterations = \"{word}\"\n")
+            };
+            let c = Config::from_toml_str(&raw).unwrap();
+            assert_eq!(c.agent.max_iterations, usize::MAX, "`{word}` means no cap");
+        }
+
+        let c = Config::from_toml_str("[agent]\nmax_iterations = 12\n").unwrap();
+        assert_eq!(c.agent.max_iterations, 12, "a number is a cap");
+
+        let words = Config::from_toml_str("[agent]\nmax_iterations = \"unlimited\"\n").unwrap();
+        let printed = toml::to_string(&words).unwrap();
+        assert!(
+            printed.contains("max_iterations = \"unlimited\""),
+            "the schema says the word, not a length: {printed}"
+        );
+
+        let refused = Config::from_toml_str("[agent]\nmax_iterations = \"plenty\"\n");
+        assert!(
+            refused.is_err(),
+            "a word that is not one of ours is an error"
+        );
     }
 
     #[test]
@@ -2719,8 +2813,8 @@ mod tests {
 
         let explicit = Config::load_with_profile(None, Some("other"), &env).unwrap();
         assert_eq!(explicit.profile_name(), "other");
-        // No overlay for "other": the base defaults apply.
-        assert_eq!(explicit.agent.max_iterations, 10);
+        // No overlay for "other": the base defaults apply, which is no cap at all.
+        assert_eq!(explicit.agent.max_iterations, usize::MAX);
     }
 
     #[test]
@@ -2848,9 +2942,16 @@ mod tests {
             Some(String::new())
         );
         assert_eq!(toml_value(STARTER_CONFIG, "provider", "profile"), None);
+        // The starter keeps the knob as a comment: a fresh install has no cap, and copying a
+        // number out of the template would quietly impose one.
         assert_eq!(
-            toml_value(STARTER_CONFIG, "agent", "max_iterations").as_deref(),
-            Some("10")
+            toml_value(STARTER_CONFIG, "agent", "max_iterations"),
+            None,
+            "no cap is written into a new config"
+        );
+        assert!(
+            STARTER_CONFIG.contains("# max_iterations = 40"),
+            "the knob is documented, just not set"
         );
     }
 

@@ -947,6 +947,23 @@ The scale is set so the rim's outer edge lands on the edge of the cell grid: the
 the master's box is not drawn, so scaling to it would leave the mark in the middle of the space it
 was given.
 
+## The turn budget
+
+`[agent] max_iterations` is `usize::MAX` by default, which is to say no cap. It is not an `Option`
+because every caller that counts a budget keeps working with a length that never ends:
+`for turn in 0..budget` simply finishes when the model stops asking for tools.
+
+The field has a custom deserializer and serializer pair (`de_turn_limit` / `ser_turn_limit`) so that
+`config show` and the starter file say the word `unlimited` instead of `18446744073709551615`, and
+so that `unlimited`, `none`, `inf`, `infinite`, `0` and `-1` all parse to no cap — the spellings
+people type when they mean off. A single run still overrides it with `RunOptions::max_iterations`,
+where `0` is read as 1 rather than as no cap: a run allowed no request is not a run.
+
+`budget_note` is the other half. When a cap *is* set, the system message for the second-to-last and
+last turns gains a paragraph telling the model to deliver rather than start a new check. It is
+`None` for an uncapped run, so the default costs nothing per request, and it exists because a model
+that learns about the cap by dying mid-plan spends its last turns proving what it already built.
+
 ## The transcript reads as a document
 
 Three things make the printed transcript readable rather than merely complete, and each of them is a
