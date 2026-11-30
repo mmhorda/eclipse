@@ -1,0 +1,83 @@
+name: Bug report
+description: Something Eclipse did, or refused to do, that it should not have.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        For anything a stranger could exploit — a sandbox escape, a defeated approval, a leaked
+        key, the dashboard's boundary — use
+        [private vulnerability reporting](https://github.com/mmhorda/eclipse/security/advisories/new)
+        instead of this form. See [SECURITY.md](https://github.com/mmhorda/eclipse/blob/main/SECURITY.md).
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: The behaviour you saw, quoted where you can. Paste the error, not a summary of it.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected instead
+      description: If a doc promised it, say which file and line — that makes it a documentation bug as well.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: How to reproduce
+      description: The shortest sequence that shows it. The prompt you sent, the command you ran, the click you made.
+      placeholder: |
+        1. eclipse --profile lab run "..."
+        2. it answered "..."
+        3. expected "..."
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: The exact output of `eclipse --version`. A commit hash if you built from source.
+    validations:
+      required: true
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Which surface
+      multiple: true
+      options:
+        - "CLI (`eclipse run`, one-shot)"
+        - The plain REPL
+        - The full-screen interface
+        - The dashboard (browser)
+        - "The gateway (`/v1`, service)"
+        - Cron
+        - "`install.sh` / `eclipse upgrade`"
+        - Not sure
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: OS and terminal
+      description: Distribution and version, and the terminal if the bug is on screen. A TUI fault is often a terminal's escape handling.
+    validations:
+      required: false
+  - type: textarea
+    id: config
+    attributes:
+      label: The configuration that matters
+      description: "The keys involved: the profile, the provider route, `[tools]` policy, `[cli]` approval. Never paste a key or a token; replace it with ***."
+      render: toml
+    validations:
+      required: false
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before filing
+      options:
+        - label: I looked for an existing issue for this.
+          required: true
+        - label: This is not a security report; those go to the private channel above.
+          required: true
