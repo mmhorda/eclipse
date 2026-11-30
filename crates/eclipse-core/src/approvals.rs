@@ -34,8 +34,9 @@ pub struct Pending {
     pub tool: String,
     /// The one-liner the gate shows a human (`Tool::describe_call`).
     pub summary: String,
-    /// The arguments exactly as the model wrote them, so a resumed call runs what was asked for
-    /// rather than a re-serialisation of it.
+    /// The arguments as the call will run: what the model wrote, unless an `on_dispatch` hook
+    /// repaired it before the gate saw it. This row — not the transcript — is what a resumed run
+    /// replays, so it is what the human is shown and what actually happens.
     pub args: String,
 }
 

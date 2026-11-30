@@ -1064,9 +1064,13 @@ Resuming is `RunOptions.resume`, which skips the user message and the `run_start
 already ends with the model's calls, and `resume_tool_calls` walks the unanswered ones before the
 loop starts. A call with a recorded decision is dispatched through `dispatch_scoped` with a
 `Recorded` approver — same guards, same hooks, same policy — so an approval grants *that call*, not
-a standing licence, and a tool that asks again internally still reaches the live gate. A call with
-no recorded decision stops the run with `AwaitingApproval` again; a call with no row at all is the
-old interrupted case and is answered `interrupted before the tool finished`. The turn is
+a standing licence, and a tool that asks again internally still reaches the live gate. The **row is
+the replay source**, not the transcript: `Pending.tool`/`Pending.args` carry the call as it will
+run, which differs from what the model wrote whenever an `on_dispatch` hook repaired it before the
+gate saw it. Replaying the transcript's version would run the call the repair existed to prevent,
+and re-asking the hook would run whatever it says *now*; neither is the call the human answered.
+A call with no recorded decision stops the run with `AwaitingApproval` again; a call with no row at
+all is the old interrupted case and is answered `interrupted before the tool finished`. The turn is
 all-or-nothing: if any waiting call is unanswered, nothing in that message runs. Once a call's
 result is in the transcript its row is deleted, which is what makes a second `approve` a no-op
 instead of a replay.
