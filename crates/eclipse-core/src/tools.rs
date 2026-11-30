@@ -381,7 +381,10 @@ impl ToolRegistry {
             cfg.read_file,
         );
         r.register(
-            Arc::new(WriteFile::new(root.clone(), scripts_dir.clone())),
+            Arc::new(
+                WriteFile::new(root.clone(), scripts_dir.clone())
+                    .guard_bytes(cfg.rewrite_guard_bytes),
+            ),
             cfg.write_file,
         );
         // `patch` edits a file `write_file` could have written, so it is built over the same
@@ -877,6 +880,11 @@ pub struct WriteFile {
     root: PathBuf,
     scripts: Option<PathBuf>,
     description: String,
+    /// Beyond this many bytes, clobbering an existing file needs `force`. A rewrite sends the
+    /// whole file as a tool-call argument, and that argument stays in the conversation for the
+    /// rest of the session; a 44 KB file rewritten once is ~12k tokens of context forever. 0
+    /// switches the guard off.
+    guard_bytes: usize,
 }
 
 impl WriteFile {
@@ -887,13 +895,17 @@ impl WriteFile {
         let description = match &scripts {
             None => format!(
                 "Create or overwrite a text file inside the workspace ({}). A path outside it is \
-refused, so a file that belongs elsewhere is written here and moved with `shell`.",
+refused, so a file that belongs elsewhere is written here and moved with `shell`. To change part \
+of a file that already exists, use `patch`: a rewrite carries the whole file, and the whole file \
+stays in the conversation afterwards.",
                 root.display()
             ),
             Some(dir) => format!(
                 "Create or overwrite a text file inside the workspace ({}), or inside the scripts \
 directory ({}) which takes an absolute path. A path outside both is refused. A script written \
-there is not executable until you run `chmod +x` on it with `shell`; see the `script` tool.",
+there is not executable until you run `chmod +x` on it with `shell`; see the `script` tool. To \
+change part of a file that already exists, use `patch`: a rewrite carries the whole file, and the \
+whole file stays in the conversation afterwards.",
                 root.display(),
                 dir.display()
             ),
@@ -902,7 +914,15 @@ there is not executable until you run `chmod +x` on it with `shell`; see the `sc
             root,
             scripts,
             description,
+            guard_bytes: 0,
         }
+    }
+
+    /// Refuse to clobber an existing file larger than `bytes` unless the call says `force`.
+    /// Configures the guard; `0` leaves `write_file` unguarded.
+    pub(crate) fn guard_bytes(mut self, bytes: usize) -> Self {
+        self.guard_bytes = bytes;
+        self
     }
 
     /// `joined` (already normalised) relative to the scripts directory, when it lies lexically
@@ -965,7 +985,9 @@ directory ({})",
         };
         json!({"type":"object","properties":{
             "path":{"type":"string","description":path},
-            "content":{"type":"string"}},"required":["path","content"]})
+            "content":{"type":"string"},
+            "force":{"type":"boolean","description":"Replace an existing file even if it is large. A rewrite sends the whole file and it stays in the conversation; `patch` changes only the lines you name. Default false."}
+        },"required":["path","content"]})
     }
     fn describe_call(&self, args: &Value) -> String {
         let path = args["path"].as_str().unwrap_or("?");
@@ -985,6 +1007,28 @@ directory ({})",
     async fn call(&self, args: Value) -> Result<String, ToolError> {
         let content = str_arg(&args, "content")?;
         let path = self.resolve(str_arg(&args, "path")?)?;
+        // A rewrite of a file that already exists is the expensive way to make a small change:
+        // the whole file rides in this call's arguments and stays in the conversation afterwards.
+        // Past the guard, the model has to mean it — `patch` for an edit, or `force` for a real
+        // replacement — instead of quietly paying the whole file again.
+        if self.guard_bytes > 0 && !args["force"].as_bool().unwrap_or(false) {
+            if let Ok(meta) = tokio::fs::metadata(&path).await {
+                let existing = meta.len() as usize;
+                if existing >= self.guard_bytes {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string());
+                    return Err(ToolError::Failed(format!(
+                        "refused: {name} already exists at {} bytes. Rewriting it means sending all \
+{existing} bytes again, and they stay in the conversation for the rest of the session. Use \
+`patch` for the lines you want to change — that carries only those lines — or call write_file \
+again with `force: true` if the file really has to be replaced whole.",
+                        existing
+                    )));
+                }
+            }
+        }
         if let Some(parent) = path.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
@@ -2721,6 +2765,68 @@ mod tests {
         assert!(!out.is_error, "{}", out.output);
         assert!(workspace.join("notes/a.txt").is_file());
         assert!(!scripts.exists(), "a workspace write must not create it");
+    }
+
+    /// The expensive mistake this guards against: the model rewrites a 50 KB file to change two
+    /// lines, and the whole file becomes part of every request from then on. Past the guard it has
+    /// to say `force`, and the refusal tells it the cheaper way.
+    #[tokio::test]
+    async fn a_big_file_is_not_clobbered_by_accident() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = WriteFile::new(dir.path().to_path_buf(), None).guard_bytes(100);
+
+        let big = dir.path().join("index.html");
+        std::fs::write(&big, "x".repeat(500)).unwrap();
+
+        let refused = tool
+            .call(json!({"path": "index.html", "content": "tiny"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("already exists at 500 bytes"), "{refused}");
+        assert!(
+            refused.contains("`patch`"),
+            "it names the cheap path: {refused}"
+        );
+        assert!(
+            refused.contains("force: true"),
+            "and how to mean it: {refused}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&big).unwrap().len(),
+            500,
+            "nothing was written"
+        );
+
+        // Saying force writes it.
+        tool.call(json!({"path": "index.html", "content": "tiny", "force": true}))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&big).unwrap(), "tiny");
+
+        // Below the guard, a rewrite is just a write.
+        let small = dir.path().join("notes.md");
+        tool.call(json!({"path": "notes.md", "content": "one"}))
+            .await
+            .unwrap();
+        tool.call(json!({"path": "notes.md", "content": "two"}))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&small).unwrap(), "two");
+
+        // A fresh file of any size is a creation, not a clobber.
+        tool.call(json!({"path": "fresh.html", "content": "y".repeat(400)}))
+            .await
+            .unwrap();
+        assert!(dir.path().join("fresh.html").exists());
+
+        // 0 leaves the tool unguarded, for a profile that wants the old behaviour.
+        let loose = WriteFile::new(dir.path().to_path_buf(), None).guard_bytes(0);
+        loose
+            .call(json!({"path": "index.html", "content": "free"}))
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&big).unwrap(), "free");
     }
 
     #[cfg(unix)]

@@ -1678,6 +1678,14 @@ from the tools: a skill is Markdown the agent reads, not something it calls. It 
 `Block` like any other, so it scrolls away as soon as there is a conversation — on a short
 terminal a pane that stays put would eat the screen.
 
+Changing one line of a large file with `write_file` costs the whole file, twice over: once to send it
+and again on every request that follows, because the call stays in the conversation. Past 32 KB,
+`write_file` refuses to clobber an existing file unless the call says `force: true`, and points at
+`patch`, which sends only the lines you name. `[tools] rewrite_guard_bytes = 0` switches that off.
+
+Thinking is kept for the turn that produced it and dropped when that turn ends. The window holds your
+work, not a transcript of how the model arrived at it.
+
 A turn runs until the work is done. There is no cap on how many tool calls one turn may take, the
 way Hermes' engine has none: the number that fits a one-line answer is not the number that fits a
 file plus its tests plus a retry, and a cap that binds is a cap that makes the model abandon a plan
