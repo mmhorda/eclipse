@@ -2164,7 +2164,8 @@ Every provider call is bounded by `provider.timeout_secs` (default 120 s) as a *
 a connect timeout and a per-read idle timeout, so a stream that stalls that long fails and a reply
 that keeps arriving is never cut. The API key is sent only as a bearer header to the configured
 `base_url` and is redacted in `Debug`/`config show` (the code has no logging layer).
-Error bodies from the provider are truncated to 300 characters before being shown.
+Error bodies from the provider are truncated before being shown: a non-2xx body (`HttpFailure`)
+keeps 600 characters, and an unreadable 2xx (`Response`) keeps 300.
 
 ### CLI approvals
 
