@@ -602,7 +602,7 @@ timeout_secs = 120            # whole-request timeout, including a streamed repl
 stream = true                 # token streaming
 max_retries = 3               # what is worth repeating (see Provider failures below)
 retry_base_delay_ms = 2000    # backoff base: 2 s, 4 s, 8 s ...
-context_budget_tokens = 0     # 0 = never compact (see Context compaction)
+context_budget_tokens = 0     # 0 = no explicit rail: see Context compaction
 context_file_max_chars = 6000 # truncate a single AGENT/USER/MEMORY file past this
 context_files_budget_chars = 12000  # drop whole files past this total
 judge = true                  # in [context], not here: one bounded call for the handoff
@@ -2157,10 +2157,11 @@ on its own run.
 
 ## Context compaction and per-session memory
 
-Models have finite context windows. By default (`provider.context_budget_tokens = 0`)
-nothing is compacted and the whole transcript is sent every time. If you set a budget
-(in estimated tokens, using a rough *characters ÷ 4* heuristic plus a few tokens per
-message, so it is only approximate), then a request that would not fit is sent in three
+Models have finite context windows. Compaction is **on** unless you turn it off, and the rail is
+`[context] compact_at` — 85% of the model's window by default. Writing
+`provider.context_budget_tokens` replaces that with a number you chose, in estimated tokens (using
+a rough *characters ÷ 4* heuristic plus a few tokens per message, so it is only approximate).
+Then a request that would not fit is sent in three
 windows instead of whole: the **head** (the system prompt and the opening turns), a verbatim
 **tail** of the last `[context] protect_last_n` messages (20), and — replacing everything between
 them — a **compiled handoff**. The transcript on disk is never changed, and the model is told, in
