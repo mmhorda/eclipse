@@ -293,6 +293,8 @@ pub struct AppState {
     /// or the browser holds a cookie the server has already forgotten.
     login_ttl: Duration,
     logins: Logins,
+    /// Wrong tokens get slower. See [`LoginThrottle`].
+    throttle: LoginThrottle,
     /// The config file this process was started with, and the profile overlay in force. The
     /// settings endpoints read and write that file rather than a copy in memory: what the next
     /// run loads is the file, so what a page shows has to be the file too.
@@ -326,6 +328,7 @@ impl AppState {
             auth_token,
             login_ttl,
             logins: Logins::new(login_ttl),
+            throttle: LoginThrottle::default(),
             config_path: None,
             profile: None,
             cron_root: None,
@@ -533,6 +536,80 @@ fn frame_hint(headers: &HeaderMap) -> &'static str {
     }
 }
 
+/// How long a wrong token buys the next attempt. Nothing on this path had a delay, a counter or a
+/// 429: guessing was free, and `MIN_TOKEN_LEN` allows a 16-character token, which is not a number an
+/// attacker cannot reach given unlimited attempts.
+///
+/// One bucket, not one per peer. The dashboard listens on loopback only, so the user's browser, a
+/// hostile local process and an SSRF pivot are all `127.0.0.1` — a peer key would put them in the
+/// same bucket anyway. In memory and per process: a restart forgets, and what this buys is that
+/// guessing costs time, not that it is impossible.
+pub struct LoginThrottle {
+    inner: Mutex<Attempts>,
+    /// Attempts before the first delay, and the delay that doubles from there.
+    free: u32,
+    base: Duration,
+    cap: Duration,
+}
+
+#[derive(Default)]
+struct Attempts {
+    wrong: u32,
+    /// `None` until the first attempt has to wait.
+    until: Option<Instant>,
+}
+
+impl Default for LoginThrottle {
+    fn default() -> Self {
+        Self::new(2, Duration::from_secs(1), Duration::from_secs(60))
+    }
+}
+
+impl LoginThrottle {
+    fn new(free: u32, base: Duration, cap: Duration) -> Self {
+        Self {
+            inner: Mutex::new(Attempts::default()),
+            free,
+            base,
+            cap,
+        }
+    }
+
+    /// How many seconds until another attempt is worth making, or `None` when it may be tried now.
+    /// Callers ask *before* comparing the token: a locked-out guess must cost nothing to refuse.
+    fn wait_for(&self) -> Option<u64> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let until = g.until?;
+        let now = Instant::now();
+        if now >= until {
+            return None;
+        }
+        Some((until - now).as_secs().max(1))
+    }
+
+    /// A wrong token: count it, and once the free ones are gone make the next attempt wait —
+    /// doubling up to the cap, so a run of guesses slows to one a minute.
+    fn fail(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        g.wrong = g.wrong.saturating_add(1);
+        if g.wrong <= self.free {
+            return;
+        }
+        let step = g.wrong - self.free - 1;
+        let delay = self
+            .base
+            .saturating_mul(1u32.checked_shl(step.min(16)).unwrap_or(u32::MAX))
+            .min(self.cap);
+        g.until = Some(Instant::now() + delay);
+    }
+
+    /// A right token: whatever was counted is no longer this caller's problem.
+    fn reset(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        *g = Attempts::default();
+    }
+}
+
 fn redirect_home(cookie: Option<HeaderValue>) -> Response {
     let mut resp = (StatusCode::SEE_OTHER, [(header::LOCATION, "/")]).into_response();
     if let Some(c) = cookie {
@@ -561,7 +638,25 @@ async fn login(
     headers: HeaderMap,
     Form(form): Form<LoginForm>,
 ) -> Response {
+    // Asked before the comparison, so a locked-out guess costs a comparison nothing.
+    if let Some(secs) = st.throttle.wait_for() {
+        let mut resp = (
+            StatusCode::TOO_MANY_REQUESTS,
+            login_html(
+                &format!("Too many wrong tokens. Try again in {secs} s."),
+                "Each wrong token makes the next attempt wait longer. Nothing is locked for good: \
+                 wait it out, or restart the dashboard to clear the counter.",
+            ),
+        )
+            .into_response();
+        resp.headers_mut().insert(
+            header::RETRY_AFTER,
+            HeaderValue::from_str(&secs.to_string()).unwrap_or(HeaderValue::from_static("1")),
+        );
+        return resp;
+    }
     if !eclipse_core::token::constant_time_eq(form.token.trim(), &st.auth_token) {
+        st.throttle.fail();
         // An opaque origin on the way in is the same story as an origin-less frame: the token may
         // well be right, and the cookie is what will not survive.
         let hint = match frame_hint(&headers) {
@@ -575,6 +670,7 @@ async fn login(
         };
         return (StatusCode::UNAUTHORIZED, login_html("Wrong token.", hint)).into_response();
     }
+    st.throttle.reset();
     match st.logins.create() {
         Some((id, _csrf)) => redirect_home(Some(session_cookie(&id, st.login_ttl.as_secs()))),
         None => error(StatusCode::INTERNAL_SERVER_ERROR, "cannot create a session").into_response(),
@@ -1715,6 +1811,17 @@ mod tests {
         state_with(dir, configured, None)
     }
 
+    /// State whose login throttle waits on test-sized delays instead of seconds.
+    fn state_throttled(dir: &std::path::Path, throttle: LoginThrottle) -> Shared {
+        match Arc::try_unwrap(state(dir, true)) {
+            Ok(mut st) => {
+                st.throttle = throttle;
+                Arc::new(st)
+            }
+            Err(_) => panic!("a state built here is not shared yet"),
+        }
+    }
+
     /// The same router state, with a config file the settings endpoints can read and write.
     fn state_with(
         dir: &std::path::Path,
@@ -2281,6 +2388,87 @@ mod tests {
         );
     }
 
+    /// Two wrong tokens are a typo and a retry: they stay plain 401s.
+    #[tokio::test]
+    async fn a_couple_of_wrong_tokens_is_not_an_attack() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(state(dir.path(), true));
+        for attempt in 1..=2 {
+            let r = app
+                .clone()
+                .oneshot(login_req("not-the-token"))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "attempt {attempt}");
+        }
+    }
+
+    /// The third one waits — and the wait is checked *before* the token is compared, so the right
+    /// token during the lockout is refused too. That is the whole point: guessing stops being free.
+    #[tokio::test]
+    async fn a_run_of_wrong_tokens_is_answered_429_and_even_the_right_one_waits() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(state_throttled(
+            dir.path(),
+            LoginThrottle::new(2, Duration::from_secs(1), Duration::from_secs(30)),
+        ));
+        for _ in 1..=2 {
+            let r = app
+                .clone()
+                .oneshot(login_req("not-the-token"))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        }
+        let r = app
+            .clone()
+            .oneshot(login_req("not-the-token"))
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            StatusCode::UNAUTHORIZED,
+            "the 2 free ones, then the wait"
+        );
+
+        let r = app.clone().oneshot(login_req(TOKEN)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(
+            r.headers().contains_key("retry-after"),
+            "a 429 without Retry-After is a riddle"
+        );
+    }
+
+    /// And it is a delay, not a lock: once it has passed, the right token signs in and clears it.
+    #[tokio::test]
+    async fn the_wait_ends_and_a_right_token_clears_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(state_throttled(
+            dir.path(),
+            LoginThrottle::new(1, Duration::from_millis(30), Duration::from_millis(60)),
+        ));
+        for _ in 1..=2 {
+            let _ = app
+                .clone()
+                .oneshot(login_req("not-the-token"))
+                .await
+                .unwrap();
+        }
+        let r = app.clone().oneshot(login_req(TOKEN)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::TOO_MANY_REQUESTS, "still waiting");
+
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        let r = app.clone().oneshot(login_req(TOKEN)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::SEE_OTHER, "the wait is over");
+        // Cleared: the counter does not creep back up after a good login.
+        let r = app
+            .clone()
+            .oneshot(login_req("not-the-token"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "free attempts again");
+    }
+
     #[tokio::test]
     async fn everything_but_healthz_and_login_needs_the_cookie() {
         let dir = tempfile::tempdir().unwrap();
@@ -2425,7 +2613,12 @@ mod tests {
     #[tokio::test]
     async fn wrong_or_empty_token_is_rejected_without_a_cookie() {
         let dir = tempfile::tempdir().unwrap();
-        let app = router(state(dir.path(), true));
+        // Every variant here has to reach the comparison, so this test's throttle does not get in
+        // the way: it is about the four shapes of a wrong token, not about the delay between them.
+        let app = router(state_throttled(
+            dir.path(),
+            LoginThrottle::new(8, Duration::from_secs(1), Duration::from_secs(1)),
+        ));
         for req in [
             login_req("nope"),
             login_req(""),
