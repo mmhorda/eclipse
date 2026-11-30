@@ -2273,7 +2273,8 @@ config does not stop startup: the agent is absent, `/healthz` reports
 | `GET /login` | – | Login form; redirects to `/` if already logged in |
 | `POST /login` | – | Form field `token`, trimmed, constant-time compare; 303 to `/` + cookie, or 401 + form |
 | `POST /logout` | – | Revokes the login, `Max-Age=0`, 303 |
-| `GET /healthz` | **none** | `{"status","version","configured"}` |
+| `GET /healthz` | **none** | `{"status","version","configured","model_reachable","cron"}` — `model_reachable` is the cached probe (`{reachable, at_secs_ago}`, null until the first probe), `cron` is `{failed_jobs: [name], last_tick_ms}` or null without a root |
+| `POST /v1/chat/completions` | bearer | OpenAI-shaped non-streaming completion: flattened conversation, fresh session, `DenyAll` approvals, `stream:true` refused (400), `max_completion_tokens`/`max_tokens`/`model` accepted and ignored (not mis-mapped), bearer = the same `web.auth_token` as the dashboard |
 | `GET /api/sessions` | login | `[{id, messages, updated_ms, preview, title, pinned, subagent}]`, pinned first |
 | `POST /api/sessions/:id/rename` | login + CSRF | `{"title": "…"}` → the store's `rename`; 400 on the store's own refusal (empty, over 200 chars, control characters), 404 unknown id |
 | `POST /api/sessions/:id/pin` | login + CSRF | `{"pinned": bool}` → `set_pinned`; 404 unknown id |
