@@ -625,7 +625,8 @@ system_prompt = "..."         # built-in default
 [tools]
 workspace_root = ...          # default: current directory
 read_file = "allow"           # each of: "deny" | "ask" | "allow"
-write_file = "ask"
+write_file = "allow"          # the workspace boundary refuses the rest, so no prompt
+patch = "allow"               # same rule: the path guard is the boundary
 shell = "ask"
 fetch = "ask"
 script = "ask"                # runs a file from the scripts directory; listing is never asked
@@ -1572,8 +1573,8 @@ The model can call:
 | Tool | Default | What it does |
 |------|---------|--------------|
 | `read_file` | `allow` | Read a UTF-8 regular file inside the workspace (output capped at `max_output_bytes`). |
-| `write_file` | `ask` | Create or overwrite a file inside the workspace, or inside the scripts directory (creates parent directories; no size limit on the content). |
-| `patch` | `ask` | Edit part of a file that already exists: the text to replace and the text to put there instead. The old text must occur exactly once, or `replace_all` says it meant every one. Returns a small diff. Indentation and trailing spaces are forgiven when nothing matches verbatim, and it says so. |
+| `write_file` | `allow` | Create or overwrite a file inside the workspace, or inside the scripts directory (creates parent directories; no size limit on the content). |
+| `patch` | `allow` | Edit part of a file that already exists: the text to replace and the text to put there instead. The old text must occur exactly once, or `replace_all` says it meant every one. Returns a small diff. Indentation and trailing spaces are forgiven when nothing matches verbatim, and it says so. |
 | `shell` | `ask` | Run a command in the workspace root with a timeout and output cap. An optional `cwd` runs it in another directory inside the workspace, in the scripts directory or inside a skill's own directory; any other directory is refused. The scripts directory is first on `PATH`. |
 | `script` | `ask` | List the scripts in your scripts directory, or run one by name (see [Scripts](#scripts)). A script can call back into the run's tools — see [Reaching tools from a script](#reaching-tools-from-a-script). |
 | `execute_code` | `ask` | Run a short program written for one job, from a temporary file that is deleted afterwards. Same sandbox and limits as `script`, and `sh`/`bash`/`python` by name. |
