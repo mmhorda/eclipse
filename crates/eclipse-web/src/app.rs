@@ -754,6 +754,21 @@ pub async fn guard_local_origin(State(st): State<Shared>, req: Request, next: Ne
     resp
 }
 
+/// Run a blocking call somewhere that is not a tokio worker.
+///
+/// The session store is rusqlite behind a mutex, `/healthz` parses a JSON file, and the settings
+/// write reads, rewrites and re-parses the config — all synchronous, all waiting on a disk. On a
+/// worker they head-of-line-block every other request, including the unauthenticated `/healthz` a
+/// supervisor polls, so they go to the blocking pool instead. A panicking closure comes back as
+/// `None`: the answer to "the work did not finish" is a 500, not a dropped connection.
+async fn blocking<T, F>(work: F) -> Option<T>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(work).await.ok()
+}
+
 fn escape_html(s: &str) -> String {
     s.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -768,9 +783,9 @@ async fn index(State(st): State<Shared>, headers: HeaderMap) -> Html<String> {
     let csrf = cookie_value(&headers, SESSION_COOKIE)
         .and_then(|id| st.logins.csrf_for(id))
         .unwrap_or_default();
-    let sessions = st
-        .store
-        .list()
+    let store = st.store.clone();
+    let sessions = blocking(move || store.list().unwrap_or_default())
+        .await
         .unwrap_or_default()
         .into_iter()
         .map(|s| {
@@ -797,8 +812,14 @@ async fn index(State(st): State<Shared>, headers: HeaderMap) -> Html<String> {
 async fn health(State(st): State<Shared>) -> Json<serde_json::Value> {
     let model_probe = (*st.model_probe.lock().unwrap_or_else(|e| e.into_inner()))
         .map(|(when, ok)| json!({"reachable": ok, "at_secs_ago": when.elapsed().as_secs()}));
-    let cron = st.cron_root.as_ref().and_then(|root| {
-        eclipse_core::cron::load_state(root).ok().map(|state| {
+    let cron_root = st.cron_root.clone();
+    let cron = match blocking(move || {
+        cron_root.and_then(|root| eclipse_core::cron::load_state(&root).ok())
+    })
+    .await
+    .flatten()
+    {
+        Some(state) => {
             let failed: Vec<&str> = state
                 .jobs
                 .iter()
@@ -806,12 +827,13 @@ async fn health(State(st): State<Shared>) -> Json<serde_json::Value> {
                 .map(|(name, _)| name.as_str())
                 .collect();
             let last_tick = state.jobs.values().filter_map(|j| j.last_started_ms).max();
-            json!({
+            Some(json!({
                 "failed_jobs": failed,
                 "last_tick_ms": last_tick,
-            })
-        })
-    });
+            }))
+        }
+        None => None,
+    };
     Json(json!({
         "status": "ok",
         "version": env!("CARGO_PKG_VERSION"),
@@ -822,7 +844,15 @@ async fn health(State(st): State<Shared>) -> Json<serde_json::Value> {
 }
 
 async fn list_sessions(State(st): State<Shared>) -> Response {
-    match st.store.list() {
+    let store = st.store.clone();
+    let Some(listed) = blocking(move || store.list()).await else {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the store did not answer",
+        )
+        .into_response();
+    };
+    match listed {
         Ok(list) => Json(
             list.into_iter()
                 .map(|s| {
@@ -852,19 +882,35 @@ async fn search_sessions(State(st): State<Shared>, Query(find): Query<Find>) -> 
         return Json(Vec::<serde_json::Value>::new()).into_response();
     }
     let limit = find.limit.unwrap_or(20).clamp(1, 100);
-    let hits = match st.store.search(term, limit) {
+    let store = st.store.clone();
+    let term = term.to_string();
+    let Some(found) = blocking(move || {
+        let hits = store.search(&term, limit);
+        // The titles come from one listing rather than a query per hit; inside the same closure,
+        // so the two cannot straddle a write and disagree about which sessions exist.
+        let named: HashMap<String, (Option<String>, u64)> = store
+            .list()
+            .map(|list| {
+                list.into_iter()
+                    .map(|s| (s.id, (s.title, s.updated_ms)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        (hits, named)
+    })
+    .await
+    else {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the store did not answer",
+        )
+        .into_response();
+    };
+    let (hits, named) = found;
+    let hits = match hits {
         Ok(hits) => hits,
         Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     };
-    let named: HashMap<String, (Option<String>, u64)> = st
-        .store
-        .list()
-        .map(|list| {
-            list.into_iter()
-                .map(|s| (s.id, (s.title, s.updated_ms)))
-                .collect()
-        })
-        .unwrap_or_default();
     Json(
         hits.into_iter()
             .map(|h| {
@@ -977,25 +1023,36 @@ async fn write_setting(State(st): State<Shared>, Json(body): Json<SettingWrite>)
         )
         .into_response();
     };
-    let text = match std::fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(e) => {
-            return error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("{}: {e}", path.display()),
-            )
-            .into_response()
-        }
+    let (key, value) = (body.key.clone(), body.value.clone());
+    let app = Arc::clone(&st);
+    // Read, rewrite, re-parse: four trips to the same file, and the last one builds a whole config.
+    // All of it on the blocking pool, or every other request waits behind this one.
+    let written = blocking(
+        move || -> Result<eclipse_core::config::Config, (StatusCode, String)> {
+            let text = std::fs::read_to_string(&path).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("{}: {e}", path.display()),
+                )
+            })?;
+            let typed = eclipse_core::config::parse_value(&value);
+            let edited = eclipse_core::config::set_in_text(&text, &key, &typed)
+                .map_err(|why| (StatusCode::BAD_REQUEST, why))?;
+            eclipse_core::config::save_config_text(&path, &edited)
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+            app.reload_config()
+                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+        },
+    )
+    .await;
+    let Some(written) = written else {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the write did not finish",
+        )
+        .into_response();
     };
-    let typed = eclipse_core::config::parse_value(&body.value);
-    let edited = match eclipse_core::config::set_in_text(&text, &body.key, &typed) {
-        Ok(edited) => edited,
-        Err(why) => return error(StatusCode::BAD_REQUEST, why).into_response(),
-    };
-    if let Err(e) = eclipse_core::config::save_config_text(&path, &edited) {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
-    }
-    match st.reload_config() {
+    match written {
         Ok(cfg) => match cfg.setting(&body.key) {
             Some(setting) => Json(setting_json(&setting)).into_response(),
             None => error(
@@ -1004,7 +1061,7 @@ async fn write_setting(State(st): State<Shared>, Json(body): Json<SettingWrite>)
             )
             .into_response(),
         },
-        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+        Err((code, why)) => error(code, why).into_response(),
     }
 }
 
@@ -1068,12 +1125,25 @@ async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Respon
     if eclipse_core::session::validate_id(&id).is_err() {
         return error(StatusCode::BAD_REQUEST, "invalid session id").into_response();
     }
-    if !st.store.exists(&id) {
-        return error(StatusCode::NOT_FOUND, "no such session").into_response();
-    }
-    match st.store.load(&id) {
+    let store = st.store.clone();
+    let Some(loaded) = blocking(move || {
+        if !store.exists(&id) {
+            return Err(None);
+        }
+        store.load(&id).map_err(Some)
+    })
+    .await
+    else {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the store did not answer",
+        )
+        .into_response();
+    };
+    match loaded {
         Ok(msgs) => Json::<Vec<Message>>(msgs).into_response(),
-        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        Err(None) => error(StatusCode::NOT_FOUND, "no such session").into_response(),
+        Err(Some(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
 
@@ -2182,6 +2252,30 @@ mod tests {
             .header("origin", "http://127.0.0.1:8787")
             .body(Body::from(format!("token={token}")))
             .unwrap()
+    }
+
+    /// The point of `blocking` is *where* the work runs: on a worker it stalls every other request
+    /// for as long as the disk takes, including the `/healthz` a supervisor polls.
+    #[tokio::test]
+    async fn blocking_runs_the_work_off_the_async_worker() {
+        let here = std::thread::current().id();
+        let there = blocking(move || std::thread::current().id()).await;
+        assert!(there.is_some(), "the work finished");
+        assert_ne!(
+            there.unwrap(),
+            here,
+            "a blocking call must not run on the async worker"
+        );
+    }
+
+    /// A panicking closure must not take the connection down with it: the endpoint answers 500.
+    #[tokio::test]
+    async fn blocking_turns_a_panic_into_nothing() {
+        let died = blocking(|| -> usize { panic!("the disk went away") }).await;
+        assert!(
+            died.is_none(),
+            "a panic comes back as None, not a dropped request"
+        );
     }
 
     #[tokio::test]
