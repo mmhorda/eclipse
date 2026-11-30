@@ -93,6 +93,20 @@ pub const COMMANDS: &[Command] = &[
         front: Front::Both,
     },
     Command {
+        name: "/bg",
+        aliases: &[],
+        args: Args::Shown("<prompt>"),
+        help: "start it as a task that keeps running after this prompt returns",
+        front: Front::Both,
+    },
+    Command {
+        name: "/tasks",
+        aliases: &[],
+        args: Args::Unshown,
+        help: "the background runs: what each is doing, and how it ended",
+        front: Front::Both,
+    },
+    Command {
         name: "/model",
         aliases: &[],
         args: Args::Unshown,
@@ -383,6 +397,8 @@ mod tests {
                 "/new",
                 "/resume",
                 "/retry",
+                "/bg",
+                "/tasks",
                 "/model",
                 "/id",
                 "/settings",
@@ -408,6 +424,8 @@ mod tests {
             [
                 "/new",
                 "/retry",
+                "/bg",
+                "/tasks",
                 "/id",
                 "/settings",
                 "/set",
@@ -481,7 +499,7 @@ mod tests {
         let col = |l: &str, needle: &str| l.find(needle);
         assert_eq!(
             col(tui.lines().nth(1).unwrap_or(""), "open a stored"),
-            col(tui.lines().nth(3).unwrap_or(""), "pick a model")
+            col(tui.lines().nth(5).unwrap_or(""), "pick a model")
         );
         assert!(tui.lines().all(|l| l == l.trim_end()));
 
@@ -493,6 +511,8 @@ mod tests {
             [
                 "/new",
                 "/retry",
+                "/bg",
+                "/tasks",
                 "/id",
                 "/settings",
                 "/set",

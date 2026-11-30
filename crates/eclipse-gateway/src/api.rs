@@ -157,6 +157,23 @@ pub async fn chat_completions(
         )
             .into_response();
     }
+    // A `/bg` line is a composer's verb: it returns to a prompt, and a headless caller has none.
+    // Checked against the caller's own question rather than the flattened prompt, which carries
+    // a `[user]` label in front of every message.
+    let asked = body
+        .messages
+        .iter()
+        .rev()
+        .find(|m| m.role != "assistant" && m.role != "system")
+        .map(|m| text_of(m.content.clone()))
+        .unwrap_or_default();
+    if eclipse_core::tasks::bg_prompt(&asked).is_some() {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": eclipse_core::tasks::bg_refusal("the gateway"), "type": "invalid_request_error"}})),
+        )
+            .into_response();
+    }
     let prompt = flatten(&body.messages);
     if prompt.trim().is_empty() {
         return (

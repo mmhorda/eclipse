@@ -32,6 +32,7 @@ pub mod sandbox;
 pub mod session;
 pub mod skills;
 pub mod stream;
+pub mod tasks;
 pub mod token;
 pub mod tools;
 pub mod tools_bridge;

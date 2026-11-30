@@ -1,5 +1,6 @@
 mod approve;
 mod bang;
+mod bg;
 mod commands;
 mod compact_cli;
 mod cron_cli;
@@ -29,6 +30,7 @@ use eclipse_core::plugins;
 use eclipse_core::router::describe_hops;
 use eclipse_core::runtime::{Agent, AgentEvent, RunOptions, Validator};
 use eclipse_core::session::{now_ms, AutoPrune, ExportFormat, SessionStore, PRUNE_CONFIRM_ABOVE};
+use eclipse_core::tasks;
 use eclipse_core::tools::{AllowAll, Approver, ToolRegistry};
 use eclipse_core::tools_delegate::describe_children;
 use eclipse_core::usage::TurnUsage;
@@ -108,6 +110,10 @@ enum Cmd {
         /// error, then exit status 4. Defaults to [agent] output_schema.
         #[arg(long, value_name = "FILE|JSON")]
         schema: Option<String>,
+        /// Keep `<state>/tasks/<id>.json` up to date while this run works, and write how it ended.
+        /// Set by `/bg`, which chose the id and printed it; not a flag to type by hand.
+        #[arg(long, hide = true, value_name = "ID")]
+        task: Option<String>,
     },
     /// Answer the tool calls a paused run left waiting, and pick the run back up
     Approve {
@@ -764,6 +770,18 @@ fn json_kind(v: &serde_json::Value) -> &'static str {
     }
 }
 
+/// Everything about a turn that is not the agent or the question.
+///
+/// Four arguments that only make sense together: who answers the gate, what shape the reply must
+/// have, whether this is a new question or the last one again, and — for a background run — the
+/// registry entry the turn keeps up to date.
+pub struct TurnSpec<'a> {
+    pub gate: Gate,
+    pub shape: Option<Shape>,
+    pub(crate) turn: Turn,
+    pub task: Option<&'a bg::TaskRun>,
+}
+
 /// `schema` shapes the request (`response_format`) and `check` judges the reply; both come from
 /// `--schema` or `[agent] output_schema`, and both are `None` for an ordinary run.
 /// One prompt, printed as it arrives.
@@ -778,10 +796,14 @@ async fn run_prompt(
     cfg: &Config,
     session: Option<&str>,
     prompt: &str,
-    gate: Gate,
-    shape: Option<Shape>,
-    turn: Turn,
+    spec: TurnSpec<'_>,
 ) -> Result<PromptOutcome> {
+    let TurnSpec {
+        gate,
+        shape,
+        turn,
+        task,
+    } = spec;
     let err_style = Style::for_stderr().with_color_pref(cfg.cli.color);
     let out_style = Style::for_stdout().with_color_pref(cfg.cli.color);
     // Markdown is on by default only where colour is: in a pipe, `#` and `*` are the
@@ -790,23 +812,35 @@ async fn run_prompt(
         EventPrinter::new(err_style).with_markdown(cfg.cli.markdown.unwrap_or(out_style.color));
     // Usage is data for the status line, not output: collect it, print nothing here.
     let samples = std::sync::Mutex::new(Vec::new());
-    let sink = |e: AgentEvent| match e {
-        AgentEvent::TurnStats {
-            usage,
-            context_tokens,
-            budget_tokens,
-        } => {
-            if let Ok(mut v) = samples.lock() {
-                v.push(TurnSample {
-                    usage,
-                    context_tokens,
-                    budget_tokens,
-                });
-            }
+    let sink = |e: AgentEvent| {
+        // The registry row first: what the task last did is the one thing `/tasks` is read for,
+        // and it should be on disk before the event reaches the screen of a process nobody has.
+        if let Some(run) = task {
+            run.tracker.event(&e);
         }
-        other => printer.handle(&other),
+        match e {
+            AgentEvent::TurnStats {
+                usage,
+                context_tokens,
+                budget_tokens,
+            } => {
+                if let Ok(mut v) = samples.lock() {
+                    v.push(TurnSample {
+                        usage,
+                        context_tokens,
+                        budget_tokens,
+                    });
+                }
+            }
+            other => printer.handle(&other),
+        }
     };
-    let cancel = Cancel::new();
+    // A background run was handed its cancel handle, so `kill` reaches the same flag `^C` does
+    // in a foreground one; everything else makes its own.
+    let cancel = match task {
+        Some(run) => run.cancel.clone(),
+        None => Cancel::new(),
+    };
     let watcher = watch_for_interrupt(cancel.clone());
     // Who answers the gate is the only thing the three cases change, so it is chosen first and
     // the run is made once: otherwise every future run option would be written three times.
@@ -886,13 +920,14 @@ fn repl_command(
     out: &Style,
     settings: Option<(&std::path::Path, Option<&str>)>,
     update: Option<&eclipse_core::update::Watch>,
+    spawner: Option<&bg::Spawner>,
 ) -> Option<ReplStep> {
     use commands::{Front, Parsed};
     if !line.starts_with('/') {
         return None;
     }
-    let command = match commands::parse(line, Front::Repl) {
-        Parsed::Run(command, _) => command,
+    let (command, arg) = match commands::parse(line, Front::Repl) {
+        Parsed::Run(command, arg) => (command, arg),
         Parsed::Elsewhere(command) => {
             return Some(ReplStep::Refused(command.unavailable_in(Front::Repl)))
         }
@@ -942,6 +977,50 @@ fn repl_command(
         }
         "/compress" => ReplStep::Compress,
         "/retry" => ReplStep::Retry,
+        "/bg" => match spawner {
+            None => ReplStep::Refused(
+                "this session has no state directory, so `/bg` has nowhere to record a task".into(),
+            ),
+            Some(spawner) => match spawner.spawn(arg, None) {
+                Ok(id) => ReplStep::Say(format!(
+                    "{} {id} — `/tasks` lists it; it runs until it finishes, whatever this prompt \
+                     does",
+                    out.dim("background:")
+                )),
+                Err(why) => ReplStep::Refused(format!("{why:#}")),
+            },
+        },
+        "/tasks" => match spawner {
+            None => ReplStep::Refused(
+                "this session has no state directory, so there are no tasks to list".into(),
+            ),
+            Some(spawner) => {
+                if arg.is_empty() {
+                    return Some(ReplStep::Say(spawner.registry.report()));
+                }
+                match bg::choose(&spawner.registry.list(), arg) {
+                    None => {
+                        ReplStep::Refused(format!("no task matches {arg:?}; `/tasks` lists them"))
+                    }
+                    // Still running: its transcript is being written and it holds the session,
+                    // so adopting it here would wait on a lock for as long as the task takes.
+                    Some(t) if !t.settled() => ReplStep::Refused(format!(
+                        "task {} is still {} — open it when it finishes",
+                        t.session,
+                        t.state_now().word()
+                    )),
+                    Some(t) => {
+                        *session = Some(t.session.clone());
+                        ReplStep::Say(format!(
+                            "opened {} · {} · {} — the next question continues it",
+                            t.session,
+                            t.state_now().word(),
+                            t.prompt
+                        ))
+                    }
+                }
+            }
+        },
         _ => ReplStep::Refused("unknown command; try /help".into()),
     })
 }
@@ -953,6 +1032,7 @@ async fn repl(
     mut session: Option<String>,
     yes: bool,
     history: Option<PathBuf>,
+    spawner: Option<bg::Spawner>,
 ) -> Result<()> {
     let out = Style::for_stdout().with_color_pref(cfg.cli.color);
     // One set for the whole session: "allow shell for this session" has to survive the turn
@@ -1027,7 +1107,15 @@ async fn repl(
         // already stored. Both kinds reach the run through the call below, so how a result is
         // reported cannot drift between them.
         let mut again: Option<String> = None;
-        match repl_command(line, &mut session, &status, &out, settings, update.as_ref()) {
+        match repl_command(
+            line,
+            &mut session,
+            &status,
+            &out,
+            settings,
+            update.as_ref(),
+            spawner.as_ref(),
+        ) {
             None => {}
             Some(ReplStep::Quit) => break,
             Some(ReplStep::Say(text)) => {
@@ -1076,7 +1164,13 @@ async fn repl(
         } else {
             Gate::Terminal(session_allows.clone())
         };
-        match run_prompt(&agent, cfg, Some(&id), &prompt, gate, None, turn).await {
+        let spec = TurnSpec {
+            gate,
+            shape: None,
+            turn,
+            task: None,
+        };
+        match run_prompt(&agent, cfg, Some(&id), &prompt, spec).await {
             Ok(PromptOutcome::Replied {
                 session: id,
                 samples,
@@ -1762,7 +1856,7 @@ fn doctor_command(
                         Err("permissions are not a Unix concept here".to_string())
                     }
                 }
-                Repair::ClearLock(ref p) => std::fs::remove_file(p)
+                Repair::ClearLock(ref p) | Repair::ForgetTask(ref p) => std::fs::remove_file(p)
                     .map(|()| said_now)
                     .map_err(|e| format!("{}: {e}", p.display())),
                 Repair::DisablePlugin(ref name) => {
@@ -3136,6 +3230,7 @@ async fn real_main() -> Result<()> {
             replay_cassette,
             approvals_out,
             schema,
+            task,
         }) => {
             let text = if prompt.len() == 1 && prompt[0] == "-" {
                 let mut s = String::new();
@@ -3156,6 +3251,12 @@ async fn real_main() -> Result<()> {
                     "{}",
                     bang::refusal(bang::Surface::Run).expect("a run has no keyboard")
                 );
+            }
+            // `/bg` is a composer's verb: it returns to a prompt, and it writes into a registry
+            // this process does not keep. Sending it to the model as prose would be a silent
+            // "no", which is the one answer nobody can act on.
+            if eclipse_core::tasks::bg_prompt(&text).is_some() {
+                bail!("{}", eclipse_core::tasks::bg_refusal("`eclipse run`"));
             }
             if *max_iterations == Some(0) {
                 bail!("--max-iterations must be at least 1: a run allowed no request is not a run");
@@ -3181,6 +3282,13 @@ async fn real_main() -> Result<()> {
                 );
             }
             let state = cfg.state_dir(&process_env)?;
+            // A background run's wiring: the registry entry it keeps up to date, and the handle a
+            // signal cancels the turn with. The id came from `/bg`, which printed it before this
+            // process existed.
+            let task_run = match task.as_deref() {
+                Some(id) => Some(bg::TaskRun::begin(&state, id, &text)?),
+                None => None,
+            };
             let agent = Agent::from_config(&cfg)?;
             let agent = match (cassette.as_deref(), replay_cassette.as_deref()) {
                 (Some(name), _) => {
@@ -3213,7 +3321,9 @@ async fn real_main() -> Result<()> {
             let shape = resolve_schema(schema.as_deref(), &cfg)?.map(Shape::parse_json);
             let gate = if allow_all(cli.yes, &cfg) {
                 Gate::Everything
-            } else if approvals_out.is_some() {
+            } else if approvals_out.is_some() || task_run.is_some() {
+                // Nobody is at the keyboard of a background run: record the calls and stop, the
+                // way a script does, rather than wait on a terminal that is not there.
                 Gate::Nobody
             } else {
                 Gate::Terminal(SessionAllows::new())
@@ -3223,9 +3333,12 @@ async fn real_main() -> Result<()> {
                 &cfg,
                 session.as_deref(),
                 &text,
-                gate,
-                shape,
-                Turn::Ask { title: false },
+                TurnSpec {
+                    gate,
+                    shape,
+                    turn: Turn::Ask { title: false },
+                    task: task_run.as_ref(),
+                },
             )
             .await;
             // `run_prompt` speaks `anyhow` (its own errors and the core's both), so the one core
@@ -3243,6 +3356,12 @@ async fn real_main() -> Result<()> {
                 // distinguishing "the model failed" from "the model answered prose" is the whole
                 // point of asking for a shape.
                 Err(Error::Unparsed { error, reply }) => {
+                    if let Some(run) = &task_run {
+                        run.tracker.finish(
+                            tasks::State::Failed,
+                            &format!("the reply did not match the schema: {error}"),
+                        );
+                    }
                     eprintln!(
                         "{}",
                         style.yellow(&format!("the reply did not match the schema: {error}"))
@@ -3250,8 +3369,33 @@ async fn real_main() -> Result<()> {
                     eprintln!("{}", style.dim(&format!("it said: {}", clip(&reply, 400))));
                     std::process::exit(4);
                 }
-                Err(e) => return Err(e.into()),
+                // Anything else is a run that failed before it could report: the entry has to say
+                // so, because the process is about to stop being the thing that would.
+                Err(e) => {
+                    if let Some(run) = &task_run {
+                        run.tracker.finish(tasks::State::Failed, &format!("{e:#}"));
+                    }
+                    return Err(e.into());
+                }
             };
+            // How it ended, written before the exit statuses below: a task that says `running`
+            // for the rest of the day because its process exited on the next line is exactly the
+            // stale entry `/tasks` exists to avoid.
+            if let Some(run) = &task_run {
+                match &outcome {
+                    PromptOutcome::Replied { .. } => run.tracker.finish(tasks::State::Done, ""),
+                    PromptOutcome::Cancelled => run
+                        .tracker
+                        .finish(tasks::State::Stopped, "stopped by a signal"),
+                    PromptOutcome::Waiting(waiting) => run.tracker.finish(
+                        tasks::State::Waiting,
+                        &format!(
+                            "waiting for an approval: `eclipse approve {}`",
+                            waiting.session
+                        ),
+                    ),
+                }
+            }
             match outcome {
                 PromptOutcome::Cancelled => {
                     eprintln!("{}", style.dim("[cancelled]"));
@@ -3365,6 +3509,24 @@ async fn real_main() -> Result<()> {
             startup_auto_prune(&cfg, cli.session.as_deref());
             let history = cfg.state_dir(&process_env).ok();
             let cfg = load_config(&cli)?;
+            // The registry and the spawner come from the same state directory, so a `/bg` typed
+            // here is the one `/tasks` and `doctor` read. `None` when there is no state directory:
+            // both verbs then refuse in one sentence instead of writing somewhere unexpected.
+            let spawner = cfg.state_dir(&process_env).ok().and_then(|state| {
+                cfg.sessions_dir(&process_env)
+                    .ok()
+                    .map(|sessions| bg::Spawner {
+                        exe: bg::this_binary(),
+                        config: config_target(&cli).ok(),
+                        profile: cfg.profile.clone(),
+                        route: cli.route.clone(),
+                        model: cli.model.clone(),
+                        no_mcp: cli.no_mcp,
+                        yes: allow_all(cli.yes, &cfg),
+                        registry: tasks::Registry::new(state),
+                        sessions,
+                    })
+            });
             // The full-screen interface needs both ends of a terminal; a pipe, a script or
             // `--plain` gets the REPL, which is also what every test drives.
             let update_check = start_update(&cfg);
@@ -3408,6 +3570,7 @@ async fn real_main() -> Result<()> {
                     update: eclipse_core::update::Watch::for_env(&process_env, &cfg.update),
                     clear_on_exit: cfg.cli.clear_on_exit,
                     hook_notes,
+                    spawner: spawner.clone(),
                     // The same sandbox the model's `shell` gets: a bang command is the human's,
                     // but `[tools] shell_isolate` is about the machine, not about who typed it.
                     sandbox: {
@@ -3428,6 +3591,7 @@ async fn real_main() -> Result<()> {
                     cli.session.clone(),
                     allow_all(cli.yes, &cfg),
                     history,
+                    spawner,
                 )
                 .await?;
             }
@@ -3546,7 +3710,15 @@ mod tests {
         for c in COMMANDS {
             for word in std::iter::once(c.name).chain(c.aliases.iter().copied()) {
                 let mut session = Some("s1".to_string());
-                let got = repl_command(word, &mut session, &status, &Style::plain(), None, None);
+                let got = repl_command(
+                    word,
+                    &mut session,
+                    &status,
+                    &Style::plain(),
+                    None,
+                    None,
+                    None,
+                );
                 if c.front.serves(Front::Repl) {
                     // `/set` with no argument is handled and says how to use it, which is not the
                     // same thing as unimplemented.
@@ -3559,7 +3731,11 @@ mod tests {
                                 | ReplStep::Retry
                         )
                     ) || matches!(&got, Some(ReplStep::Refused(why))
-                        if why.starts_with("usage:") || why.contains("config file"));
+                        if why.starts_with("usage:")
+                            || why.contains("config file")
+                            // `/bg` and `/tasks` are handled and name what they need, which is
+                            // not the same thing as unimplemented.
+                            || why.contains("state directory"));
                     let _ = c;
                     assert!(
                         handled,
@@ -3597,7 +3773,15 @@ mod tests {
             "/exit now",
         ] {
             let mut session = None;
-            match repl_command(word, &mut session, &status, &Style::plain(), None, None) {
+            match repl_command(
+                word,
+                &mut session,
+                &status,
+                &Style::plain(),
+                None,
+                None,
+                None,
+            ) {
                 Some(ReplStep::Refused(why)) => assert!(why.contains("unknown"), "{word}: {why}"),
                 _ => panic!("{word:?} ran"),
             }
@@ -3609,9 +3793,16 @@ mod tests {
         let mut session = None;
         let status = repl_status();
         for line in ["hello", "hello /new", "what does /new do"] {
-            assert!(
-                repl_command(line, &mut session, &status, &Style::plain(), None, None).is_none()
-            );
+            assert!(repl_command(
+                line,
+                &mut session,
+                &status,
+                &Style::plain(),
+                None,
+                None,
+                None
+            )
+            .is_none());
         }
     }
 
@@ -3625,6 +3816,7 @@ mod tests {
             &Style::plain(),
             None,
             None,
+            None,
         ) else {
             panic!("/help did not print");
         };
@@ -3636,18 +3828,118 @@ mod tests {
         }
     }
 
+    /// #225: `/tasks` in the plain REPL — the table, the refusal to open a run that is still
+    /// holding its session, and the adoption of one that is not.
+    #[test]
+    fn tasks_lists_them_and_opens_one_only_when_it_has_finished() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = tasks::Registry::new(dir.path());
+        let mut live = tasks::Task::begun("1700000000000-1-0", "count the files");
+        live.pid = std::process::id();
+        live.last = "tool search_files".into();
+        registry.write(&live).unwrap();
+        let spawner = bg::Spawner {
+            exe: PathBuf::from("/nonexistent/eclipse"),
+            config: None,
+            profile: None,
+            route: None,
+            model: None,
+            no_mcp: false,
+            yes: false,
+            registry: registry.clone(),
+            sessions: dir.path().join("sessions"),
+        };
+        let status = repl_status();
+        let mut session: Option<String> = None;
+
+        let Some(ReplStep::Say(table)) = repl_command(
+            "/tasks",
+            &mut session,
+            &status,
+            &Style::plain(),
+            None,
+            None,
+            Some(&spawner),
+        ) else {
+            panic!("/tasks did not print");
+        };
+        assert!(table.contains("1700000000000-1-0"), "{table}");
+        assert!(table.contains("running"), "{table}");
+        assert!(table.contains("tool search_files"), "{table}");
+        assert!(session.is_none(), "listing does not open anything");
+
+        let Some(ReplStep::Refused(why)) = repl_command(
+            "/tasks 1",
+            &mut session,
+            &status,
+            &Style::plain(),
+            None,
+            None,
+            Some(&spawner),
+        ) else {
+            panic!("a running task must not be opened");
+        };
+        assert!(why.contains("still running"), "{why}");
+        assert!(session.is_none(), "{why}");
+
+        registry
+            .finish("1700000000000-1-0", tasks::State::Done, "")
+            .unwrap();
+        let Some(ReplStep::Say(said)) = repl_command(
+            "/tasks 1",
+            &mut session,
+            &status,
+            &Style::plain(),
+            None,
+            None,
+            Some(&spawner),
+        ) else {
+            panic!("a finished task opens");
+        };
+        assert_eq!(session.as_deref(), Some("1700000000000-1-0"));
+        assert!(said.contains("continues it"), "{said}");
+
+        // And a word that matches nothing is a sentence, not a guess.
+        let Some(ReplStep::Refused(why)) = repl_command(
+            "/tasks zzz",
+            &mut session,
+            &status,
+            &Style::plain(),
+            None,
+            None,
+            Some(&spawner),
+        ) else {
+            panic!("nothing matched, nothing opened");
+        };
+        assert!(why.contains("no task matches"), "{why}");
+    }
+
     #[test]
     fn new_forgets_the_session_and_id_reports_it() {
         let status = repl_status();
         let mut session = Some("abc".to_string());
-        let Some(ReplStep::Say(id)) =
-            repl_command("/id", &mut session, &status, &Style::plain(), None, None)
-        else {
+        let Some(ReplStep::Say(id)) = repl_command(
+            "/id",
+            &mut session,
+            &status,
+            &Style::plain(),
+            None,
+            None,
+            None,
+        ) else {
             panic!("/id did not print");
         };
         assert_eq!(id, "abc");
         assert!(matches!(
-            repl_command("/new", &mut session, &status, &Style::plain(), None, None),
+            repl_command(
+                "/new",
+                &mut session,
+                &status,
+                &Style::plain(),
+                None,
+                None,
+                None
+            ),
             Some(ReplStep::Say(_))
         ));
         assert!(session.is_none());

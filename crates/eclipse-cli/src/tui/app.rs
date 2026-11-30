@@ -450,6 +450,8 @@ pub enum PickerKind {
     Provider,
     /// `/model`, second step: a model the chosen endpoint serves.
     Model,
+    /// `/tasks`: a background run. Enter opens its session, which is what a task is.
+    Tasks,
 }
 
 /// The list `/resume` and `/model` put up. Owns the keyboard while it is up, exactly like an
@@ -586,6 +588,7 @@ impl Picker {
             PickerKind::Sessions => "stored",
             PickerKind::Provider => "configured",
             PickerKind::Model => "served",
+            PickerKind::Tasks => "tasks",
         };
         if self.query.trim().is_empty() {
             format!("{} {}", self.all.len(), what)
@@ -690,6 +693,47 @@ impl App {
             return;
         }
         self.picker = Some(Picker::of(PickerKind::Sessions, "session", items, 0, None));
+    }
+
+    /// `/tasks`: the background runs (#225).
+    ///
+    /// The rows are `/resume`'s shape, because a task is a session: Enter opens the transcript the
+    /// run is writing. What differs is the note — the state and how long ago it was last seen —
+    /// and the detail line, which is the session id and the last thing the run did.
+    pub fn set_tasks(&mut self, tasks: Vec<eclipse_core::tasks::Task>) {
+        if tasks.is_empty() {
+            self.note(
+                NoteKind::Info,
+                "no background tasks — `/bg <prompt>` starts one",
+            );
+            self.picker = None;
+            return;
+        }
+        let items: Vec<Picked> = tasks
+            .into_iter()
+            .map(|t| {
+                let state = t.state_now();
+                Picked {
+                    id: t.session.clone(),
+                    title: Some(t.prompt.clone()),
+                    note: format!("{} · {}", state.word(), ago(t.updated_ms)),
+                    ago: ago(t.updated_ms),
+                    messages: 0,
+                    // The pid while the process is alive (it is how a task is stopped) and
+                    // whatever it last did once it is not.
+                    preview: if t.settled() {
+                        if t.detail.is_empty() {
+                            t.last.clone()
+                        } else {
+                            format!("{} ({})", t.last, t.detail)
+                        }
+                    } else {
+                        format!("pid {} · {}", t.pid, t.last)
+                    },
+                }
+            })
+            .collect();
+        self.picker = Some(Picker::of(PickerKind::Tasks, "task", items, 0, None));
     }
 
     /// `/model`: put the endpoint's list up as a menu, with the one in use marked and the cursor

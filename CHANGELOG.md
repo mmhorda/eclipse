@@ -6,6 +6,18 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Added
+
+- **`/bg <prompt>` and `/tasks`** — work that outlives the prompt. `/bg` starts the same run
+  `eclipse run` would (same workspace, config, profile, tool policy) in a detached process with its
+  own session id and returns to the composer at once; `/tasks` lists what those processes wrote —
+  id, state, age and the last thing each did — and `enter` (or a number in the plain REPL) opens
+  that session. The registry is `<state>/tasks/<id>.json`, and the state is read **through the
+  pid**: an entry whose process is gone reads `died`, not `running` for the rest of the day, and
+  `SIGTERM` cancels the turn so the entry says `stopped` and the question stays in the session.
+  `eclipse doctor` reports the stale ones. Refused by `eclipse run`, `cron add` and the gateway,
+  where there is no composer to return to. (#225)
+
 ## [0.7.0] — 2026-11-30
 
 A day of repairs with three small additions, cut as a minor because one of them changes what an

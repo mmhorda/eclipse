@@ -1704,6 +1704,54 @@ because that is the only door a terminal's own paste can come through and the on
 names mouse reporting or a clipboard tool again. A handler is invisible to a behavioural test until
 the day it comes back, and the day it comes back is the day the terminal loses its selection.
 
+## `/bg`: work that outlives the prompt (#225)
+
+**Two verbs, one registry, and the registry is a directory.** `eclipse_core::tasks` owns the file
+format; `eclipse-cli/src/bg.rs` owns the one thing a library cannot do — spawn a second `eclipse`.
+`<state>/tasks/<session>.json` is written by the *parent* the moment the child is spawned (state
+`starting`, with the child's pid) and by the *child* at start and after each turn, plus
+`<session>.log` for its stdout and stderr. The parent writes first on purpose: `/tasks` typed on the
+next line has to have a row, and a task that is invisible for its first hundred milliseconds is one
+somebody asks about twice.
+
+**The state is read through the pid, never believed from the file.** `Task::state_now` answers
+`Died` for a stored `running`/`starting` whose process is gone — the case the whole feature is about,
+because `kill -9` writes no final line. Liveness is `kill(pid, 0)` (with `EPERM` counting as alive),
+**plus** the kernel's start time for that pid from `/proc/<pid>/stat` field 22, so a recycled pid
+cannot resurrect an old entry, **plus** the process state: a zombie has exited and is `died` too.
+Only `running` and `starting` are pid-dependent; everything else is what the child wrote on its way
+out and stays true forever.
+
+**Detached, and stopped by a signal.** The child is spawned with `setsid` through `pre_exec`, so
+`SIGINT` from the composer's terminal never reaches it — which means `SIGTERM` is the only way to
+stop one, and `TaskRun::follow_signals` turns it into the *same* `Cancel` a `^C` sets. The run then
+ends at its next boundary with `Error::Cancelled`, the session keeps the question it wrote and no
+reply, and the entry says `stopped`. The handler is installed **before** the entry says `running`,
+or a `kill` arriving in that window would leave a row claiming to be alive behind a dead process.
+
+**`--task <id>` is the whole of "this is a task".** `/bg` chooses the session id, prints it, and
+spawns `<this binary> run <prompt> -s <id> --task <id>`, carrying `--config`, `--profile`,
+`--route`, `--model`, `--yes` and `--no-mcp` as flags rather than leaving them to the environment,
+because "same policy as this prompt" is the promise. A hidden flag on `Cmd::Run`, not a second
+verb: the child is the ordinary run path, with its sink also writing the row
+(`eclipse_core::tasks::Tracker`, which writes each distinct `last` line once). `run_prompt` takes a
+`TurnSpec` — gate, shape, turn and task — because four arguments that only make sense together had
+grown past clippy's limit, and one struct is cheaper than an `#[allow]`.
+
+**Nobody is at the keyboard of a task**, so a run started with `--task` uses `Gate::Nobody`: the
+calls are recorded and the run parks, and the entry says `waiting` with the command that resolves it
+(`eclipse approve <id>`). `--yes` still wins, because it is the user answering in advance.
+
+**Both front ends, one rule each.** The TUI's `/tasks` is a `PickerKind::Tasks` list — the same
+picker `/resume` uses, with `Open ` as the verb and the state where a `pinned` would be; `enter`
+resumes that session (reading a transcript is safe while a run is writing it). The REPL prints
+`Registry::report()` and takes `/tasks <n|id-prefix>`, refusing a task that is still running because
+continuing it would wait on the session lock the task holds. A live row prints the pid (`pid 4242`)
+because that is the handle for stopping a run; a settled one does not, since the number may belong
+to anything by then. `/bg` is refused by `eclipse run`,
+`eclipse cron add`, the gateway's `/v1` and the dashboard's `/api/chat` — all four through
+`tasks::bg_prompt` + `tasks::bg_refusal`, so the sentence cannot drift.
+
 ## `/retry` is `resume`, not a second run (#224)
 
 `drive` appends the user row only when `!opts.resume`, so a retry built from the store's last user
@@ -2751,6 +2799,7 @@ script CI runs. Numbers move; the shape does not. What the tests actually exerci
 | CLI presentation | `eclipse-cli/src/status.rs` (13) | token and duration shortening, the bar (clamping and the sub-cell sliver), a fresh status admitting it knows nothing, context/speed/cache on the line, a silent server showing `--`, session totals appearing on the second request, the panel's rows, and empty sections omitted |
 | Opening pane | `eclipse-cli/src/tui/view.rs` (10) | the wordmark at 47 columns and the name in words below that, no braille, the facts one blank line under the art and never on an art row, no line past the width at any width from 20 to 140, the tool count, skills listed by source without being counted as tools, no skills section when there are none, the session column following the app, and the wrapping and truncation rules the transcript shares |
 | `/retry` | `eclipse-cli/src/retry.rs`, `main.rs`, `tui/mod.rs` | the last **user** row is found under the debris of a failed turn; a run parked on a tool call is refused and named; no session and no question are two different refusals; and the end-to-end test drives a 502 then an answer and asserts on the store that the question is stored once with one answer against it |
+| `/bg` and `/tasks` | `eclipse-core/src/tasks.rs` (13), `eclipse-cli/src/bg.rs` (3), `main.rs`, `cron_cli.rs`, `doctor.rs`, `tui/app.rs`, `tui/mod.rs`, `tui/view.rs`, `eclipse-web/src/app.rs`, `eclipse-gateway/src/api.rs`, `eclipse-cli/tests/cli.rs` | the registry round trip (write, list newest-first, load, a rejected id, a file that does not parse skipped, a temp file ignored); the pid rule in three cases — a stored `running` whose process has exited is `died`, a recycled pid with a different start time is not the same task, and the live process is; `Tracker` writing each distinct line once and finishing with a reason; the report (empty, a running row with its state/age/last, and the prompt); `/bg` as a word rather than a prefix; the refusal sentence; a prompt cut on a word boundary; `choose` by row number, full id and unambiguous prefix (and refusing an ambiguous one); the end-to-end binary tests: **`/bg` returns before the run finishes** (`/tasks` on the very next line prints a live state, the entry does not settle, and the run then completes on its own into a stored session that `sessions list` names), `kill -9` leaving an entry that reads `died` while the file still says `running`, `SIGTERM` cancelling the turn so the entry says `stopped` and the session keeps the question with no answer, a run/cron job/gateway refusing `/bg` (and the refused job not being written), and `/tasks` with no registry printing one line without creating the directory; `doctor` naming a died entry with a repair that removes the entry and not the transcript, staying quiet when no task was ever started, and reporting a live task as healthy |
 | Command table | `eclipse-cli/src/commands.rs`, `tui/view.rs` | `Args::{None,Shown,Unshown}` separates "takes an argument" from "the table spells it": `/model 3` still parses and still completes with a space, and `/help` says `pick a model (↑↓, enter)` instead of `[number|name]`; `/new something` is still an unknown command and `/set <key> <value>` still spells its arguments |
 | Launch hints | `eclipse-cli/src/tui/view.rs` | the row names `!command` in full at the widest tier, `!command runs a shell` at the next, `! shell` as the floor — each tier fits the width that selected it, and the pane carries it (a feature nobody advertises does not exist) |
 | Transcript printing | `eclipse-cli/src/tui/mod.rs`, `tui/view.rs`, `tui/app.rs` | the watermark is a block boundary: unfolding a printed block prints nothing and loses nothing (the printed part keeps the height it was printed at, whatever `^T` does), a toggle still opens the block that has not been printed, a reflow moves the printed part without reprinting it, a block is only finished once it stops changing, and `/clear`, `Ctrl+L`, `/new` and `/resume` reset the watermark so the next transcript starts on screen |
