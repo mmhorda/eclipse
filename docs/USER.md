@@ -1974,9 +1974,11 @@ endpoint: http://127.0.0.1:18045/v1
   2) gemma-4-12b
 ```
 
-`eclipse --model NAME run "…"` uses that model for one run, and `/model` inside the CLI
-or the interface does the same for the rest of the session (`/model` lists, `/model 2` or
-`/model NAME` switches). The configuration file is not changed by either: `[provider]
+`eclipse --model NAME run "…"` uses that model for one run, and `/model` inside the interface
+does the same for the rest of the session: it puts up the list and you pick with ↑↓ and enter. The
+positional form still works and is not advertised — `/model 2` or `/model NAME` switches without
+opening anything, for a name that is awkward to type — but the picker is the way in, which is what
+`/help` teaches. The configuration file is not changed by either: `[provider]
 model` stays the default, and a new session starts from it again. If the name is not one
 the server offers, the switch fails immediately with the reason rather than mid-turn.
 
@@ -2769,6 +2771,14 @@ The composer refuses a second prompt while a run is in flight (the session is be
 to); `esc` stops the run and your text stays. A prompt interrupted with `esc` stays in the
 session, so a follow-up continues the same conversation.
 
+**A failed turn is `/retry`, not `↑` `Enter`.** Retrying with the arrow re-types the question,
+which appends it to the transcript *and* to the session, so the session afterwards reads as if you
+asked twice and the next compaction sees two questions. `/retry` sends the question that is already
+stored: the store keeps one copy, the attempt that failed and the attempt that worked are both in
+the transcript against one question, and the model is asked the same thing again. It refuses, with
+the reason, when there is nothing stored yet, when the last question is empty, and when a run is
+parked on an approval — that one is answered at the prompt, not re-run underneath it.
+
 **Commands.** `/` at the start of an empty line opens a menu above it with every command, one
 row each (the command, its argument, one line of help; at most eight rows, then `… N more`).
 `/help` prints the same list.
@@ -2777,9 +2787,10 @@ row each (the command, its argument, one line of help; at most eight rows, then 
 |---|---|
 | `/new` | start a new session |
 | `/resume` (also `/sessions`) | open a stored session (↑↓ move, type to filter, enter) |
-| `/model [number\|name]` | list the models this endpoint serves, or switch to one |
+| `/model` | pick a model, and the route it comes from (↑↓ move, enter) |
 | `/id` | show the current session id |
 | `/status` | tokens, cache, timings for this process |
+| `/retry` | run the last question again — one question, another answer, nothing stored twice |
 | `/clear` | clear the transcript |
 | `/help` | list the commands |
 | `/exit` (also `/quit`) | quit |
