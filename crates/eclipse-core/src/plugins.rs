@@ -355,7 +355,7 @@ impl Plugins {
                     },
                     Some(Parameters::File(rel)) => {
                         let path = plugin.dir.join(rel);
-                        match std::fs::read_to_string(&path) {
+                        match read_data_file(&path) {
                             Ok(text) => match serde_json::from_str::<Value>(&text) {
                                 Ok(v) => v,
                                 Err(e) => {
@@ -584,14 +584,25 @@ pub fn load(dirs: &[PathBuf], enabled: &[String]) -> Plugins {
                 }),
                 (None, Some(rel)) => {
                     let path = plugin.dir.join(rel);
-                    match std::fs::read_to_string(&path) {
-                        Ok(text) => resolved.push(PromptDef {
-                            text: Some(text),
-                            file: None,
-                        }),
-                        Err(e) => {
-                            problems.push(format!("plugin `{}`: prompt file {e}", plugin.name))
+                    match read_prompt_file(&path) {
+                        Ok((text, cut)) => {
+                            if cut {
+                                problems.push(format!(
+                                    "plugin `{}`: prompt file {} is over {MAX_MANIFEST_FILE_BYTES} bytes and was truncated",
+                                    plugin.name,
+                                    path.display()
+                                ));
+                            }
+                            resolved.push(PromptDef {
+                                text: Some(text),
+                                file: None,
+                            })
                         }
+                        Err(e) => problems.push(format!(
+                            "plugin `{}`: prompt file {}: {e}",
+                            plugin.name,
+                            path.display()
+                        )),
                     }
                 }
                 (Some(_), Some(_)) => problems.push(format!(
@@ -608,6 +619,60 @@ pub fn load(dirs: &[PathBuf], enabled: &[String]) -> Plugins {
         out.problems.extend(problems);
     }
     out
+}
+
+/// The largest a plugin-authored file may be, matching the line `skills.rs` draws for `SKILL.md`:
+/// a prompt is paid for on every request, so a 5 MB `prompts/*.md` crowds out the conversation it
+/// was meant to steer.
+pub const MAX_MANIFEST_FILE_BYTES: u64 = 256 * 1024;
+
+/// Read a prompt file, cutting it at [`MAX_MANIFEST_FILE_BYTES`] and marking the cut in the text.
+///
+/// `read_skill` refuses an oversized file: a skill that big is a mistake and the author should see
+/// the error. A prompt is different — the model reads it, so the part that arrived still steers the
+/// run, and refusing would disable the whole plugin over one long file. The note is what keeps that
+/// honest: the model is told the text is incomplete, and the caller records a problem so the human
+/// is told too.
+///
+/// Returns the text and whether it was cut.
+fn read_prompt_file(path: &Path) -> Result<(String, bool), String> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(MAX_MANIFEST_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    let cut = bytes.len() as u64 > MAX_MANIFEST_FILE_BYTES;
+    if !cut {
+        let text = String::from_utf8(bytes).map_err(|e| {
+            format!(
+                "not valid UTF-8 (first bad byte at offset {})",
+                e.utf8_error().valid_up_to()
+            )
+        })?;
+        return Ok((text, false));
+    }
+    // The cut can land inside a character. Lossy is right here and only here: the file is already
+    // being handed to the model incomplete, and a single replacement character at the seam says
+    // "there is more" better than an error that throws the readable part away.
+    let mut text = String::from_utf8_lossy(&bytes[..MAX_MANIFEST_FILE_BYTES as usize]).into_owned();
+    text.push_str(&format!(
+        "\n\n… (prompt file truncated at {MAX_MANIFEST_FILE_BYTES} bytes)"
+    ));
+    Ok((text, true))
+}
+
+/// Read a manifest-referenced data file (JSON), refusing anything over the limit: truncated JSON is
+/// not JSON, so a cut would only turn a size problem into a parse error.
+fn read_data_file(path: &Path) -> Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta.len() > MAX_MANIFEST_FILE_BYTES {
+        return Err(format!(
+            "is {} bytes; the limit is {MAX_MANIFEST_FILE_BYTES}",
+            meta.len()
+        ));
+    }
+    std::fs::read_to_string(path).map_err(|e| e.to_string())
 }
 
 fn read_manifest(dir: &Path, dir_name: &str) -> Result<Plugin, String> {
@@ -1793,6 +1858,98 @@ for line in sys.stdin:
             unnamed.output.contains("\"call_id\":null"),
             "{}",
             unnamed.output
+        );
+    }
+}
+
+#[cfg(test)]
+mod size_cap_tests {
+    use super::*;
+
+    fn write(dir: &Path, rel: &str, text: &str) {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+
+    /// A prompt file goes into the system prompt on every request. Nothing capped it, so one long
+    /// `prompts/*.md` was paid for on every call and crowded out the conversation.
+    #[test]
+    fn an_oversized_prompt_file_is_cut_and_says_so() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        write(
+            &dir.join("longprompt"),
+            "plugin.toml",
+            "name = \"longprompt\"\nversion = \"0.1.0\"\ndescription = \"test\"\n\
+             [[prompt]]\nfile = \"prompts/rules.md\"\n",
+        );
+        // Twice the cap, in a repeated sentence, so the cut is unambiguous.
+        let line = "keep the answer short and cite the file. ";
+        let body = line.repeat((MAX_MANIFEST_FILE_BYTES as usize / line.len()) + 10);
+        write(&dir.join("longprompt"), "prompts/rules.md", &body);
+
+        let loaded = load(&[dir], &["longprompt".into()]);
+        assert!(
+            loaded
+                .problems
+                .iter()
+                .any(|p| p.contains("truncated") && p.contains("rules.md")),
+            "the truncation is reported to the human: {:?}",
+            loaded.problems
+        );
+        let text = loaded.plugins[0].manifest.prompts[0]
+            .text
+            .as_deref()
+            .expect("the prompt resolves");
+        assert!(
+            text.len() <= MAX_MANIFEST_FILE_BYTES as usize + 128,
+            "the prompt is capped, not passed through: {} bytes",
+            text.len()
+        );
+        assert!(
+            text.ends_with("bytes)"),
+            "and the model is told the text is incomplete: …{}",
+            &text[text.len().saturating_sub(80)..]
+        );
+        assert!(
+            text.contains(line.trim()),
+            "the part that arrived is the real text, not a placeholder"
+        );
+    }
+
+    /// Parameters are JSON: a cut would only turn a size problem into a parse error, so an oversized
+    /// file is refused with both sizes named and the tool is skipped.
+    #[test]
+    fn an_oversized_parameters_file_is_refused_not_truncated() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        write(
+            &dir.join("paramtool"),
+            "plugin.toml",
+            "name = \"paramtool\"\nversion = \"0.1.0\"\ndescription = \"test\"\n\
+             [[tool]]\nname = \"thing\"\ndescription = \"A thing\"\n\
+             command = [\"sh\", \"-c\", \"echo hi\"]\npolicy = \"allow\"\n\
+             parameters = \"params.json\"\n",
+        );
+        let filler = "x".repeat(MAX_MANIFEST_FILE_BYTES as usize + 1);
+        write(
+            &dir.join("paramtool"),
+            "params.json",
+            &format!("{{\"type\":\"object\",\"description\":\"{filler}\"}}"),
+        );
+
+        let loaded = load(&[dir], &["paramtool".into()]);
+        let (tools, problems) = loaded.tools(tmp.path(), 4096, &[]);
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("limit is") && p.contains("params.json")),
+            "the refusal names the file and both sizes: {problems:?}"
+        );
+        assert!(
+            tools.is_empty(),
+            "the tool is not loaded with parameters nobody could read"
         );
     }
 }
