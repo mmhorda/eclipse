@@ -21,8 +21,8 @@ milestone below carries the design decisions already made so they are not re-lit
   browser reporting `Origin: null` (0.3.1); `shell` runs commands in a namespace through
   bubblewrap — `process` by default, `fs` for a read-only machine (0.4.0–0.4.1). **Since 0.4.1
   and unreleased:** M23 — sessions pinned, renamed and deleted from the dashboard — and M26 — the
-  archive injected as memory, on by default. **Next:** the release; the auxiliaries and the
-  session-recall/self-knowledge requests remain in the *Later* list.
+  archive injected as memory, shipped and off by default. **Next:** the release; the auxiliaries
+  and the session-recall/self-knowledge requests remain in the *Later* list.
 - **Read next:** [docs/USER.md](USER.md) for how it behaves today,
   [docs/TECHNICAL.md](TECHNICAL.md) for how it is built, [docs/RIG-STUDY.md](RIG-STUDY.md)
   for the gap analysis against rig.rs that M9–M15 come from.

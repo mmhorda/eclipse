@@ -664,8 +664,8 @@ check = "daily"              # "daily" | "weekly" | "off": the only non-model re
 # remote = "https://…"       # optional: where to ask for the latest commit
 
 [hooks]
-order = ["recall-sessions", "redact-secrets"]   # absent = this, so both are ON; [] runs none
-[hooks.recall-sessions]
+order = ["redact-secrets"]   # absent = this, so only redact-secrets is ON; [] runs none
+[hooks.recall-sessions]      # shipped and OFF: name it in `order` to turn it on
 results = 3                   # earlier sessions one prompt may recall
 [hooks.redact-secrets]
 allow = []                    # literal strings that are never redacted
@@ -1972,7 +1972,8 @@ immediately — a stale lock file never blocks you. The reading commands (`sessi
 
 ## Memory across sessions: `recall-sessions`
 
-Eclipse ships a second hook, also **on by default**, and it is the one that makes an old
+Eclipse ships a second hook, **off unless you name it in `[hooks] order`**, and it is the one that
+makes an old
 session feel like something the agent remembers rather than somewhere it could look. Before the
 first model request of each prompt it searches this profile's archive for the words in that
 prompt, and puts the closest earlier sessions in front of the model:
@@ -2020,7 +2021,7 @@ Decisions worth knowing:
 
 ```toml
 [hooks]
-order = ["recall-sessions", "redact-secrets"]   # the default; [] runs no hooks
+order = ["redact-secrets"]   # the default; add "recall-sessions" to turn it on, [] runs no hooks
 
 [hooks.recall-sessions]
 results = 3            # earlier sessions one prompt may draw on (1–8)
@@ -2029,13 +2030,15 @@ min_query_chars = 24   # a shorter prompt is not searched
 include_this_session = false
 ```
 
-Taking `"recall-sessions"` out of `order` (or `order = []`) turns it off; it is not written to
-the config unless you ask, because the default *is* the on switch.
+Adding `"recall-sessions"` to `order` turns it on, and the table above is all it needs; without
+that name the table is refused at load rather than silently ignored. `order = []` runs no hooks at
+all.
 
 ## Redacting secrets
 
-Eclipse ships a second in-process hook, `redact-secrets`, and it is **on by default** too (the
-first is [`recall-sessions`](#memory-across-sessions-recall-sessions), the archive as memory).
+Eclipse ships a second in-process hook, `redact-secrets`, and it is **the one that is on by
+default** — `DEFAULT_ORDER` is `["redact-secrets"]`; [`recall-sessions`](#memory-across-sessions-recall-sessions)
+is available and off).
 When a tool
 returns text that contains something that looks like a credential, the hook replaces it with a
 label before the model reads it, and before the transcript is written, so the secret is in

@@ -246,7 +246,8 @@ exist), duplicate name, unknown table, a table outside `order`, a table for a ho
 settings, an unknown key (listing the accepted ones), a bad `allow`. `load_with_profile` runs it
 and reports `Error::Parse` naming the file the offending section came from (the profile overlay
 when it has a `[hooks]`, else the main file). An absent `[hooks]` is
-`order = ["recall-sessions", "redact-secrets"]`: both on by default, and `order = []` is the off
+`order = ["redact-secrets"]`: only redaction on by default — `recall-sessions` is off, for the
+reason below — and `order = []` is the off
 switch. `order = []` registers no hooks, so the
 agent is the one M9 shipped.
 
