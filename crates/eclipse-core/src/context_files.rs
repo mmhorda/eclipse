@@ -131,15 +131,14 @@ pub fn gather(sources: &Sources<'_>, budget: Budget) -> Context {
     let mut ctx = Context::default();
 
     if let Some(dir) = sources.config_dir {
-        push_layer(
-            &mut ctx.instructions,
-            "AGENT.md",
-            dir.join("AGENT.md"),
-            budget,
-        );
+        if let Some(path) = context_file_in(dir) {
+            let name = layer_name(&path);
+            push_layer(&mut ctx.instructions, &name, path, budget);
+        }
     }
     for path in project_files(sources.workspace, sources.home) {
-        push_layer(&mut ctx.instructions, "AGENT.md", path, budget);
+        let name = layer_name(&path);
+        push_layer(&mut ctx.instructions, &name, path, budget);
     }
     if let Some(dir) = sources.profile_dir {
         ctx.user = read_layer(sources.user_file, dir.join(sources.user_file), budget);
@@ -186,12 +185,35 @@ pub fn project_files(workspace: &Path, home: Option<&Path>) -> Vec<PathBuf> {
 }
 
 fn agent_file_in(dir: &Path) -> Option<PathBuf> {
-    let plain = dir.join("AGENT.md");
-    if plain.is_file() {
-        return Some(plain);
-    }
-    let dotted = dir.join(".eclipse").join("AGENT.md");
-    dotted.is_file().then_some(dotted)
+    // `AGENT.md` is the documented name and wins over the alias; the dotted copy wins over the
+    // plain alias, because `.eclipse/` is this program's own shelf. `AGENTS.md` is the plural most
+    // people arrive with (it is what Codex and Cursor read) and it is read as a fallback: a file
+    // that exists and is silently ignored is the worse failure of the two.
+    [
+        dir.join("AGENT.md"),
+        dir.join(".eclipse").join("AGENT.md"),
+        dir.join("AGENTS.md"),
+        dir.join(".eclipse").join("AGENTS.md"),
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_file())
+}
+
+/// The config directory's copy: `AGENT.md`, or `AGENTS.md` beside it. No `.eclipse/` here — the
+/// config directory *is* the shelf.
+fn context_file_in(dir: &Path) -> Option<PathBuf> {
+    ["AGENT.md", "AGENTS.md"]
+        .iter()
+        .map(|name| dir.join(*name))
+        .find(|path| path.is_file())
+}
+
+/// What the prompt calls this layer: the name the file actually has, so an alias is not reported
+/// as the file it is standing in for.
+fn layer_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "AGENT.md".to_string())
 }
 
 /// Inject `MEMORY.md` as a readable list rather than as the file it is stored in: `§` on its
@@ -429,6 +451,17 @@ mod tests {
         std::fs::write(path, body).unwrap();
     }
 
+    /// Config, profile and workspace directories under one temp dir, all present.
+    fn three(
+        tmp: &tempfile::TempDir,
+    ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
+        let config = tmp.path().join("config");
+        let profile = tmp.path().join("profile");
+        let workspace = tmp.path().join("work");
+        std::fs::create_dir_all(&workspace).unwrap();
+        (config, profile, workspace)
+    }
+
     fn sources<'a>(config: &'a Path, profile: &'a Path, workspace: &'a Path) -> Sources<'a> {
         Sources {
             config_dir: Some(config),
@@ -438,6 +471,106 @@ mod tests {
             user_file: "USER.md",
             memory_file: "MEMORY.md",
         }
+    }
+
+    /// `AGENTS.md` is what people type — it is the name Codex and Cursor read — and a file that
+    /// exists while the program reads nothing is the worst failure a doc can produce. It is read
+    /// as a fallback, under its own name in the prompt label.
+    #[test]
+    fn the_plural_agents_md_is_read_when_the_singular_is_absent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (config, profile, workspace) = three(&tmp);
+        write(&workspace.join("AGENTS.md"), "plural rules\n");
+
+        let ctx = gather(&sources(&config, &profile, &workspace), Budget::default());
+        let instructions = ctx
+            .instructions
+            .iter()
+            .map(|l| (l.name.as_str(), l.body.as_str()))
+            .collect::<Vec<_>>();
+        assert!(
+            instructions
+                .iter()
+                .any(|(name, body)| *name == "AGENTS.md" && body.contains("plural rules")),
+            "the alias is read and reported under its own name: {instructions:?}"
+        );
+    }
+
+    /// Both present: the documented name wins, so adding an alias never changes what an existing
+    /// install reads.
+    #[test]
+    fn the_singular_wins_over_the_alias_in_the_same_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (config, profile, workspace) = three(&tmp);
+        write(&workspace.join("AGENT.md"), "singular rules\n");
+        write(&workspace.join("AGENTS.md"), "plural rules\n");
+
+        let ctx = gather(&sources(&config, &profile, &workspace), Budget::default());
+        let names = ctx
+            .instructions
+            .iter()
+            .map(|l| l.name.clone())
+            .collect::<Vec<_>>();
+        let bodies = ctx
+            .instructions
+            .iter()
+            .map(|l| l.body.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            names.iter().filter(|n| n.ends_with(".md")).count(),
+            names.len()
+        );
+        assert!(
+            !bodies.iter().any(|b| b.contains("plural rules")),
+            "one file per directory, and it is the singular: {bodies:?}"
+        );
+    }
+
+    /// `.eclipse/` is this program's own shelf, so its singular still beats a plain alias — the
+    /// alias is a fallback, not a new precedence rule.
+    #[test]
+    fn the_dotted_singular_wins_over_a_plain_alias() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (config, profile, workspace) = three(&tmp);
+        write(
+            &workspace.join(".eclipse").join("AGENT.md"),
+            "dotted rules\n",
+        );
+        write(&workspace.join("AGENTS.md"), "plural rules\n");
+
+        let ctx = gather(&sources(&config, &profile, &workspace), Budget::default());
+        let bodies = ctx
+            .instructions
+            .iter()
+            .map(|l| l.body.clone())
+            .collect::<Vec<_>>();
+        assert!(
+            bodies.iter().any(|b| b.contains("dotted rules")),
+            "{bodies:?}"
+        );
+        assert!(
+            !bodies.iter().any(|b| b.contains("plural rules")),
+            "{bodies:?}"
+        );
+    }
+
+    /// The config directory takes the alias too — that is the copy a fresh install writes.
+    #[test]
+    fn the_config_directory_accepts_the_alias() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (config, profile, workspace) = three(&tmp);
+        write(&config.join("AGENTS.md"), "install-wide rules\n");
+
+        let ctx = gather(&sources(&config, &profile, &workspace), Budget::default());
+        let bodies = ctx
+            .instructions
+            .iter()
+            .map(|l| l.body.clone())
+            .collect::<Vec<_>>();
+        assert!(
+            bodies.iter().any(|b| b.contains("install-wide rules")),
+            "{bodies:?}"
+        );
     }
 
     #[test]

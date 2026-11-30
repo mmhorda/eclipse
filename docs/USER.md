@@ -1006,8 +1006,11 @@ The profile directory is the config directory for the default profile and
 **Discovery.** `AGENT.md` is looked for in the workspace and then in each directory above it,
 stopping after the one holding `.git` and never above `$HOME`. Both `AGENT.md` and
 `.eclipse/AGENT.md` count (`AGENT.md` wins if both exist), so a repo that does not want the
-file in its root can hide it. The order is outermost first: a nested project rule overrides
-the repo's, which overrides the global one.
+file in its root can hide it. `AGENTS.md` — the plural, the name Codex and Cursor read — is
+accepted too, in the same two places, but only as a fallback: one file per directory, and the
+singular always wins, so adding the alias never changes what an existing install reads. The
+order is outermost first: a nested project rule overrides the repo's, which overrides the
+global one.
 
 **What gets injected.** The configured `[agent] system_prompt` first, then the `AGENT.md`
 files, then any plugin prompt fragments, then `USER.md`, then `MEMORY.md`, then the skills index
