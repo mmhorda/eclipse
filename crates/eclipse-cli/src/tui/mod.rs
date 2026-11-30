@@ -170,7 +170,9 @@ pub struct Setup {
     /// on the welcome pane; `Some` means it starts where the last conversation stopped, and the
     /// bool says whether that conversation was cut off mid-tool-call.
     pub history: Option<(Vec<Block>, bool)>,
-    pub yes: bool,
+    /// `/yolo`: whether the next turn answers every tool call itself. Shared with the caller (and
+    /// with the spawner), read per turn — a mode the session can enter and leave.
+    pub yolo: crate::yolo::Yolo,
     /// The config file this process read, for `/settings` and `/set`.
     pub config_path: Option<std::path::PathBuf>,
     /// Which profile, from which file, under which home, writing sessions where — filled once by
@@ -206,7 +208,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
         profile,
         session,
         history,
-        yes,
+        yolo,
         config_path,
         place,
         update,
@@ -243,6 +245,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
             workspace: app.workspace.clone(),
             groups,
             skills,
+            approvals: yolo.on(),
         })),
     }
     // The badge comes from the disk, not from a line the caller was told: a run that is behind
@@ -253,6 +256,9 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     app.status.session = app.session.clone();
     app.config_path = config_path;
     app.place = place;
+    // The readout reads the switch, not a value copied from it: `/yolo` has to be able to change
+    // what the bar says while the session is running.
+    app.yolo = yolo.clone();
     let agent = Arc::new(agent);
     // One set for the whole interface session: "allow shell for this session" has to answer
     // the next `shell` without a modal, including the one in the next turn.
@@ -412,7 +418,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                                 });
                             }
                         } else {
-                            submit(&l, &mut app, &mut running_cancel, text, yes);
+                            submit(&l, &mut app, &mut running_cancel, text, &yolo);
                         }
                         redraw = true;
                     }
@@ -473,7 +479,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                                             &mut app,
                                             &mut running_cancel,
                                             text,
-                                            yes,
+                                            &yolo,
                                             Sent::Again,
                                         );
                                     }
@@ -1138,8 +1144,14 @@ enum Sent {
     Again,
 }
 
-fn submit(l: &Loop, app: &mut App, running_cancel: &mut Option<Cancel>, text: String, yes: bool) {
-    submit_as(l, app, running_cancel, text, yes, Sent::New);
+fn submit(
+    l: &Loop,
+    app: &mut App,
+    running_cancel: &mut Option<Cancel>,
+    text: String,
+    yolo: &crate::yolo::Yolo,
+) {
+    submit_as(l, app, running_cancel, text, yolo, Sent::New);
 }
 
 fn submit_as(
@@ -1147,7 +1159,7 @@ fn submit_as(
     app: &mut App,
     running_cancel: &mut Option<Cancel>,
     text: String,
-    yes: bool,
+    yolo: &crate::yolo::Yolo,
     how: Sent,
 ) {
     // The line carried chips where the paste was; the model gets the paste. A retry's text comes
@@ -1175,6 +1187,9 @@ fn submit_as(
     let agent = Arc::clone(&l.agent);
     let tx = l.tx.clone();
     let allows = l.allows.clone();
+    // The spawned task owns the switch: it is an `Arc` inside, so this is the same flag the
+    // composer flips, not a copy of the value at submit time.
+    let yolo = yolo.clone();
     let handle = l.handle.clone();
     handle.spawn(async move {
         let sink = {
@@ -1189,7 +1204,9 @@ fn submit_as(
             tx: tx.clone(),
             allows,
         };
-        let approver: &dyn Approver = if yes { &allow } else { &ask };
+        // Read once, at the moment the turn starts: a `/yolo` typed while this turn is running
+        // applies to the next one, which is exactly what "the next turn" means.
+        let approver: &dyn Approver = if yolo.on() { &allow } else { &ask };
         // `resume` is the whole of the store's half: with it, no user row is appended and no
         // `run_start` hook fires, so the request is built from the history that already holds the
         // question. The attempt's own rows join that same question.
@@ -1305,6 +1322,12 @@ fn command(app: &mut App, cmd: &str) -> Command {
                 crate::profiles_cli::list(place, &eclipse_core::config::process_env),
             ),
             (Some(_), name) => app.note(NoteKind::Warn, crate::profiles_cli::refusal(name)),
+        },
+        // `#226`: the same switch the plain REPL flips, on the same flag — the readout is where
+        // this front says it is on, and it repaints on the next frame.
+        "/yolo" => match app.yolo.apply(arg) {
+            Ok(said) => app.note(NoteKind::Info, said),
+            Err(why) => app.note(NoteKind::Warn, why),
         },
         "/set" => {
             let words: Vec<&str> = arg.split_whitespace().collect();
@@ -1876,6 +1899,7 @@ mod tests {
                 "/profile",
                 "/settings",
                 "/set",
+                "/yolo",
                 "/status",
                 "/compress",
                 "/clear",
@@ -1965,7 +1989,7 @@ mod tests {
         act(&mut a, key(KeyCode::Backspace));
         assert_eq!(menu_names(&a), ["/resume", "/settings", "/set", "/status"]);
         act(&mut a, key(KeyCode::Backspace));
-        assert_eq!(menu_names(&a).len(), 15, "back to the bare slash");
+        assert_eq!(menu_names(&a).len(), 16, "back to the bare slash");
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "an empty line has no menu");
 
@@ -2219,6 +2243,7 @@ mod tests {
 
     fn welcome() -> app::Welcome {
         app::Welcome {
+            approvals: false,
             version: "0.1.0".into(),
             model: "m".into(),
             endpoint: "127.0.0.1:1".into(),

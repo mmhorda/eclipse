@@ -35,6 +35,9 @@ pub struct Status {
     pub context_tokens: Option<usize>,
     pub totals: UsageTotals,
     pub started: Instant,
+    /// Whether the next turn answers every tool call itself — `--yes`, `[cli] approval =
+    /// "auto"`, or `/yolo on`. Read per turn, because the composer can flip it mid-session.
+    pub approvals: bool,
     /// The run budget in turns and the tool gate, as the loop will actually use them (0 =
     /// not known, and then the row is left out rather than guessed).
     pub max_iterations: usize,
@@ -89,6 +92,7 @@ impl Status {
             context_tokens: None,
             totals: UsageTotals::default(),
             started: Instant::now(),
+            approvals: false,
             max_iterations: 0,
             concurrency: 1,
             routes: Vec::new(),
@@ -419,6 +423,11 @@ impl Status {
             )));
         }
         parts.push(style.dim(&short_duration(self.started.elapsed().as_millis() as u64)));
+        // Only while it is on: the readout's job is to say what is unusual about this session,
+        // and `ask` is the ordinary answer the config already gave.
+        if self.approvals {
+            parts.push(style.amber("approvals: auto"));
+        }
         parts.push(style.dim(&self.workspace_short()));
         parts.join(&style.dim(" · "))
     }
@@ -579,6 +588,10 @@ pub struct Panel {
     pub max_iterations: usize,
     pub concurrency: usize,
     pub stream: bool,
+    /// Whether the next turn answers every tool call itself (`--yes`, `[cli] approval = "auto"`,
+    /// or `/yolo on`). On the panel because a session that has been answering everything for an
+    /// hour must not look like one that has not.
+    pub approvals: bool,
     /// The route chain, as [`Status::routes`].
     pub routes: Vec<RouteInfo>,
     pub pinned: bool,
@@ -656,6 +669,14 @@ impl Panel {
                 &loop_line(self.max_iterations, self.concurrency),
             );
         }
+        // Amber while it is on, and the plain word while it is not: the state that skips a
+        // dangerous call is the one that has to catch the eye.
+        let approvals = if self.approvals {
+            style.amber("auto")
+        } else {
+            "ask".to_string()
+        };
+        emit(&mut out, style, "approvals", &approvals);
         emit(&mut out, style, "workspace", &self.workspace);
         emit(
             &mut out,
@@ -758,6 +779,65 @@ mod tests {
         eclipse_core::router::role_table(aux, None, "local", false)
     }
 
+    /// `#226`: the panel is where a `--yes` run admits it, and `ask` is said plainly while `auto`
+    /// is the one that catches the eye.
+    #[test]
+    fn the_panel_names_the_approval_mode_and_the_readout_only_mentions_auto() {
+        let mut s = Status::new("m", "h:1", 1000, "/w".into());
+        assert!(
+            !s.line(&plain()).contains("approvals"),
+            "an ordinary session stays as quiet as it was: {}",
+            s.line(&plain())
+        );
+        s.approvals = true;
+        assert!(
+            s.line(&plain()).contains("approvals: auto"),
+            "{}",
+            s.line(&plain())
+        );
+        s.approvals = false;
+        assert!(!s.line(&plain()).contains("approvals"));
+
+        let mut panel = Panel {
+            version: "0".into(),
+            model: "m".into(),
+            endpoint: "h:1".into(),
+            profile: None,
+            workspace: "/w".into(),
+            session: None,
+            budget: 1000,
+            window: 0,
+            keep: 0,
+            max_iterations: 0,
+            concurrency: 0,
+            stream: true,
+            approvals: true,
+            routes: vec![],
+            pinned: false,
+            roles: vec![],
+            tools: vec![],
+            plugins: vec![],
+            plugin_problems: vec![],
+        };
+        assert!(
+            flat(&panel.render(&plain())).contains("approvals auto"),
+            "{}",
+            panel.render(&plain())
+        );
+        // `auto` is the state that skips a dangerous call; amber is how the panel says so. The
+        // colour is forced on: a captured stdout is a pipe, and `for_stdout` would drop it.
+        let coloured = Style::coloured();
+        assert!(
+            panel.render(&coloured).contains("\u{1b}[38;5;214mauto"),
+            "amber while automatic: {:?}",
+            panel.render(&coloured)
+        );
+        panel.approvals = false;
+        let said = panel.render(&plain());
+        assert!(flat(&said).contains("approvals ask"), "{said}");
+        assert!(!said.contains("\u{1b}[38;5;214mauto"), "{said}");
+    }
+
     #[test]
     fn status_and_the_panel_name_the_roles_that_have_a_route_and_say_nothing_when_none_does() {
         let mut s = Status::new("m", "h:1", 1000, "/w".into());
@@ -784,6 +864,7 @@ mod tests {
             max_iterations: 10,
             concurrency: 1,
             stream: true,
+            approvals: false,
             routes: chain(),
             pinned: false,
             roles: roles(Some("cheap")),
@@ -839,6 +920,7 @@ mod tests {
             max_iterations: 10,
             concurrency: 1,
             stream: true,
+            approvals: false,
             routes: chain(),
             pinned: false,
             roles: Vec::new(),
@@ -1064,6 +1146,7 @@ mod tests {
             max_iterations: 10,
             concurrency: 3,
             stream: true,
+            approvals: false,
             routes: vec![],
             roles: vec![],
             pinned: false,
@@ -1099,6 +1182,7 @@ mod tests {
             max_iterations: 0,
             concurrency: 1,
             stream: false,
+            approvals: false,
             routes: vec![],
             roles: vec![],
             pinned: false,

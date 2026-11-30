@@ -438,6 +438,11 @@ pub fn add(
     if eclipse_core::tasks::bg_prompt(prompt).is_some() {
         bail!("{}", eclipse_core::tasks::bg_refusal("a cron job"));
     }
+    // `/yolo` is a mode this session is in, and a job is nobody's session: refused here rather
+    // than stored to run with every approval pre-answered and nothing on screen saying so.
+    if prompt.trim_start().starts_with("/yolo") {
+        bail!("{}", crate::yolo::refusal("a cron job"));
+    }
     if let Some(source) = schema {
         crate::read_schema(source)?;
     }

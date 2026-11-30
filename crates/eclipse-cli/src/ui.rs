@@ -41,6 +41,17 @@ impl Style {
         self
     }
 
+    /// Colour on, terminal assumed. For a test that asserts what a *person* sees — the escapes
+    /// included — which `plain()` cannot, and `for_stdout()` will not when stdout is a pipe.
+    /// Compiled only for tests: nothing in a run needs a style that lies about its terminal.
+    #[cfg(test)]
+    pub fn coloured() -> Self {
+        Self {
+            color: true,
+            tty: true,
+        }
+    }
+
     /// No colour, no terminal: what a test, a pipe, or a caller that does its own styling
     /// (the TUI) sees.
     pub fn plain() -> Self {

@@ -36,9 +36,11 @@ pub struct Spawner {
     /// the one in use instead; this is the fallback for a front end that cannot.
     pub model: Option<String>,
     pub no_mcp: bool,
-    /// Approvals already answered in advance (`--yes`, or `[cli] approval = "auto"`). Passed
-    /// through because a background run has nobody to ask, so an unanswered gate parks it.
-    pub yes: bool,
+    /// The composer's `/yolo` switch, read when a task is spawned rather than when the session
+    /// started: a background task inherits the mode of the session that typed `/bg`, including a
+    /// `/yolo off` typed since. Passed down as `--yes`, because a background run has nobody to
+    /// ask, so an unanswered gate parks it.
+    pub yes: crate::yolo::Yolo,
     pub registry: Registry,
     pub sessions: PathBuf,
 }
@@ -82,7 +84,7 @@ impl Spawner {
         if self.no_mcp {
             cmd.arg("--no-mcp");
         }
-        if self.yes {
+        if self.yes.on() {
             cmd.arg("--yes");
         }
         let model = model.or(self.model.as_deref());
@@ -277,7 +279,7 @@ mod tests {
             route: None,
             model: None,
             no_mcp: false,
-            yes: false,
+            yes: crate::yolo::Yolo::new(false),
             registry: Registry::new(dir.path()),
             sessions: dir.path().join("sessions"),
         };
@@ -302,7 +304,7 @@ mod tests {
             route: None,
             model: None,
             no_mcp: false,
-            yes: false,
+            yes: crate::yolo::Yolo::new(false),
             registry: Registry::new(dir.path()),
             sessions: dir.path().join("sessions"),
         };
