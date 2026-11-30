@@ -1138,9 +1138,13 @@ Disabled unless `provider.context_budget_tokens > 0`.
   prose, not a replacement transcript. `compact::VERSION` is part of the document's header; a
   stored handoff built by another compiler version is never reused.
 - **Reuse**: the document is saved as the session's `memory` row (schema v3: `{version, handoff}`) with
-  its exact coverage. `Handoff::covers(turns, messages)` demands the same counts and the same
-  compiler version — a handoff compiled from a larger middle is a re-render of the same sections,
-  not a prefix of them, and reusing it would describe messages that are still in the tail
+  its exact coverage. `Handoff::covers(turns, messages, from, to)` demands the same counts, the same
+  compiler version **and the same range** — `covered_from`/`covered_to` are the `seq` of the first and
+  last covered message. The counts alone cannot identify a window: `Trimmed` is measured from
+  `head_end`, which flips when the budget, the model or `protect_last_n` changes, so "1 turn, 2
+  messages" names several different drops. A handoff written without endpoints (any file from an
+  older build) is never reused. A handoff compiled from a larger middle is a re-render of the same
+  sections, not a prefix of them, and reusing it would describe messages that are still in the tail
   verbatim. A reused handoff costs no provider request. A record whose `version` is newer than
   `MEMORY_VERSION` is refused and replaced on the next write, never half-read.
 - **The judgement pass (`[context] judge`, on by default)**: `Agent::judge` builds
