@@ -14,8 +14,14 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// Shorter tokens are guessable; `config init` issues 64 hex characters.
-pub const MIN_TOKEN_LEN: usize = 16;
+/// Shorter tokens are guessable; `config init` issues 64 hex characters (`token::generate` is 32
+/// random bytes in hex), so this floor only ever bites a token typed by hand.
+///
+/// 32 is Hermes's number — its dashboard session-token provider warns below
+/// `len(token) < 32` — and it is the strictest of the two tools in the house (Pi ships no
+/// dashboard and so has no floor to copy). Hermes warns at that length; this refuses, because a
+/// dashboard that will not start tells you before the browser does.
+pub const MIN_TOKEN_LEN: usize = 32;
 
 /// A year. A login that outlives the process is pointless — sessions live in memory — and a
 /// typo like `session_ttl_hours = 999999` should not mint a cookie that never expires.
@@ -248,7 +254,17 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("too short"));
-        cfg.web.auth_token = Some(" 0123456789abcdef0123 ".into());
-        assert_eq!(auth_token(&cfg).unwrap(), "0123456789abcdef0123");
+        // The boundary, both sides of it, with the padding a pasted value carries.
+        cfg.web.auth_token = Some(" 0123456789abcdef0123456789abcde ".into()); // 31
+        assert!(auth_token(&cfg)
+            .unwrap_err()
+            .to_string()
+            .contains("too short"));
+        cfg.web.auth_token = Some(" 0123456789abcdef0123456789abcdef ".into()); // 32
+        assert_eq!(
+            auth_token(&cfg).unwrap(),
+            "0123456789abcdef0123456789abcdef",
+            "32 characters is the floor, and the padding is trimmed before it is measured"
+        );
     }
 }

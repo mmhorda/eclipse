@@ -2351,8 +2351,8 @@ a relative `--config` against the install-time working directory, since the unit
 
 Binary `eclipse-web` (library `eclipse_web`), router in `eclipse-web/src/app.rs`.
 
-**Startup**: loads config; refuses to start without `web.auth_token` of at least 16
-characters (trimmed); `bind_addr` accepts `localhost` or any loopback IP and otherwise
+**Startup**: loads config; refuses to start without `web.auth_token` of at least 32
+characters (trimmed, the same floor Hermes uses for its dashboard session token); `bind_addr` accepts `localhost` or any loopback IP and otherwise
 fails with `refusing to bind to non-loopback address ...`. A missing or invalid provider
 config does not stop startup: the agent is absent, `/healthz` reports
 `configured: false` and `/api/chat` answers 503 with the config error.
