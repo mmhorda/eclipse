@@ -3067,6 +3067,167 @@ fn serve_replies(
     (base, rx, handle)
 }
 
+/// One failing request, then one answer: the shape of a turn that failed and was retried.
+#[cfg(unix)]
+fn serve_failure_then_answer(content: &str) -> (String, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let content = content.to_string();
+    let handle = std::thread::spawn(move || {
+        // The probe for `/models` is not a turn: it is answered every time, and only the chat
+        // requests decide which one fails.
+        let mut asked = 0usize;
+        for conn in listener.incoming().flatten() {
+            let mut s = conn;
+            // Drain the request first: answering while the client is still writing looks like a
+            // broken connection rather than a 502.
+            let mut req = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = s.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&chunk[..n]);
+            }
+            // A connection that opened and closed without a request is not a turn — a reachability
+            // probe looks exactly like that, and answering the next real request with its 502
+            // would make the test pass or fail for the wrong reason.
+            if !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                continue;
+            }
+            let line = req
+                .split(|b| *b == b'\n')
+                .next()
+                .map(|l| String::from_utf8_lossy(l).into_owned())
+                .unwrap_or_default();
+            // `/models` and whatever else the endpoint is asked about its capabilities are not
+            // turns: they are answered every time, and only `/chat/completions` decides which
+            // attempt fails.
+            if !line.contains("/chat/completions") {
+                let body = if line.contains("/models") {
+                    r#"{"object":"list","data":[{"id":"m","object":"model"}]}"#
+                } else {
+                    "{}"
+                };
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                continue;
+            }
+            asked += 1;
+            if asked == 1 {
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 502 Bad Gateway\r\ncontent-type: text/plain\r\ncontent-length: 4\r\nconnection: close\r\n\r\nboom"
+                );
+            } else {
+                let body = serde_json::json!({"choices": [
+                    {"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}
+                ]})
+                .to_string();
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                return;
+            }
+        }
+    });
+    (base, handle)
+}
+
+/// The REPL, driven by a pipe, against a given endpoint.
+#[cfg(unix)]
+fn repl_against(
+    home: &std::path::Path,
+    config_toml: &str,
+    base: &str,
+    input: &str,
+) -> std::process::Output {
+    use std::process::Stdio;
+    let cfg = home.join("c.toml");
+    std::fs::write(&cfg, config_toml).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .args(["--config", cfg.to_str().unwrap()])
+        .current_dir(home)
+        .env_clear()
+        .env("HOME", home)
+        .env("NO_COLOR", "1")
+        .env("ECLIPSE_BASE_URL", base)
+        .env("ECLIPSE_MODEL", "m")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(input.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+/// M224: `/retry` sends the last question again and the store keeps one copy of it.
+///
+/// The assertion is on the store, not on the screen: a retry that looks right in the transcript but
+/// writes a second user row is the bug this verb exists to avoid — compaction would then see two
+/// questions where the person asked one.
+#[cfg(unix)]
+#[test]
+fn a_retry_runs_the_last_question_without_storing_it_twice() {
+    let home = tempfile::tempdir().unwrap();
+    let (base, server) = serve_failure_then_answer("the sky is blue");
+    let config = "[provider]\nmax_retries = 0\n";
+    let out = repl_against(
+        home.path(),
+        config,
+        &base,
+        "why is the sky blue\n/retry\n/quit\n",
+    );
+    server.join().unwrap();
+
+    let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+    assert!(text.contains("retrying the last question"), "{text}");
+    assert!(
+        text.contains("the sky is blue"),
+        "the retry was answered: {text}"
+    );
+
+    let sessions = home.path().join(".eclipse/state/sessions");
+    let store = eclipse_core::session::SessionStore::new(&sessions);
+    let listed = store.list().unwrap();
+    assert_eq!(listed.len(), 1, "one session, not two");
+    let records = store.load_records(&listed[0].id).unwrap();
+    let users = records
+        .iter()
+        .filter(|r| r.message.role == eclipse_core::message::Role::User)
+        .count();
+    let answers = records
+        .iter()
+        .filter(|r| r.message.role == eclipse_core::message::Role::Assistant)
+        .count();
+    assert_eq!(
+        users, 1,
+        "the question is stored once however many attempts it took: {records:?}"
+    );
+    assert_eq!(
+        answers, 1,
+        "and the attempt that worked is stored: {records:?}"
+    );
+    let question = records
+        .iter()
+        .find(|r| r.message.role == eclipse_core::message::Role::User)
+        .and_then(|r| r.message.content.clone())
+        .unwrap_or_default();
+    assert_eq!(question, "why is the sky blue");
+}
+
 #[cfg(unix)]
 fn tool_call_reply(id: &str, tool: &str, args: serde_json::Value) -> serde_json::Value {
     serde_json::json!({"choices": [{

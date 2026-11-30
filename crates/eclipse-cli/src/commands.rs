@@ -86,6 +86,13 @@ pub const COMMANDS: &[Command] = &[
         front: Front::Tui,
     },
     Command {
+        name: "/retry",
+        aliases: &[],
+        args: Args::None,
+        help: "run the last question again, without asking it twice",
+        front: Front::Both,
+    },
+    Command {
         name: "/model",
         aliases: &[],
         args: Args::Unshown,
@@ -375,6 +382,7 @@ mod tests {
             [
                 "/new",
                 "/resume",
+                "/retry",
                 "/model",
                 "/id",
                 "/settings",
@@ -399,6 +407,7 @@ mod tests {
             names(&matching("/", Front::Repl)),
             [
                 "/new",
+                "/retry",
                 "/id",
                 "/settings",
                 "/set",
@@ -472,7 +481,7 @@ mod tests {
         let col = |l: &str, needle: &str| l.find(needle);
         assert_eq!(
             col(tui.lines().nth(1).unwrap_or(""), "open a stored"),
-            col(tui.lines().nth(2).unwrap_or(""), "pick a model")
+            col(tui.lines().nth(3).unwrap_or(""), "pick a model")
         );
         assert!(tui.lines().all(|l| l == l.trim_end()));
 
@@ -483,6 +492,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 "/new",
+                "/retry",
                 "/id",
                 "/settings",
                 "/set",

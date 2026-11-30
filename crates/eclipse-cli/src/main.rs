@@ -8,6 +8,7 @@ mod gateway_cli;
 mod markdown;
 mod release;
 mod repl;
+mod retry;
 mod scripts_cli;
 mod settings_cli;
 mod setup;
@@ -779,7 +780,7 @@ async fn run_prompt(
     prompt: &str,
     gate: Gate,
     shape: Option<Shape>,
-    title: bool,
+    turn: Turn,
 ) -> Result<PromptOutcome> {
     let err_style = Style::for_stderr().with_color_pref(cfg.cli.color);
     let out_style = Style::for_stdout().with_color_pref(cfg.cli.color);
@@ -824,7 +825,10 @@ async fn run_prompt(
     };
     let opts = RunOptions {
         output_schema: shape.as_ref().map(|s| s.schema.clone()),
-        title,
+        title: matches!(turn, Turn::Ask { title: true }),
+        // A retry's question is already a row in the store: appending it again is the bug #224 is
+        // about. `resume` builds the request from the history that holds it instead.
+        resume: turn == Turn::Again,
         ..Default::default()
     };
     let check: Option<&Validator> = shape.as_ref().map(|s| &*s.check);
@@ -847,6 +851,15 @@ async fn run_prompt(
     }
 }
 
+/// What this turn is: a question someone just typed, or the last one sent again (#224).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Turn {
+    /// A new question: appended to the store, and the session may be named from it.
+    Ask { title: bool },
+    /// Already stored, from a turn that failed. `resume` keeps the store at one copy of it.
+    Again,
+}
+
 /// What one line of the plain REPL asked for, when it was a slash command.
 enum ReplStep {
     Quit,
@@ -855,6 +868,8 @@ enum ReplStep {
     /// `/compress`: compact from here on. The agent is the caller's, so the step is handed back
     /// rather than reached for — the same `match` stays pure and testable without a server.
     Compress,
+    /// `/retry`: run the last question again. Resolved by the loop, which holds the store.
+    Retry,
     /// Not run: no such command, or one that only the full-screen interface has.
     Refused(String),
 }
@@ -926,6 +941,7 @@ fn repl_command(
             }
         }
         "/compress" => ReplStep::Compress,
+        "/retry" => ReplStep::Retry,
         _ => ReplStep::Refused("unknown command; try /help".into()),
     })
 }
@@ -1007,6 +1023,10 @@ async fn repl(
         let settings = config_path
             .as_deref()
             .map(|path| (path, cfg.profile.as_deref()));
+        // A slash command can replace the line with a different question: `/retry` sends the one
+        // already stored. Both kinds reach the run through the call below, so how a result is
+        // reported cannot drift between them.
+        let mut again: Option<String> = None;
         match repl_command(line, &mut session, &status, &out, settings, update.as_ref()) {
             None => {}
             Some(ReplStep::Quit) => break,
@@ -1026,11 +1046,25 @@ async fn repl(
                 );
                 continue;
             }
+            Some(ReplStep::Retry) => match retry::target(agent.store(), session.as_deref()) {
+                retry::Retry::Refused(why) => {
+                    println!("{}", out.yellow(&why));
+                    continue;
+                }
+                retry::Retry::Ask(text) => again = Some(text),
+            },
             Some(ReplStep::Refused(text)) => {
                 println!("{}", out.yellow(&text));
                 continue;
             }
         }
+        let (prompt, turn) = match again {
+            Some(text) => {
+                println!("{}", out.dim("retrying the last question"));
+                (text, Turn::Again)
+            }
+            None => (line.to_string(), Turn::Ask { title: true }),
+        };
         // Fix the id up front so a failed first turn can be retried in the same session.
         let id = session
             .get_or_insert_with(|| agent.store().new_id())
@@ -1042,7 +1076,7 @@ async fn repl(
         } else {
             Gate::Terminal(session_allows.clone())
         };
-        match run_prompt(&agent, cfg, Some(&id), line, gate, None, true).await {
+        match run_prompt(&agent, cfg, Some(&id), &prompt, gate, None, turn).await {
             Ok(PromptOutcome::Replied {
                 session: id,
                 samples,
@@ -3184,8 +3218,16 @@ async fn real_main() -> Result<()> {
             } else {
                 Gate::Terminal(SessionAllows::new())
             };
-            let prompt_result =
-                run_prompt(&agent, &cfg, session.as_deref(), &text, gate, shape, false).await;
+            let prompt_result = run_prompt(
+                &agent,
+                &cfg,
+                session.as_deref(),
+                &text,
+                gate,
+                shape,
+                Turn::Ask { title: false },
+            )
+            .await;
             // `run_prompt` speaks `anyhow` (its own errors and the core's both), so the one core
             // error with a status of its own is dug back out here.
             let prompt_result = match prompt_result {
@@ -3510,7 +3552,12 @@ mod tests {
                     // same thing as unimplemented.
                     let handled = matches!(
                         got,
-                        Some(ReplStep::Quit | ReplStep::Say(_) | ReplStep::Compress)
+                        Some(
+                            ReplStep::Quit
+                                | ReplStep::Say(_)
+                                | ReplStep::Compress
+                                | ReplStep::Retry
+                        )
                     ) || matches!(&got, Some(ReplStep::Refused(why))
                         if why.starts_with("usage:") || why.contains("config file"));
                     let _ = c;

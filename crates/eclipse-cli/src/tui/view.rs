@@ -1680,7 +1680,11 @@ mod tests {
             .filter(|l| l.spans.iter().any(|s| s.content.starts_with("› ")))
             .collect();
         assert_eq!(marked.len(), 1);
-        assert!(marked[0].spans[0].content.contains("/model"));
+        assert!(
+            marked[0].spans[0].content.contains("/retry"),
+            "row 2 is /retry now: {:?}",
+            marked[0].spans[0].content
+        );
     }
 
     #[test]

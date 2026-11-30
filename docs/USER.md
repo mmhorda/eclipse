@@ -2771,6 +2771,14 @@ The composer refuses a second prompt while a run is in flight (the session is be
 to); `esc` stops the run and your text stays. A prompt interrupted with `esc` stays in the
 session, so a follow-up continues the same conversation.
 
+**A failed turn is `/retry`, not `↑` `Enter`.** Retrying with the arrow re-types the question,
+which appends it to the transcript *and* to the session, so the session afterwards reads as if you
+asked twice and the next compaction sees two questions. `/retry` sends the question that is already
+stored: the store keeps one copy, the attempt that failed and the attempt that worked are both in
+the transcript against one question, and the model is asked the same thing again. It refuses, with
+the reason, when there is nothing stored yet, when the last question is empty, and when a run is
+parked on an approval — that one is answered at the prompt, not re-run underneath it.
+
 **Commands.** `/` at the start of an empty line opens a menu above it with every command, one
 row each (the command, its argument, one line of help; at most eight rows, then `… N more`).
 `/help` prints the same list.
@@ -2782,6 +2790,7 @@ row each (the command, its argument, one line of help; at most eight rows, then 
 | `/model` | pick a model, and the route it comes from (↑↓ move, enter) |
 | `/id` | show the current session id |
 | `/status` | tokens, cache, timings for this process |
+| `/retry` | run the last question again — one question, another answer, nothing stored twice |
 | `/clear` | clear the transcript |
 | `/help` | list the commands |
 | `/exit` (also `/quit`) | quit |
