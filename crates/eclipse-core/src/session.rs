@@ -1321,6 +1321,16 @@ pub(crate) struct Db {
 impl Db {
     fn open(dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
+        // Owner-only before the database exists. `-wal` and `-shm` are created by SQLite beside
+        // the file with `0666 & ~umask`, and are never chmodded by it: a `0600` `sessions.db` in
+        // a `0775` directory is a transcript everybody on the host can read, and the sidecar holds
+        // every turn not yet checkpointed. The mode is applied on open as well as on create,
+        // because a directory made by an older build (or by hand) is still `0775` now.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
         let path = dir.join(DB_FILE);
         let conn = Connection::open(&path).map_err(db_err(&path))?;
         // WAL: a reader (the dashboard, a `sessions list`) never blocks the CLI's writes.
@@ -1333,12 +1343,23 @@ impl Db {
              PRAGMA busy_timeout = 5000;",
         )
         .map_err(db_err(&path))?;
+        conn.execute_batch(SCHEMA).map_err(db_err(&path))?;
+        // The sidecars exist once there has been a write, so this runs after the schema. The
+        // directory already keeps them private; this is what keeps them private wherever the
+        // files are copied to.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            for f in [
+                path.clone(),
+                path.with_extension("db-wal"),
+                path.with_extension("db-shm"),
+            ] {
+                if f.exists() {
+                    let _ = std::fs::set_permissions(&f, std::fs::Permissions::from_mode(0o600));
+                }
+            }
         }
-        conn.execute_batch(SCHEMA).map_err(db_err(&path))?;
         // `CREATE TABLE IF NOT EXISTS` does nothing to a table that already exists, so every
         // column added after the first release needs its own step here. Without it an older
         // `sessions.db` keeps opening and simply has no `pinned`, which shows up much later as
@@ -2428,6 +2449,19 @@ mod tests {
                 mode, 0o600,
                 "the database is owner-only, like the transcripts were"
             );
+            // The main file is not the transcript: everything written since the last checkpoint
+            // lives in `-wal`, which SQLite creates with the umask. The directory has to be
+            // owner-only for that to be a guarantee, and the sidecar itself is chmodded too.
+            let dir_mode = std::fs::metadata(store.dir()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "the session directory is owner-only");
+            for sidecar in ["sessions.db-wal", "sessions.db-shm"] {
+                let p = store.dir().join(sidecar);
+                if !p.exists() {
+                    continue;
+                }
+                let m = std::fs::metadata(&p).unwrap().permissions().mode() & 0o777;
+                assert_eq!(m, 0o600, "{sidecar} is owner-only");
+            }
         }
     }
 
