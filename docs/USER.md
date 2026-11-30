@@ -106,10 +106,17 @@ source and records `source`; an **unpacked release tarball** — binaries beside
 tarball's `VERSION` file.
 
 ```sh
-eclipse upgrade              # fetch, show what is new, pull, rebuild, reinstall
+eclipse upgrade              # fetch, show what is new, pull, rebuild, reinstall — then restart the gateway
 eclipse upgrade --dry-run    # print every command it would run; change nothing
 eclipse upgrade --check      # report only; for scripts and cron
+eclipse upgrade --no-restart # replace the binaries and leave the gateway process alone
 ```
+
+The last two lines of an upgrade are the point of it: the binaries on disk are replaced, and then
+a gateway that is running is restarted, because a process keeps executing the code it started with
+however new the file on disk is. `--no-restart` is for the caller that wants to choose the moment
+(a scheduled upgrade, a maintenance window); everything is in place and `eclipse gateway restart`
+finishes the job.
 
 On a **release** install the same three commands fetch a tag's tarball instead (see below); on a
 **source** install they work in the checkout the marker names, in this order:
@@ -1459,10 +1466,18 @@ working directory is not yours, so a relative `--config` is resolved before it i
 ```sh
 eclipse gateway install     # write ~/.config/systemd/user/eclipse-gateway.service, enable it
 eclipse gateway run         # the foreground spelling of the same thing
-eclipse gateway status      # is the service up? exit 1 when it is not
+eclipse gateway status      # is the service up? exits 1 when it is not, and says which command fixes it
+eclipse gateway start       # start it and enable it: the inverse of stop
+eclipse gateway restart     # restart it without touching whether it is enabled
 eclipse gateway stop        # stop the service and disable the unit
 eclipse gateway uninstall   # stop, disable and remove the unit
 ```
+
+`stop` is `disable --now`, so it is a one-way door: a bare `systemctl --user start` afterwards
+brings the gateway back for the current boot and leaves the unit disabled. `start` is the command
+that restores both halves, and `stop` prints it. `restart` is not composed out of the other two —
+stop-then-start would disable the unit on the way past — and it says `restarted` or `started`
+depending on which it did, because `systemctl restart` on a stopped unit starts it.
 
 These exit non-zero when systemd did not do what was asked — an install that wrote the unit but
 could not enable it, a stop that left the process running. So a provisioning script can tell a

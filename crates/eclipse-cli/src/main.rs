@@ -243,6 +243,10 @@ enum Cmd {
         /// Print every command an upgrade would run; run none that changes anything
         #[arg(long)]
         dry_run: bool,
+        /// Do not restart the gateway afterwards: it keeps the old build in memory until it is
+        /// restarted by hand
+        #[arg(long)]
+        no_restart: bool,
     },
 }
 
@@ -422,6 +426,8 @@ enum GatewayCmd {
     Install,
     /// Start the service and enable it: the inverse of `stop`
     Start,
+    /// Restart the service without changing whether it is enabled
+    Restart,
     /// Stop the service and disable the unit
     Stop,
     /// Stop, disable and remove the unit
@@ -2015,10 +2021,15 @@ async fn real_main() -> Result<()> {
     }
     let cli = cli;
     match &cli.command {
-        Some(Cmd::Upgrade { check, dry_run }) => {
+        Some(Cmd::Upgrade {
+            check,
+            dry_run,
+            no_restart,
+        }) => {
             let opts = upgrade::Opts {
                 check: *check,
                 dry_run: *dry_run,
+                no_restart: *no_restart,
             };
             match run_upgrade(&cli, opts) {
                 Ok(upgrade::Verdict::Behind) => std::process::exit(1),
@@ -2254,6 +2265,7 @@ async fn real_main() -> Result<()> {
                 gateway_cli::install(&style, cli.profile.as_deref(), cli.config.as_deref())?
             }
             GatewayCmd::Start => gateway_cli::start(&style)?,
+            GatewayCmd::Restart => gateway_cli::restart(&style)?,
             GatewayCmd::Stop => gateway_cli::stop(&style)?,
             GatewayCmd::Uninstall => gateway_cli::uninstall(&style)?,
             GatewayCmd::Status => gateway_cli::status(&style)?,
