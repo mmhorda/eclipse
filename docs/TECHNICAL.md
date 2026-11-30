@@ -408,7 +408,8 @@ with a `ChainSource` of `Pinned`, `Fallback` or `Default`, and `require_provider
 
 Defaults: `provider.timeout_secs = 120`, `stream = true`, `max_retries = 3`,
 `retry_base_delay_ms = 2000`, `context_budget_tokens = 0`;
-`agent.max_iterations = 10`; tools `read_file = allow`, `write_file/shell/fetch/script = ask`,
+`agent.max_iterations = "unlimited"`; tools `read_file`/`write_file`/`patch = allow`,
+`shell/fetch/script/execute_code/delegate = ask`,
 `shell_timeout_secs = 30`, `fetch_timeout_secs = 20`, `fetch_html = text`,
 `max_output_bytes = 32768`, `concurrency = 1`, `shell_allowlist = []`; `sessions.retention_keep_days = 0`,
 `retention_keep_count = 0`, `auto_prune = false`, `lock_wait_secs = 30`; `web.host =
@@ -1916,7 +1917,9 @@ fetch, and a loopback-only dashboard. **They reduce risk; they are not a sandbox
 Each built-in tool has `deny`, `ask` or `allow` (`[tools]`). `deny`: not advertised and
 dispatch refuses ("disabled by policy"). `ask`: the front-end `Approver` is consulted
 with a one-line summary; a negative answer returns "the user declined to run" to the
-model. `allow`: runs directly. Defaults: `read_file = allow`; the rest `ask`. The
+model. `allow`: runs directly. Defaults: `read_file`, `write_file` and `patch` are `allow` — the
+workspace boundary, not a prompt, is what keeps them honest — and `shell`, `fetch`, `script`,
+`execute_code` and `delegate` are `ask`. The
 dashboard approver and the CLI approver both decline on anything but an explicit
 approval (see below).
 
