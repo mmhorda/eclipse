@@ -12,6 +12,7 @@
 use crate::ui::Style;
 use anyhow::{bail, Result};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 pub const SERVICE_NAME: &str = "eclipse-gateway.service";
 
@@ -196,7 +197,107 @@ pub fn stop(style: &Style) -> Result<()> {
         );
     }
     println!("{} {}", style.green("stopped and disabled"), SERVICE_NAME);
+    // `disable --now` is a one-way door: `systemctl start` brings it back for this boot only, and
+    // the unit is still disabled. The line that says how to undo what just happened costs nothing
+    // and is the whole reason the `start` verb exists.
+    println!(
+        "{}",
+        style.dim("  to bring it back, and keep it coming back: eclipse gateway start")
+    );
     Ok(())
+}
+
+/// `eclipse gateway start`: enable the service and start it — the exact inverse of `stop`.
+///
+/// `stop` is `disable --now`, so a bare `systemctl --user start` afterwards comes back for the
+/// current boot and is gone after the next reboot. This is the verb that restores both halves,
+/// which is what makes the pair symmetrical instead of a one-way door.
+///
+/// The unit file is *not* rewritten here. Re-installing is a different decision — it takes the
+/// `--profile`/`--config` the user has to choose — so a missing unit is a refusal that names
+/// `install`, not an implicit install.
+pub fn start(style: &Style) -> Result<()> {
+    let service_path = units_dir()?.join(SERVICE_NAME);
+    if !service_path.exists() {
+        bail!(
+            "no unit at {} — `eclipse gateway install` writes one and enables it",
+            service_path.display()
+        );
+    }
+    // Already running is not a failure. A start that exits non-zero because the thing was up is
+    // a bug a script would trip over.
+    if is_active() {
+        println!(
+            "{} {}",
+            style.green("already up; nothing to do"),
+            SERVICE_NAME
+        );
+        return Ok(());
+    }
+    let took_it = std::process::Command::new("systemctl")
+        .args(["--user", "enable", "--now", SERVICE_NAME])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !took_it {
+        bail!(
+            "systemctl could not enable {SERVICE_NAME}; by hand:\n  \
+             systemctl --user enable --now {SERVICE_NAME}\n  \
+             journalctl --user -u {SERVICE_NAME} --no-pager -n 30"
+        );
+    }
+    // Enabled is not started: systemd returning success means it accepted the job, not that the
+    // process came up. Watch the unit settle rather than reporting a green over a crash loop.
+    match wait_active(Duration::from_secs(10)) {
+        Some(ms) => {
+            println!(
+                "{} {} (active after {ms} ms)",
+                style.green("started and enabled"),
+                SERVICE_NAME
+            );
+            println!(
+                "{}",
+                style.dim("  status: eclipse gateway status   ·   down: eclipse gateway stop")
+            );
+            Ok(())
+        }
+        None => bail!(
+            "{SERVICE_NAME} was enabled but is not active after 10s — \
+             `journalctl --user -u {SERVICE_NAME} --no-pager -n 30` says why"
+        ),
+    }
+}
+
+/// `systemctl --user is-active` answering `active`.
+fn is_active() -> bool {
+    std::process::Command::new("systemctl")
+        .args(["--user", "is-active", SERVICE_NAME])
+        .output()
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "active")
+        .unwrap_or(false)
+}
+
+/// `systemctl --user is-enabled` answering `enabled`.
+fn is_enabled() -> Option<bool> {
+    std::process::Command::new("systemctl")
+        .args(["--user", "is-enabled", SERVICE_NAME])
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "enabled")
+}
+
+/// Poll `is-active` until it reports up or `budget` runs out, returning how long it took.
+fn wait_active(budget: Duration) -> Option<u128> {
+    let started = std::time::Instant::now();
+    loop {
+        if is_active() {
+            return Some(started.elapsed().as_millis());
+        }
+        if started.elapsed() >= budget {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
 }
 
 /// `eclipse gateway uninstall`: stop, disable, remove the unit.
@@ -238,7 +339,31 @@ pub fn status(style: &Style) -> Result<()> {
                     ])
                     .status();
             } else {
+                // The unit's own answer first, in systemctl's word: that is the line a script or
+                // a reader greps for. Then what it means, because `is-active` alone cannot tell
+                // the two ways a gateway can be down apart — and they need different commands.
                 println!("{} {}", style.dim("eclipse-gateway:"), stdout);
+                let installed = units_dir()
+                    .map(|d| d.join(SERVICE_NAME).exists())
+                    .unwrap_or(false);
+                if !installed {
+                    println!(
+                        "{}",
+                        style.dim("  not installed — `eclipse gateway install` writes the unit")
+                    );
+                } else {
+                    let enabled = match is_enabled() {
+                        Some(true) => "enabled",
+                        Some(false) => "disabled",
+                        None => "enablement unknown",
+                    };
+                    println!(
+                        "{}",
+                        style.dim(&format!(
+                            "  installed, unit is {enabled} — `eclipse gateway start` brings it back"
+                        ))
+                    );
+                }
                 // A status subcommand exists so a script can branch on it: `is-active` answering
                 // `inactive`/`failed` (exit 3/4) is a real answer, not a success. `doctor` and
                 // `cron run` already propagate their failure — this one printed and exited 0.

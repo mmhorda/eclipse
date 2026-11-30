@@ -4780,6 +4780,98 @@ fn gateway_stop_says_it_failed_when_systemctl_did_not_take_it() {
     assert!(stdout(&out).contains("stopped and disabled"));
 }
 
+/// `start` is the inverse of `stop`: `enable --now`, never a `disable`, and no unit rewrite. The
+/// argv is what the test reads, because the tempting implementation — "restart is stop then
+/// start" — would disable the unit that the next reboot needs.
+#[cfg(unix)]
+#[test]
+fn gateway_start_enables_and_never_disables() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let unit = home
+        .path()
+        .join(".config/systemd/user/eclipse-gateway.service");
+    std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+    std::fs::write(&unit, "[Unit]\nDescription=test\n").unwrap();
+    let bin = home.path().join("fake-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = home.path().join("calls.txt");
+    // Inactive until the enable lands, active afterwards: a `start` that reported success without
+    // watching the unit settle would pass the first half and fail this one.
+    std::fs::write(
+        bin.join("systemctl"),
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log}\n\
+             case \"$*\" in\n  *is-active*)\n    \
+             if grep -q enable {log}; then echo active; exit 0; fi\n    \
+             echo inactive; exit 3;;\nesac\nexit 0\n",
+            log = log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        bin.join("systemctl"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .args(["gateway", "start"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        // The fake first, so it wins; the system dirs behind it for `grep` inside the fake.
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        stdout(&out).contains("started and enabled"),
+        "{}",
+        stdout(&out)
+    );
+
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        calls.contains("--user enable --now eclipse-gateway.service"),
+        "the unit has to be enabled as well as started: {calls}"
+    );
+    assert!(
+        !calls.contains("disable"),
+        "start must never disable what it starts: {calls}"
+    );
+    assert!(
+        !calls.contains("daemon-reload") && !calls.contains("install"),
+        "start does not rewrite the unit: {calls}"
+    );
+}
+
+/// With no unit on disk, `start` names `install` and does not guess a profile: writing a unit
+/// takes the `--profile`/`--config` the person has to choose.
+#[cfg(unix)]
+#[test]
+fn gateway_start_refuses_when_nothing_is_installed() {
+    let (out, _home) = with_fake_systemctl(true, &["gateway", "start"]);
+    assert!(!out.status.success(), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("eclipse gateway install"), "{err}");
+}
+
+/// `stop` is `disable --now`, so the obvious `systemctl start` afterwards comes back for one boot
+/// and then vanishes. The command that restores both halves is the line this guards.
+#[cfg(unix)]
+#[test]
+fn gateway_stop_says_how_to_come_back() {
+    let (out, _home) = with_fake_systemctl(true, &["gateway", "stop"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        stdout(&out).contains("eclipse gateway start"),
+        "{}",
+        stdout(&out)
+    );
+}
+
 /// `cron install-timer` wrote both units, failed to enable the timer, printed the manual steps and
 /// exited 0 — a provisioning script saw a working schedule that does not tick.
 #[cfg(unix)]
