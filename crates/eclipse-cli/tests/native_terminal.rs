@@ -11,7 +11,7 @@
 //! would find itself: the words it forbids are the words it carries.
 
 /// The interface's own files, in the directory that holds them.
-const TUI: [&str; 4] = ["mod.rs", "app.rs", "view.rs", "logo.rs"];
+const TUI: [&str; 3] = ["mod.rs", "app.rs", "view.rs"];
 
 /// Mouse reporting and the clipboard layer, by the names only code would use for them. Prose is
 /// deliberately not matched: the files below explain the choice, and an explanation of the thing
