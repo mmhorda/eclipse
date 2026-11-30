@@ -2290,8 +2290,20 @@ halves therefore refuse a non-loopback `Host` and a foreign `Origin`.
 
 **Background work** (`crates/eclipse-gateway/src/schedule.rs`): a minute probe of the provider
 (`provider::advertised_context_window`, 2 s) cached on `AppState::model_probe` so `/healthz`
-is a read; and `eclipse upgrade --check` every `[gateway] check_interval_hours`, logging the
-verdict and never installing.
+is a read; `eclipse upgrade --check` every `[gateway] check_interval_hours`, logging the
+verdict and never installing; and an hourly sweep of the sessions `/v1/chat/completions` left
+behind (see below).
+
+**The API's own sessions.** `POST /v1/chat/completions` drives a real run, and `run_checked`
+appends every turn — there is no stateless path through the loop, and building one would mean a
+second loop. So the endpoint calls `SessionStore::begin_api` with a fresh id *before* the run:
+`append` creates an untagged row (`origin 'native'`) when none exists, so a row that is not tagged
+first can never be told apart from a conversation. With the tag, three things follow from one
+column: `--continue` skips it (`newest_session` drops `subagent` **and** `api`), the listing can
+tell a headless call from a conversation, and `prune_api_sessions(cutoff_ms)` — run by
+`spawn_session_prune` at startup and hourly, for `[gateway] api_session_ttl_hours` (default 24,
+`0` = keep) — deletes exactly those rows. A script polling the endpoint therefore reaches a steady
+state instead of growing `sessions.db` forever, and a pinned session is never swept.
 
 **Where the CLI fits.** `eclipse gateway install|run|stop|uninstall|status` lives in
 `crates/eclipse-cli/src/gateway_cli.rs`; `run` execs the sibling `eclipse-gateway` binary, and

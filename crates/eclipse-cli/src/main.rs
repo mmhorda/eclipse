@@ -1877,7 +1877,10 @@ fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool
 fn newest_session(cfg: &Config) -> Result<String> {
     let store = SessionStore::new(cfg.sessions_dir(&process_env)?);
     let mut sessions = store.list()?;
-    sessions.retain(|s| s.subagent().is_none());
+    // A subagent is a child of a conversation, and an `api` session is a headless call: neither is
+    // something a person typed, so `--continue` must not open one. Without the second filter a
+    // script polling `/v1` would silently become "most recently used".
+    sessions.retain(|s| s.subagent().is_none() && s.origin != SessionStore::API_ORIGIN);
     if sessions.is_empty() {
         anyhow::bail!("no sessions to continue yet — send a message first, or drop --continue");
     }

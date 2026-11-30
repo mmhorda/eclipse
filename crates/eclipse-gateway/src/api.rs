@@ -3,8 +3,14 @@
 //! One endpoint for now: `POST /v1/chat/completions`. It is a **headless** door into the same
 //! agent the dashboard runs — each call is one run, not a session the caller resumes. The
 //! conversation is flattened into a single prompt (roles are told to the model, not trusted
-//! as real roles), tools that need approval are **declined** (a non-interactive run never
-//! answers), and nothing is written to the store under the caller's name.
+//! as real roles), and tools that need approval are **declined** (a non-interactive run never
+//! answers).
+//!
+//! **Each call does leave a session behind.** The loop stores every turn, so there is no
+//! stateless path through it; what the API does instead is tag the row with origin `api` before
+//! the run, which keeps it out of `--continue` and lets the gateway prune its own leavings after
+//! `[gateway] api_session_ttl_hours`. Nothing is written *under the caller's name* — there is no
+//! name to write it under.
 //!
 //! Auth is a bearer token — the same `web.auth_token` the dashboard login uses. The loopback
 //! origin guard applies to `/v1/*` exactly as to everything else. `stream: true` is refused
@@ -145,8 +151,14 @@ pub async fn chat_completions(
             .into_response();
     };
     // A fresh session per call: the API is stateless in shape, and reusing a browser session
-    // id would leak one caller's conversation into another's by id.
+    // id would leak one caller's conversation into another's by id. The row is tagged `api`
+    // first, because the loop's own `append` would create it as a conversation and a headless
+    // call is not one — that tag is what keeps `--continue` off it and lets the gateway sweep
+    // its own leavings.
     let session_id = agent.store().new_id();
+    if let Err(e) = agent.store().begin_api(&session_id) {
+        eprintln!("[api] could not tag session {session_id} as api: {e}");
+    }
     let opts = eclipse_core::runtime::RunOptions {
         // `max_completion_tokens` is a token budget, not an iteration budget; the agent's own
         // iteration budget is kept rather than mapped onto a number that means something else.

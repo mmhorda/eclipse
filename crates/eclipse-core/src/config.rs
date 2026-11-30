@@ -874,12 +874,22 @@ pub struct GatewayConfig {
     /// change is a decision, and the gateway is not the place to make it. `0` turns the check
     /// off.
     pub check_interval_hours: u64,
+    /// How long a session created by `POST /v1/chat/completions` is kept. The loop stores every
+    /// turn, so each API call leaves one behind; they are tagged `api` and swept after this many
+    /// hours, so a script polling the endpoint cannot fill the store. `0` keeps them forever.
+    #[serde(default = "default_api_session_ttl_hours")]
+    pub api_session_ttl_hours: u64,
+}
+
+pub fn default_api_session_ttl_hours() -> u64 {
+    24
 }
 
 impl Default for GatewayConfig {
     fn default() -> Self {
         Self {
             check_interval_hours: 6,
+            api_session_ttl_hours: default_api_session_ttl_hours(),
         }
     }
 }

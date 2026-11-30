@@ -807,10 +807,27 @@ impl SessionStore {
     /// transcript of the parent never mentions the child. A row that already exists is left
     /// as it is.
     pub fn begin_subagent(&self, id: &str, parent: &str, route: &str) -> Result<()> {
-        validate_id(id)?;
         validate_id(parent)?;
+        self.begin_row(id, &format!("{SUBAGENT_ORIGIN}{parent}:{route}"))
+    }
+
+    /// The origin `POST /v1/chat/completions` writes: a headless call is a run, not a
+    /// conversation, and it must not look like one in a listing or in `--continue`.
+    pub const API_ORIGIN: &str = "api";
+
+    /// Create the row for an API call, tagged, before it has a message.
+    ///
+    /// It has to happen *before* the run: `append` creates an untagged row when none exists, and a
+    /// row that arrives as `native` can never be told apart from one a person typed. A row that
+    /// already exists is left as it is.
+    pub fn begin_api(&self, id: &str) -> Result<()> {
+        self.begin_row(id, Self::API_ORIGIN)
+    }
+
+    /// Create a session row carrying `origin`, before it has a message.
+    fn begin_row(&self, id: &str, origin: &str) -> Result<()> {
+        validate_id(id)?;
         let now = now_ms() as i64;
-        let origin = format!("{SUBAGENT_ORIGIN}{parent}:{route}");
         self.with_db(|db| {
             db.conn.execute(
                 "INSERT INTO sessions (id, created_ms, updated_ms, title, preview, messages, origin)
@@ -820,6 +837,31 @@ impl SessionStore {
             )?;
             Ok(())
         })
+    }
+
+    /// Delete the API's own sessions older than `cutoff_ms` (unix milliseconds): the ones
+    /// `/v1/chat/completions` leaves behind, and nothing else. Returns how many went.
+    ///
+    /// A script polling the API writes a session per call; without this they accumulate until the
+    /// listing and the search degrade. Pinned sessions stay — a person who pinned one meant it —
+    /// and so does every session a person started.
+    pub fn prune_api_sessions(&self, cutoff_ms: u64) -> Result<usize> {
+        let stale: Vec<String> = self
+            .list()?
+            .into_iter()
+            .filter(|s| s.origin == Self::API_ORIGIN && !s.pinned && s.updated_ms < cutoff_ms)
+            .map(|s| s.id)
+            .collect();
+        let mut pruned = 0usize;
+        for id in stale {
+            match self.delete(&id) {
+                Ok(()) => pruned += 1,
+                // Gone between the listing and the delete: a sweeper is not a place to care.
+                Err(Error::Session(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(pruned)
     }
 
     /// Load all records in order. A row whose stored body cannot be parsed is an error
@@ -2920,6 +2962,69 @@ mod tests {
         let info = store.list().unwrap().remove(0);
         assert_eq!(info.subagent().unwrap().parent, "p1");
         assert!(store.begin_subagent("c2", "../p", "big").is_err());
+    }
+
+    /// An API call is a run, not a conversation: it is tagged before the loop writes to it, so the
+    /// row does not arrive as `native` and cannot be mistaken for something a person typed.
+    #[test]
+    fn an_api_session_keeps_its_tag_when_the_run_writes_to_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.new_id();
+        store.begin_api(&id).unwrap();
+        store.append(&id, &Message::user("ask")).unwrap();
+        store.append(&id, &Message::assistant("answer")).unwrap();
+
+        let info = store.list().unwrap().remove(0);
+        assert_eq!(info.id, id);
+        assert_eq!(info.origin, SessionStore::API_ORIGIN);
+        assert!(info.subagent().is_none(), "tagged, not a child");
+        assert_eq!(info.messages, 2, "and the transcript is really there");
+    }
+
+    /// The sweep is what keeps a polling script from filling the store: it takes the API's own old
+    /// sessions, and nothing else. A session a person started, or pinned, is not the API's.
+    #[test]
+    fn the_sweep_takes_old_api_sessions_and_leaves_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+
+        let old_api = store.new_id();
+        store.begin_api(&old_api).unwrap();
+        store.append(&old_api, &Message::user("poll")).unwrap();
+
+        let mine = store.new_id();
+        store
+            .append(&mine, &Message::user("a real conversation"))
+            .unwrap();
+
+        let pinned_api = store.new_id();
+        store.begin_api(&pinned_api).unwrap();
+        store
+            .append(&pinned_api, &Message::user("keep me"))
+            .unwrap();
+        store.set_pinned(&pinned_api, true).unwrap();
+
+        let pruned = store.prune_api_sessions(now_ms() + 1).unwrap();
+        assert_eq!(pruned, 1, "only the API's own, unpinned session");
+        let left: Vec<String> = store.list().unwrap().into_iter().map(|s| s.id).collect();
+        assert!(
+            left.contains(&mine),
+            "a conversation is never swept: {left:?}"
+        );
+        assert!(left.contains(&pinned_api), "a pin is a decision: {left:?}");
+        assert!(!left.contains(&old_api), "{left:?}");
+    }
+
+    /// A cutoff in the future is the same sweep; a cutoff of zero takes everything the API left,
+    /// and a store with no API sessions is untouched.
+    #[test]
+    fn the_sweep_is_empty_when_there_is_nothing_the_api_left() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        store.append("n1", &Message::user("hello")).unwrap();
+        assert_eq!(store.prune_api_sessions(u64::MAX).unwrap(), 0);
+        assert_eq!(store.list().unwrap().len(), 1);
     }
 
     #[cfg(unix)]
