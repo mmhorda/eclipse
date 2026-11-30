@@ -2960,6 +2960,19 @@ the top of this file).
   transcript, the title and the memory with it; `copy id` puts the id on the clipboard so a web
   session can be opened in a terminal. `rename` uses the browser's own prompt, and a title the
   store refuses (empty, over 200 characters, control characters) is reported in its words.
+- **Thinking and tool calls are folded.** A reasoning model can think for a page before it says
+  anything, so `reasoning_content` arrives as one collapsed row — `💭 Thinking · 14 lines` —
+  opened with a click or with Enter on the row, and one block at a time. The `expand all thinking`
+  control above the transcript opens every block (and changes to `collapse all thinking`), and the
+  fold survives a reload: a stored session is replayed folded, because the text is in the store,
+  not in the page. A tool call is one line too: `→ write_file crates/eclipse-core/src/session.rs ·
+  45 KB`, `→ shell cargo test -q --locked`. The full arguments sit behind the row. The rule is the
+  server's (`eclipse_web::calls`), not the page's: a shell call is its command's first line, a
+  write or a patch is its path and the size of what it wrote, a tool that addresses something
+  shows what it addresses (`read_file src/main.rs`, `fetch https://…`), and anything else is its
+  arguments cut at 72 characters with an ellipsis. Tool *results* are unchanged, and nothing here
+  touches what is stored or sent: the reasoning stays in the session, in compaction and in the
+  handoff, and the request the model receives is byte-identical to before.
 - **Find.** The box under the session list searches the *transcripts*, not just the titles:
   `store.search` answers per message, so a hit is a place in a session. While a query is up the
   rows become `session · #n role · the line that matched`, Enter (or any click) opens that
@@ -2995,8 +3008,8 @@ the top of this file).
   | `session` | `{session_id, run_id, max_iterations}`: first event; a new id is generated if none was sent, and `max_iterations` is the budget this run got |
   | `delta` | `{text}`: a fragment of the reply |
   | `reasoning` | `{text}`: a fragment of what the model thought before answering (`reasoning_content` on the wire) |
-  | `tool_call_delta` | `{index, json}`: argument bytes for a call that is still being composed |
-  | `tool_call` | `{name, arguments}` |
+  | `tool_call_delta` | `{index, json}`: argument bytes for a call that is still being composed (the page shows that a call is being worked out, not the bytes) |
+  | `tool_call` | `{name, arguments, summary}`: `summary` is the one line the page puts on the row (`eclipse_web::calls`), and `arguments` is the whole JSON, for the row's toggle |
   | `tool_result` | `{name, output, is_error}` |
   | `stats` | `{prompt_tokens, completion_tokens, total_tokens, cached_tokens, prompt_ms, completion_ms, latency_ms, ttft_ms, tokens_per_sec, context_tokens, budget_tokens}`: what the turn cost, once per model call; a usage field the server did not report is `null`, and `ttft_ms` is measured by this client, not claimed by the provider |
   | `context_trimmed` | `{turns, messages, memory, memory_error, judgement, judgement_bullets, judgement_error}`; `memory` is `not_used`, `reused`, `saved` or `save_failed` |

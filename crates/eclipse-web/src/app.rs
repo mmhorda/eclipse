@@ -1,5 +1,6 @@
 //! HTTP routes for the local dashboard.
 
+use crate::calls;
 use async_trait::async_trait;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
@@ -9,7 +10,6 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Form, Json, Router};
 use eclipse_core::cancel::Cancel;
-use eclipse_core::message::Message;
 use eclipse_core::runtime::{Agent, AgentEvent, RunOptions};
 use eclipse_core::tools::Approver;
 use futures_util::stream::{self, Stream};
@@ -1258,7 +1258,28 @@ async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Respon
         .into_response();
     };
     match loaded {
-        Ok(msgs) => Json::<Vec<Message>>(msgs).into_response(),
+        Ok(msgs) => {
+            // The stored messages exactly as the provider would see them, plus `calls`: one
+            // statement per tool call, by index, for the page to put on the row while the
+            // arguments stay behind its toggle. Nothing is added inside the message itself —
+            // that shape belongs to the model, not to the dashboard.
+            let shown: Vec<serde_json::Value> = msgs
+                .iter()
+                .filter_map(|m| {
+                    let mut v = serde_json::to_value(m).ok()?;
+                    let calls: Vec<String> = m
+                        .tool_calls
+                        .iter()
+                        .map(|c| calls::statement(&c.function.name, &c.function.arguments))
+                        .collect();
+                    if !calls.is_empty() {
+                        v["calls"] = serde_json::json!(calls);
+                    }
+                    Some(v)
+                })
+                .collect();
+            Json(shown).into_response()
+        }
         Err(None) => error(StatusCode::NOT_FOUND, "no such session").into_response(),
         Err(Some(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
@@ -1526,7 +1547,13 @@ async fn chat(
         let item = rx.recv().await?;
         let ev = match item {
             Out::Event(AgentEvent::ToolCall { name, arguments }) => {
-                sse("tool_call", json!({"name": name, "arguments": arguments}))
+                // The row the page draws is one line, and the line is decided here so it can be
+                // tested; `arguments` still travels whole for the toggle.
+                let summary = calls::statement(&name, &arguments);
+                sse(
+                    "tool_call",
+                    json!({"name": name, "arguments": arguments, "summary": summary}),
+                )
             }
             Out::Event(AgentEvent::ToolResult {
                 name,
@@ -1630,6 +1657,7 @@ mod tests {
     use axum::body::Body;
     use axum::http::Request as HttpRequest;
     use eclipse_core::error::Result as CoreResult;
+    use eclipse_core::message::Message;
     use eclipse_core::provider::ChatProvider;
     use eclipse_core::session::SessionStore;
     use eclipse_core::tools::{ToolRegistry, ToolSpec};
@@ -1972,6 +2000,61 @@ mod tests {
         let body: serde_json::Value = serde_json::from_str(&text(resp).await).unwrap();
         assert_eq!(body["behind"], false, "the user said not to be told");
         assert_eq!(body["latest"], serde_json::Value::Null);
+    }
+
+    /// `GET /api/sessions/:id` is what the page replays a session from. It carries the stored
+    /// messages exactly as the provider would see them, with one statement per tool call in a
+    /// `calls` array beside them — so the row on screen is the server's rule, and the arguments
+    /// inside the message stay byte-identical to what was stored and what a request would send.
+    #[tokio::test]
+    async fn a_stored_session_carries_a_statement_beside_each_call() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent.as_ref().unwrap().store().clone();
+        let id = store.new_id();
+        let arguments = r#"{"path":"crates/x/src/session.rs","content":"abc"}"#;
+        store.append(&id, &Message::user("write it")).unwrap();
+        store
+            .append(
+                &id,
+                &Message::assistant_tool_calls(
+                    None,
+                    vec![eclipse_core::message::ToolCall {
+                        id: "c1".into(),
+                        kind: "function".into(),
+                        function: eclipse_core::message::FunctionCall {
+                            name: "write_file".into(),
+                            arguments: arguments.into(),
+                        },
+                    }],
+                ),
+            )
+            .unwrap();
+        store
+            .append(&id, &Message::tool_result("c1", "wrote it"))
+            .unwrap();
+        let app = router(st);
+
+        let r = app
+            .oneshot(get_req(&format!("/api/sessions/{id}"), "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body: Vec<serde_json::Value> = serde_json::from_str(&text(r).await).unwrap();
+        assert_eq!(body.len(), 3, "the whole transcript, oldest first");
+        assert!(
+            body[0].get("calls").is_none(),
+            "a message with no calls grows no array"
+        );
+        assert_eq!(
+            body[1]["calls"][0], "write_file crates/x/src/session.rs · 3 B",
+            "the statement the page puts on the row"
+        );
+        assert_eq!(
+            body[1]["tool_calls"][0]["function"]["arguments"], arguments,
+            "and the arguments are exactly what the store holds, for the toggle"
+        );
+        assert_eq!(body[2]["content"], "wrote it", "a result is unaffected");
     }
 
     #[test]
@@ -3227,9 +3310,22 @@ mod tests {
         assert!(at("event: tool_call_delta") < at("event: message"));
         // The dashboard has no reasoning panel that could invent one: the page has to handle
         // both events, or the stream is emitted into nothing.
-        for handler in ["case 'reasoning'", "case 'tool_call_delta'"] {
+        for handler in [
+            "case 'reasoning'",
+            "case 'tool_call_delta'",
+            "addThinking(",
+            "addCall(",
+        ] {
             assert!(INDEX_HTML.contains(handler), "the page handles {handler}");
         }
+        // Both arrive folded, and a fold that is not a <details> is a fold with no keyboard.
+        for rule in ["details.reasoning", "details.tool", "#thinkall"] {
+            assert!(INDEX_HTML.contains(rule), "the page styles {rule}");
+        }
+        assert!(
+            INDEX_HTML.contains("function addThinking") && INDEX_HTML.contains("function addCall"),
+            "a reload rebuilds the same folds the stream built"
+        );
         assert!(
             INDEX_HTML.contains("m.reasoning_content"),
             "a reloaded session shows the reasoning it stored"
@@ -3423,6 +3519,12 @@ mod tests {
         assert!(events.contains(r#""outcome":"approved""#), "{events}");
         assert!(events.contains("event: done") && events.contains("finished"));
         assert_eq!(pending, 0);
+        // The row the page draws is one line, and the line is the server's: if this stops
+        // travelling, the page falls back to printing the arguments and the fold is pointless.
+        assert!(
+            events.contains(r#""summary":"write_file o.txt · 1 B""#),
+            "the call's statement travels with it: {events}"
+        );
     }
 
     #[tokio::test]
