@@ -619,7 +619,7 @@ judge = true                  # in [context], not here: one bounded call for the
 # extra_body = { chat_template_kwargs = { enable_thinking = false } }
 
 [agent]
-max_iterations = 10           # model <-> tool round-trips per run (see --max-iterations)
+max_iterations = "unlimited"  # model <-> tool round-trips per run; a number caps it (see --max-iterations)
 system_prompt = "..."         # built-in default
 
 [tools]
