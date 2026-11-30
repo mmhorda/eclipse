@@ -101,7 +101,7 @@ skills <how many> available
   shared: …
   workspace: …
 
-/ commands   ·   /model switches model   ·   ^D quits
+/ commands   ·   !command runs a shell command   ·   ^D quits
 ```
 
 ## Where it stands

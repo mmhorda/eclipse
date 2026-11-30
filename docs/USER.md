@@ -2853,9 +2853,11 @@ a long turn reads as "still working" rather than as a wall of dim prose that has
 rather than a missing feature: a terminal can only append, so a block handed over above the screen
 cannot be rewritten. `^T` used to try — it folded and unfolded history and the reply below it was
 printed a second time, and folding it back made the painter skip lines nobody had seen. The rule
-now is that a printed block is final: `^T` governs the tail, the terminal owns the rest, and
-scrolling up (rather than pressing `^T`) is how you re-read a long reasoning block from earlier in
-the session.
+now is that a printed block is final: `^T` opens a block that is still on screen, and for one that
+is already above the boundary it **prints that reasoning again, below everything, under a rule** —
+a copy, never an edit of history. The tail of a folded block says which of the two you are going to
+get (`^T shows it all` while it is on screen, `^T prints it below` once it is in the scrollback), so
+a long reasoning block is still readable after the turn ends.
 
 A reply is allowed to take as long as it takes. `provider.timeout_secs` is **how long a silent
 connection is tolerated**, not how long a reply may run: a model producing 12 000 tokens of

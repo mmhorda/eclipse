@@ -191,6 +191,10 @@ pub struct App {
     /// block above the watermark inserts lines the printer has already passed, and the next frame
     /// prints them again.
     pub fold: Vec<Option<bool>>,
+    /// Set by `^T` when there is nothing left it can open in place: the printed, folded reasoning
+    /// block whose text the next paint should append below everything. A terminal only appends, so
+    /// this is the one honest way to show reasoning that is already behind the boundary.
+    pub echo: Option<usize>,
     pub input: String,
     /// Cursor position in `input`, as a character index.
     pub cursor: usize,
@@ -636,6 +640,7 @@ impl App {
             history: History::default(),
             printed: 0,
             fold: Vec::new(),
+            echo: None,
             show_thinking: false,
             session: status.session.clone(),
             status,
@@ -768,6 +773,7 @@ impl App {
         self.blocks.clear();
         self.printed = 0;
         self.fold.clear();
+        self.echo = None;
     }
 
     /// Replace the transcript with a loaded session. The welcome pane goes: it describes a

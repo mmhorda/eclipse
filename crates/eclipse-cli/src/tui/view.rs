@@ -151,6 +151,53 @@ pub fn transcript_lines(app: &App, width: usize, height: usize) -> Vec<Line<'sta
     build_lines_of(&app.blocks, app, width, height)
 }
 
+/// The last reasoning block that is already in the scrollback, folded, and longer than its
+/// preview — the one `^T` can no longer open in place.
+///
+/// Reasoning is folded by default, so this is the normal case after a turn ends: the block was
+/// printed as five lines and a count, and the rest of it is behind a boundary that only moves
+/// forward. `^T` prints it again below rather than pretending it can reach back.
+pub fn last_folded_printed_reasoning(app: &App) -> Option<usize> {
+    let upto = app.fold.len().min(app.blocks.len()).min(app.printed);
+    (0..upto).rev().find(|&i| {
+        app.fold.get(i).copied().flatten() == Some(false)
+            && matches!(&app.blocks[i], Block::Reasoning { text, .. }
+                if text.lines().count() > REASONING_PREVIEW)
+    })
+}
+
+/// That block's reasoning again, as new lines: a copy under a rule, never an edit of what is
+/// above it. What `^T` does for history now that the scrollback cannot be rewritten.
+pub fn reasoning_echo(app: &App, index: usize, width: usize) -> Vec<Line<'static>> {
+    let indent = "  ";
+    let text = match app.blocks.get(index) {
+        Some(Block::Reasoning { text, .. }) => text,
+        _ => return Vec::new(),
+    };
+    let wrapped = wrap(text, width.saturating_sub(4));
+    let mut out = vec![
+        Line::from(""),
+        rule_line(width),
+        Line::from(Span::styled(
+            format!(
+                "{indent}💭 reasoning, printed again · {} line(s)",
+                wrapped.len()
+            ),
+            Style::default().fg(FAINT),
+        )),
+    ];
+    for (i, l) in wrapped.iter().enumerate() {
+        let head = if i == 0 { "💭 " } else { "   " };
+        out.push(Line::from(vec![
+            Span::styled(format!("{indent}{head}"), Style::default().fg(FAINT)),
+            Span::styled(l.clone(), Style::default().fg(DIM)),
+        ]));
+    }
+    out.push(rule_line(width));
+    out.push(Line::from(""));
+    out
+}
+
 /// How many blocks are finished, and so may be printed.
 ///
 /// The last block stays back while it is still being written: a line that is still growing
@@ -310,7 +357,15 @@ fn build_lines_of(blocks: &[Block], app: &App, width: usize, height: usize) -> V
                         if !tail.is_empty() {
                             tail.push_str(" · ");
                         }
-                        tail.push_str("^T shows it all");
+                        // A block that is still on screen can be opened in place. One already
+                        // handed to the scrollback cannot — a terminal only appends — so the
+                        // promise has to change with it, or the tail is describing something
+                        // that will not happen. `^T` prints that text again below instead.
+                        if app.fold.get(out_block_index).copied().flatten() == Some(false) {
+                            tail.push_str("^T prints it below");
+                        } else {
+                            tail.push_str("^T shows it all");
+                        }
                     }
                     if !tail.is_empty() {
                         let colour = if *done { FAINT } else { ACCENT };
@@ -513,6 +568,67 @@ fn label_width(facts: &[(&str, String)]) -> usize {
         + 2
 }
 
+/// The launch hint, in the widest form the terminal can hold.
+///
+/// This row is the whole summary of the interface that a new person gets, so it carries the one
+/// thing nothing else tells them: `!command` runs a shell command here without spending a turn or
+/// a token. It is in `/help` and in the user guide, but nobody reads `/help` before their first
+/// question, and a feature that is only discoverable by someone already looking for it does not
+/// exist. `/model` gave up its place in this row: the status line under the composer already
+/// names the model, so the row was spending its width on something already on screen.
+///
+/// Three tiers, each one item shorter than the last, because the row is a single line and a
+/// truncated hint is worse than a shorter one.
+fn hints(width: usize) -> Vec<(String, Style)> {
+    const SEP: &str = "   ·   ";
+    let accent = Style::default().fg(ACCENT);
+    let faint = Style::default().fg(FAINT);
+    let tiers: [&[(&str, Style)]; 3] = [
+        &[
+            ("/", accent),
+            (" commands", faint),
+            (SEP, faint),
+            ("!command", accent),
+            (" runs a shell command", faint),
+            (SEP, faint),
+            ("^D", accent),
+            (" quits", faint),
+        ],
+        &[
+            ("/", accent),
+            (" commands", faint),
+            (SEP, faint),
+            ("!command", accent),
+            (" runs a shell", faint),
+            (SEP, faint),
+            ("^D", accent),
+            (" quits", faint),
+        ],
+        &[
+            ("/", accent),
+            (" commands", faint),
+            (SEP, faint),
+            ("!", accent),
+            (" shell", faint),
+            (SEP, faint),
+            ("^D", accent),
+            (" quits", faint),
+        ],
+    ];
+    let fits =
+        |t: &[(&str, Style)]| -> usize { t.iter().map(|(text, _)| text.chars().count()).sum() };
+    let chosen = tiers
+        .iter()
+        .find(|t| fits(t) <= width)
+        .or(tiers.last())
+        .copied()
+        .unwrap_or_default();
+    chosen
+        .iter()
+        .map(|(text, style)| (text.to_string(), *style))
+        .collect()
+}
+
 /// The pane itself, with or without its wordmark and its two lists.
 fn pane(
     welcome: &Welcome,
@@ -593,19 +709,7 @@ fn pane(
     }
 
     out.push(Line::from(""));
-    out.push(fitting(
-        vec![
-            ("/".to_string(), Style::default().fg(ACCENT)),
-            (" commands".to_string(), Style::default().fg(FAINT)),
-            ("   ·   ".to_string(), Style::default().fg(FAINT)),
-            ("/model".to_string(), Style::default().fg(ACCENT)),
-            (" switches model".to_string(), Style::default().fg(FAINT)),
-            ("   ·   ".to_string(), Style::default().fg(FAINT)),
-            ("^D".to_string(), Style::default().fg(ACCENT)),
-            (" quits".to_string(), Style::default().fg(FAINT)),
-        ],
-        width,
-    ));
+    out.push(fitting(hints(width), width));
     out.push(Line::from(""));
     out
 }
@@ -1196,6 +1300,98 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// The launch hints are the only place `!command` is ever advertised, so they have to name it
+    /// — and keep naming it when the terminal is too narrow for the full sentence (#217).
+    #[test]
+    fn the_launch_hints_name_the_bang_command() {
+        let row = |width: usize| -> String {
+            hints(width)
+                .into_iter()
+                .map(|(text, _)| text)
+                .collect::<String>()
+        };
+
+        let widest = row(100);
+        assert!(
+            widest.contains("!command runs a shell command"),
+            "the widest row must name it in full: {widest:?}"
+        );
+        assert!(widest.contains("/ commands") && widest.contains("^D quits"));
+
+        // Each tier is one item shorter, and each fits the width that selected it.
+        assert!(row(61).contains("!command runs a shell command"));
+        assert!(
+            row(53).contains("!command runs a shell"),
+            "a tighter row says less about it, not nothing: {:?}",
+            row(53)
+        );
+        assert!(
+            row(52).contains("! shell"),
+            "the floor still says `!` exists: {:?}",
+            row(52)
+        );
+        assert!(
+            row(20).contains("! shell"),
+            "and it is the floor, never a gap"
+        );
+        for width in [61usize, 53, 39] {
+            assert!(
+                row(width).chars().count() <= width,
+                "at {width} columns the hint row overflows: {:?}",
+                row(width)
+            );
+        }
+
+        // And it reaches the pane, which is the only place anyone reads it.
+        let w = sample_welcome();
+        let pane = text_of(&welcome_fitted(&w, None, 100, 60));
+        assert!(
+            pane.lines()
+                .any(|l| l.contains("!command runs a shell command")),
+            "the launch pane must carry the row: {pane}"
+        );
+    }
+
+    /// `^T` on a block that is already in the scrollback cannot open it in place (#219), so it
+    /// prints the reasoning again below. The tail must not promise the version that cannot happen.
+    #[test]
+    fn a_printed_folded_block_promises_the_echo_not_an_opening() {
+        let mut a = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        a.blocks.clear();
+        a.blocks.push(Block::Reasoning {
+            text: (1..=30).map(|i| format!("thought {i}\n")).collect(),
+            done: true,
+        });
+        a.freeze_printed(finished_blocks(&a));
+
+        let on_screen = text_of(&transcript_lines(&a, 80, 24));
+        assert!(
+            on_screen.contains("line(s) · ^T prints it below"),
+            "the hidden count and the promise survive: {on_screen}"
+        );
+        assert!(
+            on_screen.contains("^T prints it below"),
+            "and the promise changes with the block: {on_screen}"
+        );
+        assert!(!on_screen.contains("^T shows it all"));
+
+        // The echo is the whole block, ruled off, and it names itself as a copy.
+        let echo = text_of(&reasoning_echo(&a, 0, 80));
+        assert!(echo.contains("reasoning, printed again"));
+        for i in [1usize, 17, 30] {
+            assert!(
+                echo.contains(&format!("thought {i}")),
+                "line {i} missing from the echo"
+            );
+        }
+        assert_eq!(last_folded_printed_reasoning(&a), Some(0));
+    }
+
     #[test]
     fn wrapping_respects_words_and_newlines() {
         assert_eq!(wrap("a b c", 10), ["a b c"]);
@@ -1369,7 +1565,7 @@ mod tests {
         assert!(shown.contains('█'), "the letters stay:\n{shown}");
         assert!(shown.contains("workspace"), "the facts stay:\n{shown}");
         assert!(!shown.contains("skills"), "the lists go first:\n{shown}");
-        assert!(shown.contains("/model"), "the keys stay");
+        assert!(shown.contains("!command"), "the keys stay");
         let cramped = text_of(&welcome_fitted(&sample_welcome(), None, 96, 10));
         assert!(
             cramped.contains("ECLIPSE"),
