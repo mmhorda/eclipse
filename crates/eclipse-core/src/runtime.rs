@@ -839,13 +839,6 @@ impl Agent {
         self.handoff_chars.min(share).max(200)
     }
 
-    /// How many turns stay verbatim at the tail when the budget is exceeded (0 is read as 1:
-    /// the newest turn is never dropped).
-    pub fn with_protect_last_n(mut self, turns: usize) -> Self {
-        self.protect_last_n = turns;
-        self
-    }
-
     /// Compact this session from now on, whatever the budget says: every request keeps the first
     /// turn and the newest `protect_last_n` turns verbatim and replaces everything between them
     /// with the compiled handoff. The transcript on disk is untouched, so `/compress` can never
@@ -857,12 +850,6 @@ impl Agent {
     pub fn compress_now(&self) {
         self.compact_forced
             .store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Whether [`compress_now`](Self::compress_now) was called in this process.
-    pub fn compaction_forced(&self) -> bool {
-        self.compact_forced
-            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Ask one model one bounded question about the dropped turns, and let its answer into the
@@ -1216,11 +1203,6 @@ impl Agent {
             }
             (_, e) => e,
         }
-    }
-
-    /// The main provider, for callers that compare it with [`Self::aux_provider`].
-    pub fn provider_ref(&self) -> &Arc<dyn ChatProvider> {
-        &self.provider
     }
 
     /// The context files gathered for this agent (`AGENT.md`, `USER.md`, `MEMORY.md`) and the skills index, in
