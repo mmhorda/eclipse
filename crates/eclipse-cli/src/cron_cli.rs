@@ -145,7 +145,7 @@ pub async fn run(
         state.jobs.entry(job.name.clone()).or_default().runs += 1;
         cron::save_state(root, &state)?;
 
-        let outcome = run_one(cfg, job, *style).await;
+        let outcome = run_one(cfg, job).await;
         let (body, failed) = match outcome {
             Ok((text, hops)) => {
                 let mut body = format!(
@@ -235,7 +235,7 @@ fn job_config(cfg: &Config, job: &Job) -> Result<Config> {
 }
 
 /// Run one job and return its reply. The hop line is what the run said about fallback, if any.
-async fn run_one(cfg: &Config, job: &Job, _style: Style) -> Result<(String, Option<String>)> {
+async fn run_one(cfg: &Config, job: &Job) -> Result<(String, Option<String>)> {
     let job_cfg = job_config(cfg, job)?;
     let agent = Agent::from_config(&job_cfg)?;
 

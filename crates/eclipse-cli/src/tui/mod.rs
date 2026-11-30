@@ -388,7 +388,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                         ask_models_from(&l, &mut app, Some(route));
                     }
                     Action::Command(cmd) => {
-                        match command(&mut app, &cmd, &mut running_cancel) {
+                        match command(&mut app, &cmd) {
                             Command::Quit => app.quit = true,
                             Command::Keep | Command::Unknown => {}
                             Command::Ask(arg) => {
@@ -1063,9 +1063,8 @@ fn set_one(app: &App, key: &str, value: &str) -> Result<String, String> {
 
 /// The words come from `commands::COMMANDS`; the `match` stays a `match` because the handlers
 /// need the interface's own state, and the drift test below holds it to the table.
-fn command(app: &mut App, cmd: &str, running_cancel: &mut Option<Cancel>) -> Command {
+fn command(app: &mut App, cmd: &str) -> Command {
     use crate::commands::{self as table, Front, Parsed};
-    let _ = running_cancel;
     let (command, arg) = match table::parse(cmd, Front::Tui) {
         Parsed::Run(command, arg) => (command, arg),
         Parsed::Elsewhere(command) => {
@@ -1365,8 +1364,7 @@ mod tests {
             latency_ms: 900,
             ..TurnUsage::default()
         });
-        let mut cancel = None;
-        assert_eq!(command(&mut a, "/status", &mut cancel), Command::Keep);
+        assert_eq!(command(&mut a, "/status"), Command::Keep);
         let text = match a.blocks.last() {
             Some(Block::Note { text, .. }) => text.clone(),
             other => panic!("expected a note, got {other:?}"),
@@ -1381,10 +1379,9 @@ mod tests {
         a.session = Some("s1".into());
         a.blocks.push(Block::User("hi".into()));
         a.committed = 40; // a long previous session, already in the scrollback
-        let mut cancel = None;
-        // The command only asks; the loop owns the switch, because clearing the screen is a
-        // decision the loop makes once rather than something a key handler does behind its back.
-        assert_eq!(command(&mut a, "/new", &mut cancel), Command::New);
+                          // The command only asks; the loop owns the switch, because clearing the screen is a
+                          // decision the loop makes once rather than something a key handler does behind its back.
+        assert_eq!(command(&mut a, "/new"), Command::New);
         a.start_new_session(Some(welcome()));
         assert!(a.session.is_none(), "the id goes");
         assert!(a.status.session.is_none(), "and the readout agrees");
@@ -1407,9 +1404,8 @@ mod tests {
         let mut a = app();
         a.blocks.push(Block::User("old".into()));
         a.committed = 7; // what the printer had already handed to the scrollback
-        let mut cancel = None;
 
-        assert_eq!(command(&mut a, "/clear", &mut cancel), Command::Keep);
+        assert_eq!(command(&mut a, "/clear"), Command::Keep);
         assert_eq!(a.committed, 0, "a cleared screen has nothing committed");
         assert!(a.blocks.is_empty());
 
@@ -1459,9 +1455,8 @@ mod tests {
     #[test]
     fn resume_asks_the_loop_for_the_list() {
         let mut a = app();
-        let mut cancel = None;
-        assert_eq!(command(&mut a, "/resume", &mut cancel), Command::Sessions);
-        assert_eq!(command(&mut a, "/sessions", &mut cancel), Command::Sessions);
+        assert_eq!(command(&mut a, "/resume"), Command::Sessions);
+        assert_eq!(command(&mut a, "/sessions"), Command::Sessions);
     }
 
     fn typed(a: &mut App, text: &str) {
@@ -1699,8 +1694,7 @@ mod tests {
     #[test]
     fn help_lists_every_command_the_interface_has_and_the_new_keys() {
         let mut a = app();
-        let mut cancel = None;
-        command(&mut a, "/help", &mut cancel);
+        command(&mut a, "/help");
         let text = match a.blocks.last() {
             Some(Block::Note { text, .. }) => text.clone(),
             other => panic!("expected a note, got {other:?}"),
@@ -1714,11 +1708,10 @@ mod tests {
     #[test]
     fn every_command_the_table_gives_the_interface_is_handled_here() {
         use crate::commands::{Front, COMMANDS};
-        let mut cancel = None;
         for c in COMMANDS {
             for word in std::iter::once(c.name).chain(c.aliases.iter().copied()) {
                 let mut a = app();
-                let got = command(&mut a, word, &mut cancel);
+                let got = command(&mut a, word);
                 if c.front.serves(Front::Tui) {
                     assert_ne!(
                         got,
@@ -1734,7 +1727,6 @@ mod tests {
 
     #[test]
     fn the_interface_handles_nothing_the_table_does_not_list() {
-        let mut cancel = None;
         // Near-misses of real commands, and words only a hand-written `match` would know.
         for word in [
             "/",
@@ -1757,11 +1749,7 @@ mod tests {
             "/exit now",
         ] {
             let mut a = app();
-            assert_eq!(
-                command(&mut a, word, &mut cancel),
-                Command::Unknown,
-                "{word:?} ran"
-            );
+            assert_eq!(command(&mut a, word), Command::Unknown, "{word:?} ran");
             assert!(
                 matches!(
                     a.blocks.last(),
