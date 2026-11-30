@@ -322,14 +322,20 @@ pub struct ProviderConfig {
     /// Ask the endpoint for a token-by-token (SSE) reply. Endpoints that ignore the
     /// request and answer with plain JSON still work; set `false` to never ask.
     pub stream: bool,
-    /// Extra attempts after a request fails with HTTP 408, 429 or 5xx, or never got an answer at
-    /// all — refused, reset, or timed out in transit (0 = never retry).
+    /// Extra attempts after a request fails with HTTP 408, 429 or 5xx, or could not be sent at all —
+    /// refused, DNS, TLS (0 = never retry).
     ///
     /// Waits `retry_base_delay_ms`, then double, then double again: 2 s, 4 s, 8 s with the defaults.
     /// Other 4xx statuses are never retried: a wrong key or a rejected option fails the same way
-    /// every time. This is the field to read before pointing the agent at a flaky proxy — a dropped
-    /// connection is retried, a 401 is not.
+    /// every time. A failure that happened *after* the request went out — a reset mid-generation, a
+    /// silent connection — is only repeated when [`retry_after_send`](Self::retry_after_send) says
+    /// so, because repeating a billed request can pay for it twice.
     pub max_retries: u32,
+    /// Repeat a request that failed **after** it went out — the connection dropped mid-generation, or
+    /// nothing came back for `timeout_secs`. Off by default: `/chat/completions` is billed and not
+    /// idempotent, so a repeat can pay for the same work twice, up to `max_retries + 1` times a turn.
+    /// A connect-stage failure (refused, DNS, TLS) never reached the server and is always repeated.
+    pub retry_after_send: bool,
     pub retry_base_delay_ms: u64,
     /// Soft cap on the conversation sent to the model, in estimated tokens (characters
     /// / 4, a rough heuristic). When exceeded, the oldest turns are dropped and replaced
@@ -543,6 +549,7 @@ impl Default for ProviderConfig {
             timeout_secs: 120,
             stream: true,
             max_retries: 3,
+            retry_after_send: false,
             retry_base_delay_ms: 2000,
             context_budget_tokens: 0,
             max_tokens: None,
@@ -578,6 +585,7 @@ impl fmt::Debug for ProviderConfig {
             .field("timeout_secs", &self.timeout_secs)
             .field("stream", &self.stream)
             .field("max_retries", &self.max_retries)
+            .field("retry_after_send", &self.retry_after_send)
             .field("retry_base_delay_ms", &self.retry_base_delay_ms)
             .field("context_budget_tokens", &self.context_budget_tokens)
             .field("fallback", &self.fallback)
