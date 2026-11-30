@@ -812,3 +812,28 @@ fn the_previous_rounds_verbatim_user_messages_survive_a_second_compaction() {
         "and the oldest is still there: {third}"
     );
 }
+
+/// A tool that answers `false` answered something — but "nothing to report" is not content, and the
+/// old or-pattern guard made `Bool(false)` unreachable so it was carried into the handoff as if it
+/// were. `null` was dropped, `false` was not, and nothing about the payload explained why.
+#[test]
+fn a_false_result_is_empty_rather_than_content() {
+    assert!(is_empty(&serde_json::json!(null)));
+    assert!(is_empty(&serde_json::json!(false)));
+    assert!(is_empty(&serde_json::json!("")));
+    assert!(is_empty(&serde_json::json!([])));
+    assert!(is_empty(&serde_json::json!({})));
+    assert!(!is_empty(&serde_json::json!(true)));
+    assert!(!is_empty(&serde_json::json!(0)));
+    assert!(!is_empty(&serde_json::json!("ok")));
+
+    // And what that means one level up: a `false` result falls through to the message the tool did
+    // send, instead of being stringified as the content.
+    let payload = serde_json::json!({"result": false, "message": "nothing to report"});
+    assert_eq!(payload_text(&payload), "nothing to report");
+    assert_eq!(
+        payload_text(&serde_json::json!({"result": true})),
+        "true",
+        "a positive answer is still content"
+    );
+}
