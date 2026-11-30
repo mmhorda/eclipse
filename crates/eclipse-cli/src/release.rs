@@ -186,19 +186,34 @@ fn perform(
 
     let unpacked = unpack(runner, &tarball, work)?;
     the_binary_says_its_version(runner, latest, &unpacked)?;
+    // Beside the binaries' `.old` copies, so the rollback recipe restores the versions *and* the
+    // record that says which version this is. Renaming a binary back while the marker keeps the new
+    // version produced an install that `upgrade` reported as "already up to date" for ever.
+    let kept_marker = keep_the_marker(setup)?;
     swap(bin_dir, &unpacked)?;
     write_marker(setup, marker, latest)?;
 
     writeln!(
         term.out,
         "{} {} \u{2192} {} ({}). A running eclipse or eclipse-web keeps the old version until \
-         it is restarted. To roll back, rename {} back over {}.",
+         it is restarted.",
         term.style.green("upgraded:"),
         marker.version.as_deref().unwrap_or("?"),
         latest.version,
-        latest.tag,
-        bin_dir.join("eclipse.old").display(),
-        bin_dir.join("eclipse").display()
+        latest.tag
+    )?;
+    // Both halves of a rollback, in one place: the binaries carry their `.old` beside them and the
+    // record is kept as `install.json.old`. Restoring only the binaries left the marker naming the
+    // new version, and the next `upgrade` called that install up to date.
+    writeln!(
+        term.out,
+        "{} rename each {}/<name>.old back over <name>, then restore {} from {} — without the \
+         record the next upgrade thinks it is already on {}.",
+        term.style.dim("to roll back:"),
+        bin_dir.display(),
+        setup.marker.display(),
+        kept_marker.display(),
+        latest.version
     )?;
     Ok(Verdict::Upgraded)
 }
@@ -494,6 +509,23 @@ fn roll_back(bin_dir: &Path, replaced: &[&str], cause: anyhow::Error) -> anyhow:
 
 /// Rewrite the install record, atomically and last: an upgrade that crashed before this would
 /// still be reported as the version it replaced.
+/// Keep the current install record as `install.json.old` before it is rewritten.
+///
+/// The binaries' rollback keeps `<name>.old` beside each target, and this is the same idea for the
+/// marker: renaming a binary back without it leaves an install whose record names the version it no
+/// longer runs, and `upgrade` refuses to offer that version again.
+fn keep_the_marker(setup: &Setup) -> Result<PathBuf> {
+    let kept = setup.marker.with_extension("json.old");
+    std::fs::copy(&setup.marker, &kept).with_context(|| {
+        format!(
+            "keeping {} as {}; nothing was replaced",
+            setup.marker.display(),
+            kept.display()
+        )
+    })?;
+    Ok(kept)
+}
+
 fn write_marker(setup: &Setup, old: &InstallMarker, latest: &Release) -> Result<()> {
     let marker = InstallMarker {
         channel: Channel::Release,
@@ -840,6 +872,48 @@ mod tests {
             !bin_dir.join("eclipse.old").exists(),
             "the .old was consumed by the rollback, so nothing points at a binary that is now the target"
         );
+    }
+
+    /// The rollback the upgrade prints used to name only the binary: rename `eclipse.old` back and
+    /// the record still said 0.3.0, so `upgrade` answered "already up to date" for ever and the
+    /// release it had just refused was never offered again. Both halves are kept now, and the
+    /// recipe is followed here exactly as it is printed.
+    #[test]
+    fn the_printed_rollback_restores_the_record_too_so_the_release_is_offered_again() {
+        let i = Install::new("0.2.0", "v0.3.0", "0.3.0");
+        let (verdict, out, err) = i.go(UPGRADE);
+        assert_eq!(verdict.unwrap(), Verdict::Upgraded, "err: {err}");
+        assert!(i.binary().contains("eclipse 0.3.0"), "{:?}", i.binary());
+
+        let kept = i.state.join("install.json.old");
+        assert!(
+            kept.is_file(),
+            "the record the upgrade replaced is kept beside it: {out}"
+        );
+        assert!(
+            out.contains("install.json.old") && out.contains("rename each"),
+            "the recipe names both halves: {out}"
+        );
+
+        // Do what it says: every `<name>.old` back over its target, and the record with them.
+        for name in BINARIES {
+            let old = i.prefix.join("bin").join(format!("{name}.old"));
+            if old.is_file() {
+                std::fs::rename(&old, i.prefix.join("bin").join(name)).unwrap();
+            }
+        }
+        std::fs::rename(&kept, &i.marker).unwrap();
+
+        assert_eq!(
+            i.binary(),
+            "old eclipse\n",
+            "the rollback puts the old binary back"
+        );
+        assert_eq!(i.marker_json()["version"], "0.2.0");
+        // The freeze this issue is about: the next run has to offer the release again.
+        let (verdict, out, err) = i.go(CHECK);
+        assert_eq!(verdict.unwrap(), Verdict::Behind, "err: {err}");
+        assert!(out.contains("v0.3.0"), "{out}");
     }
 
     #[test]

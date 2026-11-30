@@ -157,8 +157,20 @@ then:
 4. Rewrites the install record last. A failure before this point leaves the marker naming the
    version that is still installed.
 
-**Rollback** is the file the upgrade kept: `mv <prefix>/bin/eclipse.old <prefix>/bin/eclipse`
-(and the same for `eclipse-web`), then check `eclipse --version`. Nothing else is needed.
+**Rollback** is two steps, because the install record is part of the install. Every binary is kept
+as `<name>.old` beside it, and the record the upgrade replaced is kept as `install.json.old`:
+
+```sh
+for n in eclipse eclipse-web eclipse-gateway; do
+    [ -f <prefix>/bin/$n.old ] && mv <prefix>/bin/$n.old <prefix>/bin/$n
+done
+mv <state>/install.json.old <state>/install.json     # <state> is where install.json lives
+eclipse --version
+```
+
+The record matters as much as the binaries: rename them back on their own and `install.json` still
+names the version you rolled away from, so `eclipse upgrade` calls the install up to date and never
+offers that release again.
 
 **A major version asks first.** Crossing `0.x` → `1.x` (or `1.x` → `2.x`) prints the version pair
 and the release page, and wants a `y`. With no terminal to ask in — a cron job, a pipe — it
