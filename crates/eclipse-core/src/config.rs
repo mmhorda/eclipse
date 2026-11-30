@@ -309,9 +309,13 @@ pub struct ProviderConfig {
     /// Ask the endpoint for a token-by-token (SSE) reply. Endpoints that ignore the
     /// request and answer with plain JSON still work; set `false` to never ask.
     pub stream: bool,
-    /// Extra attempts after a request fails with HTTP 429 or 5xx (0 = never retry).
-    /// Waits `retry_base_delay_ms`, then double, then double again: 2 s, 4 s, 8 s with
-    /// the defaults. Other 4xx statuses and network errors are never retried.
+    /// Extra attempts after a request fails with HTTP 408, 429 or 5xx, or never got an answer at
+    /// all — refused, reset, or timed out in transit (0 = never retry).
+    ///
+    /// Waits `retry_base_delay_ms`, then double, then double again: 2 s, 4 s, 8 s with the defaults.
+    /// Other 4xx statuses are never retried: a wrong key or a rejected option fails the same way
+    /// every time. This is the field to read before pointing the agent at a flaky proxy — a dropped
+    /// connection is retried, a 401 is not.
     pub max_retries: u32,
     pub retry_base_delay_ms: u64,
     /// Soft cap on the conversation sent to the model, in estimated tokens (characters
