@@ -106,6 +106,20 @@ pub fn bearer_ok(headers: &HeaderMap, token: &str) -> bool {
     eclipse_core::token::constant_time_eq(stripped.trim(), token)
 }
 
+/// Whether the caller may be answered as `answering`.
+///
+/// An absent, empty or matching `model` is fine; a different one is a 400, because answering with
+/// another model and calling it the requested one is the sort of lie a client cannot detect.
+fn model_ok(asked: Option<&str>, answering: &str) -> Result<(), String> {
+    match asked.map(str::trim) {
+        Some(name) if !name.is_empty() && name != answering => Err(format!(
+            "this gateway answers as `{answering}`; the request asked for `{name}`. Omit `model` to \
+             use the configured one"
+        )),
+        _ => Ok(()),
+    }
+}
+
 pub async fn chat_completions(
     State(st): State<Shared>,
     headers: HeaderMap,
@@ -132,6 +146,17 @@ pub async fn chat_completions(
         )
             .into_response();
     };
+    // Which model answers, and whether that is the one that was asked for. `st.model` is fixed at
+    // startup, so a dashboard switch left every `/v1` reply naming the model that used to answer —
+    // and a caller asking for a name the gateway does not serve got a different one, silently.
+    let answering = st.current_model().unwrap_or_else(|| st.model.clone());
+    if let Err(why) = model_ok(body.model.as_deref(), &answering) {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": why, "type": "invalid_request_error"}})),
+        )
+            .into_response();
+    }
     let prompt = flatten(&body.messages);
     if prompt.trim().is_empty() {
         return (
@@ -179,7 +204,7 @@ pub async fn chat_completions(
                 "id": format!("chatcmpl-{}", session_id),
                 "object": "chat.completion",
                 "created": created,
-                "model": st.model,
+                "model": answering,
                 "choices": [{
                     "index": 0,
                     "message": {
@@ -256,6 +281,28 @@ mod tests {
             ])),
         }];
         assert_eq!(flatten(&messages), "[user]\none\ntwo");
+    }
+
+    #[test]
+    fn a_request_for_another_model_is_refused() {
+        let why = model_ok(Some("gpt-4"), "qwen-3.8-27b").expect_err("a different model is a no");
+        assert!(why.contains("gpt-4"), "{why}");
+        assert!(why.contains("qwen-3.8-27b"), "{why}");
+    }
+
+    #[test]
+    fn the_model_that_answers_may_be_named_and_omitting_it_is_fine() {
+        assert!(model_ok(Some("qwen-3.8-27b"), "qwen-3.8-27b").is_ok());
+        assert!(
+            model_ok(Some("  qwen-3.8-27b  "), "qwen-3.8-27b").is_ok(),
+            "trimmed"
+        );
+        assert!(model_ok(None, "qwen-3.8-27b").is_ok());
+        assert!(
+            model_ok(Some(""), "qwen-3.8-27b").is_ok(),
+            "an empty name is not a request"
+        );
+        assert!(model_ok(Some("   "), "qwen-3.8-27b").is_ok());
     }
 
     #[test]

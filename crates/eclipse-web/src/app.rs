@@ -381,7 +381,10 @@ impl AppState {
 
     /// What the next turn will be asked for. A model chosen in the picker wins over the one the
     /// file names, so the header cannot keep claiming the old one after a switch.
-    fn current_model(&self) -> Option<String> {
+    ///
+    /// Public because the gateway's `/v1` door asks the same question — a reply that names a
+    /// different model than the one that answered is the one thing a client cannot check.
+    pub fn current_model(&self) -> Option<String> {
         self.agent
             .as_ref()
             .and_then(|a| a.model())
