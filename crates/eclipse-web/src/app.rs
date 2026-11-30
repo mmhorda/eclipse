@@ -451,15 +451,12 @@ pub fn router(state: Shared) -> Router {
     routes(state.clone()).with_state(state)
 }
 
-/// The same lookup over a bare `Cookie:` header value, for callers that hold the string rather
-/// than the map.
-fn cookie_from(header: &str, name: &str) -> Option<String> {
-    header.split(';').find_map(|pair| {
-        let (k, v) = pair.trim().split_once('=')?;
-        (k == name).then(|| v.to_string())
-    })
-}
-
+/// The one parser for a `Cookie:` header, over every `Cookie:` header the request sent.
+///
+/// There used to be a second, string-shaped copy that the origin guard used on the *first* header
+/// only. A request carrying two `Cookie:` headers was therefore logged in according to one parser
+/// and anonymous according to the other: fail-closed, so never a hole, but two readers of the same
+/// thing drift, and the next change to one does not reach the other.
 fn cookie_value<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers
         .get_all(header::COOKIE)
@@ -723,7 +720,7 @@ pub async fn guard_local_origin(State(st): State<Shared>, req: Request, next: Ne
     let host = header_text(&req, "host");
     let origin = header_text(&req, "origin");
     let csrf = header_text(&req, CSRF_HEADER);
-    let session = header_text(&req, "cookie").and_then(|c| cookie_from(&c, SESSION_COOKIE));
+    let session = cookie_value(req.headers(), SESSION_COOKIE).map(str::to_string);
     let refusal = arrival_refusal(
         &st.logins,
         &method,
@@ -1985,6 +1982,64 @@ mod tests {
         assert!(page.contains("\"secret\":true"), "{page}");
         assert!(page.contains("\"set\":true"), "{page}");
     }
+    /// A request may carry more than one `Cookie:` header. Both readers of it — `is_logged_in`
+    /// (every header) and the origin guard (the first header only, before this) — have to agree
+    /// about who is asking, or a signed-in browser is refused with a sentence about CSRF.
+    #[tokio::test]
+    async fn two_cookie_headers_are_read_the_same_way_by_the_guard_and_the_login_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(state(dir.path(), true));
+
+        let r = app.clone().oneshot(login_req(TOKEN)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+        let jar = r
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("a session cookie")
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        let page = body_text(
+            app.clone()
+                .oneshot(
+                    HttpRequest::get("/")
+                        .header("host", "127.0.0.1:8787")
+                        .header("cookie", &jar)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let csrf = csrf_of(&page);
+
+        // Two headers: a harmless one first, this session's second. Origin null, so the guard has
+        // to fall back on the CSRF token — which it can only check if it found the session.
+        let r = app
+            .clone()
+            .oneshot(
+                HttpRequest::post("/api/chat")
+                    .header("host", "127.0.0.1:8787")
+                    .header("origin", "null")
+                    .header("cookie", "theme=dark")
+                    .header("cookie", &jar)
+                    .header(CSRF_HEADER, &csrf)
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "message": "hi" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            r.status(),
+            StatusCode::FORBIDDEN,
+            "the second Cookie header carries the session; the guard must see it"
+        );
+    }
+
     #[tokio::test]
     async fn a_browser_that_reports_no_origin_can_sign_in_and_then_act() {
         let dir = tempfile::tempdir().unwrap();
