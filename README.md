@@ -80,7 +80,11 @@ or keys. The one request it makes that is not a model call or yours is a daily u
   JS build step.
 
 ```
-ECLIPSE 0.7.0
+█████  ▄███▄  █      █████  ████   ▄███▄  █████
+█      █      █        █    █   █  █      █
+████   █      █        █    ████   ▀███▄  ████
+█      █      █        █    █          █  █
+█████  ▀███▀  █████  █████  █      ▀███▀  █████
 
 version    0.7.0
 model      <the model in use>
