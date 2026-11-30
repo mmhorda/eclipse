@@ -13,6 +13,7 @@ pub mod app;
 pub mod view;
 
 use crate::approve::{Choice, SessionAllows};
+use crate::bang;
 use crate::farewell;
 use app::{Action, Activity, App, Approval, Block, NoteKind};
 use eclipse_core::approvals::{Decision, Pending};
@@ -51,6 +52,8 @@ pub enum UiEvent {
     /// What the endpoint behind `route` says it serves, and what went wrong if it said nothing.
     /// The route travels with the answer so the list can be attributed to the place it came from.
     Models(Option<String>, Result<Vec<String>, String>),
+    /// A `!command` that has finished: what it printed and how it ended.
+    Bang(crate::bang::Ran),
     /// The stored sessions, for `/resume`.
     Sessions(Result<Vec<app::Picked>, String>),
     /// A session that has been read back: its id, its transcript, and whether it was cut off
@@ -179,6 +182,9 @@ pub struct Setup {
     /// so a line on stderr would garble the screen or be lost; these are shown as notes when
     /// the run that produced them is done.
     pub hook_notes: Arc<std::sync::Mutex<Vec<String>>>,
+    /// What a `!command` runs under: the same `[tools] shell_isolate` the model's `shell` gets.
+    /// Built by the caller, which has the config, so the two cannot disagree about the mode.
+    pub sandbox: eclipse_core::sandbox::Sandbox,
 }
 
 /// Run the interface until the user quits. Blocking: call it from `block_in_place` (or a
@@ -198,6 +204,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
         notice,
         clear_on_exit,
         hook_notes,
+        sandbox,
     } = setup;
     let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
     spawn_input(tx.clone());
@@ -243,6 +250,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
         tx: tx.clone(),
         agent: Arc::clone(&agent),
         allows: SessionAllows::new(),
+        sandbox,
     };
 
     let (guard, mut terminal) = Terminal::enter()?;
@@ -342,6 +350,22 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 );
                 redraw = true;
             }
+            Ok(UiEvent::Bang(ran)) => {
+                // The output and the exit line, and nothing in the session: the store is what
+                // separates a bang command from a turn.
+                let mut said = ran.output.clone();
+                if !said.is_empty() {
+                    said.push('\n');
+                }
+                said.push_str(&ran.summary());
+                let kind = if ran.refused.is_some() {
+                    NoteKind::Warn
+                } else {
+                    NoteKind::Info
+                };
+                app.note(kind, said);
+                redraw = true;
+            }
             Ok(UiEvent::Paste(text)) => {
                 app.take_paste(&text);
                 redraw = true;
@@ -353,7 +377,25 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 match act(&mut app, key) {
                     Action::None => redraw = true,
                     Action::Submit(text) => {
-                        submit(&l, &mut app, &mut running_cancel, text, yes);
+                        // A leading bang is a command for the shell, not a turn for the model:
+                        // nothing about it reaches the store, so it costs no tokens and cannot
+                        // disturb the conversation. `fix the bug!` is still a prompt.
+                        if let bang::Line::Bang(b) = bang::parse(&text) {
+                            if let Some(why) = bang::refusal(bang::Surface::Tui) {
+                                app.note(NoteKind::Warn, why);
+                            } else {
+                                app.note(NoteKind::Info, format!("! {}", b.script));
+                                let tx = l.tx.clone();
+                                let workspace = std::path::PathBuf::from(app.workspace.clone());
+                                let sandbox = l.sandbox.clone();
+                                l.handle.spawn(async move {
+                                    let ran = bang::run(&b.script, &workspace, &sandbox).await;
+                                    let _ = tx.send(UiEvent::Bang(ran));
+                                });
+                            }
+                        } else {
+                            submit(&l, &mut app, &mut running_cancel, text, yes);
+                        }
                         redraw = true;
                     }
                     Action::CancelRun => {
@@ -454,6 +496,8 @@ struct Loop {
     tx: Sender<UiEvent>,
     agent: Arc<Agent>,
     allows: SessionAllows,
+    /// For `!command`: the human types it, so the allowlist does not apply, but the sandbox does.
+    sandbox: eclipse_core::sandbox::Sandbox,
 }
 
 /// `/resume`: ask the store for the recent sessions and hand them to the picker.

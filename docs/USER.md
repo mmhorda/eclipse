@@ -1570,6 +1570,38 @@ completion.
   prompt itself just clears the line.
 - Colour and markdown rendering follow the same rules as `run` (`NO_COLOR`, TTY).
 
+### `!command`: a shell command that is not a turn
+
+A line whose first character (after any spaces) is `!` runs in your shell instead of going to the
+model:
+
+```console
+you> !git status --short
+ M crates/eclipse-cli/src/main.rs
+! exit 0
+you>
+```
+
+Nothing about it is a turn: no user message, no assistant reply, no tool result, nothing written to
+the session, so it costs no tokens and cannot break the conversation it sits in. Output goes to the
+terminal, and the last line says how the command ended. In the full-screen interface the output
+appears in the transcript as a dim note — still not part of the session.
+
+- `!!` is one literal `!`, which is what the shell's own history expansion expects.
+- A *trailing* bang is punctuation: `fix the bug!` is a prompt and reaches the model untouched.
+- `!` with nothing after it prints the usage line.
+- Everything after the bang goes to `sh -c`, in the workspace directory, with a **120 s** ceiling:
+  a command still running then is killed and the exit line says so. This is for looking, not for
+  jobs — a long build belongs in a terminal of its own.
+- **Not filtered by `shell_allowlist`.** That list constrains the model; you are not the model. What
+  does apply is what protects the machine: commands classified as un-undoable (`rm -rf /`, a write to
+  a block device, `git push --force`) are refused with the reason, `[tools] shell_isolate` wraps the
+  run when it is on, and the environment is rebuilt from a small allowlist — `PATH`, `HOME`, `TERM`,
+  `LANG`, `TZ` and the like — so no provider key is visible to a command you typed.
+- **Interactive only.** `eclipse run`, `eclipse cron add` and the gateway refuse a `!` line instead
+  of running it: there is nobody at a keyboard there, and "run what the caller sent" is remote
+  execution with a friendlier name.
+
 ## Where everything lives
 
 One directory. `$ECLIPSE_HOME`, or `~/.eclipse`:

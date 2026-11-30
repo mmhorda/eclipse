@@ -701,6 +701,78 @@ fn repl_ends_cleanly_on_eof() {
     );
 }
 
+/// `!command` is the one thing typed at the composer that is not a turn.
+///
+/// The assertion is on the store, not on the screen: printing the output is what a turn would also
+/// do, so `hi` in stdout proves nothing on its own. What proves it is that no session was created
+/// — no user message, no tool result, nothing that would count against the context or break the
+/// alternation on the next request.
+#[test]
+fn a_bang_line_runs_without_creating_a_session() {
+    let home = tempfile::tempdir().unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("ECLIPSE_BASE_URL", "http://127.0.0.1:9/v1")
+        .env("ECLIPSE_MODEL", "m")
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        writeln!(stdin, "!echo hi").unwrap();
+        // An empty bang is a usage error, not a command and not a prompt.
+        writeln!(stdin, "!").unwrap();
+        stdin.flush().unwrap();
+    }
+    drop(child.stdin.take());
+    let out = child.wait_with_output().unwrap();
+    let shown = String::from_utf8_lossy(&out.stdout);
+    assert!(shown.contains("hi"), "the command printed: {shown}");
+    assert!(
+        shown.contains("! exit 0"),
+        "and reported how it ended: {shown}"
+    );
+    assert!(
+        shown.contains("usage: !command"),
+        "an empty bang says how to use it: {shown}"
+    );
+    let sessions = home.path().join(".eclipse/state/sessions");
+    let made = std::fs::read_dir(&sessions).map(|d| d.count()).unwrap_or(0);
+    assert_eq!(made, 0, "a bang command wrote a session: {sessions:?}");
+}
+
+/// `eclipse run` has nobody at the keyboard, so a `!command` there is refused rather than obeyed.
+///
+/// The failure has to be the refusal, not a prompt: quietly demoting the line to prose would run a
+/// model turn on text the caller meant as a shell command, and say nothing about it.
+#[test]
+fn a_bang_line_on_the_run_command_is_refused_and_runs_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .args(["run", "!touch", "should-not-exist"])
+        .current_dir(cwd.path())
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("ECLIPSE_BASE_URL", "http://127.0.0.1:9/v1")
+        .env("ECLIPSE_MODEL", "m")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("nobody at one"), "{err}");
+    assert!(
+        !cwd.path().join("should-not-exist").exists(),
+        "the command must not have run"
+    );
+}
+
 /// A stub that answers every request it is given, and keeps listening until the test is done.
 ///
 /// It used to accept exactly one connection. That is fine until the *first* attempt hiccups — and
