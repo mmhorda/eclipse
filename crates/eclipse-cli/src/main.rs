@@ -369,7 +369,11 @@ enum ProfilesCmd {
 #[derive(Subcommand)]
 enum CronCmd {
     /// What is scheduled, what ran, and when it fires next
-    List,
+    List {
+        /// The same struct the dashboard renders, for a script
+        #[arg(long)]
+        json: bool,
+    },
     /// One tick: run the jobs that are due (this is what the timer invokes)
     Run {
         /// Run this job whether or not it is due
@@ -377,6 +381,9 @@ enum CronCmd {
         /// Run every enabled job now, due or not
         #[arg(long)]
         force: bool,
+        /// What ran, one object per job, for a script
+        #[arg(long)]
+        json: bool,
     },
     /// Schedule a prompt
     Add {
@@ -406,11 +413,18 @@ enum CronCmd {
     },
     /// Remove a job, leaving every other one as it was
     Remove { name: String },
+    /// Stop a job firing without forgetting it: the prompt and its history stay
+    Disable { name: String },
+    /// Let a disabled job fire again
+    Enable { name: String },
     /// The most recent runs of a job, newest first
     Logs {
         name: String,
         #[arg(long, default_value_t = 5)]
         limit: usize,
+        /// The runs as the dashboard reads them: the answer, the text, and how much more there is
+        #[arg(long)]
+        json: bool,
     },
     /// Install and enable the systemd user timer that runs `cron run` every minute
     InstallTimer,
@@ -2264,9 +2278,10 @@ async fn real_main() -> Result<()> {
                 anyhow::anyhow!("cannot find the Eclipse home directory: HOME is not set")
             })?;
             match action {
-                CronCmd::List => cron_cli::list(&cfg, &root, &style)?,
-                CronCmd::Run { name, force } => {
-                    let code = cron_cli::run(&cfg, &root, name.as_deref(), *force, &style).await?;
+                CronCmd::List { json } => cron_cli::list(&cfg, &root, *json, &style)?,
+                CronCmd::Run { name, force, json } => {
+                    let code =
+                        cron_cli::run(&cfg, &root, name.as_deref(), *force, *json, &style).await?;
                     if code != 0 {
                         std::process::exit(code);
                     }
@@ -2293,7 +2308,11 @@ async fn real_main() -> Result<()> {
                     &style,
                 )?,
                 CronCmd::Remove { name } => cron_cli::remove(&root, name, &style)?,
-                CronCmd::Logs { name, limit } => cron_cli::logs(&root, name, *limit, &style)?,
+                CronCmd::Enable { name } => cron_cli::toggle(&root, name, true, &style)?,
+                CronCmd::Disable { name } => cron_cli::toggle(&root, name, false, &style)?,
+                CronCmd::Logs { name, limit, json } => {
+                    cron_cli::logs(&root, name, *limit, *json, &style)?
+                }
                 CronCmd::InstallTimer => cron_cli::install_timer(&style)?,
                 CronCmd::RemoveTimer => cron_cli::remove_timer(&style)?,
             }

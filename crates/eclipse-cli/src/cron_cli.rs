@@ -12,16 +12,32 @@
 use crate::ui::Style;
 use anyhow::{bail, Result};
 use eclipse_core::config::{self, process_env, Config};
-use eclipse_core::cron::{self, Job, Schedule, State};
+use eclipse_core::cron::{self, Job, State};
 use eclipse_core::runtime::{Agent, AgentEvent};
 use eclipse_core::session::now_ms;
 use eclipse_core::tools::AllowAll;
 use std::path::Path;
 
 /// `eclipse cron list`: what is scheduled, what ran, and when it fires next.
-pub fn list(cfg: &Config, root: &Path, style: &Style) -> Result<()> {
+///
+/// `--json` prints the same `cron::JobView` the dashboard renders. One struct, two renderings: a
+/// second formatting path would be a second place for "next" to mean something else.
+pub fn list(cfg: &Config, root: &Path, json: bool, style: &Style) -> Result<()> {
     let jobs = cron::load(root)?;
     let state = cron::load_state(root)?;
+    let now = now_ms() as i64;
+    if json {
+        let views = cron::views(root, now)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "now_ms": now,
+                "jobs_file": cron::jobs_path(root).display().to_string(),
+                "jobs": views,
+            }))?
+        );
+        return Ok(());
+    }
     if jobs.is_empty() {
         println!("{}", style.yellow("no jobs are scheduled."));
         println!(
@@ -84,12 +100,24 @@ pub async fn run(
     root: &Path,
     only: Option<&str>,
     force: bool,
+    json: bool,
     style: &Style,
 ) -> Result<i32> {
     let jobs = cron::load(root)?;
     if jobs.is_empty() {
         if only.is_none() {
-            println!("{}", style.dim("no jobs are scheduled; nothing to do"));
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ran": 0,
+                        "jobs": [],
+                        "note": "no jobs are scheduled",
+                    }))?
+                );
+            } else {
+                println!("{}", style.dim("no jobs are scheduled; nothing to do"));
+            }
             return Ok(0);
         }
         bail!("no jobs are scheduled");
@@ -119,7 +147,16 @@ pub async fn run(
     if selected.is_empty() {
         // Silence is the normal case: the timer ticks every minute and most ticks have nothing
         // to do. Only a person asking for output gets a line.
-        if force || only.is_some() {
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ran": 0,
+                    "jobs": [],
+                    "note": "nothing to run",
+                }))?
+            );
+        } else if force || only.is_some() {
             println!("{}", style.dim("nothing to run"));
         }
         return Ok(0);
@@ -127,14 +164,26 @@ pub async fn run(
 
     let Some(_lock) = cron::lock(root, now)? else {
         // A previous tick is still working. Not an error, and not worth a model call.
-        println!(
-            "{}",
-            style.dim("a previous run still holds the lock; this tick does nothing")
-        );
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ran": 0,
+                    "jobs": [],
+                    "note": "a previous run still holds the lock",
+                }))?
+            );
+        } else {
+            println!(
+                "{}",
+                style.dim("a previous run still holds the lock; this tick does nothing")
+            );
+        }
         return Ok(0);
     };
 
     let mut failures = 0usize;
+    let mut records: Vec<serde_json::Value> = Vec::new();
     for job in &selected {
         let started = now_ms() as i64;
         state
@@ -223,19 +272,36 @@ pub async fn run(
                     let _ = std::io::Write::write_all(&mut file, text.as_bytes());
                 }
             }
-            for problem in &problems {
-                println!("{} {}", style.red("problem:"), problem);
+            if !json {
+                for problem in &problems {
+                    println!("{} {}", style.red("problem:"), problem);
+                }
             }
         }
-        let entry = state.jobs.entry(job.name.clone()).or_default();
-        entry.last_finished_ms = Some(now_ms() as i64);
-        entry.last_outcome = Some(if failed {
-            "failed".to_string()
-        } else {
-            "ok".to_string()
-        });
+        let finished = now_ms() as i64;
+        {
+            let entry = state.jobs.entry(job.name.clone()).or_default();
+            entry.last_finished_ms = Some(finished);
+            entry.last_outcome = Some(if failed {
+                "failed".to_string()
+            } else {
+                "ok".to_string()
+            });
+        }
         cron::save_state(root, &state)?;
 
+        if json {
+            records.push(serde_json::json!({
+                "name": job.name,
+                "ok": !failed,
+                "outcome": if failed { "failed" } else { "ok" },
+                "started_ms": started,
+                "finished_ms": finished,
+                "log": path.as_ref().map(|p| p.display().to_string()),
+                "problems": problems,
+            }));
+            continue;
+        }
         let mark = if failed {
             style.red("failed")
         } else {
@@ -247,6 +313,16 @@ pub async fn run(
             job.name,
             style
                 .dim(&path.map_or_else(|| "<no run log>".to_string(), |p| p.display().to_string()))
+        );
+    }
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ran": records.len(),
+                "failed": failures,
+                "jobs": records,
+            }))?
         );
     }
     Ok(if failures > 0 { 1 } else { 0 })
@@ -347,40 +423,32 @@ pub fn add(
     schema: Option<&str>,
     style: &Style,
 ) -> Result<()> {
-    let parsed = Schedule::parse(schedule)?;
-    // A job has nobody at a keyboard, so `!command` cannot run here — and a scheduled prompt that
-    // looks like one is a wish to run a command on a timer, which this is not. Refused at `add`,
-    // where the person typing can read the answer, rather than at 07:30 into a log.
+    // Two checks the page does not make, because they are about this surface: `!command` is a
+    // composer gesture, and `--schema` here is a path or an inline document that has to resolve
+    // now rather than at 07:30 into a log nobody reads. Everything else is `Draft`'s rule, shared
+    // with the dashboard so the two cannot disagree.
     if let crate::bang::Line::Bang(_) = crate::bang::parse(prompt) {
         bail!(
             "{}",
             crate::bang::refusal(crate::bang::Surface::Cron).expect("a job has no keyboard")
         );
     }
-    // A job's directory is checked now, not at 07:30 in a log nobody reads: a workspace that is a
-    // typo is a job whose files land somewhere else, or nowhere.
-    if let Some(dir) = workdir {
-        let path = expand_path(dir);
-        if !path.is_dir() {
-            bail!("--workdir {} is not a directory", path.display());
-        }
-    }
-    // Resolved here, so a schema that is a typo fails at `add` — not at 07:30 in a log nobody
-    // reads. `None` leaves the job on `[agent] output_schema`, like every other run.
     if let Some(source) = schema {
         crate::read_schema(source)?;
     }
-    let job = Job {
+    let job = cron::Draft {
         name: name.to_string(),
-        schedule: parsed,
+        schedule: schedule.to_string(),
         prompt: prompt.to_string(),
-        enabled: true,
+        deliver: deliver.map(|s| s.to_string()),
         route: route.map(|s| s.to_string()),
         workdir: workdir.map(|s| s.to_string()),
         skills,
-        deliver: deliver.map(|s| s.to_string()),
         schema: schema.map(|s| s.to_string()),
-    };
+        enabled: true,
+    }
+    // One rule for both front ends: the page submits the same `Draft` and gets the same sentences.
+    .to_job()?;
     // Validate by round-tripping through the loader, so `add` cannot write a file `list` would
     // refuse to read.
     cron::append_job(root, &job)?;
@@ -399,6 +467,26 @@ pub fn add(
     Ok(())
 }
 
+/// `eclipse cron enable|disable NAME`: the same switch the dashboard's row carries.
+///
+/// A disabled job keeps its prompt, its schedule and its history; only `due` ignores it. Deleting
+/// to silence something is the worse option, because the prompt is the part that was written.
+pub fn toggle(root: &Path, name: &str, enabled: bool, style: &Style) -> Result<()> {
+    match cron::set_enabled(root, name, enabled)? {
+        Some(job) => {
+            let word = if enabled { "enabled" } else { "disabled" };
+            println!(
+                "{} {} ({})",
+                style.green(word),
+                job.name,
+                job.schedule.describe()
+            );
+            Ok(())
+        }
+        None => bail!("no job named `{name}`; `eclipse cron list` shows the names"),
+    }
+}
+
 pub fn remove(root: &Path, name: &str, style: &Style) -> Result<()> {
     if cron::remove_job(root, name)? {
         println!("{} {}", style.green("removed"), name);
@@ -409,37 +497,33 @@ pub fn remove(root: &Path, name: &str, style: &Style) -> Result<()> {
 }
 
 /// `eclipse cron logs NAME`: the run files, newest first, with their first line of answer.
-pub fn logs(root: &Path, name: &str, limit: usize, style: &Style) -> Result<()> {
+///
+/// `--json` hands the page the same `cron::RunView` — the answer, the beginning of the text and how
+/// long the rest is — so neither surface has to parse a run file to know what happened.
+pub fn logs(root: &Path, name: &str, limit: usize, json: bool, style: &Style) -> Result<()> {
     let jobs = cron::load(root)?;
     if !jobs.iter().any(|j| j.name == name) {
         bail!("no job named `{name}`");
     }
-    let runs = cron::recent_runs(root, name, limit);
+    let runs = cron::runs(root, name, limit);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "job": name,
+                "runs_dir": cron::runs_dir(root, name).display().to_string(),
+                "runs": runs,
+            }))?
+        );
+        return Ok(());
+    }
     if runs.is_empty() {
         println!("{}", style.dim("no runs yet"));
         return Ok(());
     }
-    for path in runs {
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
-        let stamp = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .and_then(|s| s.parse::<i64>().ok())
-            .map(iso_local)
-            .unwrap_or_else(|| "?".to_string());
-        let answer = text
-            .split("---")
-            .nth(1)
-            .unwrap_or("")
-            .lines()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("(no output)")
-            .trim()
-            .chars()
-            .take(100)
-            .collect::<String>();
-        println!("{}  {}", style.dim(&stamp), answer);
-        println!("    {}", style.dim(&path.display().to_string()));
+    for run in runs {
+        println!("{}  {}", style.dim(&run.at), run.answer);
+        println!("    {}", style.dim(&run.path));
     }
     Ok(())
 }
@@ -565,10 +649,10 @@ pub fn remove_timer(style: &Style) -> Result<()> {
 // Time, for people
 // ---------------------------------------------------------------------------------------------
 
-/// `2026-11-29 07:30`, in local time.
+/// `2026-11-29 07:30`, in local time. The formatter itself lives in the store beside the run
+/// reader, so `cron logs --json` and this line cannot disagree about what a moment looks like.
 pub fn iso_local(ms: i64) -> String {
-    let (y, mo, d, h, mi) = cron::local_parts(ms);
-    format!("{y:04}-{mo:02}-{d:02} {h:02}:{mi:02}")
+    cron::iso_local(ms)
 }
 
 /// The next time, plus how far away it is: `2026-11-29 07:30 (in 8h 12m)`.
@@ -633,6 +717,7 @@ fn expand_path(text: &str) -> std::path::PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eclipse_core::cron::Schedule;
 
     fn job(workdir: Option<&str>) -> Job {
         Job {
