@@ -79,9 +79,24 @@ or keys. The one request it makes that is not a model call or yours is a daily u
   `eclipse-web` loopback-only dashboard), few dependencies, no external binaries, no
   JS build step.
 
-<p align="center">
-  <img src="docs/img/tui-splash.png" alt="The Eclipse full-screen interface" width="900">
-</p>
+```
+ECLIPSE 0.6.0
+
+version    0.6.0
+model      <the model in use>
+endpoint   <the endpoint it will talk to>
+workspace  <the directory it may touch>
+session    new
+
+tools  <how many> offered
+  builtin: …
+  plugin:<name>: …
+skills <how many> available
+  shared: …
+  workspace: …
+
+/ commands   ·   /model switches model   ·   ^D quits
+```
 
 ## Where it stands
 
