@@ -468,19 +468,26 @@ fn pane(
     // wordmark that wraps reads as a row of debris, and forty-seven columns is what the letters
     // cost. The version is a fact below, not a suffix on the drawing.
     if with_art && width >= WORDMARK_COLS {
+        // Two blank rows above the letters and two below: the mark was sitting flush under the
+        // top edge and one row above `version`, which read as a table heading crowding its first
+        // row. Space is what separates a mark from the text it introduces.
+        out.push(Line::from(""));
+        out.push(Line::from(""));
         for (row, line) in wordmark().iter().enumerate() {
             out.push(Line::from(Span::styled(
                 line.clone(),
                 Style::default().fg(wordmark_row_colour(row, 5)),
             )));
         }
+        out.push(Line::from(""));
+        out.push(Line::from(""));
     } else {
         out.push(Line::from(vec![
             Span::styled("ECLIPSE", Style::default().fg(ACCENT)),
             Span::styled(format!(" {}", welcome.version), Style::default().fg(DIM)),
         ]));
+        out.push(Line::from(""));
     }
-    out.push(Line::from(""));
     for (label, value) in facts.iter() {
         out.push(fitting(
             vec![
@@ -1227,12 +1234,12 @@ mod tests {
             .rposition(|l| l.contains('█'))
             .expect("the wordmark is drawn");
         assert!(
-            shown[last_art + 1].trim().is_empty(),
-            "one blank line under the letters: {shown:?}"
+            shown[last_art + 1].trim().is_empty() && shown[last_art + 2].trim().is_empty(),
+            "two blank rows under the letters, so they do not crowd `version`: {shown:?}"
         );
         assert!(
-            shown[last_art + 2].contains("version"),
-            "the facts start under it: {shown:?}"
+            shown[last_art + 3].contains("version"),
+            "the facts start under that: {shown:?}"
         );
         for (i, line) in shown.iter().enumerate() {
             assert!(

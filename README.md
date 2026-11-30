@@ -80,11 +80,13 @@ or keys. The one request it makes that is not a model call or yours is a daily u
   JS build step.
 
 ```
+
 █████  ▄███▄  █      █████  ████   ▄███▄  █████
 █      █      █        █    █   █  █      █
 ████   █      █        █    ████   ▀███▄  ████
 █      █      █        █    █          █  █
 █████  ▀███▀  █████  █████  █      ▀███▀  █████
+
 
 version    0.7.0
 model      <the model in use>
