@@ -2922,9 +2922,13 @@ the top of this file).
 ### Browser-facing protections
 
 - Requests whose `Host` is not `127.0.0.1`, `::1` or `localhost` (hostname only; any
-  port) get 403; if an `Origin` header is present it must be
-  `http://<the same authority as Host>` (so `Origin: null`, `https://` origins and
-  other sites or ports are 403). This is the defence against DNS-rebinding and cross-site requests.
+  port) get 403. That `Host` check is the DNS-rebinding defence; `Origin` and the CSRF
+  token are the cross-site one. A write (GET/HEAD are exempt) is refused unless its
+  `Origin` matches the `Host` authority **or** it carries the session's
+  `X-Eclipse-CSRF` token: so a request with no `Origin` at all is treated as a form
+  post, `Origin: null` is allowed for `/login` only, and `https://` origins or other
+  sites and ports are refused unless they hold the token — which only a page served
+  from here can read.
 - Every response (including 401/403) carries a `Content-Security-Policy`
   (`default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline';
   connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`),
