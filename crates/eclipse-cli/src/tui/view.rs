@@ -495,15 +495,17 @@ fn pane(
                 ]);
             }
 
-            // The right-hand column sits against the mark's bottom rather than hanging off its top:
-            // the mark is the tall thing here, and text centred beside it reads as floating, with
-            // the name crowding the first row of the mark's curve.
+            // The two columns are stacked against the same band of rows, whatever heights they
+            // have: the name and the facts sit on the mark's baseline when the mark is the taller
+            // of the two, and the mark is centred in the taller text column when it is not. The
+            // mark stopped being the tall thing when it was halved, so both cases happen.
             let mark = logo::mark();
             let rows = mark.len().max(right.len());
             let pad = rows.saturating_sub(right.len());
+            let mark_pad = rows.saturating_sub(mark.len()) / 2;
             for i in 0..rows {
                 let mut spans: Vec<Span<'static>> = Vec::new();
-                match mark.get(i) {
+                match i.checked_sub(mark_pad).and_then(|j| mark.get(j)) {
                     Some(line) => spans.extend(line.spans.iter().cloned()),
                     None => spans.push(Span::raw(" ".repeat(logo::MARK_COLS))),
                 }
