@@ -79,8 +79,26 @@
   .msg.approval button { border:1px solid var(--line); border-radius:6px; padding:4px 14px; cursor:pointer; color:var(--fg); background:transparent; }
   .msg.approval button.yes { background:var(--accent); color:#04101f; border:0; font-weight:600; }
   .msg.error { color:var(--err); border:1px solid var(--err); }
-  .msg.reasoning { font-size:13px; font-style:italic; color:var(--dim); border-left:3px solid var(--line); border-radius:0; padding:6px 12px; }
-  .msg.reasoning::before { content:'💭 '; font-style:normal; }
+  /* Folds. A reasoning model can think for a page and a half before it says anything, and a
+     write_file carries a whole file in its arguments: both belong behind a summary row, with the
+     text one click (or one Enter, on the focused summary) away. <details> gives the keyboard for
+     free, which a click-only handler would not. */
+  details.msg { padding:0; }
+  details.msg > summary { cursor:pointer; padding:6px 12px; list-style:none; }
+  details.msg > summary::-webkit-details-marker { display:none; }
+  details.msg > summary::marker { content:''; }
+  details.msg > summary:hover { color:var(--fg); }
+  details.reasoning { font-size:13px; font-style:italic; color:var(--dim); border-left:3px solid var(--line); border-radius:0; }
+  details.reasoning > summary { font-style:normal; }
+  details.reasoning .think { padding:0 12px 8px; white-space:pre-wrap; overflow-wrap:anywhere; }
+  details.tool { font:12px/1.4 ui-monospace, monospace; color:var(--dim); border-left:3px solid var(--line); border-radius:0; }
+  details.tool > summary { overflow-wrap:anywhere; }
+  details.tool .args { margin:0; padding:6px 12px 8px; color:var(--fg); font-size:11px; white-space:pre-wrap; overflow-wrap:anywhere; }
+  #thinkbar { padding:8px 20px 0; }
+  #thinkbar[hidden] { display:none; }
+  #thinkall { background:transparent; border:1px solid var(--line); border-radius:999px;
+    color:var(--dim); font:11px/1.4 ui-monospace, monospace; padding:1px 9px; cursor:pointer; }
+  #thinkall:hover { color:var(--fg); border-color:var(--dim); }
   .msg.composing { opacity:.7; }
   #form { display:flex; gap:8px; padding:14px 20px; border-top:1px solid var(--line); max-width:840px; width:100%; margin:0 auto; }
   textarea { flex:1; resize:none; background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:10px; font:inherit; }
@@ -112,6 +130,9 @@
   <form id="logout"><button type="submit">Sign out</button></form>
 </aside>
 <main>
+  <div id="thinkbar" hidden>
+    <button id="thinkall" type="button" title="every reasoning block in this transcript">expand all thinking</button>
+  </div>
   <div id="notice" hidden>
     <button id="updatebadge" type="button" aria-expanded="false" aria-controls="updatepop"
             title="this install is behind the newest release — click for the two commands">
@@ -179,6 +200,76 @@
     log.scrollTop = log.scrollHeight;
     return el;
   }
+
+  // Reasoning is folded wherever it arrives — while it streams and again when a stored session is
+  // replayed — because a reload that unfolded it would make the fold a thing you lose. The
+  // summary carries the count so a collapsed block still says how much is inside it.
+  const thinkBar = document.getElementById('thinkbar');
+  const thinkAll = document.getElementById('thinkall');
+
+  function thinkingBlocks() {
+    return Array.from(log.querySelectorAll('details.reasoning'));
+  }
+
+  function noteThinking() {
+    thinkBar.hidden = thinkingBlocks().length === 0;
+  }
+
+  // Emptying the transcript also hides the control that acts on it.
+  function clearLog() {
+    log.textContent = '';
+    noteThinking();
+  }
+
+  function thinkingHeader(body) {
+    const text = body.textContent;
+    const n = text ? text.split('\n').length : 0;
+    body.parentElement.querySelector('summary').textContent =
+      '💭 Thinking · ' + n + (n === 1 ? ' line' : ' lines');
+  }
+
+  function addThinking(text) {
+    const el = document.createElement('details');
+    el.className = 'msg reasoning';
+    const summary = document.createElement('summary');
+    const body = document.createElement('div');
+    body.className = 'think';
+    body.textContent = text || '';
+    el.append(summary, body);
+    log.appendChild(el);
+    thinkingHeader(body);
+    noteThinking();
+    log.scrollTop = log.scrollHeight;
+    return body;
+  }
+
+  // A tool call is one line: what it was, against what. The arguments are the page of JSON the
+  // reader did not ask for, so they sit behind the row. The statement is built on the server
+  // (`eclipse_web::calls`) where it can be tested; a page that had to guess at `tool_calls`
+  // would be the only implementation of that rule.
+  function addCall(name, args, summary) {
+    const el = document.createElement('details');
+    el.className = 'msg tool call';
+    const line = document.createElement('summary');
+    line.textContent = '→ ' + (summary || (name + '(' + args + ')'));
+    const body = document.createElement('pre');
+    body.className = 'args';
+    body.textContent = args;
+    el.append(line, body);
+    log.appendChild(el);
+    log.scrollTop = log.scrollHeight;
+    return el;
+  }
+
+  // One control for the whole transcript: expanding eleven blocks one at a time to read a run is
+  // the kind of work a fold should not add. It expands when anything is still closed, and only
+  // then does its label say "collapse".
+  thinkAll.addEventListener('click', () => {
+    const blocks = thinkingBlocks();
+    const opening = blocks.some(d => !d.open);
+    for (const d of blocks) d.open = opening;
+    thinkAll.textContent = opening ? 'collapse all thinking' : 'expand all thinking';
+  });
 
   // The status line above the CLI's prompt, in the browser: the same K/M suffixes, the same
   // second/minute spellings, and `--` for anything the server did not report. A number that
@@ -310,13 +401,16 @@
     if (r.status === 401) return location.reload();
     if (!r.ok) return add('error', 'Could not load session');
     sessionId = id;
-    log.textContent = '';
+    clearLog();
     clearStats();
     // Oldest first, in the order a turn produced them: what the model thought, what it asked
-    // for, what it said. The reasoning field is `reasoning_content` on the wire.
+    // for, what it said. The reasoning field is `reasoning_content` on the wire, and `calls`
+    // carries the server's one-line statement for each tool call in `tool_calls`, by index.
     for (const m of await r.json()) {
-      if (m.reasoning_content) add('reasoning', m.reasoning_content);
-      for (const c of m.tool_calls || []) add('tool', '→ ' + c.function.name + '(' + c.function.arguments + ')');
+      if (m.reasoning_content) addThinking(m.reasoning_content);
+      const calls = m.calls || [];
+      (m.tool_calls || []).forEach((c, i) =>
+        addCall(c.function.name, c.function.arguments, calls[i]));
       if (m.content) add(m.role === 'tool' ? 'tool' : m.role, m.content);
     }
     markActive();
@@ -355,7 +449,7 @@
     if (act === 'delete') {
       if (!window.confirm('Delete this session? Its transcript, title and memory go with it.')) return;
       if (await sessionWrite(id, 'delete')) {
-        if (sessionId === id) { sessionId = null; log.textContent = ''; clearStats(); }
+        if (sessionId === id) { sessionId = null; clearLog(); clearStats(); }
         status.textContent = 'deleted ' + id;
         await afterWrite();
       }
@@ -363,7 +457,7 @@
   });
   document.getElementById('new').addEventListener('click', () => {
     if (busy) return;
-    sessionId = null; log.textContent = ''; markActive(); clearStats(); input.focus();
+    sessionId = null; clearLog(); markActive(); clearStats(); input.focus();
   });
 
   // The find box: `store.search` over every transcript, one row per matching message. While a
@@ -668,8 +762,12 @@
         markActive();
         break;
       case 'reasoning':
-        if (thinking) thinking.textContent += data.text;
-        else thinking = add('reasoning', data.text);
+        if (thinking) {
+          thinking.textContent += data.text;
+          thinkingHeader(thinking);
+        } else {
+          thinking = addThinking(data.text);
+        }
         log.scrollTop = log.scrollHeight;
         break;
       case 'delta':
@@ -679,25 +777,22 @@
         log.scrollTop = log.scrollHeight;
         break;
       case 'tool_call_delta':
-        // Arguments arriving for a call that is still being composed. The bubble it fills
-        // becomes the real call when `tool_call` names it, so nothing is shown twice.
+        // Arguments arriving for a call that is still being composed. What arrives is JSON for a
+        // row that does not exist yet, so the placeholder says that and nothing else: streaming
+        // the payload onto the screen was the wall of text this change removes.
         thinking = null; live = null;
         if (!composing) {
-          composing = add('tool', '');
+          composing = add('tool', '→ working out a tool call…');
           composing.classList.add('composing');
         }
-        composing.textContent += data.json;
         log.scrollTop = log.scrollHeight;
         break;
-      case 'tool_call':
-        if (composing) {
-          composing.classList.remove('composing');
-          composing.textContent = '→ ' + data.name + '(' + data.arguments + ')';
-        } else {
-          add('tool', '→ ' + data.name + '(' + data.arguments + ')');
-        }
+      case 'tool_call': {
+        const row = addCall(data.name, data.arguments, data.summary);
+        if (composing) { composing.replaceWith(row); composing = null; }
         endBlocks();
         break;
+      }
       case 'context_trimmed': {
         // What the server actually sends: `memory`, `memory_error` and the judgement pass. A
         // `data.summarized` that nothing ever set used to make this line say "not sent" on every
