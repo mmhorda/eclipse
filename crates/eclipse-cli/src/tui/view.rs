@@ -437,7 +437,7 @@ fn facts(welcome: &Welcome, session: Option<&str>) -> Vec<(&'static str, String)
         (
             "session",
             session
-                .map(short_session)
+                .map(crate::status::short_session)
                 .unwrap_or_else(|| "new".to_string()),
         ),
     ];
@@ -643,24 +643,6 @@ fn wrapped_group(out: &mut Vec<Line<'static>>, source: &str, names: &[String], w
         line.push_str(&piece);
     }
     out.push(Line::from(Span::styled(line, Style::default().fg(DIM))));
-}
-
-/// Session ids are long; the tail is the part that differs between two sessions started in the
-/// same second, so that is the part worth the columns.
-fn short_session(id: &str) -> String {
-    let tail: String = id
-        .chars()
-        .rev()
-        .take(8)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
-    if id.chars().count() > 8 {
-        format!("…{tail}")
-    } else {
-        id.to_string()
-    }
 }
 
 /// Which fact is worth the reader's eye: the model answers, everything else is provenance.

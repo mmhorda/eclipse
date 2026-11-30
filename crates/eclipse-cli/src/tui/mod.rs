@@ -14,6 +14,7 @@ pub mod logo;
 pub mod view;
 
 use crate::approve::{Choice, SessionAllows};
+use crate::farewell;
 use app::{Action, Activity, App, Approval, Block, NoteKind};
 use eclipse_core::approvals::{Decision, Pending};
 use eclipse_core::cancel::Cancel;
@@ -173,6 +174,8 @@ pub struct Setup {
     /// The update notice, if there is one to say: shown once as a note, because a line printed
     /// to the terminal before the screen is taken over would be gone before anyone read it.
     pub notice: Option<String>,
+    /// What the exit does to the screen: `[cli] clear_on_exit`.
+    pub clear_on_exit: eclipse_core::config::ClearOnExit,
     /// Where `[hooks]` hooks put their one-line reports. The full-screen UI owns the terminal,
     /// so a line on stderr would garble the screen or be lost; these are shown as notes when
     /// the run that produced them is done.
@@ -194,6 +197,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
         yes,
         config_path,
         notice,
+        clear_on_exit,
         hook_notes,
     } = setup;
     let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
@@ -242,7 +246,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
         allows: SessionAllows::new(),
     };
 
-    let (_terminal, mut terminal) = Terminal::enter()?;
+    let (guard, mut terminal) = Terminal::enter()?;
 
     let mut running_cancel: Option<Cancel> = None;
 
@@ -432,6 +436,14 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
             paint(&mut terminal, &mut app)?;
         }
     }
+    // The terminal is the reader's again — but its last frame is not, and a shell prompt under a
+    // half-drawn screen reads exactly like a crash. So: give the terminal back (the guard's Drop
+    // restores the cursor and paste mode), clear what this program drew — the scrollback stays
+    // unless asked — and say one line about what happened.
+    let farewell = farewell::line(&app.status);
+    drop(terminal);
+    drop(guard);
+    farewell::print(clear_on_exit, &farewell);
     Ok(())
 }
 

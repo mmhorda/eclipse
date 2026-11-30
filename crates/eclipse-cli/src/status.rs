@@ -186,6 +186,24 @@ pub fn loop_line(turns: usize, concurrency: usize) -> String {
     )
 }
 
+/// Session ids are long; the tail is the part that differs between two sessions started in the
+/// same second, so that is the part worth the columns.
+pub fn short_session(id: &str) -> String {
+    let tail: String = id
+        .chars()
+        .rev()
+        .take(8)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if id.chars().count() > 8 {
+        format!("…{tail}")
+    } else {
+        id.to_string()
+    }
+}
+
 /// `1234` → `1.2K`, `1234567` → `1.2M`. One decimal below 100 units, none above, so the
 /// numbers stop changing width on every turn.
 pub fn short_tokens(n: u64) -> String {
