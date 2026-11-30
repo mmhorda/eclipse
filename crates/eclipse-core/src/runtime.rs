@@ -196,22 +196,28 @@ fn span_of(history: &[Message], dropped: &std::ops::Range<usize>) -> (Option<u64
 
 /// What a capped run is told as it runs out, if anything.
 ///
-/// Two turns left is the point where "finish, or hand over" is still possible. One turn left is the
-/// point where the only honest thing to do is deliver whatever exists. Neither sentence goes to an
-/// uncapped run, which is the default: a budget note on a run that has no budget is noise.
+/// The unit is the **model request**: the caller loops once per request and every tool call inside
+/// one reply happens within that single iteration, so the count is requests left in the run — not
+/// calls, and not turns. A note that miscounts makes the model expect a cut-off that is not coming
+/// (or miss one that is), and a model that believes it is nearly out writes a summary instead of
+/// finishing.
+///
+/// Two requests left is the point where "finish, or hand over" is still possible. One request left
+/// is the point where the only honest thing to do is deliver whatever exists. Neither sentence goes
+/// to an uncapped run, which is the default: a budget note on a run that has no budget is noise.
 fn budget_note(turn: usize, budget: usize) -> Option<String> {
     if budget == usize::MAX {
         return None;
     }
     let note = match budget.saturating_sub(turn) {
         2 => {
-            "You have two tool calls left in this turn. Finish the deliverable — the file the user \
-asked for, in the place they asked for it — before starting any new check. A verification that \
-costs the last call is worth less than the thing being verified arriving."
+            "You have two model requests left in this run. Finish the deliverable — the file the \
+user asked for, in the place they asked for it — before starting any new check. A verification \
+that costs the last request is worth less than the thing being verified arriving."
         }
         1 => {
-            "This is your last tool call in this turn. Deliver what you have: write the file, move \
-it into place, or say plainly what is done and what is not."
+            "This is your last model request in this run. Deliver what you have: write the file, \
+move it into place, or say plainly what is done and what is not."
         }
         _ => return None,
     };
@@ -3490,15 +3496,25 @@ mod tests {
         assert_eq!(budget_note(0, 10), None);
         assert_eq!(budget_note(7, 10), None);
 
-        let two = budget_note(8, 10).expect("two calls left is worth a sentence");
-        assert!(two.contains("two tool calls"), "{two}");
+        // The count is model requests, not tool calls: one reply can carry several calls, and the
+        // loop spends one iteration per request whatever it carried.
+        let two = budget_note(8, 10).expect("two requests left is worth a sentence");
+        assert!(two.contains("two model requests left in this run"), "{two}");
         assert!(
             two.contains("before starting any new check"),
             "it says to deliver rather than verify: {two}"
         );
+        assert!(
+            !two.contains("tool call") && !two.contains("this turn"),
+            "it does not miscount the unit: {two}"
+        );
 
-        let last = budget_note(9, 10).expect("the last call is worth a sentence");
-        assert!(last.contains("last tool call"), "{last}");
+        let last = budget_note(9, 10).expect("the last request is worth a sentence");
+        assert!(last.contains("last model request in this run"), "{last}");
+        assert!(
+            !last.contains("tool call") && !last.contains("this turn"),
+            "it does not miscount the unit: {last}"
+        );
         assert!(last.contains("Deliver"), "{last}");
 
         // A one-turn run has no room for a note that changes nothing.
