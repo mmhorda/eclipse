@@ -2969,7 +2969,8 @@ the top of this file).
   [Upgrading](#the-update-notice)) asks GitHub for the latest commit once a day unless
   `[update] check = "off"`. Nothing else is sent that is not a model call or a request you made.
 - **Provider support.** OpenAI-compatible chat completions only. Retries cover HTTP
-  429 and 5xx only; network errors and other 4xx fail immediately, and a stream that
+  408, 429 and 5xx, and any transport failure that never got an answer (refused, reset, or
+  stalled past `timeout_secs`); 400/401/403/404/405/422 fail immediately, and a stream that
   breaks mid-reply is reported as an error, not resumed.
 - **Plain-text storage.** Transcripts and the config (which may hold the token and, if
   you chose, an API key) are plain files protected only by `0600` permissions.
