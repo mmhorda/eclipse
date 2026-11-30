@@ -64,6 +64,7 @@ async fn main() -> anyhow::Result<()> {
     let addr = prepared.addr;
     schedule::spawn_model_probe(state.clone(), prepared.cfg.clone());
     schedule::spawn_upgrade_check(&prepared.cfg);
+    schedule::spawn_session_prune(state.clone(), prepared.cfg.clone());
     startup::serve(
         prepared,
         gateway_router(state),
@@ -149,6 +150,31 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
         assert_eq!(v["object"], "chat.completion");
         assert_eq!(v["choices"][0]["message"]["content"], "canned reply");
+    }
+
+    /// The call is a run, and the loop stores every turn, so a session is left behind whatever the
+    /// docs used to say. What matters is that it is *tagged*: a headless call must not look like a
+    /// conversation in the listing, in `--continue`, or to the sweep that bounds the store.
+    #[tokio::test]
+    async fn a_v1_call_leaves_a_session_tagged_as_the_api_s() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let resp = gateway_router(state(dir.path()))
+            .oneshot(req(
+                serde_json::json!({"messages": [{"role": "user", "content": "hello"}]}),
+                Some(TOKEN),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let sessions = store.list().unwrap();
+        assert_eq!(sessions.len(), 1, "the run wrote one: {}", sessions.len());
+        assert_eq!(sessions[0].origin, SessionStore::API_ORIGIN);
+        assert!(
+            sessions[0].subagent().is_none(),
+            "an API call is not a subagent"
+        );
     }
 
     #[tokio::test]

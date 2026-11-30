@@ -1459,6 +1459,10 @@ curl -H "Authorization: Bearer <web.auth_token>" \
   mis-mapped onto the iteration budget; `model` is accepted and the configured model answers.
 - A fresh session per call, tools that need approval are **declined**, and the conversation is
   flattened into one prompt with roles told to the model (not trusted as real roles).
+- That session is really written — the loop stores every turn, so there is no stateless path
+  through it — but it is tagged `api`, which keeps it out of `--continue` and lets the gateway
+  sweep it after `[gateway] api_session_ttl_hours` (default 24; `0` keeps them forever). A script
+  polling the endpoint therefore reaches a steady state instead of filling `sessions.db`.
 - `/healthz` reports `configured`, the cached model reachability probe (`model_reachable`,
   refreshed once a minute) and `cron` (failed jobs, last tick) — one line, read, not probed.
 

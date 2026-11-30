@@ -65,6 +65,35 @@ pub fn spawn_upgrade_check(cfg: &Config) {
     });
 }
 
+/// Sweep the sessions the API left behind.
+///
+/// `POST /v1/chat/completions` drives a real run, and the loop stores every turn — there is no
+/// stateless path through it. So each call leaves a session, tagged `api`; this deletes the ones
+/// older than `[gateway] api_session_ttl_hours`, once at startup and then hourly. A script polling
+/// the endpoint therefore reaches a steady state instead of filling the store.
+pub fn spawn_session_prune(state: Shared, cfg: Config) {
+    let ttl = cfg.gateway.api_session_ttl_hours;
+    if ttl == 0 {
+        return;
+    }
+    let Some(agent) = state.agent.clone() else {
+        return;
+    };
+    tokio::spawn(async move {
+        // The first tick is immediate: a machine that was off for a week catches up on start.
+        let mut interval = tokio::time::interval(Duration::from_secs(3600));
+        loop {
+            interval.tick().await;
+            let cutoff = eclipse_core::session::now_ms().saturating_sub(ttl * 3_600_000);
+            match agent.store().prune_api_sessions(cutoff) {
+                Ok(0) => {}
+                Ok(n) => eprintln!("[sessions] pruned {n} API session(s) older than {ttl}h"),
+                Err(e) => eprintln!("[sessions] could not prune API sessions: {e}"),
+            }
+        }
+    });
+}
+
 fn log_verdict(out: Result<std::io::Result<std::process::Output>, tokio::task::JoinError>) {
     match out {
         Ok(Ok(o)) => {
