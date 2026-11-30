@@ -918,8 +918,12 @@ whole file stays in the conversation afterwards.",
         }
     }
 
-    /// Refuse to clobber an existing file larger than `bytes` unless the call says `force`.
+    /// Refuse to clobber an existing file **at least** `bytes` long unless the call says `force`.
     /// Configures the guard; `0` leaves `write_file` unguarded.
+    ///
+    /// The boundary is inclusive, which is the conservative reading of a safety limit: a file the
+    /// size of the threshold is already the expensive rewrite this exists to stop. `0` disables it,
+    /// and a creation is never a clobber.
     pub(crate) fn guard_bytes(mut self, bytes: usize) -> Self {
         self.guard_bytes = bytes;
         self
@@ -2827,6 +2831,40 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(std::fs::read_to_string(&big).unwrap(), "free");
+    }
+
+    /// The threshold is "at least", not "larger than": the boundary is the one part of a
+    /// documented limit anyone will ever test, so it is pinned here rather than left to prose.
+    #[tokio::test]
+    async fn the_guard_refuses_at_the_threshold_not_only_above_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let tool = WriteFile::new(dir.path().to_path_buf(), None).guard_bytes(64);
+
+        // Exactly the threshold: refused.
+        std::fs::write(dir.path().join("exact.txt"), "x".repeat(64)).unwrap();
+        let refused = tool
+            .call(json!({"path": "exact.txt", "content": "y"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("already exists at 64 bytes"), "{refused}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("exact.txt"))
+                .unwrap()
+                .len(),
+            64,
+            "nothing was written"
+        );
+
+        // One byte under: an ordinary rewrite.
+        std::fs::write(dir.path().join("under.txt"), "x".repeat(63)).unwrap();
+        tool.call(json!({"path": "under.txt", "content": "y"}))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("under.txt")).unwrap(),
+            "y"
+        );
     }
 
     #[cfg(unix)]
