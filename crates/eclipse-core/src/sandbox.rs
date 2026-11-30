@@ -38,6 +38,9 @@ pub struct Plan {
     pub args: Vec<OsString>,
 }
 
+/// Clonable because two places run under the same policy without being able to share one
+/// value: the agent's tool registry and the interface's `!command`.
+#[derive(Debug, Clone)]
 pub struct Sandbox {
     mode: ShellIsolate,
     workspace: PathBuf,

@@ -1,3 +1,5 @@
+mod approve;
+mod bang;
 mod commands;
 mod compact_cli;
 mod cron_cli;
@@ -14,8 +16,6 @@ mod status;
 mod tui;
 mod ui;
 mod upgrade;
-
-mod approve;
 
 use anyhow::{bail, Context, Result};
 use approve::{DeferAll, SessionAllows, TtyApprover};
@@ -942,6 +942,26 @@ async fn repl(
             reader.remember(line);
         }
         if line.is_empty() {
+            continue;
+        }
+        // `!command` is for the person at this keyboard: it runs here, prints here, and never
+        // reaches the model or the store — no user message, no tool result, no tokens.
+        if let bang::Line::Bang(b) = bang::parse(line) {
+            if let Some(why) = bang::refusal(bang::Surface::Repl) {
+                println!("{}", out.yellow(why));
+                continue;
+            }
+            let workspace = cfg.workspace_root(&process_env);
+            let sandbox = eclipse_core::sandbox::Sandbox::new(
+                &cfg.tools,
+                &workspace,
+                cfg.scripts_dir(&process_env).as_deref(),
+            );
+            let ran = bang::run(&b.script, &workspace, &sandbox).await;
+            if !ran.output.is_empty() {
+                println!("{}", ran.output);
+            }
+            println!("{}", out.dim(&ran.summary()));
             continue;
         }
         let settings = config_path
@@ -3055,6 +3075,16 @@ async fn real_main() -> Result<()> {
             if text.trim().is_empty() {
                 bail!("empty prompt");
             }
+            // `eclipse run` has nobody at the keyboard, so a `!command` here would be "run what
+            // the caller typed" — remote execution with a friendlier name. Refused, not quietly
+            // demoted to a prompt: the person who typed it meant a command, and the answer has to
+            // tell them why it did not happen.
+            if let bang::Line::Bang(_) = bang::parse(&text) {
+                bail!(
+                    "{}",
+                    bang::refusal(bang::Surface::Run).expect("a run has no keyboard")
+                );
+            }
             if *max_iterations == Some(0) {
                 bail!("--max-iterations must be at least 1: a run allowed no request is not a run");
             }
@@ -3292,6 +3322,16 @@ async fn real_main() -> Result<()> {
                     notice: update_check.notice.clone(),
                     clear_on_exit: cfg.cli.clear_on_exit,
                     hook_notes,
+                    // The same sandbox the model's `shell` gets: a bang command is the human's,
+                    // but `[tools] shell_isolate` is about the machine, not about who typed it.
+                    sandbox: {
+                        let root = cfg.workspace_root(&process_env);
+                        eclipse_core::sandbox::Sandbox::new(
+                            &cfg.tools,
+                            &root,
+                            cfg.scripts_dir(&process_env).as_deref(),
+                        )
+                    },
                 };
                 tokio::task::block_in_place(|| tui::run(handle, agent, setup))?;
             } else {

@@ -345,6 +345,15 @@ pub fn add(
     style: &Style,
 ) -> Result<()> {
     let parsed = Schedule::parse(schedule)?;
+    // A job has nobody at a keyboard, so `!command` cannot run here — and a scheduled prompt that
+    // looks like one is a wish to run a command on a timer, which this is not. Refused at `add`,
+    // where the person typing can read the answer, rather than at 07:30 into a log.
+    if let crate::bang::Line::Bang(_) = crate::bang::parse(prompt) {
+        bail!(
+            "{}",
+            crate::bang::refusal(crate::bang::Surface::Cron).expect("a job has no keyboard")
+        );
+    }
     // A job's directory is checked now, not at 07:30 in a log nobody reads: a workspace that is a
     // typo is a job whose files land somewhere else, or nowhere.
     if let Some(dir) = workdir {

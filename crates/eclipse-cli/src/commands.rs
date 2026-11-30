@@ -239,8 +239,9 @@ pub fn help(front: Front) -> String {
         .iter()
         .map(|c| c.label().chars().count())
         .max()
-        .unwrap_or(0);
-    shown
+        .unwrap_or(0)
+        .max("!command".len());
+    let mut lines: Vec<String> = shown
         .iter()
         .map(|c| {
             let also = if c.aliases.is_empty() {
@@ -250,8 +251,15 @@ pub fn help(front: Front) -> String {
             };
             format!("{:<width$}  {}{also}", c.label(), c.help)
         })
-        .collect::<Vec<_>>()
-        .join("\n")
+        .collect();
+    // Not a slash command — it has no name to complete and no menu entry — so it is named here,
+    // where someone reads what the composer will accept. A leading bang changes what Enter does,
+    // and something that changes what Enter does is not discoverable enough on its own.
+    lines.push(format!(
+        "{:<width$}  run a shell command here: no turn, no tokens, nothing added to the session",
+        "!command"
+    ));
+    lines.join("\n")
 }
 
 #[cfg(test)]
@@ -380,7 +388,14 @@ mod tests {
     #[test]
     fn help_has_one_aligned_line_per_command_the_front_end_has() {
         let tui = help(Front::Tui);
-        assert_eq!(tui.lines().count(), COMMANDS.len());
+        // One line per command, plus `!command`, which is not a command but does change what Enter
+        // does and so has to be named where the commands are named.
+        assert_eq!(tui.lines().count(), COMMANDS.len() + 1);
+        assert!(tui.contains("!command"), "{tui}");
+        assert!(
+            tui.lines().last().unwrap().starts_with("!command"),
+            "named last, where it is not mistaken for something completable: {tui}"
+        );
         assert!(tui.contains("/resume"), "{tui}");
         assert!(tui.contains("(also /sessions)"), "{tui}");
         assert!(tui.contains("(also /quit)"), "{tui}");
@@ -405,7 +420,10 @@ mod tests {
                 "/status",
                 "/compress",
                 "/help",
-                "/exit"
+                "/exit",
+                // Not a command — the one accepted line here that does not start with a slash —
+                // but the REPL takes it, so it belongs where the accepted lines are listed.
+                "!command"
             ]
         );
         for tui_only in ["/clear", "/resume", "/model"] {
