@@ -96,7 +96,9 @@ enum Cmd {
         #[arg(long, value_name = "NAME")]
         replay_cassette: Option<String>,
         /// Do not wait for an answer to a gated call: record it, write the waiting set to this
-        /// file, and exit (status 3) so another process can answer it with `eclipse approve`
+        /// file, and exit (status 3) so another process can answer it with `eclipse approve`.
+        /// The opposite of `--yes`, which answers everything in advance — the run says so if both
+        /// are asked for at once.
         #[arg(long, value_name = "FILE")]
         approvals_out: Option<std::path::PathBuf>,
         /// Require the reply to be JSON matching this schema: a file path, or the schema inline.
@@ -3035,6 +3037,18 @@ async fn real_main() -> Result<()> {
                 bail!("--max-iterations must be at least 1: a run allowed no request is not a run");
             }
             let cfg = load_config(&cli)?;
+            // `--yes` is one way to say "approvals are automatic"; `[cli] approval = "auto"` is the
+            // same decision written down. Either one made this flag do nothing at all — no gate, so
+            // nothing waits, so no file and exit 0, where the flag's own help says exit 3. A clap
+            // `conflicts_with` would only catch the flag, and (a global arg against a subcommand
+            // one) does not bind anyway, so the pair is refused here, where both spellings meet.
+            if approvals_out.is_some() && allow_all(cli.yes, &cfg) {
+                bail!(
+                    "--approvals-out records the calls that wait for an answer, and nothing waits \
+                     while approvals are automatic ([cli] approval = \"auto\", or --yes). Use \
+                     `[cli] approval = \"ask\"` for the run that parks, or drop the flag"
+                );
+            }
             let update_check = start_update_notice(&cfg, true);
             let state = cfg.state_dir(&process_env)?;
             let agent = Agent::from_config(&cfg)?;
