@@ -157,11 +157,49 @@ impl fmt::Display for Setting {
 /// derived catalogue cannot see it. This list is the exception, and the test below is what keeps
 /// it honest.
 const ABSENT_BY_DEFAULT: &[(&str, &str, Kind)] = &[
+    // `[provider]`: everything `provider.rs` reads and a default config does not write.
     ("provider", "api_key", Kind::Str),
     ("provider", "api_key_env", Kind::Str),
     ("provider", "aux", Kind::Str),
     ("provider", "delegate", Kind::Str),
     ("provider", "fallback", Kind::List),
+    ("provider", "temperature", Kind::Float),
+    ("provider", "max_tokens", Kind::Integer),
+    ("provider", "profile", Kind::Str),
+    ("provider", "top_p", Kind::Float),
+    ("provider", "seed", Kind::Integer),
+    ("provider", "stop", Kind::List),
+    ("provider", "reasoning_effort", Kind::Str),
+    ("provider", "parallel_tool_calls", Kind::Bool),
+    ("provider", "tool_choice", Kind::Str),
+    ("agent", "output_schema", Kind::Str),
+    ("tools", "workspace_root", Kind::Str),
+    ("sessions", "dir", Kind::Str),
+    ("plugins", "dir", Kind::Str),
+    ("plugins", "mcp_timeout_secs", Kind::Integer),
+    ("web", "auth_token", Kind::Str),
+    ("web", "default_profile", Kind::Str),
+    ("cli", "color", Kind::Bool),
+    ("cli", "markdown", Kind::Bool),
+    ("update", "remote", Kind::Str),
+    ("update", "releases", Kind::Str),
+];
+
+/// Fields that are deliberately *not* settings, each for a reason the catalogue's own rule gives:
+/// structures (a table of routes, a map of per-hook options) are not scalar settings; `dotenv` is
+/// what the loader *read*, not something a person sets; and the `serde(skip)` fields come from the
+/// invocation (`--profile`, `--route`, `--no-mcp`), which their doc comments say outright.
+///
+/// It sits here, beside the list it complements, but only the completeness test reads it.
+#[cfg(test)]
+const NOT_SETTINGS: &[&str] = &[
+    "provider.route",
+    "provider.extra_body",
+    "hooks.settings",
+    "dotenv",
+    "profile",
+    "route_pin",
+    "no_mcp",
 ];
 
 /// A TOML value as one line: strings quoted and escaped, everything else as TOML writes it.
@@ -417,6 +455,69 @@ mod tests {
         let mut sorted = paths.clone();
         sorted.sort();
         assert_eq!(paths, sorted);
+    }
+
+    /// The catalogue is derived from `Config::default()`, which omits every `Option` that is `None`.
+    /// That is how ten provider keys, `web.auth_token`, `cli.color`, `update.remote` and the rest
+    /// came to exist without being settable: `config set provider.temperature 0.5` answered
+    /// "unknown setting" for a field the agent reads on every request.
+    ///
+    /// The assignments below are the checklist, and the compiler keeps it honest: a renamed or
+    /// deleted field stops this test building, and a field nobody assigns simply does not appear in
+    /// the serialised config, so the walk cannot claim it.
+    #[test]
+    fn every_field_a_default_config_omits_is_still_settable() {
+        let mut c = Config::default();
+        c.provider.api_key = Some("probe".into());
+        c.provider.api_key_env = Some("PROBE_KEY".into());
+        c.provider.aux = Some("mmnuc/small".into());
+        c.provider.delegate = Some("mmnuc/small".into());
+        c.provider.fallback = Some(vec!["local".into()]);
+        c.provider.temperature = Some(0.5);
+        c.provider.max_tokens = Some(1024);
+        c.provider.profile = Some("openai".into());
+        c.provider.top_p = Some(0.9);
+        c.provider.seed = Some(7);
+        c.provider.stop = Some(vec!["</s>".into()]);
+        c.provider.reasoning_effort = Some("low".into());
+        c.provider.parallel_tool_calls = Some(true);
+        c.provider.tool_choice = Some(crate::hooks::ToolChoice::Auto);
+        c.provider.extra_body = Some(serde_json::json!({"chat_template_kwargs": {"x": 1}}));
+        c.agent.output_schema = Some("{}".into());
+        c.tools.workspace_root = Some(std::path::PathBuf::from("/w"));
+        c.sessions.dir = Some(std::path::PathBuf::from("/s"));
+        c.plugins.dir = Some(std::path::PathBuf::from("/p"));
+        c.plugins.mcp_timeout_secs = Some(30);
+        c.web.auth_token = Some("probe-token".into());
+        c.web.default_profile = Some("work".into());
+        c.cli.color = Some(false);
+        c.cli.markdown = Some(true);
+        c.update.remote = Some("https://mirror.internal/latest".into());
+        c.update.releases = Some("https://mirror.internal/releases".into());
+
+        let filled = toml::Value::try_from(&c).expect("a filled config serialises");
+        let schema = Config::default();
+        let mut checked = 0;
+        for (section, table) in filled.as_table().expect("a table").iter() {
+            let Some(table) = table.as_table() else {
+                continue;
+            };
+            for key in table.keys() {
+                let path = format!("{section}.{key}");
+                if NOT_SETTINGS.contains(&path.as_str()) {
+                    continue;
+                }
+                assert!(
+                    schema.setting(&path).is_some(),
+                    "`{path}` is a real field but not a setting: `config set {path} …` would refuse it"
+                );
+                checked += 1;
+            }
+        }
+        assert!(
+            checked > 60,
+            "the walk has to see the whole catalogue, not a corner: {checked}"
+        );
     }
 
     /// The hand-written list earns its place: every entry must be a real field, settable, and
