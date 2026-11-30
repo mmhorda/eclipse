@@ -614,8 +614,14 @@ impl OpenAiProvider {
         let request_id = request_id(resp.headers());
         let retry_after_secs = retry_after(resp.headers()).map(|d| d.as_secs());
         // The body must be read before the response is dropped; a body we cannot read is not
-        // worth a different failure than a body that is empty.
-        let text = resp.text().await.unwrap_or_default();
+        // worth a different failure than a body that is empty. The read is bounded by `idle`
+        // like every other one: an endpoint that answers `503` and then stalls the body — a
+        // proxy mid-shutdown, a broken `base_url` — used to wedge the run here for ever, with
+        // no retry, no error and no budget, because `send()`'s timeout ends at the headers.
+        let text = match tokio::time::timeout(self.idle, resp.text()).await {
+            Ok(Ok(text)) => text,
+            Ok(Err(_)) | Err(_) => String::new(),
+        };
         let mut failure = HttpFailure {
             status,
             body: text.chars().take(600).collect(),
@@ -1285,6 +1291,28 @@ mod tests {
         serve_once_typed(status, "application/json", body).await
     }
 
+    /// Answers with headers announcing a body, then never sends it: a proxy mid-shutdown, or a
+    /// server whose backend died after the status line. The connection stays open on purpose.
+    async fn serve_headers_then_stall(status: &str) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let response = format!(
+            "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: 4096\r\nconnection: close\r\n\r\n"
+        );
+        let h = tokio::spawn(async move {
+            let Ok((mut s, _)) = listener.accept().await else {
+                return;
+            };
+            let _ = read_request(&mut s).await;
+            let _ = s.write_all(response.as_bytes()).await;
+            let _ = s.flush().await;
+            // Hold the socket open with no body: the read has nothing to time out on unless the
+            // caller brought its own budget.
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        });
+        (base, h)
+    }
+
     async fn serve_once_typed(
         status: &str,
         content_type: &str,
@@ -1440,6 +1468,30 @@ mod tests {
         let text = err.to_string();
         assert!(!text.contains("sent nothing"), "read to the end: {text}");
         h.await.ok();
+    }
+
+    /// The failing half of the same door. An endpoint that answers `503` and then stalls the body
+    /// used to wedge the run here for ever: `send()`'s budget ends at the headers, and the error
+    /// body was read with no ceiling. It is now bounded by the same `idle` budget, and an
+    /// unreadable body is an empty one — the status is the finding either way.
+    #[tokio::test]
+    async fn a_failed_attempt_whose_body_stalls_is_bounded_by_the_idle_budget() {
+        let (base, h) = serve_headers_then_stall("503 Service Unavailable").await;
+        let mut c = cfg(&base);
+        c.timeout_secs = 1;
+        c.max_retries = 0;
+        let p = OpenAiProvider::new(&c).unwrap();
+        let err =
+            tokio::time::timeout(Duration::from_secs(15), p.chat(&[Message::user("hi")], &[]))
+                .await
+                .expect("the body read is bounded: without the fix this never returns")
+                .expect_err("503 is a failure");
+        let text = err.to_string();
+        assert!(
+            text.contains("503"),
+            "the status survives an unreadable body: {text}"
+        );
+        h.abort();
     }
 
     /// The other half of the rule: silence past the budget is a real drop, and the message has to
