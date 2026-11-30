@@ -6,6 +6,130 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.7.0] — 2026-11-30
+
+A day of repairs with three small additions, cut as a minor because one of them changes what an
+upgrade does to the machine. Fifty of the seventy-six commits since `0.6.0` are fixes to things
+that misbehaved in ways tests did not catch; the numbers below are the issue each closed.
+
+### Added
+
+- **`eclipse gateway start`** — `systemctl --user enable --now`, the exact inverse of `stop`. That
+  mattered because `stop` is `disable --now`, a one-way door: a bare `systemctl --user start`
+  afterwards brought the gateway back for the current boot and left the unit disabled, and nothing
+  said so. `stop` now prints the way back. (#187)
+- **`eclipse gateway restart`** — `systemctl --user restart`, enablement untouched. Deliberately not
+  composed out of `stop` and `start`, which would disable the unit on the way past. It refuses
+  without a unit, waits for the unit to report `active` instead of trusting the exit status, and
+  says `restarted` or `started` depending on which it did. (#184)
+- **`eclipse upgrade` restarts a running gateway.** The binaries on disk were replaced and the
+  process went on executing the old image, with one sentence telling the reader to remember to
+  restart it. Now the upgrade restarts it, or says why it did not (no unit installed; unit
+  installed but not running), and `--no-restart` leaves the moment to the caller. Both upgrade
+  channels go through the same code, so they cannot drift. (#184)
+- **The interface says goodbye.** An interactive exit clears what it drew and prints one line —
+  `eclipse 0.7.0 · session …a1b2c3d4 · 12 turns · 93.3K tokens · 3m20s` — because a shell prompt
+  under a half-drawn frame reads exactly like a crash. `[cli] clear_on_exit` is `screen` (the
+  default: the visible screen goes, the scrollback stays), `all`, or `off`. The plain REPL prints
+  the same line with no escapes. (#170)
+- **`AGENTS.md` is read as an alias for `AGENT.md`** — same walk, same labels, same precedence.
+
+### Changed
+
+- **The opening pane has no picture.** The braille mark, the block-letter wordmark, the two fallback
+  arrangements and the 48-column width floor they forced are gone; halving the mark (#169) only
+  moved the problem. The pane is a header and a table now — the same at 40 columns as at 140 — and
+  the name sits on its own line instead of floating above a column of values.
+- **`eclipse gateway status` says which state it is in.** It keeps systemctl's own word (`inactive`,
+  `failed`) and adds what it means: not installed, or installed with the unit disabled — the two
+  states that need different commands. It still exits 1 when the gateway is down. (#187)
+
+### Fixed
+
+**The dashboard and the gateway**
+
+- A wrong token is slower than a right one, and the login path answers `429` rather than handing out
+  attempts. (#198)
+- One cookie parser for the guard and the login check: two of them disagreed about a `; `. (#197)
+- The auth-token floor is 32 characters, the same number Hermes uses, and it is enforced where the
+  token is set rather than where it is compared. (#206)
+- `POST /v1/chat/completions` takes the chat concurrency slot instead of bypassing the cap. (#125)
+- `/v1` names the model that actually answered and refuses a request for a different one instead of
+  silently serving something else. (#195)
+- An API call is tagged, and the gateway sweeps its own sessions. (#136)
+- `gateway install` and `gateway run` carry the profile they were given. (#134)
+- The scheduled upgrade check has a deadline: a hung `git fetch` could hold a worker for ever. (#194)
+- The store, the cron state and the settings write run off the async workers.
+- A unit command systemd refused is a failure and exits non-zero: `install` that could not enable
+  the unit, `stop` that left the process running. (#180) The unit's `ExecStart` is quoted, and
+  `gateway status` fails when the gateway is down. (#179)
+
+**Upgrade**
+
+- A swap that stops half-way puts the replaced binaries back instead of leaving a mixed install.
+  (#181)
+- The printed rollback recipe actually rolls back: `install.json.old` is kept. Restoring only the
+  binaries left the marker naming the new version, so the next upgrade called it up to date. (#182)
+
+**Sessions, context and compaction**
+
+- A delete that fails halfway leaves the session alone. (#150)
+- The session directory and its WAL sidecars are owner-only. (#128)
+- A stored handoff is keyed by its range, not by its size. (#129)
+- Search answers newest first whichever backend runs (#148), and a search box has no wildcards in
+  it. (#147)
+- The store refuses a memory record its own reader cannot read back. (#130)
+- The previous round's verbatim user messages survive a merge, and the handoff budget counts
+  characters rather than bytes. (#131, #151)
+- `{"result": false}` is empty, not content. (#149)
+- The AGENT.md walk stops at the `$HOME` boundary instead of walking below it. (#152)
+
+**Runs, approvals and tools**
+
+- A resumed tool call belongs to the run — cancel included — replays the row the human approved
+  rather than the transcript, records itself when it is collected, and runs the loop hooks like a
+  live one. (#84, #124, #137, #138, #154)
+- The budget note counts model requests, not tool calls (#156), and a reply that cannot be parsed
+  out of budget reports the parse error instead of an empty answer. (#157)
+- A shell's `-c` argument is read as a command line of its own by the risk policy, so the command
+  inside it is what gets judged. (#132)
+- Manifest-referenced plugin files are capped, and a cut prompt is marked. (#153)
+- `--approvals-out` is refused when approvals are automatic; there is nothing to write. (#185)
+- The approval menu gives up on a terminal that stopped answering instead of waiting for a key that
+  cannot arrive. (#189)
+
+**Providers**
+
+- A request that already went out is not repeated by default; a retry is for a request that never
+  reached the server. (#178)
+- Reading a failed attempt's body is bounded by the idle budget, not by the read timeout. (#127)
+
+**Config**
+
+- `config set --profile` writes the overlay that actually wins. (#183)
+- Every `Option` field is a setting, with a test that walks them all. (#177)
+- `redact()` scrubs URL userinfo and secret query parameters, and `Dotenv` has a redacting `Debug`
+  rather than a derived one. (#165, #175)
+- `config init` writes the `.env` where the loader reads it. (#163)
+- An empty `.env` value is absent, not an override, and a missing `.env` no longer fails every
+  command. (#126, #162)
+
+**Smaller things**
+
+- A cron job runs in the workspace `--workdir` names (#135), and a failed delivery write no longer
+  aborts the whole tick. (#188)
+- `install.sh` refuses a `--prefix` that trims down to the filesystem root (#192), and does not
+  re-point a symlink it did not make. (#191)
+- `once_per_process` remembers no sessions, only that it spoke. (#159)
+- The committed watermark is reset with the transcript it counts. (#133)
+
+### Known gaps
+
+Unchanged from `0.6.0`, and worth repeating because nothing above touches them: no MCP, no
+sandboxing for `shell` beyond the policy, no TLS or multi-user auth on the dashboard, Linux x86_64
+binaries only, and durable runs still not there — a run that dies takes its pending approvals with
+it.
+
 ## [0.6.0] — 2026-11-30
 
 ### The whole thing stays up

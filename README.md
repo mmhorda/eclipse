@@ -80,9 +80,9 @@ or keys. The one request it makes that is not a model call or yours is a daily u
   JS build step.
 
 ```
-ECLIPSE 0.6.0
+ECLIPSE 0.7.0
 
-version    0.6.0
+version    0.7.0
 model      <the model in use>
 endpoint   <the endpoint it will talk to>
 workspace  <the directory it may touch>
@@ -100,7 +100,7 @@ skills <how many> available
 
 ## Where it stands
 
-**2026-11-30 · `v0.6.0` + M25 · tests green, `./verify.sh` green.** The gateway is the one
+**2026-11-30 · `v0.7.0` + M25 · tests green, `./verify.sh` green.** The gateway is the one
 addition, and it is its own binary: one pid, one user unit, the dashboard and the
 OpenAI-compatible `/v1/chat/completions` endpoint in the same process, the scheduled upgrade
 check, and one-line health. What is left is the
@@ -205,7 +205,7 @@ disagree, the code wins; please fix the README.
 `cargo publish` needs a registry, credentials and a decision on crate names, so it has not been run.
 Release **binaries** do exist: `.github/workflows/release.yml` builds `eclipse-v<version>-x86_64-
 unknown-linux-gnu.tar.gz` plus `SHA256SUMS` on a tag, and every tag from `v0.1.0` (2026-11-28)
-through `v0.6.0` carries both. What follows is the *crate packaging* that has been checked to work locally, and the
+through `v0.7.0` carries both. What follows is the *crate packaging* that has been checked to work locally, and the
 reason the binary crates cannot be verified until `eclipse-core` is in a registry:
 
 - The manifests carry no `repository`/`homepage`/`documentation` URL (an invented one
@@ -348,7 +348,7 @@ Done (see the documentation above):
 - [x] Release packaging: fabricated repository URL removed, `eclipse-core` version requirement
       added, packaging verified locally where it can be (`eclipse-core` verifies green; the binary
       crates package via `--no-verify` but cannot be verified offline — see
-      [Release packaging](#release-packaging)). `v0.6.0` is the current tag, public, with an
+      [Release packaging](#release-packaging)). `v0.7.0` is the current tag, public, with an
       `x86_64-unknown-linux-gnu` tarball plus `SHA256SUMS`; no crate is published to a registry.
 
 Honest list of what is **not** implemented:
@@ -363,7 +363,7 @@ Honest list of what is **not** implemented:
 - [ ] Published crates: `cargo publish` has not been run and needs a registry, credentials and a
       decision on crate names, so nothing is on crates.io. Release **binaries** are a different
       story and are done: `.github/workflows/release.yml` builds a tarball and `SHA256SUMS` on a
-      tag, and the tags from `v0.1.0` through `v0.6.0` are public with both attached.
+      tag, and the tags from `v0.1.0` through `v0.7.0` are public with both attached.
 - [ ] Real sandboxing for `shell`: `[tools] shell_isolate` ships with its own namespaces —
       `process` (default) isolates the process view, `fs` adds a read-only root, a hidden-path list
       and an optional network switch, both under bubblewrap. Still not a complete sandbox: no
