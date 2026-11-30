@@ -1012,22 +1012,30 @@ fn paint(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Resu
     let room = (terminal.size()?.height as usize)
         .saturating_sub(LIVE_HEIGHT as usize)
         .saturating_sub(1);
-    let stable = view::stable_line_count(app, width, room);
-    if stable > app.committed {
+    // The watermark is a block count: `^T` and a resize both change how tall the printed part is,
+    // and a line count would then point into a transcript rearranged around it — printing again
+    // what is already in the scrollback, and later skipping lines nobody saw.
+    let finished = view::finished_blocks(app);
+    if finished > app.printed {
         let lines = view::transcript_lines(app, width, room);
+        let from = view::line_offset_of(app, app.printed, width, room);
+        let to = view::line_offset_of(app, finished, width, room);
         let chunk: Vec<_> = lines
             .into_iter()
-            .skip(app.committed)
-            .take(stable - app.committed)
+            .skip(from)
+            .take(to.saturating_sub(from))
             .collect();
-        let height = chunk.len() as u16;
-        terminal.insert_before(height, move |buf| {
-            ratatui::widgets::Paragraph::new(ratatui::text::Text::from(chunk))
-                .render(buf.area, buf);
-        })?;
-        app.committed = stable;
+        // Frozen at the fold state it is printed with, so the next frame cannot change its height.
+        app.freeze_printed(finished);
+        if !chunk.is_empty() {
+            let height = chunk.len() as u16;
+            terminal.insert_before(height, move |buf| {
+                ratatui::widgets::Paragraph::new(ratatui::text::Text::from(chunk))
+                    .render(buf.area, buf);
+            })?;
+        }
     }
-    terminal.draw(|f| view::draw(f, app, app.committed, room))?;
+    terminal.draw(|f| view::draw(f, app, app.printed, room))?;
     Ok(())
 }
 
@@ -1441,9 +1449,9 @@ mod tests {
         let mut a = app();
         a.session = Some("s1".into());
         a.blocks.push(Block::User("hi".into()));
-        a.committed = 40; // a long previous session, already in the scrollback
-                          // The command only asks; the loop owns the switch, because clearing the screen is a
-                          // decision the loop makes once rather than something a key handler does behind its back.
+        a.printed = 40; // a long previous session, already in the scrollback
+                        // The command only asks; the loop owns the switch, because clearing the screen is a
+                        // decision the loop makes once rather than something a key handler does behind its back.
         assert_eq!(command(&mut a, "/new"), Command::New);
         a.start_new_session(Some(welcome()));
         assert!(a.session.is_none(), "the id goes");
@@ -1455,7 +1463,7 @@ mod tests {
         );
         assert!(matches!(a.blocks[0], Block::Welcome(_)));
         assert_eq!(
-            a.committed, 0,
+            a.printed, 0,
             "the watermark belongs to the session it counted"
         );
     }
@@ -1466,16 +1474,17 @@ mod tests {
     fn a_cleared_transcript_prints_the_next_one_from_its_first_line() {
         let mut a = app();
         a.blocks.push(Block::User("old".into()));
-        a.committed = 7; // what the printer had already handed to the scrollback
+        a.printed = 7; // what the printer had already handed to the scrollback
 
         assert_eq!(command(&mut a, "/clear"), Command::Keep);
-        assert_eq!(a.committed, 0, "a cleared screen has nothing committed");
+        assert_eq!(a.printed, 0, "a cleared screen has nothing printed");
         assert!(a.blocks.is_empty());
 
         a.blocks.push(Block::User("new".into()));
+        let skip = view::line_offset_of(&a, a.printed, 80, 24);
         let printed = view::transcript_lines(&a, 80, 24)
             .into_iter()
-            .skip(a.committed)
+            .skip(skip)
             .count();
         assert!(
             printed > 0,
@@ -1488,7 +1497,7 @@ mod tests {
     fn ctrl_l_clears_the_screen_and_the_watermark_with_it() {
         let mut a = app();
         a.blocks.push(Block::User("old".into()));
-        a.committed = 7;
+        a.printed = 7;
         assert_eq!(
             act(
                 &mut a,
@@ -1497,7 +1506,116 @@ mod tests {
             Action::None
         );
         assert!(a.blocks.is_empty());
-        assert_eq!(a.committed, 0);
+        assert_eq!(a.printed, 0);
+    }
+
+    /// The watermark is a block boundary, so `^T` after a finished run prints nothing.
+    ///
+    /// This is the bug it replaces: unfolding a block that sits *above* the watermark made the
+    /// printed part taller, `paint` printed from a line number the rearranged transcript no
+    /// longer meant, and the answer appeared twice. Folding it back then made the count *shorter*
+    /// than the watermark, and every later frame silently dropped lines.
+    #[test]
+    fn unfolding_a_printed_block_prints_nothing_and_loses_nothing() {
+        let mut a = app();
+        a.blocks.push(Block::User("ask me something".into()));
+        a.blocks.push(Block::Reasoning {
+            text: (1..=30).map(|i| format!("thought {i}\n")).collect(),
+            done: true,
+        });
+        a.blocks.push(Block::Reply {
+            text: "the answer".into(),
+            done: true,
+        });
+
+        // The printer hands everything finished to the scrollback and freezes its fold state.
+        let printed = view::stable_line_count(&a, 80, 24);
+        a.freeze_printed(view::finished_blocks(&a));
+        assert_eq!(a.printed, 3, "every block is printed");
+
+        for _ in 0..2 {
+            a.toggle_thinking();
+            assert_eq!(
+                view::stable_line_count(&a, 80, 24),
+                printed,
+                "a printed block keeps the height it was printed at, whatever ^T does now"
+            );
+            assert_eq!(
+                view::line_offset_of(&a, a.printed, 80, 24),
+                printed,
+                "so the next frame would print nothing"
+            );
+        }
+    }
+
+    /// What `^T` does govern: the tail, which has not been printed yet.
+    #[test]
+    fn a_toggle_still_opens_the_block_that_has_not_been_printed() {
+        let mut a = app();
+        a.blocks.push(Block::User("ask".into()));
+        a.blocks.push(Block::Reasoning {
+            text: (1..=30).map(|i| format!("old {i}\n")).collect(),
+            done: true,
+        });
+        a.freeze_printed(view::finished_blocks(&a));
+        let printed = view::stable_line_count(&a, 80, 24);
+
+        a.blocks.push(Block::Reasoning {
+            text: (1..=30).map(|i| format!("new {i}\n")).collect(),
+            done: false,
+        });
+        let folded = view::transcript_lines(&a, 80, 24).len();
+        a.toggle_thinking();
+        let open = view::transcript_lines(&a, 80, 24).len();
+
+        assert!(
+            open > folded,
+            "the unprinted block grew: {folded} -> {open}"
+        );
+        assert_eq!(
+            view::line_offset_of(&a, a.printed, 80, 24),
+            printed,
+            "and the printed part did not"
+        );
+        assert_eq!(a.printed, 2, "the new block is not printed yet");
+    }
+
+    /// A narrower window rewraps everything, including what is behind the watermark. The boundary
+    /// is still the same block, so the pane starts where it started — not N lines into a list that
+    /// happens to have moved.
+    #[test]
+    fn a_reflow_moves_the_printed_part_without_reprinting_it() {
+        let mut a = app();
+        a.blocks.push(Block::User(
+            "a question long enough to wrap somewhere".into(),
+        ));
+        a.blocks.push(Block::Reply {
+            text: "the answer, also long enough that a narrow window wraps it".into(),
+            done: true,
+        });
+        a.freeze_printed(view::finished_blocks(&a));
+
+        let text_of = |lines: Vec<ratatui::text::Line<'static>>| -> String {
+            lines
+                .iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        for width in [100usize, 40, 72] {
+            let all = view::transcript_lines(&a, width, 24);
+            let skip = view::line_offset_of(&a, a.printed, width, 24);
+            let tail = text_of(all.into_iter().skip(skip).collect());
+            assert!(
+                !tail.contains("a question long enough"),
+                "at {width}: the pane must not start before the watermark: {tail}"
+            );
+        }
     }
 
     /// `/resume` replaces the transcript too: the loaded conversation has to start on screen, not
@@ -1505,13 +1623,13 @@ mod tests {
     #[test]
     fn a_resumed_session_is_shown_from_its_first_line() {
         let mut a = app();
-        a.committed = 120;
+        a.printed = 120;
         a.apply_session(
             "s1".into(),
             vec![Block::User("one".into()), Block::User("two".into())],
             false,
         );
-        assert_eq!(a.committed, 0);
+        assert_eq!(a.printed, 0);
         assert_eq!(a.blocks.len(), 2);
     }
 

@@ -151,12 +151,18 @@ pub fn transcript_lines(app: &App, width: usize, height: usize) -> Vec<Line<'sta
     build_lines_of(&app.blocks, app, width, height)
 }
 
-/// How many of those lines are finished, and so may be printed.
+/// How many blocks are finished, and so may be printed.
 ///
 /// The last block stays back while it is still being written: a line that is still growing
 /// would be printed once and then disagree with the next frame. Everything before it is final.
-pub fn stable_line_count(app: &App, width: usize, height: usize) -> usize {
-    let finished = match app.blocks.last() {
+///
+/// This is a block count, not a line count, and that is the point: a terminal's scrollback is
+/// append-only, but the *height* of what is already in it is not stable across a `^T` or a
+/// resize. A watermark in lines would then point into a transcript that has been rearranged
+/// around it — printing again what was already printed, and later skipping lines nobody saw.
+/// A block boundary survives both, because the blocks themselves are never reordered.
+pub fn finished_blocks(app: &App) -> usize {
+    match app.blocks.last() {
         Some(Block::Reply { done: false, .. })
         | Some(Block::Reasoning { done: false, .. })
         | Some(Block::Tool {
@@ -164,8 +170,24 @@ pub fn stable_line_count(app: &App, width: usize, height: usize) -> usize {
             ..
         }) => app.blocks.len().saturating_sub(1),
         _ => app.blocks.len(),
-    };
-    build_lines_of(&app.blocks[..finished], app, width, height).len()
+    }
+}
+
+/// How many lines the first `blocks` blocks take at this width — where a block boundary falls
+/// in the current rendering. Used both as the print boundary and as the window's first line, so
+/// the two cannot disagree about where history ends.
+pub fn line_offset_of(app: &App, blocks: usize, width: usize, height: usize) -> usize {
+    let upto = blocks.min(app.blocks.len());
+    build_lines_of(&app.blocks[..upto], app, width, height).len()
+}
+
+/// How many of the transcript's lines are finished, and so may be printed.
+///
+/// The printer asks [`line_offset_of`] for its two boundaries and never for this; the tests ask
+/// for this, because "how tall is the printed part" is the invariant they are about.
+#[cfg(test)]
+pub fn stable_line_count(app: &App, width: usize, height: usize) -> usize {
+    line_offset_of(app, finished_blocks(app), width, height)
 }
 
 /// A rule across the transcript. A turn is easier to find with the eye when it is framed than when
@@ -185,7 +207,7 @@ fn build_lines_of(blocks: &[Block], app: &App, width: usize, height: usize) -> V
     // True when the block just drawn already ended on a rule: two rules in a row is a seam that
     // reads as a mistake, and it is the one thing that gives a framed transcript away as assembled.
     let mut on_rule = false;
-    for block in blocks {
+    for (out_block_index, block) in blocks.iter().enumerate() {
         match block {
             Block::Welcome(welcome) => {
                 out.extend(welcome_fitted(
@@ -253,10 +275,14 @@ fn build_lines_of(blocks: &[Block], app: &App, width: usize, height: usize) -> V
             }
             Block::Reasoning { text, done } => {
                 let wrapped = wrap(text, width.saturating_sub(4));
+                // The fold state this block renders at: its own, once it has been printed, so a
+                // line already in the scrollback cannot change height under it. `^T` still opens
+                // the tail — everything not yet printed — which is the only part it can.
+                let open = app.fold_for(out_block_index);
                 // Folded, the block is a status line, not a wall of dim text: five lines and a
                 // count that grows while the model is still going, which is what tells a person
                 // the run is alive. `^T` opens it for good.
-                let shown: &[String] = if app.show_thinking {
+                let shown: &[String] = if open {
                     &wrapped
                 } else {
                     &wrapped[..wrapped.len().min(REASONING_PREVIEW)]
@@ -280,7 +306,7 @@ fn build_lines_of(blocks: &[Block], app: &App, width: usize, height: usize) -> V
                         }
                         tail.push_str("thinking");
                     }
-                    if !app.show_thinking && (hidden > 0 || !*done) {
+                    if !open && (hidden > 0 || !*done) {
                         if !tail.is_empty() {
                             tail.push_str(" · ");
                         }
@@ -618,14 +644,16 @@ fn colour_for(label: &str) -> Color {
     }
 }
 
-fn transcript(f: &mut Frame, app: &App, area: Rect, committed: usize, room: usize) {
+fn transcript(f: &mut Frame, app: &App, area: Rect, printed: usize, room: usize) {
     // The same budget the printer used: a block built against a different one comes out a different
-    // shape, and then `committed` counts lines the window never saw. Only the window is short, and
-    // the window takes a tail of the same list.
+    // shape. `printed` is a block count, so it is turned into this frame's line offset — the window
+    // and the printer agree on which block history ends at even when the height of what is behind
+    // it changed under a `^T` or a resize.
     let lines = build_lines_of(&app.blocks, app, area.width as usize, room);
-    // Whatever is before `committed` is already in the terminal's scrollback. What is left is the
-    // turn in flight, and only its tail can be on screen at once.
-    let rest: Vec<Line> = lines.into_iter().skip(committed).collect();
+    let skip = line_offset_of(app, printed, area.width as usize, room);
+    // Whatever is before `skip` is already in the terminal's scrollback. What is left is the turn
+    // in flight, and only its tail can be on screen at once.
+    let rest: Vec<Line> = lines.into_iter().skip(skip).collect();
     let (height, total) = (area.height as usize, rest.len());
     let visible = if total > height {
         rest.into_iter().skip(total - height).collect()

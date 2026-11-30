@@ -2847,7 +2847,15 @@ sessions" anchors on it. Turn it on by naming it in `[hooks] order` if you like 
 A reasoning model can think for minutes. The interface shows that work as a **folded** block — five
 lines, then `+36 line(s) · thinking · ^T shows it all` — with the count growing as text arrives, so
 a long turn reads as "still working" rather than as a wall of dim prose that has buried the answer.
-`^T` opens every reasoning block at once; press it again to fold them back.
+`^T` opens the reasoning that has not been printed yet; press it again to fold it back.
+
+**What is already in the scrollback keeps the shape it was printed with**, and that is deliberate
+rather than a missing feature: a terminal can only append, so a block handed over above the screen
+cannot be rewritten. `^T` used to try — it folded and unfolded history and the reply below it was
+printed a second time, and folding it back made the painter skip lines nobody had seen. The rule
+now is that a printed block is final: `^T` governs the tail, the terminal owns the rest, and
+scrolling up (rather than pressing `^T`) is how you re-read a long reasoning block from earlier in
+the session.
 
 A reply is allowed to take as long as it takes. `provider.timeout_secs` is **how long a silent
 connection is tolerated**, not how long a reply may run: a model producing 12 000 tokens of
