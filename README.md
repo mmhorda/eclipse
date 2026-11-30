@@ -85,9 +85,10 @@ or keys. The one request it makes that is not a model call or yours is a daily u
 
 ## Where it stands
 
-**2026-11-30 · `v0.5.5` + M25 · tests green, `./verify.sh` green.** The gateway is the one
-addition: one pid, one user unit, the dashboard and the OpenAI-compatible `/v1/chat/completions`
-endpoint in the same process, the scheduled upgrade check, and one-line health. What is left is the
+**2026-11-30 · `v0.6.0` + M25 · tests green, `./verify.sh` green.** The gateway is the one
+addition, and it is its own binary: one pid, one user unit, the dashboard and the
+OpenAI-compatible `/v1/chat/completions` endpoint in the same process, the scheduled upgrade
+check, and one-line health. What is left is the
 `Later` list — requests that need a design pass before they are work, not a queue of features. The line to read if you are tracking progress is this one — it is updated with
 the code, and `docs/TODO.md` is the long form with each milestone's acceptance criteria and its own
 "what it did not deliver" section.
