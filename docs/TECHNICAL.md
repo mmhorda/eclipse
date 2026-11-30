@@ -2254,7 +2254,10 @@ Then four checks, in this order, each of which leaves the install untouched when
    reporting a clean rollback that did not happen.
 
 The record is rewritten last, atomically, with `version` set and `workspace`/`commit` null: an
-upgrade that died before this line is still reported as the version it replaced. The scratch tree
+upgrade that died before this line is still reported as the version it replaced. The record it
+replaces is copied to `install.json.old` before the swap, beside the binaries' `.old` copies, because
+a rollback that restores the files but not the record leaves an install whose marker names the version
+it no longer runs — and `upgrade` then answers "already up to date" for that version for ever. The scratch tree
 is removed on both paths (the failed download is deliberately left for inspection). `--check`
 asks the question and stops; `--dry-run` asks it (it must, to know the tag) and then prints the
 plan without fetching an asset.
