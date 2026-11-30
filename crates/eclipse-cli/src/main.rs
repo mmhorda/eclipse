@@ -2269,7 +2269,7 @@ async fn real_main() -> Result<()> {
                         Err(e) => eprintln!("could not seed the context files ({e}); the layout is otherwise untouched"),
                     }
                 }
-                let report = config::write_starter_config(&path, *force)?;
+                let report = config::write_starter_config(&path, *force, &process_env)?;
                 println!("{} {}", style.green("wrote"), report.config.display());
                 if report.dotenv_written {
                     println!(
