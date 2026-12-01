@@ -30,6 +30,15 @@
     text-transform:uppercase; color:var(--bad); border:1px solid var(--bad);
     border-radius:3px; padding:0 5px; }
   #statsrow #yolo[hidden] { display:none; }
+  /* The way back down (#339). Floated over the transcript's bottom corner like the model menu, in
+     the accent while it is only activity and in the alert colour once an approval is waiting. */
+  #jump { position:absolute; right:20px; bottom:calc(100% + 8px); z-index:19;
+    background:var(--panel); color:var(--accent); border:1px solid var(--line); border-radius:999px;
+    padding:5px 12px; font:600 12px/1.3 ui-monospace, monospace; cursor:pointer;
+    box-shadow:0 6px 18px rgba(0,0,0,.45); }
+  #jump:hover { color:var(--fg); border-color:var(--accent); }
+  #jump.card { color:var(--bad); border-color:var(--bad); }
+  #jump[hidden] { display:none; }
   #model { flex:none; background:transparent; color:var(--dim); border:1px solid var(--line);
     border-radius:999px; padding:1px 10px; font:11px/1.5 ui-monospace, monospace; cursor:pointer;
     max-width:40ch; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -509,6 +518,10 @@
          the effort, in the alert colour, and it is on screen before the first card it does not
          show. The server owns it: a reload shows what is really in force. -->
     <span id="yolo" {{YOLO_ATTR}} title="{{YOLO_DETAIL}}">yolo</span>
+    <!-- `#339`: the pane follows the run only while the reader is following it. This is the way
+         back down when they are not, and it says how much is waiting there. It sits in this row
+         (already `position:relative`) for the same reason the model menu does. -->
+    <button id="jump" type="button" hidden title="the newest line — this pane stops following when you scroll up"></button>
     <span id="effort" class="{{EFFORT_CLASS}}" title="{{EFFORT_DETAIL}}">effort {{EFFORT}}</span>
     <!-- The model is the most-changed setting in the app, so it sits in the row that already
          answers "what is this doing", not under the wordmark styled as a footnote (#238). -->
@@ -620,12 +633,73 @@
     live = null;
   }
 
+  // Who owns the scroll (#339). The pane followed the run unconditionally — nine call sites each
+  // ended with `log.scrollTop = log.scrollHeight` — so reading anything older than the newest token
+  // was impossible: every delta snapped the reader back. The intent was right (a page that never
+  // scrolls leaves the newest word off-screen); what was missing is the reader's own intent.
+  //
+  // `pinned` is that intent, and it is only ever written by the pane's scroll event and by us. A
+  // scroll the reader makes sets it; the scroll our own `pin()` makes sets it too, which is why the
+  // two cannot drift. Nothing else in the page may assign `log.scrollTop` — see
+  // `only_the_pane_decides_where_the_pane_is` in `app.rs`, which fails if a tenth call site appears.
+  const JUMP_SLACK = 24;   // px from the bottom that still counts as following along
+  const jump = document.getElementById('jump');
+  // The cards on screen, by id (#339 reads its size to say how many are waiting there).
+  const pendingApprovals = new Map();
+  const outcomes = { approved: 'Approved', denied: 'Denied', timeout: 'No answer: declined', cancelled: 'Cancelled' };
+  let pinned = true;       // the reader is at the bottom, and wants to be carried along
+  let unseen = 0;          // events that landed while they were not
+
+  function atBottom() {
+    // A pane shorter than its content is at the bottom by definition, or a new session's first line
+    // would read as "the reader has scrolled away" and nothing would ever follow.
+    return log.scrollHeight - log.scrollTop - log.clientHeight <= JUMP_SLACK;
+  }
+
+  function pin() {
+    log.scrollTop = log.scrollHeight;
+    unseen = 0;
+  }
+
+  // What the button says, from state rather than from a counter that could drift: the approval
+  // count is the map the page already keeps, so it cannot disagree with the cards on screen.
+  function paintJump() {
+    const away = !atBottom();
+    jump.hidden = !away;
+    if (!away) return;
+    const cards = pendingApprovals.size;
+    jump.classList.toggle('card', cards > 0);
+    jump.textContent = cards > 0
+      ? '↓ ' + cards + (cards === 1 ? ' approval' : ' approvals')
+      : unseen > 0 ? '↓ ' + unseen + ' newer' : '↓ bottom';
+  }
+
+  // Called once after anything that made the transcript taller. One rule, one place.
+  function follow() {
+    if (pinned) pin();
+    else unseen += 1;
+    paintJump();
+  }
+
+  log.addEventListener('scroll', () => {
+    pinned = atBottom();
+    if (pinned) unseen = 0;
+    paintJump();
+  }, { passive: true });
+
+  jump.addEventListener('click', () => {
+    pinned = true;
+    pin();
+    paintJump();
+    input.focus();
+  });
+
   function add(kind, text) {
     const el = document.createElement('div');
     el.className = 'msg ' + kind;
     el.textContent = text;
     log.appendChild(el);
-    log.scrollTop = log.scrollHeight;
+    follow();
     return el;
   }
 
@@ -649,7 +723,7 @@
     d.appendChild(sum);
     d.appendChild(body);
     log.appendChild(d);
-    log.scrollTop = log.scrollHeight;
+    follow();
     return d;
   }
 
@@ -671,6 +745,10 @@
   function clearLog() {
     log.textContent = '';
     noteThinking();
+    // An empty pane is one the reader is at the bottom of, whatever they were reading before.
+    pinned = true;
+    pin();
+    paintJump();
   }
 
   function thinkingHeader(body) {
@@ -691,7 +769,7 @@
     log.appendChild(el);
     thinkingHeader(body);
     noteThinking();
-    log.scrollTop = log.scrollHeight;
+    follow();
     return body;
   }
 
@@ -718,7 +796,7 @@
     el.append(line, body);
     callState(el, state || 'running');
     log.appendChild(el);
-    log.scrollTop = log.scrollHeight;
+    follow();
     return el;
   }
 
@@ -1066,6 +1144,12 @@
         else add(m.role, m.content);
       }
     }
+    // A stored session opens at its end. The replay appends through the same `add`/`addCall`, so it
+    // followed along by itself while the pane fit; this is the one place that promises it either
+    // way, because opening a session and landing halfway up it would look like a lost place.
+    pinned = true;
+    pin();
+    paintJump();
     markActive();
   }
 
@@ -1978,11 +2062,13 @@
   });
   setFind.addEventListener('input', paintSettings);
 
-  const pendingApprovals = new Map();
-  const outcomes = { approved: 'Approved', denied: 'Denied', timeout: 'No answer: declined', cancelled: 'Cancelled' };
 
   function showApproval(d) {
-    const el = add('approval', '');
+    // Built before it is appended so the card lands in one mutation and counts as one event. A card
+    // that stole the scroll would be this same bug with a better excuse: it marks the button
+    // instead, and a reader who can see the button is as reachable as one who was dragged.
+    const el = document.createElement('div');
+    el.className = 'msg approval';
     const text = document.createElement('div');
     text.textContent = 'Allow ' + d.tool + '? ' + d.summary;
     const note = document.createElement('div');
@@ -2006,8 +2092,9 @@
     }
     el.append(text, note, actions);
     pendingApprovals.set(d.id, { note, actions });
+    log.appendChild(el);
     status.textContent = 'waiting for your approval…';
-    log.scrollTop = log.scrollHeight;
+    follow();
   }
 
   function resolveApproval(d) {
@@ -2046,13 +2133,13 @@
         } else {
           thinking = addThinking(data.text);
         }
-        log.scrollTop = log.scrollHeight;
+        follow();
         break;
       case 'delta':
         thinking = null; composing = null;
         if (!live) live = add('assistant', '');
         live.textContent += data.text;
-        log.scrollTop = log.scrollHeight;
+        follow();
         break;
       case 'tool_call_delta':
         // Arguments arriving for a call that is still being composed. What arrives is JSON for a
@@ -2063,7 +2150,9 @@
           composing = add('tool', '→ working out a tool call…');
           composing.classList.add('composing');
         }
-        log.scrollTop = log.scrollHeight;
+        // Every arriving chunk, `follow()` included, is the difference between "the pane follows the
+        // run" and "the pane follows the run until you touch it" (#339).
+        follow();
         break;
       case 'tool_call': {
         const row = addCall(data.name, data.arguments, data.summary, 'running');
@@ -2099,7 +2188,7 @@
         if (!row) { add(data.is_error ? 'error' : 'tool', data.output); break; }
         callState(row, data.state);
         attachOutput(row, data.output);
-        log.scrollTop = log.scrollHeight;
+        follow();
         break;
       }
       case 'message':
