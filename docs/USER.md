@@ -3532,7 +3532,8 @@ the top of this file).
   so a verb cannot mean one thing here and another there. A command is a row in the transcript, not
   a turn: no request goes to the model, no tokens are spent, and nothing is written to the session.
   A verb the terminal has and this page does not — `/resume`, `/bg`, `/yolo` — says so in the table's
-  own words instead of becoming a question about resumes. A `/` word the table does not know is
+  own words instead of becoming a question about resumes. `!command` is the one terminal *keystroke*
+  this page refuses outright, and the refusal is deliberate: read the reasons in [the bang section](#command-a-shell-command-that-is-not-a-turn). A `/` word the table does not know is
   refused with `unknown command; try /help`, exactly as the REPL refuses it, so the two surfaces
   agree about the keystroke. What you type is echoed when the answer arrives, which is why a refused
   command no longer looks like something the model was asked.
