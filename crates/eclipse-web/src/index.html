@@ -137,6 +137,13 @@
      text one click (or one Enter, on the focused summary) away. <details> gives the keyboard for
      free, which a click-only handler would not. */
   details.msg { padding:0; }
+  /* The folded user turn: the same block as a short one (fill, blue left rule) with a summary row
+     that says how big it is, and the text inside the fold rather than in the page. */
+  details.msg.user.big { background:var(--panel); border-left:3px solid var(--user); border-radius:0 8px 8px 0; }
+  details.msg.user.big > summary { color:var(--dim); font:12px/1.5 ui-monospace, monospace; padding:8px 14px; }
+  details.msg.user.big > summary:hover { color:var(--fg); }
+  details.msg.user.big .pasted { padding:0 14px 10px; white-space:pre-wrap; overflow-wrap:anywhere;
+    max-height:60vh; overflow-y:auto; }
   details.msg > summary { cursor:pointer; padding:6px 12px; list-style:none; }
   details.msg > summary::-webkit-details-marker { display:none; }
   details.msg > summary::marker { content:''; }
@@ -162,7 +169,16 @@
     color:var(--dim); font:11px/1.4 ui-monospace, monospace; padding:1px 9px; cursor:pointer; }
   #thinkall:hover { color:var(--fg); border-color:var(--dim); }
   .msg.composing { opacity:.7; }
-  #form { display:flex; gap:8px; padding:14px 20px; border-top:1px solid var(--line); width:100%; }
+  #form { display:flex; flex-direction:column; gap:8px; padding:14px 20px; border-top:1px solid var(--line); width:100%; }
+  #composer { display:flex; gap:8px; align-items:flex-start; }
+  #pastes { display:flex; flex-wrap:wrap; gap:6px; }
+  #pastes[hidden] { display:none; }
+  /* A chip is a thing you can remove, so it is a button, not a label with a × painted on it. */
+  .paste { display:inline-flex; align-items:center; gap:6px; background:var(--panel); color:var(--dim);
+    border:1px solid var(--line); border-radius:999px; padding:2px 10px;
+    font:11px/1.6 ui-monospace, monospace; cursor:pointer; }
+  .paste:hover { color:var(--fg); border-color:var(--bad); }
+  .paste .x { color:var(--faint); }
   textarea { flex:1; resize:none; background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:10px; font:inherit; }
   /* One control, two states (#236). Two buttons for one job put a dead button on screen next to a
      live one; and neither had a height, so both stretched to the textarea and read as a slab.
@@ -318,9 +334,14 @@
     </div>
   </div>
   <div id="status">{{STATUS}}</div>
-  <form id="form">
-    <textarea id="input" rows="2" placeholder="Message (Enter to send, Shift+Enter for newline)" autofocus></textarea>
-    <button class="go" id="go" type="button" data-state="idle" aria-label="Send">Send</button>
+  <form id="form" data-paste-limit="{{PASTE_LIMIT}}">
+    <!-- A textarea cannot carry an inline chip, so a big paste stands aside in a row of its own:
+         one removable element per paste, saying what it is and how much of it there is (#220). -->
+    <div id="pastes" hidden></div>
+    <div id="composer">
+      <textarea id="input" rows="2" placeholder="Message (Enter to send, Shift+Enter for newline)" autofocus></textarea>
+      <button class="go" id="go" type="button" data-state="idle" aria-label="Send">Send</button>
+    </div>
   </form>
 </main>
 <script>
@@ -383,6 +404,30 @@
     log.appendChild(el);
     log.scrollTop = log.scrollHeight;
     return el;
+  }
+
+  // A pasted wall of text is a wall in the transcript too (#220). The bubble stays a `details` when
+  // the message would otherwise take the page — same rule as the composer's chip, same threshold,
+  // because "big" must not mean two things on one screen. It is folded, not truncated: the text is
+  // there, one click away, and the summary says how much of it.
+  const PASTE_FOLD_LINES = 6;
+
+  function userMessage(text) {
+    const lines = text.replace(/\n+$/, '').split('\n').length;
+    const chars = Array.from(text).length;
+    if (lines <= PASTE_FOLD_LINES && chars <= PASTE_LIMIT) return add('user', text);
+    const d = document.createElement('details');
+    d.className = 'msg user big';
+    const sum = document.createElement('summary');
+    sum.textContent = lines + ' lines · ' + chars + ' chars — click to read';
+    const body = document.createElement('div');
+    body.className = 'pasted';
+    body.textContent = text;
+    d.appendChild(sum);
+    d.appendChild(body);
+    log.appendChild(d);
+    log.scrollTop = log.scrollHeight;
+    return d;
   }
 
   // Reasoning is folded wherever it arrives — while it streams and again when a stored session is
@@ -761,7 +806,10 @@
         attachOutput(byCall.get(m.tool_call_id), m.content);
         continue;
       }
-      if (m.content) add(m.role, m.content);
+      if (m.content) {
+        if (m.role === 'user') userMessage(m.content);
+        else add(m.role, m.content);
+      }
     }
     markActive();
   }
@@ -1290,15 +1338,85 @@
     }
   }
 
+  // A big paste stands aside (#220). The rule is the terminal's — one line and at most
+  // PASTE_INLINE_LIMIT characters stays inline — and the number is rendered into the form from the
+  // same Rust constant, so the two surfaces cannot disagree about what counts as big. The text is
+  // held in memory: parity with the CLI, and nothing to clean up afterwards.
+  const PASTE_LIMIT = Number(document.getElementById('form').dataset.pasteLimit || 160);
+  const pastes = [];          // [{ chip, text }], numbered from 1 like the CLI's
+  const pasteBar = document.getElementById('pastes');
+
+  function pasteLines(text) {
+    const trimmed = text.replace(/\n+$/, '');
+    return Math.max(1, trimmed.split('\n').length);
+  }
+
+  function fitsInline(text) {
+    return pasteLines(text) === 1 && Array.from(text).length <= PASTE_LIMIT;
+  }
+
+  function chipFor(text) {
+    return '[Pasted #' + (pastes.length + 1) + ': ' + pasteLines(text) + ' line(s), ' +
+      Array.from(text).length + ' chars]';
+  }
+
+  function renderPastes() {
+    pasteBar.textContent = '';
+    pasteBar.hidden = pastes.length === 0;
+    pastes.forEach((paste, i) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'paste';
+      b.title = 'remove this paste — the text is dropped, nothing else changes';
+      b.textContent = paste.chip + ' ';
+      const x = document.createElement('span');
+      x.className = 'x';
+      x.textContent = '×';
+      b.appendChild(x);
+      b.addEventListener('click', () => {
+        const at = input.value.indexOf(paste.chip);
+        if (at >= 0) input.value = input.value.slice(0, at) + input.value.slice(at + paste.chip.length);
+        pastes.splice(i, 1);
+        renderPastes();
+        input.focus();
+      });
+      pasteBar.appendChild(b);
+    });
+  }
+
+  // What the model gets: every chip on the line, replaced by what it stands for. Forgetting this
+  // sends a placeholder the user never typed and the answer is about nothing.
+  function expandPastes(line) {
+    let out = line;
+    for (const paste of pastes) out = out.replace(paste.chip, () => paste.text);
+    return out;
+  }
+
+  input.addEventListener('paste', e => {
+    const text = (e.clipboardData || window.clipboardData).getData('text');
+    if (!text || fitsInline(text)) return;   // a path or a sentence lands where the caret is
+    e.preventDefault();
+    const chip = chipFor(text);
+    pastes.push({ chip, text });
+    const at = input.selectionStart;
+    input.value = input.value.slice(0, at) + chip + input.value.slice(input.selectionEnd);
+    input.selectionStart = input.selectionEnd = at + chip.length;
+    renderPastes();
+  });
+
   async function submit() {
-    const text = input.value.trim();
+    // The chips become text here, before anything is sent: the transcript and the model both see
+    // what was pasted, and nothing else in the app has to know chips exist.
+    const text = expandPastes(input.value).trim();
     if (!text || busy) return;
     busy = true;
     endBlocks();
     clearStats();
     input.value = '';
+    pastes.length = 0;
+    renderPastes();
     input.dataset.last = text.slice(0, 50);
-    add('user', text);
+    userMessage(text);
     setGo('starting'); status.textContent = 'thinking…';
     try {
       const resp = await post('/api/chat', { message: text, session_id: sessionId });

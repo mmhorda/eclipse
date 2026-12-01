@@ -36,6 +36,13 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   Read-only: the verbs that change it stay outside the session, and nothing here writes a file or
   opens a store. `/platforms` prints the same report plus the truth about messaging platforms —
   there are none yet, and it shows the columns one will have rather than pretending. (#229)
+- **A big paste becomes one chip** — paste a log and the composer holds it aside, leaving
+  `[Pasted #1: 12 line(s), 4210 chars]` in the line; the text goes back in on submit, so the model
+  reads the paste and never the chip, and clicking a chip drops it. The threshold is the terminal's
+  (`eclipse_core::paste`, one constant rendered into the page), so the two surfaces cannot disagree;
+  the transcript folds a pasted wall the same way (`9 lines · 314 chars — click to read`). A body over
+  4 MB is refused by name — how big it was, how far over, and to send a path instead — from a check
+  that runs before the body is read, rather than axum's bare `413`. (#220)
 - **The dashboard wears the mark** — the mark and `eclipse` in the CLI's amber with the version
   faint, the three things the terminal's header line carries, and the same mark as the tab's icon on
   the sign-in page too. The mark is served as `/logo.svg` from `assets/logo`'s geometry with its four

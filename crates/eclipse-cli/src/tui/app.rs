@@ -267,15 +267,9 @@ pub struct App {
 
 /// A paste held aside. `chip` is what the composer shows, and is what the line is searched for
 /// when the text is put back — so a chip someone deleted stays deleted instead of coming back.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Paste {
-    pub chip: String,
-    pub text: String,
-}
-
-/// A paste up to this many characters on one line goes straight into the composer: a path, a
-/// model name, a sentence quoted from a page. Longer, or with a newline in it, becomes a chip.
-pub const PASTE_INLINE_LIMIT: usize = 160;
+/// The paste rule is `eclipse_core::paste`'s, re-exported here so the TUI's own code and tests read
+/// the names they always did — the dashboard's composer follows the same threshold (#220).
+pub use eclipse_core::paste::{Paste, PASTE_INLINE_LIMIT};
 
 /// What the opening pane says. Every field is something the agent actually knows — a banner
 /// that lists skills nobody wrote is a lie on the first screen, so an empty `skills` draws

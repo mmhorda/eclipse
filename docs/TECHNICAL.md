@@ -2683,6 +2683,34 @@ agree today.
   naming the CLI and create no file; `[n]` is honoured and the bare form equals `DEFAULT_LOGS`;
   `/cron run` reports a stand-in's exit code 3 and the composer takes the next command.
 
+**One threshold for "big", in `eclipse_core::paste` (#220).** `PASTE_INLINE_LIMIT` (160), `lines()`
+(a trailing newline is not a second line — a copy out of a terminal almost always carries one),
+`fits_inline()`, `chip_for()` and `expand()`. The TUI re-exports the two names it always used; the
+dashboard **renders the constant into the page** (`data-paste-limit="{{PASTE_LIMIT}}"`, filled from
+`eclipse_core::paste::PASTE_INLINE_LIMIT`), so the two surfaces cannot drift about what counts as
+big. `expand()` is `#[must_use]` because forgetting it sends a chip to the model, which reads as a
+placeholder the user typed and answers about nothing.
+
+**A paste over the threshold stands aside.** A textarea cannot carry an inline chip, so the composer
+grew a row above the line: one removable `.paste` button per held paste, the text in a JS array, and
+`expandPastes()` on submit — so the POST body, the transcript and the model all see the text and
+nothing downstream knows chips exist. A paste *within* the threshold is not intercepted at all: the
+caret keeps it where it was dropped.
+
+**The transcript folds what the composer refuses to show.** `userMessage()` draws a turn as a
+`<details>` when it is longer than `PASTE_FOLD_LINES` (6) or `PASTE_LIMIT` characters — the same
+threshold, because "big" must not mean two things on one screen. The summary carries the counts and
+the text is inside the fold, not truncated.
+
+**A body over `CHAT_BODY_LIMIT` is refused by name, before it is read.** `refuse_oversized` is a
+`from_fn` layer that runs *before* the extractors, on the declared `Content-Length`, and answers
+`413` with a sentence (`that message is 8.0 MB (4.0 MB over the 4.0 MB limit for one turn) — write it
+to a file and send the path instead`). `DefaultBodyLimit::max(CHAT_BODY_LIMIT)` sits behind it as the
+backstop for a chunked body with no declared length, where axum's bare `413` is all that can be
+produced — and the ordering is what makes the sentence possible, so a test sends a body with *no*
+content that declares eight megabytes: if the refusal came from the extractor instead, the sentence
+would be missing.
+
 **The mark is served from the palette, not from the file (#247).** `assets/logo/eclipse-mark.svg`
 names four colours of its own; `mark_svg()` in `eclipse-web` replaces each with
 `eclipse_core::palette`'s `ACCENT` (both glows), `WORDMARK_TOP` (the ring) and `BG` (the disc), so the
