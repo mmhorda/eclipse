@@ -1854,6 +1854,46 @@ default = "medium"               # sent when nothing is set; absent = send nothi
 # "some-model" = false
 ```
 
+### What a profile may decide
+
+A profile is a manifest, so all of this is a file edit rather than a release:
+
+| Key | What it changes |
+|---|---|
+| `tool_choice`, `stream_usage`, `supports_tools`, `max_tokens_field` | what the wire understands at all |
+| `[provider_profile.reasoning]` | the level vocabulary, the clamp, the off switch |
+| `[provider_profile.models]` | one model's own reasoning policy, or `false` for a model that does not think |
+| `[provider_profile.request]` | `num_ctx` (and the field it goes in), a reply ceiling, a temperature mode, `response_format` types the route refuses, the `aux_model` it publishes |
+| `[provider_profile.request.models]` | per-model limits: a smaller ceiling, a different window |
+| `vision` | whether the route can see an image (reported, not inferred) |
+| `[provider_profile.body]` | the escape hatch: merged into every request last, so a build-specific field needs no code change |
+
+**The off switch is not the same anywhere.** `off` takes a level (`"none"`), a bool (`false` for a
+bool field), or a whole table when the switch lives elsewhere — `off = { chat_template_kwargs =
+{ enable_thinking = false } }` is how a model whose only switch is a template kwarg is described.
+`ollama_off` is the switch to use *instead* when the base URL is Ollama itself: an Ollama server
+ignores `reasoning_effort` and takes `think = false`, while `https://ollama.com` is the OpenAI wire,
+ignores `think` and takes `reasoning_effort: "none"`. The matcher decides by host — the native port,
+a container name, or a name under a private label — so the cloud never receives the native flag.
+
+**Limits are constraints, not defaults.** `max_output` clamps a larger ask *down* and applies when
+nothing was asked; `temperature = "omit"` removes the field from every request including one a hook
+patched in; a rejected `response_format` is dropped before the request is sent, so a schema-
+constrained run degrades to a prompt instead of failing with a 400.
+
+### Which profile is in force
+
+`eclipse config check` says it before it walks the keys, and `eclipse tools schema` carries the same
+facts as a `provider` object, so a script can answer the question too:
+
+```console
+$ eclipse config check
+provider profile: ollama-cloud (from ~/.eclipse/plugins/provider-profile-ollama-cloud/plugin.toml)   for gpt-oss:120b at https://ollama.com/v1
+reasoning: sends max
+effort now: xhigh
+sends: low → low · medium → medium · high → high · minimal → low · xhigh → max · max → max · off → none
+```
+
 `install.sh` writes two of these to `~/.eclipse/plugins/` — `provider-profile-llamacpp` and
 `provider-profile-ollama-cloud` — and never overwrites one you have edited. Point a provider at one
 with `profile = "llamacpp"` (or `"ollama-cloud"`). A manifest that declares nothing but provider
@@ -2816,13 +2856,35 @@ text = "The workspace is a git repository."
 # or: file = "prompts/notes.md"
 
 [[provider_profile]]
-name = "llamacpp-thinking"
+name = "llamacpp"                             # a built-in's name replaces that built-in
 tool_choice = false
 stream_usage = false
 max_tokens_field = "max_tokens"
 supports_tools = true
+vision = false
 [provider_profile.body]                       # merged into every request body, last
 chat_template_kwargs = { enable_thinking = false }
+
+[provider_profile.request]                    # what every request carries, whatever the turn asks
+num_ctx = 32768
+num_ctx_field = "n_ctx"
+max_output = 4096                             # a ceiling, not a default
+temperature = "omit"                          # or { fixed = 0.2 }, or "default"
+reject_response_formats = ["json_object"]     # dropped, not sent to be refused
+aux_model = "mmnuc/gemma-4-12b-it-qat"
+[provider_profile.request.models]             # per-model limits beat the profile's
+"mmnuc/inkling-2-mini" = { max_output = 8192 }
+
+[provider_profile.reasoning]
+field = "reasoning_effort"
+levels = ["low", "medium", "high"]
+off = "none"                                  # or `false` for a bool field, or a table
+ollama_off = { think = false }                # used instead of `off` when the URL is Ollama itself
+[provider_profile.reasoning.map]
+minimal = "low"
+xhigh = "high"
+[provider_profile.models]                     # `false` = does not reason; a table = its own policy
+"mmnuc/gemma-4-12b-it-qat" = { field = "reasoning_effort", levels = [], off = { chat_template_kwargs = { enable_thinking = false } } }
 
 [[hook]]
 event = "before_tool"       # or "after_tool"

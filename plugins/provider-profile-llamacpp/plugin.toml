@@ -1,7 +1,7 @@
-# The llama.cpp wire profile, with the reasoning control each model on this fleet was measured to
-# have. Edit this file to teach Eclipse about a new model or a new build — nothing here needs a
-# rebuild, and a manifest that only declares provider profiles is loaded without being listed in
-# `[plugins] enabled`.
+# The llama.cpp wire profile: what a llama.cpp / llama-swap server on this fleet actually accepts,
+# with the reasoning control each model was measured to have. Edit this file to teach Eclipse about a
+# new model or a new build — nothing here needs a rebuild, and a manifest that only declares provider
+# profiles is loaded without being listed in `[plugins] enabled`.
 #
 # Point a provider at it with:
 #
@@ -9,15 +9,16 @@
 #   base_url = "https://llama.mhnets.com/v1"
 #   profile  = "llamacpp"
 #
-# How a level is chosen (see `crates/eclipse-core/src/reasoning.rs`):
+# How a reasoning level is chosen (see `crates/eclipse-core/src/reasoning.rs`):
 #   * `levels` are the graded levels this wire accepts, weakest first. A level outside this list is
 #     clamped to the nearest *weaker* one — never upward, so asking for more never costs more than
 #     asking for less — and `none` is never a clamping target.
 #   * `map` is consulted before the ladder, for a vendor's own naming.
-#   * `off` is the value that turns thinking off. No `off` = this backend cannot be switched off.
+#   * `off` is how thinking is turned off: a level (`"none"`), a bool (`false` for a bool field), or a
+#     whole body fragment when the switch lives somewhere else. No `off` = cannot be switched off.
 #   * `default` is sent when nothing was set. Absent = send nothing and let the server decide.
 name = "provider-profile-llamacpp"
-version = "0.1.0"
+version = "0.2.0"
 api = 1
 description = "llama.cpp wire profile: no tool_choice, no stream_options, with measured reasoning levels"
 
@@ -40,6 +41,17 @@ minimal = "low"
 xhigh = "high"
 max = "high"
 
+# What every request to this wire should carry. `num_ctx` is not sent by default: a llama-server
+# started with its own `-c` is the authority on its window, and asking for more than it was built
+# with is refused. Uncomment to pin it — the field name differs by server flavor.
+[provider_profile.request]
+# num_ctx = 32768
+# num_ctx_field = "n_ctx"          # llama-server reads `n_ctx`; llama-swap passes it through
+# max_output = 4096                # a ceiling on every reply, whatever the config asks for
+# temperature = "default"          # or "omit", or { fixed = 0.2 }
+# reject_response_formats = ["json_object"]
+# aux_model = "mmnuc/gemma-4-12b-it-qat"
+
 # Per model. A missing entry inherits everything above.
 [provider_profile.models]
 
@@ -47,7 +59,11 @@ max = "high"
 # (137 total tokens); only `none` and `chat_template_kwargs.enable_thinking = false` changed
 # anything (0 characters, 41 tokens). So this model has an off switch and no dial, and `/reasoning
 # high` on it says so instead of sending a level the server ignores.
-"mmnuc/gemma-4-12b-it-qat" = { field = "reasoning_effort", levels = [], off = "none" }
+#
+# Its off switch is declared as a *fragment* because `reasoning_effort` is not the field this model
+# reads for that: the template kwarg is. One entry, and the `enable_thinking` path exists on this
+# profile without being hardcoded into the binary.
+"mmnuc/gemma-4-12b-it-qat" = { field = "reasoning_effort", levels = [], off = { chat_template_kwargs = { enable_thinking = false } } }
 
 # Basalt on mmNUC. Measured 2026-12-01: `low` 205 chars / 105 tokens, `high` = the model's default
 # 233 / 115, `none` 0 / 43, and `xhigh` behaves as `high`. A real dial, three rungs, no ceiling
@@ -55,7 +71,7 @@ max = "high"
 # line away from being fixed.
 "mmnuc/inkling-2-mini" = { field = "reasoning_effort", levels = ["low", "medium", "high"], off = "none", map = { minimal = "low", xhigh = "high", max = "high" } }
 
-# PC1's 125B. Measured 2026-12-01: `low` 20 reasoning tokens, `high` 63 (the default), `none` 0,
-# `xhigh` = `high`. Same shape as Inkling, and `minimal` measured as an off switch — the map above
-# is what keeps an enabled ask from landing there.
+# PC1's 125B. Measured 2026-12-01: `low` 20 reasoning tokens, `high` 63 (the default), `none` 0
+# and `xhigh` = `high`. Same shape as Inkling, and `minimal` measured as an off switch — the map
+# above is what keeps an enabled ask from landing there.
 "pc1/qwen-3.8-125b" = { field = "reasoning_effort", levels = ["low", "medium", "high"], off = "none", map = { minimal = "low", xhigh = "high", max = "high" } }

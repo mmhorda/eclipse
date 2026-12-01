@@ -42,6 +42,35 @@ pub enum Kind {
     Bool,
 }
 
+/// How a backend turns thinking off, which is not the same anywhere.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum OffSwitch {
+    /// A level at the policy's field: `off = "none"`.
+    Text(String),
+    /// A bool at the policy's field: `off = false` for `enable_thinking`.
+    Flag(bool),
+    /// A whole body fragment, merged as it is: the switch is not at `field` at all.
+    Body(serde_json::Value),
+}
+
+impl From<&str> for OffSwitch {
+    fn from(text: &str) -> Self {
+        OffSwitch::Text(text.to_string())
+    }
+}
+
+impl OffSwitch {
+    /// The value to put at the policy's field, when that is the shape it is.
+    fn at_field(&self) -> Option<serde_json::Value> {
+        match self {
+            OffSwitch::Text(s) => Some(serde_json::Value::String(s.clone())),
+            OffSwitch::Flag(b) => Some(serde_json::Value::Bool(*b)),
+            OffSwitch::Body(_) => None,
+        }
+    }
+}
+
 /// One backend's reasoning policy, as a manifest declares it.
 ///
 /// ```toml
@@ -61,9 +90,15 @@ pub struct Policy {
     pub field: String,
     #[serde(default)]
     pub kind: Kind,
-    /// The level that disables reasoning. `None` = this backend cannot be switched off.
+    /// What disables reasoning on this backend: a level (`"none"`), a bool for a bool field, or a
+    /// body fragment when the switch lives somewhere else entirely
+    /// (`chat_template_kwargs = { enable_thinking = false }`). `None` = cannot be switched off.
     #[serde(default)]
-    pub off: Option<String>,
+    pub off: Option<OffSwitch>,
+    /// The off switch to use instead of `off` when the base URL is Ollama itself, because Ollama
+    /// ignores `reasoning_effort` on its native port and `think = false` 422s anywhere else.
+    #[serde(default)]
+    pub ollama_off: Option<OffSwitch>,
     /// The graded levels this wire accepts, weakest first. Empty = it has no graded dial (on/off
     /// only, or nothing at all).
     #[serde(default)]
@@ -82,6 +117,8 @@ pub struct Policy {
 pub enum Wire {
     /// Put this value at the policy's field. `true`/`false` for a bool field, a string for a level.
     Set(serde_json::Value),
+    /// Merge this fragment as it is: the switch is a whole table, not one field.
+    Body(serde_json::Value),
     /// Send nothing: the backend has no dial for this ask (or no dial at all).
     Omit(Omitted),
 }
@@ -105,9 +142,16 @@ impl Wire {
     pub fn body(&self, policy: &Policy) -> serde_json::Value {
         match self {
             Wire::Set(value) => put(&policy.field, value.clone()),
+            Wire::Body(fragment) => fragment.clone(),
             Wire::Omit(_) => serde_json::json!({}),
         }
     }
+}
+
+/// `{"a.b": v}` as a nested object: `{"a": {"b": v}}`. Public because a profile names the path for
+/// anything it places (the reasoning field, `num_ctx`) and there should be one spelling of that.
+pub fn field_path(field: &str, value: serde_json::Value) -> serde_json::Value {
+    put(field, value)
 }
 
 /// `{"a.b": v}` as a nested object: `{"a": {"b": v}}`.
@@ -131,6 +175,7 @@ impl Policy {
             field: "reasoning_effort".into(),
             kind: Kind::Level,
             off: None,
+            ollama_off: None,
             levels: vec![
                 "minimal".into(),
                 "low".into(),
@@ -154,6 +199,7 @@ impl Policy {
             field: "reasoning_effort".into(),
             kind: Kind::Level,
             off: Some("none".into()),
+            ollama_off: None,
             levels: vec!["low".into(), "medium".into(), "high".into()],
             map,
             default: None,
@@ -162,7 +208,16 @@ impl Policy {
 
     /// Whether this backend has any reasoning control at all.
     pub fn has_dial(&self) -> bool {
-        !self.field.is_empty() && (self.off.is_some() || !self.levels.is_empty())
+        !self.field.is_empty()
+            && (self.off.is_some() || self.ollama_off.is_some() || !self.levels.is_empty())
+    }
+
+    /// The off switch as a word, when it is one — `asks_off` compares map targets against it.
+    fn off_text(&self) -> Option<&str> {
+        match &self.off {
+            Some(OffSwitch::Text(text)) => Some(text.as_str()),
+            _ => None,
+        }
     }
 
     /// Whether it has graded levels, as opposed to only off/on.
@@ -177,6 +232,13 @@ impl Policy {
 
     /// Resolve a requested level into what this request carries.
     pub fn resolve(&self, requested: Option<&str>) -> Wire {
+        self.resolve_at(requested, None)
+    }
+
+    /// The same, with the endpoint in hand: Ollama ignores `reasoning_effort` on its native port
+    /// and `think = false` 422s everywhere else, so which switch is the off switch is a property of
+    /// where the request is going.
+    pub fn resolve_at(&self, requested: Option<&str>, base_url: Option<&str>) -> Wire {
         if !self.has_dial() {
             return Wire::Omit(Omitted::NoPolicy);
         }
@@ -187,9 +249,10 @@ impl Policy {
             return Wire::Omit(Omitted::NothingAsked);
         };
         if asks_off(&asked, self) {
-            return match self.off_value() {
-                Some(value) => Wire::Set(value),
-                None => Wire::Omit(Omitted::NotOnThisWire),
+            return match self.off_wire(base_url) {
+                Some(Wire::Body(fragment)) => Wire::Body(fragment),
+                Some(Wire::Set(value)) => Wire::Set(value),
+                _ => Wire::Omit(Omitted::NotOnThisWire),
             };
         }
         match self.kind {
@@ -234,6 +297,18 @@ impl Policy {
             Wire::Set(serde_json::Value::Bool(true)) => "sends thinking on".to_string(),
             Wire::Set(serde_json::Value::Bool(false)) => "sends thinking off".to_string(),
             Wire::Set(_) => "sends it".to_string(),
+            // The switch is a table, not a level: name the keys rather than the JSON.
+            Wire::Body(fragment) => {
+                let keys: Vec<String> = fragment
+                    .as_object()
+                    .map(|o| o.keys().cloned().collect())
+                    .unwrap_or_default();
+                if keys.is_empty() {
+                    format!("{asked} → sends a body fragment")
+                } else {
+                    format!("{asked} → sends {}", keys.join(", "))
+                }
+            }
             Wire::Omit(Omitted::NoLevels) => {
                 "not sent: this backend has no levels, only on or off".to_string()
             }
@@ -245,14 +320,16 @@ impl Policy {
         }
     }
 
-    fn off_value(&self) -> Option<serde_json::Value> {
-        match self.kind {
-            Kind::Bool => Some(serde_json::Value::Bool(false)),
-            Kind::Level => self
-                .off
-                .as_ref()
-                .map(|off| serde_json::Value::String(off.clone())),
-        }
+    /// The switch this endpoint honours, as the wire shape to send.
+    fn off_wire(&self, base_url: Option<&str>) -> Option<Wire> {
+        let chosen = match (&self.ollama_off, base_url) {
+            (Some(switch), Some(url)) if looks_like_ollama(url) => switch,
+            _ => self.off.as_ref()?,
+        };
+        Some(match chosen {
+            OffSwitch::Body(fragment) => Wire::Body(fragment.clone()),
+            other => Wire::Set(other.at_field()?),
+        })
     }
 
     fn on_value(&self) -> Option<serde_json::Value> {
@@ -263,12 +340,67 @@ impl Policy {
     }
 }
 
+/// Is this base URL Ollama *itself* rather than something that merely speaks its wire?
+///
+/// The native port, or a host name that names Ollama and is not a public domain: a container/service
+/// name (`ollama`, `my-ollama`), or one under a private label (`ollama.lan`, `ollama.internal`).
+/// `https://ollama.com` is the cloud — it speaks the OpenAI wire, ignores `think` and takes
+/// `reasoning_effort: "none"` — so a substring test on the whole URL would get this exactly backwards.
+pub fn looks_like_ollama(base_url: &str) -> bool {
+    let trimmed = base_url.trim();
+    let without_scheme = trimmed
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .unwrap_or(trimmed);
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(without_scheme);
+    let authority = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, rest)| rest);
+    if authority.is_empty() {
+        return false;
+    }
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => {
+            (host, Some(port))
+        }
+        _ => (authority, None),
+    };
+    // The native port is Ollama whatever it is called.
+    if port == Some("11434") {
+        return true;
+    }
+    let host = host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if host.is_empty() || !host.contains("ollama") {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    // A single label is a container or service name: `ollama`, `my-ollama`.
+    if labels.len() == 1 {
+        return true;
+    }
+    // Anything under a private label is on somebody's own network.
+    const PRIVATE: [&str; 6] = [
+        "local",
+        "lan",
+        "internal",
+        "home",
+        "home.arpa",
+        "localdomain",
+    ];
+    labels
+        .iter()
+        .any(|label| PRIVATE.contains(label) || label.ends_with(".arpa"))
+}
+
 /// Whether this ask is the off switch — by name, or by a declared `map` that points at it.
 fn asks_off(asked: &str, policy: &Policy) -> bool {
     if asked == "none" {
         return true;
     }
-    match (policy.map.get(asked), policy.off.as_deref()) {
+    match (policy.map.get(asked), policy.off_text()) {
         (Some(mapped), Some(off)) => mapped == off,
         _ => false,
     }
@@ -461,6 +593,7 @@ mod tests {
             field: "reasoning_effort".into(),
             kind: Kind::Level,
             off: Some("none".into()),
+            ollama_off: None,
             levels: levels.iter().map(|l| l.to_string()).collect(),
             map: BTreeMap::new(),
             default: None,
@@ -532,7 +665,10 @@ mod tests {
         let p = Policy {
             field: "chat_template_kwargs.enable_thinking".into(),
             kind: Kind::Bool,
-            off: Some("none".into()),
+            // `off = false` in a manifest: the switch is a bool, and the manifest says so instead of
+            // the code guessing from `kind`.
+            off: Some(OffSwitch::Flag(false)),
+            ollama_off: None,
             levels: vec!["low".into()],
             map: BTreeMap::new(),
             default: None,
@@ -593,7 +729,10 @@ mod tests {
         let p = Policy {
             field: "chat_template_kwargs.enable_thinking".into(),
             kind: Kind::Bool,
-            off: Some("none".into()),
+            // `off = false` in a manifest: the switch is a bool, and the manifest says so instead of
+            // the code guessing from `kind`.
+            off: Some(OffSwitch::Flag(false)),
+            ollama_off: None,
             levels: Vec::new(),
             map: BTreeMap::new(),
             default: None,

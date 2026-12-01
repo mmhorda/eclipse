@@ -3,6 +3,7 @@
 #   [provider]
 #   base_url = "https://ollama.com/v1"
 #   profile  = "ollama-cloud"
+#   api_key_env = "OLLAMA_API_KEY"     # or api_key = "…"
 #
 # Notes that cost somebody an afternoon:
 #   * `minimal` is rejected with HTTP 400 on this wire; `map` sends `low` instead so a request for
@@ -10,9 +11,10 @@
 #   * `max` is real but undocumented (it is what `xhigh` means here). Sending `xhigh` itself is a
 #     400, which is why the ladder tops out at `max` for this profile.
 #   * Thinking defaults ON. The only off switch is a top-level `reasoning_effort: "none"` — the
-#     `think: false` that Ollama's native API takes is ignored here, and is deliberately not sent.
+#     `think: false` that Ollama's *native* API takes is ignored here, and is deliberately not sent:
+#     `ollama_off` below is what makes that a property of the URL rather than of this manifest.
 name = "provider-profile-ollama-cloud"
-version = "0.1.0"
+version = "0.2.0"
 api = 1
 description = "Ollama Cloud wire profile: xhigh->max, minimal->low, reasoning_effort:none as the off switch"
 
@@ -26,7 +28,20 @@ max_tokens_field = "max_tokens"
 field = "reasoning_effort"
 levels = ["low", "medium", "high", "max"]
 off = "none"
+# An Ollama server on its *native* port ignores `reasoning_effort` and takes `think = false`. The
+# host matcher decides: 11434, or a host label naming Ollama. `ollama.com` is neither, so this
+# profile never sends `think` — and a local `http://127.0.0.1:11434/v1` with the same profile does.
+ollama_off = { think = false }
 
 [provider_profile.reasoning.map]
 minimal = "low"
 xhigh = "max"
+
+# Every request to this wire. Ollama Cloud's models are the local ones made reachable, so the context
+# window is theirs to announce: `num_ctx` stays unset here on purpose.
+[provider_profile.request]
+# max_output = 8192
+# reject_response_formats = ["json_object"]
+# aux_model = "gemma-4-12b-it-qat"
+
+[provider_profile.models]
