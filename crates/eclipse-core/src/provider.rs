@@ -158,6 +158,69 @@ pub struct ProviderProfile {
     /// Per-model overrides, keyed by the model id this profile serves. A model that reasons on/off
     /// only, or not at all, is one entry in a manifest — not a code change.
     pub models: std::collections::BTreeMap<String, ModelReasoning>,
+    /// Standing request policy: context size, output cap, temperature mode, formats this route
+    /// rejects, and the cheap model it publishes. Declared, never compiled in.
+    pub request: RequestPolicy,
+    /// What this route can do that the request body does not say. Reported by `config check` and
+    /// `tools schema`, so "can this backend see an image" is answerable without reading a manifest.
+    pub vision: Option<bool>,
+}
+
+/// The standing request policy a profile declares: the knobs that depend on the model and the
+/// endpoint rather than on one turn.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RequestPolicy {
+    /// Context window to ask for, at `num_ctx_field`.
+    pub num_ctx: Option<u32>,
+    /// Where `num_ctx` goes: `options.num_ctx` for Ollama's native shape, `n_ctx` for llama.cpp's.
+    pub num_ctx_field: Option<String>,
+    /// Hard ceiling on reply tokens, applied to whatever the config asked for.
+    pub max_output: Option<u32>,
+    pub temperature: Option<Temperature>,
+    /// `response_format` types this route rejects outright; one is dropped rather than sent to be
+    /// refused.
+    pub reject_response_formats: Vec<String>,
+    /// The cheap model this provider publishes for titles, compaction and judging.
+    pub aux_model: Option<String>,
+    /// Per-model limits, keyed by the model id.
+    pub models: std::collections::BTreeMap<String, ModelLimits>,
+}
+
+impl RequestPolicy {
+    /// The limits in force for `model`: its own entry where there is one, the profile's otherwise.
+    pub fn limits_for(&self, model: &str) -> ModelLimits {
+        let own = self.models.get(model);
+        ModelLimits {
+            num_ctx: own.and_then(|m| m.num_ctx).or(self.num_ctx),
+            max_output: own.and_then(|m| m.max_output).or(self.max_output),
+        }
+    }
+
+    /// Does this route refuse this `response_format` type?
+    pub fn rejects_format(&self, kind: &str) -> bool {
+        self.reject_response_formats
+            .iter()
+            .any(|rejected| rejected == kind)
+    }
+}
+
+/// Per-model limits only: a model with its own context size or reply cap.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ModelLimits {
+    pub num_ctx: Option<u32>,
+    pub max_output: Option<u32>,
+}
+
+/// What a profile says to do with `temperature`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Temperature {
+    /// Send what the config asks for (the default, and what every backend does).
+    #[allow(dead_code)]
+    Default,
+    /// Never send it: some routes reject the field outright.
+    Omit,
+    /// Always send this value, whatever the config says.
+    Fixed(f32),
 }
 
 /// What a model says about its own reasoning, in a manifest.
@@ -189,6 +252,8 @@ impl ProviderProfile {
             body,
             reasoning: None,
             models: std::collections::BTreeMap::new(),
+            request: RequestPolicy::default(),
+            vision: None,
         }
     }
 
@@ -558,8 +623,10 @@ impl OpenAiProvider {
         match &self.reasoning {
             Reasoning::Off => {}
             Reasoning::Policy(policy) => {
-                let wire = policy.resolve(asked.as_deref());
-                if let crate::reasoning::Wire::Set(_) = wire {
+                let wire = policy.resolve_at(asked.as_deref(), Some(&self.url));
+                // `Set` puts a value at the policy's field; `Body` is an off switch that is a whole
+                // table (`chat_template_kwargs`). Both merge the same way, `Omit` merges nothing.
+                if !matches!(wire, crate::reasoning::Wire::Omit(_)) {
                     merge_json(&mut body, wire.body(policy));
                 }
             }
@@ -598,7 +665,62 @@ impl OpenAiProvider {
         for (key, value) in &patch.extra_params {
             body[key.as_str()] = value.clone();
         }
+        // Last, because these are the backend's constraints rather than the turn's wishes: a route
+        // that rejects `temperature` rejects it whatever the config says, and a cap is a ceiling on
+        // every request, not a default one request may exceed.
+        self.apply_request_policy(&mut body);
         body
+    }
+
+    /// The profile's standing request policy: context size, reply cap, temperature, refused formats.
+    fn apply_request_policy(&self, body: &mut Value) {
+        let limits = self.profile.request.limits_for(&self.model);
+        if let Some(ctx) = limits.num_ctx {
+            let field = self
+                .profile
+                .request
+                .num_ctx_field
+                .as_deref()
+                .unwrap_or("options.num_ctx");
+            merge_json(body, crate::reasoning::field_path(field, json!(ctx)));
+        }
+        if let Some(cap) = limits.max_output {
+            let field = self
+                .profile
+                .max_tokens_field
+                .clone()
+                .unwrap_or_else(|| "max_tokens".to_string());
+            // A ceiling, not a default: 4096 asked for with a 2048 cap is 2048, and an unset ask is
+            // still capped — a profile that publishes 2048 does not want a runaway reply because
+            // the config left the field out.
+            let asked = body.get(&field).and_then(|v| v.as_u64());
+            let send = match asked {
+                Some(n) => n.min(u64::from(cap)),
+                None => u64::from(cap),
+            };
+            body[field.as_str()] = json!(send);
+        }
+        match self.profile.request.temperature {
+            Some(Temperature::Omit) => {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.remove("temperature");
+                }
+            }
+            Some(Temperature::Fixed(value)) => body["temperature"] = json!(value),
+            Some(Temperature::Default) | None => {}
+        }
+        if let Some(kind) = body
+            .get("response_format")
+            .and_then(|f| f.get("type"))
+            .and_then(|t| t.as_str())
+            .map(str::to_string)
+        {
+            if self.profile.request.rejects_format(&kind) {
+                if let Some(obj) = body.as_object_mut() {
+                    obj.remove("response_format");
+                }
+            }
+        }
     }
 }
 
@@ -2149,6 +2271,261 @@ mod tests {
         assert!(body.get("tool_choice").is_none());
     }
 
+    /// The two shipped manifests, as files — not a copy of what they are believed to say. `#245`:
+    /// a profile that ships has to be the thing the tests run against, or the manifest is untested
+    /// prose.
+    fn shipped(name: &str) -> ProviderProfile {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../plugins")
+            .join(name)
+            .join("plugin.toml");
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("{} is not readable: {e}", path.display()));
+        let manifest: crate::plugins::Manifest = toml::from_str(&text)
+            .unwrap_or_else(|e| panic!("{} does not parse: {e}", path.display()));
+        let def = manifest
+            .provider_profiles
+            .first()
+            .unwrap_or_else(|| panic!("{} declares no profile", path.display()));
+        crate::plugins::profile_from_def(def)
+    }
+
+    fn shipped_effort(name: &str, model: &str, asked: Option<&str>) -> serde_json::Value {
+        let plugin = shipped(name);
+        let profile_name = plugin.name.clone();
+        let mut c = cfg("http://h/v1");
+        c.profile = Some(profile_name);
+        c.model = model.into();
+        let dial = std::sync::Arc::new(crate::reasoning::Dial::new(asked.map(str::to_string)));
+        let p = OpenAiProvider::with_dial(&c, &[plugin], Some(dial)).unwrap();
+        let body = p.request_body(&[Message::user("hi")], &[]);
+        body.get("reasoning_effort").cloned().unwrap_or(json!(null))
+    }
+
+    /// `#245` done-when: the exact body for `xhigh`, `minimal`, `none` and nothing-set, on each of
+    /// the two profiles that ship. Read from `plugins/`, so a manifest edit that breaks the mapping
+    /// fails here instead of in somebody's session.
+    #[test]
+    fn the_shipped_profiles_send_exactly_what_they_promise() {
+        // llamacpp: three rungs, `xhigh` mapped down to the top rung, `minimal` up to the bottom.
+        assert_eq!(
+            shipped_effort(
+                "provider-profile-llamacpp",
+                "mmnuc/inkling-2-mini",
+                Some("xhigh")
+            ),
+            json!("high")
+        );
+        assert_eq!(
+            shipped_effort(
+                "provider-profile-llamacpp",
+                "mmnuc/inkling-2-mini",
+                Some("minimal")
+            ),
+            json!("low")
+        );
+        assert_eq!(
+            shipped_effort(
+                "provider-profile-llamacpp",
+                "mmnuc/inkling-2-mini",
+                Some("none")
+            ),
+            json!("none")
+        );
+        assert_eq!(
+            shipped_effort("provider-profile-llamacpp", "mmnuc/inkling-2-mini", None),
+            json!(null),
+            "nothing asked, nothing sent"
+        );
+
+        // ollama-cloud: `xhigh` is `max` (its top rung), `minimal` is `low` because `minimal` 400s.
+        assert_eq!(
+            shipped_effort(
+                "provider-profile-ollama-cloud",
+                "gpt-oss:120b",
+                Some("xhigh")
+            ),
+            json!("max")
+        );
+        assert_eq!(
+            shipped_effort(
+                "provider-profile-ollama-cloud",
+                "gpt-oss:120b",
+                Some("minimal")
+            ),
+            json!("low")
+        );
+        assert_eq!(
+            shipped_effort(
+                "provider-profile-ollama-cloud",
+                "gpt-oss:120b",
+                Some("none")
+            ),
+            json!("none")
+        );
+        assert_eq!(
+            shipped_effort("provider-profile-ollama-cloud", "gpt-oss:120b", None),
+            json!(null)
+        );
+
+        // A model the profile knows is not a reasoning model gets no field at all — and its off
+        // switch is a fragment, not `reasoning_effort: "none"`.
+        assert_eq!(
+            shipped_effort(
+                "provider-profile-llamacpp",
+                "mmnuc/gemma-4-12b-it-qat",
+                Some("high")
+            ),
+            json!(null)
+        );
+        let gemma = {
+            let plugin = shipped("provider-profile-llamacpp");
+            let mut c = cfg("http://h/v1");
+            c.profile = Some(plugin.name.clone());
+            c.model = "mmnuc/gemma-4-12b-it-qat".into();
+            let dial = std::sync::Arc::new(crate::reasoning::Dial::new(Some("none".into())));
+            OpenAiProvider::with_dial(&c, &[plugin], Some(dial))
+                .unwrap()
+                .request_body(&[Message::user("hi")], &[])
+        };
+        assert!(
+            gemma.get("reasoning_effort").is_none(),
+            "gemma's off switch is the template kwarg, and the other field is never sent: {gemma}"
+        );
+        assert_eq!(
+            gemma["chat_template_kwargs"]["enable_thinking"],
+            json!(false),
+            "the fragment goes out as a nested object"
+        );
+    }
+
+    /// `#245` done-when: `think = false` reaches an Ollama-looking base URL and nowhere else.
+    #[test]
+    fn the_ollama_off_switch_goes_to_ollama_and_nowhere_else() {
+        use crate::reasoning::looks_like_ollama;
+        // The matcher itself, which is the part that is easy to get backwards.
+        for url in [
+            "http://127.0.0.1:11434/v1",
+            "http://192.168.1.50:11434",
+            "http://ollama:11434/v1",
+            "http://ollama/v1",
+            "http://my-ollama.lan:8080/v1",
+            "http://gpu.ollama.internal/v1",
+            "http://OLLAMA.LOCAL/v1",
+        ] {
+            assert!(
+                looks_like_ollama(url),
+                "{url} is Ollama on somebody's network"
+            );
+        }
+        for url in [
+            "https://ollama.com/v1",
+            "https://api.ollama.ai/v1",
+            "https://ollama-cloud.example/v1",
+            "https://llama.mhnets.com/v1",
+            "http://192.168.1.120:18011/v1",
+            "",
+        ] {
+            assert!(!looks_like_ollama(url), "{url} is not Ollama native");
+        }
+
+        // And the switch follows the URL, through the shipped manifest.
+        let plugin = shipped("provider-profile-ollama-cloud");
+        let body_at = |url: &str| {
+            let mut c = cfg(url);
+            c.profile = Some(plugin.name.clone());
+            let dial = std::sync::Arc::new(crate::reasoning::Dial::new(Some("none".into())));
+            OpenAiProvider::with_dial(&c, std::slice::from_ref(&plugin), Some(dial))
+                .unwrap()
+                .request_body(&[Message::user("hi")], &[])
+        };
+        let cloud = body_at("https://ollama.com/v1");
+        assert_eq!(
+            cloud["reasoning_effort"],
+            json!("none"),
+            "the cloud's off switch"
+        );
+        assert!(
+            cloud.get("think").is_none(),
+            "and never the native flag: {cloud}"
+        );
+
+        let native = body_at("http://127.0.0.1:11434/v1");
+        assert_eq!(native["think"], json!(false), "the native off switch");
+        assert!(
+            native.get("reasoning_effort").is_none(),
+            "which is not the cloud's: {native}"
+        );
+    }
+
+    /// The standing request policy: a context size where the manifest says it goes, a reply cap that
+    /// is a ceiling rather than a default, a temperature the route will not take, and a
+    /// `response_format` it refuses.
+    #[test]
+    fn a_profile_can_constrain_every_request_it_makes() {
+        let mut plugin = ProviderProfile::builtin("llamacpp").unwrap();
+        plugin.request = RequestPolicy {
+            num_ctx: Some(8192),
+            num_ctx_field: Some("n_ctx".into()),
+            max_output: Some(2048),
+            temperature: Some(Temperature::Omit),
+            reject_response_formats: vec!["json_object".into()],
+            aux_model: Some("small".into()),
+            models: [(
+                "big-model".to_string(),
+                ModelLimits {
+                    max_output: Some(1024),
+                    num_ctx: None,
+                },
+            )]
+            .into_iter()
+            .collect(),
+        };
+        let mut c = cfg("http://h/v1");
+        c.profile = Some("llamacpp".into());
+        c.model = "m".into();
+        c.temperature = Some(0.9);
+        c.max_tokens = Some(4096);
+        let p = OpenAiProvider::with_profiles(&c, &[plugin.clone()]).unwrap();
+
+        let body = p.request_body(&[Message::user("hi")], &[]);
+        assert_eq!(body["n_ctx"], json!(8192), "the manifest names the field");
+        assert_eq!(
+            body["max_tokens"],
+            json!(2048),
+            "the cap wins over the config's 4096"
+        );
+        assert!(
+            body.get("temperature").is_none(),
+            "a route that rejects it never sees it"
+        );
+
+        // A refusal is dropped rather than sent to be refused.
+        let mut patch = crate::hooks::RequestPatch::default();
+        patch
+            .extra_params
+            .insert("response_format".into(), json!({"type": "json_object"}));
+        let body = p.request_body_with(&[Message::user("hi")], &[], &patch);
+        assert!(body.get("response_format").is_none(), "{body}");
+        // A format it does not refuse still goes.
+        let mut patch = crate::hooks::RequestPatch::default();
+        patch.extra_params.insert(
+            "response_format".into(),
+            json!({"type": "json_schema", "json_schema": {}}),
+        );
+        let body = p.request_body_with(&[Message::user("hi")], &[], &patch);
+        assert_eq!(body["response_format"]["type"], json!("json_schema"));
+
+        // Per-model limits beat the profile's.
+        let mut c2 = c.clone();
+        c2.model = "big-model".into();
+        let p2 = OpenAiProvider::with_profiles(&c2, &[plugin]).unwrap();
+        assert_eq!(
+            p2.request_body(&[Message::user("hi")], &[])["max_tokens"],
+            json!(1024)
+        );
+    }
+
     /// A profile that declares no `body` table must not replace the request with `null`. It did:
     /// `merge_json(body, Null)` assigned the null, and the next index-then-assign (`stream: true`)
     /// rebuilt an object containing only that key — a fifteen-byte request the endpoint could only
@@ -2229,6 +2606,7 @@ mod tests {
                 field: "reasoning_effort".into(),
                 kind: crate::reasoning::Kind::Level,
                 off: Some("none".into()),
+                ollama_off: None,
                 levels: Vec::new(),
                 map: BTreeMap::new(),
                 default: None,
@@ -2266,6 +2644,7 @@ mod tests {
             field: "reasoning_effort".into(),
             kind: crate::reasoning::Kind::Level,
             off: Some("none".into()),
+            ollama_off: None,
             levels: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
             map,
             default: None,
@@ -2313,6 +2692,8 @@ mod tests {
             body: json!({"chat_template_kwargs": {"enable_thinking": false}}),
             reasoning: None,
             models: std::collections::BTreeMap::new(),
+            request: RequestPolicy::default(),
+            vision: None,
         };
         let p = OpenAiProvider::with_profiles(&c, &[plugin]).unwrap();
         let tools = vec![ToolSpec {
@@ -2346,6 +2727,8 @@ mod tests {
             body: json!({}),
             reasoning: None,
             models: std::collections::BTreeMap::new(),
+            request: RequestPolicy::default(),
+            vision: None,
         };
         let p = OpenAiProvider::with_profiles(&c, &[plugin]).unwrap();
         let tools = vec![ToolSpec {

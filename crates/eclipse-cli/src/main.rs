@@ -9,6 +9,7 @@ mod gateway_cli;
 mod gateway_view;
 mod markdown;
 mod profiles_cli;
+mod provider_report;
 mod reasoning_cli;
 mod release;
 mod repl;
@@ -2054,6 +2055,15 @@ fn config_text_or_empty(path: &std::path::Path) -> Result<String> {
 /// script that wants the exit code. Nothing here is a parse error: a config that does not load is
 /// already reported by the load itself, with the file and the key.
 fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool) -> Result<i32> {
+    // Which profile is in force, first: the key walk below says whether the file is read, and this
+    // says what it will do.
+    let report = provider_report::report(cfg);
+    if !json {
+        for line in report.lines(style) {
+            println!("{line}");
+        }
+        println!();
+    }
     let base = config_target(cli)?;
     // The default profile may have an overlay too: it is a name like any other for this.
     let overlay =
@@ -2368,10 +2378,16 @@ async fn real_main() -> Result<()> {
                 for problem in &problems {
                     eprintln!("{} {problem}", style.yellow("warning:"));
                 }
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&registry.schema_document())?
-                );
+                let mut document = registry.schema_document();
+                // The profile decides what the request carries; a schema that described only the
+                // tools would leave out the half of the request the model does not see.
+                if let Some(obj) = document.as_object_mut() {
+                    obj.insert(
+                        "provider".to_string(),
+                        provider_report::report(&cfg).as_json(),
+                    );
+                }
+                println!("{}", serde_json::to_string_pretty(&document)?);
             }
         },
         Some(Cmd::Skills { action }) => {

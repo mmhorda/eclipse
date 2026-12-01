@@ -47,6 +47,16 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   instead of sending a level that is ignored. Two manifests ship and are editable
   (`provider-profile-llamacpp`, `provider-profile-ollama-cloud`), with the levels measured on
   Inkling 2 Mini, gemma-4-12b-it-qat and PC1's 125B. (#227)
+- **Provider profiles decide, not just forward** — a profile now sees the model and the base URL, so
+  the things that used to be folklore are manifest keys: a reply ceiling that clamps an ask down (and
+  applies when nothing was asked), a context window and the field it goes in (`n_ctx` is not
+  `options.num_ctx`), a temperature a route refuses outright, a `response_format` type it rejects
+  (dropped, so a schema-constrained run degrades to a prompt instead of a 400), and the cheap
+  `aux_model` it publishes. The **off switch is per-backend**: a level, a bool, or a whole table —
+  and `ollama_off` picks the switch by host, because an Ollama server ignores `reasoning_effort` and
+  takes `think = false` while `ollama.com` is the OpenAI wire and takes the opposite. `config check`
+  and `tools schema` now say which profile is in force for the configured model and URL, and what it
+  will send, so "which quirk is on" is a command rather than a manifest hunt. (#245)
 
 ## [0.7.0] — 2026-11-30
 

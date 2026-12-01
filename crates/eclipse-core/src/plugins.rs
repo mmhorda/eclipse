@@ -145,6 +145,90 @@ pub struct ProfileDef {
     /// Per-model overrides, keyed by the model id this profile serves.
     #[serde(default)]
     pub models: BTreeMap<String, ModelReasoningDef>,
+    /// Standing request policy: context size, reply cap, temperature, formats it rejects, aux model.
+    #[serde(default)]
+    pub request: Option<RequestDef>,
+    /// Can this route see an image? Reported, not inferred: nothing here sends one yet, but the
+    /// answer belongs beside the profile rather than in somebody's memory.
+    #[serde(default)]
+    pub vision: Option<bool>,
+}
+
+/// `[provider_profile.request]`: what this backend wants on every request, whatever the turn asks.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct RequestDef {
+    /// Context window to ask for.
+    #[serde(default)]
+    pub num_ctx: Option<u32>,
+    /// Where it goes: `options.num_ctx` (Ollama native), `n_ctx` (llama.cpp), else that default.
+    #[serde(default)]
+    pub num_ctx_field: Option<String>,
+    /// Hard ceiling on reply tokens.
+    #[serde(default)]
+    pub max_output: Option<u32>,
+    /// `"omit"`, `{ fixed = 0.2 }`, or absent to send what the config says.
+    #[serde(default)]
+    pub temperature: Option<TemperatureDef>,
+    /// `response_format` types this route rejects; one is dropped instead of being sent.
+    #[serde(default)]
+    pub reject_response_formats: Vec<String>,
+    /// The cheap model this provider publishes for titles, compaction and judging.
+    #[serde(default)]
+    pub aux_model: Option<String>,
+    /// Per-model limits.
+    #[serde(default)]
+    pub models: BTreeMap<String, LimitDef>,
+}
+
+/// `temperature = "omit"` or `temperature = { fixed = 0.2 }`.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum TemperatureDef {
+    Mode(String),
+    Fixed { fixed: f32 },
+}
+
+/// One model's limits.
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct LimitDef {
+    #[serde(default)]
+    pub num_ctx: Option<u32>,
+    #[serde(default)]
+    pub max_output: Option<u32>,
+}
+
+impl From<&RequestDef> for crate::provider::RequestPolicy {
+    fn from(def: &RequestDef) -> Self {
+        Self {
+            num_ctx: def.num_ctx,
+            num_ctx_field: def.num_ctx_field.clone(),
+            max_output: def.max_output,
+            temperature: def.temperature.as_ref().map(|t| match t {
+                TemperatureDef::Fixed { fixed } => crate::provider::Temperature::Fixed(*fixed),
+                TemperatureDef::Mode(mode) if mode.eq_ignore_ascii_case("omit") => {
+                    crate::provider::Temperature::Omit
+                }
+                TemperatureDef::Mode(_) => crate::provider::Temperature::Default,
+            }),
+            reject_response_formats: def.reject_response_formats.clone(),
+            aux_model: def.aux_model.clone(),
+            models: def
+                .models
+                .iter()
+                .map(|(id, limit)| {
+                    (
+                        id.clone(),
+                        crate::provider::ModelLimits {
+                            num_ctx: limit.num_ctx,
+                            max_output: limit.max_output,
+                        },
+                    )
+                })
+                .collect(),
+        }
+    }
 }
 
 /// A model's own reasoning entry: `reasoning = false` (it does not think), or a policy of its own.
@@ -293,35 +377,7 @@ impl Plugins {
         let mut out: Vec<ProviderProfile> = Vec::new();
         for plugin in &self.plugins {
             for def in &plugin.manifest.provider_profiles {
-                let profile = ProviderProfile {
-                    name: def.name.clone(),
-                    tool_choice: def.tool_choice,
-                    stream_usage: def.stream_usage,
-                    max_tokens_field: def.max_tokens_field.clone(),
-                    supports_tools: def.supports_tools,
-                    send_reasoning: false,
-                    body: def
-                        .body
-                        .as_ref()
-                        .and_then(|v| serde_json::to_value(v).ok())
-                        .unwrap_or_else(|| serde_json::json!({})),
-                    reasoning: def.reasoning.clone(),
-                    models: def
-                        .models
-                        .iter()
-                        .map(|(id, entry)| {
-                            let mapped = match entry {
-                                ModelReasoningDef::Toggle(on) => {
-                                    crate::provider::ModelReasoning::Toggle(*on)
-                                }
-                                ModelReasoningDef::Policy(policy) => {
-                                    crate::provider::ModelReasoning::Policy(policy.clone())
-                                }
-                            };
-                            (id.clone(), mapped)
-                        })
-                        .collect(),
-                };
+                let profile = profile_from_def(def);
                 match out.iter_mut().find(|p| p.name == profile.name) {
                     Some(slot) => *slot = profile,
                     None => out.push(profile),
@@ -523,6 +579,45 @@ impl Plugins {
                 })
             })
             .collect()
+    }
+}
+
+/// One manifest entry as the profile the provider runs on. Public because the tests that check what
+/// the shipped manifests promise read them from `plugins/` and must go through the same conversion —
+/// a test that reimplements it would be testing itself.
+pub fn profile_from_def(def: &ProfileDef) -> ProviderProfile {
+    ProviderProfile {
+        name: def.name.clone(),
+        tool_choice: def.tool_choice,
+        stream_usage: def.stream_usage,
+        max_tokens_field: def.max_tokens_field.clone(),
+        supports_tools: def.supports_tools,
+        send_reasoning: false,
+        body: def
+            .body
+            .as_ref()
+            .and_then(|v| serde_json::to_value(v).ok())
+            .unwrap_or_else(|| serde_json::json!({})),
+        reasoning: def.reasoning.clone(),
+        request: def
+            .request
+            .as_ref()
+            .map(crate::provider::RequestPolicy::from)
+            .unwrap_or_default(),
+        vision: def.vision,
+        models: def
+            .models
+            .iter()
+            .map(|(id, entry)| {
+                let mapped = match entry {
+                    ModelReasoningDef::Toggle(on) => crate::provider::ModelReasoning::Toggle(*on),
+                    ModelReasoningDef::Policy(policy) => {
+                        crate::provider::ModelReasoning::Policy(policy.clone())
+                    }
+                };
+                (id.clone(), mapped)
+            })
+            .collect(),
     }
 }
 
