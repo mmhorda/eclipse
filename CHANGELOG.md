@@ -20,8 +20,14 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   with that same sentence instead of being accepted and quietly clamped. A route with no dial shows
   the reason where the rows would be. (#275)
 
-### Added
-
+- **The composer's `/` menu.** `GET /api/commands` serves the command table filtered to the
+  dashboard, and the menu is a render of it: type `/`, narrow with `/re`, walk with `↑`/`↓`,
+  complete with `Tab` or `Enter`, close with `Escape` without losing the line. The page names no
+  command of its own, so the menu cannot offer a row the server would refuse, and it is fetched once
+  and failing silently — the parse is the server's, the menu is a convenience. (#282)
+- **A command answers without a model configured.** The parse now runs before the agent is looked
+  for, so `/help`, `/settings` and `/set` work in a dashboard started with no `provider.base_url`,
+  and the verbs that need one refuse with the reason instead of the request being refused whole.
 - **The dashboard's composer speaks the terminal's commands.** A line the command table serves for
   the web is parsed on the server and executed there — `/help`, `/model`, `/reasoning`, `/settings`,
   `/set`, `/status`, `/cron`, `/compress`, `/id`, `/new` — and its result is one row in the
@@ -41,8 +47,6 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   completion print the same lists, and `Front::Web` is marked only on the verbs the dashboard
   already has as panes (`/model`, `/settings`, `/set`, `/cron`, `/reasoning`, `/new`, …), with a
   test that the web set stays a strict subset of the terminal's. (#280)
-### Changed
-
 - **`reasoning_effort` ships `medium`.** A fresh install reasons at `medium` instead of putting no
   level on the wire at all: both shipped provider profiles declare `default = "medium"`,
   `config init` writes the key on a live line, and the read-out says `medium` before the first turn.

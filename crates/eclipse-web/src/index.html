@@ -46,6 +46,20 @@
   #modelnote { color:var(--dim); font-size:11px; padding:8px 12px; border-top:1px solid var(--line); }
   #modelnote:empty { display:none; }
   #models[hidden] { display:none; }
+  /* The composer's `/` menu (#282): a render of the server's table, opening upward from a box that
+     sits at the bottom — the same shape as the model picker, for the same reason. */
+  #cmdmenu { position:absolute; left:0; bottom:calc(100% + 6px); z-index:21; min-width:340px;
+    max-width:min(560px, 100%); max-height:280px; overflow-y:auto; background:var(--bg);
+    border:1px solid var(--line); border-radius:10px; padding:5px; box-shadow:0 10px 28px rgba(0,0,0,.45); }
+  #cmdmenu button { display:flex; gap:10px; align-items:baseline; width:100%; text-align:left;
+    background:transparent; color:var(--fg); border:0; border-radius:6px; padding:5px 8px; cursor:pointer;
+    font:12px/1.4 ui-monospace, monospace; }
+  #cmdmenu button .label { color:var(--accent); white-space:nowrap; }
+  #cmdmenu button .why { color:var(--dim); font-family:inherit; overflow:hidden;
+    text-overflow:ellipsis; white-space:nowrap; }
+  #cmdmenu button[aria-selected="true"] { background:var(--hover); }
+  #cmdmenu .empty { color:var(--dim); font:12px/1.5 ui-monospace, monospace; padding:5px 8px; }
+  #cmdmenu[hidden] { display:none; }
   #modellist button { display:block; width:100%; text-align:left; background:transparent; border:0; border-left:3px solid transparent; color:var(--fg); font:12px/1.5 ui-monospace, monospace; padding:5px 13px; cursor:pointer; overflow-wrap:anywhere; }
   #modellist button:hover:not(:disabled) { background:var(--hover); }
   #modellist button.current { border-left-color:var(--accent); color:var(--accent); }
@@ -356,6 +370,8 @@
          one removable element per paste, saying what it is and how much of it there is (#220). -->
     <div id="pastes" hidden></div>
     <div id="composer">
+      <!-- The `/` menu (#282): rows are the server's commands, so nothing here names one. -->
+      <div id="cmdmenu" role="listbox" aria-label="Commands" hidden></div>
       <textarea id="input" rows="2" placeholder="Message (Enter to send, Shift+Enter for newline)" autofocus></textarea>
       <button class="go" id="go" type="button" data-state="idle" aria-label="Send">Send</button>
     </div>
@@ -377,6 +393,7 @@
   });
   const log = document.getElementById('log');
   const input = document.getElementById('input');
+  const cmdmenu = document.getElementById('cmdmenu');
   const go = document.getElementById('go');
   const status = document.getElementById('status');
   const list = document.getElementById('sessions');
@@ -1528,6 +1545,8 @@
     busy = true;
     endBlocks();
     clearStats();
+    // The line is about to go: a menu with no word to complete would stay open over the answer.
+    closeCmdMenu();
     input.value = '';
     pastes.length = 0;
     renderPastes();
@@ -1605,8 +1624,148 @@
     try { await post('/logout'); } finally { location.href = '/login'; }
   });
   document.getElementById('form').addEventListener('submit', e => { e.preventDefault(); submit(); });
+  // ---- the `/` menu (#282) ------------------------------------------------------------------
+  //
+  // The rows are the server's command table, fetched once (`GET /api/commands`) and filtered here
+  // as the word is typed. This file names no command: if a verb is added to the table it appears
+  // in this menu, and if a verb stops being served here it disappears — the menu cannot offer a
+  // row that the server's parse would refuse.
+  //
+  // `commands` is `null` until the fetch settles: a failed fetch leaves it empty and the composer
+  // works exactly as before, because the menu is a convenience and the parse is the server's.
+  let commands = null;
+  let cmdRows = [];    // the rows on screen, in order
+  let cmdActive = -1;  // the row the arrows are on, or -1 for none
+
+  const commandWord = () => {
+    const line = input.value;
+    if (!line.startsWith('/') || /\s/.test(line)) return null;
+    return line;
+  };
+
+  function closeCmdMenu() {
+    cmdmenu.hidden = true;
+    cmdmenu.textContent = '';
+    input.removeAttribute('aria-activedescendant');
+    input.setAttribute('aria-expanded', 'false');
+    cmdRows = [];
+    cmdActive = -1;
+  }
+
+  function markCmdRow() {
+    for (let i = 0; i < cmdRows.length; i++) {
+      const on = i === cmdActive;
+      cmdRows[i].el.setAttribute('aria-selected', String(on));
+      if (on) {
+        input.setAttribute('aria-activedescendant', cmdRows[i].el.id);
+        // Keep the row visible in a list that can scroll.
+        const top = cmdRows[i].el.offsetTop, bottom = top + cmdRows[i].el.offsetHeight;
+        if (top < cmdmenu.scrollTop) cmdmenu.scrollTop = top;
+        else if (bottom > cmdmenu.scrollTop + cmdmenu.clientHeight) {
+          cmdmenu.scrollTop = bottom - cmdmenu.clientHeight;
+        }
+      }
+    }
+    if (cmdActive < 0) input.removeAttribute('aria-activedescendant');
+  }
+
+  function paintCmdMenu(word) {
+    cmdmenu.textContent = '';
+    cmdRows = [];
+    cmdActive = -1;
+    if (commands === null) { cmdmenu.hidden = true; return; }
+    const shown = commands.filter(c => c.name.startsWith(word) ||
+      (c.aliases || []).some(a => a.startsWith(word)));
+    if (shown.length === 0) {
+      // The word is a `/` line and nothing matches: say so rather than vanish, because the line is
+      // still going to be answered by the server (with `unknown command; try /help`).
+      const empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = 'no command starts with ' + word + ' — Enter sends it as a line';
+      cmdmenu.appendChild(empty);
+      cmdmenu.hidden = false;
+      input.setAttribute('aria-expanded', 'true');
+      return;
+    }
+    for (const c of shown) {
+      const el = document.createElement('button');
+      el.type = 'button';
+      el.id = 'cmd-' + c.name.replace(/^\//, '');
+      el.setAttribute('role', 'option');
+      el.setAttribute('aria-selected', 'false');
+      const label = document.createElement('span');
+      label.className = 'label';
+      label.textContent = c.label || c.name;
+      const why = document.createElement('span');
+      why.className = 'why';
+      why.textContent = c.help || '';
+      el.appendChild(label);
+      el.appendChild(why);
+      // A click completes the same way Tab does; it never sends.
+      el.addEventListener('mousedown', e => { e.preventDefault(); acceptCmd(c); });
+      cmdmenu.appendChild(el);
+      cmdRows.push({ el, command: c });
+    }
+    cmdmenu.hidden = false;
+    input.setAttribute('aria-expanded', 'true');
+    // Land on the only row if there is only one, as the terminal's Tab does.
+    if (cmdRows.length === 1) { cmdActive = 0; markCmdRow(); }
+  }
+
+  function acceptCmd(c) {
+    const word = commandWord();
+    if (word === null) return closeCmdMenu();
+    // The row shows the table's spelling (`/set <key> <value>`); the line gets the word, and a
+    // space when the command takes an argument — the placeholders are help, not syntax to type.
+    input.value = c.name + (c.takes_arg ? ' ' : '');
+    input.selectionStart = input.selectionEnd = input.value.length;
+    closeCmdMenu();
+    input.focus();
+  }
+
+  async function loadCommands() {
+    if (commands !== null) return;
+    try {
+      const r = await fetch('/api/commands');
+      if (r.status === 401) return location.reload();
+      const data = await r.json().catch(() => ({}));
+      commands = r.ok && Array.isArray(data.commands) ? data.commands : [];
+    } catch (e) {
+      commands = [];  // a menu that could not be built is not an error in the composer
+    }
+    // The line may already be a command word: the fetch settles after the first keystroke.
+    const word = commandWord();
+    if (word !== null) paintCmdMenu(word);
+  }
+  loadCommands();
+
+  input.addEventListener('input', () => {
+    const word = commandWord();
+    if (word === null) return closeCmdMenu();
+    if (commands === null) { loadCommands(); return; }
+    paintCmdMenu(word);
+  });
+
   input.addEventListener('keydown', e => {
+    const open = !cmdmenu.hidden;
+    if (open) {
+      if (e.key === 'ArrowDown') { e.preventDefault(); cmdActive = cmdActive < 0 ? 0 : (cmdActive + 1) % Math.max(cmdRows.length, 1); markCmdRow(); return; }
+      if (e.key === 'ArrowUp') { e.preventDefault(); cmdActive = cmdActive < 0 ? cmdRows.length - 1 : (cmdActive - 1 + cmdRows.length) % Math.max(cmdRows.length, 1); markCmdRow(); return; }
+      if (e.key === 'Tab' || (e.key === 'Enter' && cmdRows.length > 0 && cmdActive >= 0)) {
+        if (cmdActive >= 0) { e.preventDefault(); acceptCmd(cmdRows[cmdActive].command); return; }
+      }
+      if (e.key === 'Escape') {
+        // Closed, and the line untouched: a `/` line is also a legitimate prompt (#282).
+        e.preventDefault(); e.stopPropagation(); closeCmdMenu(); return;
+      }
+    }
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); submit(); }
+  });
+  // A click anywhere else closes it; the row's own mousedown already completed the word.
+  document.addEventListener('mousedown', e => {
+    if (cmdmenu.hidden) return;
+    if (cmdmenu.contains(e.target) || e.target === input) return;
+    closeCmdMenu();
   });
   // The update badge: one read of the same cache the CLI reads. The page never asks the
   // repository — the gateway's schedule owns that, and three open tabs must not be three

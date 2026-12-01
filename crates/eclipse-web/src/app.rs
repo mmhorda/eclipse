@@ -497,6 +497,7 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/api/search", get(search_sessions))
         .route("/api/settings", get(list_settings).post(write_setting))
         .route("/api/models", get(list_models))
+        .route("/api/commands", get(list_commands))
         .route("/api/model", post(choose_model))
         .route("/api/reasoning", get(read_reasoning).post(choose_reasoning))
         .route("/api/chat", post(chat))
@@ -1314,6 +1315,36 @@ async fn search_sessions(State(st): State<Shared>, Query(find): Query<Find>) -> 
 /// An endpoint that answers with nothing usable gives an empty list; one that cannot be reached
 /// gives 502 with the reason, because "no models" and "wrong address" are different problems and
 /// the picker has to say which happened.
+/// `GET /api/commands` — the composer's `/` menu, as a render of the table (`#282`).
+///
+/// The page owns no names: this route and the server's parse read the same `COMMANDS`, so a row the
+/// menu offers is a row `chat()` will run, and a verb this surface does not have cannot appear in
+/// it. `label` is what the row shows (`/set <key> <value>` — the table's own spelling), `name` is
+/// what completing it puts in the line.
+async fn list_commands() -> Json<serde_json::Value> {
+    use eclipse_core::commands::{Args, Command, Front, COMMANDS};
+    let row = |c: &Command| {
+        json!({
+            "name": c.name,
+            "aliases": c.aliases,
+            "label": c.label(),
+            "args": match c.args {
+                Args::Shown(args) => json!(args),
+                Args::None | Args::Unshown => serde_json::Value::Null,
+            },
+            "takes_arg": c.args.takes(),
+            "help": c.help,
+        })
+    };
+    Json(json!({
+        "commands": COMMANDS
+            .iter()
+            .filter(|c| c.serves(Front::Web))
+            .map(row)
+            .collect::<Vec<_>>(),
+    }))
+}
+
 async fn list_models(State(st): State<Shared>) -> Response {
     let Some(agent) = st.agent.clone() else {
         return error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)).into_response();
@@ -2225,12 +2256,14 @@ async fn chat(
     State(st): State<Shared>,
     Json(req): Json<ChatRequest>,
 ) -> Result<EventStream, ApiError> {
-    let Some(agent) = st.agent.clone() else {
-        return Err(error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)));
-    };
     if req.message.trim().is_empty() {
         return Err(error(StatusCode::BAD_REQUEST, "message is empty"));
     }
+    // The commands come first, before the agent is looked for: a verb needs no model. `/help`,
+    // `/settings` and `/set` are worth having in a dashboard started without a provider — that is
+    // exactly when a person wants to read the keys back — and each verb that *does* need one says
+    // so itself, in `verb::serve`'s words rather than this function's 503.
+    //
     // The composer speaks the terminal's commands (`#254`), parsed here so a verb cannot mean one
     // thing in the browser and another in a terminal. Three outcomes, and each is the table's:
     //
@@ -2256,6 +2289,9 @@ async fn chat(
         }
         Parsed::Unknown(_) => {}
     }
+    let Some(agent) = st.agent.clone() else {
+        return Err(error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)));
+    };
     if req.max_iterations == Some(0) {
         return Err(error(
             StatusCode::BAD_REQUEST,
@@ -5817,6 +5853,48 @@ mod tests {
         assert!(body.contains("\"error\""), "{body}");
     }
 
+    /// A verb needs no model: a dashboard started without a provider still answers `/help`, and
+    /// `/model` says the dashboard has no provider rather than the handler refusing the request
+    /// with a 503 before the line is even parsed. Found by running the real binary against a config
+    /// with no `provider.base_url`, which is a state `config init` leaves behind.
+    #[tokio::test]
+    async fn a_command_needs_no_provider() {
+        let dir = tempfile::tempdir().unwrap();
+        // `false`: the state this helper builds has no agent at all.
+        let app = router(state(dir.path(), false));
+
+        let events = notices(
+            app.clone()
+                .oneshot(chat_req(json!({"message": "/help"})))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(events[0].1["kind"], json!("command"), "{events:?}");
+        assert!(events[0].1["text"].as_str().unwrap().contains("/settings"));
+
+        // A verb that does need one refuses in its own words, with the reason in it.
+        let events = notices(
+            app.clone()
+                .oneshot(chat_req(json!({"message": "/model"})))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(events[0].1["kind"], json!("refusal"));
+        assert!(events[0].1["text"]
+            .as_str()
+            .unwrap()
+            .contains("provider.base_url"));
+
+        // A prompt still cannot run: prose is the agent's, and there is no agent.
+        let r = app
+            .oneshot(chat_req(json!({"message": "hello"})))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
     /// The SSE body of a command's answer, as `(event, json)` pairs.
     async fn notices(resp: Response) -> Vec<(String, serde_json::Value)> {
         let body = text(resp).await;
@@ -6489,6 +6567,91 @@ mod tests {
             INDEX_HTML.contains("b.textContent = row.key"),
             "a value is text, not markup"
         );
+    }
+
+    /// `#282`: the menu is the table, served. The reply is `COMMANDS` filtered to `Front::Web`,
+    /// compared against the table rather than against a list written here — a second list is the
+    /// drift this route exists to prevent.
+    #[tokio::test]
+    async fn the_commands_route_is_the_table() {
+        use eclipse_core::commands::{Args, Front, COMMANDS};
+
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(state(dir.path(), true));
+        let body = json_body(
+            app.oneshot(get_req("/api/commands", "127.0.0.1:1"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let served: Vec<&str> = body["commands"]
+            .as_array()
+            .expect("a list")
+            .iter()
+            .map(|r| r["name"].as_str().expect("a name"))
+            .collect();
+        let expected: Vec<&str> = COMMANDS
+            .iter()
+            .filter(|c| c.serves(Front::Web))
+            .map(|c| c.name)
+            .collect();
+        assert_eq!(served, expected, "the route is the table, in table order");
+        assert!(
+            !served.contains(&"/resume"),
+            "a terminal-only verb is not offered: {served:?}"
+        );
+
+        // Every field the menu draws comes from the table, including the spelling of an argument.
+        for row in body["commands"].as_array().unwrap() {
+            let name = row["name"].as_str().unwrap();
+            let command = COMMANDS.iter().find(|c| c.name == name).unwrap();
+            assert_eq!(row["label"], json!(command.label()));
+            assert_eq!(row["help"], json!(command.help));
+            assert_eq!(row["aliases"], json!(command.aliases));
+            assert_eq!(row["takes_arg"], json!(command.args.takes()));
+            match command.args {
+                Args::Shown(args) => assert_eq!(row["args"], json!(args)),
+                Args::None | Args::Unshown => assert_eq!(row["args"], serde_json::Value::Null),
+            }
+        }
+        // `/set` is the one row that shows its shape, so the menu can teach the syntax it needs.
+        let set = body["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == json!("/set"))
+            .expect("/set");
+        assert_eq!(set["label"], json!("/set <key> <value>"));
+    }
+
+    /// `#282`: the page fetches the menu and owns no command names of its own — the `const EFFORTS`
+    /// lesson from `#275`, applied to a list that is longer and easier to copy.
+    #[test]
+    fn the_command_menu_is_the_servers_list_not_the_pages() {
+        use eclipse_core::commands::{Front, COMMANDS};
+
+        assert!(
+            INDEX_HTML.contains("fetch('/api/commands')"),
+            "the menu asks the server"
+        );
+        for c in COMMANDS.iter().filter(|c| c.serves(Front::Web)) {
+            for quoted in [format!("'{}'", c.name), format!("\"{}\"", c.name)] {
+                assert!(
+                    !INDEX_HTML.contains(&quoted),
+                    "the page spells {} — the menu must come from the table",
+                    c.name
+                );
+            }
+        }
+        // The keys the issue names, and Escape leaving the line alone.
+        for key in ["ArrowDown", "ArrowUp", "'Tab'", "'Escape'"] {
+            assert!(
+                INDEX_HTML.contains(key),
+                "{key} is handled: the menu owns {key}"
+            );
+        }
+        assert!(INDEX_HTML.contains("role=\"listbox\""));
+        assert!(INDEX_HTML.contains("aria-activedescendant"));
     }
 
     #[tokio::test]

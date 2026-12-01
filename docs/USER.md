@@ -3526,6 +3526,11 @@ the top of this file).
   refused with `unknown command; try /help`, exactly as the REPL refuses it, so the two surfaces
   agree about the keystroke. What you type is echoed when the answer arrives, which is why a refused
   command no longer looks like something the model was asked.
+- **Typing `/` opens a menu of what this page can do.** The rows come from the same table the
+  terminal uses, so the list cannot drift from the behaviour: `/re` narrows to `/reasoning`, and a
+  verb this page does not have never appears. `↑`/`↓` walk the rows, `Tab` or `Enter` completes the
+  word (`/set <key> <value>` shows the shape to fill in), and `Escape` closes the menu and leaves
+  your line exactly as typed — a message that merely starts with `/` is still a message.
 - **`/yolo` is not here yet.** Turning the approval cards off is a promise that has to be *visible*
   — the terminal paints an amber word on the bar — and this page has nowhere to show it, so the
   verb stays in the terminal until the page can say so (#285).
