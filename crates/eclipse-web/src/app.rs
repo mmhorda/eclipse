@@ -496,6 +496,7 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/api/settings", get(list_settings).post(write_setting))
         .route("/api/models", get(list_models))
         .route("/api/model", post(choose_model))
+        .route("/api/reasoning", get(read_reasoning).post(choose_reasoning))
         .route("/api/chat", post(chat))
         .route("/api/approvals/:id", post(decide_approval))
         .route("/api/runs/:id/cancel", post(cancel_run))
@@ -1490,6 +1491,161 @@ fn unconfigured(st: &AppState) -> String {
     st.config_error
         .clone()
         .unwrap_or_else(|| "agent is not configured".into())
+}
+
+/// The reasoning dial as data, for the submenu and the strip (`#275`).
+///
+/// One shape for `GET` and for the answer to `POST`, so the page renders from the reply to the
+/// click rather than from a guess about what the click did. Every field the page needs is here:
+/// the level in force, where it came from, the words this route actually takes, and the policy's
+/// own sentence for each of them — a row that says `xhigh → sends high` is quoting the backend,
+/// not repeating the request.
+fn reasoning_json(agent: &Agent) -> serde_json::Value {
+    use eclipse_core::provider::Reasoning;
+    let report = agent.reasoning_report();
+    let control = agent.reasoning_control();
+    let (levels, described, note): (Vec<String>, serde_json::Value, String) = match &control {
+        Some(Reasoning::Policy(policy)) => {
+            let levels = policy.vocabulary();
+            let said: serde_json::Map<String, serde_json::Value> = levels
+                .iter()
+                .map(|level| (level.clone(), json!(policy.describe(Some(level)))))
+                .collect();
+            (levels, serde_json::Value::Object(said), String::new())
+        }
+        // The three ways a route has nothing to pick. Said in words, so the menu shows the
+        // sentence instead of a list of levels the backend would refuse.
+        Some(Reasoning::Off) => (
+            Vec::new(),
+            json!({}),
+            "no reasoning control on this model".to_string(),
+        ),
+        Some(Reasoning::Undeclared) => (
+            Vec::new(),
+            json!({}),
+            "this backend declares no reasoning control, so a level goes out verbatim and only \
+             `/reasoning` in the terminal can set one"
+                .to_string(),
+        ),
+        None => (
+            Vec::new(),
+            json!({}),
+            "this dashboard has no provider configuration to describe".to_string(),
+        ),
+    };
+    json!({
+        "effort": report.label,
+        "effort_detail": report.sentence(),
+        "effort_session": report.session,
+        "effort_default": report.by_default,
+        "in_force": report.in_force,
+        "resolved": report.resolved,
+        // What the file names, so the submenu can offer "back to the file" with the level it
+        // would go back to. `null` when the file sets nothing.
+        "configured": agent.reasoning().configured(),
+        "levels": levels,
+        "described": described,
+        "note": note,
+    })
+}
+
+/// `GET /api/reasoning` — the dial and this route's vocabulary, without changing anything.
+async fn read_reasoning(State(st): State<Shared>) -> Response {
+    let Some(agent) = st.agent.clone() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)).into_response();
+    };
+    Json(reasoning_json(&agent)).into_response()
+}
+
+#[derive(Deserialize)]
+struct ReasoningChoice {
+    /// The level the next turn should ask for. `null` goes back to the file; leaving the field out
+    /// at all is a 400, so a malformed body cannot silently reset the dial — the same shape
+    /// [`ModelChoice`] uses, for the same reason.
+    #[serde(default, deserialize_with = "some_option")]
+    level: Option<Option<String>>,
+}
+
+/// `POST /api/reasoning` `{"level": "high"}` sets the level for this dashboard run,
+/// `{"level": null}` puts the file back in charge.
+///
+/// `agent.reasoning().set_session` is the same dial `/reasoning high` moves in the terminal, and
+/// `choose_model` is the precedent: a live switch on the agent, nothing written to `config.toml`.
+/// What makes this a fact about *this dashboard* rather than about one conversation is that the
+/// dashboard owns one agent for the whole process (`AppState::agent`) — the reply says so in
+/// words, and the durable write stays `/api/settings`.
+async fn choose_reasoning(
+    State(st): State<Shared>,
+    Json(choice): Json<ReasoningChoice>,
+) -> Response {
+    use eclipse_core::provider::Reasoning;
+    use eclipse_core::reasoning::Wire;
+    let Some(agent) = st.agent.clone() else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)).into_response();
+    };
+    let Some(level) = choice.level else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "name a level: {\"level\": \"high\"}, or {\"level\": null} to go back to the file",
+        )
+        .into_response();
+    };
+    match level {
+        Some(level) => {
+            let level = level.trim().to_lowercase();
+            if level.is_empty() {
+                return error(StatusCode::BAD_REQUEST, "level is empty").into_response();
+            }
+            // Refused where the route cannot take it, with the policy's own sentence (`#275`): a
+            // click that is clamped or dropped in silence is the thing the menu exists to stop.
+            match agent.reasoning_control() {
+                Some(Reasoning::Policy(policy)) => {
+                    if matches!(policy.resolve(Some(&level)), Wire::Omit(_)) {
+                        return error(
+                            StatusCode::BAD_REQUEST,
+                            format!(
+                                "{} — this route takes: {}",
+                                policy.describe(Some(&level)),
+                                policy.vocabulary().join(" · ")
+                            ),
+                        )
+                        .into_response();
+                    }
+                }
+                Some(Reasoning::Off) => {
+                    return error(
+                        StatusCode::BAD_REQUEST,
+                        "no reasoning control on this model: it has no field to carry a level",
+                    )
+                    .into_response();
+                }
+                // An undeclared backend is sent a level verbatim, so the only thing to check is
+                // that the word is one of ours — the ladder `/reasoning` accepts in the terminal.
+                Some(Reasoning::Undeclared) => {
+                    if !eclipse_core::reasoning::is_level(&level) {
+                        return error(
+                            StatusCode::BAD_REQUEST,
+                            format!(
+                                "{level:?} is not a level; the ladder is {}",
+                                eclipse_core::reasoning::LADDER.join(" · ")
+                            ),
+                        )
+                        .into_response();
+                    }
+                }
+                None => {
+                    return error(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "this dashboard has no provider configuration, so there is no dial to turn",
+                    )
+                    .into_response();
+                }
+            }
+            agent.reasoning().set_session(Some(level));
+        }
+        None => agent.reasoning().clear_session(),
+    }
+    Json(reasoning_json(&agent)).into_response()
 }
 
 async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Response {
@@ -3174,12 +3330,12 @@ mod tests {
             page.contains(&format!("<meta name=\"csrf\" content=\"{TEST_CSRF}\">")),
             "the meta tag the script reads"
         );
-        // Every POST in the page goes through the helper that adds the header: model, approval,
-        // chat, cancel, sign-out, and the session writes (rename, pin, delete).
+        // Every POST in the page goes through the helper that adds the header: model, reasoning,
+        // approval, chat, cancel, sign-out, and the session writes (rename, pin, delete).
         assert_eq!(
             page.matches("await post(").count(),
-            7,
-            "model, settings, approval, chat, cancel, logout and the session writes"
+            8,
+            "model, reasoning, settings, approval, chat, cancel, logout and the session writes"
         );
         assert!(page.contains("'X-Eclipse-CSRF': CSRF"), "{page:.0}");
         assert!(page.contains("id=\"logout\""), "sign-out is a fetch too");
@@ -4229,19 +4385,25 @@ mod tests {
         );
         assert!(row.contains("role=\"menu\""), "a menu, not a panel");
 
-        // The submenu exists, its effort rows are disabled rather than pretending, and the note
-        // says why — the half that cannot work yet must not look like it does. `#264` changed what
-        // the head row says: the level in force is a fact the server sent, so it is named instead
-        // of apologised for, and the note says where a change comes from.
+        // The submenu exists and its rows are live: the level list comes from the route's policy
+        // (`GET /api/reasoning`), a pick posts to `/api/reasoning`, and the note says what a pick
+        // lasts for (`#275`) — no hardcoded union of levels anywhere in the page.
         assert!(html.contains("showReasoning"), "the reasoning submenu");
-        assert!(html.contains("EFFORTS"), "the levels are listed");
+        assert!(
+            html.contains("fetch('/api/reasoning')"),
+            "the words on offer are served, not spelled here"
+        );
+        assert!(
+            !html.contains("const EFFORTS"),
+            "the page owns no level list of its own"
+        );
         assert!(
             !html.contains("the effort is fixed when eclipse-web starts"),
             "the page is no longer ignorant of the level"
         );
         assert!(
-            html.contains("this is the level in force"),
-            "the note names the level and where it changes"
+            html.contains("eclipse-web restarts. config.toml is not touched"),
+            "the note says what a pick lasts for and what it does not write"
         );
         assert!(
             html.contains("modelRow('effort · '"),
@@ -5559,6 +5721,373 @@ mod tests {
         assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
         let body = text(r).await;
         assert!(body.contains("\"error\""), "{body}");
+    }
+
+    /// A dashboard whose agent has this provider configuration, and — when given — these plugins,
+    /// so a route can be a manifest rather than a built-in.
+    fn agent_state(
+        dir: &std::path::Path,
+        cfg: eclipse_core::config::ProviderConfig,
+        plugins: eclipse_core::plugins::Plugins,
+    ) -> (Shared, Arc<Agent>) {
+        let store = SessionStore::new(dir.join("sessions"));
+        let agent = Arc::new(
+            Agent::new(
+                Arc::new(Canned),
+                Arc::new(ToolRegistry::default()),
+                store.clone(),
+                "sys".into(),
+                3,
+            )
+            .with_provider_config(cfg)
+            .with_plugins(plugins),
+        );
+        (
+            Arc::new(authed(Some(agent.clone()), store, "m", None)),
+            agent,
+        )
+    }
+
+    fn reasoning_req(body: serde_json::Value) -> HttpRequest<Body> {
+        HttpRequest::post("/api/reasoning")
+            .header("host", "127.0.0.1:8787")
+            .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    }
+
+    /// The reply as JSON: these routes answer with the state a page renders, so a test reads the
+    /// fields rather than substrings of a body.
+    async fn json_body(resp: Response) -> serde_json::Value {
+        serde_json::from_str(&text(resp).await).expect("a JSON reply")
+    }
+
+    /// `#275`: the words a person is offered are the route's own, not a union of every level this
+    /// build knows. `openai` has four rungs and no off switch — `reasoning_effort: "none"` is a
+    /// 400 there — `llamacpp` has three and `none`, a manifest that declares nothing offers
+    /// nothing but says so, and the level in force is the shipped default from `#276`.
+    #[tokio::test]
+    async fn the_submenu_is_served_the_levels_this_route_takes() {
+        use eclipse_core::config::ProviderConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let openai = ProviderConfig {
+            base_url: "http://h:1/v1".into(),
+            model: "m".into(),
+            ..Default::default()
+        };
+        let (st, _agent) = agent_state(dir.path(), openai, Default::default());
+        let body = json_body(
+            router(st)
+                .oneshot(get_req("/api/reasoning", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            body["levels"],
+            json!(["minimal", "low", "medium", "high"]),
+            "four rungs, and no off switch to offer"
+        );
+        assert_eq!(
+            body["effort"],
+            json!("medium"),
+            "the shipped default is what an unconfigured install reasons at"
+        );
+        assert_eq!(body["effort_default"], json!(true));
+        assert_eq!(body["effort_session"], json!(false));
+        assert!(
+            body["configured"].is_null(),
+            "the file sets nothing: {}",
+            body["configured"]
+        );
+        assert_eq!(
+            body["described"]["high"],
+            json!("sends high"),
+            "each row quotes the policy, so a clamp is visible before the click"
+        );
+
+        // llamacpp: `minimal` is mapped, not a rung, so it is not offered; `none` is its off
+        // switch, so it is.
+        let dir = tempfile::tempdir().unwrap();
+        let llama = ProviderConfig {
+            base_url: "http://h:1/v1".into(),
+            model: "mmnuc/inkling-2-mini".into(),
+            profile: Some("llamacpp".into()),
+            ..Default::default()
+        };
+        let (st, _agent) = agent_state(dir.path(), llama, Default::default());
+        let body = json_body(
+            router(st)
+                .oneshot(get_req("/api/reasoning", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(body["levels"], json!(["low", "medium", "high", "none"]));
+        assert_eq!(
+            body["described"]["none"],
+            json!("sends none"),
+            "the off switch is named as the wire takes it"
+        );
+
+        // A profile that declares no reasoning at all: no rows, and the note carries the reason
+        // instead of six dead words.
+        let dir = tempfile::tempdir().unwrap();
+        let plugins_dir = dir.path().join("plugins").join("provider-profile-bare");
+        std::fs::create_dir_all(&plugins_dir).unwrap();
+        std::fs::write(
+            plugins_dir.join("plugin.toml"),
+            "name = \"provider-profile-bare\"\nversion = \"0.1.0\"\napi = 1\n\
+             description = \"a profile that declares no reasoning control\"\n\n\
+             [[provider_profile]]\nname = \"bare\"\n",
+        )
+        .unwrap();
+        let loaded = eclipse_core::plugins::load(&[dir.path().join("plugins")], &[]);
+        let bare = ProviderConfig {
+            base_url: "http://h:1/v1".into(),
+            model: "m".into(),
+            profile: Some("bare".into()),
+            ..Default::default()
+        };
+        let (st, _agent) = agent_state(dir.path(), bare, loaded);
+        let body = json_body(
+            router(st)
+                .oneshot(get_req("/api/reasoning", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            body["levels"],
+            json!([]),
+            "nothing to offer is the honest list for this backend"
+        );
+        assert!(
+            body["note"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("declares no reasoning control"),
+            "and the menu says why: {}",
+            body["note"]
+        );
+    }
+
+    /// `#275`: a click changes the level the *next request body* carries, and nothing else about
+    /// the request. Two identical prompts against a stub endpoint, one at `low` and one at `high`,
+    /// the way `provider.rs`'s dial tests do it — this is the end-to-end version of that.
+    #[tokio::test]
+    async fn a_pick_changes_the_next_request_body_and_nothing_else() {
+        use eclipse_core::config::ProviderConfig;
+
+        let seen: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorder = {
+            let seen = Arc::clone(&seen);
+            Router::new().route(
+                "/v1/chat/completions",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        seen.lock().unwrap().push(body);
+                        Json(json!({
+                            "choices": [{"message": {"role": "assistant", "content": "ok"}}]
+                        }))
+                    }
+                }),
+            )
+        };
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, recorder).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ProviderConfig {
+            base_url: format!("http://{addr}/v1"),
+            model: "m".into(),
+            stream: false,
+            retry_base_delay_ms: 20,
+            ..Default::default()
+        };
+        let (st, agent) = agent_state(dir.path(), cfg, Default::default());
+        let app = router(st);
+        // A runtime model choice is the path that rebuilds a provider from the configuration —
+        // the one a run uses — so the two turns below really go over the socket.
+        let r = app
+            .clone()
+            .oneshot(model_req(json!({ "model": "m" })))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        for level in ["low", "high"] {
+            let r = app
+                .clone()
+                .oneshot(reasoning_req(json!({ "level": level })))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{level}");
+            let body = json_body(r).await;
+            assert_eq!(body["effort"], json!(level));
+            assert_eq!(body["effort_session"], json!(true), "and it says why");
+
+            let r = app
+                .clone()
+                .oneshot(chat_req(json!({ "message": "same prompt" })))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+            let _ = text(r).await; // drain the turn, so the request has certainly been made
+        }
+
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 2, "one request per turn: {seen:?}");
+        assert_eq!(seen[0]["reasoning_effort"], json!("low"), "{:?}", seen[0]);
+        assert_eq!(seen[1]["reasoning_effort"], json!("high"), "{:?}", seen[1]);
+        // The rest of the two bodies is identical: a pick moves one field, not the request.
+        let strip = |mut body: serde_json::Value| {
+            body.as_object_mut().unwrap().remove("reasoning_effort");
+            body
+        };
+        assert_eq!(
+            strip(seen[0].clone()),
+            strip(seen[1].clone()),
+            "two identical prompts, and only the level differs"
+        );
+        assert!(agent.reasoning().overridden(), "a session dial, not a file");
+    }
+
+    /// `#275`: a pick is a fact about this dashboard run. The file is byte-identical afterwards
+    /// and the settings page still reports what the file says — the durable path is that page,
+    /// and it takes effect on the next start.
+    #[tokio::test]
+    async fn a_pick_never_writes_the_config_file() {
+        use eclipse_core::config::ProviderConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[provider]\nbase_url = \"http://h:1/v1\"\nmodel = \"m\"\nreasoning_effort = \"low\"\n",
+        )
+        .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let cfg = ProviderConfig {
+            base_url: "http://h:1/v1".into(),
+            model: "m".into(),
+            reasoning_effort: Some("low".into()),
+            ..Default::default()
+        };
+        let (st, agent) = agent_state(dir.path(), cfg, Default::default());
+        let st = match Arc::try_unwrap(st) {
+            Ok(st) => Arc::new(st.with_config_path(Some(path.clone()), None)),
+            Err(_) => panic!("a state built here is not shared yet"),
+        };
+        let app = router(st);
+
+        let body = json_body(
+            app.clone()
+                .oneshot(reasoning_req(json!({ "level": "high" })))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(body["effort"], json!("high"));
+        assert_eq!(
+            body["configured"],
+            json!("low"),
+            "the row that goes back to the file says what it would go back to"
+        );
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            before,
+            "a click is not a `config set`"
+        );
+        assert_eq!(
+            agent.reasoning().configured(),
+            Some("low"),
+            "the agent still holds the file's level underneath"
+        );
+
+        // And the settings page still reports the file, unchanged.
+        let body = json_body(
+            app.clone()
+                .oneshot(get_req("/api/settings", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let rows = body["settings"]
+            .as_array()
+            .unwrap_or_else(|| panic!("the settings page answers rows: {body}"));
+        let row = rows
+            .iter()
+            .find(|r| r["key"] == json!("provider.reasoning_effort"))
+            .expect("the key is on the settings page");
+        assert_eq!(
+            row["value"],
+            json!("\"low\""),
+            "the page reports the file, not the dashboard's dial"
+        );
+    }
+
+    /// `#275` done-when: `null` is "back to the file", and a level this route cannot take is
+    /// refused with the sentence the policy already writes — not accepted and quietly dropped.
+    #[tokio::test]
+    async fn default_goes_back_to_the_file_and_a_level_the_route_lacks_is_refused() {
+        use eclipse_core::config::ProviderConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ProviderConfig {
+            base_url: "http://h:1/v1".into(),
+            model: "m".into(),
+            reasoning_effort: Some("low".into()),
+            ..Default::default()
+        };
+        let (st, agent) = agent_state(dir.path(), cfg, Default::default());
+        let app = router(st);
+
+        let body = json_body(
+            app.clone()
+                .oneshot(reasoning_req(json!({ "level": "high" })))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(body["effort_session"], json!(true));
+
+        // `null` clears the override: the file is in charge again.
+        let body = json_body(
+            app.clone()
+                .oneshot(reasoning_req(json!({ "level": null })))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(body["effort"], json!("low"));
+        assert_eq!(body["effort_session"], json!(false));
+        assert!(!agent.reasoning().overridden());
+
+        // `none` is not a level this endpoint takes: `openai` has no off switch, and inventing
+        // one is the 400 the policy exists to prevent.
+        let r = app
+            .clone()
+            .oneshot(reasoning_req(json!({ "level": "none" })))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let said = text(r).await;
+        assert!(
+            said.contains("not sent") && said.contains("this route takes"),
+            "the refusal is the policy's sentence plus the vocabulary: {said}"
+        );
+        assert!(!agent.reasoning().overridden(), "a refusal changes nothing");
+
+        // A body with no `level` at all is a mistake, not a reset.
+        let r = app.clone().oneshot(reasoning_req(json!({}))).await.unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]

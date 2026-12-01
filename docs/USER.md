@@ -3663,14 +3663,19 @@ the top of this file).
   not a footnote under the wordmark: it is the most-changed setting in the app. Its menu opens
   upward over the transcript and lists the endpoint's models (with `· current` on the one in force),
   a `back to <configured>` row when a runtime choice is in force, and **Reasoning ›**.
-- **The Reasoning submenu** has two halves and only one of them can work here yet. Showing or
-  hiding reasoning is this page's own display, so it works now and is written nowhere. The head row
-  names the level in force (`effort · high`), which is a fact the server sent; the levels below it
-  are listed and **disabled**. Writing one would need a door `/reasoning` already has and the page
-  does not: the effort is copied into the provider when `eclipse-web` starts, so a menu that wrote
-  it would change the next process, not the next turn. The note under the rows says exactly that —
-  and because the row above follows the dial, `/reasoning high` in a terminal moves it here without
-  a reload.
+- **The Reasoning submenu** is where the effort is turned, and the rows are live. Showing or
+  hiding reasoning is still this page's own display. Below it, the head row names the level in force
+  (`effort · high`) and the rows under it are the words **this route** takes — served by
+  `GET /api/reasoning` from the route's own policy, so `openai` offers `minimal · low · medium ·
+  high` and no `none` (that endpoint answers a 400 to it), while llama.cpp offers its three rungs
+  and `none`, its off switch. The row in force carries a `✓`; a row whose click would be *clamped*
+  says so in its title (`xhigh → sends high` is the backend quoted, not the request echoed back).
+  A model with no field to carry an effort shows the reason instead of six dead words. A click is
+  a live switch on the agent the dashboard runs, so the **next turn** uses it — no restart, and a
+  reload keeps it because the server owns it. `default · back to the file` clears it. The file is
+  never written: the durable write is the settings page, and it takes effect on the next start. A
+  level this route cannot take is refused with the policy's own sentence rather than accepted and
+  quietly dropped.
 - **Keyboard, in the picker.** Enter or Space opens it, `↑`/`↓` (and `Home`/`End`) walk the rows,
   `Reasoning ›` opens its submenu, `Escape` closes one level at a time and hands focus back to the
   button that opened it, and `Tab` leaves. Picking a model keeps the rule `/model` follows: the
