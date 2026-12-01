@@ -712,6 +712,23 @@ mod tests {
         assert!(!found.contains("blob.bin"), "{found}");
     }
 
+    /// #337: these tests share a process and a clock. Two directories made in the same tick must
+    /// still be two directories, or one test's `Drop` deletes the tree another is searching.
+    #[test]
+    fn two_directories_made_together_are_two_directories() {
+        let dirs: Vec<tempdir_lite::Dir> = (0..200).map(|_| tempdir_lite::Dir::new()).collect();
+        let mut seen: Vec<&std::path::Path> = dirs.iter().map(|d| d.path()).collect();
+        seen.sort();
+        seen.dedup();
+        assert_eq!(seen.len(), 200, "every path is its own");
+        for d in &dirs {
+            assert!(
+                d.path().is_dir(),
+                "and every one is there: {}",
+                d.path().display()
+            );
+        }
+    }
     #[test]
     fn a_glob_matches_a_name_the_way_a_person_writes_it() {
         assert!(glob_matches("*.rs", "main.rs"));
@@ -728,17 +745,26 @@ mod tests {
 #[cfg(test)]
 mod tempdir_lite {
     //! A directory that deletes itself, without pulling a dev-dependency in for it.
+    //!
+    //! The name used to be the clock alone (`as_nanos() ^ (pid << 32)`), and that is not a source of
+    //! uniqueness: cargo runs these tests as parallel threads of **one** process, so two of them
+    //! calling `new()` inside the same clock tick got the *same* directory — and the first `Drop`
+    //! then deleted it from under the second, which saw an empty tree and failed with "no match for
+    //! `needle` under .". It happened on a CI runner with a coarse clock (`msrv` on #337) where it
+    //! reads as a search bug. A counter makes the name unique per call, which no clock can promise.
     pub struct Dir(std::path::PathBuf);
 
     impl Dir {
         pub fn new() -> Self {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mut path = std::env::temp_dir();
             let tag: u64 = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_nanos() as u64)
                 .unwrap_or(0)
                 ^ (std::process::id() as u64) << 32;
-            path.push(format!("eclipse-search-{tag:x}"));
+            path.push(format!("eclipse-search-{tag:x}-{seq}"));
             std::fs::create_dir_all(&path).unwrap();
             Self(path)
         }

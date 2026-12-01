@@ -6,6 +6,29 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.11.1] — 2026-12-01
+
+### Added
+
+- **`/yolo` works in the dashboard** (#285), and only because the dashboard can now show it: a `yolo`
+  chip on the stats row, in the alert colour, on screen before the first approval card it does not
+  show. The switch belongs to the server — one `eclipse-web` process serves every tab, so it is read
+  per call by `WebApprover` and a reload shows what is really in force rather than forgetting a mode
+  that is still on — and the answer reports how many calls have run without a card. `eclipse_core`'s
+  `yolo` module is shared by all three fronts now, so the terminal and the browser cannot word one
+  mode two ways.
+
+### Fixed
+
+- **The manual now reaches an install that predates it.** `config init` wrote
+  `~/.eclipse/docs/configuration.html` on a fresh install, but `upgrade` deliberately skipped
+  writing it where no page existed — so every install made before 0.10 had no manual, and those are
+  precisely the installs whose model has to answer "what does this key accept" without one. The
+  upgrade now writes it either way, `install.sh` writes it when a config already existed, and
+  `write_page` writes a `configuration.txt` twin beside the HTML: two readers, two files, and the
+  agent gets one without tags in it. `eclipse-orientation` now names both, plus the `config docs
+  --format text|json` forms, so a model reads the manual instead of guessing at a key.
+
 ## [0.11.0] — 2026-12-01
 
 ### Added

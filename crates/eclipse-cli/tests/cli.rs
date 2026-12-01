@@ -6939,12 +6939,30 @@ fn config_docs_writes_a_self_contained_page_beside_the_config() {
         "no remote assets"
     );
     assert!(html.starts_with("<!doctype html>"), "{html:.200}");
+    // The text twin, for the reader that is not a person. Same rows, no markup: an agent that has
+    // to answer "what does this key accept" should not be stripping tags to find out.
+    let twin = home.path().join(".eclipse/docs/configuration.txt");
+    let text = std::fs::read_to_string(&twin).expect("the text manual sits beside the page");
+    assert!(text.contains("memory_budget_chars"), "{text:.2000}");
+    assert!(text.contains("ECLIPSE_WEB_PASSWORD_HASH"), "{text:.2000}");
+    assert!(
+        !text.contains("<!doctype") && !text.contains("<p>"),
+        "the twin is text, not html: {text:.600}"
+    );
+    assert!(
+        text.len() < html.len(),
+        "and it is the smaller file: {} vs {}",
+        text.len(),
+        html.len()
+    );
     // And `config init` already wrote it: the manual is part of a first install, not an extra step.
     std::fs::remove_file(&page).unwrap();
+    std::fs::remove_file(&twin).unwrap();
     assert!(run(home.path(), &["config", "init", "--force"])
         .status
         .success());
     assert!(page.exists(), "a first install carries its manual");
+    assert!(twin.exists(), "both forms of it");
 }
 
 /// The same rows for a model: `--format json` is what an agent reads when it needs to know what a

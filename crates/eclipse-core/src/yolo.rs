@@ -7,9 +7,14 @@
 //! `/yolo` flips it, and nothing is ever written to `config.toml`. A mode you forgot about must not
 //! become what the next session starts with.
 //!
-//! The flag is shared between the two front ends and read once per turn, which is the whole
+//! The flag is shared between the front ends — the terminal, the plain REPL and the dashboard, which
+//! reads it once per run when it builds its approver — and read per turn, which is the whole
 //! difference from the startup value: `Gate` is chosen at the top of a turn, so a toggle applies to
 //! the next turn rather than to the next process.
+//!
+//! It lives in `eclipse-core` rather than in the CLI for one reason: `/yolo` answers in one
+//! sentence on every surface, and a sentence worded in two crates is a sentence that eventually
+//! says two different things.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;

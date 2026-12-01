@@ -143,6 +143,39 @@ impl Install {
     }
 }
 
+/// `~/.eclipse/docs/` did not exist before 0.10, so every install made before it has no manual —
+/// and those are exactly the installs whose model has to answer "what does this key accept" without
+/// one. An upgrade is where it arrives: written whether or not a page is already there.
+#[test]
+fn an_upgrade_writes_the_manual_an_older_install_never_had() {
+    let i = Install::new();
+    let config_dir = i.home.join(".eclipse");
+    std::fs::create_dir_all(&config_dir).unwrap();
+    std::fs::write(
+        config_dir.join("config.toml"),
+        "version = 1\n[provider]\nmodel = \"stub\"\n",
+    )
+    .unwrap();
+    let page = config_dir.join("docs/configuration.html");
+    let twin = config_dir.join("docs/configuration.txt");
+    assert!(
+        !page.exists(),
+        "starts as an install that predates the manual"
+    );
+
+    i.publish("second");
+    let out = i.upgrade(&["--no-restart"]);
+    assert!(out.status.success(), "{out:?}");
+
+    assert!(page.exists(), "the upgrade wrote the page: {out:?}");
+    let text = std::fs::read_to_string(&twin).expect("and its text twin");
+    assert!(text.contains("memory_budget_chars"), "{text:.2000}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("manual:"),
+        "and says so: {out:?}"
+    );
+}
+
 #[test]
 fn upgrade_without_a_marker_is_refused_naming_the_path_it_looked_for() {
     let home = tempfile::tempdir().unwrap();

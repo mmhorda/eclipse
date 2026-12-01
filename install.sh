@@ -509,6 +509,22 @@ EOF
             ECLIPSE_HOME="$PREFIX" "$BIN_DIR/$NAME" config init
         fi
     fi
+    # The manual, beside the config — `config init` writes it on a fresh install, and an install that
+    # already had a config gets it here. Two files, two readers: the html page for a person,
+    # `configuration.txt` for the agent, which should not have to strip tags or run a program to read
+    # the documentation for that program. `--upgrade` skips it: `eclipse upgrade` refreshes the manual
+    # itself once the new binary is in place, and that is the build the manual has to describe.
+    if [ "$UPGRADE" = 1 ]; then
+        :
+    elif [ "$DRY_RUN" = 1 ]; then
+        say "  would run: $BIN_DIR/$NAME config docs"
+    elif [ -e "$CONFIG_DIR/config.toml" ]; then
+        if ECLIPSE_HOME="$PREFIX" "$BIN_DIR/$NAME" config docs >/dev/null 2>&1; then
+            say "  manual: $CONFIG_DIR/docs/configuration.html and configuration.txt"
+        else
+            say "  could not write the manual beside $CONFIG_DIR/config.toml"
+        fi
+    fi
 
     step "recording the install"
     write_marker
