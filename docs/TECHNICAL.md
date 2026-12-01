@@ -27,8 +27,9 @@ not be verified are marked **(unverified)** and collected under
 
 ## Workspace and crate layout
 
-Cargo workspace, version `0.8.0`, edition 2021, `rust-version = 1.75` (declared, not
-checked in CI), licence `Apache-2.0`.
+Cargo workspace, version `0.9.0`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`.
+The floor is checked: `ci.yml`'s `msrv` job builds and tests on exactly that toolchain, and 1.95 is
+the number that job found rather than the 1.75 the manifests used to claim (#241).
 
 ```
 eclipse-cli      → eclipse-core
