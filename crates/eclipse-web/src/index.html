@@ -88,18 +88,25 @@
     border:1px solid var(--line); border-radius:4px; padding:5px 8px; margin-bottom:6px; }
   #updatepop .why { color:var(--dim); font-size:12px; margin:8px 0 0; }
   #log { flex:1; overflow-y:auto; padding:20px; }
-  .msg { max-width:800px; margin:0 auto 14px; padding:10px 14px; border-radius:8px; white-space:pre-wrap; overflow-wrap:anywhere; }
+  /* The column is the pane (#237). It used to be a letter-sized ribbon centred between two gutters
+     while the sidebar ran to its own edge — two halves of one page, measured differently. There is
+     no maximum width here on purpose: a cap is the thing that made the page read as a document in
+     a window, and a wide one is the only place a long answer is comfortable. */
+  .msg { margin:0 0 14px; white-space:pre-wrap; overflow-wrap:anywhere; }
+  /* Only the person's turn is a block. The model's answer, its reasoning and its tool rows are the
+     page talking, printed the way the terminal prints them — one bubble per turn down the page was
+     a wall of panels that made the conversation look like a form. */
   /* The user's own words: the CLI's blue is the edge, not the fill — a filled block in a
      second colour competed with the answer for the eye. */
-  .msg.user { background:var(--panel); border-left:3px solid var(--user); border-radius:0 8px 8px 0; }
-  .msg.assistant { background:var(--panel); border:1px solid var(--line); }
+  .msg.user { background:var(--panel); border-left:3px solid var(--user); border-radius:0 8px 8px 0; padding:10px 14px; }
+  .msg.assistant { padding:2px 0; }
   .msg.tool { font:12px/1.4 ui-monospace, monospace; color:var(--dim); border-left:3px solid var(--line); border-radius:0; padding:4px 10px; }
-  .msg.approval { border:1px solid var(--accent); background:var(--panel); }
+  .msg.approval { border:1px solid var(--accent); background:var(--panel); border-radius:8px; padding:10px 14px; }
   .msg.approval .meta { color:var(--dim); font-size:12px; margin-top:4px; }
   .msg.approval .actions { margin-top:8px; display:flex; gap:8px; }
   .msg.approval button { border:1px solid var(--line); border-radius:6px; padding:4px 14px; cursor:pointer; color:var(--fg); background:transparent; }
   .msg.approval button.yes { background:var(--accent); color:var(--ink); border:0; font-weight:600; }
-  .msg.error { color:var(--bad); border:1px solid var(--bad); }
+  .msg.error { color:var(--bad); border:1px solid var(--bad); border-radius:8px; padding:10px 14px; }
   /* Folds. A reasoning model can think for a page and a half before it says anything, and a
      write_file carries a whole file in its arguments: both belong behind a summary row, with the
      text one click (or one Enter, on the focused summary) away. <details> gives the keyboard for
@@ -130,10 +137,16 @@
     color:var(--dim); font:11px/1.4 ui-monospace, monospace; padding:1px 9px; cursor:pointer; }
   #thinkall:hover { color:var(--fg); border-color:var(--dim); }
   .msg.composing { opacity:.7; }
-  #form { display:flex; gap:8px; padding:14px 20px; border-top:1px solid var(--line); max-width:840px; width:100%; margin:0 auto; }
+  #form { display:flex; gap:8px; padding:14px 20px; border-top:1px solid var(--line); width:100%; }
   textarea { flex:1; resize:none; background:var(--panel); color:var(--fg); border:1px solid var(--line); border-radius:8px; padding:10px; font:inherit; }
-  button.send { background:var(--accent); color:var(--ink); border:0; border-radius:8px; padding:0 18px; font-weight:600; cursor:pointer; }
-  button.stop { background:transparent; color:var(--dim); border:1px solid var(--line); border-radius:8px; padding:0 12px; cursor:pointer; }
+  /* One control, two states (#236). Two buttons for one job put a dead button on screen next to a
+     live one; and neither had a height, so both stretched to the textarea and read as a slab.
+     It is the height of one line of that textarea, not of the textarea. */
+  button.go { align-self:center; height:34px; min-width:74px; padding:0 16px; border-radius:8px;
+    background:var(--accent); color:var(--ink); border:0; font-weight:600; cursor:pointer; }
+  button.go.stop { background:transparent; color:var(--dim); border:1px solid var(--line); }
+  button.go.stop:hover { color:var(--fg); border-color:var(--bad); }
+  button.go[data-state="starting"] { color:var(--dim); }
   button:disabled { opacity:.5; cursor:default; }
   #status { color:var(--dim); font-size:12px; text-align:center; padding-bottom:8px; }
   #open { display:flex; gap:10px; align-items:baseline; padding:2px 20px 8px; font-size:13px; color:var(--fg); }
@@ -268,8 +281,7 @@
   <div id="status">{{STATUS}}</div>
   <form id="form">
     <textarea id="input" rows="2" placeholder="Message (Enter to send, Shift+Enter for newline)" autofocus></textarea>
-    <button class="send" id="send" type="submit">Send</button>
-    <button class="stop" id="stop" type="button" disabled>Stop</button>
+    <button class="go" id="go" type="button" data-state="idle" aria-label="Send">Send</button>
   </form>
 </main>
 <script>
@@ -288,16 +300,30 @@
   });
   const log = document.getElementById('log');
   const input = document.getElementById('input');
-  const send = document.getElementById('send');
+  const go = document.getElementById('go');
   const status = document.getElementById('status');
   const list = document.getElementById('sessions');
   const openbar = document.getElementById('open');
   const openname = document.getElementById('openname');
   const openid = document.getElementById('openid');
-  const stop = document.getElementById('stop');
+
   const stats = document.getElementById('stats');
   let sessionId = null;
-  let runId = null;   // id of the chat run in flight; Stop cancels it
+  let runId = null;   // id of the chat run in flight; the one control cancels it
+
+  // One control, three states (#236). `starting` is the gap between the press and the run's id
+  // arriving with the `session` event: it says what is happening rather than swallowing the press,
+  // which is what the old second button did while it was enabled with nothing to cancel.
+  function setGo(state) {
+    go.dataset.state = state;
+    go.classList.toggle('stop', state === 'stop');
+    go.textContent = state === 'idle' ? 'Send' : state === 'starting' ? 'Starting…' : 'Stop';
+    go.setAttribute('aria-label',
+      state === 'idle' ? 'Send'
+        : state === 'starting' ? 'Starting — nothing to stop yet'
+        : 'Stop the run in flight');
+    go.disabled = state === 'starting';
+  }
   let busy = false;
   let live = null; // assistant bubble currently being filled by `delta` events
   let thinking = null; // reasoning block currently being filled by `reasoning` events
@@ -1047,6 +1073,7 @@
         setView('session');
         sessionId = data.session_id;
         runId = data.run_id || null;
+        if (runId && busy) setGo('stop');
         // A session that starts while the find box has text would otherwise be prepended into a
         // list of search hits, which is a different list. The box empties and the list comes back.
         if (find.value) dropFind();
@@ -1143,7 +1170,7 @@
     input.value = '';
     input.dataset.last = text.slice(0, 50);
     add('user', text);
-    send.disabled = true; stop.disabled = false; status.textContent = 'thinking…';
+    setGo('starting'); status.textContent = 'thinking…';
     try {
       const resp = await post('/api/chat', { message: text, session_id: sessionId });
       if (resp.status === 401) { location.reload(); return; }
@@ -1176,7 +1203,7 @@
     } catch (e) {
       add('error', String(e));
     } finally {
-      busy = false; send.disabled = false; stop.disabled = true; runId = null;
+      busy = false; setGo('idle'); runId = null;
       status.textContent = ''; input.focus();
       // The store now has the reply, and with it the preview or title the row should show. A
       // session named by a model gets its name from a call that runs beside this turn, so one more
@@ -1188,14 +1215,24 @@
     }
   }
 
-  stop.addEventListener('click', async () => {
+  async function cancelRun() {
     if (!runId) return;
-    stop.disabled = true;
     status.textContent = 'cancelling…';
     try {
       await post('/api/runs/' + encodeURIComponent(runId) + '/cancel');
     } catch (e) {
       add('error', String(e));
+    }
+  }
+
+  // The one control: idle sends, a run in flight stops, and the gap between them says so. It is a
+  // `type="button"` on purpose — a submit button would fire the form's own submit on the same click
+  // and race the cancel.
+  go.addEventListener('click', () => {
+    switch (go.dataset.state) {
+      case 'stop': cancelRun(); break;
+      case 'starting': status.textContent = 'starting — nothing to cancel yet'; break;
+      default: document.getElementById('form').requestSubmit();
     }
   });
   document.getElementById('logout').addEventListener('submit', async e => {

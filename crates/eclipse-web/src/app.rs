@@ -3530,6 +3530,126 @@ mod tests {
         );
     }
 
+    /// `#237`: the transcript and the composer are the pane, and only the person's turn is a block.
+    ///
+    /// The cap was the bug — `max-width:800px; margin:0 auto` on `.msg` and `840px` on `#form` made
+    /// the conversation a ribbon between two gutters while the sidebar ran to its own edge. A test
+    /// that asserts the *absence* is the only kind that stops it coming back, because re-adding a
+    /// cap looks like a tidy-up.
+    #[tokio::test]
+    async fn the_transcript_column_is_the_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        let html = text(
+            router(state(dir.path(), true))
+                .oneshot(get_req("/", "localhost:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let styles = html.split("</style>").next().unwrap_or_default();
+
+        let rule = |selector: &str| -> String {
+            styles
+                .split(selector)
+                .nth(1)
+                .and_then(|rest| rest.split('}').next())
+                .map(|body| body.to_string())
+                .unwrap_or_default()
+        };
+
+        for (selector, what) in [(".msg {", "the transcript"), ("#form {", "the composer")] {
+            let body = rule(selector);
+            assert!(!body.is_empty(), "{selector} is styled");
+            assert!(
+                !body.contains("max-width"),
+                "{what} reaches the pane's edges: {selector} {body}"
+            );
+            assert!(
+                !body.contains("margin:0 auto"),
+                "{what} is not centred in a wider row: {selector} {body}"
+            );
+        }
+        // The gutter is the padding on the scroll box, once.
+        assert!(
+            rule("#log {").contains("padding:20px"),
+            "one gutter, on the box that scrolls"
+        );
+
+        // The model's answer, the reasoning and tool rows carry no frame; the user's turn does.
+        let assistant = rule(".msg.assistant {");
+        assert!(!assistant.contains("background"), "{assistant}");
+        assert!(!assistant.contains("border"), "{assistant}");
+        let user = rule(".msg.user {");
+        assert!(user.contains("background:var(--panel)"), "{user}");
+        assert!(user.contains("border-left:3px solid var(--user)"), "{user}");
+        // A framing turn still gets its padding back, now that `.msg` carries none.
+        assert!(user.contains("padding"), "{user}");
+        assert!(
+            rule(".msg.approval {").contains("padding"),
+            "the approval card"
+        );
+        assert!(
+            rule(".msg.error {").contains("padding"),
+            "the error verdict"
+        );
+    }
+
+    /// `#236`: one control for one job — Send while idle, Stop while a turn runs, small.
+    #[tokio::test]
+    async fn the_composer_has_one_control_with_two_states() {
+        let dir = tempfile::tempdir().unwrap();
+        let html = text(
+            router(state(dir.path(), true))
+                .oneshot(get_req("/", "localhost:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let form = html
+            .split("<form id=\"form\"")
+            .nth(1)
+            .and_then(|rest| rest.split("</form>").next())
+            .expect("the composer form");
+
+        assert_eq!(form.matches("<button").count(), 1, "{form}");
+        assert!(form.contains("id=\"go\""), "{form}");
+        assert!(!html.contains("id=\"send\""), "the second button is gone");
+        assert!(!html.contains("id=\"stop\""), "not hidden, removed");
+
+        // It is a button, not an edge of the textarea.
+        let styles = html.split("</style>").next().unwrap_or_default();
+        let go = styles
+            .split("button.go {")
+            .nth(1)
+            .and_then(|rest| rest.split('}').next())
+            .unwrap_or_default();
+        assert!(go.contains("align-self:center"), "{go}");
+        assert!(go.contains("height:34px"), "{go}");
+
+        // Both states say what they are, and the stop state reaches the cancel route.
+        assert!(
+            html.contains("setGo('starting')"),
+            "the press is acknowledged"
+        );
+        assert!(
+            html.contains("setGo('stop')"),
+            "a run with an id can be stopped"
+        );
+        assert!(html.contains("setGo('idle')"), "and the control comes back");
+        assert!(
+            html.contains("'Stop the run in flight'"),
+            "the accessible name changes with the state"
+        );
+        assert!(
+            html.contains("/cancel"),
+            "the Stop state posts the route the server has"
+        );
+        assert!(
+            html.contains("nothing to cancel yet"),
+            "a press in the gap says so instead of doing nothing"
+        );
+    }
+
     /// `#235`: the cron pane is one view of the main column, and every path that changes that view
     /// closes it. The failure was structural — `main.cron` was a class only the cron button ever
     /// cleared — so the test is structural too: each function that switches the column must route

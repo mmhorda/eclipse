@@ -3562,10 +3562,17 @@ the top of this file).
   declined (`timeout`). Anything other than an explicit approve declines. If you close
   or reload the page while a prompt is pending, the pending approval is cancelled and
   the tool is declined.
-- **Stop.** While a reply is being generated the Send button is disabled and a **Stop**
-  button appears; it sends `POST /api/runs/<run_id>/cancel` (the id arrives in the first
-  stream event) and the run stops at its next boundary, printing `[cancelled]`. The
-  prompt stays in the session and no reply is written, exactly like Ctrl-C in the CLI.
+- **Send is Stop.** One control beside the composer, not two: while nothing is running it says
+  **Send**; from the moment a turn starts it says **Starting…** until the run's id arrives in the
+  first stream event, then **Stop** — a press in that gap says so rather than doing nothing. Stop
+  sends `POST /api/runs/<run_id>/cancel` and the run stops at its next boundary, printing
+  `[cancelled]`. The prompt stays in the session and no reply is written, exactly like Ctrl-C in
+  the CLI.
+- **The column is the pane.** The transcript and the composer run edge to edge inside the main
+  pane — one 20px gutter, no maximum width — so a wide window is a wide answer. Only your own turn
+  is a block (the panel fill and the blue left rule); the model's answer, its reasoning fold and
+  its tool rows sit on the page background with no box, the way the terminal prints them. An
+  approval card and an error keep their frame: they are a question and a verdict, not a turn.
 - **Closing the page stops the run.** If the browser goes away (tab closed, reloaded,
   navigated off) the connection closes and the server cancels that run — it does not keep
   working on an answer nobody will read. That is newer than the old behaviour and is
