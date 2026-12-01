@@ -57,6 +57,16 @@ pub trait ChatProvider: Send + Sync {
     fn take_usage(&self) -> Option<TurnUsage> {
         None
     }
+
+    /// Whether this provider's manifest claims it can read a picture (`#346`).
+    ///
+    /// `false` by default, which is the honest answer for anything that is not an
+    /// OpenAI-compatible client with a profile: a test double or an embedder cannot see, and
+    /// `[vision] mode = "native"` against one refuses the attach instead of sending bytes into a
+    /// void.
+    fn can_see(&self) -> bool {
+        false
+    }
 }
 
 /// The optional knobs `[provider]` exposes: *what we want* sent. The wire profile is the
@@ -559,14 +569,6 @@ impl OpenAiProvider {
         self.dial.effort()
     }
 
-    /// Whether the manifest describing this connection claims it can read a picture (`#346`).
-    ///
-    /// A declaration, not a probe — see [`crate::vision::route_sees`]. The one caller that must
-    /// trust it is `auto`: it has nothing else to go on, and the limitation is documented.
-    pub fn can_see(&self) -> bool {
-        self.profile.vision == Some(true)
-    }
-
     /// The control this backend offers, for a report that has to say whether the level will do
     /// anything.
     pub fn reasoning(&self) -> &Reasoning {
@@ -1016,6 +1018,10 @@ impl OpenAiProvider {
 
 #[async_trait]
 impl ChatProvider for OpenAiProvider {
+    fn can_see(&self) -> bool {
+        self.profile.vision == Some(true)
+    }
+
     async fn chat(&self, messages: &[Message], tools: &[ToolSpec]) -> Result<Message> {
         let started = std::time::Instant::now();
         let resp = self.send(&self.request_body(messages, tools)).await?;

@@ -220,6 +220,72 @@ pub fn cloud(route: &str) -> String {
     )
 }
 
+/// The request sent to the describe route: what the reader asked, plus the pictures.
+///
+/// The instruction is short on purpose. A describe route that editorialises is worse than one that
+/// lists what it sees, because the turn model cannot check it — it is reading the only account of a
+/// picture it will ever get.
+pub fn describe_request(
+    asked: &str,
+    images: &[crate::message::ImagePart],
+) -> Vec<crate::message::Message> {
+    let system = crate::message::Message::system(
+        "You describe images for another model that cannot see them. Say what is in the picture \
+         and answer what is asked about it. Quote text in the picture verbatim, in the language it \
+         is written in. Do not guess: if the picture does not show something, say that it does not. \
+         Keep it under 250 words unless the question needs more.",
+    );
+    let question = if asked.trim().is_empty() {
+        "Describe this picture in enough detail for someone who cannot see it."
+    } else {
+        asked.trim()
+    };
+    let mut user = crate::message::Message::user(question);
+    for image in images {
+        user = user.with_image(image.clone());
+    }
+    vec![system, user]
+}
+
+/// What the turn's model reads in place of a picture, and the reason it is spelled this way: a
+/// model told nothing will answer "I can see…" about something it never looked at.
+pub fn described_block(route: &str, asked: &str, lines: &[String]) -> String {
+    let head = if asked.trim().is_empty() {
+        String::new()
+    } else {
+        format!("{}\n\n", asked.trim())
+    };
+    let (what, it) = if lines.len() == 1 {
+        ("The attached picture was", "it")
+    } else {
+        ("The attached pictures were", "them")
+    };
+    format!(
+        "{head}[{what} described by `{route}`, which can see {it}. You cannot see {it} yourself — \
+         this is a description, not the picture.]\n\n{}",
+        lines.join("\n\n")
+    )
+}
+
+/// Whether a failure is a backend refusing the image part — the one signal `auto` can react to.
+///
+/// A 400 or 422 whose body mentions an image part. Deliberately narrow: a 400 for a bad tool schema
+/// also names fields, and falling back to a description on that would hide the real error behind a
+/// second, different failure.
+pub fn refuses_images(failure: &crate::error::ProviderFailure) -> bool {
+    use crate::error::ProviderFailure;
+    let body = match failure {
+        ProviderFailure::InvalidRequest(http) => http.body.to_ascii_lowercase(),
+        ProviderFailure::Routed { cause, .. } => return refuses_images(cause),
+        _ => return false,
+    };
+    body.contains("image_url")
+        || body.contains("image url")
+        || body.contains("image content")
+        || body.contains("multimodal")
+        || (body.contains("image") && (body.contains("support") || body.contains("unsupported")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

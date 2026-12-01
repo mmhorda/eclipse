@@ -275,6 +275,17 @@ pub struct Agent {
     aux: Arc<dyn ChatProvider>,
     /// The route `aux` came from; `None` when it is the selected route's own provider.
     aux_name: Option<String>,
+    /// `[vision]`: what happens to a picture on a turn (`#346`). Defaulted, so an agent built by
+    /// hand keeps its old behaviour exactly — pictures pass through untouched.
+    vision: crate::config::VisionConfig,
+    /// The route that describes pictures, when `[vision] route` names one. Built once, here, so a
+    /// turn never constructs a provider mid-run and a misconfigured route is a startup error
+    /// rather than something found by attaching a screenshot.
+    sight: Option<Arc<dyn ChatProvider>>,
+    /// That route's name and whether its manifest claims it can see, for the sentence a refusal
+    /// has to name.
+    sight_route: Option<String>,
+    sight_sees: bool,
     /// `[provider] delegate`, for the role table; the tool itself holds the routes.
     delegate_name: Option<String>,
     /// Include prompts/arguments/results in spans. Off by default.
@@ -596,6 +607,10 @@ impl Agent {
             reasoning: std::sync::Arc::new(crate::reasoning::Dial::new(None)),
             aux: Arc::clone(&provider),
             aux_name: None,
+            vision: crate::config::VisionConfig::default(),
+            sight: None,
+            sight_route: None,
+            sight_sees: false,
             delegate_name: None,
             provider,
             tools,
@@ -1053,6 +1068,147 @@ impl Agent {
 
     /// Record the route `[provider] delegate` names, for the role table. The `delegate` tool
     /// is what uses it; this only lets the readouts say so.
+    /// `[vision]`, and the provider that describes a picture when the turn's model cannot see it
+    /// (`#346`). Called by [`Agent::from_config_with_env`] from the config; an agent built by hand
+    /// keeps `auto` with no route, which refuses an attach rather than sending bytes anywhere.
+    pub fn with_sight(
+        mut self,
+        vision: crate::config::VisionConfig,
+        sight: Option<AgentRoute>,
+        sight_sees: bool,
+    ) -> Self {
+        self.vision = vision;
+        if let Some(route) = sight {
+            self.sight_route = Some(route.name);
+            self.sight_sees = sight_sees;
+            self.sight = Some(route.provider);
+        }
+        self
+    }
+
+    /// What the harness does with a picture on this agent, before any request is sent.
+    fn sight_plan(&self, model: &str, pictures: usize) -> crate::vision::Plan {
+        crate::vision::Choice {
+            mode: self.vision.mode,
+            model,
+            pictures,
+            turn_sees: self.provider.can_see(),
+            describe: self
+                .sight_route
+                .as_ref()
+                .map(|route| crate::vision::Describe {
+                    route: route.clone(),
+                    sees: self.sight_sees,
+                    // A route this agent built is described by the sentence when it is refused; the
+                    // locality question was answered where the provider was built, and a provider
+                    // that could not be built is not here at all.
+                    local: true,
+                }),
+            allow_cloud: self.vision.allow_cloud,
+        }
+        .plan()
+    }
+
+    /// Rewrite the turn's pictures as text, or refuse the turn (`#346`).
+    ///
+    /// `described` is the run's cache, keyed by the pictures themselves: the loop rebuilds
+    /// `messages` on every iteration from the stored history, so without this a turn that calls
+    /// three tools would ask the describe route four times about the same screenshot — and the
+    /// transcript would carry four descriptions.
+    async fn sight(
+        &self,
+        session_id: Option<&str>,
+        messages: &mut [crate::message::Message],
+        described: &mut std::collections::HashMap<String, String>,
+        force_describe: bool,
+    ) -> crate::Result<()> {
+        let pictures: usize = messages.iter().map(|m| m.images.len()).sum();
+        if pictures == 0 {
+            return Ok(());
+        }
+        let model = self
+            .provider_cfg
+            .as_ref()
+            .map(|c| c.model.clone())
+            .unwrap_or_else(|| "this model".into());
+        let mut plan = self.sight_plan(&model, pictures);
+        if force_describe {
+            // `auto` said native because the model declared vision, and the backend has just
+            // refused the part. The declaration was wrong; describe it here and try once.
+            if let Some(route) = &self.sight_route {
+                plan = crate::vision::Plan::Describe {
+                    route: route.clone(),
+                };
+            }
+        }
+        match plan {
+            crate::vision::Plan::Native => Ok(()),
+            crate::vision::Plan::Refuse { sentence } => Err(Error::Vision(sentence)),
+            crate::vision::Plan::Describe { route } => {
+                let Some(sight) = &self.sight else {
+                    // The plan only asks for a description when a route exists, so this is a
+                    // hand-built agent whose fields disagree — refuse rather than send bytes
+                    // nowhere.
+                    return Err(Error::Vision(crate::vision::no_native(&model)));
+                };
+                for message in messages.iter_mut() {
+                    if message.images.is_empty() {
+                        continue;
+                    }
+                    let asked = message.content.clone().unwrap_or_default();
+                    let mut lines: Vec<String> = Vec::new();
+                    for (index, image) in message.images.iter_mut().enumerate() {
+                        // A picture described on an earlier turn is not described again: the
+                        // answer is stored beside it, so a session replayed a week later costs
+                        // nothing and reads the same.
+                        if let Some(already) = &image.seen {
+                            lines.push(format!("{} — {already}", image.label()));
+                            continue;
+                        }
+                        let key = image.url.clone();
+                        let text = match described.get(&key) {
+                            Some(text) => text.clone(),
+                            None => {
+                                let description = sight
+                                    .chat(
+                                        &crate::vision::describe_request(
+                                            &asked,
+                                            std::slice::from_ref(image),
+                                        ),
+                                        &[],
+                                    )
+                                    .await?;
+                                let text =
+                                    description.content.unwrap_or_default().trim().to_string();
+                                if text.is_empty() {
+                                    return Err(Error::Vision(format!(
+                                        "the route `{route}` was asked what is in the picture and \
+                                         answered nothing"
+                                    )));
+                                }
+                                described.insert(key, text.clone());
+                                text
+                            }
+                        };
+                        if let (Some(id), Some(seq)) = (session_id, message.seq) {
+                            // A failure to write the note is not a reason to fail the turn: the
+                            // description is in hand either way, and the next turn simply pays for
+                            // it again.
+                            let _ = self.store.set_image_seen(id, seq, index, &text);
+                        }
+                        image.seen = Some(text.clone());
+                        lines.push(format!("{} — {text}", image.label()));
+                    }
+                    // The turn's copy is text now. The pictures stay in the stored history, so a
+                    // reopened session still shows what was sent; this rewrite is the request.
+                    message.images.clear();
+                    message.content = Some(crate::vision::described_block(&route, &asked, &lines));
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub fn with_delegate_route(mut self, name: Option<String>) -> Self {
         self.delegate_name = name;
         self
@@ -1396,6 +1552,47 @@ impl Agent {
             }
             None => None,
         };
+        // `[vision] route`: the provider that describes a picture when the turn's model cannot see
+        // it (`#346`). Built here with the aux route, for the same reason — a misconfigured route
+        // is a startup error, not something found by attaching a screenshot at 1am.
+        let sight = match cfg.vision.route.trim() {
+            "" => None,
+            name => {
+                let route = cfg
+                    .declared_routes()
+                    .into_iter()
+                    .find(|r| r.name == name)
+                    .ok_or_else(|| {
+                        Error::Config(format!(
+                            "vision.route names `{name}`, which is not a route. Routes that \
+                             exist: {}",
+                            cfg.route_names()
+                        ))
+                    })?;
+                let provider = OpenAiProvider::with_dial(
+                    &route.config,
+                    &loaded.provider_profiles(),
+                    Some(std::sync::Arc::clone(&reasoning)),
+                )
+                .map_err(|e| match e {
+                    Error::Config(m) => {
+                        Error::Config(format!("vision route `{}`: {m}", route.name))
+                    }
+                    e => e,
+                })?;
+                Some(AgentRoute {
+                    name: route.name.clone(),
+                    config: route.config.clone(),
+                    provider: Arc::new(provider),
+                })
+            }
+        };
+        // The manifest's claim about that route, asked once: the planner needs it to refuse a
+        // route that would be sent a picture it cannot read.
+        let sight_sees = sight
+            .as_ref()
+            .map(|r| crate::vision::route_sees(&r.config, &loaded.provider_profiles()))
+            .unwrap_or(false);
         let agent = Self::new(
             first_provider,
             Arc::new(registry),
@@ -1425,7 +1622,8 @@ impl Agent {
         .with_hooks(loop_hooks)
         .with_plugins(loaded)
         .with_reasoning(reasoning)
-        .with_trace_content(cfg.agent.trace_content);
+        .with_trace_content(cfg.agent.trace_content)
+        .with_sight(cfg.vision.clone(), sight, sight_sees);
         Ok(match aux {
             Some(aux) => agent.with_aux_route(aux),
             None => agent,
@@ -2177,6 +2375,11 @@ Rules, and an answer that breaks them is thrown away whole:
         // turns verifying what it already built and never delivers it.
         let system = Message::system(&self.system_prompt);
         let mut last_trimmed = crate::context::Trimmed::default();
+        // Descriptions already obtained this run, keyed by the pictures themselves: the loop
+        // rebuilds `messages` from the history on every iteration, so a turn with three tool calls
+        // would otherwise describe the same screenshot four times (`#346`).
+        let mut described: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
         // Consecutive unusable tool calls; reset by any call that parses.
         let mut malformed_in_a_row = 0usize;
         // Whether this run already spent its one retry on a reply that was not the right shape.
@@ -2293,6 +2496,16 @@ Rules, and an answer that breaks them is thrown away whole:
                     .count();
                 messages.splice(at..at, patch.documents.iter().cloned());
             }
+            // `#346`: the last thing done to the request before it goes out. Everything above
+            // may have added a message (a preamble, a hook's history, a document), so the picture
+            // check belongs here, where nothing can slip in behind it.
+            if let Err(refusal) = self
+                .sight(Some(session_id), &mut messages, &mut described, false)
+                .await
+            {
+                *turns = turn + 1;
+                return Err(refusal);
+            }
             let turn_specs: Vec<crate::tools::ToolSpec> = match &patch.active_tools {
                 Some(names) => specs
                     .iter()
@@ -2335,7 +2548,14 @@ Rules, and an answer that breaks them is thrown away whole:
                 "gen_ai.request.model" = %model,
                 "gen_ai.route" = ctx.route_name,
             );
-            let reply = async {
+            // `#346`: a backend that declares vision and then refuses the part gets exactly one
+            // second attempt, with the picture described instead. One, because a loop over a
+            // refusal is a way to spend money failing slowly; the declaration was the lie, and the
+            // second attempt is the same turn read the other way.
+            let mut attempt = 0;
+            let reply = loop {
+                attempt += 1;
+                let reply = async {
                 let reply = tokio::select! {
                     biased;
                     _ = cancel.cancelled() => Err(Error::Cancelled),
@@ -2355,7 +2575,25 @@ Rules, and an answer that breaks them is thrown away whole:
                 }
             }
             .instrument(chat.clone())
-            .await?;
+                .await;
+                let refusable = self.vision.mode == crate::config::VisionMode::Auto
+                    && self.sight_route.is_some()
+                    && reply
+                        .as_ref()
+                        .err()
+                        .and_then(|e| e.provider_failure())
+                        .map(crate::vision::refuses_images)
+                        .unwrap_or(false);
+                if refusable && attempt == 1 {
+                    // The description block the turn model reads says where its account of the
+                    // picture came from, so the fallback needs no event of its own: the reader
+                    // sees the same sentence either way.
+                    self.sight(Some(session_id), &mut messages, &mut described, true)
+                        .await?;
+                    continue;
+                }
+                break reply?;
+            };
             let (reply, mut usage) = reply;
             let elapsed_ms = started.elapsed().as_millis() as u64;
             if usage.latency_ms == 0 {

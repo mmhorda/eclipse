@@ -47,6 +47,13 @@ pub struct ImagePart {
     /// `data:<mime>;base64,<…>` — the wire's own spelling of a picture, so nothing has to
     /// reassemble it at request time.
     pub url: String,
+    /// What a model that can see said about this picture (`#346`), written once.
+    ///
+    /// Kept beside the picture rather than in the prompt: a session replayed a week later must not
+    /// pay for the same description again, and the prompt for a past turn must not change under the
+    /// session that is still talking about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<String>,
 }
 
 impl ImagePart {
@@ -55,7 +62,14 @@ impl ImagePart {
             name: name.into(),
             mime: mime.into(),
             url: url.into(),
+            seen: None,
         }
+    }
+
+    /// This picture, with the description a seeing model gave of it.
+    pub fn with_seen(mut self, text: impl Into<String>) -> Self {
+        self.seen = Some(text.into());
+        self
     }
 
     /// What one picture is called in text a model reads when it cannot see it: the compaction
