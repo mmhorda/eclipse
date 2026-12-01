@@ -956,6 +956,7 @@ fn repl_command(
     spawner: Option<&bg::Spawner>,
     reasoning: &mut reasoning_cli::Live,
     describe: &dyn Fn(Option<&str>) -> String,
+    effort_now: &dyn Fn() -> eclipse_core::reasoning::InForce,
 ) -> Option<ReplStep> {
     use commands::{Front, Parsed};
     if !line.starts_with('/') {
@@ -1059,7 +1060,7 @@ fn repl_command(
         // `#227`: how much it thinks, and how much of it is drawn. The effort half reaches the
         // provider through the dial the agent holds; the display half is a screen, and this screen
         // has no block to fold — the plain REPL prints prose and nothing else.
-        "/reasoning" => match reasoning.apply(arg, describe) {
+        "/reasoning" => match reasoning.apply(arg, describe, effort_now) {
             Ok(said) => {
                 let said = if reasoning_cli::is_display(arg) {
                     format!("{said}\nnote: the plain REPL draws no reasoning block; `eclipse` does")
@@ -1230,6 +1231,7 @@ async fn repl(
             spawner.as_ref(),
             &mut reasoning,
             &|level| agent.describe_effort(level),
+            &|| agent.reasoning_report(),
         );
         reasoning_mode = reasoning.display;
         match step {
@@ -2744,13 +2746,22 @@ async fn real_main() -> Result<()> {
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                 config::save_config_text(&path, &edited)?;
                 match load_config(&cli)?.setting(key) {
-                    Some(s) => println!(
-                        "{} {} (now {}), commented out in {}",
-                        style.green("unset"),
-                        key,
-                        s.rendered(),
-                        path.display()
-                    ),
+                    // `now the default` when the key has one this build stands behind, rather than
+                    // `(not set)`: after `#276` an absent `provider.reasoning_effort` reads as
+                    // `medium`, and a message quoting the empty file would be the one surface
+                    // still calling that "nothing".
+                    Some(s) => {
+                        let now = match (s.value.is_none(), s.rendered_default()) {
+                            (true, Some(default)) => format!("now the default: {default}"),
+                            _ => format!("now {}", s.rendered()),
+                        };
+                        println!(
+                            "{} {} ({now}), commented out in {}",
+                            style.green("unset"),
+                            key,
+                            path.display()
+                        );
+                    }
                     None => println!("{} {} in {}", style.green("unset"), key, path.display()),
                 }
             }
@@ -3825,6 +3836,11 @@ mod tests {
         }
     }
 
+    /// The dial's report for a test that is not about the report: nothing configured, no route.
+    fn no_effort() -> eclipse_core::reasoning::InForce {
+        eclipse_core::reasoning::InForce::default()
+    }
+
     fn repl_status() -> status::Status {
         status::Status::new("m", "h:1", 1000, "/w".into())
     }
@@ -3847,6 +3863,7 @@ mod tests {
                     None,
                     &mut reasoning_for_tests(),
                     &no_backend,
+                    &no_effort,
                 );
                 if c.front.serves(Front::Repl) {
                     // `/set` with no argument is handled and says how to use it, which is not the
@@ -3913,6 +3930,7 @@ mod tests {
                 None,
                 &mut reasoning_for_tests(),
                 &no_backend,
+                &no_effort,
             ) {
                 Some(ReplStep::Refused(why)) => assert!(why.contains("unknown"), "{word}: {why}"),
                 _ => panic!("{word:?} ran"),
@@ -3935,7 +3953,8 @@ mod tests {
                 None,
                 None,
                 &mut reasoning_for_tests(),
-                &no_backend
+                &no_backend,
+                &no_effort,
             )
             .is_none());
         }
@@ -3955,6 +3974,7 @@ mod tests {
             None,
             &mut reasoning_for_tests(),
             &no_backend,
+            &no_effort,
         ) else {
             panic!("/help did not print");
         };
@@ -3990,6 +4010,7 @@ mod tests {
             None,
             &mut reasoning_for_tests(),
             &no_backend,
+            &no_effort,
         ) else {
             panic!("/profile did not answer");
         };
@@ -4015,6 +4036,7 @@ mod tests {
             None,
             &mut reasoning_for_tests(),
             &no_backend,
+            &no_effort,
         ) else {
             panic!("/profile list did not answer");
         };
@@ -4035,6 +4057,7 @@ mod tests {
             None,
             &mut reasoning_for_tests(),
             &no_backend,
+            &no_effort,
         ) else {
             panic!("a profile cannot be switched into");
         };
@@ -4078,6 +4101,7 @@ mod tests {
             Some(&spawner),
             &mut reasoning_for_tests(),
             &no_backend,
+            &no_effort,
         ) else {
             panic!("/tasks did not print");
         };
@@ -4097,6 +4121,7 @@ mod tests {
             Some(&spawner),
             &mut reasoning_for_tests(),
             &no_backend,
+            &no_effort,
         ) else {
             panic!("a running task must not be opened");
         };
@@ -4117,6 +4142,7 @@ mod tests {
             Some(&spawner),
             &mut reasoning_for_tests(),
             &no_backend,
+            &no_effort,
         ) else {
             panic!("a finished task opens");
         };
@@ -4135,6 +4161,7 @@ mod tests {
             Some(&spawner),
             &mut reasoning_for_tests(),
             &no_backend,
+            &no_effort,
         ) else {
             panic!("nothing matched, nothing opened");
         };
@@ -4156,6 +4183,7 @@ mod tests {
             None,
             &mut reasoning_for_tests(),
             &no_backend,
+            &no_effort,
         ) else {
             panic!("/id did not print");
         };
@@ -4171,7 +4199,8 @@ mod tests {
                 None,
                 None,
                 &mut reasoning_for_tests(),
-                &no_backend
+                &no_backend,
+                &no_effort,
             ),
             Some(ReplStep::Say(_))
         ));

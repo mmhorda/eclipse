@@ -12,7 +12,7 @@
 //! The words are one table for both fronts, so `/help`, Tab completion and the two `match` arms
 //! cannot drift.
 
-use eclipse_core::reasoning::{self, Dial};
+use eclipse_core::reasoning::{self, InForce};
 
 /// What a `/reasoning <word>` changes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -126,22 +126,21 @@ fn checked_level(word: &str) -> Result<String, String> {
 
 /// The report `/reasoning` prints: what is in force, and what it becomes on this backend.
 ///
-/// `wire` is the sentence the policy produced for the level in force. It is passed in rather than
-/// worked out here because only the provider knows which policy its model resolved to — and a
-/// report that guessed would be the thing this verb exists to stop.
-pub fn report(dial: &Dial, wire: &str, display: Mode) -> String {
-    let in_force = dial.effort();
+/// Built from [`InForce`] rather than from the dial plus a sentence: the level, its origin and the
+/// backend's answer are one report (`#264`, `#276`), and `/reasoning` is the third surface that
+/// describes the same dial — a second formatter here is how the terminal and the read-out start
+/// disagreeing about one session.
+pub fn report(in_force: &InForce, display: Mode) -> String {
     let mut out = String::new();
+    out.push_str(&format!("effort: {}\n", in_force.in_force));
     out.push_str(&format!(
-        "effort: {}{}\n",
-        in_force.as_deref().unwrap_or("(unset)"),
-        match (dial.overridden(), dial.configured()) {
-            (true, Some(configured)) => format!(" (this session; config.toml says {configured})"),
-            (true, None) => " (this session; config.toml sets nothing)".to_string(),
-            (false, _) => String::new(),
+        "  on this backend  {}\n",
+        if in_force.resolved.is_empty() {
+            "(unknown)"
+        } else {
+            &in_force.resolved
         }
     ));
-    out.push_str(&format!("  on this backend  {wire}\n"));
     out.push_str(&format!("  display          {}\n", display.word()));
     out.push('\n');
     out.push_str("levels: ");
@@ -192,19 +191,18 @@ impl Live {
 
     /// Run one `/reasoning ...` and return what to print.
     ///
-    /// `describe` is asked twice at most, with the level that will be in force *after* this call —
-    /// which is why it takes the level rather than reading a field.
+    /// `describe` is asked for the level that will be in force *after* this call — which is why it
+    /// takes the level rather than reading a field. `now` is the dial's whole report, for the arms
+    /// that describe the state rather than change it; both are closures for the same reason
+    /// (the backend and the route can change under a live dial, `/model` being the way).
     pub fn apply(
         &mut self,
         arg: &str,
         describe: &dyn Fn(Option<&str>) -> String,
+        now: &dyn Fn() -> InForce,
     ) -> Result<String, String> {
         match parse(arg)? {
-            Change::Report => Ok(report(
-                &self.dial,
-                &describe(self.dial.effort().as_deref()),
-                self.display,
-            )),
+            Change::Report => Ok(report(&now(), self.display)),
             Change::Effort(level) => {
                 self.dial.set_session(Some(level.clone()));
                 Ok(format!(
@@ -234,13 +232,22 @@ impl Live {
             }
             Change::Reset => {
                 self.dial.clear_session();
-                Ok(match self.dial.effort() {
-                    Some(configured) => format!(
-                        "effort: {configured} — the session override is gone, config.toml is in charge"
+                let now = now();
+                let tail = match (self.dial.configured(), now.by_default) {
+                    (Some(_), _) => "config.toml is in charge".to_string(),
+                    (None, true) => format!(
+                        "nothing is configured, so `{}` is what this backend sends by default",
+                        now.label
                     ),
-                    None => "effort: (unset) — the session override is gone and nothing is configured"
-                        .to_string(),
-                })
+                    (None, false) => format!(
+                        "nothing is configured and this backend declares no default, so {}",
+                        reasoning::NOT_SENT
+                    ),
+                };
+                Ok(format!(
+                    "effort: {} — the session override is gone; {tail}",
+                    now.label
+                ))
             }
             Change::Display(mode) => {
                 self.display = mode;
@@ -263,6 +270,7 @@ impl Live {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eclipse_core::reasoning::Dial;
 
     #[test]
     fn one_word_is_a_level_and_the_display_words_are_their_own() {
@@ -300,10 +308,18 @@ mod tests {
         assert!(parse("--global").unwrap_err().contains("needs a level"));
     }
 
+    /// A report built the way the live session builds one: the dial plus the route's declared
+    /// default, which is what `/reasoning` and the read-out share.
+    fn report_of(dial: &Dial, default: Option<&str>) -> InForce {
+        dial.in_force_report(default)
+    }
+
     #[test]
     fn the_report_names_the_session_override_only_when_there_is_one() {
         let dial = Dial::new(Some("low".into()));
-        let quiet = report(&dial, "sends low", Mode::Folded);
+        let mut quiet = report_of(&dial, None);
+        quiet.resolved = "sends low".into();
+        let quiet = report(&quiet, Mode::Folded);
         assert!(quiet.contains("effort: low\n"), "{quiet}");
         assert!(
             !quiet.contains("(this session"),
@@ -311,7 +327,7 @@ mod tests {
              {quiet}"
         );
         dial.set_session(Some("high".into()));
-        let loud = report(&dial, "sends high", Mode::Folded);
+        let loud = report(&report_of(&dial, None), Mode::Folded);
         assert!(
             loud.contains("effort: high (this session; config.toml says low)"),
             "{loud}"
@@ -324,15 +340,33 @@ mod tests {
     /// as clamped, and a backend with no dial says so.
     #[test]
     fn the_backend_sentence_comes_from_the_policy() {
+        // The two closures `/reasoning` is handed: the sentence for a level, and the dial's whole
+        // report. Both read the same route, which is the point of a session that can `/model`.
+        fn say(
+            policy: Option<reasoning::Policy>,
+        ) -> (impl Fn(Option<&str>) -> String, impl Fn() -> InForce) {
+            let policy = std::sync::Arc::new(policy);
+            let describe = {
+                let policy = policy.clone();
+                move |level: Option<&str>| match policy.as_ref() {
+                    Some(policy) => policy.describe(level),
+                    None => "sent as-is (this backend declares no reasoning control)".to_string(),
+                }
+            };
+            let now = move || InForce {
+                resolved: match policy.as_ref() {
+                    Some(policy) => policy.describe(None),
+                    None => "sent as-is (this backend declares no reasoning control)".to_string(),
+                },
+                ..InForce::default()
+            };
+            (describe, now)
+        }
+
         let policy = reasoning::Policy::llamacpp();
-        let say = |policy: Option<reasoning::Policy>| {
-            move |level: Option<&str>| match &policy {
-                Some(policy) => policy.describe(level),
-                None => "sent as-is (this backend declares no reasoning control)".to_string(),
-            }
-        };
         let mut clamped = Live::bare(std::sync::Arc::new(Dial::new(None)));
-        let said = clamped.apply("xhigh", &say(Some(policy))).unwrap();
+        let (describe, now) = say(Some(policy));
+        let said = clamped.apply("xhigh", &describe, &now).unwrap();
         assert!(said.contains("effort: xhigh"), "{said}");
         assert!(said.contains("xhigh → sends high"), "{said}");
         assert!(said.contains("--global xhigh"), "{said}");
@@ -343,25 +377,39 @@ mod tests {
             off: Some("none".into()),
             ..Default::default()
         };
+        let (describe, now) = say(Some(off_only));
         let mut said = Live::bare(std::sync::Arc::new(Dial::new(None)))
-            .apply("high", &say(Some(off_only)))
+            .apply("high", &describe, &now)
             .unwrap();
         assert!(said.contains("no levels"), "{said}");
+        let (describe, now) = say(None);
         said = Live::bare(std::sync::Arc::new(Dial::new(None)))
-            .apply("high", &say(None))
+            .apply("high", &describe, &now)
             .unwrap();
         assert!(said.contains("sent as-is"), "{said}");
     }
-
+    /// A route that declares no default and a file that sets nothing: the report says nothing goes
+    /// on the wire — the same answer the request body gives — instead of inventing the shipped
+    /// level or leaving a bare `(unset)` to mean two different things (`#276`).
     #[test]
-    fn an_unset_effort_says_unset_rather_than_naming_a_default() {
+    fn an_unset_effort_says_nothing_is_sent_rather_than_naming_a_default() {
         let dial = Dial::new(None);
-        let said = report(
-            &dial,
-            "not sent: nothing asked and this backend declares no default",
-            Mode::Hidden,
+        let mut report = dial.in_force_report(None);
+        report.resolved = "not sent: nothing asked and this backend declares no default".into();
+        let said = super::report(&report, Mode::Hidden);
+        assert!(said.contains("effort: not sent\n"), "{said}");
+        assert!(
+            said.contains("not sent: nothing asked and this backend declares no default"),
+            "the backend's reason is the sentence: {said}"
         );
-        assert!(said.contains("effort: (unset)"), "{said}");
         assert!(said.contains("display          hidden"), "{said}");
+
+        // The shipped case: the file says nothing and the backend declares medium.
+        let shipped = dial.in_force_report(Some(reasoning::SHIPPED_DEFAULT));
+        let said = super::report(&shipped, Mode::Hidden);
+        assert!(
+            said.contains("effort: medium (this backend's default; config.toml sets nothing)"),
+            "{said}"
+        );
     }
 }

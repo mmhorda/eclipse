@@ -32,6 +32,11 @@ max_tokens_field = "max_tokens"
 field = "reasoning_effort"
 levels = ["low", "medium", "high"]
 off = "none"
+# What a request carries when nobody set `[provider] reasoning_effort`. `medium` is what this
+# profile ships: a level every model below was measured to take, and the one the starter config
+# names on a live line. A per-model entry that declares no default (the off-only shape) still
+# sends nothing — there a graded level would be a level the server ignores.
+default = "medium"
 
 [provider_profile.reasoning.map]
 # `minimal` on llama.cpp with a Qwen3-family template is not "a little thinking" — measured on
@@ -69,9 +74,9 @@ max = "high"
 # 233 / 115, `none` 0 / 43, and `xhigh` behaves as `high`. A real dial, three rungs, no ceiling
 # above `high` — the profile's own policy, stated here so a future build that changes it is one
 # line away from being fixed.
-"mmnuc/inkling-2-mini" = { field = "reasoning_effort", levels = ["low", "medium", "high"], off = "none", map = { minimal = "low", xhigh = "high", max = "high" } }
+"mmnuc/inkling-2-mini" = { field = "reasoning_effort", levels = ["low", "medium", "high"], off = "none", default = "medium", map = { minimal = "low", xhigh = "high", max = "high" } }
 
 # PC1's 125B. Measured 2026-12-01: `low` 20 reasoning tokens, `high` 63 (the default), `none` 0
 # and `xhigh` = `high`. Same shape as Inkling, and `minimal` measured as an off switch — the map
 # above is what keeps an enabled ask from landing there.
-"pc1/qwen-3.8-125b" = { field = "reasoning_effort", levels = ["low", "medium", "high"], off = "none", map = { minimal = "low", xhigh = "high", max = "high" } }
+"pc1/qwen-3.8-125b" = { field = "reasoning_effort", levels = ["low", "medium", "high"], off = "none", default = "medium", map = { minimal = "low", xhigh = "high", max = "high" } }

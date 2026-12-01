@@ -20,6 +20,22 @@ use std::collections::BTreeMap;
 /// not have must not quietly cost more than the one that was asked for.
 pub const LADDER: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
 
+/// The level an install reasons at when nobody said otherwise: the `default` both shipped profiles
+/// declare, and the line `config init` writes live into `config.toml`.
+///
+/// One constant because the two answers are one fact (`#276`). A starter file that says `medium`
+/// while the resolver says nothing is the drift that makes a fresh install's read-out contradict
+/// its own config — the starter's key is not a second opinion, it is the same answer written down
+/// where the operator can see and edit it.
+pub const SHIPPED_DEFAULT: &str = "medium";
+
+/// What the read-out says when the next request carries no reasoning field at all.
+///
+/// Not `(unset)`: after `#276` an unset *file* means the level above, so the only thing left for
+/// this label to mean is "nothing goes on the wire" — which is a fact about the backend, not a gap
+/// in the configuration, and it should read like one.
+pub const NOT_SENT: &str = "not sent";
+
 /// The levels a `/reasoning` argument may name. `none` is here because it is also the off switch on
 /// every backend measured so far; a manifest that has no disable maps it to nothing instead.
 pub fn is_level(word: &str) -> bool {
@@ -170,6 +186,11 @@ fn put(field: &str, value: serde_json::Value) -> serde_json::Value {
 impl Policy {
     /// The real OpenAI API's graded vocabulary. No off switch: `reasoning_effort: "none"` is not
     /// something that endpoint accepts, and inventing it would be a 400.
+    ///
+    /// `default = medium` is what a fresh install reasons at (`#276`): a route nobody configured
+    /// still gets a level this wire is known to take, and a route that declares no policy at all
+    /// still gets no field. `SHIPPED_DEFAULT` is the same answer the starter file writes live, and
+    /// the test below is what keeps the two from drifting apart.
     pub fn openai() -> Self {
         Self {
             field: "reasoning_effort".into(),
@@ -183,13 +204,17 @@ impl Policy {
                 "high".into(),
             ],
             map: BTreeMap::new(),
-            default: None,
+            default: Some(SHIPPED_DEFAULT.into()),
         }
     }
 
     /// What a llama.cpp server was measured to take on this fleet: a graded dial on some models,
     /// `none` as the off switch everywhere, `minimal` silently meaning "no thinking", and nothing
     /// above `high`. A model that ignores the graded levels overrides this in a manifest.
+    ///
+    /// `default = medium` for the reason `openai` declares it; a per-model entry that declares no
+    /// default (the off-only gemma shape) sends nothing, which is what a graded level would be
+    /// there: a level the server ignores, reported as if it had worked.
     pub fn llamacpp() -> Self {
         let mut map = BTreeMap::new();
         map.insert("minimal".to_string(), "low".to_string());
@@ -202,7 +227,7 @@ impl Policy {
             ollama_off: None,
             levels: vec!["low".into(), "medium".into(), "high".into()],
             map,
-            default: None,
+            default: Some(SHIPPED_DEFAULT.into()),
         }
     }
 
@@ -478,9 +503,7 @@ pub struct Dial {
 impl Dial {
     pub fn new(configured: Option<String>) -> Self {
         Self {
-            configured: configured
-                .map(|c| c.trim().to_lowercase())
-                .filter(|c| !c.is_empty()),
+            configured: clean(configured.as_deref()),
             session: std::sync::Mutex::new(None),
         }
     }
@@ -520,22 +543,71 @@ impl Dial {
     }
 
     /// The level in force, with the one clause that makes an override visible: `high`,
-    /// `high (this session; config.toml says low)`, or `(unset)`.
+    /// `high (this session; config.toml says low)`, `medium (this backend's default; config.toml
+    /// sets nothing)`, or `not sent`.
     ///
     /// This is the read-out's wording and `/reasoning`'s, from one function, so the line under the
-    /// composer cannot claim a level the report does not. `(unset)` is a fact, not a shrug: a
-    /// process that was told nothing sends nothing, and guessing `medium` there would be the same
-    /// second opinion this dial exists to prevent.
+    /// composer cannot claim a level the report does not. Three answers, because a dial has three:
+    /// the session asked (`/reasoning high`), the file asked, or neither did and the route's own
+    /// policy supplies the shipped default (`#276`). `not sent` is the fourth case and a fact, not
+    /// a shrug: the backend takes no level, or nobody declared one, so the field is not on the wire.
     pub fn in_force(&self) -> String {
-        let level = self.effort().unwrap_or_else(|| "(unset)".to_string());
-        if !self.overridden() {
-            return level;
-        }
-        match self.configured() {
-            Some(configured) => format!("{level} (this session; config.toml says {configured})"),
-            None => format!("{level} (this session; config.toml sets nothing)"),
+        self.resolution(None).1
+    }
+
+    /// What is in force, and where it came from: `(level, wording)`.
+    ///
+    /// `default` is the route's declared default — [`crate::provider::Reasoning::declared_default`]
+    /// — and it is a parameter rather than a field because a route changes under a live dial
+    /// (`/model`), and a copy taken at construction is how a read-out starts describing a backend
+    /// the session left behind.
+    fn resolution(&self, default: Option<&str>) -> (Option<String>, String) {
+        let session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let session_level = session.clone();
+        drop(session);
+        match session_level {
+            // `/reasoning <level>`: the session's own answer, and it says so.
+            Some(Some(level)) => {
+                let said = match self.configured() {
+                    Some(configured) => {
+                        format!("{level} (this session; config.toml says {configured})")
+                    }
+                    None => format!("{level} (this session; config.toml sets nothing)"),
+                };
+                (Some(level), said)
+            }
+            // `/reasoning default` after an override, or an override that asked for nothing:
+            // the session decided, and what it decided is "no field".
+            Some(None) => {
+                let said = match self.configured() {
+                    Some(configured) => {
+                        format!("{NOT_SENT} (this session; config.toml says {configured})")
+                    }
+                    None => format!("{NOT_SENT} (this session; config.toml sets nothing)"),
+                };
+                (None, said)
+            }
+            None => match self.configured() {
+                Some(configured) => (Some(configured.to_string()), configured.to_string()),
+                // Nobody set it: the route's declared default is the shipped answer, and the
+                // wording says so rather than pretending the file named it.
+                None => match clean(default) {
+                    Some(level) => (
+                        Some(level.clone()),
+                        format!("{level} (this backend's default; config.toml sets nothing)"),
+                    ),
+                    None => (None, NOT_SENT.to_string()),
+                },
+            },
         }
     }
+}
+
+/// A level as the dial holds them: trimmed, lowercased, empty means absent.
+fn clean(level: Option<&str>) -> Option<String> {
+    level
+        .map(|l| l.trim().to_lowercase())
+        .filter(|l| !l.is_empty())
 }
 
 /// The effort in force, in the forms each surface needs (`#264`).
@@ -545,12 +617,16 @@ impl Dial {
 /// answering it differently — three of them by silence.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct InForce {
-    /// `high`, or `(unset)` — the read-out's form, short enough for a line that is already full.
+    /// `high`, or `not sent` — the read-out's form, short enough for a line that is already full.
     pub label: String,
     /// `high (this session; config.toml says low)` — `/reasoning`'s and `/status`'s form.
     pub in_force: String,
     /// Whether `/reasoning` moved it for this process.
     pub session: bool,
+    /// The level came from the backend's declared default, not from the file or the session: the
+    /// one origin a reader would otherwise have to guess at, because nothing in `config.toml` says
+    /// it.
+    pub by_default: bool,
     /// What that level becomes on the route in force, in the provider's own words. Empty when
     /// nobody could resolve it — a read-out that filled this in from a table would be the second
     /// guess `/reasoning` exists to prevent.
@@ -565,23 +641,47 @@ impl InForce {
     /// disagreeing with a command about the same session (`#264`).
     pub fn sentence(&self) -> String {
         if self.resolved.is_empty() {
-            self.in_force.clone()
-        } else {
-            format!("{} · on this backend: {}", self.in_force, self.resolved)
+            return self.in_force.clone();
         }
+        // "not sent" is already the whole answer, and the backend's reason stands in for it:
+        // "not sent · on this backend: not sent: nothing asked" is one contradiction too many.
+        if self.label == NOT_SENT {
+            return self.resolved.clone();
+        }
+        format!("{} · on this backend: {}", self.in_force, self.resolved)
     }
 }
 
 impl Dial {
-    /// The dial's own half of [`InForce`]: what it will ask for, and whether the session is why.
-    pub fn in_force_report(&self) -> InForce {
+    /// The dial's own half of [`InForce`]: what it will ask for, why, and what that becomes.
+    ///
+    /// `default` is the route in force's declared default (`#276`): `Some("medium")` on both
+    /// shipped profiles, `None` for a backend that declares no policy or no default. With no
+    /// session override and no file value, that is the level the next request carries — and the
+    /// label says `not sent`, not a guessed level, when even that is absent.
+    pub fn in_force_report(&self, default: Option<&str>) -> InForce {
+        let (level, in_force) = self.resolution(default);
         InForce {
-            label: self.effort().unwrap_or_else(|| "(unset)".to_string()),
-            in_force: self.in_force(),
+            label: level.clone().unwrap_or_else(|| NOT_SENT.to_string()),
+            by_default: level.is_some() && !self.overridden() && self.configured().is_none(),
+            in_force,
             session: self.overridden(),
             resolved: String::new(),
         }
     }
+}
+
+/// The whole report for a dial and the route behind it: the one construction every front uses.
+///
+/// `control` is what the next request's route resolves to ([`crate::provider::Reasoning`]), and it
+/// supplies both halves the dial cannot answer alone — the declared default (`#276`) and the
+/// backend's own sentence for what a level becomes. `Agent::reasoning_report()`, the full-screen
+/// read-out and `/reasoning` all call this, so a surface cannot describe the dial differently from
+/// the command that moved it.
+pub fn report_for(dial: &Dial, control: Option<&crate::provider::Reasoning>) -> InForce {
+    let mut report = dial.in_force_report(control.and_then(|c| c.declared_default()));
+    report.resolved = sentence(control, dial.effort().as_deref());
+    report
 }
 
 /// A dial every route of one session shares.
@@ -644,7 +744,7 @@ mod tests {
     }
 
     /// The read-out's wording, from the dial itself: what is in force, whether that is a session
-    /// override, and never a guessed level where nothing was asked.
+    /// override, and never a guessed level where nothing was asked (`#276`).
     #[test]
     fn in_force_names_the_level_and_says_when_the_session_moved_it() {
         let dial = Dial::new(Some("low".into()));
@@ -654,19 +754,89 @@ mod tests {
         dial.set_session(None);
         assert_eq!(
             dial.in_force(),
-            "(unset) (this session; config.toml says low)",
-            "asking for nothing is a decision, and (unset) is what it will send"
+            "not sent (this session; config.toml says low)",
+            "asking for nothing is a decision, and no field is what it will send"
         );
         dial.clear_session();
         assert_eq!(dial.in_force(), "low");
 
-        // Nothing configured, nothing asked: `(unset)` and no invented `medium`.
+        // Nothing configured and a route that declares nothing: `not sent`, not a guessed level.
         let bare = Dial::new(None);
-        assert_eq!(bare.in_force(), "(unset)");
+        assert_eq!(bare.in_force(), NOT_SENT);
         bare.set_session(Some("high".into()));
         assert_eq!(
             bare.in_force(),
             "high (this session; config.toml sets nothing)"
+        );
+    }
+
+    /// `#276`: what a fresh install looks like. The file says nothing, the route declares a
+    /// default, and the read-out answers with the level the request will carry — saying where it
+    /// came from, because `config.toml` does not.
+    #[test]
+    fn a_policy_that_declares_a_default_resolves_it_and_says_the_file_did_not() {
+        let bare = Dial::new(None);
+        let report = bare.in_force_report(Some(SHIPPED_DEFAULT));
+        assert_eq!(report.label, SHIPPED_DEFAULT);
+        assert_eq!(
+            report.in_force,
+            "medium (this backend's default; config.toml sets nothing)"
+        );
+        assert!(report.by_default, "the origin is the backend, not the file");
+        assert!(!report.session);
+
+        // The file wins over the default, and the wording goes quiet about it.
+        let filed = Dial::new(Some("low".into())).in_force_report(Some(SHIPPED_DEFAULT));
+        assert_eq!(filed.label, "low");
+        assert_eq!(filed.in_force, "low");
+        assert!(!filed.by_default);
+
+        // A session override wins over both.
+        let dial = Dial::new(None);
+        dial.set_session(Some("high".into()));
+        let over = dial.in_force_report(Some(SHIPPED_DEFAULT));
+        assert_eq!(over.label, "high");
+        assert_eq!(
+            over.in_force,
+            "high (this session; config.toml sets nothing)"
+        );
+        assert!(!over.by_default);
+
+        // A route that declares no default still sends nothing, and the label says so rather
+        // than claiming the level that is not on its wire.
+        let undeclared = bare.in_force_report(None);
+        assert_eq!(undeclared.label, NOT_SENT);
+        assert_eq!(undeclared.in_force, NOT_SENT);
+        assert!(!undeclared.by_default);
+    }
+
+    /// The two shipped profiles are the reason `medium` is the answer, and the starter file is the
+    /// same answer written down. One test, because the alternative is the drift `#245` exists to
+    /// prevent: a file that says `medium` over a resolver that says nothing.
+    #[test]
+    fn the_shipped_profiles_and_the_starter_file_agree_on_the_default() {
+        for policy in [Policy::openai(), Policy::llamacpp()] {
+            assert_eq!(
+                policy.default_effort(),
+                Some(SHIPPED_DEFAULT),
+                "a shipped profile declares the level the starter file names"
+            );
+            assert_eq!(
+                policy.resolve(None),
+                Wire::Set(serde_json::Value::String(SHIPPED_DEFAULT.into())),
+                "and an unconfigured request carries it"
+            );
+        }
+        let starter = crate::config::Config::from_toml_str(crate::config::STARTER_CONFIG)
+            .expect("the starter config parses");
+        assert_eq!(
+            starter.provider.reasoning_effort.as_deref(),
+            Some(SHIPPED_DEFAULT),
+            "`config init` writes the same level on a live line"
+        );
+        assert!(
+            crate::config::STARTER_CONFIG.contains(SHIPPED_DEFAULT),
+            "and it is on a line a person can read"
         );
     }
 

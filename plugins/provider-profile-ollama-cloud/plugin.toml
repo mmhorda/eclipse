@@ -32,6 +32,9 @@ off = "none"
 # host matcher decides: 11434, or a host label naming Ollama. `ollama.com` is neither, so this
 # profile never sends `think` — and a local `http://127.0.0.1:11434/v1` with the same profile does.
 ollama_off = { think = false }
+# What a request carries when nobody set `[provider] reasoning_effort` (`#276`): the shipped level,
+# which is on this ladder too.
+default = "medium"
 
 [provider_profile.reasoning.map]
 minimal = "low"

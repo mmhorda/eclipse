@@ -136,6 +136,17 @@ impl Setting {
             None => "(not set)".to_string(),
         }
     }
+
+    /// The default in the same form [`Self::rendered`] uses, when this build has one for the key.
+    ///
+    /// Not every absent key has a default (an API key has none), which is why it is an `Option`
+    /// and why `config keys` prints nothing rather than `(not set)` twice.
+    pub fn rendered_default(&self) -> Option<String> {
+        if self.secret {
+            return None;
+        }
+        self.default.as_ref().map(render)
+    }
 }
 
 impl fmt::Display for Setting {
@@ -202,6 +213,22 @@ const NOT_SETTINGS: &[&str] = &[
     "no_mcp",
 ];
 
+/// A key that is absent by default but still has an answer this build stands behind.
+///
+/// `provider.reasoning_effort` is the one: `ProviderConfig::default()` leaves it `None` on purpose
+/// (`unset = do not send` is what keeps an undeclared backend from being handed a field it may
+/// 400 on), while the two shipped profiles declare `medium` as their default (`#276`). So the key
+/// has a default a person can read — the level a fresh install resolves — without the config struct
+/// claiming every backend understands it.
+fn absent_default(section: &str, key: &str) -> Option<toml::Value> {
+    match (section, key) {
+        ("provider", "reasoning_effort") => Some(toml::Value::String(
+            crate::reasoning::SHIPPED_DEFAULT.into(),
+        )),
+        _ => None,
+    }
+}
+
 /// A TOML value as one line: strings quoted and escaped, everything else as TOML writes it.
 fn render(value: &toml::Value) -> String {
     match value {
@@ -261,7 +288,7 @@ impl Config {
                 section: (*section).to_string(),
                 key: (*key).to_string(),
                 kind: *kind,
-                default: None,
+                default: absent_default(section, key),
                 value,
                 secret: is_secret_key(key),
                 applies: if *section == "web" {
@@ -378,7 +405,12 @@ pub fn unset_in_text(text: &str, path: &str) -> std::result::Result<String, Stri
         )
     })?;
     match checked.setting(&setting.path()) {
-        Some(after) if after.value == setting.default => Ok(edited),
+        // "Falls back to its default" is checked against what a `Config::default()` holds for the
+        // key, not against the catalogue's `default` column: `provider.reasoning_effort` reports
+        // `medium` there (the level the shipped profiles resolve, `#276`) while the config struct
+        // leaves the field absent on purpose, so the honest check for "the line is gone and the
+        // resolver is in charge" is that the file now reads what a default file reads.
+        Some(after) if after.value == setting.value => Ok(edited),
         Some(after) => Err(format!(
             "the file would still read `{}` as {}; nothing was saved",
             setting.path(),
@@ -652,6 +684,45 @@ mod tests {
         );
         let cfg = super::super::parse_text(&edited).unwrap();
         assert_eq!(cfg.web.port, Config::default().web.port);
+    }
+
+    /// `#276`: on a fresh install `config keys` reports `provider.reasoning_effort` as `medium`
+    /// both as the value and as the default — the file says it, and the resolver would supply the
+    /// same answer if the line were deleted — while `ProviderConfig::default()` still leaves the
+    /// field off so an undeclared backend is handed nothing.
+    #[test]
+    fn the_reasoning_key_reports_the_shipped_default_as_value_and_default() {
+        let fresh = super::super::parse_text(super::super::STARTER_CONFIG).expect("the starter");
+        let row = fresh
+            .setting("provider.reasoning_effort")
+            .expect("the key is in the catalogue");
+        assert_eq!(
+            row.rendered(),
+            format!("\"{}\"", crate::reasoning::SHIPPED_DEFAULT),
+            "a fresh install has the level written down"
+        );
+        assert!(
+            row.is_default(),
+            "and the value is the default, so `config keys` marks it (default)"
+        );
+
+        // A file that predates the change: no line, and the default is still the answer.
+        let older = Config::default();
+        let row = older
+            .setting("provider.reasoning_effort")
+            .expect("the key is in the catalogue");
+        assert_eq!(
+            row.default,
+            Some(toml::Value::String(
+                crate::reasoning::SHIPPED_DEFAULT.into()
+            )),
+            "the resolver's answer is reportable even with no line in the file"
+        );
+        assert_eq!(row.value, None, "and the file genuinely sets nothing");
+        assert_eq!(
+            older.provider.reasoning_effort, None,
+            "the config struct still sends nothing to a backend that declares no default"
+        );
     }
 
     #[test]

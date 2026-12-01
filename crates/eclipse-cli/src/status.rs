@@ -695,14 +695,14 @@ mod tests {
 
         // The file's level: on the line, quiet.
         let dial = Dial::new(Some("low".into()));
-        s.effort = Some(dial.in_force_report());
+        s.effort = Some(dial.in_force_report(None));
         let line = flat(&s.line(&style));
         assert!(line.contains("effort low"), "{line}");
 
         // `/reasoning high` moves the dial under a running status line, and the line follows — the
         // whole point of reading it here rather than from `[provider] reasoning_effort`.
         dial.set_session(Some("high".into()));
-        s.effort = Some(dial.in_force_report());
+        s.effort = Some(dial.in_force_report(None));
         let line = flat(&s.line(&style));
         assert!(line.contains("effort high"), "{line}");
         assert!(
