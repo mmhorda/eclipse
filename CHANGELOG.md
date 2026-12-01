@@ -6,6 +6,18 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.11.2] — 2026-12-01
+
+### Fixed
+
+- **The transcript stops dragging you back** (#339). Every streamed token scrolled the pane to the
+  bottom, so reading anything older than the newest word was impossible — nine call sites each ended
+  in `log.scrollTop = log.scrollHeight` and none of them asked where the reader was. The pane now
+  follows a run only while you are at the bottom of it; scroll away and it stays put for a token, a
+  tool result and an approval card alike, with a `↓ n newer` button over the corner to come back. The
+  rule lives in one function (`pin`), read from the pane's own scroll event, and
+  `only_the_pane_decides_where_the_pane_is` fails if a tenth call site appears.
+
 ## [0.11.1] — 2026-12-01
 
 ### Added
