@@ -88,7 +88,7 @@ or keys. The one request it makes that is not a model call or yours is a daily u
 █████  ▀███▀  █████  █████  █      ▀███▀  █████
 
 
-version    0.8.0
+version    0.9.0
 model      <the model in use>
 endpoint   <the endpoint it will talk to>
 workspace  <the directory it may touch>
@@ -106,11 +106,14 @@ skills <how many> available
 
 ## Where it stands
 
-**2026-12-01 · `v0.8.0` · 1469 tests green, `./verify.sh` green.** The release where the dashboard
-stopped being a viewer with a composer attached: it carries the same cron jobs, the same provider
-profile, the same paste rule and the same palette as the terminal, and the model picker sits where
-you look for it. What the browser still cannot do is parse what it does not implement — the command
-table is the CLI's alone — and that is #254. What is left is the
+**2026-12-01 · `v0.9.0` · 1536 tests green, `./verify.sh` green.** The release where the dashboard
+stopped being a viewer. Its composer speaks the terminal's command table rather than a copy of it,
+with `/` and `+` menus over the box and one attachment riding a turn; the reasoning dial works
+there instead of listing six disabled rows; the settings button opens a window drawn from the
+catalogue, and `AGENT.md`, `USER.md` and `MEMORY.md` are editable in it; a username and a password
+can sign in; and a session can be filed away instead of deleted. Both surfaces now agree about the
+context bar — it ends at the model's window, with the compaction rail as a mark inside it. What is
+left is the
 `Later` list — requests that need a design pass before they are work, not a queue of features. The line to read if you are tracking progress is this one — it is updated with
 the code, and `docs/TODO.md` is the long form with each milestone's acceptance criteria and its own
 "what it did not deliver" section.
@@ -212,7 +215,7 @@ disagree, the code wins; please fix the README.
 `cargo publish` needs a registry, credentials and a decision on crate names, so it has not been run.
 Release **binaries** do exist: `.github/workflows/release.yml` builds `eclipse-v<version>-x86_64-
 unknown-linux-gnu.tar.gz` plus `SHA256SUMS` on a tag, and every tag from `v0.1.0` (2026-11-28)
-through `v0.8.0` carries both. What follows is the *crate packaging* that has been checked to work locally, and the
+through `v0.9.0` carries both. What follows is the *crate packaging* that has been checked to work locally, and the
 reason the binary crates cannot be verified until `eclipse-core` is in a registry:
 
 - The manifests carry `repository = "https://github.com/mmhorda/eclipse"` (workspace-wide) and a
