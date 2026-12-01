@@ -140,7 +140,9 @@ mod check;
 mod settings;
 
 pub use check::{unknown_keys_in_file, UnknownKey};
-pub use settings::{parse_value, set_in_text, set_list_in_text, unset_in_text, Applies, Setting};
+pub use settings::{
+    about, choices, parse_value, set_in_text, set_list_in_text, unset_in_text, Applies, Setting,
+};
 
 /// `$ECLIPSE_CONFIG` or `<config_dir>/config.toml`.
 pub fn config_path(env: EnvFn) -> Option<PathBuf> {

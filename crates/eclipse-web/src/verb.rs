@@ -94,7 +94,7 @@ pub async fn serve(st: &AppState, command: &Command, arg: &str, session: Option<
             let Some((key, value)) = split_set(arg) else {
                 return Answer::refused("usage: /set <key> <value> — the keys are in /settings");
             };
-            match apply_setting(st, key, value).await {
+            match apply_setting(st, key, Some(value)).await {
                 Ok(setting) => Answer::said(format!(
                     "{} = {} — written; the next run uses it",
                     setting["key"].as_str().unwrap_or(key),

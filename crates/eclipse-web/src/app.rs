@@ -1397,6 +1397,9 @@ async fn list_settings(State(st): State<Shared>) -> Response {
 
 /// A setting as the page may see it: a secret's value is never in the answer, only whether it is
 /// set. Everything else is the TOML rendering a person would type.
+/// One row of the settings window (`#267`): what the key is, what it holds, what it would fall back
+/// to, and enough of its type for the page to draw the right control — from the catalogue, never
+/// from a list written in the page.
 fn setting_json(s: &eclipse_core::config::Setting) -> serde_json::Value {
     json!({
         "key": s.path(),
@@ -1407,21 +1410,40 @@ fn setting_json(s: &eclipse_core::config::Setting) -> serde_json::Value {
         "secret": s.secret,
         "set": s.value.is_some(),
         "applies": s.applies.as_str(),
+        // The type, so a `Bool` is a toggle and an `Integer` is a number field rather than both
+        // being a text box that happens to be right.
+        "kind": s.kind.as_str(),
+        // What it does, from `eclipse_core::config::about`.
+        "about": s.about,
+        // The values a closed set accepts; empty when the key takes what it takes.
+        "choices": s.choices,
     })
 }
 
 #[derive(Deserialize)]
 struct SettingWrite {
     key: String,
-    /// What the person typed. Read as TOML when it parses and as a string when it does not, the
-    /// same rule `config set` follows, so the two cannot disagree about `9000` or `gemma-4-12b`.
-    value: String,
+    /// What the person typed, or `null` for "remove the key and let the default apply".
+    ///
+    /// A double option, for the reason `ModelChoice` is one: serde reads a null as "absent", so a
+    /// plain `Option<String>` would quietly treat "reset this key" as "you forgot the value".
+    /// Leaving the field out at all is a 400 — the same rule as `/api/model`.
+    #[serde(default, deserialize_with = "some_option")]
+    value: Option<Option<String>>,
 }
 
 /// `POST /api/settings` `{"key": "provider.model", "value": "qwen"}` — one key, proved before it
 /// is written, then read back from disk to answer with what the file now says.
 async fn write_setting(State(st): State<Shared>, Json(body): Json<SettingWrite>) -> Response {
-    match apply_setting(&st, &body.key, &body.value).await {
+    let Some(value) = body.value else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "name a value: {\"value\": \"text\"} to set it, or {\"value\": null} to go back to the \
+             default",
+        )
+        .into_response();
+    };
+    match apply_setting(&st, &body.key, value.as_deref()).await {
         Ok(setting) => Json(setting).into_response(),
         Err((code, why)) => error(code, why).into_response(),
     }
@@ -1435,7 +1457,7 @@ async fn write_setting(State(st): State<Shared>, Json(body): Json<SettingWrite>)
 pub(crate) async fn apply_setting(
     st: &AppState,
     key: &str,
-    value: &str,
+    value: Option<&str>,
 ) -> Result<serde_json::Value, (StatusCode, String)> {
     let Some(path) = st.config_path.clone() else {
         return Err((
@@ -1443,7 +1465,7 @@ pub(crate) async fn apply_setting(
             "this dashboard was started without a config file".to_string(),
         ));
     };
-    let (key, value) = (key.to_string(), value.to_string());
+    let (key, value) = (key.to_string(), value.map(str::to_string));
     let edited_key = key.clone();
     // A free function rather than a clone of the state: the closure only needs the two fields
     // `reload_config` reads, and `AppState` is not `Clone` (it holds locks and a semaphore).
@@ -1458,9 +1480,17 @@ pub(crate) async fn apply_setting(
                     format!("{}: {e}", path.display()),
                 )
             })?;
-            let typed = eclipse_core::config::parse_value(&value);
-            let edited = eclipse_core::config::set_in_text(&text, &edited_key, &typed)
-                .map_err(|why| (StatusCode::BAD_REQUEST, why))?;
+            // `None` is `{"value": null}`: comment the line out, so the file reads what a default
+            // file reads. `Some` is a value, read as TOML when it parses and as a string when it
+            // does not — the rule `config set` follows, so the two cannot disagree.
+            let edited = match &value {
+                Some(raw) => {
+                    let typed = eclipse_core::config::parse_value(raw);
+                    eclipse_core::config::set_in_text(&text, &edited_key, &typed)
+                }
+                None => eclipse_core::config::unset_in_text(&text, &edited_key),
+            }
+            .map_err(|why| (StatusCode::BAD_REQUEST, why))?;
             eclipse_core::config::save_config_text(&path, &edited)
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
             eclipse_core::config::Config::load_with_profile(
@@ -3277,6 +3307,156 @@ mod tests {
         assert!(page.contains("\"secret\":true"), "{page}");
         assert!(page.contains("\"set\":true"), "{page}");
     }
+    /// `#267`: a row carries enough for a control — the type, one line of explanation, and the
+    /// values a closed set accepts. All three come from the catalogue, so the page can be a view of
+    /// it rather than a second table that has to be kept in step.
+    #[tokio::test]
+    async fn a_setting_row_carries_its_type_its_words_and_its_choices() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[provider]\nmodel = \"seed\"\n").unwrap();
+        let app = router(state_with(dir.path(), true, Some(path)));
+        let (jar, _csrf) = sign_in(&app).await;
+        let body = body_text(
+            app.oneshot(
+                HttpRequest::get("/api/settings")
+                    .header("host", "127.0.0.1:8787")
+                    .header("cookie", &jar)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("json");
+        let rows = parsed["settings"].as_array().expect("an array");
+        let row = |key: &str| {
+            rows.iter()
+                .find(|r| r["key"] == json!(key))
+                .unwrap_or_else(|| panic!("{key} is in the catalogue"))
+        };
+
+        // A type the page can switch on, and a sentence it can print.
+        assert_eq!(row("agent.trace_content")["kind"], json!("bool"));
+        assert_eq!(row("provider.temperature")["kind"], json!("float"));
+        assert_eq!(row("provider.model")["kind"], json!("str"));
+        assert_eq!(row("tools.deferred")["kind"], json!("list"));
+
+        // The closed sets are the enums' own words, and an open key offers none.
+        assert_eq!(row("cli.approval")["choices"], json!(["ask", "auto"]));
+        assert_eq!(
+            row("tools.shell")["choices"],
+            json!(["deny", "ask", "allow"])
+        );
+        assert_eq!(
+            row("update.check")["choices"],
+            json!(["daily", "weekly", "off"])
+        );
+        assert_eq!(row("provider.model")["choices"], json!([]));
+
+        // Every key says what it does — the invariant a new key has to keep.
+        for r in rows {
+            let about = r["about"].as_str().unwrap_or("");
+            assert!(
+                !about.trim().is_empty(),
+                "{} has no description: {}",
+                r["key"],
+                r
+            );
+        }
+    }
+
+    /// `#267`: `{"value": null}` is "back to the default", which the page needs as a button and the
+    /// CLI has as `config unset`. Leaving `value` out is a different thing and is refused, because
+    /// a reset must never be the thing that happens when a field was forgotten.
+    #[tokio::test]
+    async fn a_null_value_puts_a_key_back_to_its_default_and_a_missing_one_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[agent]\nmax_iterations = 3\n").unwrap();
+        let app = router(state_with(dir.path(), true, Some(path.clone())));
+        let (jar, csrf) = sign_in(&app).await;
+
+        let write = |body: &'static str| {
+            let app = app.clone();
+            let jar = jar.clone();
+            let csrf = csrf.clone();
+            async move {
+                app.oneshot(
+                    HttpRequest::post("/api/settings")
+                        .header("host", "127.0.0.1:8787")
+                        .header("cookie", &jar)
+                        .header("x-eclipse-csrf", &csrf)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        // Set it to something that is not the default, so the reset has something to do.
+        let r = write(r#"{"key":"agent.max_iterations","value":"42"}"#).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(std::fs::read_to_string(&path).unwrap().contains("42"));
+
+        // Now unset it: the line is commented out, so the file reads what a default file reads.
+        let r = write(r#"{"key":"agent.max_iterations","value":null}"#).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let said = body_text(r).await;
+        let row: serde_json::Value = serde_json::from_str(&said).expect("json");
+        // The catalogue reports the *effective* value, so a key the file no longer sets reads what
+        // the resolver fills in — for a turn budget, the word `unlimited`. `is_default` is the
+        // button's own claim: this key is back where it started.
+        assert_eq!(row["is_default"], json!(true), "{row}");
+        assert_eq!(row["value"], json!("\"unlimited\""), "{row}");
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !on_disk
+                .lines()
+                .any(|l| l.trim_start().starts_with("max_iterations")),
+            "the line is gone or commented: {on_disk}"
+        );
+
+        // A body with no `value` at all is not a reset.
+        let r = write(r#"{"key":"agent.max_iterations"}"#).await;
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    }
+
+    /// `#267`: a `Bool` is written as a TOML boolean. A page that sends `"true"` would pass the
+    /// string through and be refused by `set_in_text` for being the wrong type — so the toggle has
+    /// to send a value the parser reads as `true`, and this checks the file, not the answer.
+    #[tokio::test]
+    async fn a_boolean_is_written_as_a_boolean() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[agent]\nmax_iterations = 3\n").unwrap();
+        let app = router(state_with(dir.path(), true, Some(path.clone())));
+        let (jar, csrf) = sign_in(&app).await;
+        let r = app
+            .oneshot(
+                HttpRequest::post("/api/settings")
+                    .header("host", "127.0.0.1:8787")
+                    .header("cookie", &jar)
+                    .header("x-eclipse-csrf", &csrf)
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        r#"{"key":"agent.trace_content","value":"true"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let on_disk = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            on_disk.contains("trace_content = true"),
+            "a boolean, not a string: {on_disk}"
+        );
+    }
+
     /// A request may carry more than one `Cookie:` header. Both readers of it — `is_logged_in`
     /// (every header) and the origin guard (the first header only, before this) — have to agree
     /// about who is asking, or a signed-in browser is refused with a sentence about CSRF.
