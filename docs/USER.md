@@ -3568,6 +3568,26 @@ the top of this file).
   sends `POST /api/runs/<run_id>/cancel` and the run stops at its next boundary, printing
   `[cancelled]`. The prompt stays in the session and no reply is written, exactly like Ctrl-C in
   the CLI.
+- **The header is the CLI's header.** The mark (a dark disc in an amber ring, the same one the
+  sidebar has always needed), the word `eclipse` in the accent, and the version faint beside it —
+  the three things the terminal's own header line carries, so the two surfaces are recognisably one
+  program. The picture is decorative (`aria-hidden`); the accessible name is the word. The tab gets
+  the mark as its icon, on the sign-in page too, which is served without a login because a browser
+  asks for a favicon before anyone has signed in and a mark is not a secret.
+- **The model is a control in the stats row**, at the right end of `ctx · first · wall · ↑ t/s · ⚡`,
+  not a footnote under the wordmark: it is the most-changed setting in the app. Its menu opens
+  upward over the transcript and lists the endpoint's models (with `· current` on the one in force),
+  a `back to <configured>` row when a runtime choice is in force, and **Reasoning ›**.
+- **The Reasoning submenu** has two halves and only one of them can work here yet. Showing or
+  hiding reasoning is this page's own display, so it works now and is written nowhere. The effort
+  levels are listed and **disabled**: the effort is copied into the provider when `eclipse-web`
+  starts, so a menu that wrote it would change the next process, not the next turn — `/reasoning`
+  in the terminal is the one that changes it per request. The submenu says that rather than
+  pretending.
+- **Keyboard, in the picker.** Enter or Space opens it, `↑`/`↓` (and `Home`/`End`) walk the rows,
+  `Reasoning ›` opens its submenu, `Escape` closes one level at a time and hands focus back to the
+  button that opened it, and `Tab` leaves. Picking a model keeps the rule `/model` follows: the
+  choice lasts until `eclipse-web` stops and the config file is not written.
 - **The column is the pane.** The transcript and the composer run edge to edge inside the main
   pane — one 20px gutter, no maximum width — so a wide window is a wide answer. Only your own turn
   is a block (the panel fill and the blue left rule); the model's answer, its reasoning fold and

@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="csrf" content="{{CSRF}}">
+<link rel="icon" href="/favicon.ico" sizes="any">
 <title>eclipse</title>
 <style>
   {{PALETTE}}
@@ -13,8 +14,32 @@
   aside h1 { font-size:16px; margin:0; padding:14px 16px; border-bottom:1px solid var(--line); }
   aside small { display:block; color:var(--dim); font-weight:normal; margin-top:2px; }
   #model { background:transparent; border:0; padding:0; font:inherit; color:var(--dim); cursor:pointer; text-align:left; max-width:100%; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
-  #model:hover, #model[aria-expanded="true"] { color:var(--fg); text-decoration:underline dotted; }
-  #models { border-bottom:1px solid var(--line); max-height:45vh; overflow-y:auto; }
+  /* The header: the mark, the word in the accent, the version faint — one mark, drawn from the
+     palette, not a second copy of the brand (#247). */
+  aside h1 { display:flex; align-items:center; gap:8px; font-size:17px; letter-spacing:.02em;
+    color:var(--accent); }
+  aside h1 #mark { display:block; width:22px; height:22px; flex:none; }
+  aside h1 .version { color:var(--faint); font:11px ui-monospace, monospace; letter-spacing:0; }
+  /* The model: a control in the stats row, flush right (#238). The panel drops upward from it,
+     over the transcript, so it never reflows the column it is reporting on. */
+  #statsrow { position:relative; display:flex; align-items:baseline; gap:10px; padding:6px 20px 0; }
+  #statsrow #stats { flex:1; padding:0; }
+  #model { flex:none; background:transparent; color:var(--dim); border:1px solid var(--line);
+    border-radius:999px; padding:1px 10px; font:11px/1.5 ui-monospace, monospace; cursor:pointer;
+    max-width:40ch; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #model:hover, #model[aria-expanded="true"] { color:var(--fg); border-color:var(--accent); }
+  #models { position:absolute; right:20px; bottom:calc(100% + 6px); z-index:20; min-width:280px;
+    max-width:min(420px, 90vw); max-height:45vh; overflow-y:auto; background:var(--panel);
+    border:1px solid var(--line); border-radius:8px; box-shadow:0 8px 24px rgb(0 0 0 / .45); }
+  #models button { display:block; width:100%; text-align:left; background:transparent; color:var(--fg);
+    border:0; border-radius:0; padding:6px 12px; font:12px/1.5 ui-monospace, monospace; cursor:pointer; }
+  #models button:hover, #models button:focus-visible { background:var(--hover); outline:none; }
+  #models button.current { color:var(--accent); }
+  #models button.dim { color:var(--dim); }
+  #models button:disabled { color:var(--faint); cursor:default; }
+  #models button.head { color:var(--dim); font-size:10px; letter-spacing:.1em; text-transform:uppercase; }
+  #modelnote { color:var(--dim); font-size:11px; padding:8px 12px; border-top:1px solid var(--line); }
+  #modelnote:empty { display:none; }
   #models[hidden] { display:none; }
   #modellist button { display:block; width:100%; text-align:left; background:transparent; border:0; border-left:3px solid transparent; color:var(--fg); font:12px/1.5 ui-monospace, monospace; padding:5px 13px; cursor:pointer; overflow-wrap:anywhere; }
   #modellist button:hover:not(:disabled) { background:var(--hover); }
@@ -202,9 +227,12 @@
 </head>
 <body>
 <aside>
-  <h1>eclipse <small><button id="model" type="button" aria-expanded="false"
-    title="the model the next turn uses — click to switch">model: {{MODEL}}</button></small></h1>
-  <div id="models" hidden><div id="modellist"></div><div id="modelnote"></div></div>
+  <!-- The same three things the terminal's header line carries: the mark, the word, the version.
+       `aria-hidden` on the picture, because the accessible name is the word beside it — a screen
+       reader should not be read a picture. The model moved out of here into the stats row, where
+       the rest of "what is this doing" lives (#238). -->
+  <h1><img id="mark" src="/logo.svg" alt="" aria-hidden="true" width="22" height="22">eclipse
+    <small class="version">v{{VERSION}}</small></h1>
   <button id="new">+ New session</button>
   <input id="find" type="search" placeholder="find in transcripts…" autocomplete="off"
          aria-label="search the transcripts">
@@ -277,7 +305,18 @@
     <div id="cronlogs" hidden></div>
   </section>
   <div id="log"></div>
-  <div id="stats" title="the same numbers the CLI prints above its prompt">ctx -- · first -- · wall -- · ↑-- t/s · ⚡--</div>
+  <div id="statsrow">
+    <div id="stats" title="the same numbers the CLI prints above its prompt">ctx -- · first -- · wall -- · ↑-- t/s · ⚡--</div>
+    <!-- The model is the most-changed setting in the app, so it sits in the row that already
+         answers "what is this doing", not under the wordmark styled as a footnote (#238). -->
+    <button id="model" type="button" aria-expanded="false" aria-haspopup="menu" aria-controls="models"
+            title="the model the next turn uses — click to switch">{{MODEL}}</button>
+    <div id="models" hidden role="menu" aria-label="model">
+      <div id="modellist"></div>
+      <div id="modelsub" hidden></div>
+      <div id="modelnote"></div>
+    </div>
+  </div>
   <div id="status">{{STATUS}}</div>
   <form id="form">
     <textarea id="input" rows="2" placeholder="Message (Enter to send, Shift+Enter for newline)" autofocus></textarea>
@@ -845,36 +884,53 @@
     if (e.key === 'Enter') { e.preventDefault(); clearTimeout(findTimer); runFind(); }
   });
 
-  // The model picker. The header label is a button because the model is a choice, not a caption.
-  // The list is the endpoint's own (`GET <base_url>/models`), plus one row that goes back to the
-  // name the config holds. A choice lives in this server process only: it is not written to the
-  // file, and a turn already in flight keeps the provider it started with — the rule `/model`
-  // follows in the terminal.
+  // The model picker, in the stats row (#238). The button is a choice, not a caption: the model is
+  // the most-changed setting in the app. The list is the endpoint's own (`GET <base_url>/models`),
+  // plus one row that goes back to the name the config holds. A choice lives in this server process
+  // only: it is not written to the file, and a turn already in flight keeps the provider it started
+  // with — the rule `/model` follows in the terminal.
   const modelLabel = document.getElementById('model');
   const models = document.getElementById('models');
   const modelList = document.getElementById('modellist');
+  const modelSub = document.getElementById('modelsub');
   const modelNote = document.getElementById('modelnote');
   let modelSeq = 0; // a reply to an older open is dropped rather than drawn over a newer one
-
-  function modelName(name) { return 'model: ' + (name || '(not configured)'); }
 
   function closeModels() {
     modelSeq++;
     models.hidden = true;
+    modelList.hidden = false;
+    modelSub.hidden = true;
     modelLabel.setAttribute('aria-expanded', 'false');
     modelList.textContent = '';
+    modelSub.textContent = '';
     modelNote.textContent = '';
   }
 
-  // `onClick` absent means a row that is a statement ("listing models…"), not a choice.
-  function modelRow(text, cls, onClick) {
+  // `onClick` absent means a row that is a statement ("listing models…", a section head), not a
+  // choice: it is drawn disabled, so the pointer and the keyboard agree it cannot be picked.
+  function modelRow(text, cls, onClick, into) {
     const b = document.createElement('button');
     b.type = 'button';
     b.textContent = text;
+    b.setAttribute('role', 'menuitem');
     if (cls) b.className = cls;
     if (onClick) b.addEventListener('click', onClick); else b.disabled = true;
-    modelList.appendChild(b);
+    (into || modelList).appendChild(b);
     return b;
+  }
+
+  // The rows a person can land on, in the order they are drawn — one list, so Up/Down and Tab
+  // cannot disagree about what is reachable.
+  function modelRows() {
+    return Array.from(models.querySelectorAll('button:not(:disabled)'));
+  }
+
+  function focusRow(delta) {
+    const rows = modelRows();
+    if (!rows.length) return;
+    const at = rows.indexOf(document.activeElement);
+    rows[(at + delta + rows.length) % rows.length].focus();
   }
 
   async function pickModel(name) {
@@ -883,18 +939,65 @@
       if (r.status === 401) return location.reload();
       const data = await r.json().catch(() => ({}));
       if (!r.ok) { modelNote.textContent = data.error || ('HTTP ' + r.status); return; }
-      modelLabel.textContent = modelName(data.model);
+      modelLabel.textContent = data.model || '(not configured)';
       closeModels();
+      modelLabel.focus();
       status.textContent = 'the next turn uses ' + (data.model || 'the configured model');
     } catch (e) { modelNote.textContent = String(e); }
   }
 
-  modelLabel.addEventListener('click', async () => {
-    if (!models.hidden) return closeModels();
+  // ---- the reasoning submenu --------------------------------------------------------------
+  //
+  // Two halves, and only one of them can work here yet. Showing or hiding reasoning is this page's
+  // own display, so it works now and is not written anywhere. The effort is copied into the
+  // provider's options when this server builds its agent — one agent, at startup — so a menu that
+  // wrote it would change the next process, not the next turn. The rows say that instead of
+  // pretending, and they are disabled rather than silently doing nothing.
+  const EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'];
+
+  function setThinking(open) {
+    for (const d of thinkingBlocks()) d.open = open;
+    thinkAll.textContent = open ? 'collapse all thinking' : 'expand all thinking';
+  }
+
+  function showModelList() {
+    modelSub.hidden = true;
+    modelList.hidden = false;
+    modelNote.textContent = '';
+    const first = modelRows()[0];
+    if (first) first.focus();
+  }
+
+  function showReasoning() {
+    modelList.hidden = true;
+    modelSub.hidden = false;
+    modelSub.textContent = '';
+    const anyOpen = thinkingBlocks().some(d => !d.open);
+    modelRow(anyOpen ? 'show reasoning' : 'hide reasoning', '', () => {
+      setThinking(anyOpen);
+      closeModels();
+      modelLabel.focus();
+    }, modelSub);
+    modelRow('effort', 'head', null, modelSub);
+    // Listed, never claimed: the page has no idea which level the process loaded, and marking one
+    // would be a guess drawn as a fact.
+    for (const level of EFFORTS) modelRow(level, '', null, modelSub);
+    modelRow('‹ model list', 'dim', showModelList, modelSub);
+    modelNote.textContent =
+      'the effort is fixed when eclipse-web starts; `/reasoning` in the terminal changes it ' +
+      'per request — this page cannot yet';
+    const first = modelRows()[0];
+    if (first) first.focus();
+  }
+
+  async function openModels() {
     const mine = ++modelSeq;
     models.hidden = false;
+    modelList.hidden = false;
+    modelSub.hidden = true;
     modelLabel.setAttribute('aria-expanded', 'true');
     modelList.textContent = '';
+    modelSub.textContent = '';
     modelNote.textContent = '';
     modelRow('listing models…', 'dim');
     let r;
@@ -916,12 +1019,39 @@
     if (configured && configured !== current) {
       modelRow('back to ' + configured + ' (what the config names)', 'dim', () => pickModel(null));
     }
+    modelRow('Reasoning ›', '', showReasoning);
     if (listed.length === 0) {
       modelNote.textContent = 'the endpoint listed no models';
     } else {
       modelNote.textContent = listed.length + (listed.length === 1 ? ' model' : ' models') +
         ' · the next turn uses the choice; it lasts until eclipse-web stops and the config is not changed';
     }
+    const first = modelRows()[0];
+    if (first) first.focus();
+  }
+
+  modelLabel.addEventListener('click', () => {
+    if (!models.hidden) return closeModels();
+    openModels();
+  });
+  modelLabel.addEventListener('keydown', e => {
+    // Down and Enter open the menu and land on the first row, the way a menu button should.
+    if (e.key === 'ArrowDown' && models.hidden) { e.preventDefault(); openModels(); }
+  });
+
+  // The menu owns the keys while it is open: arrows walk the rows the browser would not walk on its
+  // own (they are not a native menu), Escape closes one level at a time and hands focus back.
+  models.addEventListener('keydown', e => {
+    if (e.key === 'ArrowDown') { e.preventDefault(); focusRow(1); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); focusRow(-1); }
+    else if (e.key === 'Home') { e.preventDefault(); const r = modelRows()[0]; if (r) r.focus(); }
+    else if (e.key === 'End') { e.preventDefault(); const r = modelRows(); const last = r[r.length - 1]; if (last) last.focus(); }
+    else if (e.key === 'Escape') {
+      e.preventDefault();
+      // One level at a time: the submenu goes back to the list, the list closes.
+      if (!modelSub.hidden) showModelList();
+      else { closeModels(); modelLabel.focus(); }
+    } else if (e.key === 'Tab') { closeModels(); }
   });
 
   document.addEventListener('click', e => {
@@ -932,7 +1062,6 @@
     closeModels();
   });
   document.addEventListener('keydown', e => {
-    if (e.key === 'Escape' && !models.hidden) { e.preventDefault(); closeModels(); }
     if (e.key === 'Escape' && !setPanel.hidden) { e.preventDefault(); closeSettings(); }
   });
   document.addEventListener('click', e => {

@@ -2683,6 +2683,29 @@ agree today.
   naming the CLI and create no file; `[n]` is honoured and the bare form equals `DEFAULT_LOGS`;
   `/cron run` reports a stand-in's exit code 3 and the composer takes the next command.
 
+**The mark is served from the palette, not from the file (#247).** `assets/logo/eclipse-mark.svg`
+names four colours of its own; `mark_svg()` in `eclipse-web` replaces each with
+`eclipse_core::palette`'s `ACCENT` (both glows), `WORDMARK_TOP` (the ring) and `BG` (the disc), so the
+geometry is the committed file's and the brand is the table's. `GET /logo.svg` and
+`GET /favicon.ico` (the embedded `.ico`) are **outside** the login layer — a browser asks for an icon
+before anyone signs in, and a mark is not a secret; everything else still needs the cookie. The page's
+CSP keeps `default-src 'none'` and gains **`img-src 'self'`**: the mark is the only image, and without
+it the header silently falls back to a broken-image box — which is how the omission was found. The
+`<h1>` carries the mark `aria-hidden` with `alt=""` and the version from `env!("CARGO_PKG_VERSION")`,
+so the accessible name stays the word.
+
+**The model picker moved into the stats row (#238).** It was inside the sidebar's `<h1>`, its panel
+below the title, styled like a footnote with `text-decoration:underline dotted` — for the app's
+most-changed setting. The button and its panel now live in `#statsrow` (`position:relative`), and the
+panel is `position:absolute; bottom:calc(100% + 6px); right:0`, so it opens upward over the transcript
+rather than reflowing the column it reports on. The rows are `role="menuitem"` buttons in one list, so
+`focusRow` walks exactly what Tab would reach, and `Escape` is one level at a time (submenu → list →
+closed, focus back on the button). **The effort rows are disabled on purpose**: the dashboard builds
+its agent once at startup, so the effort is fixed for the process — #227 gave the *CLI* a per-request
+dial, not this surface — and the note says so instead of a menu that would change the next process.
+The submenu also never marks a "current" level: the page does not know which one the process loaded,
+and a guess drawn as a fact is worse than a list.
+
 **The transcript column is the pane (#237).** `.msg` and `#form` carried `max-width:800px/840px`
 with `margin:0 auto`, which made the conversation a ribbon between two gutters while the sidebar ran
 to its own edge. Both caps are gone; `#log`'s `padding:20px` is the only gutter, so there is no
