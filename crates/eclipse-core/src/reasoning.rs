@@ -245,6 +245,13 @@ impl Policy {
         }
     }
 
+    /// Whether this route can turn thinking off at all (`#293`). The switch in the dashboard's
+    /// submenu is one of these: a route without an off draws it disabled, because the alternative
+    /// is a control that presses and changes nothing.
+    pub fn has_off(&self) -> bool {
+        !self.field.is_empty() && (self.off.is_some() || self.ollama_off.is_some())
+    }
+
     /// Whether it has graded levels, as opposed to only off/on.
     pub fn has_levels(&self) -> bool {
         !self.levels.is_empty()
@@ -266,7 +273,7 @@ impl Policy {
         // The off switch is asked for by the word `none` whatever shape it takes — a level, a
         // bool, or a body fragment — because that is the word `asks_off` recognises, and a
         // fragment is not something a person types.
-        if (self.off.is_some() || self.ollama_off.is_some()) && !out.iter().any(|l| l == "none") {
+        if self.has_off() && !out.iter().any(|l| l == "none") {
             out.push("none".to_string());
         }
         out

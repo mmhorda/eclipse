@@ -3783,8 +3783,15 @@ the top of this file).
   not a footnote under the wordmark: it is the most-changed setting in the app. Its menu opens
   upward over the transcript and lists the endpoint's models (with `· current` on the one in force),
   a `back to <configured>` row when a runtime choice is in force, and **Reasoning ›**.
-- **The Reasoning submenu** is where the effort is turned, and the rows are live. Showing or
-  hiding reasoning is still this page's own display. Below it, the head row names the level in force
+- **The Reasoning submenu** is where thinking is turned on, off and up, and the rows are live. It
+  opens with one switch, labelled `Reasoning`, and that switch is the off: on means the level in
+  force is asked for, off means this session asks the route for its own off (on llama.cpp that is
+  `reasoning_effort: "none"`, and what it is on any other route is that route's business, never a
+  word this page invented). Off is a session state like every other thing in this menu — the next
+  turn uses it, a reload keeps it, `config.toml` is not written. A route with no off switch draws
+  the switch disabled and gives the reason in its title rather than pressing into a 400. This is
+  not the transcript's fold control: `#thinkall` above the conversation opens what was already said,
+  and flipping the switch folds nothing. Below the switch, the head row names the level in force
   (`effort · high`) and the rows under it are the words **this route** takes — served by
   `GET /api/reasoning` from the route's own policy, so `openai` offers `minimal · low · medium ·
   high` and no `none` (that endpoint answers a 400 to it), while llama.cpp offers its three rungs
