@@ -989,7 +989,7 @@ fn repl_command(
         // yet. The alias cannot be told apart from the canonical name by `command.name`, and the
         // table is the only place either word is defined, so the word that was typed is read.
         "/gateway" | "/platforms" => {
-            let snapshot = gateway_view::probe(&gateway_view::System, &process_env);
+            let snapshot = gateway_view::probe(&gateway_view::System, &process_env, place);
             let typed = line.split_whitespace().next().unwrap_or_default();
             let report = if typed == "/platforms" {
                 gateway_view::platforms(&snapshot, place)

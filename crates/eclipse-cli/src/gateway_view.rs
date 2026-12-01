@@ -231,7 +231,12 @@ pub struct Snapshot {
 }
 
 /// Everything the verb reports, read from the host and the install.
-pub fn probe(host: &dyn Host, env: EnvFn) -> Snapshot {
+///
+/// `here` is this session's profile, and it is used for one thing: with no unit installed there is
+/// no record of what a gateway would serve, and the nearest true answer is the profile a `gateway
+/// run` in this shell would use — this one. The `serves` line says the unit was not read, so the
+/// report never claims a unit's authority for a guess.
+pub fn probe(host: &dyn Host, env: EnvFn, here: Option<&Where>) -> Snapshot {
     // Through the environment the caller gave, not the process's own: a probe that read the real
     // HOME would report this machine's install while the config beside it came from a scratch one.
     let unit_path = env("HOME")
@@ -240,15 +245,27 @@ pub fn probe(host: &dyn Host, env: EnvFn) -> Snapshot {
     let text = unit_path
         .as_ref()
         .and_then(|path| std::fs::read_to_string(path).ok());
-    let (profile, config) = text.as_deref().map(unit_env).unwrap_or((None, None));
+    let installed = unit_path.clone().filter(|_| text.is_some());
+    let (unit_profile, config) = text.as_deref().map(unit_env).unwrap_or((None, None));
+    let profile = match installed {
+        Some(_) => unit_profile,
+        None => unit_profile.or_else(|| here.and_then(|place| place.profile.clone())),
+    };
     let reads = config
         .clone()
-        .or_else(|| config::config_path(env).filter(|path| path.exists()));
+        .or_else(|| {
+            installed
+                .is_none()
+                .then(|| here.and_then(|place| place.config.clone()))
+                .flatten()
+        })
+        .or_else(|| config::config_path(env))
+        .filter(|path| path.exists());
     let serves = Serves {
         profile,
         config,
         reads,
-        unit: unit_path.clone(),
+        unit: installed,
     };
 
     let shown = host.show();
@@ -275,7 +292,7 @@ pub fn probe(host: &dyn Host, env: EnvFn) -> Snapshot {
     let (endpoint, endpoint_trouble) = match &serves.reads {
         None => (
             None,
-            Some("HOME is not set, so there is no config to read".to_string()),
+            Some("no config file to read the port from".to_string()),
         ),
         Some(path) => match Config::load_with_profile(Some(path), serves.profile.as_deref(), env) {
             Ok(cfg) => {
@@ -489,12 +506,12 @@ fn serves_line(serves: &Serves, here: Option<&Where>) -> String {
     } else {
         "the default profile".to_string()
     };
-    if serves.unit.is_none()
-        || (serves.unit.is_some() && serves.profile.is_none() && serves.config.is_none())
-    {
+    if serves.unit.is_none() {
         // Nothing was installed: whatever is answering on the port is not described by a unit, so
-        // the only honest thing to name is the config the port above came from.
-        return format!("{name}, reading {reads} — no unit was read");
+        // the only honest thing to name is the config the port above came from — and whose it is.
+        return format!(
+            "{name}, reading {reads} — no unit was read: this is what this session would serve"
+        );
     }
     let Some(place) = here else {
         // A session started without a config file has nothing to compare against, and guessing
@@ -637,6 +654,7 @@ mod tests {
                 listening: None,
             },
             env_fn,
+            None,
         );
         let text = text(&snapshot, None);
         assert!(text.starts_with("gateway: up\n"), "{text}");
@@ -672,6 +690,7 @@ mod tests {
                 listening: None,
             },
             env_fn,
+            None,
         );
         assert!(
             text(&snapshot, None).contains("  up for    2 h 42 m\n"),
@@ -687,6 +706,7 @@ mod tests {
                 listening: None,
             },
             env_fn,
+            None,
         );
         assert_eq!(age_word(&confused.unit), "unknown");
     }
@@ -702,7 +722,7 @@ mod tests {
         );
         let env = env_with(home.path());
         let env_fn: EnvFn = &env;
-        let snapshot = probe(&Fake::down(), env_fn);
+        let snapshot = probe(&Fake::down(), env_fn, None);
         let text = text(&snapshot, None);
         assert!(text.contains("gateway: down (inactive)"), "{text}");
         assert!(text.contains("  up for    down\n"), "{text}");
@@ -733,6 +753,7 @@ mod tests {
                 listening: Some(8787),
             },
             env_fn,
+            None,
         );
         let said = text(&snapshot, None);
         assert!(said.contains("gateway: down (inactive)"), "{said}");
@@ -748,6 +769,7 @@ mod tests {
                 listening: Some(8787),
             },
             env_fn,
+            None,
         );
         assert!(
             text(&up, None).contains("  port      127.0.0.1:8787 — answers\n"),
@@ -755,6 +777,32 @@ mod tests {
             text(&up, None)
         );
         assert!(root.join("config.toml").exists());
+    }
+
+    /// With no unit installed there is no record of what a gateway would serve, so the report uses
+    /// the profile a `gateway run` in this shell would use — this session's — and says that is what
+    /// it did instead of claiming a unit's authority.
+    #[test]
+    fn with_no_unit_installed_the_profile_reported_is_the_one_this_session_would_serve() {
+        let home = tempfile::tempdir().unwrap();
+        let root = install(home.path(), 8787);
+        std::fs::create_dir_all(root.join("profiles/lab")).unwrap();
+        let overlay = root.join("profiles/lab/config.toml");
+        std::fs::write(&overlay, "[web]\nport = 9099\n").unwrap();
+        let env = env_with(home.path());
+        let env_fn: EnvFn = &env;
+        let mine = place(Some("lab"), &root.join("config.toml"));
+        let said = text(&probe(&Fake::down(), env_fn, Some(&mine)), Some(&mine));
+        assert!(
+            said.contains("profile lab, reading "),
+            "the overlay's profile, not the default: {said}"
+        );
+        assert!(
+            said.contains("no unit was read: this is what this session would serve"),
+            "{said}"
+        );
+        // The port is the overlay's, because that is the config the profile would load.
+        assert!(said.contains("127.0.0.1:9099 — down"), "{said}");
     }
 
     /// The done-when: with nothing listening the verb still answers, and quickly. The port is a
@@ -772,7 +820,7 @@ mod tests {
         let env = env_with(home.path());
         let env_fn: EnvFn = &env;
         let started = Instant::now();
-        let snapshot = probe(&Fake::down(), env_fn);
+        let snapshot = probe(&Fake::down(), env_fn, None);
         let took = started.elapsed();
         assert!(
             took < Duration::from_millis(500),
@@ -806,7 +854,7 @@ mod tests {
         let env = env_with(home.path());
         let env_fn: EnvFn = &env;
         let mine = cfg.join("config.toml");
-        let snapshot = probe(&Fake::down(), env_fn);
+        let snapshot = probe(&Fake::down(), env_fn, None);
 
         let other = text(&snapshot, Some(&place(None, &mine)));
         assert!(
@@ -840,7 +888,7 @@ mod tests {
         install(home.path(), 8787);
         let env = env_with(home.path());
         let env_fn: EnvFn = &env;
-        let snapshot = probe(&Fake::down(), env_fn);
+        let snapshot = probe(&Fake::down(), env_fn, None);
         let text = text(&snapshot, None);
         assert!(text.contains("gateway: not installed"), "{text}");
         assert!(text.contains(SERVICE_NAME), "{text}");
@@ -858,7 +906,7 @@ mod tests {
         std::fs::write(root.join("cron/jobs.toml"), "this is not toml [[[").unwrap();
         let env = env_with(home.path());
         let env_fn: EnvFn = &env;
-        let snapshot = probe(&Fake::down(), env_fn);
+        let snapshot = probe(&Fake::down(), env_fn, None);
         assert!(snapshot.jobs.trouble.is_some(), "{:?}", snapshot.jobs);
         let text = text(&snapshot, None);
         assert!(
@@ -889,7 +937,7 @@ mod tests {
         .unwrap();
         let env = env_with(home.path());
         let env_fn: EnvFn = &env;
-        let snapshot = probe(&Fake::down(), env_fn);
+        let snapshot = probe(&Fake::down(), env_fn, None);
         assert_eq!(snapshot.jobs.total, 2);
         assert_eq!(snapshot.jobs.enabled, 1, "one job is switched off");
         let newest = snapshot.jobs.newest.clone().expect("brief has run");
@@ -906,7 +954,7 @@ mod tests {
                 "sweep": {"runs": 3, "last_started_ms": 2000, "last_outcome": "ok"}}}"#,
         )
         .unwrap();
-        let running = probe(&Fake::down(), env_fn);
+        let running = probe(&Fake::down(), env_fn, None);
         assert_eq!(
             running.jobs.newest.as_ref().map(|n| n.outcome.as_str()),
             Some("running")
@@ -921,7 +969,7 @@ mod tests {
         install(home.path(), 8787);
         let env = env_with(home.path());
         let env_fn: EnvFn = &env;
-        let snapshot = probe(&Fake::down(), env_fn);
+        let snapshot = probe(&Fake::down(), env_fn, None);
         let said = platforms(&snapshot, None);
         assert!(said.starts_with("gateway:"), "{said}");
         assert!(said.contains("platforms: none configured"), "{said}");
@@ -953,7 +1001,7 @@ mod tests {
             before(&unit),
             before(&cfg.join("cron/jobs.toml")),
         );
-        let snapshot = probe(&Fake::down(), env_fn);
+        let snapshot = probe(&Fake::down(), env_fn, None);
         let _ = platforms(&snapshot, None);
         assert_eq!(before(&cfg.join("config.toml")), config_before);
         assert_eq!(before(&unit), unit_before);
