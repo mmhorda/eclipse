@@ -469,6 +469,31 @@ EOF
         say "  no shipped profiles in $profiles"
     fi
 
+    # What a fresh install knows about itself before its first prompt: where things live, which
+    # tool for what, and how to prove a change instead of assuming it. An install with no skills
+    # makes its model rediscover all of it every session — and write the rediscovery, occasionally
+    # wrong, into MEMORY.md. Copied only where nothing is there, for the same reason as the
+    # profiles: a skill somebody has edited is theirs.
+    step "skills"
+    shipped="$here/skills"
+    if [ -d "$shipped" ]; then
+        while IFS= read -r src; do
+            name="$(basename "$(dirname "$src")")"
+            to="$CONFIG_DIR/skills/$name"
+            if [ -e "$to/SKILL.md" ]; then
+                say "  kept $to/SKILL.md (it is yours to edit)"
+            else
+                run mkdir -p "$to"
+                run cp "$src" "$to/SKILL.md"
+                [ "$DRY_RUN" = 1 ] || say "  wrote $to/SKILL.md"
+            fi
+        done <<EOF
+$(find "$shipped" -mindepth 2 -maxdepth 2 -name SKILL.md | sort)
+EOF
+    else
+        say "  no shipped skills in $shipped"
+    fi
+
     step "config"
     if [ "$UPGRADE" = 1 ]; then
         say "  --upgrade: config and sessions are not touched"

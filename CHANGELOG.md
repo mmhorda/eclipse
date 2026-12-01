@@ -6,6 +6,40 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.11.0] — 2026-12-01
+
+### Added
+
+- **Two skills, shipped.** Eclipse had the whole skills machinery — `skill_view`, `skill_manage`,
+  four discovery roots, an index in the system prompt with its own budget — and shipped none, so
+  `doctor` said `ok skills 0 load(s)` on every install ever made. `eclipse-orientation` is the map
+  (prefix layout, which tool for which job and its policy, what the sandbox hides, the config verbs,
+  and the facts that are expensive to re-derive); `prove-it` is the discipline a weak model lacks
+  (prove a change with the tool the rule applies to, sanity-check a negative observation, keep "I ran
+  it" / "it returned 0" / "it is correct" apart, never write "this tool is a false positive" into
+  memory). `install.sh` copies each one **only where nothing is there**, so an edited skill is
+  theirs, and `release.yml` puts `skills/` in the tarball beside `plugins/`.
+
+### Fixed
+
+- **`doctor`'s stale-lock line named a check it never made.** "is held by pid X, which is not
+  running" read as a liveness test; the decision is actually `flock`, which the kernel answers for
+  the whole machine — so the finding is right even inside the `shell` sandbox, whose PID namespace
+  hides every host process. A model read the old sentence the other way, concluded the warnings were
+  false positives, and wrote that into `MEMORY.md`. The sentence now says
+  `has no holder (checked with flock), left behind by X` (#327).
+- **The seeded `AGENT.md` never said where a procedure belongs.** `MEMORY.md` is for facts; a
+  procedure goes in a skill. It now says so — a 3000-char budget injected into every turn is the
+  wrong home for steps, commands and pitfalls (#328).
+- **`routes.rs`'s `dead()` handed its port to a parallel test.** It bound `127.0.0.1:0`, read the
+  port and dropped the listener, leaving the port free for a neighbouring test's server — which made
+  a "dead" route answer and failed `a_pinned_route_fails_instead_of_falling_back` intermittently. It
+  is port 1 now, with a `connect_timeout` assertion that names the assumption (#329).
+- **The test suite no longer leaves ~100 directories in `$TMPDIR` per run.** Three helpers built a
+  temp directory by hand and never removed it; the two `OnceLock<PathBuf>` ones could not, because a
+  static never drops. `Scratch<T>` keeps the `TempDir` beside the value and derefs to it, so not one
+  call site changed (#325).
+
 ## [0.10.2] — 2026-12-01
 
 ### Fixed

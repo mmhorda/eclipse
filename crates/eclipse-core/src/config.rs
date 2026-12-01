@@ -109,6 +109,10 @@ pub const STARTER_AGENT_MD: &str = "# How to work here
 You are a direct, practical assistant. Read before acting, say what you are doing,
 and keep a reply short unless it needs to be long. Use the workspace and tools to verify
 what you are about to do, rather than describing it.
+
+MEMORY.md is for facts about the user and their machines. A procedure — the steps, commands and
+pitfalls for a kind of task — belongs in a skill: `skill_manage` writes one, and only its name and
+description sit in the prompt until the task calls for it.
 ";
 
 /// The starter `USER.md`: who the operator is. Edit it; it is the agent's standing picture of
