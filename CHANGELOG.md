@@ -6,6 +6,17 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The stats row survives a session change, and stops inventing a context window** (#344). The row
+  was painted only by a live run, so opening another session blanked it to a window frozen into the
+  HTML when the page was served — a fact about the model *at serve time*, which is how one session
+  could show `262K` while it ran and `328K` the moment you navigated. A turn's numbers are now
+  written beside the session when it ends (`sessions.last_cost`) and read back with the list, so
+  opening a session paints its last turn, labelled `· 4m ago` because a denominator belongs to a
+  model and an unlabelled stale one reads as the current one. `ctx --` before the first turn is now
+  the whole truth rather than a placeholder over a guess.
+
 ## [0.11.2] — 2026-12-01
 
 ### Fixed

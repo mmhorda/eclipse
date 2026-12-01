@@ -3549,6 +3549,23 @@ read. That is deliberate: a card that yanks you is the same bug with a better ex
 The state is the page's, not the server's, and it is decided per read: open a stored session and it
 lands at its end; send a prompt and it follows, unless you have scrolled away.
 
+### The row above the composer
+
+`ctx 121K/262K ██████░░░░│░ 46% · first 0.8s · wall 13s · ↑63 t/s · ⚡121K (100%)` is what the last
+turn in this session cost, and every field in it is a measurement: nothing is printed until a turn
+has finished, and the context field is the string the terminal prints above its prompt, character
+for character.
+
+It is written down with the session when the turn ends, so it is still there after you navigate
+away, open something else and come back — and after a restart. A row that is showing a turn nobody
+is watching says so: `· 4m ago` at the end, dimmed, and the title explains it. That is why the age
+is there, and it is not decoration: a denominator belongs to a model, and a `…/262K` from a model
+you switched away from an hour ago would otherwise read as the one in force.
+
+`ctx --` before the first turn is the honest answer, not a blank. A session that has never run shows
+`--` in every field, because nothing about it has been measured yet. Picking another model does not
+rewrite the numbers — they are that turn's, and the next turn replaces them.
+
 ### Startup rules
 
 - **Auth token required.** It refuses to start unless `web.auth_token` is set and at
