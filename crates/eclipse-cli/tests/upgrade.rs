@@ -523,6 +523,51 @@ fn install_sh_upgrade_leaves_the_context_files_byte_for_byte() {
     );
 }
 
+/// An install that ships no skills makes its model rediscover the layout, the sandbox and the
+/// config verbs every session — and one run wrote a wrong version of that into `MEMORY.md`. So the
+/// tarball and the checkout both carry `skills/`, and the installer copies each one **only where
+/// nothing is there**: a skill somebody has edited is theirs, exactly like the provider profiles.
+#[test]
+fn install_sh_writes_the_shipped_skills_and_keeps_an_edited_one() {
+    let s = Script::new();
+    let shipped = s.ws.join("skills");
+    for (name, body) in [
+        (
+            "orientation",
+            "---\nname: orientation\ndescription: where things live\n---\n\nbody\n",
+        ),
+        (
+            "prove-it",
+            "---\nname: prove-it\ndescription: how to be sure\n---\n\nbody\n",
+        ),
+    ] {
+        std::fs::create_dir_all(shipped.join(name)).unwrap();
+        std::fs::write(shipped.join(name).join("SKILL.md"), body).unwrap();
+    }
+    // Somebody has already rewritten one of them.
+    let mine = s.prefix.join("skills/prove-it/SKILL.md");
+    std::fs::create_dir_all(mine.parent().unwrap()).unwrap();
+    std::fs::write(
+        &mine,
+        "---\nname: prove-it\ndescription: mine\n---\n\nedited\n",
+    )
+    .unwrap();
+
+    let out = s.install(&["--no-build"]);
+    assert!(out.status.success(), "{out:?}");
+
+    assert_eq!(
+        std::fs::read_to_string(s.prefix.join("skills/orientation/SKILL.md")).unwrap(),
+        "---\nname: orientation\ndescription: where things live\n---\n\nbody\n",
+        "a shipped skill that was absent is written"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&mine).unwrap(),
+        "---\nname: prove-it\ndescription: mine\n---\n\nedited\n",
+        "an edited skill is never overwritten"
+    );
+}
+
 #[test]
 fn install_sh_records_a_marker_with_no_commit_when_the_source_is_not_a_checkout() {
     let s = Script::new();
