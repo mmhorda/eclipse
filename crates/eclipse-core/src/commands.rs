@@ -7,9 +7,13 @@
 //!
 //! What the table does *not* hold is what a command does. Each front end keeps a plain
 //! `match` on the canonical name, because the handlers need different things (the REPL prints,
-//! the interface posts notes and asks its loop to open pickers), and a table of closures would
-//! need a shared context type that fits neither. The drift test in each front end closes the
-//! gap instead: every command the table says it serves must be handled there.
+//! the interface posts notes and asks its loop to open pickers, the server answers with events),
+//! and a table of closures would need a shared context type that fits none of them. The drift
+//! test in each front end closes the gap instead: every command the table says it serves must be
+//! handled there.
+//!
+//! It lives here, in core, because there are three front ends now. The dashboard parses the same
+//! lines (`#254`), and a table the server cannot read is a table the browser has to copy.
 
 /// Which interface has a command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,16 +22,40 @@ pub enum Front {
     Repl,
     /// The full-screen interface.
     Tui,
-    Both,
+    /// The dashboard in a browser (`eclipse-web`).
+    Web,
 }
 
 impl Front {
-    /// Whether something marked `self` is available to `viewer`. `Both` as the viewer means
-    /// "do not filter".
-    pub fn serves(self, viewer: Front) -> bool {
-        self == Front::Both || viewer == Front::Both || self == viewer
+    /// The name this front goes by in a sentence — `/help` never says "Front::Tui".
+    pub fn place(self) -> &'static str {
+        match self {
+            Front::Repl => "the plain REPL",
+            Front::Tui => "the full-screen interface",
+            Front::Web => "the dashboard",
+        }
+    }
+
+    /// How to get to this front from another one: the half of the sentence a person can act on.
+    pub fn enter(self) -> &'static str {
+        match self {
+            Front::Repl => "run eclipse --plain",
+            Front::Tui => "run eclipse without --plain",
+            Front::Web => "run eclipse-web",
+        }
+    }
+
+    /// Whether a person is typing and watching. A `!` line means something only where this is
+    /// true — see the `bang` module for what that promise costs.
+    pub fn keyboard(self) -> bool {
+        matches!(self, Front::Tui | Front::Repl)
     }
 }
+
+// The table reads better with the fronts as bare words: `&[Tui, Repl, Web]` is a sentence,
+// `&[Front::Repl, Front::Tui, Front::Web]` is a type signature. Named, not globbed, so a new
+// vocabulary word has to be added here on purpose.
+use Front::{Repl, Tui, Web};
 
 /// Whether a command takes an argument, and how `/help` spells it.
 ///
@@ -63,7 +91,11 @@ pub struct Command {
     pub args: Args,
     /// One line, no trailing full stop.
     pub help: &'static str,
-    pub front: Front,
+    /// Every front end that has it, widest first. A list rather than a "both" shorthand: with three
+    /// fronts the shorthand would mean "not the web", which is a reading nobody would guess and a
+    /// bug waiting for the next front end. The order is only ever read by
+    /// [`Command::unavailable_in`]'s sentence — `/help` and completion walk [`COMMANDS`].
+    pub fronts: &'static [Front],
 }
 
 /// Every slash command, in the order `/help` and the menu list them.
@@ -76,133 +108,133 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         args: Args::None,
         help: "start a new session",
-        front: Front::Both,
+        fronts: &[Tui, Repl, Web],
     },
     Command {
         name: "/resume",
         aliases: &["/sessions"],
         args: Args::None,
         help: "open a stored session (↑↓, enter)",
-        front: Front::Tui,
+        fronts: &[Tui],
     },
     Command {
         name: "/retry",
         aliases: &[],
         args: Args::None,
         help: "run the last question again, without asking it twice",
-        front: Front::Both,
+        fronts: &[Tui, Repl],
     },
     Command {
         name: "/bg",
         aliases: &[],
         args: Args::Shown("<prompt>"),
         help: "start it as a task that keeps running after this prompt returns",
-        front: Front::Both,
+        fronts: &[Tui, Repl],
     },
     Command {
         name: "/tasks",
         aliases: &[],
         args: Args::Unshown,
         help: "the background runs: what each is doing, and how it ended",
-        front: Front::Both,
+        fronts: &[Tui, Repl],
     },
     Command {
         name: "/model",
         aliases: &[],
         args: Args::Unshown,
         help: "pick a model (↑↓, enter)",
-        front: Front::Tui,
+        fronts: &[Tui, Web],
     },
     Command {
         name: "/id",
         aliases: &[],
         args: Args::None,
         help: "show the current session id",
-        front: Front::Both,
+        fronts: &[Tui, Repl, Web],
     },
     Command {
         name: "/profile",
         aliases: &[],
         args: Args::Unshown,
         help: "which profile, from which file, under which home (`/profile list` for all)",
-        front: Front::Both,
+        fronts: &[Tui, Repl],
     },
     Command {
         name: "/gateway",
         aliases: &["/platforms"],
         args: Args::None,
         help: "what the gateway is doing: its state, its age, its port and its jobs",
-        front: Front::Both,
+        fronts: &[Tui, Repl],
     },
     Command {
         name: "/cron",
         aliases: &[],
         args: Args::Unshown,
         help: "the scheduled jobs: the table, `run <name>` and `logs <name> [n]`",
-        front: Front::Both,
+        fronts: &[Tui, Repl, Web],
     },
     Command {
         name: "/reasoning",
         aliases: &[],
         args: Args::Unshown,
         help: "how much it thinks, and how much of it is drawn (`/reasoning high`)",
-        front: Front::Both,
+        fronts: &[Tui, Repl, Web],
     },
     Command {
         name: "/settings",
         aliases: &[],
         args: Args::None,
         help: "the keys this build reads, and what each is set to",
-        front: Front::Both,
+        fronts: &[Tui, Repl, Web],
     },
     Command {
         name: "/set",
         aliases: &[],
         args: Args::Shown("<key> <value>"),
         help: "write one setting; the next run uses it",
-        front: Front::Both,
+        fronts: &[Tui, Repl, Web],
     },
     Command {
         name: "/yolo",
         aliases: &[],
         args: Args::Unshown,
         help: "stop asking before every tool call, until `/yolo off` (this session only)",
-        front: Front::Both,
+        fronts: &[Tui, Repl, Web],
     },
     Command {
         name: "/status",
         aliases: &[],
         args: Args::None,
         help: "tokens, cache, timings for this process",
-        front: Front::Both,
+        fronts: &[Tui, Repl, Web],
     },
     Command {
         name: "/compress",
         aliases: &["/compact"],
         args: Args::None,
         help: "replace this session's older turns with the compiled handoff now",
-        front: Front::Both,
+        fronts: &[Tui, Repl, Web],
     },
     Command {
         name: "/clear",
         aliases: &[],
         args: Args::None,
         help: "clear the transcript",
-        front: Front::Tui,
+        fronts: &[Tui],
     },
     Command {
         name: "/help",
         aliases: &[],
         args: Args::None,
         help: "list the commands",
-        front: Front::Both,
+        fronts: &[Tui, Repl, Web],
     },
     Command {
         name: "/exit",
         aliases: &["/quit"],
         args: Args::None,
         help: "quit",
-        front: Front::Both,
+        fronts: &[Tui, Repl],
     },
 ];
 
@@ -240,13 +272,34 @@ impl Command {
         }
     }
 
+    /// Whether `viewer` has this command.
+    pub fn serves(&self, viewer: Front) -> bool {
+        self.fronts.contains(&viewer)
+    }
+
     /// Why this command does nothing in `here`, for the front end that was asked for it.
+    ///
+    /// Names every front that *does* have it, because a command can live in two of the three and
+    /// naming one of them would send a person looking in the wrong place. The "how" half is the
+    /// nearest way in: what to type after they have read it.
     pub fn unavailable_in(&self, here: Front) -> String {
-        let (only, how) = match here {
-            Front::Repl => ("the full-screen interface", "run eclipse without --plain"),
-            _ => ("the plain REPL", "run eclipse --plain"),
+        let elsewhere: Vec<Front> = self.fronts.iter().copied().filter(|f| *f != here).collect();
+        let places: Vec<&str> = elsewhere.iter().map(|f| f.place()).collect();
+        let how = elsewhere
+            .iter()
+            .find(|f| f.keyboard())
+            .or_else(|| elsewhere.first())
+            .map_or("", |f| f.enter());
+        let list = match places.split_last() {
+            Some((last, [])) => (*last).to_string(),
+            Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+            None => "no interface".to_string(),
         };
-        format!("{} is only in {only} ({how})", self.name)
+        if how.is_empty() {
+            format!("{} is only in {list}", self.name)
+        } else {
+            format!("{} is only in {list} ({how})", self.name)
+        }
     }
 }
 
@@ -261,7 +314,7 @@ pub fn lookup(word: &str) -> Option<&'static Command> {
 pub fn matching(prefix: &str, front: Front) -> Vec<&'static Command> {
     COMMANDS
         .iter()
-        .filter(|c| c.front.serves(front))
+        .filter(|c| c.serves(front))
         .filter(|c| c.name.starts_with(prefix) || c.aliases.iter().any(|a| a.starts_with(prefix)))
         .collect()
 }
@@ -316,7 +369,7 @@ pub fn parse(line: &str, front: Front) -> Parsed<'_> {
     };
     match lookup(word) {
         None => Parsed::Unknown(line),
-        Some(c) if !c.front.serves(front) => Parsed::Elsewhere(c),
+        Some(c) if !c.serves(front) => Parsed::Elsewhere(c),
         Some(c) if !rest.is_empty() && !c.args.takes() => Parsed::Unknown(line),
         Some(c) => Parsed::Run(c, rest),
     }
@@ -324,7 +377,7 @@ pub fn parse(line: &str, front: Front) -> Parsed<'_> {
 
 /// The `/help` body for `front`: one line per command, in table order.
 pub fn help(front: Front) -> String {
-    let shown: Vec<&Command> = COMMANDS.iter().filter(|c| c.front.serves(front)).collect();
+    let shown: Vec<&Command> = COMMANDS.iter().filter(|c| c.serves(front)).collect();
     let width = shown
         .iter()
         .map(|c| c.label().chars().count())
@@ -419,10 +472,7 @@ mod tests {
         assert!(!is_command_word("/cron "), "a trailing space ends the word");
         // The menu's list for a word with no match is empty rather than `None`.
         assert!(matching("/zzz", Front::Tui).is_empty());
-        let served = COMMANDS
-            .iter()
-            .filter(|c| c.front.serves(Front::Tui))
-            .count();
+        let served = COMMANDS.iter().filter(|c| c.serves(Front::Tui)).count();
         assert_eq!(matching("/", Front::Tui).len(), served);
     }
 
@@ -630,6 +680,71 @@ mod tests {
         assert_eq!(parse("/", Front::Tui), Parsed::Unknown("/"));
     }
 
+    /// Every row has to be reachable from somewhere, or it is a line in `/help` nobody can type.
+    #[test]
+    fn every_command_is_served_somewhere_and_listed_once() {
+        for c in COMMANDS {
+            assert!(
+                !c.fronts.is_empty(),
+                "{} is in the table with no front end to type it in",
+                c.name
+            );
+            let mut seen = c.fronts.to_vec();
+            seen.sort_by_key(|f| format!("{f:?}"));
+            let before = seen.len();
+            seen.dedup();
+            assert_eq!(before, seen.len(), "{} names a front twice", c.name);
+        }
+    }
+
+    /// `#254`: the dashboard reads this table too, and it may only ever be given what a terminal
+    /// already has. Strict, not equal — a verb that exists in the browser and nowhere else would
+    /// mean the table had grown a fourth opinion about what a command is.
+    #[test]
+    fn the_dashboards_verbs_are_a_strict_subset_of_the_terminals() {
+        let web: Vec<&str> = COMMANDS
+            .iter()
+            .filter(|c| c.serves(Front::Web))
+            .map(|c| c.name)
+            .collect();
+        let terminal: Vec<&str> = COMMANDS
+            .iter()
+            .filter(|c| c.serves(Front::Repl) || c.serves(Front::Tui))
+            .map(|c| c.name)
+            .collect();
+        assert!(
+            web.iter().all(|n| terminal.contains(n)),
+            "a command only the dashboard has: {web:?}"
+        );
+        assert!(
+            web.len() < terminal.len(),
+            "the web set is not a subset anyone has to think about: {web:?}"
+        );
+        // Named, so a verb cannot gain or lose the dashboard by accident: this is the list part 2
+        // of #254 has to give words to, and `/resume` is not on it because the sidebar is not a
+        // typed verb.
+        assert_eq!(
+            web,
+            [
+                "/new",
+                "/model",
+                "/id",
+                "/cron",
+                "/reasoning",
+                "/settings",
+                "/set",
+                "/yolo",
+                "/status",
+                "/compress",
+                "/help"
+            ]
+        );
+        assert!(
+            !lookup("/resume").unwrap().serves(Front::Web),
+            "opening a stored session is the sidebar, not a line to type"
+        );
+    }
+
     #[test]
     fn an_unavailable_command_says_where_it_is() {
         let said = lookup("/clear").unwrap().unavailable_in(Front::Repl);
@@ -637,5 +752,21 @@ mod tests {
             said.contains("/clear") && said.contains("full-screen"),
             "{said}"
         );
+        // Two fronts have `/bg`, so both are named: a sentence that picked one would send the
+        // reader to the interface they may not be able to run.
+        let bg = lookup("/bg").unwrap().unavailable_in(Front::Web);
+        assert!(
+            bg.contains("only in the full-screen interface and the plain REPL"),
+            "{bg}"
+        );
+        assert!(bg.contains("run eclipse without --plain"), "{bg}");
+        // And the other way round: a terminal-only verb asked for from the dashboard says so in
+        // the dashboard's own words.
+        let resume = lookup("/resume").unwrap().unavailable_in(Front::Web);
+        assert!(
+            resume.contains("only in the full-screen interface"),
+            "{resume}"
+        );
+        assert!(resume.contains("run eclipse without --plain"), "{resume}");
     }
 }

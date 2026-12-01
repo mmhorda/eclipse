@@ -4,6 +4,7 @@ pub mod approvals;
 pub mod auth;
 pub mod cancel;
 pub mod cassette;
+pub mod commands;
 pub mod compact;
 pub mod config;
 pub mod context;

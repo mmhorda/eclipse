@@ -2314,7 +2314,7 @@ places that had already drifted (the REPL's help named four commands, the interf
 
 Design, as built:
 
-1. **One table** (`crates/eclipse-cli/src/commands.rs`): `COMMANDS` with name, aliases, argument
+1. **One table** (`crates/eclipse-core/src/commands.rs`): `COMMANDS` with name, aliases, argument
    hint, help line and which front end has it. `lookup`, `matching`, `complete`, `parse` and
    `help` are derived from it; the REPL's and the interface's `/help` are generated.
 2. **Plain REPL:** Tab completes the command word through a `rustyline` `Completer`; several

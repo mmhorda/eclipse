@@ -5,8 +5,8 @@
 //! result. That split is what keeps the drawing code honest.
 
 use crate::approve::Choice;
-use crate::commands::{self, Command, Completion, Front};
 use crate::status::Status;
+use eclipse_core::commands::{self, Command, Completion, Front};
 use eclipse_core::usage::TurnUsage;
 use eclipse_core::AgentEvent;
 

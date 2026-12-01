@@ -1758,7 +1758,7 @@ mod tests {
     }
 
     fn menu_of(n: usize, cursor: usize) -> Menu {
-        let all = crate::commands::COMMANDS;
+        let all = eclipse_core::commands::COMMANDS;
         Menu {
             items: all.iter().take(n).collect(),
             cursor,
@@ -1799,7 +1799,7 @@ mod tests {
     #[test]
     fn a_long_list_shows_eight_rows_and_counts_the_rest() {
         let mut long = menu_of(8, 0);
-        let extra = crate::commands::COMMANDS.iter().cycle().take(11);
+        let extra = eclipse_core::commands::COMMANDS.iter().cycle().take(11);
         long.items.extend(extra);
         let lines = menu_lines(&long, 99, 100);
         assert_eq!(lines.len(), 9, "eight rows and the count");

@@ -1,7 +1,6 @@
 mod approve;
 mod bang;
 mod bg;
-mod commands;
 mod compact_cli;
 mod cron_cli;
 mod farewell;
@@ -958,11 +957,11 @@ fn repl_command(
     describe: &dyn Fn(Option<&str>) -> String,
     effort_now: &dyn Fn() -> eclipse_core::reasoning::InForce,
 ) -> Option<ReplStep> {
-    use commands::{Front, Parsed};
+    use eclipse_core::commands::{Front, Parsed};
     if !line.starts_with('/') {
         return None;
     }
-    let (command, arg) = match commands::parse(line, Front::Repl) {
+    let (command, arg) = match eclipse_core::commands::parse(line, Front::Repl) {
         Parsed::Run(command, arg) => (command, arg),
         Parsed::Elsewhere(command) => {
             return Some(ReplStep::Refused(command.unavailable_in(Front::Repl)))
@@ -973,7 +972,7 @@ fn repl_command(
         "/exit" => ReplStep::Quit,
         "/help" => ReplStep::Say(format!(
             "{}\ntab completes a command",
-            commands::help(Front::Repl)
+            eclipse_core::commands::help(Front::Repl)
         )),
         // `#226`: a process setting, not a file. `/yolo` toggles, `on`/`off` set, and nothing is
         // written — a mode you forgot about must not become what the next session starts with.
@@ -3847,7 +3846,7 @@ mod tests {
 
     #[test]
     fn every_command_the_table_gives_the_repl_is_handled_here() {
-        use commands::{Front, COMMANDS};
+        use eclipse_core::commands::{Front, COMMANDS};
         let status = repl_status();
         for c in COMMANDS {
             for word in std::iter::once(c.name).chain(c.aliases.iter().copied()) {
@@ -3865,7 +3864,7 @@ mod tests {
                     &no_backend,
                     &no_effort,
                 );
-                if c.front.serves(Front::Repl) {
+                if c.serves(Front::Repl) {
                     // `/set` with no argument is handled and says how to use it, which is not the
                     // same thing as unimplemented.
                     let handled = matches!(
