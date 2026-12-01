@@ -115,7 +115,20 @@ not a data dump.
 ";
 
 /// Seed the three context files in the memory directory, creating any that are missing.
-/// Existing files are never touched. Returns the paths created, in the order AGENT, USER, MEMORY.
+///
+/// **A starter is written only where a file is absent, and its content is never revisited.** Two of
+/// these three hold the operator's own words — `AGENT.md` how to work in this project, `USER.md`
+/// who they are — and `MEMORY.md` is the agent's record. None of them can be regenerated from the
+/// config the way `config.toml` can be regenerated from the wizard, which is why there is no merge,
+/// no marker block inside them and no `--force` here: the only writer of a file that exists is
+/// whoever the operator asked to write it (an editor, the `memory` tool, the dashboard).
+///
+/// Starter text is versioned in this binary and may change freely between releases; the change
+/// reaches the next *install* — a fresh prefix, or a profile whose `memory/` has no such file —
+/// and never an existing one. So this is safe on every path that runs it: repeating it over a
+/// directory that has the files does nothing at all.
+///
+/// Returns the paths created, in the order AGENT, USER, MEMORY.
 pub fn seed_context_files(memory_dir: &Path) -> Result<Vec<PathBuf>> {
     std::fs::create_dir_all(memory_dir).map_err(|e| Error::io(memory_dir, e))?;
     let mut created = Vec::new();
@@ -3204,15 +3217,67 @@ mod tests {
             "existing files are left alone: {created:?}"
         );
 
-        // A hand-written AGENT.md is untouched.
-        let hand = "run make, no cargo test";
-        std::fs::write(memory.join("AGENT.md"), hand).unwrap();
+        // All three hold an operator's text, not just the one this test used to check: a rewrite
+        // of a starter is the failure mode (#295), so the assertion has to be byte for byte on
+        // every file that can carry a person's words.
+        let written = [
+            ("AGENT.md", "run make, no cargo test\n"),
+            ("USER.md", "I am the operator; keep it short\n"),
+            ("MEMORY.md", "- one durable fact\n"),
+        ];
+        for (name, body) in written {
+            std::fs::write(memory.join(name), body).unwrap();
+        }
         let created = seed_context_files(&memory).unwrap();
-        assert!(created.is_empty());
-        assert_eq!(
-            std::fs::read_to_string(memory.join("AGENT.md")).unwrap(),
-            hand
+        assert!(created.is_empty(), "{created:?}");
+        for (name, body) in written {
+            assert_eq!(
+                std::fs::read_to_string(memory.join(name)).unwrap(),
+                body,
+                "{name} was rewritten"
+            );
+        }
+    }
+
+    /// "Once" is a fact about a directory, not about a process or an install: a profile whose
+    /// `memory/` has the files is left alone exactly as the base install is, and a profile that
+    /// has never been used is a first install and gets the starters. Seeding one must not touch
+    /// the other, which is what makes it safe for `setup` to run against any profile (#295).
+    #[test]
+    fn a_new_profile_is_a_first_install_and_an_existing_one_is_never_rewritten() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("memory");
+        let lived_in = tmp.path().join("profiles/work/memory");
+        let fresh = tmp.path().join("profiles/lab/memory");
+
+        assert_eq!(seed_context_files(&base).unwrap().len(), 3);
+        std::fs::write(base.join("USER.md"), "the operator\n").unwrap();
+
+        std::fs::create_dir_all(&lived_in).unwrap();
+        for name in ["AGENT.md", "USER.md", "MEMORY.md"] {
+            std::fs::write(lived_in.join(name), format!("{name} as it was lived in\n")).unwrap();
+        }
+
+        assert!(
+            seed_context_files(&lived_in).unwrap().is_empty(),
+            "an existing profile's files are not rewritten"
         );
+        assert_eq!(
+            seed_context_files(&fresh).unwrap().len(),
+            3,
+            "a profile that has never been used is a first install"
+        );
+
+        assert_eq!(
+            std::fs::read_to_string(base.join("USER.md")).unwrap(),
+            "the operator\n"
+        );
+        for name in ["AGENT.md", "USER.md", "MEMORY.md"] {
+            assert_eq!(
+                std::fs::read_to_string(lived_in.join(name)).unwrap(),
+                format!("{name} as it was lived in\n")
+            );
+        }
     }
 
     /// `--config /other/config.toml`: the config is there, the secrets are in the config
