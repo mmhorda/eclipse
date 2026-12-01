@@ -37,6 +37,25 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   `POST /api/model`, `/api/reasoning` and `/api/settings` became `apply_model` / `apply_reasoning` /
   `apply_setting` so the verb and the route are one function. (#281)
 
+### Added
+
+- **The settings catalogue explains itself.** `config/settings.rs` carries `about` — one line per
+  key, beside the row it describes — and `choices`, the values a closed set accepts (`cli.approval`:
+  `ask`/`auto`; a tool's policy: `deny`/`ask`/`allow`). `GET /api/settings` now serves both with the
+  row's `kind`, so a settings window can draw a toggle, a number field or a select from the catalogue
+  instead of a second table. A test refuses a new key with no description. (#267)
+- **`POST /api/settings` takes `{"value": null}`**, which comments the line out and puts the key back
+  to its default — the browser's half of `config unset`. A body with no `value` at all is a 400, so a
+  forgotten field cannot read as a reset. (#267)
+
+### Fixed
+
+- **`config set agent.max_iterations 40` was refused.** The catalogue inferred a key's type from how
+  its default prints, and this one prints `"unlimited"` — so the key was a string and a whole number
+  was the wrong kind. It is an integer now, and both `40` and `unlimited` are accepted, which are the
+  two things a person types for a turn budget. Found while building the settings window, which needs
+  the kind to pick a control. (#267)
+
 ### Changed
 
 - **The command table moved into `eclipse-core` and names its fronts as a list.** `commands.rs`

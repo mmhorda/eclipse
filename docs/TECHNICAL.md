@@ -1697,6 +1697,20 @@ applies (now, the next run, the next process). It is a projection of the config,
 which is what makes `config check`, `config set`, `/settings`, `/set`, `POST /api/settings` and
 `doctor` incapable of disagreeing about what exists.
 
+**Two tables of words live beside it.** `about(path)` gives every key one line — what it does — and
+`choices(path)` gives a closed set the values it accepts (`cli.approval`: `ask`/`auto`; a tool's
+policy: `deny`/`ask`/`allow`; `update.check`: `daily`/`weekly`/`off`). They are here rather than in the
+page because all three surfaces have to say the same thing, and a doc comment is not a value at
+runtime. `Setting::about` and `Setting::choices` are filled from them in one loop after the rows are
+built, so a row cannot be explained by one surface and blank in another. A test walks the catalogue
+and refuses a key with no description.
+
+**A word-spelled default is not a type.** `agent.max_iterations` serialises its off value as
+`"unlimited"`, which is right for `config show` and wrong as a description of the key: the kind was
+inferred from how the default prints, so the key read as a string and `config set
+agent.max_iterations 40` refused a whole number. `word_default` names the exception, `set_in_text`
+accepts either spelling for it, and the catalogue reports `Integer`.
+
 Two rules hold the writer:
 
 - **Read the text, edit the text, prove the result.** `config::set_in_text` edits the document
@@ -2825,6 +2839,8 @@ config does not stop startup: the agent is absent, `/healthz` reports
 | `GET /api/search?q=…&limit=…` | login | `[{session_id, seq, at_ms, role, snippet, title, updated_ms}]` — `SessionStore::search` per *message*, titles joined from one `list()`; empty or absent `q` is `[]`; `limit` defaults 20 and clamps at 100 |
 | `GET /api/sessions/:id` | login | the stored messages, each with a `calls` array beside it (one statement per tool call, by index; absent when the message made none) — the messages themselves are unchanged; 400 invalid id, 404 missing |
 | `GET /api/models` | login | `{model, configured, models: [name]}` — the list comes from the provider's `GET <base_url>/models` (a name the server does not serve cannot be asked for); `model` is what the next turn would use, `configured` what the file names; an unreachable endpoint is **502** with the reason, an endpoint listing nothing is a 200 with `[]` |
+| `GET /api/settings` | login | `{settings: [row], profile, path}` — one row per key: `key`, `section`, `value` (null for a secret), `default`, `is_default`, `set`, `secret`, `applies`, `kind` (`str`/`integer`/`float`/`bool`/`list`/`datetime`, which is what a control is chosen from), `about` (one line, from `config::settings::about`) and `choices` (the values a closed set accepts; empty for an open one) (#267) |
+| `POST /api/settings` | login + CSRF | `{"key": "agent.max_iterations", "value": "40"}` writes that one key and answers with the row the file now holds; `{"value": null}` comments the line out so the key falls back to its default (the browser's `config unset`), and a body with no `value` at all is **400** — `Option<Option<String>>` again, so a forgotten field cannot read as a reset. An unknown key or a value of the wrong shape is **400** in the writer's own sentence; nothing is answered until the file has been re-read (#267) |
 | `GET /api/commands` | login | The composer's `/` menu: `COMMANDS` filtered to `Front::Web`, in table order, one row per command with `name`, `aliases`, `label` (the table's own spelling, `/set <key> <value>`), `args` (the shape, or null), `takes_arg` and `help`. Served rather than written into the page, so the menu cannot offer a row the server's parse would refuse (#282) |
 | `POST /api/model` | login | `{"model": "name"}` applies `Agent::set_model` for the next run, `{"model": null}` goes back to the configured one; 400 on a missing/blank field or a name that cannot build a provider; nothing is written to the config. A null is distinguished from an absent field by `Option<Option<String>>` with its own deserializer, so a malformed body cannot read as a reset |
 | `GET /api/reasoning` | login | `{effort, effort_detail, effort_session, effort_default, in_force, resolved, configured, levels, described, note}` — the same read-out `/reasoning` prints, plus `Policy::vocabulary()` for the route in force (`openai`: four rungs, no `none`; `llamacpp`: three and `none`; a profile that declares nothing: `[]` with the reason in `note`) and `Policy::describe` for each word, so a row can show what a click would actually send. `configured` is what the file names, `null` when it sets nothing |

@@ -85,6 +85,22 @@ impl Kind {
     }
 }
 
+impl Kind {
+    /// The spelling a surface switches on — `"bool"`, `"integer"` — as opposed to [`Display`],
+    /// which is the same thing in a sentence. A control is chosen from this, so it is a closed set
+    /// on the wire and cannot be a sentence a page has to pattern-match.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Str => "str",
+            Kind::Integer => "integer",
+            Kind::Float => "float",
+            Kind::Bool => "bool",
+            Kind::List => "list",
+            Kind::Datetime => "datetime",
+        }
+    }
+}
+
 impl fmt::Display for Kind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
@@ -112,6 +128,10 @@ pub struct Setting {
     /// A secret: never printed, never rendered to a page, only set.
     pub secret: bool,
     pub applies: Applies,
+    /// One line: what this key does. See [`about`].
+    pub about: &'static str,
+    /// The values it accepts when the set is closed. See [`choices`].
+    pub choices: &'static [&'static str],
 }
 
 impl Setting {
@@ -275,6 +295,8 @@ impl Config {
                     } else {
                         Applies::NextRun
                     },
+                    about: "",
+                    choices: &[],
                 });
             }
         }
@@ -296,10 +318,22 @@ impl Config {
                 } else {
                     Applies::NextRun
                 },
+                about: "",
+                choices: &[],
             });
         }
         out.sort_by_key(Setting::path);
         out.dedup_by(|a, b| a.path() == b.path());
+        // The words come from the tables above, keyed by the path the row shows: one lookup, so a
+        // row cannot be explained by one surface and blank in another.
+        for setting in &mut out {
+            let path = setting.path();
+            setting.about = about(&path);
+            setting.choices = choices(&path);
+            if let Some(kind) = word_default(&path) {
+                setting.kind = kind;
+            }
+        }
         out
     }
 
@@ -343,7 +377,9 @@ pub fn set_in_text(
         return Err(unknown_setting(&schema, path));
     };
     let typed = Kind::of(value);
-    if typed != setting.kind {
+    // A number-spelled-as-a-word key takes either spelling: `40` and `unlimited` are the two things
+    // a person types for a turn budget, and neither is a mistake.
+    if typed != setting.kind && !(setting.kind == Kind::Integer && is_unlimited(value)) {
         return Err(format!(
             "`{}` holds {} — {} is {}",
             setting.path(),
@@ -386,6 +422,195 @@ pub fn set_list_in_text(
 ) -> std::result::Result<String, String> {
     let value = toml::Value::Array(items.iter().cloned().map(toml::Value::String).collect());
     set_in_text(text, path, &value)
+}
+
+/// One line per key: what it does, in words a person choosing it can use.
+///
+/// It lives here rather than in a doc comment because a doc comment is not a value at runtime, and
+/// the window, `/settings` in the composer and `eclipse config keys` all have to say the same thing
+/// (the rule the palette and the command table follow). A test asserts every key in
+/// [`Config::settings`] has one, so a new key cannot ship unexplained.
+pub fn about(path: &str) -> &'static str {
+    const ABOUT: &[(&str, &str)] = &[
+        // [agent]
+        ("agent.context_file_max_chars", "Truncate one context file past this many characters, keeping its head and tail; 0 = no per-file cap"),
+        ("agent.context_files_budget_chars", "Ceiling across every context file; whole files are dropped past it, broadest first"),
+        ("agent.max_consecutive_malformed_tool_calls", "Stop the run after this many consecutive tool calls that could not be used"),
+        ("agent.max_iterations", "How many model-and-tool round trips one turn may take"),
+        ("agent.output_schema", "A JSON Schema every reply must satisfy, as a path or inline JSON"),
+        ("agent.system_prompt", "The standing instructions every run starts with, added to the built-in prompt rather than replacing it"),
+        ("agent.trace_content", "Include prompts, arguments and results in trace spans"),
+        // [cli]
+        ("cli.approval", "What an `ask` policy does: `ask` prompts, `auto` never does"),
+        ("cli.clear_on_exit", "What an interactive exit does to the screen: `screen`, `all` or `off`"),
+        ("cli.color", "Colour on a terminal; unset means decide from the stream, and from `NO_COLOR`"),
+        ("cli.history_size", "How many commands the REPL remembers for arrow-up"),
+        ("cli.markdown", "Markdown in replies; unset means on when colour is on"),
+        // [context]
+        ("context.compact_at", "Share of the model's window at which a request is compacted, e.g. 0.85; 0 turns the threshold off"),
+        ("context.handoff_chars", "Hard cap, in characters, on the compiled handoff that stands in for the dropped middle"),
+        ("context.judge", "Ask one model one bounded question about why the dropped turns went the way they did"),
+        ("context.judge_timeout_secs", "How long that one call may take before the deterministic handoff ships without it"),
+        ("context.protect_last_n", "Turns kept verbatim at the tail; 0 is read as 1"),
+        ("context.window_tokens", "The window to assume when the endpoint advertises none; 0 assumes nothing"),
+        // [gateway]
+        ("gateway.api_session_ttl_hours", "How long a session made by `POST /v1/chat/completions` is kept"),
+        ("gateway.check_interval_hours", "How often the gateway runs the update check and logs what it found"),
+        // [hooks]
+        ("hooks.order", "The order hooks run in, by name; a hook not named runs after the ones that are"),
+        // [plugins]
+        ("plugins.dir", "Root of the shared plugin directory (default `<config_dir>/plugins`)"),
+        ("plugins.enabled", "The plugins to load, by directory name; one that is not listed loads only as a wire profile"),
+        ("plugins.mcp_timeout_secs", "Ceiling on one MCP call, for `[[mcp]]` entries that state none of their own"),
+        // [provider]
+        ("provider.api_key", "A key written into the file; prefer `api_key_env` or `ECLIPSE_API_KEY`, which keep it out of it"),
+        ("provider.api_key_env", "Name of an environment variable holding the key"),
+        ("provider.aux", "The route that does the agent's own housekeeping — the summary of trimmed turns — and never the user's work"),
+        ("provider.base_url", "Base URL of an OpenAI-compatible API, up to the `/v1`"),
+        ("provider.context_budget_tokens", "Soft cap on the conversation sent to the model, in estimated tokens (characters / 4, a rough heuristic)"),
+        ("provider.delegate", "The route a `delegate` call's child agent runs on unless the call names one"),
+        ("provider.fallback", "The routes tried in order when a request fails for a transient reason"),
+        ("provider.max_retries", "Extra attempts after a request fails with 408, 429 or 5xx, or could not be sent (0 = never)"),
+        ("provider.max_tokens", "Cap on the reply, in tokens"),
+        ("provider.model", "The model every request asks for"),
+        ("provider.parallel_tool_calls", "Ask for several tool calls in one reply"),
+        ("provider.profile", "Wire profile: `openai` (default), `llamacpp`, or one a plugin declares"),
+        ("provider.reasoning_effort", "How much the model thinks, on backends that have the knob (`low`, `medium`, `high` …)"),
+        ("provider.retry_after_send", "Also retry a request that failed after it went out — a dropped connection, or nothing for `timeout_secs`"),
+        ("provider.retry_base_delay_ms", "How long the first retry waits; each further attempt doubles it"),
+        ("provider.seed", "Ask for a reproducible sample, where the backend supports it"),
+        ("provider.stop", "Up to four sequences the reply stops at"),
+        ("provider.stream", "Ask for a token-by-token (SSE) reply"),
+        ("provider.temperature", "Sampling temperature, unset leaves whatever the server defaults to"),
+        ("provider.timeout_secs", "Ceiling on one request, from connect to last byte"),
+        ("provider.tool_choice", "`auto`, `none`, `required`, or one tool's name"),
+        ("provider.top_p", "Nucleus sampling: draw from the smallest set of tokens holding this much probability"),
+        // [sessions]
+        ("sessions.auto_prune", "Apply the retention limits when the CLI starts, before the first prompt"),
+        ("sessions.autotitle", "Name sessions: a name derived from the opening message, plus at most one small-model call"),
+        ("sessions.dir", "Where sessions are stored; defaults to `<state_dir>/sessions`"),
+        ("sessions.lock_wait_secs", "How long a run waits for another process to release the same session; 0 fails on the first refusal"),
+        ("sessions.retention_keep_count", "Default for `sessions prune --keep-count`: keep only the newest N; 0 = disabled"),
+        ("sessions.retention_keep_days", "Default for `sessions prune --keep-days`: delete sessions idle longer than this; 0 = disabled"),
+        // [skills]
+        ("skills.index_budget_chars", "Ceiling for the skill index in the system prompt, in characters"),
+        // [tools]
+        ("tools.concurrency", "How many of one turn's tool calls run at the same time; 1 runs them in order"),
+        ("tools.deferred", "Tools that stay callable but are not described in the request, so they cost no tokens until needed"),
+        ("tools.delegate", "The `delegate` tool's policy: hand a job to a child agent"),
+        ("tools.disabled", "Tools removed entirely, whatever their policy says"),
+        ("tools.execute_code", "The `execute_code` tool: a short program run from a temporary file, with a bridge to the tools"),
+        ("tools.fetch", "The `fetch` tool: one URL in, its text out"),
+        ("tools.fetch_html", "`text` renders HTML responses as plain text; `raw` returns the source"),
+        ("tools.fetch_timeout_secs", "Ceiling on one `fetch`"),
+        ("tools.max_output_bytes", "Tool output is cut to this many bytes before the model sees it"),
+        ("tools.patch", "The `patch` tool's policy: a targeted edit of a file that already exists"),
+        ("tools.read_file", "The `read_file` tool"),
+        ("tools.rewrite_guard_bytes", "Above this size, `write_file` needs `force` to clobber an existing file"),
+        ("tools.script", "The `script` tool's policy: run a file from the scripts directory"),
+        ("tools.search_files", "The `search_files` tool's policy: a read-only walk of the workspace"),
+        ("tools.shell", "The `shell` tool: run a command on this machine"),
+        ("tools.shell_allowlist", "If set, `shell` may only run these program names, without a shell"),
+        ("tools.shell_ask", "Which `shell` commands ask first: `dangerous` asks only for the un-undoable ones"),
+        ("tools.shell_isolate", "What a `shell` command can reach: `off`, `process` (private PID namespace) or `fs` (bubblewrap)"),
+        ("tools.shell_isolate_hide", "Paths replaced by an empty directory in `fs` mode, so nothing in them can be read"),
+        ("tools.shell_isolate_network", "Whether `fs` isolation keeps the network"),
+        ("tools.shell_isolate_writable", "Extra paths bound read-write in `fs` mode, beyond the workspace and the scripts directory"),
+        ("tools.shell_timeout_secs", "Ceiling on one `shell` command"),
+        ("tools.tool_call", "Call a tool a search found, without it being described up front"),
+        ("tools.tool_describe", "Ask for a deferred tool's full schema"),
+        ("tools.tool_search", "The `tool_search` tool's policy: look for a deferred tool"),
+        ("tools.workspace_root", "The file tools are confined to this directory"),
+        ("tools.write_file", "The `write_file` tool"),
+        // [update]
+        ("update.check", "How often the update check asks: `daily`, `weekly` or `off`"),
+        ("update.releases", "Where the newest release is asked for, instead of the public GitHub repository"),
+        ("update.remote", "Where the latest commit is asked for, instead of the public GitHub repository"),
+        // [user]
+        ("user.file", "The user model file, relative to the config directory unless absolute"),
+        ("user.memory_budget_chars", "Ceiling for `MEMORY.md` in characters"),
+        ("user.memory_file", "The agent's memory file, resolved the same way"),
+        // [web]
+        ("web.auth_token", "The dashboard's login secret, generated by `config init`"),
+        ("web.default_profile", "The profile the dashboard serves when neither `--profile` nor `ECLIPSE_PROFILE` names one"),
+        ("web.host", "The address the dashboard binds; loopback only"),
+        ("web.port", "The port the dashboard listens on"),
+        ("web.session_ttl_hours", "How long a browser stays signed in"),
+    ];
+    ABOUT
+        .iter()
+        .find(|(key, _)| *key == path)
+        .map(|(_, about)| *about)
+        .unwrap_or("")
+}
+
+/// The values a key accepts, when the set is closed — the words a control can offer.
+///
+/// Empty for a key that takes what it takes: a path, a URL, a number. A `select` is only ever built
+/// from this list, so the page cannot invent an option the parser would then refuse.
+/// Keys whose default is *spelled as a word* while the key itself is a number.
+///
+/// `agent.max_iterations` serialises `usize::MAX` as `"unlimited"` — right for `config show`, wrong
+/// as a description of the type, and it made `config set agent.max_iterations 40` refuse a whole
+/// number for being the wrong kind. The word stays legal input; the kind a control reads is the
+/// number.
+fn word_default(path: &str) -> Option<Kind> {
+    match path {
+        "agent.max_iterations" => Some(Kind::Integer),
+        _ => None,
+    }
+}
+
+/// The words [`word_default`]'s key accepts instead of a number.
+const UNLIMITED: &[&str] = &[
+    "unlimited",
+    "none",
+    "null",
+    "inf",
+    "infinite",
+    "infinity",
+    "∞",
+];
+
+fn is_unlimited(value: &toml::Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|w| UNLIMITED.contains(&w.trim().to_ascii_lowercase().as_str()))
+}
+
+pub fn choices(path: &str) -> &'static [&'static str] {
+    const ANY: &[&str] = &["deny", "ask", "allow"];
+    match path {
+        // A tool's policy, which is the same three words for every tool.
+        p if p.starts_with("tools.")
+            && matches!(
+                p.split_once('.').map(|(_, k)| k),
+                Some(
+                    "delegate"
+                        | "execute_code"
+                        | "fetch"
+                        | "patch"
+                        | "read_file"
+                        | "script"
+                        | "search_files"
+                        | "shell"
+                        | "tool_call"
+                        | "tool_describe"
+                        | "tool_search"
+                        | "write_file"
+                )
+            ) =>
+        {
+            ANY
+        }
+        "cli.approval" => &["ask", "auto"],
+        "cli.clear_on_exit" => &["screen", "all", "off"],
+        "tools.fetch_html" => &["text", "raw"],
+        "tools.shell_ask" => &["dangerous", "always"],
+        "tools.shell_isolate" => &["off", "process", "fs"],
+        "update.check" => &["daily", "weekly", "off"],
+        _ => &[],
+    }
 }
 
 /// Comment `path` out of this config text, so the file falls back to its default.
@@ -550,6 +775,66 @@ mod tests {
             checked > 60,
             "the walk has to see the whole catalogue, not a corner: {checked}"
         );
+    }
+
+    /// `agent.max_iterations` serialises its off value as the word `unlimited`, which made the
+    /// catalogue call it a string and refuse `config set agent.max_iterations 40`. Both spellings
+    /// are legal input, and the kind a control reads is the number.
+    #[test]
+    fn a_turn_budget_takes_a_number_and_the_word_for_no_cap() {
+        let schema = Config::default();
+        let setting = schema.setting("agent.max_iterations").expect("a setting");
+        assert_eq!(setting.kind, Kind::Integer, "a number, not a word");
+
+        let edited = set_in_text("", "agent.max_iterations", &toml::Value::Integer(40)).unwrap();
+        let cfg = super::super::parse_text(&edited).unwrap();
+        assert_eq!(cfg.agent.max_iterations, 40);
+
+        let edited = set_in_text(
+            "",
+            "agent.max_iterations",
+            &toml::Value::String("unlimited".into()),
+        )
+        .unwrap();
+        let cfg = super::super::parse_text(&edited).unwrap();
+        assert_eq!(cfg.agent.max_iterations, usize::MAX);
+
+        // Something that is neither is still refused, with the field's own sentence.
+        let refused = set_in_text(
+            "",
+            "agent.max_iterations",
+            &toml::Value::String("lots".into()),
+        )
+        .unwrap_err();
+        assert!(refused.contains("max_iterations"), "{refused}");
+    }
+
+    /// Every key has a line explaining it, and only a closed set has `choices` — the two things a
+    /// settings window needs and cannot invent.
+    #[test]
+    fn every_key_is_explained_and_the_closed_sets_name_their_values() {
+        let settings = Config::default().settings();
+        assert!(
+            settings.len() > 80,
+            "the whole catalogue: {}",
+            settings.len()
+        );
+        for s in &settings {
+            assert!(
+                !s.about.trim().is_empty(),
+                "{} has no description — add it to `about`",
+                s.path()
+            );
+            assert!(s.about.len() < 160, "{}: too long for a row", s.path());
+            assert!(
+                !s.about.ends_with('.'),
+                "{}: no trailing full stop",
+                s.path()
+            );
+        }
+        assert_eq!(choices("cli.approval"), &["ask", "auto"]);
+        assert_eq!(choices("tools.read_file"), &["deny", "ask", "allow"]);
+        assert!(choices("provider.model").is_empty());
     }
 
     /// The hand-written list earns its place: every entry must be a real field, settable, and
