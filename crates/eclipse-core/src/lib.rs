@@ -22,6 +22,7 @@ pub mod migrate;
 pub mod naming;
 pub mod netguard;
 pub mod palette;
+pub mod paste;
 pub mod plugins;
 pub mod provider;
 pub mod reasoning;

@@ -2,7 +2,7 @@
 
 use crate::calls;
 use async_trait::async_trait;
-use axum::extract::{Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -24,6 +24,10 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, Semaphore};
 
 const INDEX_HTML: &str = include_str!("index.html");
+
+/// The most one chat message may weigh. A paste over this is refused by name rather than by
+/// axum's own 413, which says nothing a person can act on.
+pub const CHAT_BODY_LIMIT: usize = 4 * 1024 * 1024;
 
 /// The logo's geometry, as committed. Its colours are *not* the ones served: `mark_svg` replaces
 /// them with the palette, so the brand is written down in one place (`eclipse_core::palette`) and
@@ -487,11 +491,47 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/api/cron/:name/enabled", post(set_cron_enabled))
         .route("/api/cron/:name/run", post(run_cron_now))
         .route("/api/cron/:name/logs", get(cron_logs))
+        // A message body is text a person pasted, not a file: the cap is generous enough for a long
+        // error log and small enough that one request cannot be a memory event. `refuse_oversized`
+        // runs first and answers over the declared length, so the refusal is a sentence rather than
+        // axum's bare 413; `DefaultBodyLimit` is the backstop for a body with no length declared.
+        .layer(middleware::from_fn(refuse_oversized))
+        .layer(DefaultBodyLimit::max(CHAT_BODY_LIMIT))
         .layer(middleware::from_fn_with_state(state.clone(), require_login))
         .layer(middleware::from_fn_with_state(
             state.clone(),
             guard_local_origin,
         ))
+}
+
+/// A turn over [`CHAT_BODY_LIMIT`] is refused by name, before its body is read (#220).
+///
+/// axum's own limit fires inside the extractor and answers with a bare `413 Payload Too Large`
+/// and no body at all — nothing a person can act on. This runs earlier, on the length the request
+/// *declares*, so the ordinary case (a browser sending `Content-Length`) gets a sentence and a
+/// number. A chunked body with no declared length still meets axum's limit, which is the backstop;
+/// either way the body is never buffered past the cap.
+async fn refuse_oversized(req: Request, next: Next) -> Response {
+    if req.method() == Method::POST && req.uri().path() == "/api/chat" {
+        let declared = req
+            .headers()
+            .get(header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<usize>().ok());
+        if let Some(len) = declared {
+            if len > CHAT_BODY_LIMIT {
+                let mb = |n: usize| format!("{:.1} MB", n as f64 / (1024.0 * 1024.0));
+                let sentence = format!(
+                    "that message is {} ({} over the {} limit for one turn) — write it to a file and send the path instead",
+                    mb(len),
+                    mb(len - CHAT_BODY_LIMIT),
+                    mb(CHAT_BODY_LIMIT),
+                );
+                return error(StatusCode::PAYLOAD_TOO_LARGE, &sentence).into_response();
+            }
+        }
+    }
+    next.run(req).await
 }
 
 /// The dashboard on its own: every route above with its state.
@@ -989,6 +1029,12 @@ async fn index(State(st): State<Shared>, headers: HeaderMap) -> Html<String> {
             .replace("{{CSRF}}", &escape_html(&csrf))
             .replace("{{MODEL}}", &escape_html(model))
             .replace("{{VERSION}}", env!("CARGO_PKG_VERSION"))
+            // The composer's "is this paste big" threshold is `eclipse_core::paste`'s, not a
+            // number typed into the page: the terminal and the dashboard follow one rule (#220).
+            .replace(
+                "{{PASTE_LIMIT}}",
+                &eclipse_core::paste::PASTE_INLINE_LIMIT.to_string(),
+            )
             .replace("{{STATUS}}", &escape_html(status))
             .replace("{{SESSIONS}}", &sessions),
     )
@@ -4096,6 +4142,129 @@ mod tests {
         let list = st.store.list().unwrap();
         assert_eq!(list.len(), 1);
         assert_eq!(list[0].messages, 2);
+    }
+
+    /// `#220`: a big paste is one chip in the composer and one fold in the transcript, the threshold
+    /// is the terminal's (`eclipse_core::paste`), and every character of the text still reaches the
+    /// model — the chips are a display, and forgetting to expand them sends a placeholder.
+    #[tokio::test]
+    async fn a_large_paste_is_one_chip_and_the_model_still_gets_the_text() {
+        use eclipse_core::paste::{chip_for, expand, fits_inline, Paste, PASTE_INLINE_LIMIT};
+
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let page = text(
+            router(st.clone())
+                .oneshot(get_req("/", "localhost:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+
+        // The threshold on the page is the binary's constant, rendered, not a number typed in HTML.
+        assert!(
+            page.contains(&format!("data-paste-limit=\"{PASTE_INLINE_LIMIT}\"")),
+            "the composer reads its limit from `eclipse_core::paste`"
+        );
+        assert!(
+            !page.contains("{{PASTE_LIMIT}}"),
+            "the placeholder was filled"
+        );
+        // The machinery: a paste that does not fit becomes a chip, chips expand on submit, and a
+        // folded user turn says how big it is.
+        for needle in [
+            "function fitsInline",
+            "function chipFor",
+            "function expandPastes",
+            "addEventListener('paste'",
+            "function userMessage",
+            "PASTE_FOLD_LINES",
+        ] {
+            assert!(page.contains(needle), "the composer's paste rule: {needle}");
+        }
+
+        // The rule itself, on the same text the page would see: 200 lines of a log is not inline,
+        // and the chip it becomes names what it stands for.
+        let log: String = (1..=200).map(|i| format!("line {i}\n")).collect();
+        assert!(!fits_inline(&log));
+        let chip = chip_for(&log, 1);
+        // The counts are the text's own, not a number written into the test.
+        assert_eq!(
+            chip,
+            format!("[Pasted #1: 200 line(s), {} chars]", log.chars().count())
+        );
+        assert_eq!(
+            expand(
+                &format!("why is this failing? {chip}"),
+                &[Paste {
+                    chip: chip.clone(),
+                    text: log.clone(),
+                }]
+            ),
+            format!("why is this failing? {log}")
+        );
+
+        // And the wire: a message this size is a normal turn, not a 413, and what the store holds is
+        // the text — no chip, nothing truncated.
+        let message = format!("here is the log:\n{log}");
+        let resp = router(st.clone())
+            .oneshot(chat_req(json!({ "message": message })))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(text(resp).await.contains("event: done"));
+
+        let list = st.store.list().unwrap();
+        assert_eq!(list.len(), 1);
+        let stored = st.store.load(&list[0].id).unwrap();
+        let first = &stored[0];
+        assert_eq!(first.role, eclipse_core::message::Role::User);
+        let content = first.content.as_deref().unwrap_or_default();
+        assert_eq!(content, message, "every character, and no chip");
+        assert!(
+            !content.contains("[Pasted"),
+            "a chip is a display, not a message"
+        );
+    }
+
+    /// `#220`: a turn over the cap is refused by name, before its body is read. The request below
+    /// declares five megabytes and carries none — if the refusal came from axum's extractor instead
+    /// of from `refuse_oversized`, the sentence would be missing and this would be a bare 413.
+    #[tokio::test]
+    async fn a_body_over_the_limit_is_refused_by_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let too_big = CHAT_BODY_LIMIT * 2;
+        let r = router(st)
+            .oneshot(
+                HttpRequest::post("/api/chat")
+                    .header("host", "127.0.0.1:8787")
+                    .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+                    .header("content-type", "application/json")
+                    .header("content-length", too_big.to_string())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let body = text(r).await;
+        assert!(body.contains("that message is"), "{body}");
+        assert!(
+            body.contains("4.0 MB"),
+            "the limit is named in the sentence: {body}"
+        );
+        assert!(
+            body.contains("write it to a file"),
+            "and so is what to do instead: {body}"
+        );
+
+        // A turn under the cap is not touched by the guard.
+        let r = router(state(dir.path(), true))
+            .oneshot(chat_req(json!({ "message": "small" })))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
     }
 
     #[tokio::test]

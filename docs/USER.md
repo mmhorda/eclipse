@@ -3568,6 +3568,18 @@ the top of this file).
   sends `POST /api/runs/<run_id>/cancel` and the run stops at its next boundary, printing
   `[cancelled]`. The prompt stays in the session and no reply is written, exactly like Ctrl-C in
   the CLI.
+- **A big paste does not fill the composer.** Paste one line and it lands where the caret is; paste
+  anything with a newline in it, or over 160 characters, and the dashboard holds it aside and leaves
+  a chip in the line: `[Pasted #1: 12 line(s), 4210 chars]`. Click a chip to remove it. The text goes
+  back in when you press Send, so the model reads what you pasted, not the chip — and the chip's
+  numbers are the text's own. The threshold is the terminal's (`eclipse_core::paste`), not a second
+  one invented here.
+- **The transcript folds a pasted wall too.** A turn that would take the page is drawn as
+  `9 lines · 314 chars — click to read` with the text inside the fold. Folded, not truncated: click
+  to read it, and nothing about the turn changes for the model.
+- **A message too big for one turn is refused by name.** Over 4 MB of body, and the answer says how
+  big it was and how far over — write it to a file and send the path instead, which is what the tool
+  loop is for.
 - **The header is the CLI's header.** The mark (a dark disc in an amber ring, the same one the
   sidebar has always needed), the word `eclipse` in the accent, and the version faint beside it —
   the three things the terminal's own header line carries, so the two surfaces are recognisably one
