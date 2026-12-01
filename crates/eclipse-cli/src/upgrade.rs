@@ -642,8 +642,10 @@ pub(crate) fn migrate_config(term: &mut Term, prefix: &std::path::Path) -> Resul
 }
 
 /// Rewrite the manual beside the config, because it describes *this* build and the build just
-/// changed. Only where a page already exists: an install that never had one is one where nobody
-/// has asked, and an upgrade is not the moment to start writing into the config directory.
+/// changed. Written whether or not a page is already there: the manual ships with the install, and
+/// an install old enough to predate it (`~/.eclipse/docs/` did not exist before 0.10) is the one that
+/// needs it most — it is the model on that box that has to answer "what does this key accept", and
+/// expecting it to know that `config docs` exists first is the wrong way round.
 ///
 /// Best effort by design — an upgrade that swapped the binaries must not report a failure because
 /// a documentation page could not be written.
@@ -653,9 +655,6 @@ fn refresh_manual(term: &mut Term) -> Result<()> {
         return Ok(());
     };
     let page = crate::docs_cli::page_path(&config_path);
-    if !page.exists() {
-        return Ok(());
-    }
     let Ok(cfg) = eclipse_core::config::Config::load_with(Some(&config_path), &env) else {
         return Ok(());
     };

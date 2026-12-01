@@ -60,7 +60,18 @@ is refused by name, so a refusal is the confinement working, not a broken instal
 
 ## Reading and changing settings
 
+The manual ships with the install, on disk, in two forms — read it rather than guessing a key's
+name or its accepted values:
+
+```
+~/.eclipse/docs/configuration.txt     every setting and .env variable, plain text, for you
+~/.eclipse/docs/configuration.html    the same, for a person
+```
+
 ```sh
+eclipse config docs                 # rewrite both files from this build — they describe the build
+eclipse config docs --format text   # the same manual to stdout, to grep or page through
+eclipse config docs --format json   # one document, for a program: name, type, default, accepts
 eclipse config explain <key>        # what it does, its default, its value now, when it applies
 eclipse config keys                 # every key this build reads
 eclipse config show                 # the effective config, secrets redacted
@@ -68,6 +79,11 @@ eclipse config set <key> <value>    # and: unset
 eclipse config check [--strict]     # keys in the file that nothing reads
 eclipse config migrate --dry-run    # bring an older file's shape forward, then without --dry-run
 ```
+
+The manual on disk is written by `config init`, by `install.sh`, and refreshed on every `upgrade`, so
+if it is missing the install predates it — run `eclipse config docs` once rather than concluding the
+setting is undocumented. Never answer "that setting does not exist" from memory: `config keys` is the
+authority, and a key that is not listed there is one this build does not read.
 
 A change applies to the **next** run, not the current process. Say that, rather than claiming a
 change took effect in the run that made it.
