@@ -3369,15 +3369,22 @@ eclipse-web --port 9000              # --host / --port override [web] host / por
 eclipse-web --config /path/to/config.toml
 ```
 
-On start it prints `eclipse dashboard on http://127.0.0.1:8787 (sign in with
-web.auth_token from your config)`; open that address in a browser on the same machine.
-Ctrl-C shuts it down gracefully.
+On start it prints `eclipse dashboard on http://127.0.0.1:8787 (…)`, and the bracket says which
+door this install has: `sign in with web.auth_token from your config` until you set a password,
+`sign in with the user and password from .env` afterwards. Open that address in a browser on the
+same machine. Ctrl-C shuts it down gracefully.
 
 ### Startup rules
 
 - **Auth token required.** It refuses to start unless `web.auth_token` is set and at
   least 32 characters long (after trimming — the same floor Hermes sets for its dashboard
   session token, and the strictest of the two tools here since Pi ships no dashboard at all).
+  A password does **not** replace it: the token is the machine credential (`/v1`), the password is
+  the human one. Keep both lines in `.env`.
+- **A password that cannot be read stops it.** If `ECLIPSE_WEB_PASSWORD_HASH` is set but is not a
+  `pbkdf2-sha256$…` string this build can parse, startup fails with the parser's reason rather than
+  quietly falling back to the token. Fix it with `eclipse web passwd`, or delete the line to go
+  back to the token deliberately.
   `eclipse config init` generates a
   random 256-bit (64 hex characters) token. Nothing prints the token; read it from the
   config file (`config show` redacts it).
@@ -3388,20 +3395,44 @@ Ctrl-C shuts it down gracefully.
   dashboard still starts, `/healthz` reports `"configured": false`, and chat requests
   get HTTP 503 with the configuration error. Session browsing still works.
 
-### Logging in
+### Signing in
 
-Open the dashboard; without a login you see a form asking for the token. Submitting the
-right token (compared in constant time) sets a cookie
-`eclipse_session=<random id>; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200` and
-redirects to `/`; a wrong token returns the form with HTTP 401. `POST /logout` clears it.
+There are two shapes of sign-in, and `.env` decides which one you get.
 
+**With a password** (what you want): set a username and a password with
+
+```sh
+eclipse web passwd max            # asks twice, with echo off
+echo 'a long passphrase' | eclipse web passwd max --stdin   # for a script or a container
+```
+
+It writes two lines to `~/.eclipse/.env` — `ECLIPSE_WEB_USER=max` and
+`ECLIPSE_WEB_PASSWORD_HASH=pbkdf2-sha256$600000$…` — keeps everything else in that file alone,
+and leaves the file `0600`. The password itself is never printed, never written down and never in
+your shell history. Restart the dashboard; the form now asks for a user and a password, which a
+password manager can fill.
+
+**With the token** (what every install has before that): the form asks for one thing, the value of
+`web.auth_token`. Once a password is set the token stops signing in at the form — the password is
+the human door now — but it stays the API's credential: `/v1` takes it in the `Authorization`
+header. Keep the line in `.env`.
+
+Either way, a right sign-in sets a cookie
+`eclipse_session=<random id>; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200` and redirects to
+`/`. A wrong one returns the form with HTTP 401 — the same page and the same words for a wrong user
+as for a wrong password, so the form cannot be used to find out which usernames exist.
+`POST /logout` clears the cookie.
+
+- **Repeated failures slow down.** Four free attempts, then a wait that doubles up to five minutes,
+  answered with HTTP 429 and the seconds remaining. A locked-out attempt costs nothing to refuse.
 - The cookie is an opaque random id, not the token. Logins are kept **in memory** for
   12 hours; at most 32 are kept at once (the oldest is evicted); restarting the server
   signs everyone out.
 - The cookie has no `Secure` flag because the dashboard is plain HTTP.
-- There is **no rate limiting or lockout** on login attempts. The protection is the
-  long random token and loopback-only binding.
-- This is the **only** authentication: one shared token, no users, no roles.
+- A forgotten password is `eclipse web passwd` again. There is no recovery, no email, no reset
+  token: the file is the truth and the verb rewrites it.
+- `eclipse doctor` says which door is in force, and names `eclipse web passwd` while the token is
+  still the only one.
 
 ### Every request is checked for where it came from
 

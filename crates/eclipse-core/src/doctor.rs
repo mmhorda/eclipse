@@ -170,7 +170,60 @@ pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
     check_skills(cfg, env, &mut found);
     check_shell(cfg, env, &mut found);
     check_tasks(cfg, env, &mut found);
+    check_dashboard_auth(cfg, env, &mut found);
     found
+}
+
+/// The dashboard's sign-in (`#266`), and whether the install has moved off the shared token.
+///
+/// It only speaks when a dashboard exists — a token in `web.auth_token` is the proof somebody runs
+/// one — because `ok` lines about a feature nobody uses are noise (`check_tasks` draws the line in
+/// the same place). Two things it can find:
+///
+/// - **A password is set and does not parse.** That is a `Problem`, not a `Note`: the dashboard
+///   refuses to start on it, and the person's next click is a browser error page, not a shell. The
+///   fix names the file and the verb.
+/// - **Only the token is set.** A `Warn`, not a `Note`: it still works — the migration case — but
+///   nothing else in this install will ever mention that the door is one shared 64-character string
+///   with no user attached to it, and `doctor` also only prints a `fix:` line from `Warn` up. A
+///   `Note` here would be advice nobody is shown.
+fn check_dashboard_auth(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
+    // `map_or` rather than `is_none_or`: that one is 1.82 and this workspace still promises 1.75.
+    if cfg
+        .web
+        .auth_token
+        .as_deref()
+        .map_or(true, |t| t.trim().is_empty())
+    {
+        return; // no dashboard: nothing to say
+    }
+    let lookup = |name: &str| env(name).or_else(|| cfg.dotenv.values.get(name).cloned());
+    match crate::auth::Credentials::resolve(lookup) {
+        Ok(crate::auth::Credentials::Password { user, .. }) => found.push(Finding::ok(
+            "web",
+            format!("the dashboard signs in as {user} with a password (the token is the API's)"),
+        )),
+        Ok(crate::auth::Credentials::Token) => found.push(
+            Finding::new(
+                Level::Warn,
+                "web",
+                "the dashboard still signs in with `web.auth_token`: one shared string, pasted into \
+                 a box, with no user to say who signed in",
+            )
+            .fix("eclipse web passwd — sets a username and a password hash in .env; the token \
+                  keeps working for `/v1`"),
+        ),
+        // A hash this build cannot read stops the dashboard from starting at all, so it outranks
+        // "you could migrate": `Problem`, with what exactly the parser said.
+        Err(why) => found.push(
+            Finding::new(
+                Level::Problem,
+                "web",
+                format!("the dashboard's password is set but unusable — {why}"),
+            )
+            .fix("eclipse web passwd — rewrites the line it cannot read"),
+        ),
+    }
 }
 
 /// The background tasks: an entry whose process is gone is a finding, because it is the one state
@@ -549,6 +602,72 @@ mod tests {
         if tally.warnings == 0 {
             assert!(tally.summary().contains("nothing to fix"));
         }
+    }
+
+    /// `#266`: the three states of the dashboard's sign-in, and the one that must not be silent.
+    /// A doctor that said nothing about a token install would leave every existing dashboard on
+    /// the shared string forever, with nothing to notice.
+    #[test]
+    fn the_dashboard_sign_in_is_reported_and_a_broken_hash_is_a_problem() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".eclipse/state/sessions")).unwrap();
+
+        // No dashboard at all: no `web` line, not even an `ok` one.
+        let quiet = check(&Config::default(), &env);
+        assert!(areas(&quiet, "web").is_empty(), "{quiet:#?}");
+
+        // A dashboard on the token: a note that names the verb which ends it.
+        let mut cfg = Config::default();
+        cfg.web.auth_token = Some("t".repeat(64));
+        let token_only = check(&cfg, &env);
+        let web = areas(&token_only, "web");
+        assert_eq!(web.len(), 1, "{token_only:#?}");
+        // `Warn`, because that is the first level at which `doctor` prints a `fix:` line: advice
+        // nobody is shown is not advice.
+        assert_eq!(web[0].level, Level::Warn);
+        assert!(web[0].detail.contains("web.auth_token"), "{:?}", web[0]);
+        assert!(
+            web[0]
+                .fix
+                .as_deref()
+                .unwrap_or_default()
+                .contains("eclipse web passwd"),
+            "{:?}",
+            web[0]
+        );
+
+        // A password set: an `ok` line, and it names the user.
+        let hash = crate::auth::hash_password("open sesame").unwrap();
+        std::fs::write(
+            dir.path().join(".env"),
+            format!("ECLIPSE_WEB_USER=max\nECLIPSE_WEB_PASSWORD_HASH={hash}\n"),
+        )
+        .unwrap();
+        let mut cfg = cfg.clone();
+        cfg.dotenv
+            .values
+            .insert("ECLIPSE_WEB_USER".into(), "max".into());
+        cfg.dotenv
+            .values
+            .insert("ECLIPSE_WEB_PASSWORD_HASH".into(), hash);
+        let signed_in = check(&cfg, &env);
+        let web = areas(&signed_in, "web");
+        assert_eq!(web.len(), 1, "{signed_in:#?}");
+        assert_eq!(web[0].level, Level::Ok);
+        assert!(web[0].detail.contains("max"), "{:?}", web[0]);
+
+        // A hash this build cannot read stops the dashboard starting, so it is a problem, and the
+        // parser's own words are the detail.
+        cfg.dotenv.values.insert(
+            "ECLIPSE_WEB_PASSWORD_HASH".into(),
+            "argon2id$600000$aabb$ccdd".into(),
+        );
+        let broken = check(&cfg, &env);
+        let web = areas(&broken, "web");
+        assert_eq!(web.len(), 1, "{broken:#?}");
+        assert_eq!(web[0].level, Level::Problem);
+        assert!(web[0].detail.contains("unknown scheme"), "{:?}", web[0]);
     }
 
     #[test]

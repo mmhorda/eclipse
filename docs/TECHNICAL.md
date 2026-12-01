@@ -79,6 +79,7 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 | `session` | `SessionStore`: one SQLite database per state directory, `title_source`/`title_note` beside each title (`derived < llm < user`, enforced by a `CASE` in the `UPDATE`), the naming claim, the `SessionLock` guard, listing, search (names first, then messages), delete, export, retention/prune/auto-prune, crash repair, the guarded migration that adds each column a later release needed. |
 | `naming` | Two pure functions and one prompt: `derive` (first line, whitespace collapsed, 60 characters, cut at a word) and `clean_reply` (a JSON object, 1–8 words, one line, not the opening handed back). No store, no provider — so what counts as a usable name is testable without a model. |
 | `token` | `random_hex` / `generate` (OS CSPRNG via `getrandom`) and `constant_time_eq`; used for the dashboard token, login ids and approval ids. |
+| `auth` | The dashboard's human door: `Stored` (a `pbkdf2-sha256$<iterations>$<salt>$<digest>` hash that carries its own parameters), `hash_password` / `verify_password`, `Credentials::{Password, Token}` with `resolve` / `check` / `mode`, and `write_env_vars` (in-place edit of `.env`, `0600`). `ring::pbkdf2` at 600,000 rounds, `getrandom` salt, hex-encoded. See *The dashboard's sign-in*. |
 | `error` | The single `Error` enum (`Config`, `Io`, `Parse`, `Provider`, `Session`, `MaxIterations`, `Cancelled`, `Stopped`) and `Result` alias (`thiserror`), plus the provider failure taxonomy: `ProviderFailure`, its `kind()` / `is_retryable()` / `status()` / `body()` / `request_id()` and `HttpFailure` with the body, request id, `Retry-After` and a hint worth acting on. |
 
 ### `eclipse-cli` modules
@@ -94,6 +95,7 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 | `markdown` | Line-based approximate markdown → ANSI renderer (only used when stdout is a colour TTY). |
 | `upgrade` | `eclipse upgrade [--check\|--dry-run]`: `locate` (marker → checkout), the refusals, the git steps through a `Runner` (so tests record the commands) and the exit verdicts. |
 | `ui` | `Style` (ANSI, disabled when not a TTY or `NO_COLOR` is set), `EventPrinter` (turns `AgentEvent`s into stdout/stderr output), `sanitize` (escapes control characters). |
+| `web_cmd` | `eclipse web passwd`: reads the password with echo off through `libc::termios` (an `EchoOff` guard restores the terminal even on an early return) or from stdin when there is no TTY, hashes it through `core::auth`, and writes `ECLIPSE_WEB_USER` / `ECLIPSE_WEB_PASSWORD_HASH` into `.env`. Prints the file and the two variable names, never a secret. |
 
 ### `eclipse-web` modules
 
@@ -2520,7 +2522,97 @@ as `Check`, a CLI run right after a gateway tick does not ask.
 A separate crate and binary: `eclipse-web` is a library (router, `AppState`, startup) plus a
 thin dashboard binary; `eclipse-gateway` depends on that library, serves the dashboard's
 routes unmodified, and merges its own on top. One pid, one unit (`eclipse-gateway.service`,
-`Restart=always`), one credential (`web.auth_token`).
+`Restart=always`), and two credentials with different jobs: `web.auth_token` for machines, a
+username and password for people.
+
+### The dashboard's sign-in (`#266`)
+
+The dashboard used to have one credential: a 64-character token pasted into a box labelled
+"Token". That is a key, not a login — no user, nothing to say who signed in, nothing a password
+manager can fill, and one string to share between two people and `/v1`. So `eclipse_core::auth`
+adds the human door, and the token stays as the machine one.
+
+**`Credentials` is one enum, and both halves are checked the same way.**
+
+```rust
+pub enum Credentials {
+    Password { user: String, hash: Stored },  // ECLIPSE_WEB_USER + ECLIPSE_WEB_PASSWORD_HASH
+    Token,                                     // no hash: the migration case, still signable
+}
+```
+
+`resolve(lookup)` takes a closure rather than reading the environment itself, so the caller
+decides the order — process environment first, then `.env`, the same precedence the config loader
+uses for `${ECLIPSE_WEB_AUTH_TOKEN}`. `check(user, secret, token)` treats `secret` as the password in
+one variant and the token in the other, which is why the login handler has no branch: an install
+that has not set a password is not a second code path, it is the same path with one fewer
+credential.
+
+**Both halves are computed before either is looked at.** The username is compared with
+`token::constant_time_eq` and the password is derived in full; then `user_ok & pass_ok` — `&`, not
+`&&`. Short-circuiting here would make an unknown username measurably cheaper than a wrong
+password, and the fastest way to enumerate valid usernames would be a stopwatch. `check` also
+returns false for an empty secret before doing anything, because a hash that somehow matches the
+empty string is not a sign-in.
+
+**The hash carries its parameters.** `pbkdf2-sha256$600000$<salt-hex>$<digest-hex>`:
+
+- **600,000 rounds** of PBKDF2-HMAC-SHA256 — the OWASP figure for this construction. The point is
+  not that SHA-256 is weak; it is that a password is low-entropy and the defence is making each
+  guess expensive. A stolen `.env` with a single-round hash is a wordlist away from the password.
+- **The number is in the string**, and `verify` uses the *stored* count, so raising `ITERATIONS`
+  later is a re-run of `eclipse web passwd` for new hashes and does nothing to old ones. Nothing to
+  migrate, no flag day.
+- **A fresh 16-byte salt from `getrandom`** per hash, so two people with the same password do not
+  have the same line in the file.
+- **Strict parsing, by name.** Wrong field count, an unknown scheme, non-numeric or absurd
+  iterations (outside 1,000–100,000,000), an empty salt, a digest that is not 32 bytes, non-hex —
+  each is a distinct error string. A lenient parser would turn a typo in `.env` into "wrong
+  password" on every attempt, which is the least debuggable failure a login has.
+
+**Why `ring`.** It is already in the tree through `rustls`, it resolves as a direct dependency
+under `cargo build --offline` (nothing new is fetchable here), and `ring::pbkdf2::verify` compares
+in constant time. `getrandom` was already a dependency of `core::token`.
+
+**Failure modes are chosen, not inherited.** Three states and what each does:
+
+| `.env` | Behaviour |
+|--------|-----------|
+| no hash | `Credentials::Token` — the token form, exactly as before. **This is the migration path** and it must keep working until somebody runs the verb. |
+| hash, no user (or the reverse) | startup fails, naming the missing variable and the verb |
+| hash that does not parse | startup fails with the parser's own reason — **never** a silent fallback to the token |
+
+The last row is the one worth defending: a dashboard that downgraded itself to a shared token
+because of a typo would be a security decision taken by accident. `eclipse doctor` reports the
+middle states as well — a `warn` naming the verb while the token is still the only door (warn and
+not note, because `doctor` only prints a `fix:` line from `warn` up), a `problem` when the hash
+cannot be read — because nothing else in the install would ever mention that it never migrated.
+
+**The page is one document in two shapes.** `login.html` takes `{{AUTH_MODE}}` into `<body class>`
+and `{{AUTH_INTRO}}` as the paragraph above the form; CSS hides the user row in `token` mode and
+swaps the field's label between "Token" and "Password". The server decides the mode — a page that
+guessed would be guessing about a credential. In password mode the fields carry
+`autocomplete="username"` / `"current-password"`, which is most of the point of having two fields
+at all.
+
+**One answer for every wrong credential.** "Wrong user or password." in password mode, "Wrong
+token." in token mode — never which half was wrong. The throttle is unchanged and still runs
+*before* the comparison, so a locked-out guess costs nothing: four free attempts, doubling up to
+five minutes, HTTP 429 with the seconds remaining.
+
+**`POST /login` accepts both shapes.** `LoginForm` has `username`, `password` and `token`, all
+`#[serde(default)]`. A password wins when present, so the old form (and anything scripted against
+it) still signs in, and an empty `<input name="username">` cannot 400 into a blank page.
+
+**`eclipse web passwd` writes the file, and only that.** `core::auth::write_env_vars` reads `.env`,
+replaces every occurrence of the named keys (`export KEY=` included) and appends what is missing —
+it does not rewrite the file, because `.env` holds this install's other secrets and `config init`
+already refuses to clobber one for that reason. The write goes through `config::write_private`
+(`0600`). The password is read with `libc::termios` echo-off behind an `EchoOff` guard that
+restores the terminal in `Drop` — a `return` on an I/O error must not leave somebody's shell looking
+broken — or from stdin when there is no TTY. The verb refuses a username with whitespace, quotes or
+`#` (it would need quoting, and getting the quoting wrong makes `.env` say something else) and a
+password under 8 characters, and it prints the path and the two variable names, never a secret.
 
 | Method and path | Auth | Behaviour |
 |-----------------|------|-----------|
@@ -2632,7 +2724,9 @@ without an `[plugins] enabled` entry.
 Binary `eclipse-web` (library `eclipse_web`), router in `eclipse-web/src/app.rs`.
 
 **Startup**: loads config; refuses to start without `web.auth_token` of at least 32
-characters (trimmed, the same floor Hermes uses for its dashboard session token); `bind_addr` accepts `localhost` or any loopback IP and otherwise
+characters (trimmed, the same floor Hermes uses for its dashboard session token); resolves
+`Credentials` from the environment and `.env` and refuses to start on a hash it cannot parse;
+`bind_addr` accepts `localhost` or any loopback IP and otherwise
 fails with `refusing to bind to non-loopback address ...`. A missing or invalid provider
 config does not stop startup: the agent is absent, `/healthz` reports
 `configured: false` and `/api/chat` answers 503 with the config error.

@@ -6523,3 +6523,161 @@ fn tasks_with_nothing_registered_says_so_and_exits_cleanly() {
         "nothing was created"
     );
 }
+
+/// `#266`: `eclipse web passwd` is the only way a password is meant to reach `.env`, so the test
+/// is about what reaches the file and what does not reach the terminal.
+fn passwd(home: &std::path::Path, args: &[&str], stdin: &str) -> Output {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .arg("web")
+        .arg("passwd")
+        .args(args)
+        .env_clear()
+        .env("HOME", home)
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(stdin.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+fn dotenv_of(home: &std::path::Path) -> String {
+    std::fs::read_to_string(home.join(".eclipse/.env")).unwrap_or_default()
+}
+
+fn hash_in(text: &str) -> Option<&str> {
+    text.lines()
+        .find_map(|l| l.strip_prefix("ECLIPSE_WEB_PASSWORD_HASH="))
+}
+
+#[test]
+fn web_passwd_writes_a_hash_and_keeps_the_rest_of_env() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".eclipse");
+    std::fs::create_dir_all(&dir).unwrap();
+    let dotenv = dir.join(".env");
+    std::fs::write(
+        &dotenv,
+        "# this install's secrets\n\
+         ECLIPSE_WEB_AUTH_TOKEN=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n\
+         OTHER_SECRET=keep-me\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dotenv, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    let out = passwd(home.path(), &["max", "--stdin"], "open sesame please\n");
+    assert!(out.status.success(), "{out:?}");
+    let printed = stdout(&out);
+    // Neither the password nor the hash is printed: a scrollback and a CI log are both readable.
+    assert!(!printed.contains("open sesame"), "{printed}");
+    assert!(!printed.contains("pbkdf2"), "{printed}");
+    assert!(printed.contains("ECLIPSE_WEB_PASSWORD_HASH"), "{printed}");
+
+    let text = dotenv_of(home.path());
+    assert!(
+        text.contains("OTHER_SECRET=keep-me"),
+        "other keys survive: {text}"
+    );
+    assert!(
+        text.contains("ECLIPSE_WEB_AUTH_TOKEN=0123456789"),
+        "the token stays: {text}"
+    );
+    assert!(
+        text.contains("# this install's secrets"),
+        "comments stay: {text}"
+    );
+    assert!(text.contains("ECLIPSE_WEB_USER=max\n"), "{text}");
+    let hash = hash_in(&text).expect("a hash was written").to_string();
+    assert!(hash.starts_with("pbkdf2-sha256$600000$"), "{hash}");
+    assert!(eclipse_core::auth::verify_password(
+        "open sesame please",
+        &hash
+    ));
+    assert!(!eclipse_core::auth::verify_password("open sesame", &hash));
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&dotenv).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "a file with a hash in it is owner-only");
+    }
+
+    // What was written is what the dashboard will accept — through the same `resolve` the server
+    // uses, so this is not a test of a second parser.
+    let creds = eclipse_core::auth::Credentials::resolve(|name| {
+        let key = format!("{name}=");
+        text.lines()
+            .find_map(|l| l.strip_prefix(&key).map(str::to_string))
+    })
+    .expect("the file it wrote loads back");
+    assert!(creds.check("max", "open sesame please", "the-token-is-not-this"));
+    assert!(!creds.check("max", "something else", "the-token-is-not-this"));
+
+    // A reset without a username keeps the one in the file: retyping a name to change a password
+    // is a chance to typo it.
+    let again = passwd(home.path(), &["--stdin"], "a better passphrase\n");
+    assert!(again.status.success(), "{again:?}");
+    let text = dotenv_of(home.path());
+    assert!(text.contains("ECLIPSE_WEB_USER=max\n"), "{text}");
+    let hash = hash_in(&text).unwrap().to_string();
+    assert!(eclipse_core::auth::verify_password(
+        "a better passphrase",
+        &hash
+    ));
+    assert!(
+        !eclipse_core::auth::verify_password("open sesame please", &hash),
+        "the old one is gone"
+    );
+    // The old hash line is replaced, not appended beside a stale one.
+    assert_eq!(
+        text.matches("ECLIPSE_WEB_PASSWORD_HASH=").count(),
+        1,
+        "{text}"
+    );
+}
+
+#[test]
+fn web_passwd_refuses_a_password_or_name_that_would_not_work() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".eclipse")).unwrap();
+    std::fs::write(home.path().join(".eclipse/.env"), "OTHER=1\n").unwrap();
+
+    let short = passwd(home.path(), &["max", "--stdin"], "short\n");
+    assert!(!short.status.success(), "{short:?}");
+    assert!(
+        String::from_utf8_lossy(&short.stderr).contains("at least 8 characters"),
+        "{}",
+        String::from_utf8_lossy(&short.stderr)
+    );
+
+    let spaces = passwd(
+        home.path(),
+        &["bad name", "--stdin"],
+        "a long enough password\n",
+    );
+    assert!(!spaces.status.success(), "{spaces:?}");
+    assert!(
+        String::from_utf8_lossy(&spaces.stderr).contains("not usable"),
+        "{}",
+        String::from_utf8_lossy(&spaces.stderr)
+    );
+
+    // Nothing was written by either refusal.
+    let text = dotenv_of(home.path());
+    assert_eq!(
+        text.trim(),
+        "OTHER=1",
+        "a refused run leaves .env alone: {text}"
+    );
+}

@@ -2487,7 +2487,7 @@ pub fn dotenv_var(path: &Path, key: &str) -> Option<String> {
 
 /// Write a file that only its owner may read: created `0600` on Unix, and replaced in place
 /// rather than appended to.
-fn write_private(path: &Path, text: &str) -> Result<()> {
+pub(crate) fn write_private(path: &Path, text: &str) -> Result<()> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]

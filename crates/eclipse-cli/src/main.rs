@@ -22,6 +22,7 @@ mod status;
 mod tui;
 mod ui;
 mod upgrade;
+mod web_cmd;
 mod yolo;
 
 use anyhow::{bail, Context, Result};
@@ -226,8 +227,14 @@ enum Cmd {
         #[command(subcommand)]
         action: ScriptsCmd,
     },
+    /// The dashboard's human sign-in: a username and a password, stored as a hash in `.env`
+    Web {
+        #[command(subcommand)]
+        action: WebCmd,
+    },
     /// Ask the configured server which models it serves
     Models,
+
     /// Inspect the tools the model is offered, and the schema that describes them
     Tools {
         #[command(subcommand)]
@@ -333,6 +340,21 @@ enum SkillsCmd {
     View { name: String },
     /// Exit non-zero if any skill is broken, naming each one
     Validate,
+}
+
+/// `eclipse web …`: the dashboard's own verbs, as opposed to the server it runs.
+#[derive(Subcommand)]
+enum WebCmd {
+    /// Set the dashboard's username and password. The password is hashed into `.env` and never
+    /// printed, logged or written in plain text
+    Passwd {
+        /// The username. Kept from `.env` when omitted, and asked for when there is none
+        user: Option<String>,
+        /// Read the password from stdin instead of prompting (one line; for scripts and
+        /// containers, where there is no terminal to turn echo off on)
+        #[arg(long)]
+        stdin: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2324,6 +2346,26 @@ async fn real_main() -> Result<()> {
                 print_plugins(&cfg, &style);
             }
         },
+        Some(Cmd::Web { action }) => {
+            let style = Style::for_stdout()
+                .with_color_pref(load_config(&cli).map(|c| c.cli.color).unwrap_or_default());
+            match action {
+                WebCmd::Passwd { user, stdin } => {
+                    let lines = web_cmd::passwd(
+                        &web_cmd::Request {
+                            user: user.clone(),
+                            stdin: *stdin,
+                        },
+                        &eclipse_core::config::process_env,
+                        &style,
+                    )?;
+                    for line in lines {
+                        println!("{line}");
+                    }
+                }
+            }
+            return Ok(());
+        }
         Some(Cmd::Models) => {
             let cfg = load_config(&cli)?;
             let agent = Agent::from_config(&cfg)?;

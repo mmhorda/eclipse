@@ -40,13 +40,16 @@ async fn main() -> anyhow::Result<()> {
     };
     let prepared = startup::prepare(&opts).await?;
     let state = prepared.state.clone();
-    let addr = prepared.addr;
+    // The banner says which door this install has (`#266`): telling somebody to sign in with the
+    // token when a password is set sends them at the wrong secret, and the page will not offer it.
+    let door = match state.auth_mode() {
+        "password" => "sign in with the user and password from .env",
+        _ => "sign in with web.auth_token from your config",
+    };
     startup::serve(
         prepared,
         router(state),
-        &format!(
-            "eclipse dashboard on http://{addr} (sign in with web.auth_token from your config)"
-        ),
+        &format!("eclipse dashboard ({door})"),
     )
     .await
 }
