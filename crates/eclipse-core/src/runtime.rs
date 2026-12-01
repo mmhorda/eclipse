@@ -171,6 +171,10 @@ pub struct RunOptions {
     /// (`run`, a cron job), whose process is usually gone before the call could return and whose
     /// sessions are named by their opening message either way.
     pub title: bool,
+    /// Pictures this turn's user message carries (`#346`). The stored message keeps them, so a
+    /// session reopened later still shows what was sent, and `[vision]` decides at request time
+    /// whether the model sees the bytes or a description of them.
+    pub images: Vec<crate::message::ImagePart>,
 }
 
 impl RunOptions {
@@ -187,6 +191,7 @@ impl Default for RunOptions {
             resume: false,
             output_schema: None,
             title: true,
+            images: Vec::new(),
         }
     }
 }
@@ -2349,7 +2354,10 @@ Rules, and an answer that breaks them is thrown away whole:
                 // Nothing is stored: a run a hook refused before it began leaves no half-session.
                 return Err(Error::Stopped(reason));
             }
-            let user = Message::user(prompt);
+            let mut user = Message::user(prompt);
+            if !opts.images.is_empty() {
+                user.images = opts.images.clone();
+            }
             self.store.append(session_id, &user)?;
             history.push(user);
             if self.autotitle && opts.title {
