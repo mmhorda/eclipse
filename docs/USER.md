@@ -142,9 +142,12 @@ On a **release** install the same three commands fetch a tag's tarball instead (
    binaries stay in place, and running `eclipse upgrade` again rebuilds (an install that does
    not match its checkout counts as behind).
 
-Your config and sessions are never touched — the command says so once, and `--upgrade` tells
-`install.sh` not to create or change anything under the config directory. A running `eclipse`
-or `eclipse-web` keeps the old version until restarted.
+Your config, sessions and context files are never touched — the command says so once, and
+`--upgrade` tells `install.sh` not to create or change anything under the config directory, which
+is where `memory/AGENT.md`, `memory/USER.md` and `memory/MEMORY.md` live. An upgrade replaces the
+binaries and nothing an operator wrote. (The starter text *does* change between releases; the
+change reaches the next install, never this one.) A running `eclipse` or `eclipse-web` keeps the
+old version until restarted.
 
 It stops, and says why, when: the marker is missing (the message names the path it looked
 for); the marker's prefix has no `eclipse` in it (it will not install somewhere new); the
@@ -2101,6 +2104,16 @@ root), `USER.md` (who you are), and `MEMORY.md` (what the agent has decided to r
 files, three jobs; there is no separate personality file. Installing seeds all three — `AGENT.md`
 and `USER.md` with starter text to edit, `MEMORY.md` empty — and never overwrites a file you
 have written.
+
+That second half is a rule, not a side effect: **a starter is written only where a file is
+absent, and its content is never revisited.** The starter text is compiled into the binary, which
+makes it look like a shipped asset to keep in sync with your copy — it is not. A better draft in a
+later release is better prose for the *next* install, and yours is never reopened, merged into, or
+marked up. There is no `--force` for these three files, unlike `config.toml`: a config can be
+regenerated from the wizard's questions, and `USER.md` cannot be regenerated from anything. The
+two sanctioned writers of a file that already exists are you (an editor, or the settings window)
+and the `memory` tool. A new profile is a first install, so its `memory/` is seeded the same way;
+an existing profile's files are not rewritten.
 
 **Upgrading from an older install.** Before this layout, config lived in
 `~/.config/eclipse`, state in `~/.local/state/eclipse`, and the binaries wherever `--prefix`

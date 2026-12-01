@@ -464,6 +464,58 @@ impl Script {
     }
 }
 
+/// `eclipse upgrade` hands `install.sh --upgrade` the prefix, and that is the promise the operator
+/// relies on: the binaries are replaced and the context files come out byte for byte. The starter
+/// text is compiled into the binary, so a release that improves it must reach a *new* install and
+/// never this one (#295).
+#[test]
+fn install_sh_upgrade_leaves_the_context_files_byte_for_byte() {
+    let s = Script::new();
+    let memory = s.prefix.join("memory");
+    std::fs::create_dir_all(&memory).unwrap();
+    let written = [
+        (
+            "AGENT.md",
+            "run make, never cargo test\n\nWe do not use the network in tests.\n",
+        ),
+        (
+            "USER.md",
+            "I am the operator. Direct answers, no preamble.\n",
+        ),
+        (
+            "MEMORY.md",
+            "- the fleet is two NUCs\n- releases are cut on main\n",
+        ),
+    ];
+    for (name, body) in written {
+        std::fs::write(memory.join(name), body).unwrap();
+    }
+    std::fs::write(s.prefix.join("config.toml"), "model = \"mine\"\n").unwrap();
+
+    let out = s.install(&["--no-build", "--upgrade"]);
+    assert!(out.status.success(), "{out:?}");
+    // The run has to have done its job, or "nothing changed" proves nothing: the marker is
+    // rewritten last, and it names the version this script installed.
+    assert_eq!(
+        s.marker()["version"].as_str(),
+        Some("9.9.9"),
+        "the upgrade recorded the install it made"
+    );
+
+    for (name, body) in written {
+        assert_eq!(
+            std::fs::read_to_string(memory.join(name)).unwrap(),
+            body,
+            "{name} was rewritten by an upgrade"
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(s.prefix.join("config.toml")).unwrap(),
+        "model = \"mine\"\n",
+        "and the config with it"
+    );
+}
+
 #[test]
 fn install_sh_records_a_marker_with_no_commit_when_the_source_is_not_a_checkout() {
     let s = Script::new();
