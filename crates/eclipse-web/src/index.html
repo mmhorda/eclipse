@@ -65,17 +65,56 @@
   #modellist button.current { border-left-color:var(--accent); color:var(--accent); }
   #modellist button.dim { color:var(--dim); }
   #settings { display:block; width:100%; margin:8px 0; background:transparent; color:var(--dim);
-    border:1px solid var(--line); border-radius:8px; padding:5px 0; cursor:pointer; }
-  #settingspanel { border:1px solid var(--line); border-radius:8px; margin-bottom:8px; }
-  #setfind { width:100%; box-sizing:border-box; background:transparent; color:var(--fg);
-    border:0; border-bottom:1px solid var(--line); padding:5px 10px; font:12px ui-monospace, monospace; }
-  #settingslist { max-height:40vh; overflow:auto; }
-  #settingslist button { display:block; width:100%; text-align:left; background:transparent; border:0;
-    color:var(--fg); font:12px/1.5 ui-monospace, monospace; padding:3px 10px; cursor:pointer;
-    overflow-wrap:anywhere; }
-  #settingslist button:hover { background:var(--hover); }
-  #settingslist button.dim { color:var(--dim); }
-  #settingsnote { color:var(--dim); font-size:11px; padding:5px 10px; }
+    border:1px solid var(--line); border-radius:6px; padding:5px 8px; cursor:pointer; }
+  #settings:hover, #settings[aria-expanded="true"] { color:var(--fg); border-color:var(--accent); }
+  /* The settings window (#267): a dialog, because settings are not a sidebar. Sections down the
+     left, one row per key on the right, and the row's words and type come from the server. */
+  #settingswindow { width:min(880px, 92vw); max-height:82vh; padding:0; background:var(--bg);
+    color:var(--fg); border:1px solid var(--line); border-radius:12px; box-shadow:0 24px 60px rgba(0,0,0,.55); }
+  #settingswindow::backdrop { background:rgba(0,0,0,.55); }
+  #settingswindow header { display:flex; gap:10px; align-items:center; padding:12px 14px;
+    border-bottom:1px solid var(--line); }
+  #settingswindow h2 { margin:0; font-size:13px; font-weight:600; letter-spacing:.06em;
+    text-transform:uppercase; color:var(--dim); }
+  #settingswindow header .grow { flex:1; }
+  #setfind { width:220px; background:var(--panel); color:var(--fg); border:1px solid var(--line);
+    border-radius:6px; padding:5px 8px; font:inherit; font-size:12px; }
+  #setclose { background:transparent; border:1px solid var(--line); color:var(--dim); border-radius:6px;
+    width:26px; height:26px; cursor:pointer; font-size:14px; line-height:1; }
+  #setbody { display:flex; gap:0; max-height:62vh; }
+  #setsections { width:170px; flex:0 0 auto; border-right:1px solid var(--line); overflow-y:auto;
+    padding:8px 6px; }
+  #setsections button { display:flex; justify-content:space-between; gap:8px; width:100%;
+    background:transparent; border:0; color:var(--dim); border-radius:6px; padding:5px 8px; cursor:pointer;
+    font:inherit; font-size:12px; text-align:left; }
+  #setsections button:hover { background:var(--hover); color:var(--fg); }
+  #setsections button[aria-current="true"] { background:var(--hover); color:var(--fg); }
+  #setsections .count { color:var(--faint); }
+  #setrows { flex:1; overflow-y:auto; padding:10px 14px 16px; }
+  #setrows h3 { margin:14px 0 6px; font:11px/1.4 ui-monospace, monospace; color:var(--dim);
+    letter-spacing:.08em; text-transform:uppercase; }
+  #setrows h3:first-child { margin-top:0; }
+  .srow { padding:8px 0 9px; border-bottom:1px solid var(--line); }
+  .srow:last-child { border-bottom:0; }
+  .srow .what { display:flex; gap:8px; align-items:baseline; flex-wrap:wrap; }
+  .srow code { font:12px/1.4 ui-monospace, monospace; color:var(--fg); }
+  .srow .about { color:var(--dim); font-size:12px; margin:2px 0 6px; }
+  .srow .ctl { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
+  .srow input[type=text], .srow input[type=password], .srow input[type=number], .srow select,
+  .srow textarea { background:var(--panel); color:var(--fg); border:1px solid var(--line);
+    border-radius:6px; padding:4px 7px; font:12px/1.4 ui-monospace, monospace; min-width:150px; }
+  .srow textarea { min-width:280px; resize:vertical; }
+  .srow input:focus, .srow select:focus, .srow textarea:focus { outline:1px solid var(--accent); }
+  .srow button { background:transparent; color:var(--dim); border:1px solid var(--line);
+    border-radius:6px; padding:4px 8px; cursor:pointer; font:inherit; font-size:12px; }
+  .srow button:hover:not(:disabled) { color:var(--fg); border-color:var(--accent); }
+  .srow button:disabled { color:var(--faint); cursor:default; }
+  .srow .on { color:var(--accent); border-color:var(--accent); }
+  .srow .where { color:var(--faint); font-size:11px; margin-top:5px; }
+  .srow .where .restart { color:var(--warn); }
+  .srow .err { color:var(--bad); font-size:12px; margin-top:5px; }
+  .srow .err:empty { display:none; }
+  #setnote { color:var(--dim); font-size:11px; padding:8px 14px; border-top:1px solid var(--line); }
   #modelnote { color:var(--dim); font-size:11px; line-height:1.4; padding:4px 13px 8px; }
   #new { margin:10px; padding:8px; background:transparent; color:var(--accent); border:1px solid var(--line); border-radius:6px; cursor:pointer; }
   #logout { margin:10px; }
@@ -283,12 +322,24 @@
   <ul id="sessions">{{SESSIONS}}</ul>
   <button id="settings" type="button" aria-expanded="false"
           title="every key this build reads, as the file says it">settings</button>
-  <div id="settingspanel" hidden>
-    <input id="setfind" type="search" placeholder="filter keys…" autocomplete="off"
-           aria-label="filter the settings list">
-    <div id="settingslist"></div>
-    <div id="settingsnote">click a key to change it; `/set` does the same in the terminal</div>
-  </div>
+  <!-- The settings window (#267): a dialog rather than a sidebar box. Every row it draws — the
+       type that picks the control, the words beside it, the choices a closed set offers — arrives
+       from `GET /api/settings`; this file names no key and no legal value. -->
+  <dialog id="settingswindow" aria-label="settings">
+    <header>
+      <h2>settings</h2>
+      <small id="setpath"></small>
+      <span class="grow"></span>
+      <input id="setfind" type="search" placeholder="filter keys and their descriptions…"
+             autocomplete="off" aria-label="filter the settings">
+      <button type="button" id="setclose" aria-label="close settings">&times;</button>
+    </header>
+    <div id="setbody">
+      <nav id="setsections" aria-label="sections"></nav>
+      <div id="setrows"></div>
+    </div>
+    <div id="setnote"></div>
+  </dialog>
   <button id="cron" type="button" aria-expanded="false"
           title="the jobs the timer runs — the same ones `eclipse cron` shows">scheduled jobs</button>
   <form id="logout"><button type="submit">Sign out</button></form>
@@ -1224,84 +1275,256 @@
     if (models.contains(e.target) || modelLabel.contains(e.target)) return;
     closeModels();
   });
-  document.addEventListener('keydown', e => {
-    if (e.key === 'Escape' && !setPanel.hidden) { e.preventDefault(); closeSettings(); }
-  });
-  document.addEventListener('click', e => {
-    if (setPanel.hidden) return;
-    if (setPanel.contains(e.target) || setLabel.contains(e.target)) return;
-    // A `prompt` is outside the document: closing on the click that follows it would undo the
-    // list the person just changed a row in.
-    if (e.target === setList || setList.contains(e.target)) return;
-    closeSettings();
-  });
 
   // The settings panel: the same key catalogue `/settings` prints and `eclipse config keys` lists,
   // read from and written to the config file on every opening — the file is what the next run
   // loads, so the file is what this shows.
   const setLabel = document.getElementById('settings');
-  const setPanel = document.getElementById('settingspanel');
-  const setList = document.getElementById('settingslist');
+  // ---- the settings window (#267) --------------------------------------------------------------
+  //
+  // One dialog over the column, sections down the left, one row per key. Nothing here knows a key
+  // or a legal value: the row carries its own `kind`, `about` and `choices`, so a new setting
+  // appears with the right control and the right sentence without this file changing.
+  const setWin = document.getElementById('settingswindow');
+  const setRowsBox = document.getElementById('setrows');
+  const setSections = document.getElementById('setsections');
   const setFind = document.getElementById('setfind');
-  const setNote = document.getElementById('settingsnote');
-  let setRows = [];
-  let setSeq = 0;
+  const setNote = document.getElementById('setnote');
+  const setPath = document.getElementById('setpath');
+  const setClose = document.getElementById('setclose');
+  let setRows = [];        // every row, as the server sent it
+  let setSection = '';     // '' = all
+  let setSeq = 0;          // a slow answer for a closed window must not paint
+
+  const SET_KIND_LABEL = { bool: 'true or false', integer: 'a whole number', float: 'a number',
+    list: 'a list', datetime: 'a date' };
 
   function closeSettings() {
     setSeq++;
-    setPanel.hidden = true;
+    if (setWin.open) setWin.close();
     setLabel.setAttribute('aria-expanded', 'false');
-    setList.textContent = '';
-    setFind.value = '';
-    setNote.textContent = '';
   }
 
-  function showSettings() {
-    const q = setFind.value.trim().toLowerCase();
-    setList.textContent = '';
-    let shown = 0;
-    for (const row of setRows) {
-      if (q && !row.k.toLowerCase().includes(q)) continue;
-      shown++;
-      // A key, its value, and where the value came from. Rows are built as text, never as
-      // markup: a value in a config file is a string somebody typed.
+  // What the file holds, in the words the row uses.
+  function setShown(row) {
+    if (row.secret) return row.set ? '(set — the value is not shown)' : '(not set)';
+    return row.value === null || row.value === undefined ? '(not set)' : row.value;
+  }
+
+  function setErr(row) {
+    const box = document.createElement('div');
+    box.className = 'err';
+    return box;
+  }
+
+  // One row: what the key is, what it does, the control its kind asks for, and what a change would
+  // do. `reset` sends null, which is "comment the line out" — the same thing `config unset` does.
+  function setRow(row) {
+    const wrap = document.createElement('div');
+    wrap.className = 'srow';
+    wrap.id = 'set-' + row.key;
+
+    const what = document.createElement('div');
+    what.className = 'what';
+    const name = document.createElement('code');
+    name.textContent = row.key;
+    what.appendChild(name);
+    wrap.appendChild(what);
+
+    const about = document.createElement('p');
+    about.className = 'about';
+    about.textContent = row.about || SET_KIND_LABEL[row.kind] || '';
+    wrap.appendChild(about);
+
+    const ctl = document.createElement('div');
+    ctl.className = 'ctl';
+    const err = setErr(row);
+
+    const send = async value => {
+      err.textContent = '';
+      try {
+        const r = await post('/api/settings', { key: row.key, value });
+        if (r.status === 401) return location.reload();
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) { err.textContent = data.error || ('HTTP ' + r.status); return; }
+        // The answer is the row the file now holds, so the row is redrawn from it rather than from
+        // what was typed — a value the parser read differently shows that way.
+        const i = setRows.findIndex(x => x.key === data.key);
+        if (i >= 0) setRows[i] = data;
+        redrawSetting(data.key);
+        setNote.textContent = data.key + ' = ' + setShown(data) + ' · written; ' + data.applies;
+      } catch (e) { err.textContent = String(e); }
+    };
+
+    if (row.kind === 'bool') {
+      // A toggle, not a text box: `true`/`false` go out as TOML booleans because that is what the
+      // file holds — a string here would be refused as the wrong type, and that is the point.
+      const on = row.value === 'true';
       const b = document.createElement('button');
       b.type = 'button';
-      b.className = row.is_default ? 'dim' : '';
-      b.textContent = row.key + ' = ' + row.value + (row.is_default ? '  (default)' : '');
-      b.title = row.secret
-        ? 'a secret: type a new value, or ${ENV} to read it from the environment'
-        : row.applies;
-      b.addEventListener('click', () => editSetting(row));
-      setList.appendChild(b);
+      b.className = on ? 'on' : '';
+      b.textContent = on ? 'on' : 'off';
+      b.setAttribute('aria-pressed', String(on));
+      b.addEventListener('click', () => send(on ? 'false' : 'true'));
+      ctl.appendChild(b);
+    } else if (row.choices && row.choices.length > 0) {
+      // A closed set: the options are the server's words, so this select cannot offer a value the
+      // parser would refuse.
+      const sel = document.createElement('select');
+      const current = (row.value || '').replace(/^"|"$/g, '');
+      for (const choice of row.choices) {
+        const o = document.createElement('option');
+        o.value = choice;
+        o.textContent = choice;
+        if (choice === current) o.selected = true;
+        sel.appendChild(o);
+      }
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = 'set';
+      b.addEventListener('click', () => send(sel.value));
+      ctl.appendChild(sel);
+      ctl.appendChild(b);
+    } else if (row.kind === 'list') {
+      // One item per line. A JSON array is a TOML array, so the wire value is `JSON.stringify` of
+      // the lines — no TOML quoting written by hand here.
+      const ta = document.createElement('textarea');
+      ta.rows = 2;
+      const items = (() => {
+        try { const v = JSON.parse(row.value || '[]'); return Array.isArray(v) ? v : []; }
+        catch (e) { return []; }
+      })();
+      ta.value = items.join('\n');
+      ta.placeholder = 'one item per line';
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = 'set';
+      b.addEventListener('click', () => {
+        const lines = ta.value.split('\n').map(x => x.trim()).filter(x => x.length > 0);
+        send(JSON.stringify(lines));
+      });
+      ctl.appendChild(ta);
+      ctl.appendChild(b);
+    } else {
+      const input = document.createElement('input');
+      input.type = row.kind === 'integer' || row.kind === 'float' ? 'number' : 'text';
+      if (row.kind === 'float') input.step = 'any';
+      if (row.secret) {
+        // Write-only: never a filled box, and leaving it alone is the default action.
+        input.type = 'password';
+        input.placeholder = row.set ? 'leave alone to keep the one set' : 'no value set';
+        input.autocomplete = 'new-password';
+      } else if (row.value !== null && row.value !== undefined) {
+        // The TOML rendering, unquoted for a string: what a person would type back.
+        input.value = row.kind === 'str' ? String(row.value).replace(/^"(.*)"$/s, '$1') : row.value;
+      }
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = 'set';
+      const commit = () => {
+        const typed = input.value;
+        // An emptied secret box means "leave it alone", not "set it to nothing".
+        if (row.secret && typed.length === 0) { err.textContent = 'type a value to replace it, or use reset'; return; }
+        send(typed);
+      };
+      b.addEventListener('click', commit);
+      input.addEventListener('keydown', e => {
+        if (e.key === 'Enter') { e.preventDefault(); commit(); }
+      });
+      ctl.appendChild(input);
+      ctl.appendChild(b);
     }
-    if (shown === 0) setNote.textContent = 'no key matches that';
+
+    const reset = document.createElement('button');
+    reset.type = 'button';
+    reset.textContent = 'reset';
+    reset.title = 'comment the line out, so the key falls back to what this build defaults to';
+    reset.disabled = row.is_default === true;
+    reset.addEventListener('click', () => send(null));
+    ctl.appendChild(reset);
+    wrap.appendChild(ctl);
+
+    // What it is now, what it would fall back to, and when a change lands.
+    const where = document.createElement('div');
+    where.className = 'where';
+    where.textContent = 'now: ' + setShown(row) +
+      (row.default === null || row.default === undefined ? '' : '  ·  default: ' + row.default) +
+      (row.is_default ? '  ·  at the default' : '');
+    const when = document.createElement('span');
+    when.className = row.applies === 'restart the dashboard' ? 'restart' : '';
+    when.textContent = '  ·  ' + (row.applies === 'restart the dashboard'
+      ? 'needs a dashboard restart, not the next message'
+      : 'the next run uses it');
+    where.appendChild(when);
+    wrap.appendChild(where);
+    wrap.appendChild(err);
+    return wrap;
   }
 
-  async function editSetting(row) {
-    // `prompt` rather than an inline editor: the composer already owns the keyboard, and a key
-    // that takes a free-text value has no shape to validate against beyond the parse below.
-    const current = row.secret ? '' : row.value;
-    const value = window.prompt(row.key + '\n\n' + (row.secret ? '(a secret: the value is not shown)' : 'now: ' + current), current);
-    if (value === null) return;
-    try {
-      const r = await post('/api/settings', { key: row.key, value });
-      if (r.status === 401) return location.reload();
-      const data = await r.json().catch(() => ({}));
-      if (!r.ok) { setNote.textContent = data.error || ('HTTP ' + r.status); return; }
-      const i = setRows.findIndex(x => x.key === data.key);
-      if (i >= 0) setRows[i] = data; else setRows.push(data);
-      setNote.textContent = data.key + ' = ' + data.value + ' · written to the file; ' + data.applies;
-      showSettings();
-    } catch (e) { setNote.textContent = String(e); }
+  function redrawSetting(key) {
+    const row = setRows.find(r => r.key === key);
+    const old = document.getElementById('set-' + key);
+    if (!row || !old || !old.parentNode) return;
+    old.parentNode.replaceChild(setRow(row), old);
   }
 
-  setLabel.addEventListener('click', async () => {
-    if (!setPanel.hidden) return closeSettings();
+  // The list: sections down the left, rows on the right, filtered by the section and by a search
+  // that matches the key *and* the sentence beside it — the thing you are looking for is usually
+  // the words, not the name.
+  function paintSettings() {
+    const q = setFind.value.trim().toLowerCase();
+    const shown = setRows.filter(r =>
+      (setSection === '' || r.section === setSection) &&
+      (q === '' || r.key.toLowerCase().includes(q) || String(r.about || '').toLowerCase().includes(q)));
+
+    setRowsBox.textContent = '';
+    let lastSection = null;
+    for (const row of shown) {
+      if (row.section !== lastSection) {
+        lastSection = row.section;
+        const h = document.createElement('h3');
+        h.textContent = row.section;
+        setRowsBox.appendChild(h);
+      }
+      setRowsBox.appendChild(setRow(row));
+    }
+    if (shown.length === 0) {
+      const p = document.createElement('p');
+      p.className = 'about';
+      p.textContent = setRows.length === 0 ? 'the config could not be read' : 'no key matches that';
+      setRowsBox.appendChild(p);
+    }
+    setNote.textContent = shown.length + ' of ' + setRows.length + ' key(s)' +
+      (setSection ? ' in [' + setSection + ']' : '') +
+      ' · a write is read back from the file before it answers';
+  }
+
+  function paintSections() {
+    const counts = new Map();
+    for (const r of setRows) counts.set(r.section, (counts.get(r.section) || 0) + 1);
+    setSections.textContent = '';
+    const add = (label, value, count) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.setAttribute('aria-current', String(setSection === value));
+      const name = document.createElement('span');
+      name.textContent = label;
+      const n = document.createElement('span');
+      n.className = 'count';
+      n.textContent = String(count);
+      b.appendChild(name);
+      b.appendChild(n);
+      b.addEventListener('click', () => { setSection = value; paintSections(); paintSettings(); });
+      setSections.appendChild(b);
+    };
+    add('all', '', setRows.length);
+    for (const [section, count] of [...counts.entries()].sort()) add(section, section, count);
+  }
+
+  async function loadSettings() {
     const mine = ++setSeq;
-    setPanel.hidden = false;
-    setLabel.setAttribute('aria-expanded', 'true');
-    setList.textContent = '';
+    setRowsBox.textContent = '';
+    setSections.textContent = '';
     setNote.textContent = 'reading the config…';
     let r;
     try { r = await fetch('/api/settings'); }
@@ -1311,11 +1534,26 @@
     if (mine !== setSeq) return;
     if (!r.ok) { setNote.textContent = data.error || ('HTTP ' + r.status); return; }
     setRows = data.settings || [];
-    setNote.textContent = setRows.length + ' key(s) in ' + (data.profile || 'default') +
-      ' · click a key to change it; the next run uses it';
-    showSettings();
+    setSection = '';
+    setPath.textContent = (data.profile || 'default') + (data.path ? ' · ' + data.path : '');
+    paintSections();
+    paintSettings();
+  }
+
+  setLabel.addEventListener('click', () => {
+    if (setWin.open) return closeSettings();
+    setLabel.setAttribute('aria-expanded', 'true');
+    setFind.value = '';
+    if (!setWin.open) setWin.showModal();
+    loadSettings();
   });
-  setFind.addEventListener('input', showSettings);
+  setClose.addEventListener('click', closeSettings);
+  // Esc closes the dialog by itself; this keeps the button's state honest when it does.
+  setWin.addEventListener('close', () => {
+    setSeq++;
+    setLabel.setAttribute('aria-expanded', 'false');
+  });
+  setFind.addEventListener('input', paintSettings);
 
   const pendingApprovals = new Map();
   const outcomes = { approved: 'Approved', denied: 'Denied', timeout: 'No answer: declined', cancelled: 'Cancelled' };

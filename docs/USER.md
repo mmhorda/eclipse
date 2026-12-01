@@ -3531,6 +3531,18 @@ the top of this file).
   verb this page does not have never appears. `↑`/`↓` walk the rows, `Tab` or `Enter` completes the
   word (`/set <key> <value>` shows the shape to fill in), and `Escape` closes the menu and leaves
   your line exactly as typed — a message that merely starts with `/` is still a message.
+- **Settings is a window now.** The button opens a dialog over the page: sections down the left
+  (`agent`, `cli`, `tools`, `provider`, `web`, …), one row per key on the right, and a filter that
+  matches the key *and* what it does — you usually remember the sentence, not the name. Each row
+  shows what the key is set to, what this build defaults to, and whether it is already at that
+  default, and each is editable in the shape it takes: a boolean is a toggle, a number is a number
+  field, `cli.approval` and every tool's policy are a select over the values the config actually
+  accepts, a list is one item per line. A key that is a secret is never shown — the box is empty and
+  leaving it alone keeps what is set. **reset** puts a key back to its default by commenting the
+  line out (the same thing `eclipse config unset` does), and every write is read back from the file
+  before the row redraws, so a value the parser took differently than you meant shows that way. A
+  `[web]` key says it needs a dashboard restart rather than "the next run", in the alert colour,
+  because that is the one people get wrong.
 - **`/yolo` is not here yet.** Turning the approval cards off is a promise that has to be *visible*
   — the terminal paints an amber word on the bar — and this page has nowhere to show it, so the
   verb stays in the terminal until the page can say so (#285).
