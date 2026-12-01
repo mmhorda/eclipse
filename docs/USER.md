@@ -2497,6 +2497,13 @@ transcript, and one glyph is not two meanings on one surface). `sessions unarchi
 back. From the composer, `/archive` files the open session away, `/archive list` prints what is
 filed away, and `/archive off` puts the open one back.
 
+**Filing the session you are sitting in does not close it.** `/archive` with no argument marks the
+one that is open and keeps it open: the next message lands in it and the row is gone from the
+sidebar, which is how you see that it worked. That is the terminal's behaviour, deliberately — a
+session you are using is not a session you have finished with, and un-filing it behind your back
+would be a worse surprise than the row disappearing. `/archive off` (or the row menu's `unarchive`,
+under `show archived`) is the way back.
+
 **A prune leaves an archived session alone** unless it is told otherwise, and says so: `N archived
 session(s) were left alone (pass --archived to let a prune take them)`. `sessions prune --archived`
 takes them. `auto_prune` can never take one — it runs unattended and has no way to be given a flag.

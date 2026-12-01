@@ -148,22 +148,28 @@ pub async fn serve(st: &AppState, command: &Command, arg: &str, session: Option<
         "/archive" => {
             let store = st.store.clone();
             match arg {
-                "list" => {
-                    let listed = store.list_with_archived().unwrap_or_default();
-                    let filed: Vec<_> = listed.iter().filter(|s| s.archived).collect();
-                    if filed.is_empty() {
-                        Answer::said("nothing is archived: every session is in the list")
-                    } else {
-                        let mut out = format!(
-                            "{} archived session(s) — out of the list, still in the find box:",
-                            filed.len()
-                        );
-                        for s in filed {
-                            out.push_str(&format!("\n{} · {}", s.id, s.label()));
+                "list" => match store.list_with_archived() {
+                    // A store that cannot answer is not an empty archive. `unwrap_or_default()`
+                    // would turn a locked database into "nothing is archived: every session is in
+                    // the list" — a claim about the archive made from no data, and the one person
+                    // who could tell it was wrong is the one who filed something.
+                    Err(e) => Answer::refused(format!("cannot read the archive: {e}")),
+                    Ok(listed) => {
+                        let filed: Vec<_> = listed.iter().filter(|s| s.archived).collect();
+                        if filed.is_empty() {
+                            Answer::said("nothing is archived: every session is in the list")
+                        } else {
+                            let mut out = format!(
+                                "{} archived session(s) — out of the list, still in the find box:",
+                                filed.len()
+                            );
+                            for s in filed {
+                                out.push_str(&format!("\n{} · {}", s.id, s.label()));
+                            }
+                            Answer::said(out)
                         }
-                        Answer::said(out)
                     }
-                }
+                },
                 "off" => match session.filter(|id| !id.is_empty()) {
                     None => Answer::refused("no session is open yet: there is nothing to put back"),
                     Some(id) => match store.set_archived(id, false) {
