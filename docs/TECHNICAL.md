@@ -1674,6 +1674,16 @@ from the answer — which is the file, re-read — never from what was typed, an
 beside the field it came from rather than in a footer. `reset` sends `{"value": null}`. It is a
 second view of one writer, never a second writer: the same route the composer's `/set` calls.
 
+**There is no `!command` in the browser, and the refusal is the feature.** `bang::Surface` has no
+`Web` variant (`#283`): a bang exists on the promise that a person is typing *and watching*, and the
+dashboard is one shared token, one machine, and whoever holds the token. `chat()` therefore asks
+`verb::bang_refusal` before the verb table, and a leading `!` — after indentation, `!!x` included,
+which is `bang::parse`'s rule — answers with one `refusal` row and starts nothing. Forwarding the
+line, which is what an unhandled message does, would be the worse bug: `!ls` would become a prompt the
+model may answer by calling `shell`, so the person approves a command they thought they had typed.
+The absence lives in two places on purpose — the enum and the refusal — so that adding the surface is
+a decision somebody makes rather than one that arrives in a patch.
+
 **A command needs no model.** The parse runs before the agent is looked for, so `/help`, `/settings`
 and `/set` answer in a dashboard started without a provider — which is exactly when someone wants to
 read the keys back — and the verbs that do need one refuse in their own words instead of the handler

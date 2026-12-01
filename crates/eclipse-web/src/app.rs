@@ -2435,6 +2435,11 @@ async fn chat(
     //   * `Unknown` — prose, and it reaches the model exactly as before. A line that starts with
     //     `/` is not prose, though: the terminal answers `/nope` with "unknown command; try
     //     /help" rather than asking the model about it, and this surface did the opposite.
+    // A `!` line is neither a verb nor prose (`#283`): the dashboard has no bang, and forwarding the
+    // line would turn "run this" into "ask the model about this" — see `verb::bang_refusal`.
+    if let Some(answer) = verb::bang_refusal(&req.message) {
+        return Ok(notice_stream(answer));
+    }
     match eclipse_core::commands::parse(&req.message, Front::Web) {
         Parsed::Run(command, arg) => {
             let answer = verb::serve(&st, command, arg, req.session_id.as_deref()).await;
@@ -6451,6 +6456,61 @@ mod tests {
             }
         }
         out
+    }
+
+    /// `#283`: there is no `!command` in the browser, and the composer says so rather than passing
+    /// the line on. A forwarded `!ls` would be a prompt the model could answer by calling `shell` —
+    /// the person would then approve a command they believed they had already typed.
+    #[tokio::test]
+    async fn a_bang_line_is_refused_and_nothing_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = eclipse_core::config::ProviderConfig {
+            base_url: "http://127.0.0.1:9/v1".into(),
+            model: "m".into(),
+            ..Default::default()
+        };
+        let (st, _agent) = agent_state(dir.path(), cfg, Default::default());
+        let app = router(st);
+
+        for line in ["!ls", "  !rm -rf /", "!!echo hi"] {
+            let events = notices(
+                app.clone()
+                    .oneshot(chat_req(json!({ "message": line })))
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            assert_eq!(events.len(), 2, "{line}: {events:?}");
+            assert_eq!(events[0].0, "notice", "{line}");
+            assert_eq!(events[0].1["kind"], json!("refusal"), "{line}: {events:?}");
+            let said = events[0].1["text"].as_str().unwrap();
+            assert!(said.contains("terminal and nowhere else"), "{line}: {said}");
+            // No run, no session, no provider: the stream is the refusal and the return to idle.
+            assert_eq!(events[1].0, "done", "{line}: the composer returns to idle");
+            assert!(
+                !events
+                    .iter()
+                    .any(|(kind, _)| kind == "session" || kind == "error"),
+                "{line}: nothing was started"
+            );
+        }
+
+        // The rule is the terminal's: only a leading bang. A trailing one is prose, and prose still
+        // reaches the model — which, against this fixture's dead provider, is a run that fails
+        // inside the stream rather than a refusal from the composer.
+        let r = app
+            .clone()
+            .oneshot(chat_req(json!({ "message": "fix the bug!" })))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "a message is a message");
+        let events = notices(r).await;
+        assert!(
+            !events
+                .iter()
+                .any(|(_, data)| data["kind"] == json!("refusal")),
+            "prose is not refused by the bang rule: {events:?}"
+        );
     }
 
     /// `#254`: a line the table serves for the dashboard is executed by the server, and its result

@@ -1730,6 +1730,16 @@ appears in the transcript as a dim note — still not part of the session.
 - **Interactive only.** `eclipse run`, `eclipse cron add` and the gateway refuse a `!` line instead
   of running it: there is nobody at a keyboard there, and "run what the caller sent" is remote
   execution with a friendlier name.
+- **Not in the dashboard, and that is a decision rather than a gap.** The browser composer refuses a
+  `!` line and says so — it does not run it, and it does not pass it to the model either. Two reasons,
+  and the second is the one that gets argued about. The dashboard is one shared token, one machine and
+  whoever holds the token, so a person typing `!` there is a person, but not necessarily *the* person
+  at the machine, and a bang is a promise that somebody is watching what it prints. And forwarding the
+  line instead of refusing it would quietly change the keystroke: `!ls` would become a prompt the model
+  might answer by calling the `shell` tool, so you would end up approving a command you believed you had
+  already typed. If you want a command run, use the terminal; if you want to ask about one, send it
+  without the `!`. There is no `[web] bang` key, and the code says so in two places so that adding one
+  is a decision somebody types rather than one that arrives.
 
 ## Which profile, which home: `/profile`
 
