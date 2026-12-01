@@ -253,10 +253,11 @@ The three gaps that kept a published crate from being a good one are closed (#24
   two answers to one question, and cargo says so.
 - **Each crate has its own `README.md`** — what it is, how to run it, and what it is not — and every
   manifest points at it, so a crates.io page renders something true instead of nothing.
-- **The MSRV is checked.** `rust-version` says `1.89`, which is the floor the dependencies
-  themselves declare (`rusqlite` needs it), and `ci.yml` has an `msrv` job that builds and tests the
-  workspace on exactly that toolchain. The previous `1.75` was a number nobody could have built
-  with.
+- **The MSRV is checked, and it is `1.95`.** `ci.yml` has an `msrv` job that builds and tests the
+  workspace on exactly the toolchain `rust-version` names. Its first run found the real floor:
+  `rusqlite` declares 1.89, but `rustyline` 19 uses `cfg_select!`, which is only stable in 1.95 — so
+  the declared number is now 1.95 and the job keeps it true. The previous `1.75` was a claim nothing
+  checked and nothing could have built with.
 
 **The crate names are free as of 2026-12-01**: `eclipse-core`, `eclipse-cli`, `eclipse-web` and
 `eclipse-gateway` all answer 404 on the crates.io API. The set to publish is all four — the binary

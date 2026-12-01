@@ -34,15 +34,16 @@ jobs:
       - run: ./verify.sh
 
   # The declared MSRV is a fact only if something builds with it (#241). `rust-version` used to say
-  # 1.75 while the dependencies themselves declared 1.89 — a number nobody could have built with,
-  # in a place a reader would trust. This job is the thing that keeps the declaration honest: the
-  # number in Cargo.toml and the toolchain here are the same number, and a dependency (or a feature
-  # of our own) that moves past it fails here rather than in someone's `cargo install`.
+  # 1.75 while the dependencies declared 1.89 — a number nobody could have built with, in a place a
+  # reader would trust. The first run of this job found the real floor: `rustyline` 19 uses
+  # `cfg_select!`, stable only in 1.95. This job is what keeps the declaration honest — the number
+  # in Cargo.toml and the toolchain here are the same number, and a dependency (or a feature of our
+  # own) that moves past it fails here rather than in someone's `cargo install`.
   msrv:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - uses: dtolnay/rust-toolchain@1.89
+      - uses: dtolnay/rust-toolchain@1.95
       - uses: Swatinem/rust-cache@v2
         with:
           key: msrv

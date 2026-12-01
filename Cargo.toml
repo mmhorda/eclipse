@@ -17,9 +17,11 @@ license = "Apache-2.0"
 # licence text lands in the tarball without a second `license-file` claim that would contradict the
 # SPDX id above (#241).
 repository = "https://github.com/mmhorda/eclipse"
-# What CI proves, not what someone once hoped: the dependencies themselves declare 1.89
-# (rusqlite), so a lower number here was a claim nothing checked (#241).
-rust-version = "1.89"
+# What CI proves, not what someone once hoped (#241). Three floors stack here: our own code, the
+# number the dependencies declare (`rusqlite` says 1.89), and the number they actually need —
+# `rustyline` 19 uses `cfg_select!`, stable only in 1.95, and the `msrv` job in `ci.yml` is what
+# found that. The old `1.75` was a claim nothing checked and nothing could have built with.
+rust-version = "1.95"
 
 [workspace.dependencies]
 anyhow = "1"
