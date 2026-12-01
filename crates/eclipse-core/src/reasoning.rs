@@ -250,6 +250,28 @@ impl Policy {
         !self.levels.is_empty()
     }
 
+    /// The words this wire takes, as a menu should offer them (`#275`): the graded levels it
+    /// declared, plus its off switch when it has one.
+    ///
+    /// The point of serving this instead of a union spelled in a front end is that a row offered
+    /// is a row that works. `openai` has no off switch — `reasoning_effort: "none"` is a 400
+    /// there — while `llamacpp` has `none` and only three rungs, and an off-only model can do
+    /// nothing but turn thinking off. Empty for a policy with no dial at all, which the menu says
+    /// in words instead of listing six dead ones.
+    pub fn vocabulary(&self) -> Vec<String> {
+        if !self.has_dial() {
+            return Vec::new();
+        }
+        let mut out = self.levels.clone();
+        // The off switch is asked for by the word `none` whatever shape it takes — a level, a
+        // bool, or a body fragment — because that is the word `asks_off` recognises, and a
+        // fragment is not something a person types.
+        if (self.off.is_some() || self.ollama_off.is_some()) && !out.iter().any(|l| l == "none") {
+            out.push("none".to_string());
+        }
+        out
+    }
+
     /// The effort in force when nothing was asked *and* nothing was configured.
     pub fn default_effort(&self) -> Option<&str> {
         self.default.as_deref()
@@ -709,6 +731,36 @@ pub fn sentence(control: Option<&crate::provider::Reasoning>, level: Option<&str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `#275`: the menu may only offer what the wire takes. `openai` has no off switch —
+    /// `reasoning_effort: "none"` is a 400 there — and `llamacpp` has one, whatever shape it takes.
+    #[test]
+    fn the_vocabulary_is_the_wires_own_and_not_a_union() {
+        assert_eq!(
+            Policy::openai().vocabulary(),
+            vec!["minimal", "low", "medium", "high"],
+            "four rungs, no off switch to offer"
+        );
+        assert_eq!(
+            Policy::llamacpp().vocabulary(),
+            vec!["low", "medium", "high", "none"],
+            "its three rungs, then the word its off switch is asked for by"
+        );
+        assert!(
+            Policy::default().vocabulary().is_empty(),
+            "a policy with no dial has nothing to offer, and saying so is the answer"
+        );
+        // Every word offered resolves to something that goes on the wire: a menu row that cannot
+        // be clicked is the bug this exists to prevent.
+        for policy in [Policy::openai(), Policy::llamacpp()] {
+            for level in policy.vocabulary() {
+                assert!(
+                    !matches!(policy.resolve(Some(&level)), Wire::Omit(_)),
+                    "{level} is offered but refused"
+                );
+            }
+        }
+    }
 
     #[test]
     fn the_session_override_wins_over_the_configured_level_until_it_is_cleared() {

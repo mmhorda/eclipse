@@ -927,6 +927,13 @@ impl Agent {
     /// provider again. Called by [`Agent::from_config_with_env`]; an agent built any other way
     /// has no configuration to rebuild from and says so if asked to switch model.
     pub fn with_provider_config(mut self, cfg: crate::config::ProviderConfig) -> Self {
+        // The dial is the one place the effort lives, and it is built from the configuration when
+        // an agent is loaded — an agent handed a configuration another way has to answer the same:
+        // `provider.reasoning_effort` in this config is what `/reasoning` and the read-out report,
+        // and what the next request carries. A hand-built agent with a `low` file and a dial that
+        // says nothing would send the route's default instead, which is the kind of split #276
+        // exists to close.
+        self.reasoning = Arc::new(crate::reasoning::Dial::new(cfg.reasoning_effort.clone()));
         self.provider_cfg = Some(cfg);
         self
     }
@@ -2735,6 +2742,41 @@ mod tests {
         fn take_usage(&self) -> Option<crate::usage::TurnUsage> {
             Some(self.usage.clone())
         }
+    }
+
+    /// `#275`: the dial is built from the configuration, so an agent handed a configuration by
+    /// hand answers the same as one loaded from the file — the file's level is what `/reasoning`
+    /// reports and what the next request carries, instead of silently falling to the route default.
+    #[tokio::test]
+    async fn a_configuration_handed_over_seeds_the_dial_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = crate::config::ProviderConfig {
+            base_url: "http://h:1/v1".into(),
+            model: "m".into(),
+            reasoning_effort: Some("low".into()),
+            ..Default::default()
+        };
+        let a = agent_with(
+            Scripted::new(vec![Message::assistant("ok")]) as Arc<dyn ChatProvider>,
+            dir.path(),
+            5,
+        )
+        .with_provider_config(cfg);
+        assert_eq!(
+            a.reasoning().configured(),
+            Some("low"),
+            "the file's level is the one this agent holds"
+        );
+        assert_eq!(
+            a.describe_effort(a.reasoning().effort().as_deref()),
+            "sends low",
+            "and the read-out names it, not the route default"
+        );
+        // A pick is still an override on top of it, and clearing it goes back to the file.
+        a.reasoning().set_session(Some("high".into()));
+        assert_eq!(a.reasoning().effort(), Some("high".into()));
+        a.reasoning().clear_session();
+        assert_eq!(a.reasoning().effort(), Some("low".into()));
     }
 
     /// Stage one lands on the turn's own path: a session is named by its opening message before

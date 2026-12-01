@@ -6,6 +6,20 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Added
+
+- **The dashboard reasons, too.** The model picker's `Reasoning ›` submenu used to list six levels
+  and disable every one of them: the effort is a property of the agent `eclipse-web` builds at
+  startup, so a click could only have changed the next process. `GET`/`POST /api/reasoning` give the
+  page the dial the terminal already had — a pick is the **next turn's** level, `default` goes back
+  to the file, a reload keeps it because the server owns it, and `config.toml` is never written (the
+  settings page is the durable path). The rows are no longer a union of every level this build knows:
+  they are `Policy::vocabulary()` for the route in force, so `openai` offers its four rungs and no
+  `none` — which is a 400 there — and llama.cpp offers three plus `none`, its off switch. Each row
+  says what its click would send (`xhigh → sends high`), and a level the route cannot take is refused
+  with that same sentence instead of being accepted and quietly clamped. A route with no dial shows
+  the reason where the rows would be. (#275)
+
 ### Changed
 
 - **`reasoning_effort` ships `medium`.** A fresh install reasons at `medium` instead of putting no
@@ -14,6 +28,13 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   A backend that declares no reasoning control — and a model whose only switch is on/off — still
   sends no field, and its read-out now says `not sent` rather than `(unset)`, the label that used to
   mean both "nothing configured" and "nothing sent". (#276)
+
+### Fixed
+
+- **An agent handed a provider configuration now seeds its dial from it**, the way one loaded from
+  the file does. `with_provider_config` stored the configuration but left the dial empty, so such an
+  agent reported the route's default and sent it, whatever `reasoning_effort` the configuration
+  said.
 
 ## [0.8.0] — 2026-12-01
 

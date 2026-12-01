@@ -966,9 +966,11 @@
   const modelSub = document.getElementById('modelsub');
   const modelNote = document.getElementById('modelnote');
   let modelSeq = 0; // a reply to an older open is dropped rather than drawn over a newer one
+  let reasoningSeq = 0; // the same, for the submenu's `GET /api/reasoning`
 
   function closeModels() {
     modelSeq++;
+    reasoningSeq++;
     models.hidden = true;
     modelList.hidden = false;
     modelSub.hidden = true;
@@ -1019,12 +1021,16 @@
 
   // ---- the reasoning submenu --------------------------------------------------------------
   //
-  // Two halves, and only one of them can work here yet. Showing or hiding reasoning is this page's
-  // own display, so it works now and is not written anywhere. The effort is copied into the
-  // provider's options when this server builds its agent — one agent, at startup — so a menu that
-  // wrote it would change the next process, not the next turn. The rows say that instead of
-  // pretending, and they are disabled rather than silently doing nothing.
-  const EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'];
+  // The level the next turn carries (`#275`). Two halves again, and now both of them work:
+  // showing or hiding reasoning is this page's own display, and the effort is a live switch on the
+  // server's single agent — a pick here changes the next turn without a restart, survives a
+  // reload (the server owns it), is gone when eclipse-web stops, and never writes `config.toml`.
+  // The durable write is the settings page, which says so.
+  //
+  // The words on offer come from the route's own policy (`GET /api/reasoning`), not from a union
+  // spelled here: a row that is drawn is a row the backend takes, and its title is the policy's
+  // own sentence for it. Picking something this route cannot take is refused on the server with
+  // that same sentence, so a clamp can never be reported as if it had worked.
 
   function setThinking(open) {
     for (const d of thinkingBlocks()) d.open = open;
@@ -1039,9 +1045,24 @@
     if (first) first.focus();
   }
 
-  function showReasoning() {
-    modelList.hidden = true;
-    modelSub.hidden = false;
+  // The reply to a pick and the reply to the open are the same shape, so the strip and the menu
+  // refresh from one answer instead of one guessing what the other did.
+  function applyReasoning(data) {
+    setEffort(data.effort, data.effort_detail, data.effort_session);
+  }
+
+  async function pickEffort(level) {
+    try {
+      const r = await post('/api/reasoning', { level });
+      if (r.status === 401) return location.reload();
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) { modelNote.textContent = data.error || ('HTTP ' + r.status); return; }
+      applyReasoning(data);
+      renderReasoning(data);
+    } catch (e) { modelNote.textContent = String(e); }
+  }
+
+  function renderReasoning(data) {
     modelSub.textContent = '';
     const anyOpen = thinkingBlocks().some(d => !d.open);
     modelRow(anyOpen ? 'show reasoning' : 'hide reasoning', '', () => {
@@ -1049,17 +1070,61 @@
       closeModels();
       modelLabel.focus();
     }, modelSub);
-    // `#264`: the level in force is a fact the server sent, so the head row names it instead of
-    // apologising for not knowing. The rows below stay disabled while `/reasoning` is the
-    // terminal's verb — a menu that only sometimes works is worse than one that says why.
+    // The level in force, named. Below it, the words this route takes: the tick is on the one in
+    // force, and each row's title is the policy's sentence — `xhigh → sends high` is the backend
+    // talking, not the request echoed back.
     modelRow('effort · ' + effortLabel, 'head', null, modelSub);
-    for (const level of EFFORTS) modelRow(level, '', null, modelSub);
+    const said = data.described || {};
+    const levels = data.levels || [];
+    for (const word of levels) {
+      const on = word === data.effort;
+      const row = modelRow(on ? word + ' ✓' : word, on ? 'current' : '',
+        on ? null : () => pickEffort(word), modelSub);
+      if (said[word]) row.title = said[word];
+    }
+    // `default` is the word `/reasoning default` uses, and it means "the file again" — one row,
+    // not an empty one. With no override in force there is nothing to go back to, so it is drawn
+    // as the statement it is.
+    const from = data.configured ? ' (' + data.configured + ')' : '';
+    if (data.effort_session) {
+      modelRow('default · back to the file' + from, '', () => pickEffort(null), modelSub);
+    } else {
+      modelRow('default · the file is in charge' + from, 'dim', null, modelSub);
+    }
     modelRow('‹ model list', 'dim', showModelList, modelSub);
-    modelNote.textContent =
-      'this is the level in force; `/reasoning` in the terminal changes it per request, and this ' +
-      'row follows it';
+    if (levels.length === 0) {
+      // Nothing to pick, and the reason is the backend's — an off-only model, a model that does
+      // not reason, a backend nobody described. Six dead words is what this replaces.
+      modelNote.textContent = data.note || 'this route takes no reasoning level';
+    } else {
+      modelNote.textContent =
+        'this dashboard only: the next turn uses it, a reload keeps it, and it is gone when ' +
+        'eclipse-web restarts. config.toml is not touched — the settings page writes the file.';
+    }
     const first = modelRows()[0];
     if (first) first.focus();
+  }
+
+  async function showReasoning() {
+    modelList.hidden = true;
+    modelSub.hidden = false;
+    modelSub.textContent = '';
+    modelNote.textContent = '';
+    modelRow('reading the route…', 'dim', null, modelSub);
+    const mine = ++reasoningSeq;
+    let r;
+    try { r = await fetch('/api/reasoning'); }
+    catch (e) {
+      if (mine === reasoningSeq) { modelSub.textContent = ''; modelNote.textContent = String(e); }
+      return;
+    }
+    if (r.status === 401) return location.reload();
+    const data = await r.json().catch(() => ({}));
+    if (mine !== reasoningSeq) return;
+    modelSub.textContent = '';
+    if (!r.ok) { modelNote.textContent = data.error || ('HTTP ' + r.status); return; }
+    applyReasoning(data);
+    renderReasoning(data);
   }
 
   async function openModels() {
