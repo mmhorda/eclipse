@@ -7377,6 +7377,55 @@ mod tests {
         assert!(COMMANDS.iter().any(|c| c.name == "/settings"));
     }
 
+    /// `#297`: the window's frame is a size, not a maximum. A dialog that grows for `all` and
+    /// shrinks for a section with six rows reads as a page reload every time a section is picked,
+    /// and the fix is two properties the page cannot drift out of without this test saying so.
+    #[test]
+    fn the_settings_window_keeps_its_frame_whatever_section_is_picked() {
+        assert!(
+            INDEX_HTML.contains("height:min(760px, 84vh)"),
+            "the dialog states a height rather than a maximum, so it cannot be as small as its rows"
+        );
+        assert!(
+            INDEX_HTML.contains("#settingswindow[open] { display:flex; flex-direction:column; }"),
+            "and the body is a column that fills it — `[open]`, or the dialog would draw closed"
+        );
+        assert!(
+            INDEX_HTML.contains("scrollbar-gutter:stable"),
+            "the rows pane reserves its scrollbar, so picking a long section does not shift the text"
+        );
+        assert!(
+            !INDEX_HTML.contains("max-height:62vh"),
+            "the old cap is what let the window collapse: the rows pane scrolls instead"
+        );
+        // The four things a row says, on two lines rather than four: the provenance rides the
+        // control's line, pushed right.
+        assert!(
+            INDEX_HTML.contains("ctl.appendChild(where)"),
+            "`now: …` is on the control's line, not a fourth line under it"
+        );
+        // A boolean reads as a state without reading the key: a track with a knob, and the state
+        // word beside it.
+        assert!(
+            INDEX_HTML.contains("setAttribute('role', 'switch')"),
+            "a boolean is a switch, not a button shaped like `set`"
+        );
+        assert!(
+            INDEX_HTML.contains(".srow .switch[aria-checked=\"true\"] .track"),
+            "and the switch has a drawn on-state"
+        );
+        // Sections say what they are for. The map is the page's own words about its own layout, so
+        // a section the catalogue adds later simply gets none — it is not a key, and the loop above
+        // still forbids those.
+        assert!(INDEX_HTML.contains("SET_SECTION_ABOUT"));
+        for section in ["agent", "provider", "web", "tools"] {
+            assert!(
+                INDEX_HTML.contains(&format!("    {section}: '")),
+                "the {section} section has a sentence"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn session_endpoints() {
         let dir = tempfile::tempdir().unwrap();

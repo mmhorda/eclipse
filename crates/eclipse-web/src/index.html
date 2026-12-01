@@ -67,65 +67,91 @@
   #settings { display:block; width:100%; margin:8px 0; background:transparent; color:var(--dim);
     border:1px solid var(--line); border-radius:6px; padding:5px 8px; cursor:pointer; }
   #settings:hover, #settings[aria-expanded="true"] { color:var(--fg); border-color:var(--accent); }
-  /* The settings window (#267): a dialog, because settings are not a sidebar. Sections down the
-     left, one row per key on the right, and the row's words and type come from the server. */
-  #settingswindow { width:min(880px, 92vw); max-height:82vh; padding:0; background:var(--bg);
+  /* The settings window (#267, reframed in #297): a dialog, because settings are not a sidebar.
+     Sections down the left, one row per key on the right, and the row's words and type come from
+     the server.
+     The frame is a fixed size and the rows pane scrolls inside it (#297): a window that grew for
+     `all` and shrank for a six-row section read as a page reload, which is the one thing a dialog
+     must not do. The rest of it is room — a row carries a key, a sentence, a control and what the
+     value is now, and those used to sit 12px apart with a hairline as the only grouping. */
+  #settingswindow { width:min(1040px, 94vw); height:min(760px, 84vh); padding:0; background:var(--bg);
     color:var(--fg); border:1px solid var(--line); border-radius:12px; box-shadow:0 24px 60px rgba(0,0,0,.55); }
+  /* `[open]` because a bare `display:flex` would draw the dialog before it is opened. */
+  #settingswindow[open] { display:flex; flex-direction:column; }
   #settingswindow::backdrop { background:rgba(0,0,0,.55); }
-  #settingswindow header { display:flex; gap:10px; align-items:center; padding:12px 14px;
-    border-bottom:1px solid var(--line); }
+  #settingswindow header { display:flex; gap:10px; align-items:center; padding:14px 18px;
+    border-bottom:1px solid var(--line); flex:0 0 auto; }
   #settingswindow h2 { margin:0; font-size:13px; font-weight:600; letter-spacing:.06em;
     text-transform:uppercase; color:var(--dim); }
   #settingswindow header .grow { flex:1; }
-  #setfind { width:220px; background:var(--panel); color:var(--fg); border:1px solid var(--line);
-    border-radius:6px; padding:5px 8px; font:inherit; font-size:12px; }
+  #setfind { width:240px; background:var(--panel); color:var(--fg); border:1px solid var(--line);
+    border-radius:6px; padding:6px 9px; font:inherit; font-size:13px; }
   #setclose { background:transparent; border:1px solid var(--line); color:var(--dim); border-radius:6px;
-    width:26px; height:26px; cursor:pointer; font-size:14px; line-height:1; }
-  #setbody { display:flex; gap:0; max-height:62vh; }
-  #setsections { width:170px; flex:0 0 auto; border-right:1px solid var(--line); overflow-y:auto;
-    padding:8px 6px; }
+    width:28px; height:28px; cursor:pointer; font-size:14px; line-height:1; }
+  #setbody { display:flex; gap:0; flex:1; min-height:0; }
+  #setsections { width:200px; flex:0 0 auto; border-right:1px solid var(--line); overflow-y:auto;
+    padding:12px 8px; }
   #setsections button { display:flex; justify-content:space-between; gap:8px; width:100%;
-    background:transparent; border:0; color:var(--dim); border-radius:6px; padding:5px 8px; cursor:pointer;
-    font:inherit; font-size:12px; text-align:left; }
+    background:transparent; border:0; color:var(--dim); border-radius:6px; padding:7px 10px; cursor:pointer;
+    font:inherit; font-size:13px; text-align:left; min-height:32px; align-items:center; }
   #setsections button:hover { background:var(--hover); color:var(--fg); }
   #setsections button[aria-current="true"] { background:var(--hover); color:var(--fg); }
-  #setsections .count { color:var(--faint); }
-  #setrows { flex:1; overflow-y:auto; padding:10px 14px 16px; }
-  #setrows h3 { margin:14px 0 6px; font:11px/1.4 ui-monospace, monospace; color:var(--dim);
+  #setsections .count { color:var(--faint); font-size:12px; }
+  /* `scrollbar-gutter` so a long section does not shove the rows sideways: the same "it must not
+     move" rule as the frame itself. */
+  #setrows { flex:1; min-width:0; overflow-y:auto; scrollbar-gutter:stable; padding:18px 24px 28px; }
+  #setrows h3 { margin:24px 0 2px; font:11px/1.4 ui-monospace, monospace; color:var(--dim);
     letter-spacing:.08em; text-transform:uppercase; }
   #setrows h3:first-child { margin-top:0; }
-  .srow { padding:8px 0 9px; border-bottom:1px solid var(--line); }
+  #setrows .sectionabout { color:var(--dim); font-size:13px; line-height:1.5; margin:0 0 12px;
+    max-width:66ch; }
+  .srow { padding:15px 0 17px; border-bottom:1px solid var(--line); }
   .srow:last-child { border-bottom:0; }
   .srow .what { display:flex; gap:8px; align-items:baseline; flex-wrap:wrap; }
-  .srow code { font:12px/1.4 ui-monospace, monospace; color:var(--fg); }
-  .srow .about { color:var(--dim); font-size:12px; margin:2px 0 6px; }
-  .srow .ctl { display:flex; gap:6px; align-items:center; flex-wrap:wrap; }
+  .srow code { font:13px/1.4 ui-monospace, monospace; color:var(--fg); }
+  .srow .about { color:var(--dim); font-size:13px; line-height:1.5; margin:5px 0 10px;
+    max-width:66ch; }
+  /* One line of controls per row, with the value's provenance pushed to its right (#297): `now: …`
+     was a fourth line under the control, which is what made five rows read as one block. */
+  .srow .ctl { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+  .srow .ctl .where { margin-left:auto; text-align:right; }
   .srow input[type=text], .srow input[type=password], .srow input[type=number], .srow select,
   .srow textarea { background:var(--panel); color:var(--fg); border:1px solid var(--line);
-    border-radius:6px; padding:4px 7px; font:12px/1.4 ui-monospace, monospace; min-width:150px; }
-  .srow textarea { min-width:280px; resize:vertical; }
+    border-radius:6px; padding:5px 8px; font:13px/1.4 ui-monospace, monospace; min-width:170px; }
+  .srow textarea { min-width:300px; resize:vertical; }
   .srow input:focus, .srow select:focus, .srow textarea:focus { outline:1px solid var(--accent); }
   .srow button { background:transparent; color:var(--dim); border:1px solid var(--line);
-    border-radius:6px; padding:4px 8px; cursor:pointer; font:inherit; font-size:12px; }
+    border-radius:6px; padding:5px 10px; cursor:pointer; font:inherit; font-size:13px; }
   .srow button:hover:not(:disabled) { color:var(--fg); border-color:var(--accent); }
   .srow button:disabled { color:var(--faint); cursor:default; }
-  .srow .on { color:var(--accent); border-color:var(--accent); }
-  .srow .where { color:var(--faint); font-size:11px; margin-top:5px; }
-  .srow .where .restart { color:var(--warn); }
-  .srow .err { color:var(--bad); font-size:12px; margin-top:5px; }
+  /* A boolean is a switch (#297): the only control here whose state is a position, so `on` is told
+     apart from `off` without reading the key — and it stops being a button shaped like `set`. */
+  .srow .switch { display:inline-flex; align-items:center; gap:9px; background:transparent; border:0;
+    padding:0; cursor:pointer; color:var(--dim); font:inherit; font-size:13px; }
+  .srow .switch .track { position:relative; width:34px; height:18px; border-radius:9px;
+    background:var(--panel); border:1px solid var(--line); transition:background .12s, border-color .12s; }
+  .srow .switch .track::after { content:''; position:absolute; top:2px; left:2px; width:12px;
+    height:12px; border-radius:50%; background:var(--dim); transition:transform .12s, background .12s; }
+  .srow .switch[aria-checked="true"] { color:var(--fg); }
+  .srow .switch[aria-checked="true"] .track { background:var(--accent); border-color:var(--accent); }
+  .srow .switch[aria-checked="true"] .track::after { transform:translateX(16px); background:var(--bg); }
+  .srow .where { color:var(--faint); font-size:11px; }
+  .srow .where .restart { color:var(--warn); border:1px solid currentColor; border-radius:999px;
+    padding:1px 7px; font-size:10.5px; letter-spacing:.02em; white-space:nowrap; }
+  .srow .err { color:var(--bad); font-size:12px; margin-top:8px; }
   .srow .err:empty { display:none; }
-  #setsections h4 { margin:10px 0 4px; padding:0 8px; font:10px/1.4 ui-monospace, monospace;
+  #setsections h4 { margin:14px 0 4px; padding:0 10px; font:10px/1.4 ui-monospace, monospace;
     color:var(--faint); letter-spacing:.1em; text-transform:uppercase; }
   #setsections h4:first-child { margin-top:2px; }
-  #setrows .meter { display:flex; flex-direction:column; gap:4px; color:var(--dim); font-size:11px;
-    margin:6px 0 8px; }
-  #setrows .meter .bar { height:3px; background:var(--panel); border-radius:2px; overflow:hidden; }
-  #setrows .meter .bar i { display:block; height:3px; background:var(--accent); }
+  #setrows .meter { display:flex; flex-direction:column; gap:5px; color:var(--dim); font-size:12px;
+    margin:6px 0 12px; }
+  #setrows .meter .bar { height:4px; background:var(--panel); border-radius:2px; overflow:hidden; }
+  #setrows .meter .bar i { display:block; height:4px; background:var(--accent); }
   #setrows .meter .bar.over i { background:var(--bad); }
   #setrows .about.warn { color:var(--warn); }
   #filetext { width:100%; box-sizing:border-box; background:var(--panel); color:var(--fg);
-    border:1px solid var(--line); border-radius:8px; padding:8px 10px; resize:vertical;
-    font:12px/1.45 ui-monospace, monospace; }
+    border:1px solid var(--line); border-radius:8px; padding:10px 12px; resize:vertical;
+    min-height:320px; font:12.5px/1.5 ui-monospace, monospace; }
   #filetext:focus { outline:1px solid var(--accent); }
   .filebar { margin-top:8px; }
   .filebar .where { margin-left:auto; }
@@ -1367,6 +1393,25 @@
 
   const SET_KIND_LABEL = { bool: 'true or false', integer: 'a whole number', float: 'a number',
     list: 'a list', datetime: 'a date' };
+  // One line under each section heading saying what the section is *for* (#297). This is the only
+  // prose in the window that does not come from the server, on purpose: it describes how the page
+  // is organised rather than what a key means — so a section the catalogue grows later gets none,
+  // and the "no key is named here" rule is untouched.
+  const SET_SECTION_ABOUT = {
+    agent: 'the run itself: how many requests it may make, what it may do without asking, and what it is allowed to be',
+    provider: 'the model: where it is reached, which one, and how much reasoning it is asked for',
+    context: 'what goes into the prompt before your message does — the files, the budget, compaction',
+    sessions: 'the store: retention, pruning, and where the transcripts live',
+    tools: 'what the agent may use, and which calls need a person to say yes',
+    web: 'the dashboard: where it listens, who may sign in, and what the page can do',
+    cli: 'the terminal: the prompt, its colours, and what it remembers between lines',
+    user: 'who is running this: the names and files the agent reads about its operator',
+    update: 'how this build learns about a newer one, and the daily check it makes',
+    plugins: 'what is loaded beyond the build\'s own code',
+    gateway: 'the long-lived process the messaging platforms talk to',
+    skills: 'where skills are read from',
+    hooks: 'shell commands run around a turn'
+  };
 
   function closeSettings() {
     setSeq++;
@@ -1426,14 +1471,24 @@
     };
 
     if (row.kind === 'bool') {
-      // A toggle, not a text box: `true`/`false` go out as TOML booleans because that is what the
+      // A switch, not a text box: `true`/`false` go out as TOML booleans because that is what the
       // file holds — a string here would be refused as the wrong type, and that is the point.
+      // `#297`: drawn as a track with a knob, so a boolean is the one row here whose state you can
+      // read without reading the key, and it stops looking like the `set` button beside it.
       const on = row.value === 'true';
       const b = document.createElement('button');
       b.type = 'button';
-      b.className = on ? 'on' : '';
-      b.textContent = on ? 'on' : 'off';
-      b.setAttribute('aria-pressed', String(on));
+      b.className = 'switch';
+      b.setAttribute('role', 'switch');
+      b.setAttribute('aria-checked', String(on));
+      b.title = on ? 'click to turn off' : 'click to turn on';
+      const track = document.createElement('span');
+      track.className = 'track';
+      const state = document.createElement('span');
+      state.className = 'state';
+      state.textContent = on ? 'on' : 'off';
+      b.appendChild(track);
+      b.appendChild(state);
       b.addEventListener('click', () => send(on ? 'false' : 'true'));
       ctl.appendChild(b);
     } else if (row.choices && row.choices.length > 0) {
@@ -1511,7 +1566,6 @@
     reset.disabled = row.is_default === true;
     reset.addEventListener('click', () => send(null));
     ctl.appendChild(reset);
-    wrap.appendChild(ctl);
 
     // What it is now, what it would fall back to, and when a change lands.
     const where = document.createElement('div');
@@ -1525,7 +1579,10 @@
       ? 'needs a dashboard restart, not the next message'
       : 'the next run uses it');
     where.appendChild(when);
-    wrap.appendChild(where);
+    // On the control's line, pushed to its right (#297) — not a fourth line under it, which is
+    // what made five rows read as one block.
+    ctl.appendChild(where);
+    wrap.appendChild(ctl);
     wrap.appendChild(err);
     return wrap;
   }
@@ -1555,6 +1612,15 @@
         const h = document.createElement('h3');
         h.textContent = row.section;
         setRowsBox.appendChild(h);
+        // What the section is for, under its name (#297) — the page's own words about its own
+        // organisation, and nothing when the catalogue grows a section this page has not met.
+        const what = SET_SECTION_ABOUT[row.section];
+        if (what) {
+          const p = document.createElement('p');
+          p.className = 'sectionabout';
+          p.textContent = what;
+          setRowsBox.appendChild(p);
+        }
       }
       setRowsBox.appendChild(setRow(row));
     }

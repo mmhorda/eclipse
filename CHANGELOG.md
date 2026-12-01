@@ -58,6 +58,16 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Changed
 
+- **The settings window has a frame, and it keeps it.** It was `width:min(880px, 92vw)` with only a
+  `max-height`, so the dialog was as tall as its rows: `all` filled the cap and a six-row section
+  collapsed it, and the whole window jumped every time a section was picked. It is now
+  `min(1040px, 94vw)` by `min(760px, 84vh)`, the body is a column that fills it, and only the rows
+  pane scrolls, with `scrollbar-gutter:stable` so a long section does not shove the text sideways.
+  Rows are further apart (15/17px rather than 8/9px), type is 13px rather than 12px, the `now: …`
+  provenance rides the control's line instead of starting a fourth one, and each section heading
+  carries one line saying what the section is for. A boolean is a switch with its state word beside
+  it — the one control whose state is a position — instead of a button shaped like the `set` beside
+  it, and a `restart the dashboard` note is a pill rather than a coloured word. (#297)
 - **A `!` line in the dashboard's composer is refused, not forwarded.** There is no `!command` in the
   browser and there will not be one (`#283`): the dashboard is one shared token and one machine, and a
   bang promises somebody is typing *and watching*. Until now the line fell through to the model as
