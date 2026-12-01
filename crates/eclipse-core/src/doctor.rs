@@ -47,7 +47,7 @@ pub enum Repair {
     MakeDir(PathBuf),
     /// `chmod <mode>`, for a file that holds something private.
     Chmod(PathBuf, u32),
-    /// Remove a session lock file whose holder is not running.
+    /// Remove a session lock file that no process holds a lock on.
     ClearLock(PathBuf),
     /// Take a plugin out of `[plugins] enabled`, which is what makes the next run start clean.
     DisablePlugin(String),
@@ -475,8 +475,14 @@ fn check_sessions(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
             Finding::new(
                 Level::Warn,
                 "sessions",
+                // Not "held by pid X, which is not running": nothing checked whether X lives.
+                // The decision is the `flock` probe in `session::stale_locks`, which the kernel
+                // answers for the whole machine -- so this finding is right even when `doctor` runs
+                // inside the `shell` sandbox, whose PID namespace hides every host process. A model
+                // read the old sentence as a pid check it could watch failing, concluded the
+                // warnings were false positives, and wrote that into MEMORY.md (#327).
                 format!(
-                    "{} is held by {}, which is not running",
+                    "{} has no holder (checked with flock), left behind by {}",
                     lock.path.display(),
                     lock.holder
                 ),
@@ -624,6 +630,82 @@ mod tests {
 
     fn areas<'a>(findings: &'a [Finding], area: &str) -> Vec<&'a Finding> {
         findings.iter().filter(|f| f.area == area).collect()
+    }
+
+    /// #327: the sentence used to read "is held by pid X, which is not running", which sounds like a
+    /// liveness check. Nothing checks liveness — the decision is `flock`, which the kernel answers
+    /// for the whole machine — and a model reading the old wording inside the `shell` sandbox (whose
+    /// PID namespace hides every host process) concluded the warnings were false positives and wrote
+    /// that into `MEMORY.md`. The wording has to name the check that was actually made.
+    #[test]
+    fn a_stale_lock_names_the_check_that_was_made_and_not_a_liveness_test() {
+        let (dir, env) = temp();
+        let sessions = dir.path().join(".eclipse/state/sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        let lock = sessions.join("1796000000000-4242-0.lock");
+        std::fs::write(&lock, "4242\n").unwrap();
+
+        let findings = check(&Config::default(), &env);
+        let stale = areas(&findings, "sessions")
+            .into_iter()
+            .find(|f| f.detail.contains("1796000000000-4242-0.lock"))
+            .expect("the unheld lock is reported");
+        assert!(
+            stale.detail.contains("flock"),
+            "the sentence names the check it made: {}",
+            stale.detail
+        );
+        assert!(
+            !stale.detail.contains("which is not running"),
+            "and never implies a liveness test: {}",
+            stale.detail
+        );
+        assert!(
+            stale.detail.contains("4242"),
+            "the recorded pid is kept: {}",
+            stale.detail
+        );
+    }
+
+    /// The other half, and the one that proves the check is not pid-based: a lock this very process
+    /// holds is never reported, however invisible the holder is to `ps`.
+    #[test]
+    fn a_lock_the_current_process_holds_is_never_reported() {
+        let (dir, env) = temp();
+        let sessions = dir.path().join(".eclipse/state/sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        let held = sessions.join("1796000000001-4243-0.lock");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(&held)
+            .unwrap();
+        {
+            use std::os::unix::io::AsRawFd;
+            // SAFETY: `file` owns a valid descriptor for the duration of the call.
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            assert_eq!(
+                rc,
+                0,
+                "taking the lock: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        std::fs::write(&held, "4243\n").unwrap();
+
+        let findings = check(&Config::default(), &env);
+        assert!(
+            !areas(&findings, "sessions")
+                .iter()
+                .any(|f| f.detail.contains("1796000000001-4243-0.lock")),
+            "a lock this process holds is not stale: {:?}",
+            findings
+        );
+        drop(file);
     }
 
     #[test]
