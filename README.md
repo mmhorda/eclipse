@@ -88,7 +88,7 @@ or keys. The one request it makes that is not a model call or yours is a daily u
 █████  ▀███▀  █████  █████  █      ▀███▀  █████
 
 
-version    0.8.0
+version    0.9.0
 model      <the model in use>
 endpoint   <the endpoint it will talk to>
 workspace  <the directory it may touch>
@@ -106,11 +106,14 @@ skills <how many> available
 
 ## Where it stands
 
-**2026-12-01 · `v0.8.0` · 1469 tests green, `./verify.sh` green.** The release where the dashboard
-stopped being a viewer with a composer attached: it carries the same cron jobs, the same provider
-profile, the same paste rule and the same palette as the terminal, and the model picker sits where
-you look for it. What the browser still cannot do is parse what it does not implement — the command
-table is the CLI's alone — and that is #254. What is left is the
+**2026-12-01 · `v0.9.0` · 1536 tests green, `./verify.sh` green.** The release where the dashboard
+stopped being a viewer. Its composer speaks the terminal's command table rather than a copy of it,
+with `/` and `+` menus over the box and one attachment riding a turn; the reasoning dial works
+there instead of listing six disabled rows; the settings button opens a window drawn from the
+catalogue, and `AGENT.md`, `USER.md` and `MEMORY.md` are editable in it; a username and a password
+can sign in; and a session can be filed away instead of deleted. Both surfaces now agree about the
+context bar — it ends at the model's window, with the compaction rail as a mark inside it. What is
+left is the
 `Later` list — requests that need a design pass before they are work, not a queue of features. The line to read if you are tracking progress is this one — it is updated with
 the code, and `docs/TODO.md` is the long form with each milestone's acceptance criteria and its own
 "what it did not deliver" section.
@@ -212,7 +215,7 @@ disagree, the code wins; please fix the README.
 `cargo publish` needs a registry, credentials and a decision on crate names, so it has not been run.
 Release **binaries** do exist: `.github/workflows/release.yml` builds `eclipse-v<version>-x86_64-
 unknown-linux-gnu.tar.gz` plus `SHA256SUMS` on a tag, and every tag from `v0.1.0` (2026-11-28)
-through `v0.8.0` carries both. What follows is the *crate packaging* that has been checked to work locally, and the
+through `v0.9.0` carries both. What follows is the *crate packaging* that has been checked to work locally, and the
 reason the binary crates cannot be verified until `eclipse-core` is in a registry:
 
 - The manifests carry `repository = "https://github.com/mmhorda/eclipse"` (workspace-wide) and a
@@ -279,12 +282,42 @@ Two long-lived branches, and nothing else:
   topic each.
 
 Both are protected: a pull request is required, `verify` has to be green, force pushes and
-deletions are refused. The one exception is the repository owner, who can still push in an
+deletions are refused. A pull request into `main` must also come from `develop` or from a
+`hotfix/` branch — the `from-develop` job fails anything else, which is the difference between a
+rule and a habit. The one exception is the repository owner, who can still push in an
 emergency — an unmergeable `main` during a broken CI run is its own outage. Never do that for a
 feature; do it only to restore the gate.
 
 A feature branch is deleted when it merges. `eclipse upgrade` follows whatever the checkout's
 upstream is, so a lab checkout can sit on `develop` without any special handling.
+
+### Releasing
+
+The version is one line — `[workspace.package] version` in `Cargo.toml`; every crate reads
+`version.workspace = true` — and the tag is checked against it, so a release is a short sequence
+with nothing to remember by heart:
+
+1. Pull request into `develop`: `chore(release): X.Y.Z`, touching `Cargo.toml` and turning the
+   CHANGELOG's `## [Unreleased]` into `## [X.Y.Z] — <date>`. That section becomes the release
+   notes, so it says what a person upgrading would notice.
+2. Pull request `develop` → `main`, merged with a **merge commit** (`gh pr merge --merge`) rather
+   than a squash: the two branches have to share history, or the next release re-offers the
+   previous one in `main..develop`.
+3. Tag the merge commit on `main`: `git tag vX.Y.Z && git push origin vX.Y.Z`. `release.yml`
+   builds the binaries and refuses a tag whose commit is not on `main`.
+4. Fast-forward `develop` to `main` (`git merge --ff-only main`), so `main..develop` starts clean
+   at the release and holds exactly what is unreleased.
+
+### Hotfixing
+
+The only branch that does not come from `develop`, for when a release is broken and `develop` is
+holding work that is not ready.
+
+1. `hotfix/X.Y.Z` from `main`: the fix and the patch bump in one pull request into `main`.
+   `branch-policy` allows the name for exactly this.
+2. Squash-merge, tag, let the workflow build.
+3. **Merge `main` back into `develop` immediately.** Nothing automates this, and skipping it means
+   the next release, built from `develop`, silently reverts the fix.
 
 ## Testing
 

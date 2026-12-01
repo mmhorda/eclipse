@@ -4,7 +4,14 @@ All notable changes to Eclipse. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic
 versioning once it reaches 1.0; before that, minor versions may break things.
 
-## [Unreleased]
+## [0.9.0] — 2026-12-01
+
+The release where the dashboard stopped being a viewer. Twenty-one commits closed seventeen
+issues, and most of them are about the composer: two menus over it, its slash commands parsed and
+run on the server against the terminal's own command table, the reasoning dial it had been
+promising and refusing, and a sign-in that is a person and a password rather than a 64-character
+token. Sessions learned to be filed away instead of deleted, and the terminal and the page stopped
+disagreeing about what three numbers mean.
 
 ### Added
 
@@ -26,6 +33,23 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   `/archive off` puts the open one back, in a terminal or a browser. The column arrives with the
   usual guarded `ALTER TABLE` and a `DEFAULT 0`, so every existing session stays in the list.
   (#240)
+
+- **A username and a password can sign in to the dashboard.** The only human credential was a
+  64-character token pasted into a box labelled "Token", which is a machine's door. `ECLIPSE_WEB_USER`
+  and `ECLIPSE_WEB_PASSWORD_HASH` in `.env` are the human one, and `web.auth_token` stays for `/v1`.
+  The hash carries its own parameters — `pbkdf2-sha256$<iterations>$<salt>$<digest>`, 600,000 rounds,
+  a fresh 16-byte salt — so raising the count later is a re-run of the verb for new hashes, not a
+  migration. Parsing is strict and named: a wrong field count, an unknown scheme, an absurd
+  iteration count, an empty salt and a non-32-byte digest are each their own error, because a
+  lenient parser turns a `.env` typo into "wrong password" forever. An unknown user costs what a
+  wrong password costs and both get one sentence; the throttle still runs first. No hash at all is
+  the migration case and the token still signs in; a hash that does not parse fails startup with
+  the parser's reason rather than silently downgrading to the token, because a dashboard that
+  downgrades itself over a typo is a security decision taken by accident. `eclipse web passwd
+  [<user>] [--stdin]` writes it — echo off, `0600`, other keys and comments untouched, refusing a
+  password under 8 characters — and prints the path and the variable names, never the hash.
+  `doctor` warns while the token is still the only door and names the user once a password is set.
+  (#266)
 
 - **The dashboard reasons, too.** The model picker's `Reasoning ›` submenu used to list six levels
   and disable every one of them: the effort is a property of the agent `eclipse-web` builds at
@@ -82,6 +106,25 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   `auth.rs` and the TUI's tick counter) — the first thing the honest floor bought. `cargo publish`
   is still unrun: it needs a credential and a clean tree on the release tag.
 
+- **The context bar ends at the model's window, on both surfaces.** The dashboard divided it by the
+  compaction rail, because that was the only number its `stats` event carried: `ctx 12.3K/279K`, a
+  percentage of something the model had never been told, with the rail's own share of the window
+  drawn nowhere. The terminal had it right and the two arithmetics disagreed in public. `eclipse_core::contextbar`
+  now owns `short_tokens`, `bar`, `bar_marked` and a `Reading { used, denominator, marker }`, and
+  `Agent::context_reading()` is the only place that decides the denominator — the window, with the
+  rail as a marker inside it — so no surface computes a percentage of its own. A run with no window
+  stated says so (`ctx 30.0K tokens · no budget`) instead of dividing by a guess. The same report
+  carries the effort in force: `Dial::in_force_report()` and `Agent::reasoning_report()` fill one
+  `InForce` that `/status`, the page's title and the TUI all format through, amber only while the
+  level came from this session rather than the file. (#264)
+- **One palette, and a test that closes the class.** `--faint` was asked for four times in the
+  dashboard and emitted zero times; a missing custom property is not an error, so `color` inherited
+  and a disabled row looked enabled. `login.html` was the same bug from the other side — its own
+  hand-copied `:root`, still carrying the old blue accent — so the one page a person sees before
+  trusting the dashboard was a different brand. `palette_css()` emits `--faint` from
+  `palette::FAINT`, the sign-in page takes the same palette block, mark, wordmark and version as the
+  dashboard, and a test reads the declarations back out and requires every `var(--x)` in either page
+  to be one of them. (#269, #265)
 - **The reasoning submenu opens with a switch, not a verb.** The first row used to be
   `show reasoning` / `hide reasoning` — a fold control borrowed from the transcript, wearing a
   label that renamed itself every render, in a menu of settings twelve pixels away from the real
@@ -137,17 +180,6 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 - **`POST /api/settings` takes `{"value": null}`**, which comments the line out and puts the key back
   to its default — the browser's half of `config unset`. A body with no `value` at all is a 400, so a
   forgotten field cannot read as a reset. (#267)
-
-### Fixed
-
-- **`config set agent.max_iterations 40` was refused.** The catalogue inferred a key's type from how
-  its default prints, and this one prints `"unlimited"` — so the key was a string and a whole number
-  was the wrong kind. It is an integer now, and both `40` and `unlimited` are accepted, which are the
-  two things a person types for a turn budget. Found while building the settings window, which needs
-  the kind to pick a control. (#267)
-
-### Changed
-
 - **The command table moved into `eclipse-core` and names its fronts as a list.** `commands.rs`
   was in the CLI crate, so the dashboard could not read it; with a third front end about to parse
   the same lines, the table is the wrong thing for a front end to own. `Front::Both` is gone in
@@ -165,10 +197,21 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Fixed
 
+- **`config set agent.max_iterations 40` was refused.** The catalogue inferred a key's type from how
+  its default prints, and this one prints `"unlimited"` — so the key was a string and a whole number
+  was the wrong kind. It is an integer now, and both `40` and `unlimited` are accepted, which are the
+  two things a person types for a turn budget. Found while building the settings window, which needs
+  the kind to pick a control. (#267)
 - **An agent handed a provider configuration now seeds its dial from it**, the way one loaded from
   the file does. `with_provider_config` stored the configuration but left the dial empty, so such an
   agent reported the route's default and sent it, whatever `reasoning_effort` the configuration
   said.
+
+### Known gaps
+
+- There is still no way to follow `develop` with `eclipse upgrade`: the check asks about `main` and
+  the source channel pulls whatever the checkout's upstream is. A track setting is designed and
+  filed as #305.
 
 ## [0.8.0] — 2026-12-01
 
