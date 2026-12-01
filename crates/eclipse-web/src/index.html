@@ -201,6 +201,33 @@
   #archtoggle { display:flex; align-items:center; gap:6px; margin:0 10px 6px; color:var(--dim);
     font:11px/1.4 ui-monospace, monospace; cursor:pointer; }
   #archtoggle input { margin:0; accent-color:var(--accent); }
+  /* The `+` menu (#239): one round control at the left of the composer, its rows above it, and a
+     chip per attached item saying what it is. Disabled rows keep their place in the list — a menu
+     that hides `image` today and shows it tomorrow teaches nothing. */
+  #plus { flex:0 0 auto; width:30px; height:30px; border-radius:50%; background:transparent;
+    border:1px solid var(--line); color:var(--dim); font:16px/1 inherit; cursor:pointer;
+    align-self:flex-end; margin-bottom:5px; }
+  #plus:hover, #plus[aria-expanded="true"] { color:var(--fg); border-color:var(--accent); }
+  #attachmenu { position:absolute; bottom:calc(100% + 8px); left:0; z-index:20; min-width:300px;
+    background:var(--bg); border:1px solid var(--line); border-radius:10px; padding:6px;
+    box-shadow:0 16px 40px rgba(0,0,0,.5); display:flex; flex-direction:column; gap:2px; }
+  #attachmenu[hidden] { display:none; }
+  #attachmenu button { display:flex; flex-direction:column; gap:1px; align-items:flex-start;
+    background:transparent; border:0; border-radius:6px; padding:7px 10px; cursor:pointer;
+    color:var(--fg); font:inherit; font-size:13px; text-align:left; }
+  #attachmenu button span { color:var(--dim); font-size:11.5px; }
+  #attachmenu button:hover:not(:disabled), #attachmenu button:focus-visible { background:var(--hover); }
+  #attachmenu button:disabled { color:var(--faint); cursor:default; }
+  #attachmenu button:disabled b { color:var(--faint); }
+  #attached { display:flex; gap:8px; flex-wrap:wrap; padding:6px 20px 0; }
+  #attached[hidden] { display:none; }
+  #attached .chip { display:inline-flex; align-items:center; gap:8px; background:var(--panel);
+    border:1px solid var(--line); border-radius:999px; padding:3px 4px 3px 10px;
+    font:11.5px/1.4 ui-monospace, monospace; color:var(--fg); }
+  #attached .chip .x { width:18px; height:18px; border-radius:50%; border:0; background:transparent;
+    color:var(--dim); cursor:pointer; font:12px/1 inherit; }
+  #attached .chip .x:hover { color:var(--bad); }
+  #composer { position:relative; }
   #find { margin:0 10px 6px; padding:6px 8px; background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:6px; font:12px/1.4 inherit; }
   #findinfo { color:var(--dim); font-size:11px; padding:0 10px 6px; min-height:14px; }
   main { flex:1; display:flex; flex-direction:column; min-width:0; }
@@ -476,9 +503,27 @@
     <!-- A textarea cannot carry an inline chip, so a big paste stands aside in a row of its own:
          one removable element per paste, saying what it is and how much of it there is (#220). -->
     <div id="pastes" hidden></div>
+    <!-- What the `+` menu attached (#239): one removable chip per item, saying what it is and how
+         much of it there is. The chips are the request: nothing is read behind the model's back. -->
+    <div id="attached" hidden></div>
     <div id="composer">
       <!-- The `/` menu (#282): rows are the server's commands, so nothing here names one. -->
       <div id="cmdmenu" role="listbox" aria-label="Commands" hidden></div>
+      <!-- The `+` menu (#239). Three rows do something; `image` and `audio` are disabled and say in
+           the row what has to land first, because a picture that arrives as a filename is a lie
+           the model then answers around. -->
+      <button id="plus" type="button" aria-haspopup="menu" aria-expanded="false"
+              aria-label="Attach a file, a path or a link" title="attach: file, path or link">+</button>
+      <div id="attachmenu" role="menu" aria-label="Attach" hidden>
+        <button type="button" role="menuitem" data-attach="file"><b>file…</b><span>read here, sent with the turn</span></button>
+        <button type="button" role="menuitem" data-attach="path"><b>path…</b><span>a file on this machine: the agent reads it</span></button>
+        <button type="button" role="menuitem" data-attach="url"><b>link…</b><span>a page: the agent fetches it</span></button>
+        <button type="button" role="menuitem" data-attach="image" disabled
+                title="the request has no image part yet: see docs/TODO.md, the auxiliaries"><b>image</b><span>needs an image part on the wire</span></button>
+        <button type="button" role="menuitem" data-attach="audio" disabled
+                title="there is no transcription endpoint yet"><b>audio</b><span>needs a transcription endpoint</span></button>
+      </div>
+      <input id="attachfile" type="file" hidden>
       <textarea id="input" rows="2" placeholder="Message (Enter to send, Shift+Enter for newline)" autofocus></textarea>
       <button class="go" id="go" type="button" data-state="idle" aria-label="Send">Send</button>
     </div>
@@ -2072,11 +2117,144 @@
     renderPastes();
   });
 
+  // ---- what the `+` menu attaches (#239) ------------------------------------------------------
+  //
+  // A chip is the request. `text` is a file this page read — a picker hands a page bytes and never a
+  // path, which is why "attach by path" is its own row rather than a second mode of the picker —
+  // `path` and `url` are references spelled into the turn, because `read_file` and `fetch` are the
+  // tools that own those rules. The cap is the server's, restated here so a file over it is refused
+  // before it is read rather than after it is sent.
+  const ATTACH_MAX_CHARS = 65536;
+  const attached = [];
+  const attachFile = document.getElementById('attachfile');
+  const attachMenu = document.getElementById('attachmenu');
+  const plus = document.getElementById('plus');
+
+  function renderAttached() {
+    const box = document.getElementById('attached');
+    box.textContent = '';
+    box.hidden = attached.length === 0;
+    attached.forEach((a, i) => {
+      const chip = document.createElement('span');
+      chip.className = 'chip';
+      const label = document.createElement('span');
+      label.textContent = a.kind === 'text'
+        ? a.name + ' · ' + a.value.length + ' chars'
+        : a.kind === 'path' ? 'path: ' + a.value : 'link: ' + a.value;
+      const x = document.createElement('button');
+      x.type = 'button';
+      x.className = 'x';
+      x.textContent = '×';
+      x.title = 'remove this attachment';
+      x.addEventListener('click', () => { attached.splice(i, 1); renderAttached(); plus.focus(); });
+      chip.append(label, x);
+      box.appendChild(chip);
+    });
+  }
+
+  function closeAttach() {
+    attachMenu.hidden = true;
+    plus.setAttribute('aria-expanded', 'false');
+  }
+
+  /// The rows the menu can offer, and what each one does. A disabled row is in the list on
+  /// purpose: `image` and `audio` are things a person will look for, and the row says what has to
+  /// land before it works rather than the feature being invisible until it does.
+  function attachRow(kind) {
+    if (kind === 'file') {
+      closeAttach();
+      attachFile.click();
+      return;
+    }
+    if (kind === 'path') {
+      closeAttach();
+      const typed = window.prompt('Path to a file on this machine (the agent reads it with read_file)', '');
+      if (typed === null) return;
+      const value = typed.trim();
+      if (!value) return;
+      if (value.length > 512 || /[\u0000-\u001f]/.test(value)) {
+        status.textContent = 'a path is one line, at most 512 characters';
+        return;
+      }
+      attached.push({ kind: 'path', name: '', value });
+      renderAttached();
+      status.textContent = 'attached path: ' + value;
+      return;
+    }
+    if (kind === 'url') {
+      closeAttach();
+      const typed = window.prompt('Link (the agent fetches it)', 'https://');
+      if (typed === null) return;
+      const value = typed.trim();
+      if (!value) return;
+      if (!/^https?:\/\/\S+$/.test(value) || value.length > 2048) {
+        status.textContent = 'a link starts with http:// or https:// and holds no spaces';
+        return;
+      }
+      attached.push({ kind: 'url', name: '', value });
+      renderAttached();
+      status.textContent = 'attached link: ' + value;
+    }
+  }
+
+  attachFile.addEventListener('change', async e => {
+    const f = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!f) return;
+    if (f.size > ATTACH_MAX_CHARS) {
+      status.textContent = f.name + ' is ' + f.size + ' bytes and the limit is ' + ATTACH_MAX_CHARS +
+        ' — attach it as a path instead and the agent reads the part it needs';
+      return;
+    }
+    let text;
+    try { text = await f.text(); } catch (err) {
+      status.textContent = f.name + ' could not be read as text: ' + err;
+      return;
+    }
+    if (text.length > ATTACH_MAX_CHARS) {
+      status.textContent = f.name + ' is ' + text.length + ' characters and the limit is ' + ATTACH_MAX_CHARS +
+        ' — attach it as a path instead';
+      return;
+    }
+    attached.push({ kind: 'text', name: f.name, value: text });
+    renderAttached();
+    status.textContent = 'attached ' + f.name + ' · ' + text.length + ' chars';
+    input.focus();
+  });
+
+  plus.addEventListener('click', () => {
+    if (!attachMenu.hidden) { closeAttach(); return; }
+    attachMenu.hidden = false;
+    plus.setAttribute('aria-expanded', 'true');
+    const first = attachMenu.querySelector('button:not(:disabled)');
+    if (first) first.focus();
+  });
+  attachMenu.addEventListener('click', e => {
+    const row = e.target.closest('button[data-attach]');
+    if (row && !row.disabled) attachRow(row.dataset.attach);
+  });
+  // `Escape` closes the menu and hands the keyboard back to the control that opened it — the same
+  // contract the `/` menu keeps.
+  attachMenu.addEventListener('keydown', e => {
+    const rows = [...attachMenu.querySelectorAll('button:not(:disabled)')];
+    const at = rows.indexOf(document.activeElement);
+    if (e.key === 'Escape') { e.preventDefault(); closeAttach(); plus.focus(); }
+    else if (e.key === 'ArrowDown') { e.preventDefault(); (rows[(at + 1) % rows.length] || plus).focus(); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); (rows[(at - 1 + rows.length) % rows.length] || plus).focus(); }
+  });
+  // A click anywhere else closes it, the way a menu behaves.
+  document.addEventListener('mousedown', e => {
+    if (!attachMenu.hidden && !attachMenu.contains(e.target) && e.target !== plus) closeAttach();
+  });
+
   async function submit() {
     // The chips become text here, before anything is sent: the transcript and the model both see
     // what was pasted, and nothing else in the app has to know chips exist.
     const text = expandPastes(input.value).trim();
-    if (!text || busy) return;
+    // A turn may be the attachment alone ("this is the file"), so the words are not required when
+    // something is attached (#239).
+    if ((!text && attached.length === 0) || busy) return;
+    const carrying = attached.map(a => ({ kind: a.kind, name: a.name || '', value: a.value }));
     busy = true;
     endBlocks();
     clearStats();
@@ -2085,13 +2263,20 @@
     input.value = '';
     pastes.length = 0;
     renderPastes();
+    attached.length = 0;
+    renderAttached();
     input.dataset.last = text.slice(0, 50);
     // A line that starts with `/` is a command the server answers, not a turn (#254), so the echo
     // waits for the answer: a refused command must not look like something the model was asked.
-    if (text.startsWith('/')) deferredLine = text; else userMessage(text);
+    // A turn carrying only an attachment has no words to echo, and an empty row would read as a
+    // message that was lost (#239).
+    const said = text || (carrying.length ? '(' + carrying.length + ' attached)' : '');
+    if (text.startsWith('/')) deferredLine = said; else userMessage(said);
     setGo('starting'); status.textContent = 'thinking…';
     try {
-      const resp = await post('/api/chat', { message: text, session_id: sessionId });
+      const resp = await post('/api/chat',
+        carrying.length ? { message: text, session_id: sessionId, attachments: carrying }
+                        : { message: text, session_id: sessionId });
       if (resp.status === 401) { location.reload(); return; }
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({}));

@@ -1682,6 +1682,21 @@ from the answer — which is the file, re-read — never from what was typed, an
 beside the field it came from rather than in a footer. `reset` sends `{"value": null}`. It is a
 second view of one writer, never a second writer: the same route the composer's `/set` calls.
 
+**An attachment is folded into the text, and the server does not read files (`#239`).** `POST
+/api/chat` takes `attachments: [{kind, name, value}]`, and `compose_attachments` turns them into
+blocks under the person's words — nothing else in the run changes, so a turn with a file is still
+one request, one `run_cancellable_with`, one stored user message. The kinds are three because the
+page cannot do more: `text` is a file the page read (a `File` object, which is bytes and not a
+path), `path` and `url` are *references* spelled into the message, deliberately, because
+`tools::confine` and `fetch` are the implementations of those rules and a web route that read a
+path itself would be a second, weaker one. `image` and `audio` are refused by name rather than
+accepted and dropped: the wire has no part for either (`docs/TODO.md`, "the auxiliaries"), so
+accepting one would hand the model a filename and let it answer as if it had seen the picture. Two
+caps — `MAX_ATTACHMENT_CHARS` (64 KiB per item) and `MAX_ATTACHED_CHARS` (192 KiB per turn) — and
+every refusal is a 400 with a sentence naming the item, because each is something the page could
+have caught. A command line carrying an attachment is refused instead of run: the verb answers and
+the chip would vanish, and a chip that disappears is worse than one that is refused.
+
 **There is no `!command` in the browser, and the refusal is the feature.** `bang::Surface` has no
 `Web` variant (`#283`): a bang exists on the promise that a person is typing *and watching*, and the
 dashboard is one shared token, one machine, and whoever holds the token. `chat()` therefore asks

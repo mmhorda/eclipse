@@ -56,8 +56,18 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   `POST /api/model`, `/api/reasoning` and `/api/settings` became `apply_model` / `apply_reasoning` /
   `apply_setting` so the verb and the route are one function. (#281)
 
-### Changed
+### Added
 
+- **A `+` menu on the composer: a file, a path or a link can ride with the turn.** `file…` reads the
+  file in the page and sends its text (a browser gets bytes, never a path); `path…` and `link…`
+  spell a reference into the message and leave the reading to `read_file` and `fetch`, which already
+  own those rules. Each is a removable chip above the box, a turn may be the attachment alone, and
+  the caps are 64 KiB per item and 192 KiB per turn — refused in words, not truncated. The model
+  gets one block per item between `--- attached file: name (n chars) ---` and `--- end of name ---`,
+  so a file is never mistaken for the sentence. `image` and `audio` are rows that exist and are
+  disabled, each saying what has to land first: the request has no part for either yet, so a picture
+  would arrive as a filename. A command line carrying an attachment is refused rather than run with
+  the chip dropped. (#239)
 - **The settings window has a frame, and it keeps it.** It was `width:min(880px, 92vw)` with only a
   `max-height`, so the dialog was as tall as its rows: `all` filled the cap and a six-row section
   collapsed it, and the whole window jumped every time a section was picked. It is now
