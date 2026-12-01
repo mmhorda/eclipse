@@ -16,15 +16,28 @@ use std::time::Duration;
 
 pub const SERVICE_NAME: &str = "eclipse-gateway.service";
 
-fn units_dir() -> Result<PathBuf> {
+/// Where the unit file is, for a home: `~/.config/systemd/user/eclipse-gateway.service`.
+///
+/// The one place the name and the shape are written down, so `install`, `start` and `/gateway`
+/// cannot look in three different places.
+pub(crate) fn unit_path(home: &Path) -> PathBuf {
+    home.join(".config")
+        .join("systemd")
+        .join("user")
+        .join(SERVICE_NAME)
+}
+
+/// Where a user unit lives: `~/.config/systemd/user`. `pub(crate)` because `/gateway` reads the
+/// file the install wrote, and asking this module for the path is what keeps the two in step.
+pub(crate) fn units_dir() -> Result<PathBuf> {
     let home = std::env::var("HOME").unwrap_or_else(|_| "".into());
     if home.is_empty() {
         bail!("HOME is not set");
     }
-    Ok(PathBuf::from(home)
-        .join(".config")
-        .join("systemd")
-        .join("user"))
+    Ok(unit_path(Path::new(&home))
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from(&home)))
 }
 
 /// The unit text. `Restart=always` is the point: a crash must not strand the dashboard.

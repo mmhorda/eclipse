@@ -349,6 +349,7 @@ mod tests {
                 "/tasks",
                 "/id",
                 "/profile",
+                "/gateway",
                 "/settings",
                 "/set",
                 "/yolo",

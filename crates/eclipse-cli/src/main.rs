@@ -6,6 +6,7 @@ mod compact_cli;
 mod cron_cli;
 mod farewell;
 mod gateway_cli;
+mod gateway_view;
 mod markdown;
 mod profiles_cli;
 mod release;
@@ -982,6 +983,21 @@ fn repl_command(
             (Some(place), "list") => ReplStep::Say(profiles_cli::list(place, &process_env)),
             (Some(_), name) => ReplStep::Refused(profiles_cli::refusal(name)),
         },
+        // `#229`: what the long-lived process is doing. Read-only on purpose — the verbs that
+        // change it would take the store this turn is writing to out from under it — and
+        // `/platforms` is the same report with the platform table under it, which has no rows
+        // yet. The alias cannot be told apart from the canonical name by `command.name`, and the
+        // table is the only place either word is defined, so the word that was typed is read.
+        "/gateway" | "/platforms" => {
+            let snapshot = gateway_view::probe(&gateway_view::System, &process_env);
+            let typed = line.split_whitespace().next().unwrap_or_default();
+            let report = if typed == "/platforms" {
+                gateway_view::platforms(&snapshot, place)
+            } else {
+                gateway_view::text(&snapshot, place)
+            };
+            ReplStep::Say(report.trim_end().to_string())
+        }
         "/set" => {
             let Some((at, Some(path))) = place.map(|p| (p, p.config.as_deref())) else {
                 return Some(ReplStep::Refused(

@@ -1572,6 +1572,12 @@ same shape as the cron timer — no root, no system unit. A *deliberate stop* is
 not restart you out of it. A crash does restart, by design. To run while you are logged out:
 `loginctl enable-linger $USER` (needs root).
 
+`status` says whether the unit is up; `/gateway` (also `/platforms`) says what it is *doing* — how
+long it has been up, the port it serves and whether that port answers, how many jobs it is firing
+and what the newest run did, and which profile it was installed for. It is read-only, for the reason
+the verbs above are not: from inside a session, a restart would take the store that turn is writing
+to out from under it. See [What the gateway is doing](#what-the-gateway-is-doing-gateway).
+
 ### The API: `/v1/chat/completions`
 
 The same process serves an OpenAI-shape endpoint, for a script or a chat client that talks
@@ -1637,6 +1643,7 @@ you> ...
 | `/new` | start a new session on the next message |
 | `/id` | print the current session id (`(none yet)` before the first message) |
 | `/profile` | which profile this session is, from which file, under which home (`/profile list` shows every profile) |
+| `/gateway`, `/platforms` | what the gateway is doing: its state and age, the port it serves and whether it answers, the jobs and the newest run |
 | `/yolo` | stop asking before every tool call, until `/yolo off` (`on` and `off` also work) |
 | `/status` | tokens, cache and timings for this process |
 | `/compress`, `/compact` | compact this session now: from the next message on, the first turn and the newest turns stay verbatim and the middle is the compiled handoff |
@@ -1743,6 +1750,50 @@ files counted instead, because opening it to count would import them).
 
 Nothing about a session changes: `/profile` and `/profile list` print, and `/profile <name>`
 refuses without touching the transcript or the store.
+
+## What the gateway is doing: `/gateway`
+
+`eclipse gateway status` answers "is the unit up", which is where an investigation starts rather
+than where it ends. A scheduled job that did not run leaves you asking *when* the gateway started
+(one that restarted four minutes ago is a different situation from one up for a week), which port
+it serves, whether that port answers at all, and what the last tick of each job did. `/gateway`
+asks all of it from inside a session; `/platforms` is the same verb under the name Hermes uses:
+
+```console
+you> /gateway
+gateway: up
+  up for    4 h 12 m
+  pid       1795859
+  port      127.0.0.1:8787 — answers
+  jobs      3 scheduled, 2 enabled · newest run brief: ok, 2026-11-30 07:30
+  serves    profile lab, reading /home/you/.eclipse/config.toml — this session's own
+  fix       read-only — `eclipse gateway start|stop|restart` are the verbs that change it
+```
+
+- **The age comes from systemd's boot clock**, not from a log line: `ActiveEnterTimestampMonotonic`
+  against `/proc/uptime`. A unit that is up but did not say when says `unknown` rather than `0 s`.
+- **The port is a real connect**, refused in microseconds when nothing is listening and capped at
+  400 ms when something swallows the packet — a dead gateway must not make the composer pause. A
+  port that answers while the unit is inactive (a gateway started by hand with `eclipse gateway
+  run`) says so, rather than printing `down` next to `answers`.
+- **`serves` answers "`--profile` again".** The profile and the config file are read from the unit's
+  own `Environment=` lines, so a gateway installed for another profile is reported as another
+  profile. Three answers: this session's own, the same profile over a *different* file, or another
+  profile entirely (with the one this session loaded named).
+- **`jobs` counts what is scheduled and what is enabled**, and the newest run across all of them —
+  `running` when a tick has started and not finished, because the previous outcome is about the run
+  before that one. A `jobs.toml` that does not parse is reported as unreadable, not counted as zero.
+- **Down is the same three rows with `down` in them**: the state, the age, the port. An install
+  with no unit file says `not installed` and the fix is `eclipse gateway install`, not `start`.
+- **Read-only.** Starting, stopping and restarting stay `eclipse gateway start|stop|restart`: done
+  from inside a session they would take the store the turn is writing to out from under it. Nothing
+  here writes a file, and the session store is never opened to count anything.
+
+`/platforms` prints the same report and, under it, the platform table. There are no platforms yet —
+the gateway carries the dashboard API and the scheduler, and no messaging front end is attached to
+it — so what it prints is `platforms: none configured` and the columns one will have
+(`name · transport · state · requests carried`). An alias that pretended otherwise would be worse
+than no alias.
 
 ## Background tasks: `/bg` and `/tasks`
 
@@ -2926,6 +2977,7 @@ row each (the command, its argument, one line of help; at most eight rows, then 
 | `/model` | pick a model, and the route it comes from (↑↓ move, enter) |
 | `/id` | show the current session id |
 | `/profile` | which profile, from which file, under which home (`/profile list` shows every profile) |
+| `/gateway`, `/platforms` | what the gateway is doing: state, age, port and whether it answers, job count and the newest run |
 | `/yolo` | stop asking before every tool call, until `/yolo off` (`on` and `off` also work) |
 | `/status` | tokens, cache, timings for this process |
 | `/retry` | run the last question again — one question, another answer, nothing stored twice |

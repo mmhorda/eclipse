@@ -27,6 +27,15 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   does. The four answers come from the same code `eclipse doctor` and `/settings` read, so the three
   cannot disagree about a path. `/profile <name>` is refused: switching would mean a new config
   file, a new home and a new store under one transcript. (#228)
+- **`/gateway`** (also `/platforms`) — what the long-lived process is *doing*, where
+  `eclipse gateway status` only says whether the unit is up: how long it has been active (systemd's
+  boot clock against `/proc/uptime`), the port it is configured to serve and whether that port
+  answers (a connect capped at 400 ms, so a dead gateway cannot stall the composer), how many jobs
+  are scheduled and enabled with the newest run's outcome, and which profile and config file the
+  *unit* was installed for — so a gateway serving another profile is reported as another profile.
+  Read-only: the verbs that change it stay outside the session, and nothing here writes a file or
+  opens a store. `/platforms` prints the same report plus the truth about messaging platforms —
+  there are none yet, and it shows the columns one will have rather than pretending. (#229)
 
 ## [0.7.0] — 2026-11-30
 

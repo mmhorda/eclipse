@@ -1461,6 +1461,128 @@ fn profile_in_the_repl_names_the_file_the_home_and_the_store() {
     assert!(text.contains("`--profile work`"), "{text}");
 }
 
+/// `#229`: `/gateway` in a running session says what the long-lived process is doing — its state,
+/// when it started, the port it serves and whether that port answers, the jobs behind it and the
+/// newest run's outcome — and names the profile the *unit* was installed for, which is not
+/// necessarily the one this session loaded. `/platforms` is the same report plus the truth about
+/// platforms: there are none.
+///
+/// The unit is a scratch one and `systemctl` is a stand-in on `PATH`: the live unit on a real box
+/// must never be the thing a test reads.
+#[cfg(unix)]
+#[test]
+fn gateway_in_the_repl_reports_the_unit_the_port_and_the_jobs() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let cfg = home.path().join("c.toml");
+    let root = home.path().join(".eclipse");
+    let unit = home
+        .path()
+        .join(".config/systemd/user/eclipse-gateway.service");
+    std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(root.join("cron")).unwrap();
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    // A port nothing listens on: the answer has to be "down" without waiting for a timeout.
+    let free = {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        port
+    };
+    std::fs::write(
+        &cfg,
+        format!("[provider]\nmax_retries = 0\n\n[web]\nport = {free}\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        &unit,
+        format!(
+            "[Service]\nEnvironment=\"ECLIPSE_PROFILE=work\"\nEnvironment=\"ECLIPSE_CONFIG={}\"\n",
+            cfg.display()
+        ),
+    )
+    .unwrap();
+    let jobs =
+        "[[job]]\nname = \"brief\"\nschedule = \"daily 07:30\"\nprompt = \"say good morning\"\n";
+    std::fs::write(root.join("cron/jobs.toml"), jobs).unwrap();
+    std::fs::write(
+        root.join("state/cron.json"),
+        r#"{"jobs": {"brief": {"runs": 4, "last_started_ms": 1764400000000, "last_finished_ms": 1764400060000, "last_outcome": "ok"}}}"#,
+    )
+    .unwrap();
+
+    // A stand-in systemctl: the unit is up, its start time is not on offer, and the pid is one
+    // nobody has to own. `0` for the monotonic stamp is systemd's own word for "never", which is
+    // how this test asserts "unknown age" rather than a number it cannot know.
+    let bin = home.path().join("fakebin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let fake = bin.join("systemctl");
+    std::fs::write(
+        &fake,
+        "#!/bin/sh\necho ActiveState=active\necho ActiveEnterTimestampMonotonic=0\necho ExecMainPID=4242\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let (base, _server) = serve_turns(Some(Duration::from_millis(10)), "unused");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .args(["--config", cfg.to_str().unwrap(), "--plain"])
+        .current_dir(home.path())
+        .env_clear()
+        .env("HOME", home.path())
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .env("NO_COLOR", "1")
+        .env("ECLIPSE_BASE_URL", &base)
+        .env("ECLIPSE_MODEL", "m")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        use std::io::Write;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"/gateway\n/platforms\n/quit\n")
+            .unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let text = stdout(&out);
+
+    assert!(text.contains("gateway: up"), "{text}");
+    assert!(
+        text.contains("  up for    unknown"),
+        "systemd offered no start time, so none is claimed: {text}"
+    );
+    assert!(text.contains("  pid       4242"), "{text}");
+    assert!(
+        text.contains(&format!("  port      127.0.0.1:{free} — down")),
+        "the port comes from the config the unit names: {text}"
+    );
+    assert!(
+        text.contains("1 scheduled, 1 enabled") && text.contains("newest run brief: ok"),
+        "{text}"
+    );
+    assert!(
+        text.contains("profile work") && text.contains("not this session's (this one is default"),
+        "the unit's own profile, not this session's: {text}"
+    );
+    assert!(
+        text.contains("platforms: none configured"),
+        "`/platforms` says there are none: {text}"
+    );
+    // Read-only: the jobs file the report read is byte-identical afterwards.
+    assert_eq!(
+        std::fs::read_to_string(root.join("cron/jobs.toml")).unwrap(),
+        jobs,
+        "the verb wrote the jobs file it was reporting on"
+    );
+}
+
 /// Serve a tool call and then a reply, handing back the request bodies the CLI sent. The
 /// second body is what the runtime sent after running (or refusing) the tool, which is how a
 /// test can see the tool's result without knowing the session format.
