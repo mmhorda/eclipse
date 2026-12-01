@@ -178,6 +178,14 @@ impl Approver for WebApprover {
         let Ok(id) = eclipse_core::token::random_hex(16) else {
             return Decision::Defer;
         };
+        // `#285`: `/yolo` is on, so this call runs and nobody is asked. Counted, because "approvals
+        // are off" is a claim about a run that has already done things — the page shows the number.
+        if self.state.yolo.on() {
+            self.state
+                .unasked
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Decision::Allow;
+        }
         let (decide, answer) = oneshot::channel();
         // Registered before the event goes out so the answer can never beat it.
         self.state.approvals.lock().insert(
@@ -322,6 +330,16 @@ pub struct AppState {
     /// connection) can stop one. Removed when the run ends.
     cancels: Mutex<HashMap<String, Cancel>>,
     approval_timeout: Duration,
+    /// `#285`: `/yolo` for this dashboard process. One server, many tabs — so the switch is the
+    /// server's, read per run when the approver decides, and every tab sees the same state after a
+    /// reload. That is the opposite of the terminal's rule, and the reason is in the sentence the
+    /// module already wrote down: a mode nobody can see must not be reachable. Here the page *can*
+    /// show it (the stats row), so it can survive a reload — a mode that vanished on F5 would be
+    /// exactly the invisible one.
+    pub yolo: eclipse_core::yolo::Yolo,
+    /// Tool calls this dashboard has run without a card, since the process started. The honest
+    /// minimum the issue asked for: an approval-off state has to say how much has already gone by.
+    pub unasked: std::sync::atomic::AtomicUsize,
     auth_token: String,
     /// What a *human* sign-in is checked against: a username and a password hash from `.env`, or
     /// — on an install that predates the password form — the shared token. The token above stays
@@ -368,6 +386,10 @@ impl AppState {
             approvals: Approvals::default(),
             cancels: Mutex::default(),
             approval_timeout: APPROVAL_TIMEOUT,
+            // The dashboard decides its policy per call through `WebApprover`, so it starts at
+            // "ask": nothing in the config can have turned approvals off behind this switch.
+            yolo: eclipse_core::yolo::Yolo::new(false),
+            unasked: std::sync::atomic::AtomicUsize::new(0),
             auth_token,
             // Token mode unless the caller says otherwise, so an install with no password set
             // behaves exactly as it did before there was a form with two fields.
@@ -1142,6 +1164,13 @@ async fn index(State(st): State<Shared>, headers: HeaderMap) -> Html<String> {
             .replace(
                 "{{EFFORT_CLASS}}",
                 if effort_session { "session" } else { "" },
+            )
+            // `#285`: the switch is the server's, so a reload shows the truth rather than
+            // forgetting a mode that is still in force. `hidden` is the off state.
+            .replace("{{YOLO_ATTR}}", if st.yolo.on() { "" } else { "hidden" })
+            .replace(
+                "{{YOLO_DETAIL}}",
+                &escape_html(&eclipse_core::yolo::announce(st.yolo.on())),
             )
             .replace("{{VERSION}}", env!("CARGO_PKG_VERSION"))
             // The composer's "is this paste big" threshold is `eclipse_core::paste`'s, not a
@@ -2601,6 +2630,9 @@ fn notice_stream(answer: Answer) -> EventStream {
                 "text": answer.text,
                 "kind": if answer.refused { "refusal" } else { "command" },
                 "clear_session": answer.clear_session,
+                // `#285`: the page paints the switch from the server's state, never from what was
+                // typed — a tab that echoed the word it sent would show "on" after a refusal.
+                "yolo": answer.yolo,
             }),
         )),
         Ok(sse("done", json!({}))),
@@ -6859,6 +6891,163 @@ mod tests {
         )
         .await;
         assert_eq!(events[0].1["clear_session"], json!(true));
+    }
+
+    /// `#285`: the dashboard owns `/yolo` now, and it earns it by being visible — the answer names
+    /// the state, the page paints it from the server's flag, and with it on a tool call runs with no
+    /// card at all. What must not happen is the old thing: cards off with nothing on screen saying so.
+    #[tokio::test]
+    async fn yolo_in_the_dashboard_is_a_switch_the_page_can_show() {
+        use eclipse_core::approvals::{Decision, Pending};
+        use eclipse_core::tools::Approver;
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "[provider]\nbase_url = \"http://h:1/v1\"\nmodel = \"m\"\n",
+        )
+        .unwrap();
+        let cfg = eclipse_core::config::ProviderConfig {
+            base_url: "http://h:1/v1".into(),
+            model: "m".into(),
+            ..Default::default()
+        };
+        let (st, _agent) = agent_state(dir.path(), cfg, Default::default());
+        let st = match Arc::try_unwrap(st) {
+            Ok(st) => Arc::new(st.with_config_path(Some(dir.path().join("config.toml")), None)),
+            Err(_) => panic!("a state built here is not shared yet"),
+        };
+        let app = router(st.clone());
+
+        // Off to begin with, and the page says nothing: the chip is in the markup, hidden.
+        assert!(!st.yolo.on());
+        // Rendered through the same handler the route uses, without the host/auth plumbing the
+        // router needs: what is under test is the markup the server paints, not the door.
+        let Html(html) = index(State(st.clone()), HeaderMap::new()).await;
+        assert!(
+            html.contains("id=\"yolo\""),
+            "the chip exists: {html:.4000}"
+        );
+        assert!(
+            html.contains("id=\"yolo\" hidden"),
+            "and it is hidden while approvals are on: {html:.4000}"
+        );
+
+        // `/yolo` turns it on, in `Yolo::apply`'s words, and the answer carries the new state.
+        let events = notices(
+            app.clone()
+                .oneshot(chat_req(json!({"message": "/yolo"})))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(events[0].1["kind"], json!("command"));
+        let said = events[0].1["text"].as_str().unwrap();
+        assert!(said.contains("approvals: auto"), "{said}");
+        assert!(
+            said.contains("config.toml"),
+            "the promise is still there: {said}"
+        );
+        assert_eq!(
+            events[0].1["yolo"],
+            json!(true),
+            "the page learns the state"
+        );
+
+        // The page now renders it visible, because the server is what it asks.
+        let Html(html) = index(State(st.clone()), HeaderMap::new()).await;
+        assert!(
+            !html.contains("id=\"yolo\" hidden"),
+            "a reload shows a mode that is still in force: {html:.4000}"
+        );
+
+        // And a call that would have parked runs instead: no card, no event, counted.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let approver = WebApprover {
+            state: st.clone(),
+            run: 1,
+            events: tx,
+        };
+        let call = Pending {
+            call_id: "c1".into(),
+            tool: "shell".into(),
+            summary: "echo hi".into(),
+            args: "{}".into(),
+        };
+        let decision = approver.decide(&call).await;
+        assert!(
+            matches!(decision, Decision::Allow),
+            "with yolo on the call runs: {decision:?}"
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "and nothing was sent to the browser to click"
+        );
+        assert_eq!(
+            st.unasked.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "the count is the honest part"
+        );
+        assert!(st.approvals.lock().is_empty(), "nothing left waiting");
+
+        // `/yolo off` puts the cards back and the chip away, and the count is reported.
+        let events = notices(
+            app.clone()
+                .oneshot(chat_req(json!({"message": "/yolo off"})))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let said = events[0].1["text"].as_str().unwrap();
+        assert!(said.contains("approvals: ask"), "{said}");
+        assert!(
+            said.contains("1 tool call"),
+            "the count rides along: {said}"
+        );
+        assert_eq!(events[0].1["yolo"], json!(false));
+
+        // Off means the card comes back: the approver parks and sends the request.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let approver = WebApprover {
+            state: st.clone(),
+            run: 2,
+            events: tx,
+        };
+        let call = Pending {
+            call_id: "c2".into(),
+            tool: "shell".into(),
+            summary: "echo hi".into(),
+            args: "{}".into(),
+        };
+        let asked = tokio::spawn(async move { approver.decide(&call).await });
+        // It emits the request and waits; answer it the way the page does.
+        let id = match rx.recv().await.expect("an approval request") {
+            Out::ApprovalRequest { id, .. } => id,
+            // Everything else means the approver did not park the call, which is the failure.
+            Out::Event(_) | Out::Done | Out::Cancelled | Out::Failed(_) => {
+                panic!("the approver did not ask before running the call")
+            }
+            Out::ApprovalResolved { .. } => {
+                panic!("the approval resolved before it was sent")
+            }
+        };
+        assert_eq!(
+            st.unasked.load(std::sync::atomic::Ordering::Relaxed),
+            1,
+            "a parked call is not an unasked one"
+        );
+        // The page's own door: POST /api/approvals/:id lands in this same map.
+        let sender = st
+            .approvals
+            .lock()
+            .remove(&id)
+            .expect("the pending call")
+            .decide;
+        let _ = sender.send(true);
+        assert!(
+            matches!(asked.await.unwrap(), Decision::Allow),
+            "an explicit yes is still an allow"
+        );
     }
 
     /// The verbs that change something go through the same function their route does — one

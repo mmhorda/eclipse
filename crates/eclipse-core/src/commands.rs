@@ -199,10 +199,12 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         args: Args::Unshown,
         help: "stop asking before every tool call, until `/yolo off` (this session only)",
-        // Not the dashboard: `Yolo` promises approvals off *visibly*, and the browser has no strip
-        // that shows it (#285). A verb that turns the cards off and says nothing is worse than one
-        // that says where it lives.
-        fronts: &[Tui, Repl],
+        // The dashboard gets it too (#285), and only because it can now show it: a `yolo` word in
+        // the stats row, in the alert colour, painted from the server's state. The switch lived on
+        // the terminal's bar and nowhere else while the browser had no strip to put it on, and a
+        // verb that turns the cards off and says nothing is worse than one that says where it
+        // lives. `WebApprover` reads it per call and counts what it ran unasked.
+        fronts: &[Tui, Repl, Web],
     },
     Command {
         name: "/status",
@@ -752,6 +754,7 @@ mod tests {
                 "/reasoning",
                 "/settings",
                 "/set",
+                "/yolo",
                 "/status",
                 "/compress",
                 "/archive",
@@ -762,7 +765,10 @@ mod tests {
             !lookup("/resume").unwrap().serves(Front::Web),
             "opening a stored session is the sidebar, not a line to type"
         );
-        assert!(!lookup("/yolo").unwrap().serves(Front::Web));
+        // `#285`: the dashboard has the switch now, because it has a word to show it with. The
+        // assertion that used to hold the absence is gone on purpose — it was there so a verb
+        // could not be added to the browser by accident before the page could say it was on.
+        assert!(lookup("/yolo").unwrap().serves(Front::Web));
     }
 
     #[test]
