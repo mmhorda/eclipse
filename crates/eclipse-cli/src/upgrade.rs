@@ -604,7 +604,7 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
 ///
 /// Never fatal: an upgrade that swapped the binaries has succeeded, and a config that is one shape
 /// behind still loads. A failure is reported in the output and the exit code stays 0.
-fn migrate_config(term: &mut Term, prefix: &std::path::Path) -> Result<()> {
+pub(crate) fn migrate_config(term: &mut Term, prefix: &std::path::Path) -> Result<()> {
     let binary = prefix.join("bin").join("eclipse");
     if !binary.is_file() {
         return Ok(());
