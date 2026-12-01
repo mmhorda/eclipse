@@ -2051,11 +2051,32 @@ actually assembled after trimming, which is the only number that reflects trimmi
 surface maps it to an SSE `stats` event; the CLI intercepts it before the printer (the status
 line owns it) and folds it into a `Status`.
 
-**`status.rs` (CLI) is pure formatting** over that data: `short_tokens`, `short_duration`,
-`bar`, `Status::line`, `Status::detail`, `Panel::render`. All take a `Style`, so they are
-tested without a terminal and render identically when colour is off. Two rules held in tests:
-the bar clamps instead of overflowing (an over-budget prompt fills it), and a sub-cell fill
-shows a one-eighth block because a real 0.2% must not look like zero.
+**The bar's arithmetic lives in `eclipse_core::contextbar`**, not in either front end (#264).
+`short_tokens`, `bar`, `bar_marked` and a `Reading { used, denominator, marker }` with
+`pieces(width)` / `text(width)` produce `ctx 12.3K/328K ██░░░░░░│░░ 4%`. `Reading::new` is the only
+place that decides what the denominator is, so the three surfaces cannot drift: `Agent::
+context_reading(used)` builds one from `context_window()` (the model's advertised window, else
+`[context] window_tokens`) and `context_budget()` (the *tripwire*, which is a mark inside the bar
+and never its end). The dashboard used to divide by the rail — the only number its `stats` event
+carried — so it drew `30.0K/279K` beside a terminal drawing `30.0K/328K`, and the rail's own share
+of the window was drawn nowhere. `Reading::pieces` exists for the two surfaces that colour: they
+take the numbers, the bar and the percentage and style them, and no surface computes a percentage
+of its own. No denominator is `ctx 12.3K tokens · no budget` in words, never a guess.
+
+**`Status::effort` is the dial's answer, copied once per turn** (#264). `Dial::in_force_report()`
+gives an `InForce { label, in_force, session, resolved }`; `Agent::reasoning_report()` fills
+`resolved` from `describe_effort`, which is the provider profile's own sentence. The plain REPL
+refreshes it at the top of each turn and paints `effort high` (amber only while `session`);
+`App::refresh_effort` does the same on every paint in the TUI, but re-asks the profile *only* when
+the level or the override bit moved — the resolution clones a provider profile and the tick is
+eleven frames a second. Nothing reads `[provider] reasoning_effort` for display: it stops being
+the answer the first time `/reasoning` runs, which is exactly the state that used to be invisible.
+
+**`status.rs` (CLI) is pure formatting** over that data: `short_duration`, `budget_line`,
+`Status::line`, `Status::detail`, `Panel::render`. All take a `Style`, so they are tested without a
+terminal and render identically when colour is off. Two rules held in tests: the bar clamps instead
+of overflowing (an over-budget prompt fills it), and a sub-cell fill shows a one-eighth block
+because a real 0.2% must not look like zero.
 
 Both the panel and the readout are gated on `Style::tty`, not on colour: piping the CLI into
 a file keeps producing exactly the answer and nothing else, even with `NO_COLOR` unset.
@@ -2923,7 +2944,7 @@ that emits events over a channel, streamed as SSE. Event names and payloads:
 | `tool_call_delta` | `{index, json}` |
 | `tool_call` | `{name, arguments}` |
 | `tool_result` | `{name, output, is_error}` |
-| `stats` | `{prompt_tokens, completion_tokens, total_tokens, cached_tokens, prompt_ms, completion_ms, latency_ms, ttft_ms, tokens_per_sec, context_tokens, budget_tokens}` — once per model call; every usage field is `null` when the server did not report it, `budget_tokens` is `Agent::context_budget()` (0 when no window is known and no rail is in force), and `ttft_ms` is the runtime's own first-delta measurement |
+| `stats` | `{prompt_tokens, completion_tokens, total_tokens, cached_tokens, prompt_ms, completion_ms, latency_ms, ttft_ms, tokens_per_sec, context_tokens, budget_tokens, window_tokens, ctx, effort, effort_detail, effort_session}` — once per model call; every usage field is `null` when the server did not report it, `budget_tokens` is `Agent::context_budget()` (0 when no window is known and no rail is in force), and `ttft_ms` is the runtime's own first-delta measurement. `window_tokens` is the *denominator* the bar ends at, and `ctx` is `Reading::text(12)` — the literal string the CLI prints, so the page does no arithmetic; `effort`/`effort_detail`/`effort_session` are the dial's `label`/`in_force`/`session` from `Agent::reasoning_report()`, and the page's row shows the label with the long form in its `title` |
 | `context_trimmed` | `{turns, messages, memory, memory_error, judgement, judgement_bullets, judgement_error}` |
 | `schema_rejected` | `{error, retrying}` |
 | `approval_request` | `{id, tool, summary, timeout_secs}` |

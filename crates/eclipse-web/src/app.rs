@@ -10,6 +10,7 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Form, Json, Router};
 use eclipse_core::cancel::Cancel;
+use eclipse_core::contextbar::Reading;
 use eclipse_core::runtime::{Agent, AgentEvent, RunOptions};
 use eclipse_core::tools::Approver;
 use futures_util::stream::{self, Stream};
@@ -1034,11 +1035,40 @@ async fn index(State(st): State<Shared>, headers: HeaderMap) -> Html<String> {
     let status = st.config_error.as_deref().unwrap_or("");
     let model = st.current_model();
     let model = model.as_deref().unwrap_or("(not configured)");
+    // `#264`: the read-out is not empty before the first turn. The window and the compaction
+    // threshold are facts about the process, so the page can show `ctx --/328K ░░░░░░░░│░` — what
+    // the terminal shows — instead of `ctx --`, and the effort in force is likewise a fact about
+    // the process rather than about a turn.
+    let (ctx, effort, effort_detail, effort_session) = match st.agent.as_deref() {
+        Some(agent) => {
+            let report = agent.reasoning_report();
+            let sentence = report.sentence();
+            (
+                agent.context_reading(None).text(12),
+                report.label,
+                sentence,
+                report.session,
+            )
+        }
+        None => (
+            "ctx --".to_string(),
+            "(unset)".to_string(),
+            "no provider is configured: there is no effort to be in force".to_string(),
+            false,
+        ),
+    };
     Html(
         INDEX_HTML
             .replace("{{PALETTE}}", &palette_css())
             .replace("{{CSRF}}", &escape_html(&csrf))
             .replace("{{MODEL}}", &escape_html(model))
+            .replace("{{CTX}}", &escape_html(&ctx))
+            .replace("{{EFFORT}}", &escape_html(&effort))
+            .replace("{{EFFORT_DETAIL}}", &escape_html(&effort_detail))
+            .replace(
+                "{{EFFORT_CLASS}}",
+                if effort_session { "session" } else { "" },
+            )
             .replace("{{VERSION}}", env!("CARGO_PKG_VERSION"))
             // The composer's "is this paste big" threshold is `eclipse_core::paste`'s, not a
             // number typed into the page: the terminal and the dashboard follow one rule (#220).
@@ -1970,6 +2000,12 @@ async fn chat(
         // a few seconds later: this is exactly the surface the naming call is for.
         title: true,
     };
+    // `#264`: the denominator and the tripwire are facts about the run, not about a turn, so they
+    // are read once, here — before the agent is moved into the task. Each `stats` event then hands
+    // the page `Reading`'s own string, the same call the terminal makes, instead of a second
+    // percentage computed in JavaScript from whatever number the event happened to carry.
+    let rail = agent.context_reading(None);
+    let report = agent.reasoning_report();
     tokio::spawn(async move {
         let _permit = permit;
         let _scope = RunScope {
@@ -2013,7 +2049,11 @@ async fn chat(
     let guard = DisconnectGuard {
         cancel: guard_cancel,
     };
-    let rest = stream::unfold((rx, guard), |(mut rx, guard)| async move {
+    // Both ride in the stream's own state rather than in the closure's captures: `unfold` hands its
+    // state back to itself, so the reading costs no clone per event and the body below keeps the
+    // indentation it had.
+    let state = (rx, guard, rail, report);
+    let rest = stream::unfold(state, |(mut rx, guard, rail, report)| async move {
         let item = rx.recv().await?;
         let ev = match item {
             Out::Event(AgentEvent::ToolCall { name, arguments }) => {
@@ -2065,6 +2105,20 @@ async fn chat(
                     "tokens_per_sec": usage.tokens_per_sec(),
                     "context_tokens": context_tokens,
                     "budget_tokens": budget_tokens,
+                    "window_tokens": rail.denominator,
+                    // The prompt the server counted, else the runtime's estimate — the CLI's
+                    // preference, in the CLI's own function.
+                    "ctx": Reading::new(
+                        usage
+                            .prompt_tokens
+                            .or((context_tokens > 0).then_some(context_tokens as u64)),
+                        rail.denominator,
+                        rail.marker,
+                        )
+                        .text(12),
+                        "effort": report.label.clone(),
+                        "effort_detail": report.sentence(),
+                        "effort_session": report.session,
                 }),
             ),
             // The dashboard reports the refusal so a run that took two turns says why it did.
@@ -2123,7 +2177,7 @@ async fn chat(
             Out::Failed(message) => sse("error", json!({"message": message})),
             Out::Done => sse("done", json!({})),
         };
-        Some((Ok::<_, Infallible>(ev), (rx, guard)))
+        Some((Ok::<_, Infallible>(ev), (rx, guard, rail, report)))
     });
     Ok(Sse::new(first.chain(rest)).keep_alive(KeepAlive::default()))
 }
@@ -3933,16 +3987,33 @@ mod tests {
         assert!(row.contains("role=\"menu\""), "a menu, not a panel");
 
         // The submenu exists, its effort rows are disabled rather than pretending, and the note
-        // says why — the half that cannot work yet must not look like it does.
+        // says why — the half that cannot work yet must not look like it does. `#264` changed what
+        // the head row says: the level in force is a fact the server sent, so it is named instead
+        // of apologised for, and the note says where a change comes from.
         assert!(html.contains("showReasoning"), "the reasoning submenu");
         assert!(html.contains("EFFORTS"), "the levels are listed");
         assert!(
-            html.contains("the effort is fixed when eclipse-web starts"),
-            "the reason"
+            !html.contains("the effort is fixed when eclipse-web starts"),
+            "the page is no longer ignorant of the level"
         );
         assert!(
-            html.contains("modelRow('effort', 'head', null, modelSub)"),
-            "a head row that cannot be picked"
+            html.contains("this is the level in force"),
+            "the note names the level and where it changes"
+        );
+        assert!(
+            html.contains("modelRow('effort · '"),
+            "a head row that names the level and cannot be picked"
+        );
+        // The level is in the page before the first turn, from the agent — `(unset)` when the file
+        // says nothing, which is a fact and not an absence.
+        assert!(
+            html.contains("id=\"effort\""),
+            "the row carries the effort the next turn will ask for"
+        );
+        assert!(html.contains(">effort (unset)</span>"), "{html:.0}");
+        assert!(
+            !html.contains("{{EFFORT}}") && !html.contains("{{CTX}}"),
+            "every placeholder is filled on the way out"
         );
         // Keyboard: one level at a time, and focus goes back where it came from.
         assert!(html.contains("focusRow"), "arrows walk the rows");
@@ -4475,10 +4546,81 @@ mod tests {
             json!(0),
             "no budget set is 0, and the footer draws that as `ctx <used>` with no denominator"
         );
+        // `#264`: what the page prints is `eclipse_core::contextbar`'s answer, not arithmetic done
+        // again in JavaScript. With no window stated, the window is not invented — the reading says
+        // so in words, exactly as the terminal says it.
+        assert_eq!(
+            stats["ctx"],
+            json!("ctx 30.0K tokens · no budget"),
+            "the page's context field is the shared reading: {}",
+            stats["ctx"]
+        );
+        assert_eq!(stats["window_tokens"], json!(0), "nobody stated a window");
+        assert_eq!(
+            stats["effort"],
+            json!("(unset)"),
+            "the dial has no level, and `(unset)` is what the terminal prints"
+        );
+        assert_eq!(stats["effort_session"], json!(false), "nothing overrode it");
         assert!(
-            INDEX_HTML.contains("case 'stats': stats.textContent = statsLine(data)"),
+            !stats["effort_detail"].as_str().unwrap_or("").is_empty(),
+            "the long sentence travels for the row's title: {}",
+            stats["effort_detail"]
+        );
+        assert!(
+            INDEX_HTML.contains("case 'stats':\n        stats.textContent = statsLine(data);")
+                && INDEX_HTML.contains("if (data.effort) setEffort("),
             "the page has to put the event in the bar, or the numbers go nowhere"
         );
+    }
+
+    /// `#264`, the half that was wrong on the dashboard: the bar's end is the model's **window**,
+    /// and the compaction threshold is a mark inside it. The old footer divided by the rail — the
+    /// only number the event carried — so `ctx 12.3K/279K` claimed a percentage of a number the
+    /// model had never been told, and the rail's own share of the window was drawn nowhere.
+    #[tokio::test]
+    async fn the_context_bar_ends_at_the_window_and_marks_the_threshold_inside_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let agent = Agent::new(
+            Arc::new(Measured),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            "sys".into(),
+            3,
+        )
+        // 328K window, compaction at 85% of it.
+        .with_context_policy(0.85, 20, 328_000, 120_000);
+        let st = Arc::new(authed(Some(Arc::new(agent)), store, "m", None));
+        let body = text(
+            router(st)
+                .oneshot(chat_req(json!({"message": "hi"})))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let stats = stats_payload(&body);
+        assert_eq!(
+            stats["window_tokens"],
+            json!(328_000),
+            "the window is the end"
+        );
+        let ctx = stats["ctx"].as_str().unwrap_or_default();
+        assert!(
+            ctx.starts_with("ctx 30.0K/328K "),
+            "the prompt out of the window, not out of the rail: {ctx}"
+        );
+        assert!(
+            ctx.contains('│'),
+            "the compaction threshold is a mark inside the bar, not its end: {ctx}"
+        );
+        assert!(
+            ctx.ends_with(" 9%"),
+            "the same percentage the CLI prints: {ctx}"
+        );
+        // The bar's own share of the window is the reading's, so a rail above the window cannot
+        // produce a marker: 85% of the *rail* is not a place in the window.
+        assert!(!ctx.contains("compacts at"));
     }
 
     /// The one `stats` event in a chat stream, parsed.
@@ -4519,7 +4661,9 @@ mod tests {
         for needle in [
             "id=\"stats\"",
             "const UNKNOWN = '--'",
-            "'ctx ' + UNKNOWN",
+            // `#264`: the context field is the server's own string, so a client that reported
+            // nothing still draws the window it was told about rather than a blanket `ctx --`.
+            "const ctx = d.ctx || CTX0;",
             "'first ' + duration(d.ttft_ms)",
         ] {
             assert!(INDEX_HTML.contains(needle), "the page draws {needle}");

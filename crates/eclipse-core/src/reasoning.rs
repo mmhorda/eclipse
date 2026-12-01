@@ -518,6 +518,70 @@ impl Dial {
             .unwrap_or_else(|e| e.into_inner())
             .is_some()
     }
+
+    /// The level in force, with the one clause that makes an override visible: `high`,
+    /// `high (this session; config.toml says low)`, or `(unset)`.
+    ///
+    /// This is the read-out's wording and `/reasoning`'s, from one function, so the line under the
+    /// composer cannot claim a level the report does not. `(unset)` is a fact, not a shrug: a
+    /// process that was told nothing sends nothing, and guessing `medium` there would be the same
+    /// second opinion this dial exists to prevent.
+    pub fn in_force(&self) -> String {
+        let level = self.effort().unwrap_or_else(|| "(unset)".to_string());
+        if !self.overridden() {
+            return level;
+        }
+        match self.configured() {
+            Some(configured) => format!("{level} (this session; config.toml says {configured})"),
+            None => format!("{level} (this session; config.toml sets nothing)"),
+        }
+    }
+}
+
+/// The effort in force, in the forms each surface needs (`#264`).
+///
+/// One struct rather than four parallel strings, because the line under the composer, the
+/// full-screen read-out, `/status` and the dashboard all answer the same question and had all been
+/// answering it differently — three of them by silence.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct InForce {
+    /// `high`, or `(unset)` — the read-out's form, short enough for a line that is already full.
+    pub label: String,
+    /// `high (this session; config.toml says low)` — `/reasoning`'s and `/status`'s form.
+    pub in_force: String,
+    /// Whether `/reasoning` moved it for this process.
+    pub session: bool,
+    /// What that level becomes on the route in force, in the provider's own words. Empty when
+    /// nobody could resolve it — a read-out that filled this in from a table would be the second
+    /// guess `/reasoning` exists to prevent.
+    pub resolved: String,
+}
+
+impl InForce {
+    /// The whole thing in one sentence: the level and its origin, then the field it is sent as.
+    ///
+    /// One formatter, because `/status`, the dashboard's `title` and the full-screen interface's
+    /// tooltip all describe one dial — and three copies of that sentence is how a read-out starts
+    /// disagreeing with a command about the same session (`#264`).
+    pub fn sentence(&self) -> String {
+        if self.resolved.is_empty() {
+            self.in_force.clone()
+        } else {
+            format!("{} · on this backend: {}", self.in_force, self.resolved)
+        }
+    }
+}
+
+impl Dial {
+    /// The dial's own half of [`InForce`]: what it will ask for, and whether the session is why.
+    pub fn in_force_report(&self) -> InForce {
+        InForce {
+            label: self.effort().unwrap_or_else(|| "(unset)".to_string()),
+            in_force: self.in_force(),
+            session: self.overridden(),
+            resolved: String::new(),
+        }
+    }
 }
 
 /// A dial every route of one session shares.
@@ -577,6 +641,33 @@ mod tests {
         assert!(dial.overridden(), "the override is still a decision");
         dial.clear_session();
         assert_eq!(dial.effort().as_deref(), Some("low"));
+    }
+
+    /// The read-out's wording, from the dial itself: what is in force, whether that is a session
+    /// override, and never a guessed level where nothing was asked.
+    #[test]
+    fn in_force_names_the_level_and_says_when_the_session_moved_it() {
+        let dial = Dial::new(Some("low".into()));
+        assert_eq!(dial.in_force(), "low");
+        dial.set_session(Some("high".into()));
+        assert_eq!(dial.in_force(), "high (this session; config.toml says low)");
+        dial.set_session(None);
+        assert_eq!(
+            dial.in_force(),
+            "(unset) (this session; config.toml says low)",
+            "asking for nothing is a decision, and (unset) is what it will send"
+        );
+        dial.clear_session();
+        assert_eq!(dial.in_force(), "low");
+
+        // Nothing configured, nothing asked: `(unset)` and no invented `medium`.
+        let bare = Dial::new(None);
+        assert_eq!(bare.in_force(), "(unset)");
+        bare.set_session(Some("high".into()));
+        assert_eq!(
+            bare.in_force(),
+            "high (this session; config.toml sets nothing)"
+        );
     }
 
     #[test]
