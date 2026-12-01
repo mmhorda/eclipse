@@ -2855,6 +2855,19 @@ is gone rather than merely overridden). The page's surfaces are ours to choose, 
 not: `the_page_is_readable_at_aa` holds text to 4.5:1 and the accent, marks and hairlines to 3:1 —
 measured numbers, so a colour that fails changes the surface instead of the brand.
 
+**Both pages come from `palette_css()`, and a token nobody emits is silent.** `login.html` is a
+second `include_str!`, and it kept a hand-copied `:root` — `--accent:#5aa2ff`, one character from the
+blue the dashboard's scan bans — so the one screen a person sees *before* they trust the dashboard
+was drawn in another product's colours. It takes `{{PALETTE}}` now, plus the served mark and the
+version, so the two headers are one drawing. The failure mode that made this a class rather than a
+typo: a `var(--x)` whose `--x` is not in the block is **invalid at computed-value time**, and the
+property then *inherits* — `--faint` was asked for four times in `index.html` and emitted never, so
+the version rendered at the accent's full strength and disabled model rows looked enabled. Nothing
+warns: not the browser, not a test that only checks "the accent arrived". So
+`every_token_a_page_asks_for_is_one_the_palette_emits` reads the declarations back out of the
+emitted block and requires each `var(--x)` in **either** page to be one of them, `var(--x, fallback)`
+included. Adding a colour means adding it to the table, not to a page.
+
 **The sidebar's two display rules, both on the page.** The `⋮` menu exists in the DOM whether it is
 open or not, because a control built on hover cannot be reached by Tab; its items keep the same
 `data-act` values the four buttons used, so the click handler and the routes are untouched. The

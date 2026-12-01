@@ -6,16 +6,23 @@
 <link rel="icon" href="/favicon.ico" sizes="any">
 <title>eclipse · sign in</title>
 <style>
-  :root { color-scheme: dark; --bg:#0f1115; --panel:#171a21; --line:#2a2f3a; --fg:#e6e8ee; --dim:#8b93a5; --accent:#5aa2ff; --err:#ff6b6b; }
+  {{PALETTE}}
   * { box-sizing:border-box; }
-  body { margin:0; min-height:100vh; display:grid; place-items:center; background:var(--bg); color:var(--fg); font:14px/1.5 system-ui, sans-serif; }
+  body { margin:0; min-height:100vh; display:grid; place-items:center; background:var(--bg); color:var(--fg); font:15px/1.5 system-ui, sans-serif; }
   main { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:24px; width:min(380px, 92vw); }
-  h1 { margin:0 0 4px; font-size:18px; }
+  /* The dashboard's header, repeated rather than restyled: the mark, the word in the accent, the
+     version faint (#265). A sign-in page that spells its own blue is a second brand. */
+  h1 { display:flex; align-items:center; gap:8px; margin:0 0 8px; font-size:17px;
+    letter-spacing:.02em; color:var(--accent); }
+  h1 #mark { display:block; width:22px; height:22px; flex:none; }
+  h1 .version { color:var(--faint); font:11px ui-monospace, monospace; letter-spacing:0; }
   p { margin:0 0 16px; color:var(--dim); font-size:13px; }
+  code { font:12px ui-monospace, monospace; color:var(--fg); }
   label { display:block; font-size:12px; color:var(--dim); margin-bottom:4px; }
   input { width:100%; padding:8px 10px; border-radius:6px; border:1px solid var(--line); background:var(--bg); color:var(--fg); font:inherit; }
-  button { margin-top:14px; width:100%; padding:8px; border:0; border-radius:6px; background:var(--accent); color:#04101f; font-weight:600; cursor:pointer; }
-  .error { color:var(--err); margin:0 0 12px; font-size:13px; }
+  input:focus-visible { outline:none; border-color:var(--accent); }
+  button { margin-top:14px; width:100%; padding:8px; border:0; border-radius:6px; background:var(--accent); color:var(--ink); font:inherit; font-weight:600; cursor:pointer; }
+  .error { color:var(--bad); margin:0 0 12px; font-size:13px; }
   .error:empty { display:none; }
   .hint { color:var(--dim); font-size:12px; margin:12px 0 0; }
   .hint:empty { display:none; }
@@ -23,7 +30,8 @@
 </head>
 <body>
 <main>
-  <h1>eclipse</h1>
+  <h1><img id="mark" src="/logo.svg" alt="" aria-hidden="true" width="22" height="22">eclipse
+    <small class="version">v{{VERSION}}</small></h1>
   <p>Enter the dashboard token from <code>auth_token</code> in your config file.</p>
   <div class="error" role="alert">{{ERROR}}</div>
   <p class="hint">{{HINT}}</p>

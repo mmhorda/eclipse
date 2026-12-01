@@ -573,9 +573,16 @@ fn session_cookie(value: &str, max_age_secs: u64) -> HeaderValue {
 /// The sign-in page. `hint` is empty unless the request itself says something worth knowing —
 /// that it arrived inside a frame, or without an origin — because those are the two situations
 /// where a correct token still leaves the person at this form.
+///
+/// The page is handed the same `palette_css()` the dashboard gets (#265). It used to carry a
+/// hand-typed `:root` with `--accent:#5aa2ff` — the blue the dashboard's own scan test bans, one
+/// character from the `#5aa9ff` it was meant to have replaced — so the first screen anyone saw was a
+/// different brand from the one behind it.
 fn login_html(error: &str, hint: &str) -> Html<String> {
     Html(
         LOGIN_HTML
+            .replace("{{PALETTE}}", &palette_css())
+            .replace("{{VERSION}}", env!("CARGO_PKG_VERSION"))
             .replace("{{ERROR}}", &escape_html(error))
             .replace("{{HINT}}", &escape_html(hint)),
     )
@@ -978,7 +985,7 @@ fn palette_css() -> String {
     format!(
         ":root {{ color-scheme: dark; \
          --bg:{}; --panel:{}; --line:{}; --hover:{}; \
-         --fg:{}; --dim:{}; --rule:{}; \
+         --fg:{}; --dim:{}; --faint:{}; --rule:{}; \
          --accent:{}; --user:{}; --ok:{}; --warn:{}; --bad:{}; --ink:{}; }}",
         rgb(p::BG),
         rgb(p::PANEL),
@@ -986,6 +993,10 @@ fn palette_css() -> String {
         rgb(p::HOVER),
         rgb(p::FG),
         rgb(p::MUTED),
+        // `--faint` had been asked for four times by `index.html` and emitted never (#269). The
+        // declaration it appeared in was invalid at computed-value time, so the property inherited
+        // and every element meant to be recessive rendered at full strength.
+        rgb(p::FAINT),
         rgb(p::RULE),
         rgb(p::ACCENT),
         rgb(p::USER),
@@ -3637,6 +3648,127 @@ mod tests {
                 .match_indices(":#")
                 .map(|(i, _)| &styles[i..(i + 8).min(styles.len())])
                 .collect::<Vec<_>>()
+        );
+    }
+
+    /// `#269` / `#265`: every `var(--x)` either page asks for is a `--x` the generated `:root`
+    /// emits.
+    ///
+    /// A property that nobody emitted is not a visible error. The declaration is invalid at
+    /// computed-value time, so the property **inherits** — the version label renders at the
+    /// accent's full strength and a disabled row looks enabled. `--faint` was asked for four times
+    /// in `index.html` and emitted zero times for exactly that reason, and a test that only checks
+    /// "the accent arrived" cannot see it. Both pages are scanned: the page nobody reads is the one
+    /// that drifts, and it did.
+    #[test]
+    fn every_token_a_page_asks_for_is_one_the_palette_emits() {
+        let css = palette_css();
+        // What the block actually declares: `--name:` pairs, read back out of the CSS it emitted
+        // rather than out of the table, so a formatter mistake in `palette_css` is caught too.
+        let emitted: Vec<&str> = css
+            .match_indices("--")
+            .filter_map(|(i, _)| {
+                let rest = &css[i + 2..];
+                let end = rest.find(':')?;
+                let name = &rest[..end];
+                if name.chars().next()?.is_ascii_alphanumeric() {
+                    Some(name)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert!(
+            emitted.len() >= 14,
+            "the palette block reads back as {emitted:?}"
+        );
+
+        for (name, page) in [("index.html", INDEX_HTML), ("login.html", LOGIN_HTML)] {
+            let mut asked = std::collections::BTreeSet::new();
+            for (i, _) in page.match_indices("var(--") {
+                // `var(--fg)`, `var(--fg, red)` and `var(--fg,var(--bg))` all ask for `--fg`: stop
+                // at the first character a custom-property name cannot contain.
+                let rest = &page[i + "var(--".len()..];
+                let end = rest
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
+                    .unwrap_or(rest.len());
+                asked.insert(&rest[..end]);
+            }
+            assert!(
+                asked.len() >= 6,
+                "{name} asks for {asked:?} — the scan found almost nothing to check"
+            );
+            for token in asked {
+                assert!(
+                    emitted.contains(&token),
+                    "{name} uses var(--{token}) and the palette emits no --{token}: \
+                     the declaration would be dropped and the property would inherit"
+                );
+            }
+        }
+    }
+
+    /// `#265`: the sign-in page is this brand, not a second one.
+    ///
+    /// It carried a hand-copied `:root` — `--accent:#5aa2ff`, the old blue, one character from the
+    /// `#5aa9ff` the dashboard's own scan test bans — so the only screen a person sees *before*
+    /// they trust the dashboard was drawn in another product's colours.
+    #[test]
+    fn the_sign_in_page_is_the_same_brand() {
+        use eclipse_core::palette as p;
+        let page = login_html("", "").0;
+
+        assert!(
+            page.contains(&format!(
+                "--accent:rgb({}, {}, {})",
+                p::ACCENT.0,
+                p::ACCENT.1,
+                p::ACCENT.2
+            )),
+            "the accent arrives from the table, on this page too"
+        );
+        // The two colours this page is allowed to add to the block: the error and the ink on the
+        // button's accent fill. Both are the table's.
+        assert!(page.contains(&format!(
+            "--bad:rgb({}, {}, {})",
+            p::BAD.0,
+            p::BAD.1,
+            p::BAD.2
+        )));
+        assert!(page.contains(&format!(
+            "--ink:rgb({}, {}, {})",
+            p::INK.0,
+            p::INK.1,
+            p::INK.2
+        )));
+
+        // The header the dashboard draws: the served mark, the word, the version.
+        assert!(page.contains("src=\"/logo.svg\""), "the mark is on it");
+        assert!(page.contains("class=\"version\""), "and the version");
+        assert!(
+            page.contains(&format!("v{}", env!("CARGO_PKG_VERSION"))),
+            "the version is this build's"
+        );
+
+        // Nothing it spells itself. The colours are the block above it or they are nothing.
+        let styles = page.split("</style>").next().unwrap_or_default();
+        assert!(
+            !styles.contains(":#") && !styles.contains(": #"),
+            "no colour literal in the sign-in sheet: {:?}",
+            styles
+                .match_indices(":#")
+                .map(|(i, _)| &styles[i..(i + 8).min(styles.len())])
+                .collect::<Vec<_>>()
+        );
+        for gone in ["#5aa2ff", "#5aa9ff"] {
+            assert!(
+                !page.to_lowercase().contains(gone),
+                "{gone} is the blue this page used to be, and is not this brand"
+            );
+        }
+        assert!(
+            !page.contains("{{"),
+            "a placeholder was left unfilled, and would render literally"
         );
     }
 
