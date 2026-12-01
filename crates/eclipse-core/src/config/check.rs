@@ -150,7 +150,7 @@ fn json_tables_with(
                 } else {
                     format!("{path}.{k}")
                 };
-                if key_wanted.map_or(true, |wanted| wanted == k) {
+                if key_wanted.is_none_or(|wanted| wanted == k) {
                     out.push((k.clone(), path.to_string()));
                 }
                 json_tables_with(v, key_wanted, &below, out);

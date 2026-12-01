@@ -248,7 +248,7 @@ fn hex(bytes: &[u8]) -> String {
 
 fn unhex(text: &str) -> std::result::Result<Vec<u8>, String> {
     let chars: Vec<char> = text.chars().collect();
-    if chars.len() % 2 != 0 {
+    if !chars.len().is_multiple_of(2) {
         return Err(format!(
             "{} hex digits is not a whole number of bytes",
             chars.len()

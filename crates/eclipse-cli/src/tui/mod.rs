@@ -318,7 +318,7 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 // The badge is read once a second rather than every tick: it changes about as
                 // often as a release is cut, and an idle screen should stay idle. Reading it is
                 // how an answer that lands mid-run reaches the row without anything waiting.
-                if app.ticks % 10 == 0 && app.reread_update() {
+                if app.ticks.is_multiple_of(10) && app.reread_update() {
                     redraw = true;
                 }
                 // Only worth a repaint when something is actually moving.

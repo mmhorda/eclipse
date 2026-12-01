@@ -215,8 +215,9 @@ unknown-linux-gnu.tar.gz` plus `SHA256SUMS` on a tag, and every tag from `v0.1.0
 through `v0.8.0` carries both. What follows is the *crate packaging* that has been checked to work locally, and the
 reason the binary crates cannot be verified until `eclipse-core` is in a registry:
 
-- The manifests carry no `repository`/`homepage`/`documentation` URL (an invented one
-  was removed; cargo warns about the missing metadata until a real URL is added).
+- The manifests carry `repository = "https://github.com/mmhorda/eclipse"` (workspace-wide) and a
+  per-crate `readme`; there is no `homepage`/`documentation` URL, and cargo no longer warns about
+  the missing metadata.
 - The internal dependencies are path-only (`eclipse-cli`, `eclipse-web` and
   `eclipse-gateway` on `eclipse-core`; the gateway on `eclipse-web` as well). A packaged
   manifest needs a `version` beside each path, so publishing means adding one requirement per
@@ -244,11 +245,27 @@ cargo package --list -p eclipse-core            # also eclipse-cli, eclipse-web
 cargo package --workspace --allow-dirty        # drop --allow-dirty on a clean tree
 ```
 
-Known gaps before a real release: the licence text (`LICENSE`) lives at the repository root
-and is not inside the crate tarballs, the crates have no
-per-crate README, and the MSRV (`rust-version = 1.75`) is declared but not checked in CI.
-`cargo publish` would need a registry, credentials and a decision on crate names, and it
-has **not** been run; publishing stays open (see [TODO](#todo)).
+The three gaps that kept a published crate from being a good one are closed (#241):
+
+- **The licence text is in the tarball.** `LICENSE` lives once, at the root; each crate carries a
+  symlink to it, so `cargo package --list -p <crate>` shows `LICENSE` and the packed file is
+  byte-identical to the root one. No `license-file` claim sits beside the SPDX id — that would be
+  two answers to one question, and cargo says so.
+- **Each crate has its own `README.md`** — what it is, how to run it, and what it is not — and every
+  manifest points at it, so a crates.io page renders something true instead of nothing.
+- **The MSRV is checked.** `rust-version` says `1.89`, which is the floor the dependencies
+  themselves declare (`rusqlite` needs it), and `ci.yml` has an `msrv` job that builds and tests the
+  workspace on exactly that toolchain. The previous `1.75` was a number nobody could have built
+  with.
+
+**The crate names are free as of 2026-12-01**: `eclipse-core`, `eclipse-cli`, `eclipse-web` and
+`eclipse-gateway` all answer 404 on the crates.io API. The set to publish is all four — the binary
+crates are useful only as `cargo install eclipse-cli` / `cargo install eclipse-gateway`, and each
+one's internal dependency gains a `version` beside its `path` on the day.
+
+`cargo publish` itself has **not** been run: it needs a credential and a clean tree on the release
+tag, and it should be the step after the tag it publishes is the one that is public (see
+[TODO](#todo)).
 
 ## Working on it
 
@@ -367,10 +384,13 @@ Honest list of what is **not** implemented:
 - [ ] Any plugin runtime other than a command: no WASM, no embedded scripting, no plugin
       signing or registry. MCP servers are the one exception, and only over stdio — the HTTP/SSE
       transport, MCP resources, prompts, sampling and roots are all absent.
-- [ ] Published crates: `cargo publish` has not been run and needs a registry, credentials and a
-      decision on crate names, so nothing is on crates.io. Release **binaries** are a different
-      story and are done: `.github/workflows/release.yml` builds a tarball and `SHA256SUMS` on a
-      tag, and the tags from `v0.1.0` through `v0.8.0` are public with both attached.
+- [ ] Published crates: the three packaging gaps are closed (#241) — the licence text is in every
+      tarball, each crate has its own README, and CI builds on the declared MSRV of 1.89 — and all
+      four names were free on crates.io on 2026-12-01. `cargo publish` itself has still not been
+      run: it needs a credential and a clean tree on the release tag. Release **binaries** are a
+      different story and are done: `.github/workflows/release.yml` builds a tarball and
+      `SHA256SUMS` on a tag, and the tags from `v0.1.0` through `v0.8.0` are public with both
+      attached.
 - [ ] Real sandboxing for `shell`: `[tools] shell_isolate` ships with its own namespaces —
       `process` (default) isolates the process view, `fs` adds a read-only root, a hidden-path list
       and an optional network switch, both under bubblewrap. Still not a complete sandbox: no

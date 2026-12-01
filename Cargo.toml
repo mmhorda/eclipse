@@ -11,7 +11,15 @@ members = [
 version = "0.8.0"
 edition = "2021"
 license = "Apache-2.0"
-rust-version = "1.75"
+# Each package declares its own `readme` (cargo resolves that path relative to the package
+# directory, so a workspace-wide one would point outside it), and carries a `LICENSE` symlink to
+# the single text at the root. Cargo packs every tracked file in the package directory, so the
+# licence text lands in the tarball without a second `license-file` claim that would contradict the
+# SPDX id above (#241).
+repository = "https://github.com/mmhorda/eclipse"
+# What CI proves, not what someone once hoped: the dependencies themselves declare 1.89
+# (rusqlite), so a lower number here was a claim nothing checked (#241).
+rust-version = "1.89"
 
 [workspace.dependencies]
 anyhow = "1"
