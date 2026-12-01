@@ -7,6 +7,7 @@ pub mod compact;
 pub mod config;
 pub mod context;
 pub mod context_files;
+pub mod contextbar;
 pub mod cron;
 pub mod doctor;
 pub mod dotenv;

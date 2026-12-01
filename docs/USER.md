@@ -1346,7 +1346,16 @@ eclipse run --max-iterations 3 "what changed today?"  # this run gets 3 turns, n
   279K and hide the last 49K), the marker is visible from an empty bar so it can be predicted
   before it trips, and once the prompt reaches it the fill turns to `▓` and the readout warms up.
   `compact_at = 0` draws no marker and `/status` says `compaction off`; nobody stating a window
-  says `no budget` rather than guessing one.
+  says `no budget` rather than guessing one. It is one function
+  (`eclipse_core::contextbar`), and the dashboard prints its answer too, so a percentage means the
+  same thing on both screens.
+- **The effort is on the line, every turn.** The status line carries `effort high` — dim while it is
+  the file's level, amber while `/reasoning` has overridden it for this process — and the
+  full-screen interface paints the same word in its readout. It is read from the running dial once
+  per turn, so `[provider] reasoning_effort` is only ever the *first* answer: after `/reasoning
+  high` the line says `high` and the file still says `low`. `/status` gives the long form, with the
+  level, its origin and the field it will be sent as:
+  `reasoning  high (this session; config.toml says low) · on this backend: reasoning_effort`.
 - **Cassettes.** `eclipse run --cassette <name>` records the run's provider traffic to
   `<state>/cassettes/<name>.json` and saves on a completed run (a half-recorded cassette
   would read as a real one, so a failed run records nothing). `eclipse run --replay-cassette
@@ -3516,14 +3525,25 @@ the top of this file).
   had text. Twenty hits by default; `?limit=` up to 100.
 - **The read-out bar.** Above the message box the page prints the numbers the CLI prints above
   its prompt, from the `stats` event of the last model call:
-  `ctx 30.0K/279K · first 1.5s · wall 2.9s · ↑48 t/s · ⚡19.0K (63%)` — the prompt the server counted
-  (the assembled estimate only when it reported nothing) against the rail the request was planned
-  with, time to the first streamed character, wall time of the call, decode speed, and how many
-  prompt tokens the server served from its cache. The suffixes and spellings are the terminal's
-  (`30.0K`, `1m35s`); a field the server never reported is `--`, never `0`, so "not measured" and
-  "measured zero" cannot be confused. The bar clears when you start or open a chat — stored
-  messages carry no usage, so a reloaded session shows `--` rather than the last numbers you
-  happened to see.
+  `ctx 30.0K/328K ██░░░░░░░░│░ 9% · first 1.5s · wall 2.9s · ↑48 t/s · ⚡19.0K (63%)` — the prompt
+  the server counted (the assembled estimate only when it reported nothing) out of the **model's
+  window**, with the compaction threshold drawn as a mark inside the bar, then time to the first
+  streamed character, wall time of the call, decode speed, and how many prompt tokens the server
+  served from its cache. The context field is the terminal's own string — one function,
+  `eclipse_core::contextbar`, decides the denominator, the percentage and the shape, so the two
+  surfaces cannot disagree about how full the window is; the rest keeps the terminal's spellings
+  (`30.0K`, `1m35s`), and a field the server never reported is `--`, never `0`, so "not measured"
+  and "measured zero" cannot be confused. No window stated is said in words (`ctx 30.0K tokens ·
+  no budget`) rather than divided by the rail. The bar clears when you start or open a chat —
+  stored messages carry no usage — but it clears to `ctx --/328K ░░░░░░░░░░│░`, not to `ctx --`:
+  the window and the threshold are facts about the process, not about a turn.
+- **The effort in force** stands beside the model at the right of that row: `effort high` when the
+  file asks for it, `effort (unset)` when nothing does, and the same row in the accent colour while
+  `/reasoning` has overridden it for this process. Hovering it gives the long sentence the terminal
+  gives — `high (this session; config.toml says low) · on this backend: reasoning_effort` — so the
+  level, its origin and the field it is sent as are all in one place. It is read from the running
+  dial, never from `config.toml`: `/reasoning high` in a terminal changes it mid-session, and a
+  read-out that quoted the file would be reporting the previous state as the current one.
 - **The model.** The name under `eclipse` in the sidebar is a button: it lists what the endpoint
   serves (`GET <base_url>/models`), marks the one the next turn will use, and switching is one
   click. Like `/model` in the terminal this changes the next turn only — the config file is not
@@ -3591,11 +3611,13 @@ the top of this file).
   upward over the transcript and lists the endpoint's models (with `· current` on the one in force),
   a `back to <configured>` row when a runtime choice is in force, and **Reasoning ›**.
 - **The Reasoning submenu** has two halves and only one of them can work here yet. Showing or
-  hiding reasoning is this page's own display, so it works now and is written nowhere. The effort
-  levels are listed and **disabled**: the effort is copied into the provider when `eclipse-web`
-  starts, so a menu that wrote it would change the next process, not the next turn — `/reasoning`
-  in the terminal is the one that changes it per request. The submenu says that rather than
-  pretending.
+  hiding reasoning is this page's own display, so it works now and is written nowhere. The head row
+  names the level in force (`effort · high`), which is a fact the server sent; the levels below it
+  are listed and **disabled**. Writing one would need a door `/reasoning` already has and the page
+  does not: the effort is copied into the provider when `eclipse-web` starts, so a menu that wrote
+  it would change the next process, not the next turn. The note under the rows says exactly that —
+  and because the row above follows the dial, `/reasoning high` in a terminal moves it here without
+  a reload.
 - **Keyboard, in the picker.** Enter or Space opens it, `↑`/`↓` (and `Home`/`End`) walk the rows,
   `Reasoning ›` opens its submenu, `Escape` closes one level at a time and hands focus back to the
   button that opened it, and `Tab` leaves. Picking a model keeps the rule `/model` follows: the

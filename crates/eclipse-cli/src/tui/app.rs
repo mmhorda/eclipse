@@ -6,7 +6,7 @@
 
 use crate::approve::Choice;
 use crate::commands::{self, Command, Completion, Front};
-use crate::status::{self, Status};
+use crate::status::Status;
 use eclipse_core::usage::TurnUsage;
 use eclipse_core::AgentEvent;
 
@@ -718,6 +718,35 @@ impl App {
             return;
         }
         self.picker = Some(Picker::of(PickerKind::Sessions, "session", items, 0, None));
+    }
+
+    /// Re-read the reasoning dial into the read-out (`#264`).
+    ///
+    /// Called from the painter rather than from `/reasoning`'s arm: the dial is shared with the
+    /// agent, `/model` can change what a level *becomes*, and a read-out refreshed at one call site
+    /// eventually disagrees with another. The expensive half — resolving the provider profile into
+    /// a sentence — only runs when the level or the override state actually moved, so an idle
+    /// screen costs two mutex reads a frame.
+    pub fn refresh_effort(&mut self) {
+        let Some(live) = self.reasoning.as_ref() else {
+            self.status.effort = None;
+            return;
+        };
+        let level = live.dial.effort();
+        let label = level.clone().unwrap_or_else(|| "(unset)".to_string());
+        let session = live.dial.overridden();
+        if self
+            .status
+            .effort
+            .as_ref()
+            .is_some_and(|e| e.label == label && e.session == session)
+        {
+            return;
+        }
+        let mut report = live.dial.in_force_report();
+        report.resolved =
+            eclipse_core::reasoning::sentence(self.reasoning_control.as_ref(), level.as_deref());
+        self.status.effort = Some(report);
     }
 
     /// `/tasks`: the background runs (#225).
@@ -1490,50 +1519,23 @@ pub fn short_path(path: &str, room: usize) -> String {
 }
 
 /// The context line: used/window, a bar with the compaction threshold marked, and the share of
-/// the window. The denominator is the model's window, never the rail — a bar that fills at 85%
-/// claims the model is smaller than it is and hides the last of the window. When nobody stated
-/// a window, the configured rail is all there is to be a share of; when there is neither, the
-/// line says so instead of drawing a bar against a number nobody gave.
+/// the window. The wording and the arithmetic are `eclipse_core::contextbar`'s (`#264`) — the
+/// dashboard draws this same string — so the denominator is the model's window here too, never the
+/// rail, and a window nobody stated is said rather than drawn against.
 pub fn context_text(status: &Status, width: usize) -> String {
-    let window = status.denominator();
-    if window == 0 {
-        return match status.context_used() {
-            Some(used) => format!("{} tokens · no budget", status::short_tokens(used as u64)),
-            None => "-- · no budget".to_string(),
-        };
-    }
-    let marker = status.marker_share().unwrap_or(0.0);
-    match status.context_used() {
-        Some(used) => {
-            let share = used as f64 / window as f64;
-            format!(
-                "{}/{} {} {:.0}%",
-                status::short_tokens(used as u64),
-                status::short_tokens(window as u64),
-                status::bar_marked(share, marker, width),
-                share * 100.0
-            )
-        }
-        None => format!(
-            "--/{} {}",
-            status::short_tokens(window as u64),
-            status::bar_marked(0.0, marker, width)
-        ),
-    }
+    status.reading().text(width)
 }
 
-/// Whether the prompt has gone past the compaction threshold: the bar's fill and the colour of
-/// the readout both say so, rather than a silent relabelling of the denominator.
+/// Whether the prompt has gone past the compaction tripwire — the same reading, so the colour and
+/// the shape cannot disagree about where the threshold is.
 pub fn context_passed(status: &Status) -> bool {
-    match (status.context_used(), status.marker_share()) {
-        (Some(used), Some(marker)) => used as f64 / status.denominator() as f64 >= marker,
-        _ => false,
-    }
+    status.reading().passed()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::status;
 
     fn app() -> App {
         App::new(Status::new("m", "h:1", 1000, "/w".into()), "m", "/w", None)
@@ -1750,20 +1752,48 @@ mod tests {
         assert_eq!(h.entries(), ["a", "b"]);
     }
 
+    /// `#264`: the read-out follows the dial the agent holds, not a copy of `config.toml`. `/model`
+    /// can change what a level *becomes*, so the resolution is re-asked too — but only when the
+    /// level or the override state moved, because the tick is eleven frames a second.
+    #[test]
+    fn refresh_effort_follows_the_dial_rather_than_the_file() {
+        let dial = std::sync::Arc::new(eclipse_core::reasoning::Dial::new(Some("low".into())));
+        let mut app = app();
+        app.reasoning = Some(crate::reasoning_cli::Live::bare(dial.clone()));
+
+        app.refresh_effort();
+        let first = app.status.effort.clone().expect("the dial is in force");
+        assert_eq!(first.label, "low");
+        assert!(!first.session, "the file's level is nobody's override");
+
+        // `/reasoning high` in another surface of the same process: same `Arc`, so the read-out
+        // follows without being told.
+        dial.set_session(Some("high".into()));
+        app.refresh_effort();
+        let after = app.status.effort.clone().expect("still in force");
+        assert_eq!(after.label, "high");
+        assert!(after.session, "and it says the session is why");
+        assert!(
+            after.in_force.contains("this session"),
+            "the long form names the override: {}",
+            after.in_force
+        );
+    }
+
     #[test]
     fn context_text_is_honest_about_what_it_does_not_know() {
         let mut s = Status::new("m", "h:1", 0, "/w".into());
-        assert_eq!(context_text(&s, 4), "-- · no budget");
+        assert_eq!(context_text(&s, 4), "ctx -- · no budget");
         s.budget = 1000;
         assert_eq!(
             context_text(&s, 4),
-            "--/1.0K ░░░░",
+            "ctx --/1.0K ░░░░",
             "a configured rail with no window is all there is to be a share of, and it is \
              still not marked"
         );
         s.context_tokens = Some(250);
         let text = context_text(&s, 4);
-        assert!(text.starts_with("250/1.0K █"), "{text}");
+        assert!(text.starts_with("ctx 250/1.0K █"), "{text}");
         assert!(text.ends_with("25%"), "{text}");
     }
 
@@ -1773,12 +1803,12 @@ mod tests {
         s.window = 327_680;
         assert_eq!(
             context_text(&s, 10),
-            format!("--/328K {}", status::bar_marked(0.0, 0.85, 10)),
+            format!("ctx --/328K {}", status::bar_marked(0.0, 0.85, 10)),
             "328K, not 279K: the denominator is the model's window"
         );
         s.context_tokens = Some(12_300);
         let text = context_text(&s, 10);
-        assert!(text.starts_with("12.3K/328K "), "{text}");
+        assert!(text.starts_with("ctx 12.3K/328K "), "{text}");
         assert!(
             text.contains(status::MARKER),
             "the tripwire is drawn: {text}"
@@ -1786,7 +1816,7 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                "12.3K/328K {} 4%",
+                "ctx 12.3K/328K {} 4%",
                 status::bar_marked(12_300.0 / 327_680.0, 0.85, 10)
             ),
             "{text}"
@@ -1819,7 +1849,13 @@ mod tests {
         let text = context_text(&s, 10);
         assert!(!text.contains(status::MARKER), "compact_at = 0: {text}");
         assert!(!context_passed(&s));
-        assert_eq!(text, format!("100K/328K {} 31%", status::bar(0.3051, 10)));
+        assert_eq!(
+            text,
+            format!(
+                "ctx 100K/328K {} 31%",
+                eclipse_core::contextbar::bar(0.3051, 10)
+            )
+        );
     }
 
     #[test]

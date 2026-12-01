@@ -729,8 +729,37 @@ impl Agent {
     /// The context budget this agent trims to (0 = no budget set).
     ///
     /// An explicit `provider.context_budget_tokens` wins, because a person who wrote a number
-    /// meant it. Otherwise it is `[context] compact_at` of the model's window — advertised by
-    /// the endpoint, else `window_tokens`, else nothing. A window nobody stated is never
+    /// The context bar, as this agent's loop reads it: the model's **window** as the denominator,
+    /// with the compaction threshold as the tripwire when both numbers are known.
+    ///
+    /// One place, because three surfaces draw it (`#264`). The dashboard used to divide by the
+    /// compaction rail — the only number the stats event carried — so `ctx 12.3K/279K` claimed a
+    /// percentage of something the model had never been told, and the rail's own share of the
+    /// window was drawn nowhere. `used` is the prompt the turn actually sent; `None` before the
+    /// first turn, which is not the same as zero.
+    pub fn context_reading(&self, used: Option<u64>) -> crate::contextbar::Reading {
+        let window = self.context_window();
+        let budget = self.context_budget();
+        let denominator = if window > 0 { window } else { budget };
+        let marker =
+            (window > 0 && budget > 0 && budget < window).then(|| budget as f64 / window as f64);
+        crate::contextbar::Reading::new(used, denominator, marker)
+    }
+
+    /// What the next request will ask for, in the one wording every surface uses (`#264`).
+    ///
+    /// From the dial and the route's own profile — never from `[provider] reasoning_effort`, which
+    /// stops being the answer the moment `/reasoning` runs.
+    pub fn reasoning_report(&self) -> crate::reasoning::InForce {
+        let dial = self.reasoning();
+        let mut report = dial.in_force_report();
+        report.resolved = self.describe_effort(dial.effort().as_deref());
+        report
+    }
+
+    /// The context budget the loop will use for the next request: `provider.context_budget_tokens`
+    /// when a person wrote a number, else `[context] compact_at` of the model's window — advertised
+    /// by the endpoint, else `window_tokens`, else nothing. A window nobody stated is never
     /// guessed at: a request is not shortened on a fiction.
     pub fn context_budget(&self) -> usize {
         if self.context_budget_tokens > 0 {
@@ -3158,6 +3187,52 @@ mod tests {
     //
     // Each test is named as the sentence it proves. A hook surface that cannot be described
     // in one line per behaviour is a surface nobody will use correctly.
+
+    /// `#264`: one reading, three surfaces. The bar's end is the model's window and the compaction
+    /// threshold is a mark inside it — the dashboard used to divide by the rail because that was
+    /// the only number its event carried, which drew a percentage of something the model had never
+    /// been told. And the effort comes from the dial the agent holds, so `/reasoning high` moves it
+    /// without the file being touched.
+    #[test]
+    fn the_reading_ends_at_the_window_and_the_effort_comes_from_the_dial() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::new(Vec::new());
+        let agent = agent(provider, dir.path(), 3)
+            // 328K window, compaction at 85% — the shape of a real `[context]` block.
+            .with_context_policy(0.85, 20, 328_000, 120_000);
+
+        let before = agent.context_reading(None);
+        assert_eq!(before.denominator, 328_000, "the window, not the rail");
+        assert!(
+            (before.marker.unwrap_or_default() - 0.85).abs() < 1e-9,
+            "the threshold is a mark inside the bar"
+        );
+        assert_eq!(
+            before.text(12),
+            "ctx --/328K ░░░░░░░░░░│░",
+            "nobody has measured a prompt yet, and that is not zero"
+        );
+
+        let after = agent.context_reading(Some(30_000));
+        assert_eq!(
+            after.text(12),
+            "ctx 30.0K/328K █░░░░░░░░░│░ 9%",
+            "9% of the window, with the threshold drawn where it is"
+        );
+
+        // The dial is the source. `config` here says nothing, so anything but `(unset)` could only
+        // have come from the dial.
+        assert_eq!(agent.reasoning_report().label, "(unset)");
+        agent.reasoning().set_session(Some("high".into()));
+        let report = agent.reasoning_report();
+        assert_eq!(report.label, "high");
+        assert!(report.session, "and the report says the session is why");
+        assert!(
+            report.in_force.contains("this session"),
+            "the long form names it: {}",
+            report.in_force
+        );
+    }
 
     /// A hook that rewrites a tool result before the model reads it: redaction, and the proof
     /// that the secret reaches neither the model nor the session file.

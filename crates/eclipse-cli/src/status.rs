@@ -52,6 +52,10 @@ pub struct Status {
     pub roles: Vec<RoleRoute>,
     /// What hopped during the last run; empty when nothing did.
     pub last_hops: Vec<Hop>,
+    /// The reasoning effort the next request will carry (`#264`). Read from the agent's dial, never
+    /// re-derived from `config.toml` — `/reasoning` changes it mid-session, and a front end that
+    /// read the file would keep reporting the old level.
+    pub effort: Option<eclipse_core::reasoning::InForce>,
 }
 
 /// `summary → cheap, delegate → big`: the roles that have a route in effect, on one line;
@@ -99,6 +103,7 @@ impl Status {
             pinned: false,
             roles: Vec::new(),
             last_hops: Vec::new(),
+            effort: None,
         }
     }
 
@@ -167,6 +172,16 @@ impl Status {
         }
     }
 
+    /// The bar as `eclipse_core::contextbar` reads it: what was used, out of what, and where the
+    /// tripwire is. One shape for three surfaces.
+    pub fn reading(&self) -> eclipse_core::contextbar::Reading {
+        eclipse_core::contextbar::Reading::new(
+            self.context_used().map(|c| c as u64),
+            self.denominator(),
+            self.marker_share(),
+        )
+    }
+
     /// Where compaction begins, as a share of the window — or `None` when there is no window
     /// to be a share of, when the threshold is off, or when it sits at the hard limit.
     pub fn marker_share(&self) -> Option<f64> {
@@ -208,30 +223,6 @@ pub fn short_session(id: &str) -> String {
     }
 }
 
-/// `1234` → `1.2K`, `1234567` → `1.2M`. One decimal below 100 units, none above, so the
-/// numbers stop changing width on every turn.
-pub fn short_tokens(n: u64) -> String {
-    match n {
-        0..=999 => n.to_string(),
-        1_000..=999_999 => {
-            let v = n as f64 / 1_000.0;
-            if v < 100.0 {
-                format!("{v:.1}K")
-            } else {
-                format!("{v:.0}K")
-            }
-        }
-        _ => {
-            let v = n as f64 / 1_000_000.0;
-            if v < 100.0 {
-                format!("{v:.1}M")
-            } else {
-                format!("{v:.0}M")
-            }
-        }
-    }
-}
-
 /// `budget 279K of 328K window · compacts at 85% · keeps last 20 turns verbatim`, the one line
 /// the panel, `/status` and the banner share so no two surfaces describe one run differently.
 ///
@@ -261,68 +252,11 @@ pub fn budget_line(budget: usize, window: usize, keep: usize) -> String {
     }
 }
 
-/// The column where compaction begins, drawn on the context bar. `│` is one cell wide in a
-/// monospaced terminal and reads as a tripwire even where there is no colour at all.
-pub const MARKER: char = '│';
-
-/// The fill once it has reached the marker: the "living on borrowed time" zone. A shape rather
-/// than a colour, so it survives a pipe, a `--no-color` run, and a screenshot.
-const PAST_MARKER: char = '▓';
-
-/// A proportional bar. `width` cells; the fill is clamped, so an over-budget prompt shows a
-/// full bar rather than a panic or a negative count.
-///
-/// A tiny but non-zero fill would otherwise round to nothing and read as "empty", so it gets
-/// a one-eighth block — the smallest thing that is still true.
-pub fn bar(fraction: f64, width: usize) -> String {
-    let fraction = fraction.clamp(0.0, 1.0);
-    let filled = ((fraction * width as f64).round() as usize).min(width);
-    if filled == 0 && fraction > 0.0 {
-        return format!("▏{}", "░".repeat(width - 1));
-    }
-    format!("{}{}", "█".repeat(filled), "░".repeat(width - filled))
-}
-
-/// A bar whose denominator is the whole window, with the compaction threshold marked as one
-/// column. `share` and `marker` are both shares of that window; `marker` outside `(0, 1)` is
-/// not a tripwire (`0` is off, `1` is the hard limit the bar's own end already is) and the bar
-/// falls back to being unmarked.
-///
-/// The marker takes its cell from the fill, so it stays visible at every share including
-/// zero — a tripwire nobody can see before it trips is not a tripwire. It lands on the cell
-/// that *contains* the threshold (floor), so `marker = 0.85` on a 10-cell bar is column 8 of
-/// 0–9, between the 80% and 90% cells. Once the fill reaches the marker the fill itself changes
-/// shape: `▓` is the "living on borrowed time" zone, a fact a pipe and a monochrome terminal
-/// both keep, rather than a silent relabelling of the denominator.
-pub fn bar_marked(share: f64, marker: f64, width: usize) -> String {
-    if width == 0 {
-        return String::new();
-    }
-    let show = !marker.is_nan() && marker > 0.0 && marker < 1.0;
-    if !show {
-        return bar(share, width);
-    }
-    let column = ((marker * width as f64) as usize).min(width - 1);
-    let share = share.clamp(0.0, 1.0);
-    let filled = ((share * width as f64).round() as usize).min(width);
-    let fill = if share >= marker { PAST_MARKER } else { '█' };
-    let mut cells: Vec<char> = (0..width)
-        .map(|i| {
-            if i == column {
-                MARKER
-            } else if i < filled {
-                fill
-            } else {
-                '░'
-            }
-        })
-        .collect();
-    // The sliver rule of `bar`, unless the marker already owns that first cell.
-    if filled == 0 && share > 0.0 && column != 0 {
-        cells[0] = '▏';
-    }
-    cells.into_iter().collect()
-}
+/// The bar's arithmetic is `eclipse_core::contextbar`'s, and so is the wording of the read-out:
+/// the terminal, the full-screen interface and the dashboard all draw one shape, so a percentage
+/// means the same thing on every screen. What stays here is the colouring, because a `Style` is
+/// this crate's idea and not the core's.
+pub use eclipse_core::contextbar::{bar_marked, short_tokens, MARKER};
 
 /// The marked bar with the tripwire painted apart from the fill. `status` returns text, so the
 /// caller owns colour — here and in the TUI, so both surfaces colour it the same way.
@@ -365,34 +299,46 @@ impl Status {
         parts.push(style.bold(&self.model));
 
         // Context fill: the last assembled prompt as a share of the model's window, with the
-        // compaction threshold marked. The bar's end is the model's limit, not the rail.
-        let used = self
-            .last
-            .as_ref()
-            .and_then(|u| u.prompt_tokens)
-            .or_else(|| self.context_tokens.map(|c| c as u64));
-        let denom = self.denominator();
-        let marker = self.marker_share().unwrap_or(0.0);
-        match (used, denom) {
-            (Some(u), d) if d > 0 => {
-                let share = u as f64 / d as f64;
-                parts.push(format!(
-                    "{} {} {}{}",
-                    style.dim(&format!("{}/{}", short_tokens(u), short_tokens(d as u64))),
-                    marked_bar(style, share, marker, 12),
-                    style.dim(&format!("{:.0}%", share * 100.0)),
-                    if marker > 0.0 && share >= marker {
-                        style.dim(&format!(" · compacts at {:.0}%", marker * 100.0))
-                    } else {
-                        String::new()
-                    }
-                ));
-            }
-            (Some(u), _) => parts.push(style.dim(&format!("ctx {}", short_tokens(u)))),
-            (None, d) if d > 0 => {
-                parts.push(style.dim(&format!("ctx --/{}", short_tokens(d as u64))))
-            }
-            _ => parts.push(style.dim("ctx --")),
+        // compaction threshold marked. The bar's end is the model's limit, not the rail. The
+        // numbers, the bar and the percentage are `contextbar`'s; the colour is this surface's.
+        let reading = self.reading();
+        let piece = reading.pieces(12);
+        let mut ctx = format!("ctx {}", style.dim(&piece.numbers));
+        if !piece.bar.is_empty() {
+            ctx.push(' ');
+            ctx.push_str(&marked_bar(
+                style,
+                reading.share().unwrap_or(0.0),
+                reading.marker.unwrap_or(0.0),
+                12,
+            ));
+        }
+        if let Some(percent) = &piece.percent {
+            ctx.push(' ');
+            ctx.push_str(&style.dim(percent));
+        }
+        // No `· no budget` here. This line is reprinted under every prompt, and the case it
+        // explains is the plain `ctx --` of a session with nothing configured — `--` is already
+        // the truth, and `/status` and the dashboard say the rest in words.
+        if reading.passed() {
+            ctx.push_str(&style.dim(&format!(
+                " · compacts at {:.0}%",
+                reading.marker.unwrap_or(0.0) * 100.0
+            )));
+        }
+        parts.push(ctx);
+
+        // The effort the next request will carry, every frame (#264). Before this, a session
+        // could have `/reasoning high` in force with nothing on screen saying so once the note
+        // had scrolled away — the one knob whose state is invisible until the bill arrives.
+        if let Some(effort) = &self.effort {
+            // Amber only while the session is the reason: the ordinary case is the file's level,
+            // and a read-out that shouts every frame says nothing.
+            parts.push(if effort.session {
+                style.amber(&format!("effort {}", effort.label))
+            } else {
+                style.dim(&format!("effort {}", effort.label))
+            });
         }
 
         if let Some(last) = &self.last {
@@ -472,6 +418,12 @@ impl Status {
             self.profile.clone().unwrap_or_else(|| "default".into()),
         );
         row("context", budget_line(self.budget, self.window, self.keep));
+        // `#264`: what the *next* request will ask for, and what that becomes on the route in
+        // force. The long form is the point — `high (this session; config.toml says low)` is the
+        // sentence a person needs when the level they set is not the level the file names.
+        if let Some(effort) = &self.effort {
+            row("reasoning", effort.sentence());
+        }
         if self.max_iterations > 0 {
             row("loop", loop_line(self.max_iterations, self.concurrency));
         }
@@ -727,6 +679,45 @@ mod tests {
             .collect()
     }
 
+    /// `#264`: the effort the next request carries is on the line, it comes from the dial, and it
+    /// shouts only while the session is the reason — a read-out that is always bright says nothing.
+    #[test]
+    fn the_effort_in_force_is_on_the_line_and_is_read_from_the_dial() {
+        use eclipse_core::reasoning::Dial;
+
+        let style = Style::plain();
+        let mut s = Status::new("m", "h:1", 1000, "/w".into());
+        assert!(
+            !s.line(&style).contains("effort"),
+            "nothing known, nothing claimed: {}",
+            s.line(&style)
+        );
+
+        // The file's level: on the line, quiet.
+        let dial = Dial::new(Some("low".into()));
+        s.effort = Some(dial.in_force_report());
+        let line = flat(&s.line(&style));
+        assert!(line.contains("effort low"), "{line}");
+
+        // `/reasoning high` moves the dial under a running status line, and the line follows — the
+        // whole point of reading it here rather than from `[provider] reasoning_effort`.
+        dial.set_session(Some("high".into()));
+        s.effort = Some(dial.in_force_report());
+        let line = flat(&s.line(&style));
+        assert!(line.contains("effort high"), "{line}");
+        assert!(
+            s.effort.as_ref().unwrap().session,
+            "and the line knows the session is why"
+        );
+
+        // `/status` says the same thing in words, including what the file wanted.
+        let detail = flat(&s.detail(&style));
+        assert!(
+            detail.contains("reasoning high (this session; config.toml says low)"),
+            "{detail}"
+        );
+    }
+
     #[test]
     fn status_shows_the_chain_with_the_model_each_route_serves() {
         let mut s = Status::new("local-model", "local:8080", 1000, "/w".into());
@@ -955,85 +946,6 @@ mod tests {
             ("local-model", "local:8080")
         );
         assert!(s.last_hops.is_empty());
-    }
-
-    #[test]
-    fn token_counts_stay_short_and_stable_width() {
-        assert_eq!(short_tokens(0), "0");
-        assert_eq!(short_tokens(999), "999");
-        assert_eq!(short_tokens(1234), "1.2K");
-        assert_eq!(short_tokens(23100), "23.1K");
-        assert_eq!(short_tokens(327680), "328K");
-        assert_eq!(short_tokens(1_234_567), "1.2M");
-    }
-
-    #[test]
-    fn a_tiny_fill_still_shows_a_sliver() {
-        assert_eq!(bar(0.002, 4), "▏░░░");
-        assert_eq!(bar(0.0, 4), "░░░░", "zero really is empty");
-    }
-
-    #[test]
-    fn the_bar_clamps_instead_of_overflowing() {
-        assert_eq!(bar(0.0, 4), "░░░░");
-        assert_eq!(bar(0.5, 4), "██░░");
-        assert_eq!(bar(1.0, 4), "████");
-        assert_eq!(bar(4.0, 4), "████", "an over-budget prompt fills the bar");
-        assert_eq!(
-            bar(-1.0, 4),
-            "░░░░",
-            "and a nonsense value cannot underflow"
-        );
-    }
-
-    #[test]
-    fn a_marked_bar_puts_the_tripwire_where_the_policy_says_and_never_hides_it() {
-        // 0.85 of a 10-cell bar is the cell covering 80–90%, so column 8 (0-indexed).
-        assert_eq!(bar_marked(0.0, 0.85, 10), "░░░░░░░░│░", "visible at zero");
-        assert_eq!(bar_marked(0.5, 0.85, 10), "█████░░░│░");
-        assert_eq!(
-            bar_marked(1.0, 0.85, 10),
-            "▓▓▓▓▓▓▓▓│▓",
-            "a full window is past the tripwire, and the marker still owns its cell"
-        );
-    }
-
-    #[test]
-    fn a_marked_bar_marks_the_edges_of_the_scale_honestly() {
-        // The cell containing the threshold, not the nearest one: 0.85 * 10 = 8.5 floors to 8.
-        assert_eq!(
-            bar_marked(0.82, 0.85, 10),
-            "████████│░",
-            "just under is not passed"
-        );
-        assert_eq!(
-            bar_marked(0.85, 0.85, 10),
-            "▓▓▓▓▓▓▓▓│░",
-            "at the threshold the fill itself changes state"
-        );
-        // A threshold in the first cell still leaves a bar behind it.
-        assert_eq!(bar_marked(0.0, 0.05, 10), "│░░░░░░░░░");
-        assert_eq!(
-            bar_marked(0.0, 0.85, 1),
-            "│",
-            "a one-cell bar has no room but the marker"
-        );
-        assert_eq!(bar_marked(0.5, 0.85, 0), "", "no width, no bar");
-    }
-
-    #[test]
-    fn a_marker_outside_the_scale_is_not_drawn_at_all() {
-        assert_eq!(
-            bar_marked(0.5, 0.0, 10),
-            bar(0.5, 10),
-            "compact_at = 0 is off: an unmarked bar"
-        );
-        assert_eq!(
-            bar_marked(0.5, 1.0, 10),
-            bar(0.5, 10),
-            "the hard limit is the bar's own end"
-        );
-        assert_eq!(bar_marked(0.5, f64::NAN, 10), bar(0.5, 10));
     }
 
     #[test]

@@ -959,17 +959,9 @@ fn repl_command(
             Err(why) => ReplStep::Refused(why),
         },
         "/status" => {
+            // `#264`: the effort row is `Status`'s now, so `/status` and the full-screen
+            // interface's own read-out cannot describe the dial differently.
             let mut detail = status.detail(out);
-            // `#227`: the readout says nothing while the effort matches the file, and says which
-            // way it differs when a session override is in force.
-            if reasoning.dial.overridden() {
-                detail.push('\n');
-                detail.push_str(&out.dim(&format!(
-                    "effort: {} (this session; config.toml says {})",
-                    reasoning.dial.effort().as_deref().unwrap_or("(unset)"),
-                    reasoning.dial.configured().unwrap_or("nothing")
-                )));
-            }
             // Asked again, not remembered: an `eclipse upgrade` in another terminal rewrites the
             // marker, and the next `/status` is where the badge goes away.
             if let Some(line) = update.and_then(|w| w.read()).map(|b| b.line()) {
@@ -1152,6 +1144,10 @@ async fn repl(
         // The readout is the honest place for it: `/yolo on` is a mode this session is in, and a
         // mode the next turn acts on has to be visible above the prompt that starts it.
         status.approvals = yolo.on();
+        // Read once per turn, like `/yolo`: the dial is shared with the agent and `/reasoning`
+        // changes it between two prompts, so a copy taken at startup would be a lie by the second
+        // turn (#264).
+        status.effort = Some(agent.reasoning_report());
         if out.tty {
             eprintln!("{}", status.line(&out));
         }
@@ -1364,6 +1360,9 @@ fn build_status(agent: &Agent, cfg: &Config, budget: usize) -> status::Status {
     s.pinned = agent.chain_source() == eclipse_core::config::ChainSource::Pinned;
     s.routes = routes;
     s.roles = agent.roles();
+    // `#264`: the effort in force, read from the dial the agent holds — never from
+    // `[provider] reasoning_effort`, which stops being the answer the moment `/reasoning` runs.
+    s.effort = Some(agent.reasoning_report());
     s
 }
 

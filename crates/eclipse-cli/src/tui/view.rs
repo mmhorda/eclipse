@@ -1162,6 +1162,14 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
             Style::default().fg(FAINT),
         ));
     }
+    // `#264`: the effort the next request carries, every frame. Amber only while the session is
+    // the reason — the file's own level is the ordinary case and does not need shouting.
+    if let Some(effort) = &s.effort {
+        left.push(Span::styled(
+            format!(" · effort {}", effort.label),
+            Style::default().fg(if effort.session { ACCENT } else { FAINT }),
+        ));
+    }
     // One field, in the accent colour, for as long as it is on. This is the whole point of
     // `/yolo`: an interface that can skip every dangerous call says so while it is skipping them.
     if app.yolo.on() {

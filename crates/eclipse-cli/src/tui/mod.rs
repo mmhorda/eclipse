@@ -1117,6 +1117,9 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
 /// printed while it is still changing. `stable_line_count` says where the finished lines end, and
 /// the watermark in `App` says where printing left off.
 fn paint(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> anyhow::Result<()> {
+    // Every repaint re-reads the dial (`#264`): `/reasoning high` has to reach the read-out on the
+    // same frame it reaches the dial, and there is no other place every path goes through.
+    app.refresh_effort();
     let width = terminal.size()?.width as usize;
     // What the pane may occupy above the window, with one row for the header printed under it. A
     // pane that asked for more would still be printed, and its top would scroll off the screen.

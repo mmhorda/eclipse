@@ -28,6 +28,11 @@
     border-radius:999px; padding:1px 10px; font:11px/1.5 ui-monospace, monospace; cursor:pointer;
     max-width:40ch; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
   #model:hover, #model[aria-expanded="true"] { color:var(--fg); border-color:var(--accent); }
+  /* The effort in force, quietly: faint while it is the file's level, accent while the session is
+     the reason. Colouring it always would make the ordinary case shout. */
+  #effort { flex:none; font:11px/1.5 ui-monospace, monospace; color:var(--faint);
+    white-space:nowrap; }
+  #effort.session { color:var(--accent); }
   #models { position:absolute; right:20px; bottom:calc(100% + 6px); z-index:20; min-width:280px;
     max-width:min(420px, 90vw); max-height:45vh; overflow-y:auto; background:var(--panel);
     border:1px solid var(--line); border-radius:8px; box-shadow:0 8px 24px rgb(0 0 0 / .45); }
@@ -322,7 +327,11 @@
   </section>
   <div id="log"></div>
   <div id="statsrow">
-    <div id="stats" title="the same numbers the CLI prints above its prompt">ctx -- · first -- · wall -- · ↑-- t/s · ⚡--</div>
+    <div id="stats" title="the same numbers the CLI prints above its prompt">{{CTX}} · first -- · wall -- · ↑-- t/s · ⚡--</div>
+    <!-- The effort the next turn carries, on the same row for the same reason as the model (#264):
+         a session can be running a level nobody chose in the file, and that was invisible here.
+         The title carries the sentence `/reasoning` prints — the long form does not fit a row. -->
+    <span id="effort" class="{{EFFORT_CLASS}}" title="{{EFFORT_DETAIL}}">effort {{EFFORT}}</span>
     <!-- The model is the most-changed setting in the app, so it sits in the row that already
          answers "what is this doing", not under the wordmark styled as a footnote (#238). -->
     <button id="model" type="button" aria-expanded="false" aria-haspopup="menu" aria-controls="models"
@@ -368,6 +377,15 @@
   const openid = document.getElementById('openid');
 
   const stats = document.getElementById('stats');
+  // What the process knows before a turn has run (#264). The context text comes from the same
+  // `eclipse_core::contextbar` reading the CLI prints — the page does no arithmetic of its own, so
+  // a reload shows the window and the tripwire instead of dropping to `ctx --`.
+  const CTX0 = "{{CTX}}";
+  const EFFORT0 = "{{EFFORT}}";
+  const EFFORT_DETAIL0 = "{{EFFORT_DETAIL}}";
+  const effortEl = document.getElementById('effort');
+  // The level as last reported, so the picker's head row can name it without parsing the row.
+  let effortLabel = EFFORT0;
   let sessionId = null;
   let runId = null;   // id of the chat run in flight; the one control cancels it
 
@@ -567,14 +585,10 @@
   }
 
   function statsLine(d) {
-    // The CLI's `line()` prefers the prompt the server counted over its own chars/4 estimate,
-    // because the server counted the tokenizer, the chat template and the tool schemas too.
-    // Same rule here, so `ctx` reads the same in both surfaces.
-    const used = (typeof d.prompt_tokens === 'number') ? d.prompt_tokens : d.context_tokens;
-    const budget = d.budget_tokens;
-    const ctx = (typeof used !== 'number' || !isFinite(used))
-      ? 'ctx ' + UNKNOWN
-      : 'ctx ' + tokens(used) + (budget > 0 ? '/' + tokens(budget) : '');
+    // The context field is the server's, character for character: `eclipse_core::contextbar`
+    // builds `ctx 12.3K/328K ██░░░░░░│░░ 4%` and the CLI prints the same call's answer, so the two
+    // surfaces cannot disagree about a denominator or a percentage (#264).
+    const ctx = d.ctx || CTX0;
     const cache = (typeof d.cached_tokens !== 'number')
       ? '⚡' + UNKNOWN
       : '⚡' + tokens(d.cached_tokens) +
@@ -591,7 +605,16 @@
     ].join(' · ');
   }
 
+  function setEffort(label, detail, session) {
+    effortLabel = label || EFFORT0;
+    effortEl.textContent = 'effort ' + effortLabel;
+    effortEl.title = detail || EFFORT_DETAIL0;
+    effortEl.classList.toggle('session', !!session);
+  }
+
   function clearStats() {
+    // Only the turn's numbers go. The effort is a fact about the process, not about the last
+    // request, so opening another session must not blank it (#264).
     stats.textContent = statsLine({});
   }
 
@@ -1026,14 +1049,15 @@
       closeModels();
       modelLabel.focus();
     }, modelSub);
-    modelRow('effort', 'head', null, modelSub);
-    // Listed, never claimed: the page has no idea which level the process loaded, and marking one
-    // would be a guess drawn as a fact.
+    // `#264`: the level in force is a fact the server sent, so the head row names it instead of
+    // apologising for not knowing. The rows below stay disabled while `/reasoning` is the
+    // terminal's verb — a menu that only sometimes works is worse than one that says why.
+    modelRow('effort · ' + effortLabel, 'head', null, modelSub);
     for (const level of EFFORTS) modelRow(level, '', null, modelSub);
     modelRow('‹ model list', 'dim', showModelList, modelSub);
     modelNote.textContent =
-      'the effort is fixed when eclipse-web starts; `/reasoning` in the terminal changes it ' +
-      'per request — this page cannot yet';
+      'this is the level in force; `/reasoning` in the terminal changes it per request, and this ' +
+      'row follows it';
     const first = modelRows()[0];
     if (first) first.focus();
   }
@@ -1332,7 +1356,10 @@
         break;
       case 'approval_request': showApproval(data); break;
       case 'approval_resolved': resolveApproval(data); break;
-      case 'stats': stats.textContent = statsLine(data); break;
+      case 'stats':
+        stats.textContent = statsLine(data);
+        if (data.effort) setEffort(data.effort, data.effort_detail, data.effort_session);
+        break;
       case 'cancelled': endBlocks(); add('tool', '[cancelled]'); break;
       case 'error': endBlocks(); add('error', data.message); break;
     }
