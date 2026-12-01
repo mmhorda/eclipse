@@ -3178,6 +3178,7 @@ mod tests {
             dir.join("state"),
             &eclipse_core::config::UpdateConfig {
                 check,
+                track: eclipse_core::config::Track::Release,
                 remote: None,
                 releases: Some("http://127.0.0.1:1/latest".into()),
             },

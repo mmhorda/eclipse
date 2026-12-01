@@ -288,8 +288,11 @@ rule and a habit. The one exception is the repository owner, who can still push 
 emergency — an unmergeable `main` during a broken CI run is its own outage. Never do that for a
 feature; do it only to restore the gate.
 
-A feature branch is deleted when it merges. `eclipse upgrade` follows whatever the checkout's
-upstream is, so a lab checkout can sit on `develop` without any special handling.
+A feature branch is deleted when it merges. `eclipse upgrade` follows a **track**, not whatever the
+checkout's upstream happens to be: `[update] track = "release"` (the default) follows `main`,
+`"develop"` follows `develop`, and a checkout sitting on any other branch is refused rather than
+pulled — so a lab checkout on `develop` needs no special handling, and a checkout on a forgotten
+feature branch cannot become an update channel by accident.
 
 ### Releasing
 

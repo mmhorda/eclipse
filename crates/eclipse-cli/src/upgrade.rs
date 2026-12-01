@@ -13,7 +13,7 @@
 
 use crate::ui::Style;
 use anyhow::{bail, Result};
-use eclipse_core::config::UpdateConfig;
+use eclipse_core::config::{Track, UpdateConfig};
 use eclipse_core::session::{held_locks, HeldLock};
 use eclipse_core::update::{Channel, InstallMarker};
 use std::io::Write;
@@ -274,6 +274,43 @@ pub(crate) fn no_run_in_progress(setup: &Setup) -> Result<()> {
     Ok(())
 }
 
+/// The branch an upgrade follows, and the refusal when the checkout is not on it.
+///
+/// The ref comes from `[update] track`, never from `@{u}`: a checkout parked on a feature branch
+/// has an upstream too, and pulling it would make that branch an update channel nobody chose.
+/// Nothing is fetched or pulled before this returns.
+fn followed_branch(repo: &Repo, workspace: &Path, track: Track) -> Result<String> {
+    let wanted = track.branch();
+    let out = repo.output(&["rev-parse", "--abbrev-ref", "HEAD"])?;
+    let found = out.stdout.trim();
+    if !out.success || found.is_empty() {
+        bail!(
+            "could not tell which branch the checkout at {} is on ({}). `eclipse upgrade` \
+             follows `{wanted}`, and it will not pull into a checkout it cannot identify",
+            workspace.display(),
+            out.stderr.trim()
+        );
+    }
+    if found != wanted {
+        let on = if found == "HEAD" {
+            "a detached HEAD (not on a branch)".to_string()
+        } else {
+            format!("`{found}`")
+        };
+        bail!(
+            "the checkout at {} is on {on}, and `[update] track = \"{}\"` follows `{wanted}`. \
+             Nothing was fetched: an upgrade only ever pulls the track's branch. Check the \
+             checkout out onto it (`git -C {} switch {wanted}`), or set the track to the branch \
+             you are on (`eclipse config set update.track {}`)",
+            workspace.display(),
+            track.label(),
+            workspace.display(),
+            track.label()
+        );
+    }
+    Ok(found.to_string())
+}
+
 /// Run `eclipse upgrade` (or `--check`). The returned verdict decides the exit status; an `Err`
 /// is a refusal or a failure whose message is the whole explanation.
 ///
@@ -293,6 +330,18 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
         );
     }
     if marker.channel == Channel::Release {
+        // A track names a branch, and a release install has none: `release.yml` builds a tag and
+        // attaches its artefacts to it, so there is no develop build to download. Answering with
+        // "release" there would make one word mean two things.
+        if setup.update.track == Track::Develop {
+            bail!(
+                "this is a release install, and `[update] track = \"develop\"` has nothing to \
+                 follow: the release workflow builds tags only, so there is no develop build to \
+                 download. Set the track back with `eclipse config set update.track release`, or \
+                 install from a clone of the repository (install.sh --track develop) to follow \
+                 develop"
+            );
+        }
         return crate::release::run(opts, setup, &marker, runner, term);
     }
     let workspace = locate_checkout(setup, &marker)?;
@@ -340,19 +389,8 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
         no_run_in_progress(setup)?;
     }
 
-    let upstream = {
-        let out = repo.output(&["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"])?;
-        if !out.success {
-            bail!(
-                "the checkout at {} has no upstream branch to compare with ({}). Set one, for \
-                 example `git -C {} branch --set-upstream-to=origin/main`",
-                workspace.display(),
-                out.stderr.trim(),
-                workspace.display()
-            );
-        }
-        out.stdout.trim().to_string()
-    };
+    let branch = followed_branch(&repo, &workspace, setup.update.track)?;
+    let target = format!("origin/{branch}");
 
     let mut install = vec![
         workspace.join("install.sh").display().to_string(),
@@ -371,13 +409,14 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
         no_prompt: false,
     };
 
-    let log_cmd = repo.cmd(&["log", "--oneline", "-n", &LOG_CAP.to_string(), "HEAD..@{u}"]);
+    let head_range = format!("HEAD..{target}");
+    let log_cmd = repo.cmd(&["log", "--oneline", "-n", &LOG_CAP.to_string(), &head_range]);
 
     if opts.dry_run {
         let mut plan = vec![
             repo.cmd(&["fetch"]),
             log_cmd,
-            repo.cmd(&["pull", "--ff-only"]),
+            repo.cmd(&["merge", "--ff-only", &target]),
             install_cmd,
         ];
         // A plan that stops at the install would leave out the half of the upgrade the reader
@@ -404,9 +443,30 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
         bail!(
             "could not fetch {} for the checkout at {}: {}. The remote may be unreachable; \
              nothing was changed",
-            upstream,
+            target,
             workspace.display(),
             fetch.stderr.trim()
+        );
+    }
+    // The fetch brought the remote's branches; the track's one has to be among them. A checkout
+    // fed by a remote that is not called `origin`, or one that does not carry this branch, has
+    // nothing on this track — naming it is better than pulling a ref that is not there.
+    if !repo
+        .output(&[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{target}^{{commit}}"),
+        ])?
+        .success
+    {
+        bail!(
+            "the checkout at {} has no `{target}` after `git fetch`, so there is nothing on the \
+             `{}` track to follow. Its remote may carry no {branch}, or may not be called \
+             `origin`; `git -C {} fetch origin {branch}` creates it",
+            workspace.display(),
+            setup.update.track.label(),
+            workspace.display()
         );
     }
 
@@ -424,14 +484,14 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
         })
         .unwrap_or("HEAD")
         .to_string();
-    let range = format!("{base}..@{{u}}");
+    let range = format!("{base}..{target}");
     let incoming = repo.count(&range)?;
-    let to_pull = repo.count("HEAD..@{u}")?;
+    let to_pull = repo.count(&head_range)?;
 
     if to_pull == 0 && !stale {
         writeln!(
             term.out,
-            "{} {} on {upstream}",
+            "{} {} on {target}",
             term.style.green("already up to date:"),
             short(&head)
         )?;
@@ -441,7 +501,7 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
     if incoming > 0 {
         writeln!(
             term.out,
-            "{incoming} new commit{} on {upstream}:",
+            "{incoming} new commit{} on {target}:",
             if incoming == 1 { "" } else { "s" }
         )?;
         let log = repo.capture(&["log", "--oneline", "-n", &LOG_CAP.to_string(), &range])?;
@@ -477,12 +537,12 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
         )
     )?;
     if to_pull > 0 {
-        let pull = repo.output(&["pull", "--ff-only"])?;
+        let pull = repo.output(&["merge", "--ff-only", &target])?;
         if !pull.success {
             bail!(
-                "`git pull --ff-only` failed in {}: {}. An upgrade only ever fast-forwards: it \
-                 will not merge or rebase your commits. Nothing was installed; resolve the \
-                 checkout by hand and run `eclipse upgrade` again",
+                "`git merge --ff-only {target}` failed in {}: {}. An upgrade only ever \
+                 fast-forwards: it will not merge or rebase your commits. Nothing was installed; \
+                 resolve the checkout by hand and run `eclipse upgrade` again",
                 workspace.display(),
                 pull.stderr.trim()
             );
@@ -723,19 +783,74 @@ mod tests {
             sh(&seed, "git", &["push", "-q", "origin", "main"]);
         }
 
-        fn setup(&self) -> Setup {
+        /// A commit on `branch` of the remote, which the checkout has not fetched. The seed is
+        /// moved there detached and put back on `main`, so the other branch never gains it.
+        fn publish_to(&self, branch: &str, subject: &str) {
+            let seed = self.ws.parent().unwrap().join("seed");
+            let at = format!("origin/{branch}");
+            sh(&seed, "git", &["fetch", "-q", "origin", branch]);
+            sh(&seed, "git", &["checkout", "-q", "--detach", &at]);
+            sh(
+                &seed,
+                "git",
+                &["commit", "-q", "--allow-empty", "-m", subject],
+            );
+            sh(
+                &seed,
+                "git",
+                &["push", "-q", "origin", &format!("HEAD:refs/heads/{branch}")],
+            );
+            sh(&seed, "git", &["checkout", "-q", "main"]);
+        }
+
+        /// A `develop` branch on the remote at `main`'s tip, and the checkout on it: what
+        /// `install.sh --track develop` leaves behind.
+        fn follow_develop(&self) {
+            let seed = self.ws.parent().unwrap().join("seed");
+            sh(&seed, "git", &["branch", "-f", "develop", "main"]);
+            sh(&seed, "git", &["push", "-q", "origin", "develop"]);
+            sh(&self.ws, "git", &["fetch", "-q", "origin"]);
+            sh(
+                &self.ws,
+                "git",
+                &[
+                    "checkout",
+                    "-q",
+                    "-b",
+                    "develop",
+                    "--track",
+                    "origin/develop",
+                ],
+            );
+        }
+
+        /// The same facts, with the track a test wants in force. `go` is this with the release
+        /// track, which is what every test that does not name one means.
+        fn setup_on(&self, track: Track) -> Setup {
             Setup {
                 marker: self.marker.clone(),
                 session_dirs: session_dirs(&self.state, None),
-                update: UpdateConfig::default(),
+                update: UpdateConfig {
+                    track,
+                    ..UpdateConfig::default()
+                },
             }
         }
 
         fn go(&self, opts: Opts, runner: &dyn Runner) -> (Result<Verdict>, String, String) {
+            self.go_on(opts, runner, Track::Release)
+        }
+
+        fn go_on(
+            &self,
+            opts: Opts,
+            runner: &dyn Runner,
+            track: Track,
+        ) -> (Result<Verdict>, String, String) {
             let (mut out, mut err) = (Vec::new(), Vec::new());
             let verdict = run(
                 &opts,
-                &self.setup(),
+                &self.setup_on(track),
                 runner,
                 &mut Term {
                     out: &mut out,
@@ -928,7 +1043,7 @@ mod tests {
         for needle in [
             " fetch",
             "log --oneline",
-            "pull --ff-only",
+            "merge --ff-only origin/main",
             "install.sh --upgrade --prefix",
         ] {
             assert!(
@@ -1078,5 +1193,126 @@ mod tests {
             "{dirs:?}"
         );
         assert!(dirs.contains(&tmp.path().join("sessions")), "{dirs:?}");
+    }
+
+    /// The headline the issue asks for: the ref comes from the setting, so a checkout on
+    /// `develop` is reported against `develop` and never against `main`.
+    #[test]
+    fn the_develop_track_follows_develop_and_never_main() {
+        let f = Fixture::new();
+        f.follow_develop();
+        f.publish_to("develop", "tomorrow's commit");
+        f.publish_to("main", "a release that is already out");
+        let before = f.head();
+        let (verdict, out, _) = f.go_on(CHECK, &SystemRunner, Track::Develop);
+        assert_eq!(verdict.unwrap(), Verdict::Behind, "{out}");
+        assert!(out.contains("origin/develop"), "{out}");
+        assert!(out.contains("tomorrow's commit"), "{out}");
+        assert!(
+            !out.contains("a release that is already out"),
+            "main's commits are not this install's news: {out}"
+        );
+        assert_eq!(f.head(), before, "--check pulls nothing");
+    }
+
+    /// And an upgrade takes exactly that: the merge names the ref, so it cannot pull whatever
+    /// the checkout's upstream happens to be.
+    #[test]
+    fn an_upgrade_on_the_develop_track_fast_forwards_to_develop() {
+        let f = Fixture::new();
+        f.follow_develop();
+        f.publish_to("develop", "tomorrow's commit");
+        f.publish_to("main", "a release that is already out");
+        let old = f.head();
+        let (verdict, out, _) = f.go_on(UPGRADE, &SystemRunner, Track::Develop);
+        assert_eq!(verdict.unwrap(), Verdict::Upgraded, "{out}");
+        assert!(out.contains("origin/develop"), "{out}");
+        assert_ne!(f.head(), old, "the checkout moved");
+        assert_eq!(
+            sh(&f.ws, "git", &["log", "-1", "--pretty=%s"]),
+            "tomorrow's commit",
+            "it moved to develop, not to main"
+        );
+        assert!(f.ws.join("install-calls").exists(), "it rebuilt");
+    }
+
+    /// A checkout on a branch the track does not name is refused, not pulled. The branch has an
+    /// upstream of its own, which is exactly what `@{u}` used to follow.
+    #[test]
+    fn a_checkout_on_another_branch_is_refused_instead_of_being_pulled() {
+        let f = Fixture::new();
+        f.follow_develop();
+        f.publish_to("develop", "tomorrow's commit");
+        sh(&f.ws, "git", &["fetch", "-q", "origin"]);
+        sh(&f.ws, "git", &["checkout", "-q", "-b", "feat/whatever"]);
+        sh(
+            &f.ws,
+            "git",
+            &["branch", "--set-upstream-to=origin/develop"],
+        );
+        let before = f.head();
+        let run = Recording::new();
+        let msg = refusal(f.go_on(UPGRADE, &run, Track::Develop).0);
+        assert!(msg.contains("feat/whatever"), "{msg}");
+        assert!(
+            msg.contains("`develop`") && msg.contains("switch develop"),
+            "the refusal names the track's branch and the command: {msg}"
+        );
+        assert!(
+            !run.ran(" fetch") && !run.ran(" merge") && !run.ran("install.sh"),
+            "nothing was fetched, merged or built: {:?}",
+            run.calls.borrow()
+        );
+        assert_eq!(f.head(), before);
+    }
+
+    /// The other half of the same rule: the release track does not follow develop either.
+    #[test]
+    fn the_release_track_refuses_a_checkout_that_is_on_develop() {
+        let f = Fixture::new();
+        f.follow_develop();
+        f.publish_to("develop", "tomorrow's commit");
+        let run = Recording::new();
+        let msg = refusal(f.go_on(UPGRADE, &run, Track::Release).0);
+        assert!(msg.contains("on `develop`"), "{msg}");
+        assert!(msg.contains("follows `main`"), "{msg}");
+        assert!(
+            !run.ran(" fetch") && !run.ran(" merge") && !run.ran("install.sh"),
+            "{:?}",
+            run.calls.borrow()
+        );
+    }
+
+    /// A release install has no branch to follow, so the develop track is refused with the
+    /// reason instead of answered with a tag from a branch that builds none.
+    #[test]
+    fn a_release_install_asked_for_the_develop_track_refuses_and_says_why() {
+        let f = Fixture::new();
+        f.write_marker("release", None, None);
+        let run = Recording::new();
+        let msg = refusal(f.go_on(UPGRADE, &run, Track::Develop).0);
+        assert!(msg.contains("track = \"develop\""), "{msg}");
+        assert!(
+            msg.contains("tags only"),
+            "the refusal says why there is nothing to download: {msg}"
+        );
+        assert!(
+            msg.contains("update.track release"),
+            "and how to put it back: {msg}"
+        );
+        assert!(run.calls.borrow().is_empty(), "nothing ran");
+    }
+
+    /// A remote that carries no `develop` has nothing on that track: the refusal names the ref
+    /// it looked for rather than pulling one that is not there.
+    #[test]
+    fn the_develop_track_with_no_origin_develop_names_the_ref_it_could_not_find() {
+        let f = Fixture::new();
+        sh(&f.ws, "git", &["checkout", "-q", "-b", "develop"]);
+        let run = Recording::new();
+        let msg = refusal(f.go_on(CHECK, &run, Track::Develop).0);
+        assert!(msg.contains("origin/develop"), "{msg}");
+        assert!(msg.contains("track"), "{msg}");
+        assert!(!run.ran(" merge") && !run.ran("install.sh"));
     }
 }

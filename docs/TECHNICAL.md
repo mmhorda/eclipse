@@ -1754,7 +1754,8 @@ which is what makes `config check`, `config set`, `/settings`, `/set`, `POST /ap
 
 **Two tables of words live beside it.** `about(path)` gives every key one line — what it does — and
 `choices(path)` gives a closed set the values it accepts (`cli.approval`: `ask`/`auto`; a tool's
-policy: `deny`/`ask`/`allow`; `update.check`: `daily`/`weekly`/`off`). They are here rather than in the
+policy: `deny`/`ask`/`allow`; `update.check`: `daily`/`weekly`/`off`; `update.track`:
+`release`/`develop`). They are here rather than in the
 page because all three surfaces have to say the same thing, and a doc comment is not a value at
 runtime. `Setting::about` and `Setting::choices` are filled from them in one loop after the rows are
 built, so a row cannot be explained by one surface and blank in another. A test walks the catalogue
@@ -2532,13 +2533,22 @@ old binaries untouched. `--upgrade` additionally skips creating a config (otherw
 
 **The path** (`upgrade::run`). `load_marker` turns the marker into a record or a refusal that
 names the path, and the binary under `<prefix>/bin` has to exist before either channel does
-anything. A `release` record is handed to `release::run` and never touches git. A `source` record
-needs `workspace` and an `install.sh` in it (`locate_checkout`). Then, in order: not a git
-checkout; **dirty tree** (`git status --porcelain -z --untracked-files=no`; files named; for
-`--check` a stderr warning instead); **held lock**; the upstream (`@{u}`, with a hint when there
-is none); `--dry-run` prints `fetch`, `log --oneline -n 20 HEAD..@{u}`, `pull --ff-only` and the
+anything. A `release` record is handed to `release::run` and never touches git — unless
+`[update] track = "develop"`, which is refused there: a track names a branch, `release.yml` builds
+tags only, and answering a release install with the release channel under a track it cannot have
+would make one word mean two things. A `source` record needs `workspace` and an `install.sh` in it
+(`locate_checkout`). Then, in order: not a git checkout; **dirty tree** (`git status --porcelain
+-z --untracked-files=no`; files named; for `--check` a stderr warning instead); **held lock**;
+**the branch** (`followed_branch`): `git rev-parse --abbrev-ref HEAD` must equal the track's
+branch (`main` for `release`, `develop` for `develop`), and the refusal names both — the ref comes
+from `[update] track`, never from `@{u}`, so a checkout parked on a feature branch (which has an
+upstream of its own) cannot become an update channel nobody chose; `--dry-run` prints `fetch`,
+`log --oneline -n 20 HEAD..origin/<branch>`, `merge --ff-only origin/<branch>` and the
 `install.sh` line and stops (it cannot say what is new without fetching, so it does not); `git
-fetch`; the list; `pull --ff-only` (only if the checkout is behind); `install.sh --upgrade`. The
+fetch`; the ref has to exist (`rev-parse --verify origin/<branch>^{commit}`, refused by name when
+the remote carries no such branch or is not called `origin`); the list; `merge --ff-only
+origin/<branch>` (only if the checkout is behind, and named explicitly so it does not depend on the
+branch's upstream being configured); `install.sh --upgrade`. The
 list is capped at 20 and always prefixed with the true count. "Current" means nothing to pull
 *and* the marker's commit equals HEAD, so a pulled-but-not-rebuilt checkout (a failed build, a
 manual `git pull`) still counts as behind, and the list then runs from the installed commit.
@@ -2616,7 +2626,10 @@ answer named (`v0.3.0`), and news means `Version::parse(latest) > installed`. A 
 is not a version — a commit id from before the install was a release, a captive portal — is not
 news, not an error. The request is `http::get` with a 2 s limit: `Reach::Public` (full SSRF
 vetting) for the built-in GitHub URL; `Reach::Anywhere` for a user-set `[update] remote`, which
-the user named and may be a LAN host. That is also the one place the tool does network I/O that
+the user named and may be a LAN host. Which built-in URL is `latest_question`'s one decision:
+`commits/main` for `[update] track = "release"`, `commits/develop` for `"develop"`, and a set
+`remote` wins over both — that function is the only place the track becomes a URL. That is also
+the one place the tool does network I/O that
 is not a provider call or a tool: `Fetch` calls the same function. The answer is parsed as a
 bare 40/64-hex body or JSON with `sha` (`Accept: application/vnd.github.sha` returns the
 former); anything else is a failed check and is not cached. Failures are never printed. A private
@@ -3312,7 +3325,7 @@ script CI runs. Numbers move; the shape does not. What the tests actually exerci
 | Area | Where | Covered |
 |------|-------|---------|
 | Config | `eclipse-core/src/config.rs` (34) | defaults (including `lock_wait_secs = 30`), TOML parse, unknown-policy rejection, env overrides and `api_key_env` precedence, XDG/`HOME` path derivation, explicit-vs-default missing file, starter config parses and matches defaults, refuses to overwrite, `auto_prune` default, `~` expansion, redaction of `api_key` and `web.auth_token` (the starter token itself is checked by the CLI integration tests); profile overlay merge, profile name validation, the environment/argument precedence, the default profile keeping the plain state dir, and plugin directory order; plus the in-place editor `setup` uses: filling a blank line, un-commenting a template key, not reaching into another section with the same key name, appending a missing section, and `0600` on the files it writes; `[tools] script` defaulting to `ask` and settable, and `scripts_dir` following the profile (the shared directory otherwise, always absolute) |
-| Update | `eclipse-core/src/update.rs` (21), `eclipse-cli/src/upgrade.rs` (17), `eclipse-cli/tests/upgrade.rs` (16) | marker missing/broken/tarball, cache once across two runs and silent when the server is down (loopback server), `off` and no-marker making no request, answer parsing, the ancestor rule; the badge outliving the notice (still there on the third run while `notified` has been spent), clearing from the rewritten marker alone, the short commit a source install names, `off` hiding a cached answer, a week-old answer not being claimed, and `refresh` writing the cache once per period with the request counted; missing marker, release marker and a prefix with no binary refused, a dirty tree refused naming the files with nothing fetched or changed, `--check` exit 0/1/2 against a local bare repo, `--dry-run` running no mutating command, a full upgrade then "already up to date", debug passthrough, a failed build then a rebuild, a non-fast-forward refused, a held session refused (`held_locks` in `session.rs`); the real `install.sh --no-build` writing and removing the marker; config and sessions byte-identical after an upgrade. All against local repos and loopback servers |
+| Update | `eclipse-core/src/update.rs` (22), `eclipse-cli/src/upgrade.rs` (23), `eclipse-cli/tests/upgrade.rs` (20) | marker missing/broken/tarball, cache once across two runs and silent when the server is down (loopback server), `off` and no-marker making no request, answer parsing, the ancestor rule; the badge outliving the notice (still there on the third run while `notified` has been spent), clearing from the rewritten marker alone, the short commit a source install names, `off` hiding a cached answer, a week-old answer not being claimed, and `refresh` writing the cache once per period with the request counted; missing marker, release marker and a prefix with no binary refused, a dirty tree refused naming the files with nothing fetched or changed, `--check` exit 0/1/2 against a local bare repo, `--dry-run` running no mutating command, a full upgrade then "already up to date", debug passthrough, a failed build then a rebuild, a non-fast-forward refused, a checkout on a branch the track does not name refused (with an upstream of its own, so `@{u}` would have followed it), a release install asked for the develop track refused, a remote with no `origin/develop` refused by name, the develop track reporting and fast-forwarding to develop and never to main (`--check` and a full upgrade, unit and through the binary), the track's URL chosen over main's unless `[update] remote` is set, a held session refused (`held_locks` in `session.rs`); the real `install.sh --no-build` writing and removing the marker; config and sessions byte-identical after an upgrade. All against local repos and loopback servers |
 | Update badge on screen | `eclipse-cli/src/tui/view.rs`, `eclipse-web/src/app.rs`, `crates/eclipse-gateway/src/schedule.rs` (1) | the row at 80 columns right-aligned on the first line of the live region with the readout still on the last one, and no row at all when the install is current (`TestBackend` frame); `GET /api/update` reporting the cache the CLI reads, refusing a `POST`, and hiding the badge under `check = "off"`; the gateway's journal line naming both numbers and saying nothing when nothing was asked |
 | Naming | `naming.rs` (5) | the first line becoming the name (collapsed, markdown noise stripped, punctuation-only refused), the cap cutting at a word and never inside a character, and `clean_reply` taking a JSON object while throwing away prose, the wrong key, eleven words, a full stop and the opening message handed back |
 | Cron | `cron.rs` (29) | a view carrying the next fire and what last ran, a schedule shown in the form an editor submits back (and `hourly` = `every 1h`), a draft refusing an empty prompt, a bad schedule (in the parser's words), a bad name and a `workdir` that is not a directory, a draft that says nothing about `enabled` still being enabled, a run reading back with its answer, its capped text and the count of what was cut, and a job switched off keeping its prompt and schedule while leaving `due` empty |
