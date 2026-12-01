@@ -497,6 +497,14 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
             term.style.green("already up to date:"),
             short(&head)
         )?;
+        // Nothing to install, but the config can still be a shape behind: a machine upgraded by
+        // `install.sh` (or one that took a build before this command existed) has the new binaries
+        // and the old file. Without this, the only way to migrate is to remember `config migrate`,
+        // and an upgrade is the moment a person expects their file to catch up. `--check` stays a
+        // read-only question and does not.
+        if !opts.check {
+            migrate_config(term, &marker.prefix)?;
+        }
         return Ok(Verdict::Current);
     }
 
