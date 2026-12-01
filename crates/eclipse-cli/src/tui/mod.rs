@@ -1323,6 +1323,22 @@ fn command(app: &mut App, cmd: &str) -> Command {
             ),
             (Some(_), name) => app.note(NoteKind::Warn, crate::profiles_cli::refusal(name)),
         },
+        // `#229`: what the long-lived process is doing — read-only, and the same report the plain
+        // REPL prints, from the same probe. `/platforms` adds the platform table, which has no
+        // rows yet; the alias is told apart by the word that was typed, not by `command.name`.
+        "/gateway" | "/platforms" => {
+            let snapshot = crate::gateway_view::probe(
+                &crate::gateway_view::System,
+                &eclipse_core::config::process_env,
+            );
+            let typed = cmd.split_whitespace().next().unwrap_or_default();
+            let report = if typed == "/platforms" {
+                crate::gateway_view::platforms(&snapshot, app.place.as_ref())
+            } else {
+                crate::gateway_view::text(&snapshot, app.place.as_ref())
+            };
+            app.note(NoteKind::Info, report.trim_end().to_string());
+        }
         // `#226`: the same switch the plain REPL flips, on the same flag — the readout is where
         // this front says it is on, and it repaints on the next frame.
         "/yolo" => match app.yolo.apply(arg) {
@@ -1897,6 +1913,7 @@ mod tests {
                 "/model",
                 "/id",
                 "/profile",
+                "/gateway",
                 "/settings",
                 "/set",
                 "/yolo",
@@ -1989,7 +2006,7 @@ mod tests {
         act(&mut a, key(KeyCode::Backspace));
         assert_eq!(menu_names(&a), ["/resume", "/settings", "/set", "/status"]);
         act(&mut a, key(KeyCode::Backspace));
-        assert_eq!(menu_names(&a).len(), 16, "back to the bare slash");
+        assert_eq!(menu_names(&a).len(), 17, "back to the bare slash");
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "an empty line has no menu");
 
