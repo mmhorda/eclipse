@@ -6,6 +6,16 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.10.1] — 2026-12-01
+
+### Fixed
+
+- **An upgrade with nothing to install now migrates the config too.** `config migrate` ran only on
+  the path that installs a binary, which left the case it exists for: a machine with the new build
+  and an old file (an `install.sh --upgrade`, or an install that took a build from before the
+  command existed). There `eclipse upgrade` answered "already up to date" and the file stayed a shape
+  behind, with `doctor`'s warning as the only pointer. `--check` still writes nothing.
+
 ## [0.10.0] — 2026-12-01
 
 ### Added
