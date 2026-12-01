@@ -21,6 +21,9 @@ pub struct Answer {
     pub text: String,
     pub refused: bool,
     pub clear_session: bool,
+    /// `Some` when the answer changed `/yolo`, so the page can paint the state the server is in
+    /// rather than remembering what was typed (#285). `None` is "nothing to say about it".
+    pub yolo: Option<bool>,
 }
 
 impl Answer {
@@ -29,6 +32,7 @@ impl Answer {
             text: text.into(),
             refused: false,
             clear_session: false,
+            yolo: None,
         }
     }
 
@@ -37,6 +41,7 @@ impl Answer {
             text: text.into(),
             refused: true,
             clear_session: false,
+            yolo: None,
         }
     }
 }
@@ -81,6 +86,7 @@ pub async fn serve(st: &AppState, command: &Command, arg: &str, session: Option<
             text: "a new session starts with the next message".to_string(),
             refused: false,
             clear_session: true,
+            yolo: None,
         },
         "/id" => Answer::said(match session.filter(|s| !s.is_empty()) {
             Some(id) => id.to_string(),
@@ -113,6 +119,27 @@ pub async fn serve(st: &AppState, command: &Command, arg: &str, session: Option<
                     Err((_, why)) => Answer::refused(why),
                 }
             }
+        },
+        // `#285`: the dashboard owns the switch now, and the answer is `Yolo::apply`'s sentence —
+        // the same words the terminal prints, because the wording lives in `eclipse-core` where
+        // both fronts read it. The page paints from the flag, not from what was typed.
+        "/yolo" => match st.yolo.apply(arg) {
+            Ok(mut said) => {
+                // The state sentence stays `Yolo::apply`'s, word for word. The count is the extra
+                // fact a browser owes the person who was not looking at every card (#285).
+                let unasked = st.unasked.load(std::sync::atomic::Ordering::Relaxed);
+                if unasked > 0 {
+                    said.push_str(&format!(
+                        "\n\n{} tool call(s) have run in this dashboard without a card.",
+                        unasked
+                    ));
+                }
+                Answer {
+                    yolo: Some(st.yolo.on()),
+                    ..Answer::said(said)
+                }
+            }
+            Err(why) => Answer::refused(why),
         },
         "/status" => Answer::said(status_readout(st, session)),
         "/settings" => Answer::said(settings_readout(st)),

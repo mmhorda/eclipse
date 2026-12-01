@@ -24,6 +24,12 @@
      over the transcript, so it never reflows the column it is reporting on. */
   #statsrow { position:relative; display:flex; align-items:baseline; gap:10px; padding:6px 20px 0; }
   #statsrow #stats { flex:1; padding:0; }
+  /* Approvals off, in the colour the UI reserves for "pay attention to this" (#285). Shown only
+     while it is on: the attribute is the server's answer, not a class the page toggles on its own. */
+  #statsrow #yolo { font:600 11px/1.4 ui-monospace, monospace; letter-spacing:.08em;
+    text-transform:uppercase; color:var(--bad); border:1px solid var(--bad);
+    border-radius:3px; padding:0 5px; }
+  #statsrow #yolo[hidden] { display:none; }
   #model { flex:none; background:transparent; color:var(--dim); border:1px solid var(--line);
     border-radius:999px; padding:1px 10px; font:11px/1.5 ui-monospace, monospace; cursor:pointer;
     max-width:40ch; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
@@ -499,6 +505,10 @@
     <!-- The effort the next turn carries, on the same row for the same reason as the model (#264):
          a session can be running a level nobody chose in the file, and that was invisible here.
          The title carries the sentence `/reasoning` prints — the long form does not fit a row. -->
+    <!-- `#285`: approvals off is a mode this dashboard is *in*, so it is a word on the same row as
+         the effort, in the alert colour, and it is on screen before the first card it does not
+         show. The server owns it: a reload shows what is really in force. -->
+    <span id="yolo" {{YOLO_ATTR}} title="{{YOLO_DETAIL}}">yolo</span>
     <span id="effort" class="{{EFFORT_CLASS}}" title="{{EFFORT_DETAIL}}">effort {{EFFORT}}</span>
     <!-- The model is the most-changed setting in the app, so it sits in the row that already
          answers "what is this doing", not under the wordmark styled as a footnote (#238). -->
@@ -567,6 +577,10 @@
   const openid = document.getElementById('openid');
 
   const stats = document.getElementById('stats');
+  // The switch `#285` added. A mode this dashboard is in has to be on screen while it is in
+  // force, which is the whole reason the terminal had a word on its bar and the browser did not.
+  const yoloChip = document.getElementById('yolo');
+  function paintYolo(on) { yoloChip.hidden = !on; }
   // What the process knows before a turn has run (#264). The context text comes from the same
   // `eclipse_core::contextbar` reading the CLI prints — the page does no arithmetic of its own, so
   // a reload shows the window and the tripwire instead of dropping to `ctx --`.
@@ -2106,6 +2120,9 @@
         // `/new` is a promise, not a switch: the page stops holding a session and the next
         // message opens one.
         if (data.clear_session) { sessionId = null; runId = null; markActive(); }
+        // `#285`: approvals off is a mode with a word on the stats row. It is painted from the
+        // server's answer, never from the line that was typed — a refusal must leave it alone.
+        if (data.yolo !== null && data.yolo !== undefined) paintYolo(data.yolo);
         break;
       case 'approval_request': showApproval(data); break;
       case 'approval_resolved': resolveApproval(data); break;

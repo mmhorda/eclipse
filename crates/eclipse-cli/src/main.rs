@@ -23,7 +23,9 @@ mod tui;
 mod ui;
 mod upgrade;
 mod web_cmd;
-mod yolo;
+// `yolo` moved to the core crate (#285): the dashboard needs the same switch and the same
+// wording, and a message worded twice is a message that says two different things.
+use eclipse_core::yolo;
 
 use anyhow::{bail, Context, Result};
 use approve::{DeferAll, SessionAllows, TtyApprover};

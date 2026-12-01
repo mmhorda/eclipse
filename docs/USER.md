@@ -665,6 +665,19 @@ session to turn the mode back off in — and the same goes for anything that run
 composer. Approvals for those are decided up front with `--yes` or `approval = "auto"`, which is
 a file or a flag somebody can find later.
 
+**In the dashboard.** `/yolo` works there too, and it is the one place where the state belongs to
+the *server* rather than to the tab that typed it: `eclipse-web` is one process serving every open
+tab, so the switch is read per run when the approval card would be built, and a reload shows what is
+actually in force instead of forgetting a mode that is still on. While it is on, the stats row
+carries a `YOLO` chip in the alert colour with the sentence above as its tooltip — before the first
+card it does not show, which is the whole point. Turning it off brings the cards back; nothing is
+ever written to `config.toml` from the browser either. The chip disappears on `/yolo off` and
+`yolo` never survives a restart, only a reload.
+
+The risk is worth stating plainly: with the chip on, every tool call in that dashboard — every
+`shell` line, every write — runs without anyone reading it. It is one click from the composer, in
+a browser that may be open in a tab somebody forgot about. If you are not watching it, turn it off.
+
 ### When nobody can answer: pending approvals
 
 A refusal is not always what you want. A cron job, a script, a dashboard tab you closed — in
