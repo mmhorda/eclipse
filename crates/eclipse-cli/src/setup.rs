@@ -14,7 +14,7 @@
 //! it says so and writes nothing: a half-written config is worse than none.
 
 use anyhow::{bail, Context, Result};
-use eclipse_core::config::{self, STARTER_CONFIG};
+use eclipse_core::config;
 use std::io::{BufRead, Write};
 use std::path::Path;
 
@@ -167,13 +167,11 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
     // A first run starts from the starter config, comments and all: the file the user ends up
     // reading should be the documented one, not a three-line minimum. A profile gets the
     // overlay starter instead — restating the base's every default would pin them.
-    let base = existing.clone().unwrap_or_else(|| {
-        if target.overlay() {
-            config::STARTER_PROFILE_CONFIG.to_string()
-        } else {
-            STARTER_CONFIG.to_string()
-        }
-    });
+    let base = match existing.clone() {
+        Some(text) => text,
+        None if target.overlay() => config::STARTER_PROFILE_CONFIG.to_string(),
+        None => config::starter_config()?,
+    };
     // The defaults are the *effective* values: for a profile that means base + overlay, so
     // Enter keeps what the program would actually use rather than what this file repeats.
     let effective = config::Config::load_with_profile(
@@ -199,7 +197,8 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
         }
         .filter(|v| !v.is_empty())
     };
-    let saved_key = config::dotenv_var(&dotenv, "ECLIPSE_API_KEY").filter(|k| !k.is_empty());
+    // No `.filter` here: an empty value in `.env` is already absent (one rule, in `Dotenv::load`).
+    let saved_key = config::dotenv_var(&dotenv, "ECLIPSE_API_KEY");
 
     println!();
     match (&target.profile, existing.is_none()) {

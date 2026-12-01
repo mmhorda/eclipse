@@ -577,7 +577,38 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
     // The binaries are new; the process is not. Say it and do it — the line that used to stand
     // here told the reader to remember to restart, which is the one thing a command should not do.
     after_the_binaries(term, runner, opts)?;
+    refresh_manual(term)?;
     Ok(Verdict::Upgraded)
+}
+
+/// Rewrite the manual beside the config, because it describes *this* build and the build just
+/// changed. Only where a page already exists: an install that never had one is one where nobody
+/// has asked, and an upgrade is not the moment to start writing into the config directory.
+///
+/// Best effort by design — an upgrade that swapped the binaries must not report a failure because
+/// a documentation page could not be written.
+fn refresh_manual(term: &mut Term) -> Result<()> {
+    let env = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
+    let Some(config_path) = eclipse_core::config::config_path(&env) else {
+        return Ok(());
+    };
+    let page = crate::docs_cli::page_path(&config_path);
+    if !page.exists() {
+        return Ok(());
+    }
+    let Ok(cfg) = eclipse_core::config::Config::load_with(Some(&config_path), &env) else {
+        return Ok(());
+    };
+    match crate::docs_cli::write_page(&config_path, &cfg, env!("CARGO_PKG_VERSION")) {
+        Ok(_) => writeln!(term.out, "{} {}", term.style.dim("manual:"), page.display())?,
+        Err(e) => writeln!(
+            term.out,
+            "{} could not rewrite {}: {e}",
+            term.style.yellow("warning:"),
+            page.display()
+        )?,
+    }
+    Ok(())
 }
 
 /// `systemctl --user …` for the gateway, in the shape the rest of this module runs commands in.

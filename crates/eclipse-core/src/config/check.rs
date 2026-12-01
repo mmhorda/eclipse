@@ -43,11 +43,30 @@ impl fmt::Display for UnknownKey {
 /// Fields that exist and are read, but serialise to nothing when unset, so the round trip cannot
 /// see them: `(table, key)`. Empty is not the same as absent, and a config that writes
 /// `fallback = []` is writing a real key.
+/// Keys that are read, but *disappear* from the loaded config when they hold an empty value.
+///
+/// Two reasons, one effect: `empty_is_none` turns `""` into `None` (a shipped config writes every
+/// secret, path and route as `""` or `"${VAR:-}"`, and an empty one means "not in use"), and the
+/// `Option` fields that a route or a hook owns are only visible when set. The comparison below is
+/// against the *loaded* config, so without this list the shipped file would report seven of its own
+/// keys as spellings nothing reads.
+///
+/// Adding a key here is a claim that an empty value means something; a key that is genuinely
+/// misspelled still shows up, because the spelling has to be one the struct holds.
 const KNOWN_WHEN_EMPTY: &[(&str, &str)] = &[
     ("provider", "fallback"),
     ("provider", "aux"),
     ("provider", "delegate"),
     ("provider", "route"),
+    ("provider", "api_key"),
+    ("provider", "api_key_env"),
+    ("provider", "profile"),
+    ("provider", "reasoning_effort"),
+    ("agent", "output_schema"),
+    ("web", "auth_token"),
+    ("web", "default_profile"),
+    ("update", "remote"),
+    ("update", "releases"),
 ];
 
 impl Config {
@@ -273,7 +292,7 @@ mod tests {
     fn the_starter_config_is_clean() {
         // The drift guard: every key the shipped starter file documents must be one this build
         // reads, so a field renamed without the starter following it fails here.
-        let found = keys(crate::config::STARTER_CONFIG);
+        let found = keys(&crate::config::starter_config().unwrap());
         assert_eq!(found, [] as [String; 0]);
     }
 

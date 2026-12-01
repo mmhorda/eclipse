@@ -187,7 +187,7 @@ impl fmt::Display for Setting {
 /// A field of type `Option<T>` that is `None` by default has no TOML representation, so the
 /// derived catalogue cannot see it. This list is the exception, and the test below is what keeps
 /// it honest.
-const ABSENT_BY_DEFAULT: &[(&str, &str, Kind)] = &[
+pub(crate) const ABSENT_BY_DEFAULT: &[(&str, &str, Kind)] = &[
     // `[provider]`: everything `provider.rs` reads and a default config does not write.
     ("provider", "api_key", Kind::Str),
     ("provider", "api_key_env", Kind::Str),
@@ -979,7 +979,8 @@ mod tests {
     /// field off so an undeclared backend is handed nothing.
     #[test]
     fn the_reasoning_key_reports_the_shipped_default_as_value_and_default() {
-        let fresh = super::super::parse_text(super::super::STARTER_CONFIG).expect("the starter");
+        let fresh = super::super::parse_text(&super::super::starter_config().unwrap())
+            .expect("the starter");
         let row = fresh
             .setting("provider.reasoning_effort")
             .expect("the key is in the catalogue");

@@ -6,6 +6,36 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Changed
+
+- **`config.toml` is settings only, and the manual is generated (`eclipse config docs`).** The
+  shipped file used to be a 267-line document — 215 lines of commentary around 26 live keys — so
+  finding a setting meant reading prose, and the two had already drifted apart. It is now every
+  setting this build reads, one key per line, in the section named after the thing it configures,
+  with a three-line header and nothing else. The explanations did not disappear: they moved into
+  a manual rendered from the same table `config keys`, the settings window and the dashboard
+  already read, so a key cannot be described one way in a document and another way in the program.
+  `eclipse config docs` writes `~/.eclipse/docs/configuration.html` (self-contained: no fonts, no
+  scripts, no requests), `--format text` prints it, `--format json` prints the same rows for a
+  model to read, and `eclipse config explain <key>` answers for one key. `config init` writes the
+  page, and `eclipse upgrade` rewrites it, so the manual always describes the binary you have.
+- **An empty value means "not in use", everywhere.** `provider.api_key = "${OPENAI_API_KEY:-}"`
+  with no variable now loads as *no key* rather than an empty one, `base_url = ""` is no base URL,
+  and in `.env` a `NAME=` line is a variable that is not set — a later empty line unsets an
+  earlier value, so a profile can empty what the shared file set. This is what makes a complete
+  file safe to ship: a key whose off state is empty can be present without imposing anything.
+  Related: `aux = ""` and `delegate = ""` used to be refused as empty route names; they are now
+  "no route", which is what the shipped file says.
+- **`.env` ships as the full list.** `config init` writes every variable this build reads, all
+  empty except the dashboard token it generates — including `ECLIPSE_WEB_USER` and
+  `ECLIPSE_WEB_PASSWORD_HASH`, which an install made before the sign-in existed does not have.
+  The manual marks each one with where it belongs: `.env`, the shell only (`ECLIPSE_HOME`,
+  `ECLIPSE_CONFIG`, `ECLIPSE_PROFILE` are read before `.env` is opened), or set by the tool itself.
+- **The file says which version wrote it.** `config_version = 1` is the first line after the
+  header: the shape of the file, not the release. It is metadata, not a setting — `config set`
+  refuses it — and it is what a later release needs in order to add a key without touching a value
+  you chose.
+
 ### Added
 
 - **An update track: `[update] track = "release"` | `"develop"` (#305).** `release` keeps what

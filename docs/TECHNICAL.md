@@ -482,6 +482,36 @@ no `--force`, no merge and no marker block inside these three, because unlike `c
 cannot be regenerated from anything the tool knows. `config init` and `setup` are the only callers,
 and `install.sh` runs neither under `--upgrade`, so an upgrade cannot reach `memory/` at all (#295).
 
+**The settings file is generated, and the manual is generated from the same place.** `starter_config()`
+serialises `Config::default()`, adds [`settings::ABSENT_BY_DEFAULT`] for the keys whose only default
+is absence, applies `SHIPPED_SPELLING` (the `Option<String>` keys and the two write policies), and
+renders sections in a fixed order. So a field added to a struct reaches the next `config init`
+without a second edit, and `the_starter_config_carries_every_setting_the_build_reads` compares the
+file's keys against `Config::settings()` — the assertion is against the catalogue, not against a
+list written beside it.
+
+Two kinds of line, and the difference is the convention: `key = value` is in use, `key = ""` is not
+in use, and `# key =` is a key whose "off" state no value could express (a temperature, a cap, a
+colour). TOML has no empty number, so absence is the spelling and a comment is how the file still
+shows the key. `settings::set_in_text` turns a commented line into a real one, which is why
+`config set` works on a key the file does not yet set.
+
+`empty_is_none` (a `serde` `deserialize_with` on the eleven `Option<String>` file fields) is what
+makes `api_key = "${X:-}"` mean "no key" rather than "the empty key" when `X` is unset — without it
+the request goes out with a bearer header holding nothing and the failure appears at the far end.
+The same rule is applied to `.env` in one place (`Dotenv::load` drops an empty assignment, and a
+later empty line *removes* an earlier value), which is what lets the shipped `.env` name every
+variable and set none. `KNOWN_WHEN_EMPTY` in `config/check.rs` exists because that rule makes those
+keys disappear from the *loaded* config: without it the shipped file reports seven of its own keys
+as spellings nothing reads.
+
+The manual (`eclipse-cli/src/docs_cli.rs`) renders `config docs`: `html` beside the config, `json`
+and `text` to stdout, plus `config explain <key>`. The words come from `settings::about` and
+`settings::choices` — the same two tables the settings window and `config keys` read — so a key
+cannot be explained one way in a page and another way in the program. `ENV_ABOUT` does the same for
+the variables, and a source scan (`every_environment_variable_the_build_reads_is_classified`) fails
+the build when a new `ECLIPSE_*` literal appears in no list.
+
 **Writes.** `memory` is the only built-in tool that writes outside the workspace, and it exists
 to write exactly one configured file. Every mutation goes through one path: take
 `<file>.lock` with `flock` (5 s wait, then a config error naming the file), read, decide, check
@@ -3333,7 +3363,7 @@ script CI runs. Numbers move; the shape does not. What the tests actually exerci
 
 | Area | Where | Covered |
 |------|-------|---------|
-| Config | `eclipse-core/src/config.rs` (35) | defaults (including `lock_wait_secs = 30`), TOML parse, unknown-policy rejection, env overrides and `api_key_env` precedence, XDG/`HOME` path derivation, explicit-vs-default missing file, starter config parses and matches defaults, refuses to overwrite, `auto_prune` default, `~` expansion, redaction of `api_key` and `web.auth_token` (the starter token itself is checked by the CLI integration tests); profile overlay merge, profile name validation, the environment/argument precedence, the default profile keeping the plain state dir, and plugin directory order; plus the in-place editor `setup` uses: filling a blank line, un-commenting a template key, not reaching into another section with the same key name, appending a missing section, and `0600` on the files it writes; `[tools] script` defaulting to `ask` and settable, and `scripts_dir` following the profile (the shared directory otherwise, always absolute); and the context starters: all three seeded where absent, re-seeding a directory that has them creating nothing and rewriting none of the three byte for byte, a profile that has never been used seeded exactly as a base install is, and an existing profile's files never rewritten (#295) |
+| Config | `eclipse-core/src/config.rs` (35) | defaults (including `lock_wait_secs = 30`), TOML parse, unknown-policy rejection, env overrides and `api_key_env` precedence, XDG/`HOME` path derivation, explicit-vs-default missing file, starter config parses and matches defaults, refuses to overwrite, `auto_prune` default, `~` expansion, redaction of `api_key` and `web.auth_token` (the starter token itself is checked by the CLI integration tests); profile overlay merge, profile name validation, the environment/argument precedence, the default profile keeping the plain state dir, and plugin directory order; plus the in-place editor `setup` uses: filling a blank line, un-commenting a template key, not reaching into another section with the same key name, appending a missing section, and `0600` on the files it writes; `[tools] script` defaulting to `ask` and settable, and `scripts_dir` following the profile (the shared directory otherwise, always absolute); and the context starters: all three seeded where absent, re-seeding a directory that has them creating nothing and rewriting none of the three byte for byte, a profile that has never been used seeded exactly as a base install is, and an existing profile's files never rewritten (#295); and the shipped file itself: every catalogue key present, no prose beyond the three header lines, the hooks block the build defaults to, nothing `config check` calls unread, `config_version` stamped, the `.env` template naming every variable and setting none, an empty `.env` assignment reading as absent, a later empty line unsets an earlier one, an empty `Option<String>` loading as `None` through both `""` and `${VAR:-}`, and a source scan that fails when a new `ECLIPSE_*` literal is in none of the three classification lists |
 | Update | `eclipse-core/src/update.rs` (22), `eclipse-cli/src/upgrade.rs` (23), `eclipse-cli/tests/upgrade.rs` (21) | marker missing/broken/tarball, cache once across two runs and silent when the server is down (loopback server), `off` and no-marker making no request, answer parsing, the ancestor rule; the badge outliving the notice (still there on the third run while `notified` has been spent), clearing from the rewritten marker alone, the short commit a source install names, `off` hiding a cached answer, a week-old answer not being claimed, and `refresh` writing the cache once per period with the request counted; missing marker, release marker and a prefix with no binary refused, a dirty tree refused naming the files with nothing fetched or changed, `--check` exit 0/1/2 against a local bare repo, `--dry-run` running no mutating command, a full upgrade then "already up to date", debug passthrough, a failed build then a rebuild, a non-fast-forward refused, a checkout on a branch the track does not name refused (with an upstream of its own, so `@{u}` would have followed it), a release install asked for the develop track refused, a remote with no `origin/develop` refused by name, the develop track reporting and fast-forwarding to develop and never to main (`--check` and a full upgrade, unit and through the binary), the track's URL chosen over main's unless `[update] remote` is set, a held session refused (`held_locks` in `session.rs`); the real `install.sh --no-build` writing and removing the marker, and a real `install.sh --upgrade` leaving the three context files byte for byte beside a config it does not touch (#295); config and sessions byte-identical after an upgrade. All against local repos and loopback servers |
 | Update badge on screen | `eclipse-cli/src/tui/view.rs`, `eclipse-web/src/app.rs`, `crates/eclipse-gateway/src/schedule.rs` (1) | the row at 80 columns right-aligned on the first line of the live region with the readout still on the last one, and no row at all when the install is current (`TestBackend` frame); `GET /api/update` reporting the cache the CLI reads, refusing a `POST`, and hiding the badge under `check = "off"`; the gateway's journal line naming both numbers and saying nothing when nothing was asked |
 | Naming | `naming.rs` (5) | the first line becoming the name (collapsed, markdown noise stripped, punctuation-only refused), the cap cutting at a word and never inside a character, and `clean_reply` taking a JSON object while throwing away prose, the wrong key, eleven words, a full stop and the opening message handed back |
