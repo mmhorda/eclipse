@@ -6,6 +6,8 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.11.3] — 2026-12-01
+
 ### Fixed
 
 - **The stats row survives a session change, and stops inventing a context window** (#344). The row
