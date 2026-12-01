@@ -1117,12 +1117,22 @@ async fn index(State(st): State<Shared>, headers: HeaderMap) -> Html<String> {
         .map(|s| {
             // `data-updated` is what the page groups by: Today, Yesterday, and so on are the
             // reader's own midnight, so the bucket is decided there and the server only says when.
+            //
+            // `data-cost` is the last turn's numbers, escaped for an attribute: the first click
+            // after a reload must paint the row before the list has been re-fetched (#344).
+            let cost = s
+                .cost
+                .as_ref()
+                .and_then(|c| serde_json::to_string(c).ok())
+                .map(|json| escape_html(&json))
+                .unwrap_or_default();
             format!(
-                "<li class=\"session\" data-id=\"{}\" data-updated=\"{}\" data-pinned=\"{}\" data-archived=\"{}\"><div class=\"name\">{}{}</div></li>",
+                "<li class=\"session\" data-id=\"{}\" data-updated=\"{}\" data-pinned=\"{}\" data-archived=\"{}\" data-cost=\"{}\"><div class=\"name\">{}{}</div></li>",
                 escape_html(&s.id),
                 s.updated_ms,
                 if s.pinned { "1" } else { "0" },
                 if s.archived { "1" } else { "0" },
+                cost,
                 if s.pinned { "\u{2605} " } else { "" },
                 escape_html(&s.tagged_label())
             )
@@ -1131,23 +1141,22 @@ async fn index(State(st): State<Shared>, headers: HeaderMap) -> Html<String> {
     let status = st.config_error.as_deref().unwrap_or("");
     let model = st.current_model();
     let model = model.as_deref().unwrap_or("(not configured)");
-    // `#264`: the read-out is not empty before the first turn. The window and the compaction
-    // threshold are facts about the process, so the page can show `ctx --/328K ░░░░░░░░│░` — what
-    // the terminal shows — instead of `ctx --`, and the effort in force is likewise a fact about
-    // the process rather than about a turn.
-    let (ctx, effort, effort_detail, effort_session) = match st.agent.as_deref() {
+    // The effort in force is a fact about the process rather than about a turn, so it is rendered
+    // into the page and survives a reload (`#264`).
+    //
+    // The context row is the other way round (`#344`): a window is a fact about *a model*, and the
+    // model at serve time need not be the one that ran or the one about to. It used to be baked in
+    // here as `ctx --/328K ░░░░░░░░│░`, which is how the same session could show 262K while it ran
+    // and 328K the moment you navigated. The row now arrives from the store (a session's recorded
+    // turn) or from a live `stats` event, and shows `ctx --` when neither exists — because nothing
+    // has been measured yet.
+    let (effort, effort_detail, effort_session) = match st.agent.as_deref() {
         Some(agent) => {
             let report = agent.reasoning_report();
             let sentence = report.sentence();
-            (
-                agent.context_reading(None).text(12),
-                report.label,
-                sentence,
-                report.session,
-            )
+            (report.label, sentence, report.session)
         }
         None => (
-            "ctx --".to_string(),
             eclipse_core::reasoning::NOT_SENT.to_string(),
             "no provider is configured: there is no effort to be in force".to_string(),
             false,
@@ -1158,7 +1167,10 @@ async fn index(State(st): State<Shared>, headers: HeaderMap) -> Html<String> {
             .replace("{{PALETTE}}", &palette_css())
             .replace("{{CSRF}}", &escape_html(&csrf))
             .replace("{{MODEL}}", &escape_html(model))
-            .replace("{{CTX}}", &escape_html(&ctx))
+            // `#344`: there is no `{{CTX}}` any more. The row is painted from a session's recorded
+            // turn or from a live one, never from a window frozen into the HTML when the page was
+            // served — that string was a fact about the model at serve time, printed as though it
+            // were the one about to run.
             .replace("{{EFFORT}}", &escape_html(&effort))
             .replace("{{EFFORT_DETAIL}}", &escape_html(&effort_detail))
             .replace(
@@ -1285,6 +1297,10 @@ async fn list_sessions(State(st): State<Shared>, Query(list): Query<ListQuery>) 
                         "id": s.id, "messages": s.messages, "updated_ms": s.updated_ms,
                         "preview": s.preview, "title": s.title, "pinned": s.pinned,
                         "archived": s.archived,
+                        // `#344`: what the last turn cost, so the row the reader clicks already
+                        // knows it. Null for a session that has never finished a turn, which the
+                        // page draws as `--` rather than as a zero.
+                        "cost": s.cost,
                         "subagent": s.subagent().map(|o| json!({"parent": o.parent, "route": o.route})),
                     })
                 })
@@ -5396,8 +5412,24 @@ mod tests {
         );
         assert!(html.contains(">effort not sent</span>"), "{html:.0}");
         assert!(
-            !html.contains("{{EFFORT}}") && !html.contains("{{CTX}}"),
+            !html.contains("{{EFFORT}}"),
             "every placeholder is filled on the way out"
+        );
+        // `#344`: the context row is not a fact about the page, it is a fact about a turn. The
+        // window that used to be rendered here belonged to whichever model was configured when the
+        // request came in, which is how one session could show 262K while running and 328K the
+        // moment the reader navigated.
+        assert!(
+            !html.contains("{{CTX}}") && !html.contains("CTX0"),
+            "the page-load window is gone, not merely unfilled"
+        );
+        assert!(
+            html.contains("ctx -- · first --"),
+            "an unmeasured row states no denominator"
+        );
+        assert!(
+            html.contains("li.dataset.cost = s.cost"),
+            "the sidebar's rows carry what the session last cost, so a click needs no request"
         );
         // Keyboard: one level at a time, and focus goes back where it came from.
         assert!(html.contains("focusRow"), "arrows walk the rows");
@@ -5956,7 +5988,9 @@ mod tests {
             stats["effort_detail"]
         );
         assert!(
-            INDEX_HTML.contains("case 'stats':\n        stats.textContent = statsLine(data);")
+            INDEX_HTML.contains(
+                "case 'stats':\n        // A turn in flight is the one row that is current"
+            ) && INDEX_HTML.contains("paintLive(data);")
                 && INDEX_HTML.contains("if (data.effort) setEffort("),
             "the page has to put the event in the bar, or the numbers go nowhere"
         );
@@ -6049,9 +6083,9 @@ mod tests {
         for needle in [
             "id=\"stats\"",
             "const UNKNOWN = '--'",
-            // `#264`: the context field is the server's own string, so a client that reported
-            // nothing still draws the window it was told about rather than a blanket `ctx --`.
-            "const ctx = d.ctx || CTX0;",
+            // `#264` and `#344`: the context field is the server's own string, and with nothing
+            // measured there is no window to fall back to — the page-load one is gone.
+            "const ctx = d.ctx || 'ctx --';",
             "'first ' + duration(d.ttft_ms)",
         ] {
             assert!(INDEX_HTML.contains(needle), "the page draws {needle}");

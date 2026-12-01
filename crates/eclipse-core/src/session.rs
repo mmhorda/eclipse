@@ -28,7 +28,44 @@ pub struct Record {
     pub message: Message,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What the last turn on a session cost, kept in the store so a row can be honest about a
+/// session nothing is running any more (#344).
+///
+/// The numbers are a **snapshot of one turn**, not a dimension of the session, which is why they
+/// live in one JSON column rather than a column per counter: the counter set moves (a cache-write
+/// field, reasoning tokens), and a `sessions.db` should not grow a migration every time the usage
+/// struct does. A blob that will not parse reads as absent — the same thing the dashboard shows
+/// for a session that never ran — so a corrupt record can never be mistaken for a measurement.
+///
+/// `ctx` is the server's own string (`eclipse_core::contextbar`), rendered when the turn
+/// finished. Storing the string rather than its inputs is the point: the dashboard paints what
+/// the terminal prints, and neither surface recomputes a denominator (#264).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TurnCost {
+    /// Unix milliseconds, when the turn's accounting was written.
+    pub at_ms: u64,
+    /// `ctx 121K/262K ██████░░░░│░ 46%`, from the reader the CLI uses.
+    pub ctx: String,
+    #[serde(default)]
+    pub prompt_tokens: Option<u64>,
+    #[serde(default)]
+    pub completion_tokens: Option<u64>,
+    #[serde(default)]
+    pub cached_tokens: Option<u64>,
+    #[serde(default)]
+    pub ttft_ms: Option<u64>,
+    #[serde(default)]
+    pub latency_ms: Option<u64>,
+    /// Absent when the model counted nothing or the clock did not move.
+    #[serde(default)]
+    pub tokens_per_sec: Option<f64>,
+    /// The denominator that was in force for that turn — a fact about that model, not about the
+    /// one selected now.
+    #[serde(default)]
+    pub window_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct SessionInfo {
     pub id: String,
     pub messages: usize,
@@ -46,6 +83,9 @@ pub struct SessionInfo {
     /// Set with `archive`: out of every listing, still in the search, and out of a prune's
     /// reach unless the prune asks for it (`#240`).
     pub archived: bool,
+    /// The last turn's numbers, so a row can show what a session cost without a run in flight
+    /// (#344). `None` for a session that has never finished a turn.
+    pub cost: Option<TurnCost>,
 }
 
 /// What a subagent session says about itself: the session whose run started it and the route
@@ -1082,6 +1122,46 @@ impl SessionStore {
         })
     }
 
+    /// Record what a turn cost, as one JSON snapshot beside the session (#344).
+    ///
+    /// `updated_ms` is deliberately untouched: this is bookkeeping about a turn, not activity in
+    /// the session, and a write that reordered the list would make a session nobody is talking to
+    /// jump to the top of `Today`.
+    ///
+    /// A write against a session that no longer exists is not an error. The turn had already
+    /// happened; the record goes with the transcript it describes, and a run whose session was
+    /// deleted mid-flight must not fail over its own bookkeeping.
+    pub fn set_last_cost(&self, id: &str, cost: &TurnCost) -> Result<()> {
+        validate_id(id)?;
+        let body = serde_json::to_string(cost)
+            .map_err(|e| Error::Session(format!("a turn's cost did not encode: {e}")))?;
+        self.with_db(|db| {
+            db.conn.execute(
+                "UPDATE sessions SET last_cost = ?2 WHERE id = ?1",
+                params![id, body],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The last turn's numbers for one session, or `None` — never having run and having lost the
+    /// record are the same answer here, because both mean "there is nothing honest to show".
+    pub fn last_cost(&self, id: &str) -> Result<Option<TurnCost>> {
+        validate_id(id)?;
+        self.with_db(|db| {
+            let body: Option<String> = db
+                .conn
+                .query_row(
+                    "SELECT last_cost FROM sessions WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            Ok(body.and_then(|s| serde_json::from_str::<TurnCost>(&s).ok()))
+        })
+    }
+
     /// Pin or unpin a session: a pinned one sorts first in every listing and no retention
     /// policy deletes it. The transcript is left untouched.
     pub fn set_pinned(&self, id: &str, pinned: bool) -> Result<()> {
@@ -1429,7 +1509,7 @@ impl SessionStore {
     fn list_rows(&self, include_archived: bool) -> Result<Vec<SessionInfo>> {
         self.with_db(|db| {
             let mut stmt = db.conn.prepare(
-                "SELECT id, title, preview, messages, updated_ms, origin, pinned, archived
+                "SELECT id, title, preview, messages, updated_ms, origin, pinned, archived, last_cost
                    FROM sessions
                   WHERE archived = 0 OR ?1
                   ORDER BY pinned DESC, updated_ms DESC, id DESC",
@@ -1439,6 +1519,7 @@ impl SessionStore {
                 let messages: i64 = r.get(3)?;
                 let pinned: i64 = r.get(6)?;
                 let archived: i64 = r.get(7)?;
+                let cost: Option<String> = r.get(8)?;
                 Ok(SessionInfo {
                     id: r.get(0)?,
                     title: r.get(1)?,
@@ -1448,6 +1529,9 @@ impl SessionStore {
                     origin: r.get(5)?,
                     pinned: pinned != 0,
                     archived: archived != 0,
+                    // A blob that will not parse reads as absent: the row then shows `--` rather
+                    // than a number nobody can vouch for.
+                    cost: cost.and_then(|s| serde_json::from_str::<TurnCost>(&s).ok()),
                 })
             })?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -1734,6 +1818,12 @@ impl Db {
             )
             .map_err(db_err(&path))?;
         }
+        // `#344`: the last turn's numbers, as one JSON snapshot. Nullable on purpose — a session
+        // that has never finished a turn has none, and "no record" must not look like a zero.
+        if !has_column(&conn, "sessions", "last_cost").map_err(db_err(&path))? {
+            conn.execute_batch("ALTER TABLE sessions ADD COLUMN last_cost TEXT")
+                .map_err(db_err(&path))?;
+        }
         // `title_source` says who wrote a title and `title_note` says what happened to the naming
         // attempt, which is also what stops a second one. Added as a pair: a database with one and
         // not the other would open and then fail on the first `NULL` it read.
@@ -1911,7 +2001,8 @@ CREATE TABLE IF NOT EXISTS sessions (
   pinned      INTEGER NOT NULL DEFAULT 0,
   archived    INTEGER NOT NULL DEFAULT 0,
   title_source TEXT,
-  title_note  TEXT
+  title_note  TEXT,
+  last_cost   TEXT
 );
 CREATE INDEX IF NOT EXISTS sessions_by_activity ON sessions(updated_ms DESC);
 CREATE TABLE IF NOT EXISTS messages (
@@ -2546,6 +2637,109 @@ mod tests {
                 .unwrap(),
             PrunePlan::default(),
             "one session, newest one kept"
+        );
+    }
+
+    #[test]
+    fn a_database_from_before_the_cost_record_gains_the_column_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let dir = dir.path().join("sessions");
+            std::fs::create_dir_all(&dir).unwrap();
+            let conn = Connection::open(dir.join(DB_FILE)).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (
+                   id TEXT PRIMARY KEY, created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL,
+                   title TEXT, preview TEXT, messages INTEGER NOT NULL DEFAULT 0,
+                   origin TEXT NOT NULL DEFAULT 'native');
+                 INSERT INTO sessions (id, created_ms, updated_ms, preview, messages, origin)
+                   VALUES ('s1', 1, 2, 'an old session', 1, 'native');",
+            )
+            .unwrap();
+        }
+        let store = store(dir.path());
+        assert!(
+            store.last_cost("s1").unwrap().is_none(),
+            "an old row has no turn behind it, and no record is not a zero"
+        );
+        let prompt = 1_234_u64;
+        let cost = TurnCost {
+            at_ms: 7,
+            ctx: "ctx 1.2K/8K ░░░░░░░░░░│░ 15%".to_string(),
+            prompt_tokens: Some(prompt),
+            ..TurnCost::default()
+        };
+        store.set_last_cost("s1", &cost).unwrap();
+        assert_eq!(store.last_cost("s1").unwrap(), Some(cost));
+    }
+
+    /// The row a person reads says what a session cost, and says it after the page that paid for
+    /// it is gone (#344). The listing is where it has to arrive: opening a session costs no
+    /// request of its own, so the sidebar's row and the stats row cannot describe one session
+    /// differently.
+    #[test]
+    fn a_turn_writes_its_cost_and_the_listing_reads_it_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.new_id();
+        transcript(&store, &id);
+        assert!(
+            store.list().unwrap()[0].cost.is_none(),
+            "a session with no finished turn has nothing to say about one"
+        );
+        let prompt = 30_000_u64;
+        let cached = 28_000_u64;
+        let cost = TurnCost {
+            at_ms: 1_700_000_000_000,
+            ctx: "ctx 30K/262K ██░░░░░░░░│░ 11%".to_string(),
+            prompt_tokens: Some(prompt),
+            completion_tokens: Some(400),
+            cached_tokens: Some(cached),
+            ttft_ms: Some(800),
+            latency_ms: Some(13_000),
+            tokens_per_sec: Some(63.0),
+            window_tokens: Some(262_144),
+        };
+        store.set_last_cost(&id, &cost).unwrap();
+        let listed = &store.list().unwrap()[0];
+        assert_eq!(listed.cost.as_ref(), Some(&cost));
+        let ctx = listed
+            .cost
+            .as_ref()
+            .map(|c| c.ctx.as_str())
+            .unwrap_or_default();
+        assert!(
+            ctx.contains("262K"),
+            "the denominator the listing carries is the one that turn ran against: {ctx:?}"
+        );
+    }
+
+    /// A cost write is bookkeeping, not activity: a session that is not being talked to must not
+    /// jump to the top of `Today` because a turn of its own finished hours ago.
+    #[test]
+    fn recording_a_cost_does_not_move_the_session_up_the_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let older = store.new_id();
+        let newer = store.new_id();
+        transcript(&store, &older);
+        transcript(&store, &newer);
+        let before: Vec<String> = store.list().unwrap().into_iter().map(|s| s.id).collect();
+        let target = before.last().expect("two sessions").clone();
+        store
+            .set_last_cost(
+                &target,
+                &TurnCost {
+                    at_ms: 1,
+                    ctx: "ctx --".to_string(),
+                    ..TurnCost::default()
+                },
+            )
+            .unwrap();
+        let after: Vec<String> = store.list().unwrap().into_iter().map(|s| s.id).collect();
+        assert_eq!(
+            before, after,
+            "the order is the store's, and a cost is not a move"
         );
     }
 

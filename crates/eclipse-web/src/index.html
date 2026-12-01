@@ -365,6 +365,9 @@
   #openname { font-weight:600; overflow-wrap:anywhere; }
   #openid { color:var(--faint); font:11px/1.4 ui-monospace, monospace; }
   #stats { font:12px/1.4 ui-monospace, monospace; color:var(--dim); padding:6px 20px 0; text-align:center; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  /* A row describing a turn nobody is watching (#344): the suffix says so in words, and the
+     dimming says it before the words are read. Opacity, not a colour — the palette owns colour. */
+  #stats.last { opacity:.72; }
   #cron { display:block; width:100%; margin:0 0 8px; background:transparent; color:var(--dim);
     border:1px solid var(--line); border-radius:8px; padding:5px 0; cursor:pointer; }
   #cron:hover, #cron.on { color:var(--fg); border-color:var(--accent); }
@@ -510,7 +513,7 @@
   </section>
   <div id="log"></div>
   <div id="statsrow">
-    <div id="stats" title="the same numbers the CLI prints above its prompt">{{CTX}} · first -- · wall -- · ↑-- t/s · ⚡--</div>
+    <div id="stats" title="the same numbers the CLI prints above its prompt">ctx -- · first -- · wall -- · ↑-- t/s · ⚡--</div>
     <!-- The effort the next turn carries, on the same row for the same reason as the model (#264):
          a session can be running a level nobody chose in the file, and that was invisible here.
          The title carries the sentence `/reasoning` prints — the long form does not fit a row. -->
@@ -597,7 +600,6 @@
   // What the process knows before a turn has run (#264). The context text comes from the same
   // `eclipse_core::contextbar` reading the CLI prints — the page does no arithmetic of its own, so
   // a reload shows the window and the tripwire instead of dropping to `ctx --`.
-  const CTX0 = "{{CTX}}";
   const EFFORT0 = "{{EFFORT}}";
   const EFFORT_DETAIL0 = "{{EFFORT_DETAIL}}";
   const effortEl = document.getElementById('effort');
@@ -871,7 +873,12 @@
     // The context field is the server's, character for character: `eclipse_core::contextbar`
     // builds `ctx 12.3K/328K ██░░░░░░│░░ 4%` and the CLI prints the same call's answer, so the two
     // surfaces cannot disagree about a denominator or a percentage (#264).
-    const ctx = d.ctx || CTX0;
+    //
+    // There is no page-load fallback any more (#344). The row used to fall back to a window baked
+    // into the HTML when the page was served, which is a fact about a model that may not be the
+    // one that ran, printed as though it were the one about to run. Nothing is measured until a
+    // turn finishes, so nothing is drawn: `ctx --` is the honest row.
+    const ctx = d.ctx || 'ctx --';
     const cache = (typeof d.cached_tokens !== 'number')
       ? '⚡' + UNKNOWN
       : '⚡' + tokens(d.cached_tokens) +
@@ -895,10 +902,60 @@
     effortEl.classList.toggle('session', !!session);
   }
 
+  // What the row's title says while it is about now, beside the painters that write it. The markup
+  // carries the same sentence; a reload shows it until a turn replaces it.
+  const LIVE_TITLE = 'the same numbers the CLI prints above its prompt';
+
+  // How long ago, for a row that is showing a turn nobody is watching (#344). Short, because it
+  // rides on a line that is already dense, and `now` never prints — a live turn has no suffix.
+  function ago(at) {
+    if (!at) return '';
+    const s = Math.max(0, Math.round((Date.now() - at) / 1000));
+    if (s < 45) return 'just now';
+    if (s < 5400) return Math.round(s / 60) + 'm ago';
+    if (s < 172800) return Math.round(s / 3600) + 'h ago';
+    return Math.round(s / 86400) + 'd ago';
+  }
+
+  // The row after a turn finished: `last 4m ago` says whose numbers these are. Without it a
+  // denominator from a model you stopped using an hour ago reads as the one in force, which is
+  // exactly the "wrong context size" the row was reported for.
+  function paintCost(cost) {
+    stats.classList.toggle('last', !!cost);
+    stats.title = cost
+      ? 'the last turn in this session, ' + ago(cost.at_ms) + ' — send a message for the current one'
+      : LIVE_TITLE;
+    stats.textContent = cost
+      ? statsLine(cost) + ' · ' + ago(cost.at_ms)
+      : statsLine({});
+  }
+
+  // The one row that is about now. Separate from `paintCost` because a live turn has no age to
+  // name, and `paintCost(null)` would have to mean two things.
+  function paintLive(d) {
+    stats.classList.remove('last');
+    stats.title = LIVE_TITLE;
+    stats.textContent = statsLine(d);
+  }
+
+  // What the store says this session's last turn cost, read off the row it was opened from. The
+  // list carries it, so opening a session costs no request of its own.
+  function costOf(id) {
+    if (!id) return null;
+    for (const li of list.children) {
+      if (li.dataset.id !== id) continue;
+      try { return li.dataset.cost ? JSON.parse(li.dataset.cost) : null; }
+      catch (e) { return null; }
+    }
+    return null;
+  }
+
   function clearStats() {
-    // Only the turn's numbers go. The effort is a fact about the process, not about the last
-    // request, so opening another session must not blank it (#264).
-    stats.textContent = statsLine({});
+    // Only the turn's numbers are repainted, and they come from the store rather than from nothing:
+    // the effort is a fact about the process, not about the last request, so opening another
+    // session must not blank it (#264), and the numbers do not vanish because the pane changed
+    // (#344).
+    paintCost(costOf(sessionId));
   }
 
   function markActive() {
@@ -943,6 +1000,9 @@
     li.dataset.pinned = s.pinned ? '1' : '0';
     // Only the `show archived` filter ever returns one of these (#240).
     li.dataset.archived = s.archived ? '1' : '0';
+    // The last turn's numbers travel with the row (#344), so opening it paints without a fetch and
+    // the sidebar and the stats row cannot describe the same session differently.
+    li.dataset.cost = s.cost ? JSON.stringify(s.cost) : '';
     const name = document.createElement('div');
     name.className = 'name';
     name.textContent = (s.pinned ? '★ ' : '') + labelOf(s);
@@ -2216,7 +2276,8 @@
       case 'approval_request': showApproval(data); break;
       case 'approval_resolved': resolveApproval(data); break;
       case 'stats':
-        stats.textContent = statsLine(data);
+        // A turn in flight is the one row that is current, so it carries no `… ago` (#344).
+        paintLive(data);
         if (data.effort) setEffort(data.effort, data.effort_detail, data.effort_session);
         break;
       case 'cancelled': endBlocks(); add('tool', '[cancelled]'); break;
