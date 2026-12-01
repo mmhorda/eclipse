@@ -1311,7 +1311,7 @@ fn set_one(app: &App, key: &str, value: &str) -> Result<String, String> {
 /// The words come from `commands::COMMANDS`; the `match` stays a `match` because the handlers
 /// need the interface's own state, and the drift test below holds it to the table.
 fn command(app: &mut App, cmd: &str) -> Command {
-    use crate::commands::{self as table, Front, Parsed};
+    use eclipse_core::commands::{self as table, Front, Parsed};
     let (command, arg) = match table::parse(cmd, Front::Tui) {
         Parsed::Run(command, arg) => (command, arg),
         Parsed::Elsewhere(command) => {
@@ -2280,7 +2280,7 @@ mod tests {
             Some(Block::Note { text, .. }) => text.clone(),
             other => panic!("expected a note, got {other:?}"),
         };
-        for c in crate::commands::COMMANDS {
+        for c in eclipse_core::commands::COMMANDS {
             assert!(text.contains(c.name), "{} missing from\n{text}", c.name);
         }
         assert!(text.contains("tab") && text.contains("↑↓"), "{text}");
@@ -2350,12 +2350,12 @@ mod tests {
 
     #[test]
     fn every_command_the_table_gives_the_interface_is_handled_here() {
-        use crate::commands::{Front, COMMANDS};
+        use eclipse_core::commands::{Front, COMMANDS};
         for c in COMMANDS {
             for word in std::iter::once(c.name).chain(c.aliases.iter().copied()) {
                 let mut a = app();
                 let got = command(&mut a, word);
-                if c.front.serves(Front::Tui) {
+                if c.serves(Front::Tui) {
                     assert_ne!(
                         got,
                         Command::Unknown,

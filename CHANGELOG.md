@@ -22,6 +22,16 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Changed
 
+- **The command table moved into `eclipse-core` and names its fronts as a list.** `commands.rs`
+  was in the CLI crate, so the dashboard could not read it; with a third front end about to parse
+  the same lines, the table is the wrong thing for a front end to own. `Front::Both` is gone in
+  favour of `fronts: &[Front]` — with three fronts, "both" would have quietly meant "not the web".
+  Behaviour is unchanged: the two terminal interfaces serve exactly what they served, `/help` and
+  completion print the same lists, and `Front::Web` is marked only on the verbs the dashboard
+  already has as panes (`/model`, `/settings`, `/set`, `/cron`, `/reasoning`, `/new`, …), with a
+  test that the web set stays a strict subset of the terminal's. (#280)
+### Changed
+
 - **`reasoning_effort` ships `medium`.** A fresh install reasons at `medium` instead of putting no
   level on the wire at all: both shipped provider profiles declare `default = "medium"`,
   `config init` writes the key on a live line, and the read-out says `medium` before the first turn.

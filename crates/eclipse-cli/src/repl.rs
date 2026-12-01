@@ -12,7 +12,7 @@
 //! owner-only (`0600`) because prompts can contain sensitive text. It keeps the most
 //! recent `[cli] history_size` entries and skips consecutive duplicates.
 
-use crate::commands::{self, Completion, Front};
+use eclipse_core::commands::{self, Completion, Front};
 use rustyline::completion::{Completer, Pair};
 use rustyline::error::ReadlineError;
 use rustyline::highlight::Highlighter;
