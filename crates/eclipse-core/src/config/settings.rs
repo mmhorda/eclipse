@@ -114,6 +114,11 @@ impl fmt::Display for Kind {
     }
 }
 
+/// Whether this is the empty string — the spelling that means "not in use".
+fn is_empty_string(value: &toml::Value) -> bool {
+    matches!(value, toml::Value::String(s) if s.is_empty())
+}
+
 /// One key a person can read and write: `[section] key`, its default and its current value.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Setting {
@@ -397,6 +402,11 @@ pub fn set_in_text(
     })?;
     match checked.setting(&setting.path()) {
         Some(after) if after.value.as_ref() == Some(value) => Ok(edited),
+        // An empty value *is* absence (`empty_is_none`, `Dotenv::load`), so `key = ""` proves itself
+        // by loading as "not set". Without this arm every key whose shipped spelling is `""` could
+        // not be written at all — `config set … ""` and a migration adding `aux = ""` both fail on
+        // their own correct output.
+        Some(after) if is_empty_string(value) && after.value.is_none() => Ok(edited),
         Some(after) => Err(format!(
             "the file would read `{}` back as {}, not {}; nothing was saved",
             setting.path(),

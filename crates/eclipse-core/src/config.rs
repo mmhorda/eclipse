@@ -158,9 +158,11 @@ pub fn seed_context_files(memory_dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 mod check;
+pub mod migrate;
 mod settings;
 
 pub use check::{unknown_keys_in_file, UnknownKey};
+pub use migrate::{baseline_path, plan as migration_plan, Change, Plan};
 pub use settings::{
     about, choices, parse_value, set_in_text, set_list_in_text, unset_in_text, Applies, Kind,
     Setting,
@@ -2366,6 +2368,10 @@ pub fn write_starter_config(path: &Path, force: bool, env: EnvFn) -> Result<Init
         write_private(&dotenv, &starter_env(&token))?;
         dotenv_written = true;
     }
+    // The template this file was generated from, kept so a later version can tell "the operator
+    // chose this" from "we shipped this" (`config migrate`). Best effort: a config that was written
+    // is a config that works, and a missing baseline costs nothing but a kept default.
+    let _ = migrate::write_baseline(path);
     Ok(InitReport {
         config: path.to_path_buf(),
         dotenv,
@@ -2409,7 +2415,16 @@ pub fn toml_set_string(text: &str, section: &str, key: &str, value: &str) -> Str
 /// Set `[section] key = <value>` where `value` is already TOML — `9000`, `true`, `["a", "b"]`,
 /// `"text"` with its quotes. The line-editing rules are [`toml_set_string`]'s.
 pub fn toml_set_value(text: &str, section: &str, key: &str, value: &str) -> String {
-    let quoted = format!("{key} = {value}");
+    place_line(text, section, key, &format!("{key} = {value}"))
+}
+
+/// Replace the line for `[section] key` with `replacement`, or insert one after the section header.
+///
+/// The one traversal both a value and a comment go through, so "where a key's line goes" is decided
+/// once: a commented `# key = …` in that section is the line to replace, and a section with neither
+/// gets the line directly under its header.
+fn place_line(text: &str, section: &str, key: &str, replacement: &str) -> String {
+    let quoted = replacement.to_string();
     let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
     let mut in_section = false;
     let mut header_at: Option<usize> = None;
@@ -2452,6 +2467,57 @@ pub fn toml_set_value(text: &str, section: &str, key: &str, value: &str) -> Stri
     join_lines(lines)
 }
 
+/// Insert `# key =` under `[section]`, which is how a shipped file says "this key exists and is not
+/// in use" for a key whose off state has no spelling (a number, a colour, an explicit boolean).
+///
+/// The companion to [`toml_set_value`], and deliberately not a call to it with a `#` in the key:
+/// this line is *inert*, and a migration that wrote it as a value would be imposing something.
+pub fn comment_in_text(text: &str, section: &str, key: &str) -> String {
+    place_line(text, section, key, &format!("# {key} ="))
+}
+
+/// Write `config_version = N` into this TOML text, at the top, where the generated file puts it.
+///
+/// Top-level because it describes the file and must survive a section being renamed, and replacing
+/// the existing line rather than appending keeps it at the top of a file that already has one.
+pub fn stamp_version(text: &str, version: u32) -> std::result::Result<String, String> {
+    let line = format!("config_version = {version}");
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    if let Some(at) = lines.iter().position(|l| {
+        l.trim_start()
+            .strip_prefix("config_version")
+            .is_some_and(|rest| rest.trim_start().starts_with('='))
+    }) {
+        lines[at] = line;
+    } else {
+        // Under the header comments and above the first table: TOML wants top-level scalars before
+        // the first `[section]`, and the header comment is the file's own front page. The spacing
+        // is normalised to what `config init` writes — no blank line above the stamp, one below —
+        // so a migrated file and a fresh one cannot be told apart by looking at them.
+        let first_table = lines
+            .iter()
+            .position(|l| section_header(l.trim()).is_some())
+            .unwrap_or(lines.len());
+        let mut insert_at = 0;
+        while insert_at < first_table
+            && (lines[insert_at].trim_start().starts_with('#')
+                || lines[insert_at].trim().is_empty())
+        {
+            insert_at += 1;
+        }
+        lines.insert(insert_at, String::new());
+        lines.insert(insert_at, line);
+        while insert_at > 0 && lines[insert_at - 1].trim().is_empty() {
+            lines.remove(insert_at - 1);
+            insert_at -= 1;
+        }
+    }
+    let out = join_lines(lines);
+    // Proved, like every other write here: a file that does not parse afterwards is not written.
+    parse_text(&out).map_err(|e| format!("stamping the version would not load: {e}"))?;
+    Ok(out)
+}
+
 /// Comment `[section] key = …` out of this TOML text, so the file falls back to the default.
 ///
 /// Commented, not deleted: the neighbours of that line explain the key, and a person who unsets
@@ -2482,7 +2548,7 @@ pub fn toml_comment_out(text: &str, section: &str, key: &str) -> String {
 
 /// `[section]` → `section`, and nothing else (a `[[table]]` array header is not a section we
 /// edit, and `[a.b]` is its own name, not `a`).
-fn section_header(trimmed: &str) -> Option<&str> {
+pub(crate) fn section_header(trimmed: &str) -> Option<&str> {
     if trimmed.starts_with("[[") {
         return None;
     }
@@ -2496,7 +2562,7 @@ fn section_header(trimmed: &str) -> Option<&str> {
 
 /// `key = value` → (`key`, unquoted value). Anything without an `=` or with an empty key is
 /// not a key/value line.
-fn key_value(trimmed: &str) -> Option<(&str, String)> {
+pub(crate) fn key_value(trimmed: &str) -> Option<(&str, String)> {
     let (k, v) = trimmed.split_once('=')?;
     let k = k.trim();
     if k.is_empty() || k.contains([' ', '"', '\\']) {
@@ -2600,6 +2666,37 @@ pub(crate) fn write_private(path: &Path, text: &str) -> Result<()> {
             .map_err(|e| Error::io(path, e))?;
     }
     Ok(())
+}
+
+#[test]
+fn writing_the_empty_value_proves_itself_by_reading_back_as_unset() {
+    // The rule from #295: an empty value *is* absence. So `key = ""` has to be writable, and it has
+    // to verify — which it could not while `set_in_text` demanded the value come back as `""`. The
+    // 0.9.0-shaped file (every key commented) exposed it: a migration adding 78 keys hit the first
+    // empty-string key and refused the whole file.
+    let text = starter_config().unwrap();
+    let without = settings::unset_in_text(&text, "agent.output_schema").expect("known key");
+    assert_eq!(
+        Config::from_toml_str(&without).unwrap().agent.output_schema,
+        None
+    );
+    let back = settings::set_in_text(
+        &without,
+        "agent.output_schema",
+        &toml::Value::String(String::new()),
+    )
+    .expect("an empty value can be written");
+    assert!(back.contains("output_schema = \"\""), "{back}");
+    assert_eq!(
+        Config::from_toml_str(&back).unwrap().agent.output_schema,
+        None,
+        "and it reads as unset, which is what it means"
+    );
+    assert_eq!(
+        toml_value(&back, "agent", "output_schema"),
+        Some(String::new()),
+        "the line is there; what it holds is nothing"
+    );
 }
 
 #[cfg(test)]

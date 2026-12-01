@@ -433,7 +433,9 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
         }
         writeln!(
             term.out,
-            "Config and sessions are not touched: an upgrade replaces the binaries and nothing else."
+            "Sessions are never touched. The config's values are not changed either: \
+             `config migrate` runs afterwards to add a setting this build reads, and \
+             `eclipse config migrate --dry-run` shows that list before you upgrade."
         )?;
         return Ok(Verdict::Planned);
     }
@@ -533,7 +535,9 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
         term.out,
         "{}",
         term.style.dim(
-            "Config and sessions are not touched: an upgrade replaces the binaries and nothing else."
+            "Sessions are never touched. The config's values are not changed either: \
+             `config migrate` runs afterwards to add a setting this build reads, and \
+             `eclipse config migrate --dry-run` shows that list before you upgrade."
         )
     )?;
     if to_pull > 0 {
@@ -577,8 +581,56 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
     // The binaries are new; the process is not. Say it and do it — the line that used to stand
     // here told the reader to remember to restart, which is the one thing a command should not do.
     after_the_binaries(term, runner, opts)?;
+    migrate_config(term, &marker.prefix)?;
     refresh_manual(term)?;
     Ok(Verdict::Upgraded)
+}
+
+/// Bring the config forward, with the **new** binary.
+///
+/// It has to be a subprocess: the process running this function is the build being replaced, and a
+/// migration decided by the old binary would add the old build's settings to a file the new build
+/// is about to read. `<prefix>/bin/eclipse config migrate` is both the honest version and the one
+/// command `doctor` names when an install was upgraded by `install.sh` instead of by `eclipse
+/// upgrade` — the two paths converge on one implementation.
+///
+/// Never fatal: an upgrade that swapped the binaries has succeeded, and a config that is one shape
+/// behind still loads. A failure is reported in the output and the exit code stays 0.
+fn migrate_config(term: &mut Term, prefix: &std::path::Path) -> Result<()> {
+    let binary = prefix.join("bin").join("eclipse");
+    if !binary.is_file() {
+        return Ok(());
+    }
+    let output = std::process::Command::new(&binary)
+        .arg("config")
+        .arg("migrate")
+        .output();
+    match output {
+        Ok(out) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            // Only say something when the file actually moved: "already current" every time makes
+            // an upgrade's output noise, and this runs on every upgrade.
+            if text.contains("migrated:") {
+                for line in text.lines().filter(|l| !l.trim().is_empty()) {
+                    writeln!(term.out, "  {line}")?;
+                }
+            }
+        }
+        Ok(out) => writeln!(
+            term.out,
+            "{} `config migrate` failed ({}); the config is unchanged and still loads: {}",
+            term.style.yellow("warning:"),
+            out.status,
+            String::from_utf8_lossy(&out.stderr).trim()
+        )?,
+        Err(e) => writeln!(
+            term.out,
+            "{} could not run {} config migrate: {e}",
+            term.style.yellow("warning:"),
+            binary.display()
+        )?,
+    }
+    Ok(())
 }
 
 /// Rewrite the manual beside the config, because it describes *this* build and the build just
@@ -1106,11 +1158,14 @@ mod tests {
             out.contains("1 new commit") && out.contains("add the thing"),
             "{out}"
         );
+        // The promise is narrower than it was before #294 and has to be exactly as narrow: the
+        // values are untouched, but the migration after the install may add a key.
         assert_eq!(
-            out.matches("Config and sessions are not touched").count(),
+            out.matches("Sessions are never touched").count(),
             1,
             "{out}"
         );
+        assert!(out.contains("config migrate --dry-run"), "{out}");
         assert_ne!(f.head(), old, "the checkout moved");
         let calls = std::fs::read_to_string(f.ws.join("install-calls")).unwrap();
         assert_eq!(calls.lines().count(), 1, "{calls}");
