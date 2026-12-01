@@ -219,6 +219,13 @@ pub const COMMANDS: &[Command] = &[
         fronts: &[Tui, Repl, Web],
     },
     Command {
+        name: "/archive",
+        aliases: &[],
+        args: Args::Unshown,
+        help: "file this session away — out of the list, still in the search (`list`, `off`)",
+        fronts: &[Tui, Repl, Web],
+    },
+    Command {
         name: "/clear",
         aliases: &[],
         args: Args::None,
@@ -534,6 +541,7 @@ mod tests {
                 "/yolo",
                 "/status",
                 "/compress",
+                "/archive",
                 "/clear",
                 "/help",
                 "/exit"
@@ -565,6 +573,7 @@ mod tests {
                 "/yolo",
                 "/status",
                 "/compress",
+                "/archive",
                 "/help",
                 "/exit"
             ]
@@ -657,6 +666,7 @@ mod tests {
                 "/yolo",
                 "/status",
                 "/compress",
+                "/archive",
                 "/help",
                 "/exit",
                 // Not a command — the one accepted line here that does not start with a slash —
@@ -744,6 +754,7 @@ mod tests {
                 "/set",
                 "/status",
                 "/compress",
+                "/archive",
                 "/help"
             ]
         );

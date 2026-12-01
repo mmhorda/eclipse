@@ -73,8 +73,8 @@ or keys. The one request it makes that is not a model call or yours is a daily u
 - **Sessions you can find again, and tidy:** transcripts live in SQLite with full-text search over
   what was said *and* what tools were asked to do, so `eclipse sessions search nginx` finds
   the session that ran it. Titles, previews and retention are queries, not directory walks, and a
-  session can be pinned — first in every list, out of reach of every prune — then renamed or
-  deleted from the terminal or from the dashboard.
+  session can be pinned — first in every list, out of reach of every prune — renamed, filed away
+  (out of the list, still in the search) or deleted from the terminal or from the dashboard.
 - **Small and auditable:** three crates (`eclipse-core` library, `eclipse` CLI,
   `eclipse-web` loopback-only dashboard), few dependencies, no external binaries, no
   JS build step.

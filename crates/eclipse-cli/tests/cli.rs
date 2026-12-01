@@ -402,6 +402,85 @@ fn sessions_pin_puts_a_session_first_and_out_of_a_prune_s_reach() {
     assert!(String::from_utf8_lossy(&bad.stderr).contains("no such session"));
 }
 
+/// `#240` end to end: the archive verb, the listing that hides it, the flag that shows it, and a
+/// prune that leaves it alone and names the flag that would not.
+#[test]
+fn sessions_archive_files_a_session_away_from_the_list_and_out_of_a_prune() {
+    let home = tempfile::tempdir().unwrap();
+    seed_session_at(home.path(), "old", 1_700_000_000_000);
+    seed_session_at(home.path(), "new", 1_700_000_100_000);
+
+    let out = run(home.path(), &["sessions", "archive", "old"]);
+    assert!(out.status.success(), "{out:?}");
+    let said = stdout(&out);
+    assert!(said.contains("archived session old"), "{said}");
+    assert!(said.contains("still in `sessions search`"), "{said}");
+
+    // Out of the default listing...
+    let list = stdout(&run(home.path(), &["sessions", "list"]));
+    assert!(!list.contains("old"), "{list}");
+    assert!(list.contains("new"), "{list}");
+
+    // ...and back under the flag, marked.
+    let list = stdout(&run(home.path(), &["sessions", "list", "--archived"]));
+    assert!(
+        list.lines()
+            .any(|l| l.contains("old") && l.contains("archived")),
+        "marked as filed away: {list}"
+    );
+
+    // Still found by name and by what was said, and the transcript still opens.
+    assert!(stdout(&run(home.path(), &["sessions", "search", "old"])).contains("old"));
+    let shown = run(home.path(), &["sessions", "show", "old"]);
+    assert!(shown.status.success(), "{shown:?}");
+    assert!(
+        stdout(&shown).contains("hello from a.txt"),
+        "an archived transcript is still readable"
+    );
+
+    // The count rule would take it on activity alone; the flag keeps it and names `--archived`.
+    let pruned = run(
+        home.path(),
+        &["sessions", "prune", "--keep-count", "1", "--force"],
+    );
+    assert!(pruned.status.success(), "{pruned:?}");
+    let said = stdout(&pruned);
+    assert!(said.contains("pruned 0 session(s)"), "{said}");
+    assert!(
+        said.contains("1 archived session(s) were left alone") && said.contains("--archived"),
+        "{said}"
+    );
+
+    // Asked for explicitly, the same prune takes it.
+    let pruned = run(
+        home.path(),
+        &[
+            "sessions",
+            "prune",
+            "--keep-count",
+            "1",
+            "--archived",
+            "--force",
+        ],
+    );
+    assert!(pruned.status.success(), "{pruned:?}");
+    assert!(stdout(&pruned).contains("pruned 1 session(s)"));
+
+    // And unarchive puts a row back where the list can see it.
+    assert!(run(home.path(), &["sessions", "archive", "new"])
+        .status
+        .success());
+    assert!(!stdout(&run(home.path(), &["sessions", "list"])).contains("new"));
+    let out = run(home.path(), &["sessions", "unarchive", "new"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&run(home.path(), &["sessions", "list"])).contains("new"));
+
+    // A word that is not there is the store's refusal, not a new row.
+    let bad = run(home.path(), &["sessions", "archive", "nope"]);
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("no such session"));
+}
+
 #[test]
 fn sessions_export_writes_full_json_and_markdown_transcripts() {
     let home = tempfile::tempdir().unwrap();

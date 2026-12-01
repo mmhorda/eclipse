@@ -169,6 +169,12 @@
     text-transform:uppercase; color:var(--dim); }
   #sessions li.group:hover { background:transparent; }
   #sessions li.group::after { content:''; flex:1; height:1px; background:var(--line); }
+  /* An archived row is only here because the filter asked for it (#240): the same row, quieter,
+     so the list a person reads and the list they asked to see are still told apart at a glance. */
+  #sessions li.session[data-archived="1"] .name { color:var(--dim); }
+  #archtoggle { display:flex; align-items:center; gap:6px; margin:0 10px 6px; color:var(--dim);
+    font:11px/1.4 ui-monospace, monospace; cursor:pointer; }
+  #archtoggle input { margin:0; accent-color:var(--accent); }
   #find { margin:0 10px 6px; padding:6px 8px; background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:6px; font:12px/1.4 inherit; }
   #findinfo { color:var(--dim); font-size:11px; padding:0 10px 6px; min-height:14px; }
   main { flex:1; display:flex; flex-direction:column; min-width:0; }
@@ -337,6 +343,12 @@
   <input id="find" type="search" placeholder="find in transcripts…" autocomplete="off"
          aria-label="search the transcripts">
   <div id="findinfo"></div>
+  <!-- `#240`: the archive filter. Off is the list a person reads; on is the same list with the
+       filed-away rows back in it, under their own heading and marked. The server answers both
+       forms from one store call, so this is a filter and not a second ordering rule. -->
+  <label id="archtoggle" title="sessions filed away: out of the list, still in the find box">
+    <input id="showarchived" type="checkbox"> show archived
+  </label>
   <ul id="sessions">{{SESSIONS}}</ul>
   <button id="settings" type="button" aria-expanded="false"
           title="every key this build reads, as the file says it">settings</button>
@@ -466,6 +478,7 @@
   const go = document.getElementById('go');
   const status = document.getElementById('status');
   const list = document.getElementById('sessions');
+  const showarchived = document.getElementById('showarchived');
   const openbar = document.getElementById('open');
   const openname = document.getElementById('openname');
   const openid = document.getElementById('openid');
@@ -722,11 +735,17 @@
   // row you clicked, and "which session am I in" is the question the header answers. It is read
   // off the row rather than fetched, so a rename and a name that lands a second after the first
   // turn both show up the next time the list is rebuilt.
+  //
+  // A pinned row's name carries its `★`, and anything that quotes the name back (this bar, the
+  // rename prompt) drops it first: a mark is about the row's place in the list, not part of what a
+  // person called the session. Archived rows carry no mark — the `Archived` heading says it, and
+  // `⊘` already means "someone declined this tool call" in the transcript (#240).
+  const MARKS = /^\u2605 /;
   function showOpen() {
     const row = [...list.children].find(li => li.dataset.id === sessionId);
     const name = row && row.querySelector('.name');
     openbar.hidden = !sessionId;
-    openname.textContent = name ? name.textContent.replace(/^\u2605 /, '') : '';
+    openname.textContent = name ? name.textContent.replace(MARKS, '') : '';
     openid.textContent = sessionId || '';
   }
 
@@ -747,6 +766,8 @@
     // back from the API yet, so it is now — which is the truth, and puts it under Today.
     li.dataset.updated = String(s.updated_ms || Date.now());
     li.dataset.pinned = s.pinned ? '1' : '0';
+    // Only the `show archived` filter ever returns one of these (#240).
+    li.dataset.archived = s.archived ? '1' : '0';
     const name = document.createElement('div');
     name.className = 'name';
     name.textContent = (s.pinned ? '★ ' : '') + labelOf(s);
@@ -758,7 +779,7 @@
     dots.type = 'button';
     dots.className = 'dots';
     dots.textContent = '⋮';
-    dots.title = 'rename, pin, copy or delete this session';
+    dots.title = 'pin, archive, rename, copy or delete this session';
     dots.setAttribute('aria-haspopup', 'menu');
     dots.setAttribute('aria-expanded', 'false');
     const menu = document.createElement('div');
@@ -778,6 +799,11 @@
     item(s.pinned ? 'unpin' : 'pin', s.pinned ? 'unpin' : 'pin',
       s.pinned ? 'let a prune take this session again'
                : 'keep this session first, and out of reach of every prune');
+    // Filed away, not deleted (#240): the menu says so, because the two sit three rows apart and
+    // only one of them is irreversible.
+    item(s.archived ? 'unarchive' : 'archive', s.archived ? 'unarchive' : 'archive',
+      s.archived ? 'put this session back in the list'
+                 : 'file this session away — out of the list, still in the find box');
     item('rename', 'rename', 'give this session a title');
     item('copy', 'copy id', 'copy the id to the clipboard');
     item('delete', 'delete', 'delete the transcript, its title and its memory', 'danger');
@@ -829,14 +855,17 @@
 
   // Rows are partitioned, never re-sorted: the ordering rule is the store's, shared with the
   // terminal, and a page that sorted by its own key would be a second rule. Pinned sessions come
-  // out of the date buckets and go first — that is what a pin promises.
+  // out of the date buckets and go first — that is what a pin promises. Archived ones come out
+  // too, and go last under their own heading: looking at the archive must not move a live row.
   function groupList() {
     const rows = Array.from(list.children).filter(li => li.classList.contains('session'));
     if (!rows.length) return;
     const now = Date.now();
     const pinned = [];
+    const archived = [];
     const buckets = new Map();
     for (const li of rows) {
+      if (li.dataset.archived === '1') { archived.push(li); continue; }
       if (li.dataset.pinned === '1') { pinned.push(li); continue; }
       const name = section(Number(li.dataset.updated) || 0, now);
       if (!buckets.has(name)) buckets.set(name, []);
@@ -856,12 +885,16 @@
       const inSection = buckets.get(name);
       if (inSection && inSection.length) out.push(header(name), ...inSection);
     }
+    if (archived.length) out.push(header('Archived'), ...archived);
     list.replaceChildren(...out);
   }
 
   async function refreshSessions() {
+    // One store call on the server either way; `archived=1` is the same list with the filed-away
+    // rows back in it (#240). Off is the default, so the request is the same shape it always was.
+    const url = '/api/sessions' + (showarchived.checked ? '?archived=1' : '');
     let r;
-    try { r = await fetch('/api/sessions'); }
+    try { r = await fetch(url); }
     catch (e) { return; }
     if (r.status === 401) return location.reload();
     if (!r.ok) return;
@@ -871,7 +904,14 @@
     markActive();
   }
 
-  // One write on one session. The four actions go through three routes on the server, each of
+  // The archive filter (#240): a checkbox because it filters and does nothing. Turning it on
+  // re-asks the server for the same list plus the filed-away rows, so the rows on screen are the
+  // store's rows in the store's order — and turning it off takes them away again. A find box with
+  // a query up is showing hits, and its saved copy of the list is from before this change: it is
+  // emptied first, so the filter cannot be undone by a stale restore.
+  showarchived.addEventListener('change', () => { dropFind(); refreshSessions(); });
+
+  // One write on one session. The five actions go through four routes on the server, each of
   // which calls the store function the terminal calls — so a rename here is the rename
   // `eclipse sessions rename` performs.
   async function sessionWrite(id, act, body) {
@@ -955,7 +995,7 @@
     }
     if (act === 'rename') {
       const shown = (li.querySelector('.name') || {}).textContent || '';
-      const title = window.prompt('Title for this session', shown.replace(/^★ /, ''));
+      const title = window.prompt('Title for this session', shown.replace(MARKS, ''));
       if (title === null) return;
       if (await sessionWrite(id, 'rename', { title })) {
         status.textContent = 'renamed ' + id;
@@ -966,6 +1006,17 @@
     if (act === 'pin' || act === 'unpin') {
       if (await sessionWrite(id, 'pin', { pinned: act === 'pin' })) {
         status.textContent = (act === 'pin' ? 'pinned ' : 'unpinned ') + id;
+        await afterWrite();
+      }
+      return;
+    }
+    // Filed away, not deleted (#240): one column, and the row leaves the list unless the filter
+    // is on — where it reappears under `Archived`, which is what tells the two apart.
+    if (act === 'archive' || act === 'unarchive') {
+      if (await sessionWrite(id, 'archive', { archived: act === 'archive' })) {
+        status.textContent = (act === 'archive'
+          ? 'archived ' + id + ' — still in the find box'
+          : 'unarchived ' + id + ' — back in the list');
         await afterWrite();
       }
       return;

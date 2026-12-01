@@ -8,6 +8,25 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Added
 
+- **Sessions can be filed away without being deleted.** `eclipse sessions archive <id>` sets one
+  column: the row leaves `sessions list`, the `/resume` picker, `-c` and the dashboard, and a
+  retention policy leaves it alone — while every message stays, `sessions show` still prints them,
+  and `sessions search` (and the agent's own `session_search`) still find it. That is the whole of
+  the difference from `delete`, and it is why the flag exists here after `docs/TODO.md` argued
+  against one: a soft delete would have made every later reader remember to exclude it, and the
+  only reader that has to know is the list. `sessions list --archived` is the same listing with
+  those rows back in it, marked `archived` in the row rather than with a glyph — `⊘` already means
+  "someone declined this tool call" in a transcript. `sessions prune` keeps an archived session
+  unless it is given `--archived`, and says so (`N archived session(s) were left alone`); the
+  unattended `auto_prune` can never take one. In the dashboard the row menu gains
+  `archive`/`unarchive` and the sidebar gains a `show archived` filter that re-asks the server
+  (`GET /api/sessions?archived=1`) for the same list plus those rows, under an `Archived` heading
+  at the bottom — the page filters nothing itself, so the order stays the store's. In the composer,
+  `/archive` files the open session away, `/archive list` shows what is filed away and
+  `/archive off` puts the open one back, in a terminal or a browser. The column arrives with the
+  usual guarded `ALTER TABLE` and a `DEFAULT 0`, so every existing session stays in the list.
+  (#240)
+
 - **The dashboard reasons, too.** The model picker's `Reasoning ›` submenu used to list six levels
   and disable every one of them: the effort is a property of the agent `eclipse-web` builds at
   startup, so a click could only have changed the next process. `GET`/`POST /api/reasoning` give the

@@ -493,6 +493,7 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/api/sessions/:id", get(get_session))
         .route("/api/sessions/:id/rename", post(rename_session))
         .route("/api/sessions/:id/pin", post(pin_session))
+        .route("/api/sessions/:id/archive", post(archive_session))
         .route("/api/sessions/:id/delete", post(delete_session))
         .route("/api/search", get(search_sessions))
         .route("/api/settings", get(list_settings).post(write_setting))
@@ -1085,6 +1086,8 @@ async fn index(State(st): State<Shared>, headers: HeaderMap) -> Html<String> {
         .and_then(|id| st.logins.csrf_for(id))
         .unwrap_or_default();
     let store = st.store.clone();
+    // `list()` on purpose: the page opens with the list a person reads, and the `show archived`
+    // filter asks the server for the rest (`#240`).
     let sessions = blocking(move || store.list().unwrap_or_default())
         .await
         .unwrap_or_default()
@@ -1093,10 +1096,11 @@ async fn index(State(st): State<Shared>, headers: HeaderMap) -> Html<String> {
             // `data-updated` is what the page groups by: Today, Yesterday, and so on are the
             // reader's own midnight, so the bucket is decided there and the server only says when.
             format!(
-                "<li class=\"session\" data-id=\"{}\" data-updated=\"{}\" data-pinned=\"{}\"><div class=\"name\">{}{}</div></li>",
+                "<li class=\"session\" data-id=\"{}\" data-updated=\"{}\" data-pinned=\"{}\" data-archived=\"{}\"><div class=\"name\">{}{}</div></li>",
                 escape_html(&s.id),
                 s.updated_ms,
                 if s.pinned { "1" } else { "0" },
+                if s.archived { "1" } else { "0" },
                 if s.pinned { "\u{2605} " } else { "" },
                 escape_html(&s.tagged_label())
             )
@@ -1222,9 +1226,22 @@ async fn update_state(State(st): State<Shared>) -> Json<eclipse_core::update::Sn
     }
 }
 
-async fn list_sessions(State(st): State<Shared>) -> Response {
+/// `GET /api/sessions` — the sidebar's list, and the same one `sessions list` prints.
+///
+/// `?archived=1` adds the filed-away rows, marked, which is the `--archived` flag on the command
+/// line: one store call either way, so the page cannot order the rows differently (`#240`).
+async fn list_sessions(State(st): State<Shared>, Query(list): Query<ListQuery>) -> Response {
     let store = st.store.clone();
-    let Some(listed) = blocking(move || store.list()).await else {
+    let all = list.archived.unwrap_or(0) != 0;
+    let Some(listed) = blocking(move || {
+        if all {
+            store.list_with_archived()
+        } else {
+            store.list()
+        }
+    })
+    .await
+    else {
         return error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "the store did not answer",
@@ -1238,6 +1255,7 @@ async fn list_sessions(State(st): State<Shared>) -> Response {
                     json!({
                         "id": s.id, "messages": s.messages, "updated_ms": s.updated_ms,
                         "preview": s.preview, "title": s.title, "pinned": s.pinned,
+                        "archived": s.archived,
                         "subagent": s.subagent().map(|o| json!({"parent": o.parent, "route": o.route})),
                     })
                 })
@@ -1246,6 +1264,12 @@ async fn list_sessions(State(st): State<Shared>) -> Response {
         .into_response(),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
+}
+
+/// The sidebar's own query string: `archived=1` is the filter, absent is the list.
+#[derive(Deserialize)]
+struct ListQuery {
+    archived: Option<u8>,
 }
 
 /// `GET /api/search?q=term&limit=N` — the sidebar's find box.
@@ -1959,12 +1983,13 @@ async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Respon
 
 type ApiError = (StatusCode, Json<serde_json::Value>);
 
-/// The three writes the dashboard makes on a session, all through the store method the CLI
+/// The four writes the dashboard makes on a session, all through the store method the CLI
 /// calls: a rename here is the rename `eclipse sessions rename` performs, and there is no
 /// second code path that could drift from it. A pinned one sorts first in every listing and no
-/// prune deletes it. Nothing here touches the transcript except `delete`, which is the whole
-/// session — transcript, title and memory — because a soft delete is a query that every later
-/// reader has to remember to exclude.
+/// prune deletes it; an archived one is out of the listing and still in the search (`#240`).
+/// Nothing here touches the transcript except `delete`, which is the whole session —
+/// transcript, title and memory — because a soft delete is a query that every later reader has
+/// to remember to exclude.
 fn session_id_ok(id: &str, st: &AppState) -> Option<ApiError> {
     if eclipse_core::session::validate_id(id).is_err() {
         return Some(error(StatusCode::BAD_REQUEST, "invalid session id"));
@@ -2011,6 +2036,25 @@ async fn pin_session(
     }
     match st.store.set_pinned(&id, body.pinned) {
         Ok(()) => Json(json!({ "id": id, "pinned": body.pinned })).into_response(),
+        Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ArchiveBody {
+    archived: bool,
+}
+
+async fn archive_session(
+    State(st): State<Shared>,
+    Path(id): Path<String>,
+    Json(body): Json<ArchiveBody>,
+) -> Response {
+    if let Some(refusal) = session_id_ok(&id, &st) {
+        return refusal.into_response();
+    }
+    match st.store.set_archived(&id, body.archived) {
+        Ok(()) => Json(json!({ "id": id, "archived": body.archived })).into_response(),
         Err(e) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
     }
 }
@@ -7144,6 +7188,42 @@ mod tests {
         );
     }
 
+    /// `#240`: the sidebar's half of the flag. The filter is a checkbox that re-asks the server,
+    /// the row menu carries the two words, and an archived row is marked and not the danger one.
+    #[test]
+    fn the_page_has_the_archive_filter_and_the_row_menu_word() {
+        assert!(
+            INDEX_HTML.contains("id=\"showarchived\""),
+            "the filter exists"
+        );
+        assert!(
+            INDEX_HTML.contains("?archived=1"),
+            "and it is the server's list with the filed rows back in it"
+        );
+        assert!(
+            INDEX_HTML.contains("li.dataset.archived"),
+            "a row says whether it is filed away"
+        );
+        assert!(
+            INDEX_HTML.contains("data-archived=\""),
+            "and the first paint says so too"
+        );
+        assert!(
+            INDEX_HTML.contains("'archive'") && INDEX_HTML.contains("'unarchive'"),
+            "the menu offers the write and its undo"
+        );
+        assert!(
+            INDEX_HTML.contains("header('Archived')"),
+            "filed rows get their own heading, not a date bucket"
+        );
+        // The menu row is not the `.danger` one: delete still is, and archive says what it keeps.
+        assert!(INDEX_HTML.contains("out of the list, still in the find box"));
+        assert!(
+            INDEX_HTML.contains("'delete the transcript, its title and its memory', 'danger'"),
+            "delete is still the only irreversible row"
+        );
+    }
+
     #[test]
     fn the_page_has_a_model_picker_wired_to_its_routes() {
         assert!(INDEX_HTML.contains("id=\"model\""), "the label is a button");
@@ -7579,9 +7659,179 @@ mod tests {
 
         // `keep only the newest one` would take the pinned one on age alone; the pin wins.
         let now = eclipse_core::session::now_ms();
-        let plan = store.prune_candidates(0, 1, now).unwrap();
+        let plan = store.prune_candidates(0, 1, now, false).unwrap();
         assert!(!plan.candidates.contains(&older), "{:?}", plan.candidates);
         assert_eq!(plan.pinned_kept, 1);
+    }
+
+    /// `#240` end to end through the dashboard: the row leaves `GET /api/sessions`, comes back
+    /// marked under `?archived=1`, keeps its transcript and its place in the find box, and a
+    /// prune leaves it alone.
+    #[tokio::test]
+    async fn an_archive_in_the_dashboard_is_the_archive_the_terminal_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent.as_ref().unwrap().store().clone();
+        let id = store.new_id();
+        store
+            .append(&id, &Message::user("the zfs pool was rebuilt"))
+            .unwrap();
+        store.rename(&id, "the nginx migration").unwrap();
+        let app = router(st);
+
+        let r = app
+            .clone()
+            .oneshot(write_session(
+                &id,
+                "archive",
+                Some(TEST_CSRF),
+                Some(json!({"archived": true})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{}", body_text(r).await);
+
+        // The store is the CLI's: the flag is on the row, and the default listing is empty.
+        assert!(store.list().unwrap().is_empty());
+        assert!(store.list_with_archived().unwrap()[0].archived);
+
+        let listed = body_text(
+            app.clone()
+                .oneshot(get_req("/api/sessions", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(listed.trim(), "[]", "out of the list: {listed}");
+
+        // ...and back, marked, when the filter asks for it.
+        let all = body_text(
+            app.clone()
+                .oneshot(get_req("/api/sessions?archived=1", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&all).unwrap();
+        assert_eq!(rows.len(), 1, "{all}");
+        assert_eq!(rows[0]["archived"], json!(true), "{all}");
+        assert_eq!(rows[0]["title"], json!("the nginx migration"), "{all}");
+
+        // Still found, still readable, and out of a prune's reach until it is asked for: a day
+        // from now the age rule would take it, and the flag is what changes the answer.
+        let hits = body_text(
+            app.clone()
+                .oneshot(get_req("/api/search?q=zfs", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(hits.contains(&id), "the find box still answers: {hits}");
+        let transcript = body_text(
+            app.clone()
+                .oneshot(get_req(&format!("/api/sessions/{id}"), "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(transcript.contains("zfs pool"), "{transcript}");
+        let later = eclipse_core::session::now_ms() + 86_400_000;
+        let plan = store.prune_candidates(1, 0, later, false).unwrap();
+        assert!(plan.candidates.is_empty(), "{:?}", plan.candidates);
+        assert_eq!(plan.archived_kept, 1);
+        let asked = store.prune_candidates(1, 0, later, true).unwrap();
+        assert_eq!(asked.candidates, vec![id.clone()]);
+
+        // Unarchiving is the same route the other way, and the row is back in the default list.
+        let r = app
+            .clone()
+            .oneshot(write_session(
+                &id,
+                "archive",
+                Some(TEST_CSRF),
+                Some(json!({"archived": false})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "{}", body_text(r).await);
+        let listed = body_text(
+            app.oneshot(get_req("/api/sessions", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(listed.contains(&id), "{listed}");
+    }
+
+    /// `#240` in the composer: the same three words the terminal answers, from the same store
+    /// call — and a row in the transcript, not a turn.
+    #[tokio::test]
+    async fn the_composers_archive_verb_files_the_open_session_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent.as_ref().unwrap().store().clone();
+        let id = store.new_id();
+        store
+            .append(&id, &Message::user("the nginx migration"))
+            .unwrap();
+        store.rename(&id, "the nginx migration").unwrap();
+        let app = router(st);
+
+        let events = notices(
+            app.clone()
+                .oneshot(chat_req(json!({"message": "/archive", "session_id": id})))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(events[0].0, "notice", "{events:?}");
+        assert_eq!(events[0].1["kind"], json!("command"));
+        let said = events[0].1["text"].as_str().unwrap();
+        assert!(said.contains("still in the find box"), "{said}");
+        assert!(store.list().unwrap().is_empty(), "the row left the listing");
+        assert!(store.list_with_archived().unwrap()[0].archived);
+
+        // `list` names what is filed away instead of claiming nothing is.
+        let events = notices(
+            app.clone()
+                .oneshot(chat_req(json!({"message": "/archive list"})))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let said = events[0].1["text"].as_str().unwrap();
+        assert!(
+            said.contains(&id) && said.contains("the nginx migration"),
+            "{said}"
+        );
+
+        // `off` is the way back, and nothing was written to a session's transcript by either.
+        let events = notices(
+            app.clone()
+                .oneshot(chat_req(
+                    json!({"message": "/archive off", "session_id": id}),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let said = events[0].1["text"].as_str().unwrap();
+        assert!(said.contains("back in the list"), "{said}");
+        assert_eq!(store.list().unwrap().len(), 1);
+        assert_eq!(store.load(&id).unwrap().len(), 1, "a verb is not a turn");
+
+        // And a word that is not one of the three is refused, with the two that are.
+        let events = notices(
+            app.oneshot(chat_req(
+                json!({"message": "/archive everything", "session_id": id}),
+            ))
+            .await
+            .unwrap(),
+        )
+        .await;
+        assert_eq!(events[0].1["kind"], json!("refusal"));
+        let said = events[0].1["text"].as_str().unwrap();
+        assert!(said.contains("`list` or `off`"), "{said}");
     }
 
     #[tokio::test]
@@ -7622,6 +7872,7 @@ mod tests {
         for (act, body) in [
             ("rename", Some(json!({"title": "should not land"}))),
             ("pin", Some(json!({"pinned": true}))),
+            ("archive", Some(json!({"archived": true}))),
             ("delete", None),
         ] {
             let r = app
@@ -7633,9 +7884,11 @@ mod tests {
             let said = body_text(r).await;
             assert!(said.contains(CSRF_HEADER), "{act}: {said}");
         }
-        // Nothing ran: the title is unset, the pin is off, the transcript is still there.
+        // Nothing ran: the title is unset, the pin is off, the row is still in the list, the
+        // transcript is still there.
         assert_eq!(store.title(&id).unwrap(), None);
         assert!(!store.list().unwrap()[0].pinned);
+        assert!(!store.list().unwrap()[0].archived);
         assert!(store.exists(&id));
     }
 
