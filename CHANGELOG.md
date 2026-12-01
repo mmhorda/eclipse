@@ -6,6 +6,18 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.11.1] — 2026-12-01
+
+### Added
+
+- **`/yolo` works in the dashboard** (#285), and only because the dashboard can now show it: a `yolo`
+  chip on the stats row, in the alert colour, on screen before the first approval card it does not
+  show. The switch belongs to the server — one `eclipse-web` process serves every tab, so it is read
+  per call by `WebApprover` and a reload shows what is really in force rather than forgetting a mode
+  that is still on — and the answer reports how many calls have run without a card. `eclipse_core`'s
+  `yolo` module is shared by all three fronts now, so the terminal and the browser cannot word one
+  mode two ways.
+
 ### Fixed
 
 - **The manual now reaches an install that predates it.** `config init` wrote
