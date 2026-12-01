@@ -208,6 +208,18 @@
     border:1px solid var(--line); color:var(--dim); font:16px/1 inherit; cursor:pointer;
     align-self:flex-end; margin-bottom:5px; }
   #plus:hover, #plus[aria-expanded="true"] { color:var(--fg); border-color:var(--accent); }
+  /* The reasoning switch (#293): a label that never changes its verb, and a track with a knob. */
+  .switchrow { display:flex; align-items:center; justify-content:space-between; gap:12px; width:100%; }
+  .switchrow .track { position:relative; flex:0 0 auto; width:30px; height:16px; border-radius:999px;
+    background:var(--line); transition:background .12s ease; }
+  .switchrow .track .knob { position:absolute; top:2px; left:2px; width:12px; height:12px;
+    border-radius:50%; background:var(--dim); transition:left .12s ease, background .12s ease; }
+  .switchrow[aria-checked="true"] .track { background:var(--accent); }
+  .switchrow[aria-checked="true"] .track .knob { left:16px; background:var(--bg); }
+  .switchrow .switchlabel { color:var(--fg); }
+  .switchrow.dim .switchlabel { color:var(--dim); }
+  .switchrow:disabled { cursor:default; }
+  .switchrow:disabled .track { opacity:.45; }
   #attachmenu { position:absolute; bottom:calc(100% + 8px); left:0; z-index:20; min-width:300px;
     background:var(--bg); border:1px solid var(--line); border-radius:10px; padding:6px;
     box-shadow:0 16px 40px rgba(0,0,0,.5); display:flex; flex-direction:column; gap:2px; }
@@ -1210,6 +1222,34 @@
     return b;
   }
 
+  // A row that is a switch (#293). The label never changes its verb — the state is on the control,
+  // where `role="switch"` and `aria-checked` make it a state rather than a phrase a reader has to
+  // interpret — and it is a `<button>` like every other row, so `modelRows()` walks it with
+  // Up/Down and Tab without a second kind of thing in the list.
+  function switchRow(label, on, opts, into) {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'switchrow' + (opts.dim ? ' dim' : '');
+    b.setAttribute('role', 'switch');
+    b.setAttribute('aria-checked', on ? 'true' : 'false');
+    const name = document.createElement('span');
+    name.className = 'switchlabel';
+    name.textContent = label;
+    const track = document.createElement('span');
+    track.className = 'track';
+    track.setAttribute('aria-hidden', 'true');
+    const knob = document.createElement('span');
+    knob.className = 'knob';
+    track.appendChild(knob);
+    b.append(name, track);
+    if (opts.title) b.title = opts.title;
+    // No handler means no switch to offer: drawn disabled, so the pointer and the keyboard agree
+    // it cannot be flipped, and its title is the policy's own sentence for why.
+    if (opts.onClick) b.addEventListener('click', opts.onClick); else b.disabled = true;
+    (into || modelList).appendChild(b);
+    return b;
+  }
+
   // The rows a person can land on, in the order they are drawn — one list, so Up/Down and Tab
   // cannot disagree about what is reachable.
   function modelRows() {
@@ -1268,12 +1308,19 @@
     setEffort(data.effort, data.effort_detail, data.effort_session);
   }
 
+  // The last graded level a person picked in this page, so turning the switch back on asks for
+  // something the route has already offered rather than a level spelled here (#293).
+  let lastPicked = null;
+
   async function pickEffort(level) {
     try {
       const r = await post('/api/reasoning', { level });
       if (r.status === 401) return location.reload();
       const data = await r.json().catch(() => ({}));
       if (!r.ok) { modelNote.textContent = data.error || ('HTTP ' + r.status); return; }
+      // Remember the level a person chose, but never the off word: turning the switch back on
+      // should restore thinking, not re-ask for the off.
+      if (level && level !== (data.off_word || 'none')) lastPicked = level;
       applyReasoning(data);
       renderReasoning(data);
     } catch (e) { modelNote.textContent = String(e); }
@@ -1281,21 +1328,40 @@
 
   function renderReasoning(data) {
     modelSub.textContent = '';
-    const anyOpen = thinkingBlocks().some(d => !d.open);
-    modelRow(anyOpen ? 'show reasoning' : 'hide reasoning', '', () => {
-      setThinking(anyOpen);
-      closeModels();
-      modelLabel.focus();
+    // The switch (#293). `Reasoning` in every state, `aria-checked` carrying the state, and the
+    // flip asks the route for its own off word — never a guess at `reasoning_effort: "none"` on a
+    // wire that would 400 on it. A route with no off draws it disabled with the policy's sentence
+    // as its title, because a control that presses and changes nothing is worse than none.
+    const offWord = data.off_word || null;
+    const isOff = offWord !== null && data.effort === offWord;
+    const levels = data.levels || [];
+    const said = data.described || {};
+    // On means: the level in force before it was switched off, else what the file names, else the
+    // first level this route offers. Never a word from outside the menu.
+    // A level this route no longer offers is not a restore value: the menu must not ask for
+    // something it has stopped drawing.
+    const restore = (lastPicked && levels.includes(lastPicked) ? lastPicked : null)
+      || (data.configured && levels.includes(data.configured) ? data.configured : null)
+      || levels.find(w => w !== offWord) || null;
+    switchRow('Reasoning', !isOff, {
+      title: offWord
+        ? (isOff ? 'thinking is off for this session: press to ask for ' + (restore || 'the default') + ' again'
+                 : 'thinking is on for this session: press to turn it off')
+        : data.off_why,
+      onClick: offWord ? () => pickEffort(isOff ? restore : offWord) : null,
     }, modelSub);
     // The level in force, named. Below it, the words this route takes: the tick is on the one in
     // force, and each row's title is the policy's sentence — `xhigh → sends high` is the backend
-    // talking, not the request echoed back.
+    // talking, not the request echoed back. The off word is not one of these rows: it is the
+    // switch above, and a level list that also contained it is how one dial came to have two
+    // controls that disagreed about what "off" meant.
     modelRow('effort · ' + effortLabel, 'head', null, modelSub);
-    const said = data.described || {};
-    const levels = data.levels || [];
     for (const word of levels) {
-      const on = word === data.effort;
-      const row = modelRow(on ? word + ' ✓' : word, on ? 'current' : '',
+      if (word === offWord) continue;
+      const on = !isOff && word === data.effort;
+      // While it is off the levels stay visible and dimmed: they name what turning it back on
+      // would send, and picking one turns thinking on at that level.
+      const row = modelRow(on ? word + ' ✓' : word, on ? 'current' : (isOff ? 'dim' : ''),
         on ? null : () => pickEffort(word), modelSub);
       if (said[word]) row.title = said[word];
     }
@@ -1314,7 +1380,8 @@
       // not reason, a backend nobody described. Six dead words is what this replaces.
       modelNote.textContent = data.note || 'this route takes no reasoning level';
     } else {
-      modelNote.textContent =
+      modelNote.textContent = (isOff
+        ? 'off for this session — the next turn carries this route\'s off. ' : '') +
         'this dashboard only: the next turn uses it, a reload keeps it, and it is gone when ' +
         'eclipse-web restarts. config.toml is not touched — the settings page writes the file.';
     }

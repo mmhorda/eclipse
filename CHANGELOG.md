@@ -56,8 +56,6 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   `POST /api/model`, `/api/reasoning` and `/api/settings` became `apply_model` / `apply_reasoning` /
   `apply_setting` so the verb and the route are one function. (#281)
 
-### Added
-
 - **A `+` menu on the composer: a file, a path or a link can ride with the turn.** `file…` reads the
   file in the page and sends its text (a browser gets bytes, never a path); `path…` and `link…`
   spell a reference into the message and leave the reading to `read_file` and `fetch`, which already
@@ -68,6 +66,20 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   disabled, each saying what has to land first: the request has no part for either yet, so a picture
   would arrive as a filename. A command line carrying an attachment is refused rather than run with
   the chip dropped. (#239)
+
+### Changed
+
+- **The reasoning submenu opens with a switch, not a verb.** The first row used to be
+  `show reasoning` / `hide reasoning` — a fold control borrowed from the transcript, wearing a
+  label that renamed itself every render, in a menu of settings twelve pixels away from the real
+  one. It is now one row labelled `Reasoning` with a track and a knob: on asks for the level in
+  force, off asks this route for its own off (`GET /api/reasoning` gained `off_word` and `off_why`,
+  and the word is always `none` — what goes on the wire is `Policy`'s business, so llama.cpp sends
+  `reasoning_effort: "none"` and a route with no off draws the switch disabled with the reason in
+  its title). Off is session-only like the rest of the dial, the level rows stay visible and dimmed
+  while it is off (picking one turns thinking on at that level), and the off word is no longer also
+  a row of its own — one dial, one control. `#thinkall` is untouched: the switch folds nothing.
+  (#293)
 - **The settings window has a frame, and it keeps it.** It was `width:min(880px, 92vw)` with only a
   `max-height`, so the dialog was as tall as its rows: `all` filled the cap and a six-row section
   collapsed it, and the whole window jumped every time a section was picked. It is now

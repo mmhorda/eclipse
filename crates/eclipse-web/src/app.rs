@@ -1785,7 +1785,38 @@ fn reasoning_json(agent: &Agent) -> serde_json::Value {
             "this dashboard has no provider configuration to describe".to_string(),
         ),
     };
+    // The off switch, as a switch needs it (`#293`): the word that asks for thinking to stop, or
+    // `null` and the reason this route has none. The word is `none` whatever shape the switch takes
+    // — a level, a bool, a body fragment — because that is what the dial's `asks_off` recognises;
+    // what actually goes on the wire is the policy's business, and this endpoint never spells it.
+    let (off_word, off_why) = match &control {
+        Some(Reasoning::Policy(policy)) if policy.has_off() => (json!("none"), String::new()),
+        Some(Reasoning::Policy(policy)) => (
+            json!(null),
+            format!(
+                "this route has no off switch: nothing at {} turns thinking off on it",
+                policy.field
+            ),
+        ),
+        Some(Reasoning::Off) => (
+            json!(null),
+            "this model has no reasoning field, so there is nothing to switch off".to_string(),
+        ),
+        Some(Reasoning::Undeclared) => (
+            json!(null),
+            "this backend declares no reasoning control, so a level goes out verbatim: \
+             `/reasoning none` in the terminal is the only off"
+                .to_string(),
+        ),
+        None => (
+            json!(null),
+            "this dashboard has no provider configuration, so there is nothing to switch"
+                .to_string(),
+        ),
+    };
     json!({
+        "off_word": off_word,
+        "off_why": off_why,
         "effort": report.label,
         "effort_detail": report.sentence(),
         "effort_session": report.session,
@@ -7002,6 +7033,16 @@ mod tests {
             json!("sends high"),
             "each row quotes the policy, so a clamp is visible before the click"
         );
+        // `openai` has no off switch, and says so rather than letting a switch press into a 400.
+        assert_eq!(body["off_word"], json!(null), "no off to offer");
+        assert!(
+            body["off_why"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("no off switch"),
+            "and the switch's title carries the reason: {}",
+            body["off_why"]
+        );
 
         // llamacpp: `minimal` is mapped, not a rung, so it is not offered; `none` is its off
         // switch, so it is.
@@ -7026,6 +7067,14 @@ mod tests {
             json!("sends none"),
             "the off switch is named as the wire takes it"
         );
+        // `#293`: the switch asks for `none` and the policy turns that into whatever this route
+        // actually takes — the page never spells the wire shape.
+        assert_eq!(
+            body["off_word"],
+            json!("none"),
+            "this route declares an off, so the switch is live"
+        );
+        assert_eq!(body["off_why"], json!(""));
 
         // A profile that declares no reasoning at all: no rows, and the note carries the reason
         // instead of six dead words.
@@ -7152,6 +7201,155 @@ mod tests {
             "two identical prompts, and only the level differs"
         );
         assert!(agent.reasoning().overridden(), "a session dial, not a file");
+    }
+
+    /// `#293`: the off switch reaches the wire as *this route* spells it. Picking the off word is
+    /// what the switch does, and the request body afterwards carries what the policy resolved it
+    /// to — `reasoning_effort: "none"` on llamacpp — not a sentinel the page made up.
+    #[tokio::test]
+    async fn the_off_switch_reaches_the_wire_as_this_route_spells_it() {
+        use eclipse_core::config::ProviderConfig;
+
+        let seen: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let recorder = {
+            let seen = Arc::clone(&seen);
+            Router::new().route(
+                "/v1/chat/completions",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        seen.lock().unwrap().push(body);
+                        Json(json!({
+                            "choices": [{"message": {"role": "assistant", "content": "ok"}}]
+                        }))
+                    }
+                }),
+            )
+        };
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, recorder).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = ProviderConfig {
+            base_url: format!("http://{addr}/v1"),
+            model: "mmnuc/inkling-2-mini".into(),
+            profile: Some("llamacpp".into()),
+            stream: false,
+            retry_base_delay_ms: 20,
+            ..Default::default()
+        };
+        let (st, agent) = agent_state(dir.path(), cfg, Default::default());
+        let app = router(st);
+        let r = app
+            .clone()
+            .oneshot(model_req(json!({ "model": "mmnuc/inkling-2-mini" })))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+
+        // On, then the switch's off.
+        for level in ["high", "none"] {
+            let r = app
+                .clone()
+                .oneshot(reasoning_req(json!({ "level": level })))
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "{level}");
+        }
+        let r = app
+            .clone()
+            .oneshot(chat_req(json!({ "message": "same prompt" })))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let _ = text(r).await;
+
+        let seen = seen.lock().unwrap().clone();
+        assert_eq!(seen.len(), 1, "one request for the turn: {seen:?}");
+        assert_eq!(
+            seen[0]["reasoning_effort"],
+            json!("none"),
+            "the off is the policy's own word on this wire: {:?}",
+            seen[0]
+        );
+        assert!(agent.reasoning().overridden(), "still a session dial");
+
+        // A route with no off switch refuses the flip instead of sending a level it would 400 on,
+        // and the body afterwards is the one the file named.
+        let dir = tempfile::tempdir().unwrap();
+        let openai = ProviderConfig {
+            base_url: format!("http://{addr}/v1"),
+            model: "m".into(),
+            stream: false,
+            retry_base_delay_ms: 20,
+            ..Default::default()
+        };
+        let (st, _agent) = agent_state(dir.path(), openai, Default::default());
+        let app = router(st);
+        let r = app
+            .clone()
+            .oneshot(reasoning_req(json!({ "level": "none" })))
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            StatusCode::BAD_REQUEST,
+            "there is no off to ask for on this route"
+        );
+        let why = text(r).await;
+        assert!(why.contains("not a level this backend takes"), "{why}");
+    }
+
+    /// `#293`, the page's half. The row is a switch in every state, the levels are drawn from the
+    /// route's vocabulary with the off word removed (it is the switch now), and the row no longer
+    /// folds anything — `#thinkall` keeps that job.
+    #[test]
+    fn the_reasoning_row_is_a_switch_and_never_a_renamed_verb() {
+        for verb in ["show reasoning", "hide reasoning"] {
+            assert!(
+                !INDEX_HTML.contains(verb),
+                "the row is not a phrase that changes {verb:?}"
+            );
+        }
+        assert!(
+            INDEX_HTML.contains("switchRow('Reasoning'"),
+            "one row, labelled with the setting"
+        );
+        assert!(
+            INDEX_HTML.contains("b.setAttribute('role', 'switch')")
+                && INDEX_HTML.contains("b.setAttribute('aria-checked'"),
+            "a switch with a state on the control, so Up/Down still reaches it"
+        );
+        // Off asks the route for its own off word; on asks for a level the route is offering.
+        assert!(
+            INDEX_HTML.contains("pickEffort(isOff ? restore : offWord)"),
+            "the flip posts the route's off word, never a sentinel"
+        );
+        assert!(
+            INDEX_HTML.contains("onClick: offWord ?"),
+            "a route with no off gets a switch with no handler"
+        );
+        assert!(
+            INDEX_HTML.contains("if (word === offWord) continue;"),
+            "the off word is not also a level row: one dial, one control"
+        );
+        // The switch is not the transcript's fold control.
+        let submenu = INDEX_HTML
+            .split("function renderReasoning(")
+            .nth(1)
+            .and_then(|rest| rest.split("async function showReasoning(").next())
+            .expect("the submenu's renderer");
+        assert!(
+            !submenu.contains("setThinking"),
+            "the menu row must not fold a single block: {submenu:.0}"
+        );
+        assert!(
+            INDEX_HTML.contains("id=\"thinkall\""),
+            "the fold control is where it was"
+        );
     }
 
     /// `#275`: a pick is a fact about this dashboard run. The file is byte-identical afterwards
