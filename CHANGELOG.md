@@ -6,6 +6,17 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The manual now reaches an install that predates it.** `config init` wrote
+  `~/.eclipse/docs/configuration.html` on a fresh install, but `upgrade` deliberately skipped
+  writing it where no page existed — so every install made before 0.10 had no manual, and those are
+  precisely the installs whose model has to answer "what does this key accept" without one. The
+  upgrade now writes it either way, `install.sh` writes it when a config already existed, and
+  `write_page` writes a `configuration.txt` twin beside the HTML: two readers, two files, and the
+  agent gets one without tags in it. `eclipse-orientation` now names both, plus the `config docs
+  --format text|json` forms, so a model reads the manual instead of guessing at a key.
+
 ## [0.11.0] — 2026-12-01
 
 ### Added

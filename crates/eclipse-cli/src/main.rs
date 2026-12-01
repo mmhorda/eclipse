@@ -2782,10 +2782,19 @@ async fn real_main() -> Result<()> {
                         };
                         if !page.as_os_str().is_empty() {
                             println!("{} {}", style.green("wrote"), page.display());
+                            // Only the default destination is twinned: `--out <path>` wrote exactly
+                            // the file that was asked for, and claiming a second one would be a lie.
+                            if out.is_none() {
+                                println!(
+                                    "{} {}",
+                                    style.green("wrote"),
+                                    docs_cli::text_path(&config_path).display()
+                                );
+                            }
                             println!(
                                 "{}",
                                 style.dim(
-                                    "html for a person; `--format json` for a model, `--format text` for a pipe"
+                                    "the html is for a person, the .txt for an agent; `--format json` for a program, `--format text` for a pipe"
                                 )
                             );
                             if *open {

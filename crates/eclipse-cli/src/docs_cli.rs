@@ -305,17 +305,32 @@ pub fn html(cfg: &Config, version: &str) -> String {
     out
 }
 
-/// Where the page lives for this install.
-pub fn page_path(config_path: &std::path::Path) -> std::path::PathBuf {
+/// The directory the manual lives in, beside the config.
+fn docs_dir(config_path: &std::path::Path) -> std::path::PathBuf {
     config_path
         .parent()
         .unwrap_or(std::path::Path::new("."))
         .join("docs")
-        .join("configuration.html")
 }
 
-/// Write the page beside the config. Best effort by design: a manual that cannot be written must
-/// never fail the command that asked for it, so the caller decides what to say.
+/// Where the page lives for this install.
+pub fn page_path(config_path: &std::path::Path) -> std::path::PathBuf {
+    docs_dir(config_path).join("configuration.html")
+}
+
+/// The same manual as plain text, written beside the page.
+///
+/// Two readers, two files: a person opens the HTML, and the agent that has to answer "what does
+/// `memory_budget_chars` accept" pages through something without markup in it. One `text` renderer
+/// already existed for `--format text`; writing it to disk costs nothing and means a model never has
+/// to run a program to read the documentation for that program.
+pub fn text_path(config_path: &std::path::Path) -> std::path::PathBuf {
+    docs_dir(config_path).join("configuration.txt")
+}
+
+/// Write the manual beside the config — the page and its text twin. Best effort by design: a manual
+/// that cannot be written must never fail the command that asked for it, so the caller decides what
+/// to say.
 pub fn write_page(
     config_path: &std::path::Path,
     cfg: &Config,
@@ -326,6 +341,7 @@ pub fn write_page(
         std::fs::create_dir_all(dir)?;
     }
     std::fs::write(&path, html(cfg, version))?;
+    std::fs::write(text_path(config_path), text(cfg))?;
     Ok(path)
 }
 
