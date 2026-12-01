@@ -2351,11 +2351,137 @@ struct LogsQuery {
 
 #[derive(Deserialize)]
 struct ChatRequest {
+    #[serde(default)]
     message: String,
     session_id: Option<String>,
     /// Stop after this many model <-> tool round-trips. Unset means the agent's own budget
     /// (`[agent] max_iterations`); 0 is refused rather than silently read as 1.
     max_iterations: Option<usize>,
+    /// What the `+` menu put in the composer (`#239`). Composed into the turn's text by
+    /// [`compose_attachments`], so the request stays one JSON body and there is no second path
+    /// that reads files behind the model's back.
+    #[serde(default)]
+    attachments: Vec<Attachment>,
+}
+
+/// One thing the composer attached to a turn (`#239`).
+///
+/// Three kinds travel, and none of them makes this process read a file. `text` is a file the page
+/// itself read — a file picker hands a page bytes and never a path, which is why the browser
+/// cannot offer "attach a file by path". `path` is a reference spelled into the message, because
+/// the model's own `read_file` is what confines a path to the workspace; `url` is a link, spelled
+/// out the same way, because `fetch` is the tool that knows what to do with one.
+///
+/// `image` and `audio` are refused rather than accepted and quietly dropped: the wire has no part
+/// for either yet (`docs/TODO.md`, "the auxiliaries"), so a picture would arrive as a filename and
+/// the model would answer as if it had seen something.
+#[derive(Debug, Deserialize)]
+struct Attachment {
+    /// `text`, `path` or `url`. A row the page disables sends nothing, so a fourth kind is a bug
+    /// on the page's side and is refused by name.
+    kind: String,
+    /// What the chip is labelled with, and what the composed line quotes. Optional for `path` and
+    /// `url`, where the value is its own name.
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    value: String,
+}
+
+/// How many things one turn may carry, and how big they may be. The per-item cap is the one a
+/// paste already lives under (`PASTE_INLINE_LIMIT` is for the box); the total is what the composed
+/// message may add, so a turn cannot quietly become a document.
+const MAX_ATTACHMENTS: usize = 8;
+const MAX_ATTACHMENT_CHARS: usize = 64 * 1024;
+const MAX_ATTACHED_CHARS: usize = 192 * 1024;
+
+/// Fold what the composer attached into the turn's text (`#239`).
+///
+/// The shape is deliberately dull: one fenced-off block per item, in the order the chips were in,
+/// each saying what it is and where it ends. A model reads that as data rather than as part of the
+/// person's sentence, and a person reading the transcript later can see exactly what was sent.
+///
+/// `Err` is a sentence for the operator, not a 500: every refusal here is something the page could
+/// have prevented, and the point of the sentence is that it says which item and why.
+fn compose_attachments(message: &str, items: &[Attachment]) -> Result<String, String> {
+    if items.is_empty() {
+        return Ok(message.to_string());
+    }
+    if items.len() > MAX_ATTACHMENTS {
+        return Err(format!(
+            "at most {MAX_ATTACHMENTS} attachments per turn; this one has {}",
+            items.len()
+        ));
+    }
+    let mut blocks: Vec<String> = Vec::new();
+    let mut added = 0usize;
+    for item in items {
+        let name = if item.name.trim().is_empty() {
+            item.value.trim().to_string()
+        } else {
+            item.name.trim().to_string()
+        };
+        let block = match item.kind.as_str() {
+            "text" => {
+                // One trailing newline is the file's, not a second blank line inside the block.
+                let body = item.value.trim_end_matches('\n');
+                let chars = body.chars().count();
+                if chars > MAX_ATTACHMENT_CHARS {
+                    return Err(format!(
+                        "{name} is {chars} characters and the limit is {MAX_ATTACHMENT_CHARS}: \
+                         attach it as a path and let the agent read the part it needs"
+                    ));
+                }
+                added = added.saturating_add(chars);
+                format!("--- attached file: {name} ({chars} chars) ---\n{body}\n--- end of {name} ---")
+            }
+            "path" => {
+                let path = item.value.trim();
+                if path.is_empty() || path.chars().count() > 512 || path.chars().any(char::is_control) {
+                    return Err(format!(
+                        "cannot attach {path:?} as a path: a path is one line, at most 512 characters"
+                    ));
+                }
+                format!(
+                    "--- attached path: {path} (not inlined; read it with read_file if you need it) ---"
+                )
+            }
+            "url" => {
+                let url = item.value.trim();
+                let ok = (url.starts_with("http://") || url.starts_with("https://"))
+                    && url.chars().count() <= 2048
+                    && !url.chars().any(|c| c.is_whitespace() || c.is_control());
+                if !ok {
+                    return Err(format!(
+                        "cannot attach {url:?} as a link: it has to start with http:// or https:// and hold no spaces"
+                    ));
+                }
+                format!("--- attached link: {url} (fetch it if you need it) ---")
+            }
+            other => {
+                return Err(format!(
+                    "this page cannot attach {other} yet: the request has no part for one, so it would \
+                     be dropped rather than read. Attach a file, a path or a link."
+                ))
+            }
+        };
+        blocks.push(block);
+    }
+    if added > MAX_ATTACHED_CHARS {
+        return Err(format!(
+            "the attachments add {added} characters and the limit is {MAX_ATTACHED_CHARS}: \
+             send fewer, or attach the paths instead"
+        ));
+    }
+    // A turn may be attachments alone ("this is the file"), and then there is no sentence to
+    // separate them from.
+    let blocks = blocks.join("\n\n");
+    let head = message.trim_end();
+    Ok(if head.is_empty() {
+        blocks
+    } else {
+        format!("{head}\n\n{blocks}")
+    })
 }
 
 enum Out {
@@ -2461,7 +2587,9 @@ async fn chat(
     State(st): State<Shared>,
     Json(req): Json<ChatRequest>,
 ) -> Result<EventStream, ApiError> {
-    if req.message.trim().is_empty() {
+    // A turn needs words or something attached: a file with no sentence beside it is a real turn
+    // ("this is the file"), and refusing it would make the `+` menu a decoration (#239).
+    if req.message.trim().is_empty() && req.attachments.is_empty() {
         return Err(error(StatusCode::BAD_REQUEST, "message is empty"));
     }
     // The commands come first, before the agent is looked for: a verb needs no model. `/help`,
@@ -2484,7 +2612,18 @@ async fn chat(
     if let Some(answer) = verb::bang_refusal(&req.message) {
         return Ok(notice_stream(answer));
     }
-    match eclipse_core::commands::parse(&req.message, Front::Web) {
+    let parsed = eclipse_core::commands::parse(&req.message, Front::Web);
+    // A verb runs on its own. An attachment arriving on a command line would be dropped without a
+    // word — the command answers and the chip is gone — and a chip that disappears is worse than
+    // one that is refused (#239).
+    let command_line = matches!(parsed, Parsed::Run(..) | Parsed::Elsewhere(..))
+        || matches!(&parsed, Parsed::Unknown(line) if line.starts_with('/'));
+    if command_line && !req.attachments.is_empty() {
+        return Ok(notice_stream(Answer::refused(
+            "a command runs on its own: remove the attachment, or send it with a message",
+        )));
+    }
+    match parsed {
         Parsed::Run(command, arg) => {
             let answer = verb::serve(&st, command, arg, req.session_id.as_deref()).await;
             return Ok(notice_stream(answer));
@@ -2499,6 +2638,12 @@ async fn chat(
         }
         Parsed::Unknown(_) => {}
     }
+    // What the model is given: the person's words, then one block per attachment, in the order
+    // the chips were in (#239). A refusal here is a sentence — a path that is not one, a file over
+    // the cap, a kind the wire has no part for — because every one of them is something the page
+    // could have caught and the person should be told about rather than see a 500.
+    let message = compose_attachments(&req.message, &req.attachments)
+        .map_err(|e| error(StatusCode::BAD_REQUEST, e))?;
     let Some(agent) = st.agent.clone() else {
         return Err(error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)));
     };
@@ -2577,7 +2722,7 @@ async fn chat(
             events: tx.clone(),
         };
         match agent
-            .run_cancellable_with(Some(&sid), &req.message, &approver, &sink, &cancel, &opts)
+            .run_cancellable_with(Some(&sid), &message, &approver, &sink, &cancel, &opts)
             .await
         {
             Ok(_) => {}
@@ -5229,7 +5374,10 @@ mod tests {
             .and_then(|rest| rest.split("</form>").next())
             .expect("the composer form");
 
-        assert_eq!(form.matches("<button").count(), 1, "{form}");
+        // One *send* control with two states (#262) — not one button in the form: `#239` put the
+        // `+` menu in there, and its rows are buttons too. What this test is for is that sending
+        // and stopping are the same element, and that is `class="go"`.
+        assert_eq!(form.matches("class=\"go\"").count(), 1, "{form}");
         assert!(form.contains("id=\"go\""), "{form}");
         assert!(!html.contains("id=\"send\""), "the second button is gone");
         assert!(!html.contains("id=\"stop\""), "not hidden, removed");
@@ -7424,6 +7572,257 @@ mod tests {
                 "the {section} section has a sentence"
             );
         }
+    }
+
+    /// `#239`: what the `+` menu attaches is folded into the turn's text, and the block says what
+    /// it is and where it ends. The four cases that matter: an inlined file, a reference (a path,
+    /// a link), a size that is refused with a sentence, and the two kinds the wire cannot carry.
+    #[test]
+    fn an_attachment_becomes_a_block_the_model_can_tell_from_the_sentence() {
+        let said = compose_attachments(
+            "here is the trace",
+            &[Attachment {
+                kind: "text".into(),
+                name: "trace.txt".into(),
+                value: "ERROR: the pool was rebuilt\n".into(),
+            }],
+        )
+        .unwrap();
+        assert!(said.starts_with("here is the trace"), "{said}");
+        assert!(
+            said.contains("--- attached file: trace.txt (27 chars) ---"),
+            "the block names the file and its size: {said}"
+        );
+        assert!(said.contains("ERROR: the pool was rebuilt"), "{said}");
+        assert!(
+            said.contains("--- end of trace.txt ---"),
+            "and says where the file stopped, so the model does not read on: {said}"
+        );
+
+        // A path and a link are references, not contents: the tools that own those rules are
+        // `read_file` and `fetch`, and neither is replaced here.
+        let said = compose_attachments(
+            "",
+            &[
+                Attachment {
+                    kind: "path".into(),
+                    name: String::new(),
+                    value: "crates/eclipse-core/src/session.rs".into(),
+                },
+                Attachment {
+                    kind: "url".into(),
+                    name: String::new(),
+                    value: "https://example.com/report".into(),
+                },
+            ],
+        )
+        .unwrap();
+        assert!(
+            said.contains("attached path: crates/eclipse-core/src/session.rs"),
+            "{said}"
+        );
+        assert!(
+            said.contains("read_file"),
+            "it says what to do with it: {said}"
+        );
+        assert!(
+            said.contains("attached link: https://example.com/report"),
+            "{said}"
+        );
+        assert!(said.contains("fetch"), "{said}");
+        // No text, no words: the block is the whole turn, and it does not start with a blank line.
+        assert!(said.starts_with("--- attached path:"), "{said:?}");
+
+        // The wire has no image or audio part yet, and a chip that arrives as a filename would be
+        // a lie the model then answers around. Refused by name, with what has to land first.
+        let refused = compose_attachments(
+            "look",
+            &[Attachment {
+                kind: "image".into(),
+                name: "shot.png".into(),
+                value: "data:image/png;base64,AAAA".into(),
+            }],
+        )
+        .unwrap_err();
+        assert!(refused.contains("cannot attach image"), "{refused}");
+        assert!(refused.contains("dropped rather than read"), "{refused}");
+
+        // Bounded, and the sentence says which item and which number.
+        let big = "x".repeat(MAX_ATTACHMENT_CHARS + 1);
+        let refused = compose_attachments(
+            "read this",
+            &[Attachment {
+                kind: "text".into(),
+                name: "huge.log".into(),
+                value: big,
+            }],
+        )
+        .unwrap_err();
+        assert!(refused.contains("huge.log"), "{refused}");
+        assert!(
+            refused.contains(&MAX_ATTACHMENT_CHARS.to_string()),
+            "{refused}"
+        );
+        assert!(refused.contains("attach it as a path"), "{refused}");
+
+        // A "url" that is not one, and a path that is a paragraph.
+        assert!(compose_attachments(
+            "x",
+            &[Attachment {
+                kind: "url".into(),
+                name: String::new(),
+                value: "javascript:alert(1)".into(),
+            }]
+        )
+        .is_err());
+        assert!(compose_attachments(
+            "x",
+            &[Attachment {
+                kind: "path".into(),
+                name: String::new(),
+                value: "a path\nwith a newline".into(),
+            }]
+        )
+        .is_err());
+
+        // Nothing attached is the message, untouched — not the message plus a blank line.
+        assert_eq!(
+            compose_attachments("just words", &[]).unwrap(),
+            "just words"
+        );
+        let many: Vec<Attachment> = (0..=MAX_ATTACHMENTS)
+            .map(|i| Attachment {
+                kind: "url".into(),
+                name: String::new(),
+                value: format!("https://example.com/{i}"),
+            })
+            .collect();
+        assert!(compose_attachments("x", &many)
+            .unwrap_err()
+            .contains("at most 8"));
+    }
+
+    /// `#239` end to end through the router: the block the composer produced is the turn the model
+    /// was given, and it is what the transcript keeps. A command line carrying a chip is refused
+    /// rather than run with the chip quietly dropped.
+    #[tokio::test]
+    async fn an_attached_file_is_the_turn_the_model_read_and_the_text_the_store_keeps() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent.as_ref().unwrap().store().clone();
+        let app = router(st);
+
+        let r = app
+            .clone()
+            .oneshot(chat_req(json!({
+                "message": "what broke?",
+                "attachments": [
+                    { "kind": "text", "name": "trace.txt", "value": "ERROR: the pool was rebuilt" },
+                    { "kind": "url", "value": "https://example.com/report" }
+                ]
+            })))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "a run, not a refusal");
+        // The route answered a run, so this response is the run's stream; `notices` reads its
+        // events, and the `session` event names the transcript the turn landed in.
+        let events = notices(r).await;
+        let session = events
+            .iter()
+            .find(|(kind, _)| kind == "session")
+            .expect("a run opens a session");
+        let id = session.1["session_id"].as_str().unwrap().to_string();
+        let kept = store.load(&id).unwrap();
+        let asked = kept
+            .iter()
+            .find(|m| m.role == eclipse_core::message::Role::User)
+            .and_then(|m| m.content.clone())
+            .expect("the turn is stored");
+        assert!(asked.starts_with("what broke?"), "{asked}");
+        assert!(asked.contains("--- attached file: trace.txt"), "{asked}");
+        assert!(asked.contains("ERROR: the pool was rebuilt"), "{asked}");
+        assert!(
+            asked.contains("--- attached link: https://example.com/report"),
+            "the link is a reference in the same turn: {asked}"
+        );
+
+        // A verb runs on its own: a chip on a command line is refused, and nothing is stored.
+        let r = app
+            .clone()
+            .oneshot(chat_req(json!({
+                "message": "/help",
+                "attachments": [{ "kind": "text", "name": "x.txt", "value": "hello" }]
+            })))
+            .await
+            .unwrap();
+        let events = notices(r).await;
+        assert_eq!(events[0].0, "notice", "{events:?}");
+        assert_eq!(events[0].1["kind"], json!("refusal"), "{events:?}");
+        assert!(
+            events[0].1["text"]
+                .as_str()
+                .unwrap()
+                .contains("a command runs on its own"),
+            "{events:?}"
+        );
+
+        // A kind the wire cannot carry is a 400 with the sentence, not a run that answers around it.
+        let r = app
+            .oneshot(chat_req(json!({
+                "message": "look at this",
+                "attachments": [{ "kind": "image", "name": "shot.png", "value": "AAAA" }]
+            })))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            body_text(r).await.contains("cannot attach image"),
+            "the refusal names the kind"
+        );
+    }
+
+    /// `#239`, the page's half: the `+` control, its five rows with two disabled and saying why, a
+    /// chip per item that can be removed, and a request body that carries exactly the chips.
+    #[test]
+    fn the_composer_has_a_plus_menu_and_sends_what_its_chips_say() {
+        assert!(INDEX_HTML.contains("id=\"plus\""), "the control exists");
+        assert!(
+            INDEX_HTML.contains("aria-haspopup=\"menu\""),
+            "and it says it opens a menu"
+        );
+        for kind in ["file", "path", "url", "image", "audio"] {
+            assert!(
+                INDEX_HTML.contains(&format!("data-attach=\"{kind}\"")),
+                "the {kind} row exists"
+            );
+        }
+        // The two that cannot work are present and say what has to land first — a row that
+        // disappears teaches nothing, and one that works would be a lie.
+        assert!(INDEX_HTML.contains("needs an image part on the wire"));
+        assert!(INDEX_HTML.contains("needs a transcription endpoint"));
+        // A chip is removable, and the request is built from the chips rather than from anything
+        // the page kept aside.
+        assert!(INDEX_HTML.contains("function renderAttached()"));
+        assert!(INDEX_HTML.contains("attached.splice(i, 1)"));
+        assert!(
+            INDEX_HTML.contains("const carrying = attached.map"),
+            "the body is built from the chips at send time"
+        );
+        assert!(
+            INDEX_HTML.contains("attachments: carrying"),
+            "and travels in the same JSON body as the message"
+        );
+        // The picker's cap and the server's are the same number, and the page refuses before it
+        // reads: a 40 MB file should not be a string in a browser tab.
+        assert!(INDEX_HTML.contains("const ATTACH_MAX_CHARS = 65536;"));
+        assert!(
+            INDEX_HTML.contains("attach it as a path instead"),
+            "an over-cap file is told what to do instead"
+        );
+        // Attaching alone is a turn: the words are not required when something is carried.
+        assert!(INDEX_HTML.contains("(!text && attached.length === 0)"));
+        // Escape closes and hands the keyboard back, the same contract as the `/` menu.
+        assert!(INDEX_HTML.contains("closeAttach(); plus.focus();"));
     }
 
     #[tokio::test]

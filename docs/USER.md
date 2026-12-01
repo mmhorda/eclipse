@@ -3577,6 +3577,21 @@ the top of this file).
   verb this page does not have never appears. `↑`/`↓` walk the rows, `Tab` or `Enter` completes the
   word (`/set <key> <value>` shows the shape to fill in), and `Escape` closes the menu and leaves
   your line exactly as typed — a message that merely starts with `/` is still a message.
+- **`+` attaches something to the turn.** The control at the left of the composer opens five rows,
+  three of which do something today. **file…** opens a picker: the page reads the file itself and
+  sends its text with the turn (a browser is handed bytes, never a path, which is why "attach by
+  path" is a separate row). **path…** takes a path you type and spells it into the message as a
+  reference — the agent's own `read_file` is what confines a path to the workspace, and this page
+  does not get to be a second door. **link…** does the same for a URL, and `fetch` takes it from
+  there. **image** and **audio** are there and disabled, and the row says what has to land first:
+  the request has no part for either, so a picture would arrive as a filename and the model would
+  answer around it. Each attachment is a chip above the box that says what it is and how much of it
+  there is, and its `×` removes it before sending. A turn can be the attachment alone — "this is the
+  file" needs no sentence. Two caps, both refused in words rather than quietly: 64 KiB per file and
+  192 KiB of attachments per turn (a bigger file belongs in `path…`, where the agent reads only what
+  it needs). What the model receives is your words, then one block per item — `--- attached file:
+  trace.txt (27 chars) ---`, the text, `--- end of trace.txt ---` — so it can tell the file from
+  your sentence, and a `path` or `link` block carries the reference and says which tool owns it.
 - **Settings is a window now.** The button opens a dialog over the page: sections down the left
   (`agent`, `cli`, `tools`, `provider`, `web`, …), one row per key on the right, and a filter that
   matches the key *and* what it does — you usually remember the sentence, not the name. Each row
