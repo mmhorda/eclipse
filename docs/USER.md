@@ -3543,6 +3543,19 @@ the top of this file).
   before the row redraws, so a value the parser took differently than you meant shows that way. A
   `[web]` key says it needs a dashboard restart rather than "the next run", in the alert colour,
   because that is the one people get wrong.
+- **The three files that tell the agent who it is are editable there too.** Beside the keys, the
+  window's rail lists `AGENT.md`, `USER.md` and `MEMORY.md` with their sizes, and each opens as a
+  textarea over the file as it is stored — `§` between the memory entries and all, because that is
+  what the writer writes. Above the box: the path it is editing, a meter against the budget that file
+  is judged by (`MEMORY.md` has its own, 3000 by default; the other two share the per-file ceiling),
+  and a line saying what the prompt will do with it — whether it is being clipped right now, how many
+  wider `AGENT.md` files are injected above this one, and what the total comes to. **save** is
+  disabled until you type, **revert** puts back what you loaded, and a refusal — over `MEMORY.md`'s
+  budget, most likely — appears under the box in that file's own words. A save applies to the next
+  run; a turn already in flight keeps the prompt it was built with. Editing `MEMORY.md` by hand is
+  allowed and sometimes exactly right, but it is a different act from writing `USER.md`: the agent
+  deduplicates what it later learns against what is in there, so a stale line you leave behind gets
+  refused as a duplicate when it tries to write the same thing again.
 - **`/yolo` is not here yet.** Turning the approval cards off is a promise that has to be *visible*
   — the terminal paints an amber word on the bar — and this page has nowhere to show it, so the
   verb stays in the terminal until the page can say so (#285).

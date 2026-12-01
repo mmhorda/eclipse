@@ -104,7 +104,7 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 | `main` | Args (`--config`/`ECLIPSE_CONFIG`, `--host`, `--port`), token-length check, `bind_addr` loopback enforcement, graceful Ctrl-C shutdown. |
 | `app` | Router, middleware (`guard_local_origin`, `require_login`), login store, SSE chat, approvals, concurrency semaphore. |
 | `verb` | The composer's slash commands, executed on the server (`#254`): one `notice` per line, no turn. A verb that changes something calls the same `apply_model` / `apply_reasoning` / `apply_setting` its API route calls, so a line and a click cannot disagree. |
-| `index.html`, `login.html` | The two pages, embedded with `include_str!`; vanilla JS, no external assets. The settings window (`#267`) is a `<dialog>` drawn entirely from `GET /api/settings`: the control from `kind`, a select's options from `choices`, the sentence from `about`, and `reset` from `is_default`. |
+| `index.html`, `login.html` | The two pages, embedded with `include_str!`; vanilla JS, no external assets. The settings window (`#267`) is a `<dialog>` drawn entirely from `GET /api/settings`: the control from `kind`, a select's options from `choices`, the sentence from `about`, and `reset` from `is_default`. Its second pane (`#268`) is the three context files from `GET /api/context`: a textarea over the file as stored, a meter against the budget it is judged by (`own_budget` for `MEMORY.md`, `max_chars` otherwise), and a save that names an id. |
 
 ## Data flow
 
@@ -480,6 +480,17 @@ sees half a file, two writers serialise, and a crash leaves either the old file 
 Refusing past the budget returns the current entries, so the caller can prune instead of
 guessing. `memory` is registered `allow`: it writes the agent's state, not the user's data, and
 every change is reported in the transcript.
+
+**The dashboard's editor is the second writer, and it is the same writer.** `context_files::editable`
+returns the three files as `Editable` rows and `write_file` writes one; both are public because
+`GET`/`POST /api/context` are a thin layer over them (`#268`). The body carries `"agent"`, `"user"` or
+`"memory"` — [`Which`], a closed set — and the path comes from the same discovery that builds the
+prompt, so a request cannot name a file the prompt would not read. `MEMORY.md` is written through
+`Memory` (its lock, its budget, its rename); `USER.md` and `AGENT.md` are written by
+`memory::write_file_atomically`, the helper that type now calls, so a page that creates `AGENT.md`
+creates it at `0600` with the same temp-then-rename guarantee. A save over `MEMORY.md`'s budget is
+refused in that file's own words rather than clipped — a `MEMORY.md` losing its tail silently is
+exactly what its budget exists to prevent.
 
 ## Skills: parsing, discovery and the index
 
@@ -2849,6 +2860,8 @@ config does not stop startup: the agent is absent, `/healthz` reports
 | `GET /api/search?q=…&limit=…` | login | `[{session_id, seq, at_ms, role, snippet, title, updated_ms}]` — `SessionStore::search` per *message*, titles joined from one `list()`; empty or absent `q` is `[]`; `limit` defaults 20 and clamps at 100 |
 | `GET /api/sessions/:id` | login | the stored messages, each with a `calls` array beside it (one statement per tool call, by index; absent when the message made none) — the messages themselves are unchanged; 400 invalid id, 404 missing |
 | `GET /api/models` | login | `{model, configured, models: [name]}` — the list comes from the provider's `GET <base_url>/models` (a name the server does not serve cannot be asked for); `model` is what the next turn would use, `configured` what the file names; an unreachable endpoint is **502** with the reason, an endpoint listing nothing is a 200 with `[]` |
+| `GET /api/context` | login | the three context files as the loader resolves them: `name` (`agent`/`user`/`memory`, a closed set — never a path), `file`, `path` (`~`-shortened), `exists`, `text`, `chars`, `kept` (what the prompt will actually send), `truncated`, `max_chars`, `own_budget` (`MEMORY.md`'s, which is a refusal rather than a clip), `total`/`total_budget`, `position` in the drop order, and `others` (how many wider `AGENT.md` layers ride above the one this row edits). Always a list: a file that does not exist is a row saying where a save would create it, not a 404 (#268) |
+| `POST /api/context` | login + CSRF | `{"name": "user", "text": "…"}` writes that one file and answers with the row it now stands as, plus `applies`. The name is looked up in `context_files::editable`, so a path, a traversal or a typo is a **400** before the disk is touched; `MEMORY.md` goes through `memory::Memory` (lock, budget, rename), the two prose files through `memory::write_file_atomically` (#268) |
 | `GET /api/settings` | login | `{settings: [row], profile, path}` — one row per key: `key`, `section`, `value` (null for a secret), `default`, `is_default`, `set`, `secret`, `applies`, `kind` (`str`/`integer`/`float`/`bool`/`list`/`datetime`, which is what a control is chosen from), `about` (one line, from `config::settings::about`) and `choices` (the values a closed set accepts; empty for an open one) (#267) |
 | `POST /api/settings` | login + CSRF | `{"key": "agent.max_iterations", "value": "40"}` writes that one key and answers with the row the file now holds; `{"value": null}` comments the line out so the key falls back to its default (the browser's `config unset`), and a body with no `value` at all is **400** — `Option<Option<String>>` again, so a forgotten field cannot read as a reset. An unknown key or a value of the wrong shape is **400** in the writer's own sentence; nothing is answered until the file has been re-read (#267) |
 | `GET /api/commands` | login | The composer's `/` menu: `COMMANDS` filtered to `Front::Web`, in table order, one row per command with `name`, `aliases`, `label` (the table's own spelling, `/set <key> <value>`), `args` (the shape, or null), `takes_arg` and `help`. Served rather than written into the page, so the menu cannot offer a row the server's parse would refuse (#282) |

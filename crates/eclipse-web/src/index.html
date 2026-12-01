@@ -114,6 +114,24 @@
   .srow .where .restart { color:var(--warn); }
   .srow .err { color:var(--bad); font-size:12px; margin-top:5px; }
   .srow .err:empty { display:none; }
+  #setsections h4 { margin:10px 0 4px; padding:0 8px; font:10px/1.4 ui-monospace, monospace;
+    color:var(--faint); letter-spacing:.1em; text-transform:uppercase; }
+  #setsections h4:first-child { margin-top:2px; }
+  #setrows .meter { display:flex; flex-direction:column; gap:4px; color:var(--dim); font-size:11px;
+    margin:6px 0 8px; }
+  #setrows .meter .bar { height:3px; background:var(--panel); border-radius:2px; overflow:hidden; }
+  #setrows .meter .bar i { display:block; height:3px; background:var(--accent); }
+  #setrows .meter .bar.over i { background:var(--bad); }
+  #setrows .about.warn { color:var(--warn); }
+  #filetext { width:100%; box-sizing:border-box; background:var(--panel); color:var(--fg);
+    border:1px solid var(--line); border-radius:8px; padding:8px 10px; resize:vertical;
+    font:12px/1.45 ui-monospace, monospace; }
+  #filetext:focus { outline:1px solid var(--accent); }
+  .filebar { margin-top:8px; }
+  .filebar .where { margin-left:auto; }
+  .srow button.primary, .filebar button.primary { color:var(--accent); border-color:var(--accent); }
+  .srow button.primary:disabled, .filebar button.primary:disabled { color:var(--faint);
+    border-color:var(--line); }
   #setnote { color:var(--dim); font-size:11px; padding:8px 14px; border-top:1px solid var(--line); }
   #modelnote { color:var(--dim); font-size:11px; line-height:1.4; padding:4px 13px 8px; }
   #new { margin:10px; padding:8px; background:transparent; color:var(--accent); border:1px solid var(--line); border-radius:6px; cursor:pointer; }
@@ -1472,6 +1490,7 @@
   // that matches the key *and* the sentence beside it — the thing you are looking for is usually
   // the words, not the name.
   function paintSettings() {
+    if (ctxSel) return paintFile();
     const q = setFind.value.trim().toLowerCase();
     const shown = setRows.filter(r =>
       (setSection === '' || r.section === setSection) &&
@@ -1503,10 +1522,16 @@
     const counts = new Map();
     for (const r of setRows) counts.set(r.section, (counts.get(r.section) || 0) + 1);
     setSections.textContent = '';
-    const add = (label, value, count) => {
+    const group = label => {
+      const h = document.createElement('h4');
+      h.textContent = label;
+      setSections.appendChild(h);
+    };
+    const add = (label, value, count, isFile) => {
       const b = document.createElement('button');
       b.type = 'button';
-      b.setAttribute('aria-current', String(setSection === value));
+      const current = isFile ? ctxSel === value : ctxSel === '' && setSection === value;
+      b.setAttribute('aria-current', String(current));
       const name = document.createElement('span');
       name.textContent = label;
       const n = document.createElement('span');
@@ -1514,11 +1539,164 @@
       n.textContent = String(count);
       b.appendChild(name);
       b.appendChild(n);
-      b.addEventListener('click', () => { setSection = value; paintSections(); paintSettings(); });
+      b.addEventListener('click', () => {
+        if (isFile) { ctxSel = value; } else { ctxSel = ''; setSection = value; }
+        paintSections();
+        paintSettings();
+      });
       setSections.appendChild(b);
     };
-    add('all', '', setRows.length);
-    for (const [section, count] of [...counts.entries()].sort()) add(section, section, count);
+
+    group('settings');
+    add('all', '', setRows.length, false);
+    for (const [section, count] of [...counts.entries()].sort()) add(section, section, count, false);
+
+    if (ctxFiles.length > 0) {
+      group('context files');
+      for (const f of ctxFiles) {
+        const id = String(f.chars) + (f.truncated ? ' clipped' : '');
+        add(f.file, f.name, id, true);
+      }
+    }
+  }
+
+  // ---- the context files (#268) ---------------------------------------------------------------
+  //
+  // `AGENT.md`, `USER.md`, `MEMORY.md` — the files that decide how the agent behaves. Not keys:
+  // prose, and for `MEMORY.md` a `§`-separated list the `memory` tool owns. The three names come
+  // from `GET /api/context`, and a save is a `{"name": <id>, "text": <what you typed>}` — never a
+  // path.
+  let ctxFiles = [];   // rows from `/api/context`
+  let ctxSel = '';     // the file being edited; '' means the keys are showing
+  let ctxBaseline = ''; // what the textarea was loaded with, so `save` knows if it is dirty
+
+  async function loadContext() {
+    try {
+      const r = await fetch('/api/context');
+      if (r.status === 401) return location.reload();
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) { setNote.textContent = data.error || ('HTTP ' + r.status); return; }
+      ctxFiles = data.files || [];
+      paintSections();
+      if (ctxSel) paintFile();
+    } catch (e) { setNote.textContent = String(e); }
+  }
+
+  function paintFile() {
+    const row = ctxFiles.find(f => f.name === ctxSel);
+    setRowsBox.textContent = '';
+    if (!row) {
+      const p = document.createElement('p');
+      p.className = 'about';
+      p.textContent = 'that file is not in the list this config resolves';
+      setRowsBox.appendChild(p);
+      return;
+    }
+    const head = document.createElement('h3');
+    head.textContent = row.file + (row.exists ? '' : ' (does not exist yet — saving creates it)');
+    setRowsBox.appendChild(head);
+
+    const where = document.createElement('p');
+    where.className = 'about';
+    where.textContent = row.path;
+    setRowsBox.appendChild(where);
+
+    // The meter. A budget that only appears after a save is a budget nobody respects.
+    const budget = row.own_budget === null || row.own_budget === undefined ? row.max_chars : row.own_budget;
+    const meter = document.createElement('div');
+    meter.className = 'meter';
+    const bar = document.createElement('div');
+    bar.className = 'bar';
+    const fill = document.createElement('i');
+    fill.style.width = budget > 0 ? Math.min(100, Math.round(100 * row.chars / budget)) + '%' : '0%';
+    bar.appendChild(fill);
+    if (row.chars > budget) bar.classList.add('over');
+    meter.appendChild(document.createTextNode(row.chars + ' chars of ' + (budget > 0 ? budget : 'no cap')));
+    meter.appendChild(bar);
+    setRowsBox.appendChild(meter);
+
+    // What the prompt will do with it, in the same words the settings rows use.
+    const said = [];
+    if (row.truncated) {
+      said.push('the prompt is already clipping this file: it keeps ' + row.kept + ' of ' + row.chars + ' chars');
+    }
+    if (row.others > 0) {
+      said.push(row.others + ' more ' + row.file + ' layer(s) are injected above this one — the nearest file wins the last word');
+    }
+    if (row.kind === 'memory') {
+      said.push('entries are separated by a line holding §; the memory tool owns this file, its budget is a refusal rather than a clip, and the same lock and rename apply to a save from here');
+    }
+    said.push('total across the files: ' + row.total + ' of ' + row.total_budget + ' chars');
+    for (const line of said) {
+      const p = document.createElement('p');
+      p.className = row.truncated && line.startsWith('the prompt is already') ? 'about warn' : 'about';
+      p.textContent = line;
+      setRowsBox.appendChild(p);
+    }
+
+    const area = document.createElement('textarea');
+    area.id = 'filetext';
+    area.spellcheck = false;
+    area.value = row.text;
+    area.rows = 18;
+    ctxBaseline = row.text;
+    setRowsBox.appendChild(area);
+
+    const ctl = document.createElement('div');
+    ctl.className = 'ctl filebar';
+    const counter = document.createElement('span');
+    counter.className = 'where';
+    const count = () => {
+      const now = [...area.value].length;
+      counter.textContent = now + ' chars' + (now === row.chars ? '' : ' (' + (now - row.chars > 0 ? '+' : '') + (now - row.chars) + ')');
+    };
+    count();
+    area.addEventListener('input', () => {
+      count();
+      save.disabled = area.value === ctxBaseline;
+    });
+
+    const save = document.createElement('button');
+    save.type = 'button';
+    save.textContent = 'save';
+    save.className = 'primary';
+    save.disabled = true;
+    const revert = document.createElement('button');
+    revert.type = 'button';
+    revert.textContent = 'revert';
+    revert.addEventListener('click', () => {
+      area.value = ctxBaseline;
+      count();
+      save.disabled = true;
+      err.textContent = '';
+    });
+
+    const err = document.createElement('div');
+    err.className = 'err';
+
+    save.addEventListener('click', async () => {
+      err.textContent = '';
+      save.disabled = true;
+      try {
+        const r = await post('/api/context', { name: row.name, text: area.value });
+        if (r.status === 401) return location.reload();
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) { err.textContent = data.error || ('HTTP ' + r.status); save.disabled = false; return; }
+        const i = ctxFiles.findIndex(f => f.name === row.name);
+        if (i >= 0) ctxFiles[i] = data.file;
+        paintSections();
+        paintFile();
+        setNote.textContent = 'saved ' + data.file.file + ' · ' + data.applies +
+          (data.file.truncated ? ' · and the prompt will clip it: it keeps ' + data.file.kept + ' of ' + data.file.chars + ' chars' : '');
+      } catch (e) { err.textContent = String(e); save.disabled = false; }
+    });
+
+    ctl.appendChild(save);
+    ctl.appendChild(revert);
+    ctl.appendChild(counter);
+    setRowsBox.appendChild(ctl);
+    setRowsBox.appendChild(err);
+    setNote.textContent = 'a save applies to the next run; a turn already in flight keeps the prompt it was built with';
   }
 
   async function loadSettings() {
@@ -1544,8 +1722,10 @@
     if (setWin.open) return closeSettings();
     setLabel.setAttribute('aria-expanded', 'true');
     setFind.value = '';
+    ctxSel = '';
     if (!setWin.open) setWin.showModal();
     loadSettings();
+    loadContext();
   });
   setClose.addEventListener('click', closeSettings);
   // Esc closes the dialog by itself; this keeps the button's state honest when it does.

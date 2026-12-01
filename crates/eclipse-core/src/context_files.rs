@@ -373,6 +373,16 @@ pub fn for_config(
     plugins: &crate::plugins::Plugins,
 ) -> Context {
     let workspace = cfg.workspace_root(env);
+    let ctx = gather_for(cfg, env);
+    let report = crate::skills::discover(&crate::skills::roots_for(cfg, env, plugins, &workspace));
+    ctx.with_skills(&report, cfg.skills.index_budget_chars)
+}
+
+/// The file layers alone, with the budget this configuration asks for — the half of
+/// [`for_config`] that reads the three files and nothing else. The dashboard's context editor
+/// (#268) uses it directly: it edits what is injected, so it has to see what is injected.
+fn gather_for(cfg: &crate::config::Config, env: crate::config::EnvFn) -> Context {
+    let workspace = cfg.workspace_root(env);
     // AGENT.md, USER.md and MEMORY.md are one folder: `memory/`. The global one is the profile's
     // own, which for the default profile is the root's — one rule instead of two.
     let config_root = cfg.memory_dir(env);
@@ -386,7 +396,6 @@ pub fn for_config(
         user_file: &cfg.user.file,
         memory_file: &cfg.user.memory_file,
     };
-    let report = crate::skills::discover(&crate::skills::roots_for(cfg, env, plugins, &workspace));
     gather(
         &sources,
         Budget {
@@ -394,7 +403,246 @@ pub fn for_config(
             total_chars: cfg.agent.context_files_budget_chars,
         },
     )
-    .with_skills(&report, cfg.skills.index_budget_chars)
+}
+
+/// Which of the three files a request means. A fixed set, never a path: the dashboard cannot ask
+/// for a file the loader would not inject, and there is no way to spell `../../.ssh/id_rsa` here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Which {
+    /// `AGENT.md` — the file this workspace injects last, or the profile's own when it has none.
+    Agent,
+    /// `USER.md`.
+    User,
+    /// `MEMORY.md`, whose writer is [`crate::memory::Memory`].
+    Memory,
+}
+
+impl Which {
+    /// The id a request uses. Deliberately not the file name: `AGENT.md` can be `AGENTS.md` or
+    /// `.eclipse/AGENT.md` on disk, and a request that names a file is a request that can name
+    /// another one.
+    pub fn id(self) -> &'static str {
+        match self {
+            Which::Agent => "agent",
+            Which::User => "user",
+            Which::Memory => "memory",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id {
+            "agent" => Some(Which::Agent),
+            "user" => Some(Which::User),
+            "memory" => Some(Which::Memory),
+            _ => None,
+        }
+    }
+}
+
+/// One of the three files, as the dashboard's editor needs it: where it is, what is in it, what the
+/// prompt will do with it, and the budget it is measured against.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Editable {
+    pub which: Which,
+    /// What the file is called on disk — `AGENT.md`, or the alias it is actually standing in for.
+    pub file: String,
+    /// The resolved path. Canonicalised when the file exists; a prediction when it does not, so the
+    /// first save has somewhere to go.
+    pub path: PathBuf,
+    pub exists: bool,
+    /// The text as stored. For `MEMORY.md` that is the `§`-separated file, not the rendered list:
+    /// the editor shows what the writer wrote.
+    pub text: String,
+    /// Characters in the file.
+    pub chars: usize,
+    /// Characters the prompt will keep — below `chars` when the file is being clipped right now.
+    pub kept: usize,
+    /// The per-file ceiling (`agent.context_file_max_chars`); 0 when there is none.
+    pub max_chars: usize,
+    /// `MEMORY.md`'s own ceiling, which its writer refuses past rather than clipping. `None` for the
+    /// two prose files, which have no such thing.
+    pub own_budget: Option<usize>,
+    /// Every file layer as it will be injected, and the ceiling for all of them together.
+    pub total: usize,
+    pub total_budget: usize,
+    /// Where this file sits in the drop order, 1-based, among the layers that survived.
+    pub position: Option<usize>,
+    /// How many *other* `AGENT.md` layers are also injected above this one.
+    pub others: usize,
+}
+
+impl Editable {
+    pub fn truncated(&self) -> bool {
+        self.kept < self.chars
+    }
+}
+
+/// The three files, resolved by the loader's own discovery, with what the prompt does with them.
+///
+/// This is the only way the dashboard learns a path: `Which` is a closed set and the discovery walks
+/// the same tree [`for_config`] walks, so the page can edit exactly what would be injected and
+/// nothing else. A file that does not exist yet is reported with where it *would* be created —
+/// `AGENT.md` in the profile's `memory/` when this workspace has none, `USER.md` and `MEMORY.md`
+/// beside it.
+pub fn editable(cfg: &crate::config::Config, env: crate::config::EnvFn) -> Vec<Editable> {
+    let ctx = gather_for(cfg, env);
+    let total = ctx.total_chars();
+    let total_budget = cfg.agent.context_files_budget_chars;
+    let max_chars = cfg.agent.context_file_max_chars;
+    let dir = cfg.memory_dir(env);
+
+    let layers: Vec<&Layer> = ctx.layers().collect();
+    let position_of = |path: &Path| layers.iter().position(|l| l.path == path).map(|i| i + 1);
+
+    let workspace = cfg.workspace_root(env);
+    let project = project_files(&workspace, cfg.home(env).as_deref());
+
+    let mut rows = Vec::new();
+
+    // `AGENT.md`: the nearest one this workspace injects, because it gets the last word and is
+    // therefore the one a person means. With none in the tree, the profile's own — which the first
+    // save creates, and which the prompt reads first.
+    let agent = project
+        .last()
+        .cloned()
+        .or_else(|| Some(dir.as_ref()?.join("AGENT.md")));
+    if let Some(path) = agent {
+        let layer = layers.iter().find(|l| l.path == canonical_or(&path));
+        // How many *other* `AGENT.md` layers ride above this one: the global file, and any wider
+        // workspace file. Not every layer — `USER.md` and `MEMORY.md` come after and are not this
+        // file's business.
+        let agents = layers
+            .iter()
+            .filter(|l| l.name.starts_with("AGENT"))
+            .count();
+        let others = agents.saturating_sub(usize::from(layer.is_some()));
+        rows.push(row_from(
+            Which::Agent,
+            path,
+            layer.copied(),
+            max_chars,
+            None,
+            total,
+            total_budget,
+            position_of,
+            others,
+        ));
+    }
+    if let Some(dir) = dir.as_deref() {
+        for (which, file, own_budget) in [
+            (Which::User, cfg.user.file.clone(), None),
+            (
+                Which::Memory,
+                cfg.user.memory_file.clone(),
+                Some(cfg.user.memory_budget_chars),
+            ),
+        ] {
+            let path = dir.join(&file);
+            let layer = layers.iter().find(|l| l.path == canonical_or(&path));
+            rows.push(row_from(
+                which,
+                path,
+                layer.copied(),
+                max_chars,
+                own_budget,
+                total,
+                total_budget,
+                position_of,
+                0,
+            ));
+        }
+    }
+    rows
+}
+
+#[allow(clippy::too_many_arguments)]
+fn row_from(
+    which: Which,
+    path: PathBuf,
+    layer: Option<&Layer>,
+    max_chars: usize,
+    own_budget: Option<usize>,
+    total: usize,
+    total_budget: usize,
+    position_of: impl Fn(&Path) -> Option<usize>,
+    others: usize,
+) -> Editable {
+    let canonical = canonical_or(&path);
+    let text = std::fs::read_to_string(&canonical).unwrap_or_default();
+    let chars = text.chars().count();
+    let kept = layer.map_or(chars, |l| l.chars);
+    Editable {
+        which,
+        position: position_of(&canonical),
+        file: path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("{}.md", which.id())),
+        exists: canonical.is_file(),
+        chars,
+        kept,
+        max_chars,
+        own_budget,
+        total,
+        total_budget,
+        others,
+        path: canonical,
+        text,
+    }
+}
+
+fn canonical_or(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+/// Write one of the three, then answer with the file as it now stands.
+///
+/// The two prose files go through [`crate::memory::write_file_atomically`] — temp in the same
+/// directory, then rename. `MEMORY.md` goes through [`crate::memory::Memory`], because that type
+/// owns its lock and its budget: a third writer with its own `fs::write` would be a writer the
+/// `memory` tool cannot see, and the lock would be theatre.
+///
+/// `text` is stored as given. For `MEMORY.md` that means the `§`-separated file the page was shown;
+/// it is parsed and re-rendered by the same functions the tool uses, so a save cannot invent a
+/// separator style of its own.
+pub fn write_file(
+    cfg: &crate::config::Config,
+    env: crate::config::EnvFn,
+    which: Which,
+    text: &str,
+) -> crate::error::Result<Editable> {
+    let Some(row) = editable(cfg, env).into_iter().find(|r| r.which == which) else {
+        return Err(crate::error::Error::Config(format!(
+            "this configuration has no {} file to write",
+            which.id()
+        )));
+    };
+    match which {
+        Which::Memory => {
+            let memory = crate::memory::Memory::new(&row.path, cfg.user.memory_budget_chars);
+            if let crate::memory::Outcome::Full {
+                chars,
+                budget,
+                entries,
+            } = memory.replace(crate::memory::parse(text))?
+            {
+                return Err(crate::error::Error::Config(format!(
+                    "{} would be {chars} chars and its budget is {budget}; it holds {} entr{} now — \
+                     remove or shorten one here instead",
+                    row.file,
+                    entries.len(),
+                    if entries.len() == 1 { "y" } else { "ies" }
+                )));
+            }
+        }
+        Which::Agent | Which::User => {
+            crate::memory::write_file_atomically(&row.path, text)?;
+        }
+    }
+    let after = editable(cfg, env);
+    after.into_iter().find(|r| r.which == which).ok_or_else(|| {
+        crate::error::Error::Config("the file vanished while it was being written".into())
+    })
 }
 
 /// The system prompt: the configured base, then the instruction files, then plugin prompt
@@ -471,6 +719,198 @@ mod tests {
             user_file: "USER.md",
             memory_file: "MEMORY.md",
         }
+    }
+
+    /// A config that points at `home`, with the workspace under it — the shape the dashboard's
+    /// editor resolves against (#268).
+    fn cfg_in(home: &Path, workspace: &Path) -> crate::config::Config {
+        let mut cfg = crate::config::Config::default();
+        cfg.tools.workspace_root = Some(workspace.to_path_buf());
+        cfg.profile = None;
+        let _ = home;
+        cfg
+    }
+
+    /// `HOME` only, so the config directory is `<home>/.eclipse` and the three files are in
+    /// `<home>/.eclipse/memory`.
+    fn home_env(home: &Path) -> impl Fn(&str) -> Option<String> + '_ {
+        move |key: &str| match key {
+            "HOME" => Some(home.display().to_string()),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn the_three_files_are_found_with_their_budgets_and_the_missing_ones_are_predicted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let workspace = home.join("work");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let memory = home.join(".eclipse/memory");
+        write(&memory.join("USER.md"), "USER FACT: one line");
+        write(&memory.join("MEMORY.md"), "first fact\n§\nsecond fact");
+
+        let cfg = cfg_in(home, &workspace);
+        let env = home_env(home);
+        let rows = editable(&cfg, &env);
+        assert_eq!(rows.len(), 3, "{rows:#?}");
+        assert_eq!(
+            rows.iter().map(|r| r.which.id()).collect::<Vec<_>>(),
+            vec!["agent", "user", "memory"]
+        );
+
+        let agent = &rows[0];
+        // No `AGENT.md` in the tree, so the row promises where a save would create it — beside the
+        // other two, in the profile's `memory/`, which is where the prompt reads it.
+        assert!(!agent.exists);
+        assert_eq!(
+            agent.others, 0,
+            "the one file this row would create is the only one"
+        );
+        assert_eq!(agent.path, memory.join("AGENT.md"));
+        assert_eq!(agent.text, "");
+        assert_eq!(agent.position, None);
+        assert_eq!(agent.max_chars, DEFAULT_MAX_FILE_CHARS);
+        assert!(
+            agent.own_budget.is_none(),
+            "prose files have no budget of their own"
+        );
+
+        let user = &rows[1];
+        assert!(user.exists);
+        assert_eq!(user.chars, "USER FACT: one line".chars().count());
+        assert_eq!(user.kept, user.chars, "nothing is clipped");
+        assert!(!user.truncated());
+
+        let mem = &rows[2];
+        assert_eq!(mem.file, "MEMORY.md");
+        assert_eq!(mem.chars, "first fact\n§\nsecond fact".chars().count());
+        // The editor shows the file, `§` and all — it is what the writer writes.
+        assert!(mem.text.contains('§'));
+        assert_eq!(mem.own_budget, Some(crate::memory::DEFAULT_BUDGET_CHARS));
+        // Both files are injected, so each has a place in the drop order and neither is a stranger.
+        assert_eq!(user.position, Some(1));
+        assert_eq!(mem.position, Some(2));
+    }
+
+    #[test]
+    fn the_nearest_agent_file_is_the_one_to_edit_and_the_wider_ones_are_counted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let repo = home.join("repo");
+        let leaf = repo.join("crates/app");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(&leaf).unwrap();
+        write(&repo.join("AGENT.md"), "REPO RULE");
+        write(&leaf.join("AGENT.md"), "LEAF RULE");
+        write(&home.join(".eclipse/memory/AGENT.md"), "GLOBAL RULE");
+
+        let cfg = cfg_in(home, &leaf);
+        let env = home_env(home);
+        let agent = editable(&cfg, &env)
+            .into_iter()
+            .find(|r| r.which == Which::Agent)
+            .unwrap();
+        // The one that gets the last word, not the widest one.
+        assert_eq!(
+            agent.path,
+            std::fs::canonicalize(leaf.join("AGENT.md")).unwrap()
+        );
+        assert_eq!(agent.text, "LEAF RULE");
+        // ...and the page can say that two more AGENT.md layers are also injected above it.
+        assert_eq!(agent.others, 2);
+        assert_eq!(agent.position, Some(3), "global, repo, leaf");
+    }
+
+    #[test]
+    fn a_file_past_the_per_file_ceiling_is_reported_as_clipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let workspace = home.join("work");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let memory = home.join(".eclipse/memory");
+        write(&memory.join("USER.md"), &"x".repeat(200));
+
+        let mut cfg = cfg_in(home, &workspace);
+        cfg.agent.context_file_max_chars = 100;
+        let env = home_env(home);
+        let user = editable(&cfg, &env)
+            .into_iter()
+            .find(|r| r.which == Which::User)
+            .unwrap();
+        assert_eq!(user.chars, 200);
+        assert!(
+            user.kept < user.chars,
+            "the prompt keeps less than the file"
+        );
+        assert!(user.truncated());
+        // The page has to be able to say this before the save, not after it.
+        assert_eq!(user.max_chars, 100);
+    }
+
+    #[test]
+    fn a_save_creates_the_file_it_promised_and_leaves_no_temp_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let workspace = home.join("work");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let cfg = cfg_in(home, &workspace);
+        let env = home_env(home);
+
+        let row = write_file(&cfg, &env, Which::Agent, "RULE: one\n").unwrap();
+        assert!(
+            row.exists,
+            "the row it answers with is the file it just created"
+        );
+        assert_eq!(row.path, home.join(".eclipse/memory/AGENT.md"));
+        assert_eq!(std::fs::read_to_string(&row.path).unwrap(), "RULE: one\n");
+        // Nothing half-written is left in the directory.
+        let leftovers: Vec<_> = std::fs::read_dir(home.join(".eclipse/memory"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+
+        // A second save replaces it, rather than appending.
+        let row = write_file(&cfg, &env, Which::Agent, "RULE: two\n").unwrap();
+        assert_eq!(row.chars, "RULE: two\n".chars().count());
+        assert_eq!(std::fs::read_to_string(&row.path).unwrap(), "RULE: two\n");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&row.path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "a file the page created is not world-readable");
+        }
+    }
+
+    #[test]
+    fn a_memory_save_goes_through_the_memory_writer_and_is_refused_past_its_budget() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let workspace = home.join("work");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let cfg = cfg_in(home, &workspace);
+        let env = home_env(home);
+
+        // Two entries, in the storage format the page shows.
+        let row = write_file(&cfg, &env, Which::Memory, "fact one\n§\nfact two\n").unwrap();
+        let entries = crate::memory::parse(&std::fs::read_to_string(&row.path).unwrap());
+        assert_eq!(entries, vec!["fact one", "fact two"], "{entries:?}");
+        // ...and `eclipse memory list` sees the same thing, because it is the same type.
+        let memory = crate::memory::Memory::new(&row.path, cfg.user.memory_budget_chars);
+        assert_eq!(memory.read().unwrap().len(), 2);
+
+        let mut small = cfg_in(home, &workspace);
+        small.user.memory_budget_chars = 20;
+        let err = write_file(&small, &env, Which::Memory, &"y".repeat(200)).unwrap_err();
+        let said = err.to_string();
+        assert!(said.contains("budget"), "{said}");
+        assert!(said.contains("remove or shorten"), "{said}");
+        // The refusal left the two entries it found alone.
+        assert_eq!(memory.read().unwrap().len(), 2);
     }
 
     /// `AGENTS.md` is what people type — it is the name Codex and Cursor read — and a file that

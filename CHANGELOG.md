@@ -39,6 +39,15 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Added
 
+- **`AGENT.md`, `USER.md` and `MEMORY.md` are editable from the dashboard.** The settings window's
+  rail lists them beside the config sections; each opens as a textarea over the file as stored, with
+  its resolved path, a meter against the budget it is judged by (`MEMORY.md` has its own), whether the
+  prompt is clipping it right now, how many wider `AGENT.md` layers ride above it, and the total
+  against the file budget. `GET /api/context` reports the three and `POST /api/context` writes one —
+  by id, from a closed set, never by path. The prose files are written temp-then-rename at `0600`,
+  created on first save; `MEMORY.md` goes through the `memory` tool's own type, so its lock and its
+  budget apply, and a save past the budget is refused rather than clipped. A test proves the loop on
+  the request body: save, then run, and the next system prompt carries the line. (#268)
 - **The settings button opens a window.** A `<dialog>` over the page instead of a 40vh scroll box in
   the sidebar: sections down the left with a count each, one row per key on the right, and a filter
   that matches the key *and* its description. A row is drawn entirely from the catalogue — a boolean
