@@ -34,6 +34,8 @@ pub mod risk;
 pub mod router;
 pub mod runtime;
 pub mod sandbox;
+#[cfg(test)]
+pub(crate) mod scratch;
 pub mod session;
 pub mod skills;
 pub mod stream;

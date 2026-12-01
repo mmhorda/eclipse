@@ -2654,16 +2654,14 @@ Rules, and an answer that breaks them is thrown away whole:
 #[cfg(test)]
 mod tests {
 
-    /// A store with nothing in it. `recall-sessions` is on by default, so every test that
-    /// builds hooks by hand has to name the archive they would read.
-    fn recall_store() -> crate::session::SessionStore {
-        static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-        let dir = DIR.get_or_init(|| {
-            let path = std::env::temp_dir().join(format!("eclipse-runtime-{}", std::process::id()));
-            let _ = std::fs::create_dir_all(&path);
-            path
-        });
-        crate::session::SessionStore::new(dir.join("sessions"))
+    /// A store with nothing in it. `recall-sessions` is on by default, so every test that builds
+    /// hooks by hand has to name the archive they would read. The directory goes with the store:
+    /// `Scratch` keeps the `TempDir` beside it and derefs, so `&recall_store()` still works where a
+    /// `&SessionStore` is wanted and `$TMPDIR` does not grow a directory per test run.
+    fn recall_store() -> crate::scratch::Scratch<crate::session::SessionStore> {
+        crate::scratch::Scratch::new("eclipse-runtime-", |path| {
+            crate::session::SessionStore::new(path.join("sessions"))
+        })
     }
     use super::*;
     use crate::config::{Policy, ToolsConfig};
