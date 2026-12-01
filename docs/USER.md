@@ -427,6 +427,62 @@ token `config init` generates — and the manual has a section for those too, in
 have to be set in the shell because they are read before `.env` is opened
 (`ECLIPSE_HOME`, `ECLIPSE_CONFIG`, `ECLIPSE_PROFILE`).
 
+### Coming from an older version: `config migrate`
+
+The file starts with a line that is not a setting:
+
+```toml
+config_version = 1
+```
+
+It is the *shape* of the file — not the release you are running — and it exists so a newer build can
+tell what an older one wrote. A file without the line is version 0, which is every config written
+before this key existed.
+
+`eclipse config migrate` brings the file forward:
+
+```console
+$ eclipse config migrate --dry-run
+/home/you/.eclipse/config.toml: config_version 0 -> 1
+  added    tools.read_file = "allow"
+  added    # provider.temperature =   (not set)
+  91 other key(s) left as they are (a value you set stays yours)
+dry run: nothing was written
+
+$ eclipse config migrate
+migrated: wrote /home/you/.eclipse/config.toml (backup kept as config.toml.bak)
+```
+
+Six rules, in the order they run:
+
+1. **A key the file lacks is added** at the value this build ships.
+2. **A key whose only off state is absence is added as a comment** — `# provider.temperature =` — so
+   the file is complete without a key being turned on.
+3. **A default that moved takes effect only where the file still held the old one.** The build keeps
+   a copy of the template it generated (`~/.eclipse/state/config.baseline.toml`); if the file's line
+   matches that and this build says something else, nobody chose the old value and the new one
+   lands.
+4. **Anything else stays.** A value you set is never rewritten, whatever the new build prefers.
+5. **A renamed key keeps its value** under the new name, and its old line is left commented out as a
+   record.
+6. **Nothing is deleted.** A key this build does not know is left where it is; `config check` names
+   it, and you decide.
+
+Before the first change the file is copied to `config.toml.bak`, and the run ends by rewriting the
+baseline — so the next migration knows what this one shipped. Without a baseline (an install from
+before the copy was kept) it degrades to additions only and says so: with nothing to compare
+against, no value is touched.
+
+You do not have to remember to run it. `eclipse upgrade` runs it through the binary it just
+installed, printing only what changed. An install upgraded with `install.sh --upgrade` is the case
+that needs the command by hand — and `eclipse doctor` says so:
+
+```
+warn    config      the config file was written for shape v0 and this build writes v1: a setting
+                    added since then is filled by its default and never appears in the file
+        fix: eclipse config migrate --dry-run  # shows what it would add; then run it without
+```
+
 ### Changing a setting: `config set`, `/set`, and the dashboard
 
 The file is editable by hand and that is not going away, but a change through the tool is proved

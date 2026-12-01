@@ -6999,3 +6999,140 @@ fn config_explain_answers_for_a_key_and_for_a_variable() {
         "{out:?}"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// `config migrate` — the file comes forward, the values stay.
+// ---------------------------------------------------------------------------------------------
+
+/// A config as an older build left it: no stamp, and one line missing entirely.
+fn an_older_config(home: &std::path::Path) -> std::path::PathBuf {
+    let out = run(home, &["config", "init"]);
+    assert!(out.status.success(), "{out:?}");
+    let path = home.join(".eclipse/config.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let older = text
+        .replace("config_version = 1\n", "")
+        .replace("max_retries = 3\n", "");
+    std::fs::write(&path, &older).unwrap();
+    path
+}
+
+#[test]
+fn config_migrate_says_what_it_would_do_and_writes_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let path = an_older_config(home.path());
+    let before = std::fs::read_to_string(&path).unwrap();
+
+    let out = run(home.path(), &["config", "migrate", "--dry-run"]);
+    assert!(out.status.success(), "{out:?}");
+    let text = stdout(&out);
+    assert!(text.contains("config_version 0 -> 1"), "{text}");
+    assert!(text.contains("added    provider.max_retries"), "{text}");
+    assert!(text.contains("dry run: nothing was written"), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        before,
+        "a dry run does not touch the file"
+    );
+    assert!(
+        !home.path().join(".eclipse/config.toml.bak").exists(),
+        "and it does not leave a backup either"
+    );
+}
+
+#[test]
+fn config_migrate_adds_the_missing_key_stamps_the_file_and_keeps_a_backup() {
+    let home = tempfile::tempdir().unwrap();
+    let path = an_older_config(home.path());
+    let before = std::fs::read_to_string(&path).unwrap();
+
+    let out = run(home.path(), &["config", "migrate"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("migrated:"), "{}", stdout(&out));
+
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        after.contains("max_retries = 3"),
+        "the key is back: {after}"
+    );
+    assert!(after.contains("config_version = 1"), "and it is stamped");
+    assert_eq!(
+        std::fs::read_to_string(home.path().join(".eclipse/config.toml.bak")).unwrap(),
+        before,
+        "the file as it was survives in the backup"
+    );
+
+    // And the result is a config the build can read, with nothing stale in it.
+    let check = run(home.path(), &["config", "check", "--strict"]);
+    assert!(check.status.success(), "{check:?}");
+    let again = run(home.path(), &["config", "migrate"]);
+    assert!(
+        stdout(&again).contains("already current"),
+        "{}",
+        stdout(&again)
+    );
+}
+
+#[test]
+fn config_migrate_never_touches_a_value_someone_chose() {
+    let home = tempfile::tempdir().unwrap();
+    let path = an_older_config(home.path());
+    let set = run(
+        home.path(),
+        &["config", "set", "provider.timeout_secs", "300"],
+    );
+    assert!(set.status.success(), "{set:?}");
+    let set = run(
+        home.path(),
+        &["config", "set", "provider.model", "my-model"],
+    );
+    assert!(set.status.success(), "{set:?}");
+
+    let out = run(home.path(), &["config", "migrate"]);
+    assert!(out.status.success(), "{out:?}");
+
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert!(after.contains("timeout_secs = 300"), "{after}");
+    assert!(after.contains("model = \"my-model\""), "{after}");
+    let shown = run(home.path(), &["config", "show"]);
+    let shown = stdout(&shown);
+    assert!(shown.contains("my-model"), "{shown}");
+    assert!(shown.contains("300"), "{shown}");
+}
+
+#[test]
+fn config_migrate_refuses_a_file_that_does_not_load() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".eclipse");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.toml"), "this is not = toml [[[").unwrap();
+
+    let out = run(home.path(), &["config", "migrate"]);
+    assert!(!out.status.success(), "a broken file is not migrated");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("does not load"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("config.toml")).unwrap(),
+        "this is not = toml [[[",
+        "and it is left exactly as it was"
+    );
+}
+
+#[test]
+fn config_migrate_says_nothing_to_migrate_when_there_is_no_config() {
+    let home = tempfile::tempdir().unwrap();
+    let out = run(home.path(), &["config", "migrate"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("no config to migrate"), "{err}");
+}
+
+#[test]
+fn doctor_names_the_migration_when_the_file_is_a_shape_behind() {
+    let home = tempfile::tempdir().unwrap();
+    an_older_config(home.path());
+    let out = run(home.path(), &["doctor"]);
+    let text = stdout(&out);
+    assert!(text.contains("written for shape v0"), "{text}");
+    assert!(text.contains("eclipse config migrate --dry-run"), "{text}");
+}

@@ -371,10 +371,17 @@ fn an_upgrade_pulls_reinstalls_and_leaves_the_config_and_sessions_alone() {
     assert_eq!(out.status.code(), Some(0), "{out:?}");
     let shown = text(&out.stdout);
     assert!(shown.contains("second"), "{shown}");
+    // The promise changed with #294: the values are still untouched, but an upgrade now runs the
+    // migration afterwards so a setting this build reads appears in the file. Said once, before it
+    // happens, with the command that shows the list.
     assert_eq!(
-        shown.matches("not touched").count(),
+        shown.matches("Sessions are never touched").count(),
         1,
         "said once: {shown}"
+    );
+    assert!(
+        shown.contains("eclipse config migrate --dry-run"),
+        "the promise names the command that previews it: {shown}"
     );
     assert_eq!(i.head(), git(&i.seed, &["rev-parse", "HEAD"]));
     let calls = i.install_calls();
@@ -805,4 +812,65 @@ fn a_machine_with_no_gateway_unit_is_not_told_about_one() {
     assert!(out.status.success(), "{out:?}");
     let shown = text(&out.stdout);
     assert!(!shown.contains("gateway"), "{shown}");
+}
+
+/// The migration runs as the *new* binary, through the prefix — not in the process that is being
+/// replaced, whose idea of "the settings this build reads" is the one we are upgrading away from.
+#[test]
+fn an_upgrade_runs_the_migration_through_the_binary_it_just_installed() {
+    let i = Install::new();
+    // install.sh is a stub here, so the prefix's binary is where the migration has to come from:
+    // make it a real one that records how it was called, the way a freshly installed build would be.
+    let calls = i.prefix.join("migrate-calls");
+    std::fs::write(
+        i.prefix.join("bin/eclipse"),
+        format!(
+            "#!/bin/sh\necho \"$@\" >> {}\necho \"{}: config_version 0 -> 1\"\necho \"  added    provider.max_retries = 3\"\necho \"migrated: wrote something\"\n",
+            calls.display(),
+            i.prefix.join("config.toml").display()
+        ),
+    )
+    .unwrap();
+    Command::new("chmod")
+        .arg("+x")
+        .arg(i.prefix.join("bin/eclipse"))
+        .status()
+        .unwrap();
+    i.publish("second");
+
+    let out = i.upgrade(&[]);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        std::fs::read_to_string(&calls).unwrap_or_default().trim(),
+        "config migrate",
+        "the prefix binary is called with `config migrate`"
+    );
+    // And what it reported reaches the person running the upgrade.
+    let shown = text(&out.stdout);
+    assert!(shown.contains("config_version 0 -> 1"), "{shown}");
+    assert!(shown.contains("added    provider.max_retries"), "{shown}");
+}
+
+/// A migration that fails is a warning, not a failed upgrade: the binaries were replaced and the
+/// config one shape behind still loads, so the exit code stays 0.
+#[test]
+fn a_failed_migration_warns_and_leaves_the_upgrade_successful() {
+    let i = Install::new();
+    std::fs::write(
+        i.prefix.join("bin/eclipse"),
+        "#!/bin/sh\necho 'the file does not load' >&2\nexit 1\n",
+    )
+    .unwrap();
+    Command::new("chmod")
+        .arg("+x")
+        .arg(i.prefix.join("bin/eclipse"))
+        .status()
+        .unwrap();
+    i.publish("second");
+
+    let out = i.upgrade(&[]);
+    assert!(out.status.success(), "{out:?}");
+    let shown = text(&out.stdout);
+    assert!(shown.contains("config migrate"), "{shown}");
+    assert!(shown.contains("the file does not load"), "{shown}");
 }

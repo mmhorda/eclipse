@@ -6,6 +6,23 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Added
+
+- **`eclipse config migrate` — a config file comes forward without its values being touched.** The
+  file now carries `config_version = 1`, which is its *shape*, not the release, and a file without
+  the line is version 0 — every config written before this key existed. Migration is a three-way
+  merge against the template the file was generated from (kept at `state/config.baseline.toml`): a
+  key the file lacks is **added** at the shipped value; a key whose only off state is absence is
+  added **as a comment**, so the file is complete without a setting being turned on; a default that
+  moved takes effect **only where the file still held the old one**; a value you chose **stays**,
+  whatever the new build prefers; a renamed key carries its value and leaves its old line commented;
+  and nothing is ever deleted — a key this build does not know is left alone for `config check` to
+  name. `--dry-run` prints the same list and writes nothing, `--json` gives a script one object per
+  change, the file is copied to `config.toml.bak` before the first edit, and the result is read back
+  through the loader before it is written, so a migration cannot produce a file the build refuses.
+  `eclipse upgrade` runs it through the binary it just installed; `eclipse doctor` warns when a file
+  is a shape behind and names the command, which is the path `install.sh --upgrade` takes.
+
 ### Changed
 
 - **`config.toml` is settings only, and the manual is generated (`eclipse config docs`).** The
