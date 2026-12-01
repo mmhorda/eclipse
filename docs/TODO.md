@@ -6,7 +6,7 @@ milestone below carries the design decisions already made so they are not re-lit
 
 - **Name:** Eclipse (repo, binaries, config/state directories, `ECLIPSE_*` env vars).
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
-- **Status:** 0.7.0, alpha, **public**. M1–M26 are done — the core loop, the CLI, the
+- **Status:** 0.8.0, alpha, **public**. M1–M26 are done — the core loop, the CLI, the
   full-screen TUI, the loopback dashboard, sessions in SQLite with search, streaming,
   cancellation, approvals (in and out of process), plugins (command and MCP), profiles, skills,
   scripts, `execute_code`, deferred tools, compaction, provider routes and fallback, structured
@@ -16,7 +16,7 @@ milestone below carries the design decisions already made so they are not re-lit
   OpenAI-compatible `/v1/chat/completions` endpoint, the scheduled upgrade check and one-line
   health. **1 246 tests**, `fmt` + `clippy -D warnings` clean, CI green on every push.
 - **Repo:** https://github.com/mmhorda/eclipse (Apache-2.0), **public since 2026-11-28**, with
-  `v0.1.0` through `v0.7.0` tagged and released as x86_64 Linux tarballs with `SHA256SUMS`.
+  `v0.1.0` through `v0.8.0` tagged and released as x86_64 Linux tarballs with `SHA256SUMS`.
   The repository is the only remote copy, so a push is the backup. The update notice works
   because the URL answers without a token.
 - **Since 0.4.1:** the dashboard can pin, rename and delete sessions (M23); the archive injects

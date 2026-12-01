@@ -6,6 +6,88 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.8.0] — 2026-12-01
+
+The release where the two surfaces became one program. Twenty-six commits closed seventeen issues,
+and most of them are about the same thing from different sides: the dashboard stops being a viewer
+with a composer attached and starts carrying the same verbs, the same words and the same brand as
+the terminal.
+
+### Added
+
+- **`/reasoning`** — the effort a model thinks at, per request, and the display of what it thought.
+  `/reasoning high` sets the next turn, `/reasoning` shows what is in force and where it came from,
+  `/reasoning off` switches thinking off where the wire has a switch for it. Graded levels are
+  clamped *down*, never up, so asking for more never costs more than asking for less; `minimal` on
+  a Qwen3 template measured as an off switch and is mapped up to `low` so "think a bit" cannot
+  silently mean "do not think". `/reasoning` also governs how much of it is *drawn*
+  (`show` · `hide` · `clamp <n>`), and reasoning is folded in the transcript — while it streams and
+  when a session is replayed — with `^T` unfolding what is still on screen. (#227)
+- **Provider profiles** — the wire a provider actually accepts, declared as data instead of
+  hardcoded per endpoint: `tool_choice`, `stream_options`, the max-tokens field, a context-window
+  field *and its name*, an output ceiling, a temperature mode, `response_format`s to refuse, an aux
+  model, and the reasoning field with its levels and its off switch. Two ship — `llamacpp` and
+  `ollama-cloud`, both with measured levels and the note saying what each model really does —
+  and a manifest declaring only a profile loads without being enabled. `config check` and
+  `tools schema` say which profile is in force and what it will send. (#245)
+- **`/gateway` and `/platforms`** — what the long-lived process is doing: uptime, the port it serves
+  and whether that port answers, the jobs scheduled, and which profile and config the *unit* was
+  installed for. Read-only, and `/platforms` shows the columns messaging will have rather than
+  pretending there are platforms. (#229)
+- **`/yolo`** — approvals off for this session, visibly (`approvals: auto` in amber), never written
+  to a file, applied per turn, inherited by a `/bg` task, refused by `cron add`. (#226)
+- **`/profile`** — which profile, from which file, under which home, with sessions written where;
+  `/profile <name>` is refused, because switching is a new home under one transcript. (#228)
+- **`/bg` and `/tasks`** — work that outlives the prompt: a detached run with its own session, a
+  registry under `<state>/tasks/`, state read **through the pid** so a dead entry reads `died`
+  instead of `running`, and `eclipse doctor` reporting the stale ones. (#225)
+- **`/retry`** — the last question again, stored once. (#224)
+- **`!command`** — a shell command from the composer without spending a turn, and the launch hints
+  now name it. (#215, #217)
+- **`search_files`** — so the model can find things instead of guessing at paths. (#216)
+- **Cron from both surfaces** — `eclipse cron`, `/cron` in the session, and a pane on the dashboard,
+  all reading the same store and rendering the same table; `/cron run` spawns the binary the timer
+  spawns, not an approximation of it. (#230, #235, #167)
+- **Sessions name themselves** — from their opening message, in one small model call, so a list is
+  readable instead of a wall of prompts. (#168)
+- **The dashboard wears the mark** — the eclipse and `eclipse` in the CLI's amber with the version
+  faint, the same mark as the tab's icon; the SVG's geometry is the committed file's and its colours
+  are `eclipse_core::palette`'s, so the brand is written down once. (#247)
+- **A big paste becomes one chip** — `[Pasted #1: 12 line(s), 4210 chars]` in the line, the text
+  restored on submit, the threshold `eclipse_core::paste`'s and rendered into the page; the
+  transcript folds a pasted wall the same way. (#220)
+
+### Changed
+
+- **The model picker moved into the stats row** on the dashboard, where the rest of "what is this
+  doing" lives, opening upward over the transcript instead of reflowing the column it reports on.
+  Its Reasoning submenu shows and hides reasoning now and says plainly that the *effort* is fixed
+  when the process starts — `/reasoning` in the terminal is the per-request dial. (#238)
+- **The dashboard's transcript column is the pane** — the letter-sized page went, and the composer
+  is full width with it. (#237)
+- **One control for one job** — Send and Stop were two buttons for the same corner; now one button
+  changes job and says `Starting…` while it does. (#236)
+- **The dashboard is on the CLI's palette** — amber accent, same greys, same `◐`-style marks, from
+  `eclipse_core::palette` rather than a second table in CSS. (#52)
+- **`^T` prints history it cannot open** instead of saying nothing. (#219)
+
+### Fixed
+
+- **The command menu belongs to the line** — a wrong letter after `/` closed the menu for good;
+  backspace reopens it, and `no command matches` is the only thing a wrong letter produces. (#253)
+- **`/model` advertises the picker** rather than the syntax it replaced. (#218)
+- **`/gateway` reads the port from this session's profile** when no unit is installed, so a
+  hand-run gateway is not reported as broken. (#229)
+
+### Known gaps
+
+- The dashboard has no `!command`, no `/cron` verbs beyond the pane, and cannot parse what it does
+  not implement: the command table is the CLI's, and the browser's vocabulary is a subset. (#254)
+- The Reasoning submenu's effort rows are disabled rather than misleading: the dashboard builds its
+  agent once, at startup.
+- The composer's chip path is covered by tests, not by a driven browser paste.
+
+
 ### Added
 
 - **`/bg <prompt>` and `/tasks`** — work that outlives the prompt. `/bg` starts the same run

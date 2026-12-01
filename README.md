@@ -88,7 +88,7 @@ or keys. The one request it makes that is not a model call or yours is a daily u
 █████  ▀███▀  █████  █████  █      ▀███▀  █████
 
 
-version    0.7.0
+version    0.8.0
 model      <the model in use>
 endpoint   <the endpoint it will talk to>
 workspace  <the directory it may touch>
@@ -106,10 +106,11 @@ skills <how many> available
 
 ## Where it stands
 
-**2026-11-30 · `v0.7.0` + M25 · tests green, `./verify.sh` green.** The gateway is the one
-addition, and it is its own binary: one pid, one user unit, the dashboard and the
-OpenAI-compatible `/v1/chat/completions` endpoint in the same process, the scheduled upgrade
-check, and one-line health. What is left is the
+**2026-12-01 · `v0.8.0` · 1469 tests green, `./verify.sh` green.** The release where the dashboard
+stopped being a viewer with a composer attached: it carries the same cron jobs, the same provider
+profile, the same paste rule and the same palette as the terminal, and the model picker sits where
+you look for it. What the browser still cannot do is parse what it does not implement — the command
+table is the CLI's alone — and that is #254. What is left is the
 `Later` list — requests that need a design pass before they are work, not a queue of features. The line to read if you are tracking progress is this one — it is updated with
 the code, and `docs/TODO.md` is the long form with each milestone's acceptance criteria and its own
 "what it did not deliver" section.
@@ -211,7 +212,7 @@ disagree, the code wins; please fix the README.
 `cargo publish` needs a registry, credentials and a decision on crate names, so it has not been run.
 Release **binaries** do exist: `.github/workflows/release.yml` builds `eclipse-v<version>-x86_64-
 unknown-linux-gnu.tar.gz` plus `SHA256SUMS` on a tag, and every tag from `v0.1.0` (2026-11-28)
-through `v0.7.0` carries both. What follows is the *crate packaging* that has been checked to work locally, and the
+through `v0.8.0` carries both. What follows is the *crate packaging* that has been checked to work locally, and the
 reason the binary crates cannot be verified until `eclipse-core` is in a registry:
 
 - The manifests carry no `repository`/`homepage`/`documentation` URL (an invented one
@@ -354,7 +355,7 @@ Done (see the documentation above):
 - [x] Release packaging: fabricated repository URL removed, `eclipse-core` version requirement
       added, packaging verified locally where it can be (`eclipse-core` verifies green; the binary
       crates package via `--no-verify` but cannot be verified offline — see
-      [Release packaging](#release-packaging)). `v0.7.0` is the current tag, public, with an
+      [Release packaging](#release-packaging)). `v0.8.0` is the current tag, public, with an
       `x86_64-unknown-linux-gnu` tarball plus `SHA256SUMS`; no crate is published to a registry.
 
 Honest list of what is **not** implemented:
@@ -369,7 +370,7 @@ Honest list of what is **not** implemented:
 - [ ] Published crates: `cargo publish` has not been run and needs a registry, credentials and a
       decision on crate names, so nothing is on crates.io. Release **binaries** are a different
       story and are done: `.github/workflows/release.yml` builds a tarball and `SHA256SUMS` on a
-      tag, and the tags from `v0.1.0` through `v0.7.0` are public with both attached.
+      tag, and the tags from `v0.1.0` through `v0.8.0` are public with both attached.
 - [ ] Real sandboxing for `shell`: `[tools] shell_isolate` ships with its own namespaces —
       `process` (default) isolates the process view, `fs` adds a read-only root, a hidden-path list
       and an optional network switch, both under bubblewrap. Still not a complete sandbox: no
