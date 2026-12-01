@@ -4,6 +4,72 @@ All notable changes to Eclipse. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic
 versioning once it reaches 1.0; before that, minor versions may break things.
 
+## [Unreleased]
+
+## [0.10.0] — 2026-12-01
+
+### Added
+
+- **`eclipse config migrate` — a config file comes forward without its values being touched.** The
+  file now carries `config_version = 1`, which is its *shape*, not the release, and a file without
+  the line is version 0 — every config written before this key existed. Migration is a three-way
+  merge against the template the file was generated from (kept at `state/config.baseline.toml`): a
+  key the file lacks is **added** at the shipped value; a key whose only off state is absence is
+  added **as a comment**, so the file is complete without a setting being turned on; a default that
+  moved takes effect **only where the file still held the old one**; a value you chose **stays**,
+  whatever the new build prefers; a renamed key carries its value and leaves its old line commented;
+  and nothing is ever deleted — a key this build does not know is left alone for `config check` to
+  name. `--dry-run` prints the same list and writes nothing, `--json` gives a script one object per
+  change, the file is copied to `config.toml.bak` before the first edit, and the result is read back
+  through the loader before it is written, so a migration cannot produce a file the build refuses.
+  `eclipse upgrade` runs it through the binary it just installed; `eclipse doctor` warns when a file
+  is a shape behind and names the command, which is the path `install.sh --upgrade` takes.
+
+### Changed
+
+- **`config.toml` is settings only, and the manual is generated (`eclipse config docs`).** The
+  shipped file used to be a 267-line document — 215 lines of commentary around 26 live keys — so
+  finding a setting meant reading prose, and the two had already drifted apart. It is now every
+  setting this build reads, one key per line, in the section named after the thing it configures,
+  with a three-line header and nothing else. The explanations did not disappear: they moved into
+  a manual rendered from the same table `config keys`, the settings window and the dashboard
+  already read, so a key cannot be described one way in a document and another way in the program.
+  `eclipse config docs` writes `~/.eclipse/docs/configuration.html` (self-contained: no fonts, no
+  scripts, no requests), `--format text` prints it, `--format json` prints the same rows for a
+  model to read, and `eclipse config explain <key>` answers for one key. `config init` writes the
+  page, and `eclipse upgrade` rewrites it, so the manual always describes the binary you have.
+- **An empty value means "not in use", everywhere.** `provider.api_key = "${OPENAI_API_KEY:-}"`
+  with no variable now loads as *no key* rather than an empty one, `base_url = ""` is no base URL,
+  and in `.env` a `NAME=` line is a variable that is not set — a later empty line unsets an
+  earlier value, so a profile can empty what the shared file set. This is what makes a complete
+  file safe to ship: a key whose off state is empty can be present without imposing anything.
+  Related: `aux = ""` and `delegate = ""` used to be refused as empty route names; they are now
+  "no route", which is what the shipped file says.
+- **`.env` ships as the full list.** `config init` writes every variable this build reads, all
+  empty except the dashboard token it generates — including `ECLIPSE_WEB_USER` and
+  `ECLIPSE_WEB_PASSWORD_HASH`, which an install made before the sign-in existed does not have.
+  The manual marks each one with where it belongs: `.env`, the shell only (`ECLIPSE_HOME`,
+  `ECLIPSE_CONFIG`, `ECLIPSE_PROFILE` are read before `.env` is opened), or set by the tool itself.
+- **The file says which version wrote it.** `config_version = 1` is the first line after the
+  header: the shape of the file, not the release. It is metadata, not a setting — `config set`
+  refuses it — and it is what a later release needs in order to add a key without touching a value
+  you chose.
+
+### Added
+
+- **An update track: `[update] track = "release"` | `"develop"` (#305).** `release` keeps what
+  every install did before the key existed — a release install asks `releases/latest`, a source
+  install follows `main` and asks `commits/main`. `develop` makes a source install follow
+  `origin/develop` and ask `commits/develop`, so a lab checkout on the branch work lands on is
+  reported against what is coming instead of what was released. The ref comes from the setting and
+  not from `@{u}`: `eclipse upgrade` now refuses a checkout that is on any branch other than the
+  one its track names, naming both, instead of pulling whatever branch it is sitting on. A release
+  install asked for `develop` refuses with the reason — the release workflow builds tags only, so
+  there is no develop build to download. `[update] remote`, where it is set, still wins over
+  either track. `install.sh --track develop` records the setting for an install that does not
+  exist yet, checking the checkout out onto `develop` first when the tree is clean (never over
+  edits), and `eclipse config set update.track develop` is the same change on an existing one.
+
 ## [0.9.0] — 2026-12-01
 
 The release where the dashboard stopped being a viewer. Twenty-one commits closed seventeen

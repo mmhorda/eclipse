@@ -114,6 +114,11 @@ impl fmt::Display for Kind {
     }
 }
 
+/// Whether this is the empty string — the spelling that means "not in use".
+fn is_empty_string(value: &toml::Value) -> bool {
+    matches!(value, toml::Value::String(s) if s.is_empty())
+}
+
 /// One key a person can read and write: `[section] key`, its default and its current value.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Setting {
@@ -187,7 +192,7 @@ impl fmt::Display for Setting {
 /// A field of type `Option<T>` that is `None` by default has no TOML representation, so the
 /// derived catalogue cannot see it. This list is the exception, and the test below is what keeps
 /// it honest.
-const ABSENT_BY_DEFAULT: &[(&str, &str, Kind)] = &[
+pub(crate) const ABSENT_BY_DEFAULT: &[(&str, &str, Kind)] = &[
     // `[provider]`: everything `provider.rs` reads and a default config does not write.
     ("provider", "api_key", Kind::Str),
     ("provider", "api_key_env", Kind::Str),
@@ -397,6 +402,11 @@ pub fn set_in_text(
     })?;
     match checked.setting(&setting.path()) {
         Some(after) if after.value.as_ref() == Some(value) => Ok(edited),
+        // An empty value *is* absence (`empty_is_none`, `Dotenv::load`), so `key = ""` proves itself
+        // by loading as "not set". Without this arm every key whose shipped spelling is `""` could
+        // not be written at all — `config set … ""` and a migration adding `aux = ""` both fail on
+        // their own correct output.
+        Some(after) if is_empty_string(value) && after.value.is_none() => Ok(edited),
         Some(after) => Err(format!(
             "the file would read `{}` back as {}, not {}; nothing was saved",
             setting.path(),
@@ -526,6 +536,7 @@ pub fn about(path: &str) -> &'static str {
         ("update.check", "How often the update check asks: `daily`, `weekly` or `off`"),
         ("update.releases", "Where the newest release is asked for, instead of the public GitHub repository"),
         ("update.remote", "Where the latest commit is asked for, instead of the public GitHub repository"),
+        ("update.track", "Which branch a source install follows: `release` is main, `develop` is the branch work lands on"),
         // [user]
         ("user.file", "The user model file, relative to the config directory unless absolute"),
         ("user.memory_budget_chars", "Ceiling for `MEMORY.md` in characters"),
@@ -609,6 +620,7 @@ pub fn choices(path: &str) -> &'static [&'static str] {
         "tools.shell_ask" => &["dangerous", "always"],
         "tools.shell_isolate" => &["off", "process", "fs"],
         "update.check" => &["daily", "weekly", "off"],
+        "update.track" => &["release", "develop"],
         _ => &[],
     }
 }
@@ -977,7 +989,8 @@ mod tests {
     /// field off so an undeclared backend is handed nothing.
     #[test]
     fn the_reasoning_key_reports_the_shipped_default_as_value_and_default() {
-        let fresh = super::super::parse_text(super::super::STARTER_CONFIG).expect("the starter");
+        let fresh = super::super::parse_text(&super::super::starter_config().unwrap())
+            .expect("the starter");
         let row = fresh
             .setting("provider.reasoning_effort")
             .expect("the key is in the catalogue");

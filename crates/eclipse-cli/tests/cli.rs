@@ -1,6 +1,7 @@
 use std::io::{Read, Write};
 use std::process::{Command, Output, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 fn run(home: &std::path::Path, args: &[&str]) -> Output {
@@ -2024,8 +2025,13 @@ fn setup_turns_a_fresh_install_into_a_working_one() {
         text.contains("write_file = \"ask\""),
         "the standard preset is the default: {text}"
     );
-    // The commentary survives: this is the file the user reads.
-    assert!(text.contains("# Any OpenAI-compatible chat-completions server works"));
+    // The file stays settings-only: no paragraph was written into it by the wizard, and the
+    // three header lines are all the prose there is.
+    assert!(text.contains("# What one does, and what it accepts: `eclipse config docs`"));
+    assert!(
+        !text.contains("Any OpenAI-compatible"),
+        "the explanation moved to the manual: {text}"
+    );
     // The dashboard token is a secret in .env, never in the config.
     let dotenv = home.path().join(".eclipse/.env");
     let secrets = std::fs::read_to_string(&dotenv).unwrap();
@@ -3468,20 +3474,47 @@ fn serve_replies(
     (base, rx, handle)
 }
 
-/// One failing request, then one answer: the shape of a turn that failed and was retried.
+/// Hand the answer to the kernel and then close the way a server is supposed to.
+///
+/// `write!` only queues bytes. Closing while the client still has anything in flight — a request
+/// body half sent, or our answer not yet read — makes the kernel send an RST instead of a FIN, and
+/// an RST throws away what the client has not read: that is how a request that *was* answered came
+/// back as "the connection dropped while reading it" (#310). So: half-close to say the answer is
+/// complete, then read until the client hangs up, bounded so a client that never closes cannot hang
+/// the test.
 #[cfg(unix)]
-fn serve_failure_then_answer(content: &str) -> (String, std::thread::JoinHandle<()>) {
+fn answer_and_hang_up(s: &mut std::net::TcpStream) {
+    let _ = s.flush();
+    let _ = s.shutdown(std::net::Shutdown::Write);
+    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut sink = [0u8; 1024];
+    while let Ok(n) = s.read(&mut sink) {
+        if n == 0 {
+            break;
+        }
+    }
+}
+
+/// One failing request, then one answer: the shape of a turn that failed and was retried.
+///
+/// Counts the chat requests it saw, because "the retry was answered" is only true if nothing else
+/// was: a session-title call is a `/chat/completions` request too, and when one of those took the
+/// answer this test passed on the strength of the first turn's reply (#310).
+#[cfg(unix)]
+fn serve_failure_then_answer(
+    content: &str,
+) -> (String, std::thread::JoinHandle<()>, Arc<AtomicUsize>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
     let content = content.to_string();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = asked.clone();
     let handle = std::thread::spawn(move || {
-        // The probe for `/models` is not a turn: it is answered every time, and only the chat
-        // requests decide which one fails.
-        let mut asked = 0usize;
         for conn in listener.incoming().flatten() {
             let mut s = conn;
-            // Drain the request first: answering while the client is still writing looks like a
-            // broken connection rather than a 502.
+            // The head first, then the body `content-length` promises: answering a client that is
+            // still writing looks like a broken connection rather than a 502, and a byte left
+            // unread in the buffer is what turns the close into a reset.
             let mut req = Vec::new();
             let mut chunk = [0u8; 4096];
             while !req.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -3494,8 +3527,21 @@ fn serve_failure_then_answer(content: &str) -> (String, std::thread::JoinHandle<
             // A connection that opened and closed without a request is not a turn — a reachability
             // probe looks exactly like that, and answering the next real request with its 502
             // would make the test pass or fail for the wrong reason.
-            if !req.windows(4).any(|w| w == b"\r\n\r\n") {
+            let Some(split) = req.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4) else {
                 continue;
+            };
+            let head = String::from_utf8_lossy(&req[..split]).to_ascii_lowercase();
+            let want: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0);
+            while req.len() < split + want {
+                let n = s.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&chunk[..n]);
             }
             let line = req
                 .split(|b| *b == b'\n')
@@ -3516,29 +3562,35 @@ fn serve_failure_then_answer(content: &str) -> (String, std::thread::JoinHandle<
                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
+                answer_and_hang_up(&mut s);
                 continue;
             }
-            asked += 1;
-            if asked == 1 {
+            let attempt = counted.fetch_add(1, Ordering::SeqCst) + 1;
+            if attempt == 1 {
                 let _ = write!(
                     s,
                     "HTTP/1.1 502 Bad Gateway\r\ncontent-type: text/plain\r\ncontent-length: 4\r\nconnection: close\r\n\r\nboom"
                 );
-            } else {
-                let body = serde_json::json!({"choices": [
-                    {"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}
-                ]})
-                .to_string();
-                let _ = write!(
-                    s,
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                return;
+                answer_and_hang_up(&mut s);
+                continue;
             }
+            let body = serde_json::json!({"choices": [
+                {"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}
+            ]})
+            .to_string();
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            // The client hangs up here, which is the signal that the answer arrived whole; then
+            // the loop (and the listener) ends. Dropping the listener the instant the bytes were
+            // written is what refused the *next* connection while this one was still closing.
+            answer_and_hang_up(&mut s);
+            return;
         }
     });
-    (base, handle)
+    (base, handle, asked)
 }
 
 /// The REPL, driven by a pipe, against a given endpoint.
@@ -3596,8 +3648,12 @@ fn repl_with_args(
 #[test]
 fn a_retry_runs_the_last_question_without_storing_it_twice() {
     let home = tempfile::tempdir().unwrap();
-    let (base, server) = serve_failure_then_answer("the sky is blue");
-    let config = "[provider]\nmax_retries = 0\n";
+    let (base, server, asked) = serve_failure_then_answer("the sky is blue");
+    // `autotitle = false` is not tidiness: the session title is a `/chat/completions` request of
+    // its own, so with it on the mock's "the first attempt fails" lands on the title call and the
+    // answer goes to the turn rather than the retry — the test then passed on the first turn's
+    // reply while the retry was refused (#310).
+    let config = "[provider]\nmax_retries = 0\n[sessions]\nautotitle = false\n";
     let out = repl_against(
         home.path(),
         config,
@@ -3611,6 +3667,24 @@ fn a_retry_runs_the_last_question_without_storing_it_twice() {
     assert!(
         text.contains("the sky is blue"),
         "the retry was answered: {text}"
+    );
+    // And it is the *retry's* answer: the first chat request fails, so an answer printed before
+    // the retry line would mean the mock answered a request that was not the retry — exactly how
+    // this test passed on the wrong reply before #310.
+    let printed = stdout(&out);
+    let at = |needle: &str| {
+        printed
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle:?} is missing from stdout: {printed}"))
+    };
+    assert!(
+        at("retrying the last question") < at("the sky is blue"),
+        "the answer comes after the retry: {printed}"
+    );
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        2,
+        "one turn that failed and one retry that answered, and nothing else asked: {text}"
     );
 
     let sessions = home.path().join(".eclipse/state/sessions");
@@ -4290,8 +4364,12 @@ fn config_set_changes_one_key_and_leaves_the_rest_of_the_file_alone() {
         "one line changed in place: no line added, none lost"
     );
     assert!(
-        after.starts_with("# eclipse configuration"),
-        "the header comment survived: {after}"
+        after.starts_with("# Every setting this build reads"),
+        "the header survived, and the file is still the shipped shape: {after}"
+    );
+    assert!(
+        after.contains("# A commented key is not in use"),
+        "and so did the convention line: {after}"
     );
 
     // A fresh load — which is what the next run does — reads the value back.
@@ -6826,4 +6904,235 @@ fn web_passwd_refuses_a_password_or_name_that_would_not_work() {
         "OTHER=1",
         "a refused run leaves .env alone: {text}"
     );
+}
+
+// ---- the manual (#docs) ---------------------------------------------------------------
+
+/// The page the install carries: written beside the config, self-contained, and describing keys
+/// from the same catalogue the program reads. A manual that only exists in a repository is a
+/// manual the person who installed a tarball does not have.
+#[test]
+fn config_docs_writes_a_self_contained_page_beside_the_config() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(run(home.path(), &["config", "init"]).status.success());
+    let page = home.path().join(".eclipse/docs/configuration.html");
+
+    let out = run(home.path(), &["config", "docs"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("configuration.html"), "{out:?}");
+    let html = std::fs::read_to_string(&page).unwrap();
+    // Every key in the catalogue is on the page, by name.
+    for key in [
+        "timeout_secs",
+        "shell_isolate",
+        "reasoning_effort",
+        "memory_budget_chars",
+        "ECLIPSE_WEB_PASSWORD_HASH",
+    ] {
+        assert!(html.contains(key), "the manual names `{key}`");
+    }
+    // Self-contained: a page that fetches a font or a script is a page that breaks offline, and
+    // this is the documentation for a tool that runs offline.
+    assert!(!html.contains("<script"), "no scripts: {html:.2000}");
+    assert!(
+        !html.contains("http://") && !html.contains("https://"),
+        "no remote assets"
+    );
+    assert!(html.starts_with("<!doctype html>"), "{html:.200}");
+    // And `config init` already wrote it: the manual is part of a first install, not an extra step.
+    std::fs::remove_file(&page).unwrap();
+    assert!(run(home.path(), &["config", "init", "--force"])
+        .status
+        .success());
+    assert!(page.exists(), "a first install carries its manual");
+}
+
+/// The same rows for a model: `--format json` is what an agent reads when it needs to know what a
+/// key accepts, and it must parse — one document, both sources.
+#[test]
+fn config_docs_json_is_a_document_a_model_can_read() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(run(home.path(), &["config", "init"]).status.success());
+    let out = run(home.path(), &["config", "docs", "--format", "json"]);
+    assert!(out.status.success(), "{out:?}");
+    let text = stdout(&out);
+    let rows: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+    let rows = rows.as_array().expect("an array of rows");
+    assert!(rows.len() > 100, "every key and variable: {}", rows.len());
+    let one = rows
+        .iter()
+        .find(|r| r["name"] == "provider.max_retries")
+        .expect("a known key");
+    assert_eq!(one["kind"], "number");
+    assert!(!one["about"].as_str().unwrap().is_empty(), "{one}");
+    let env = rows
+        .iter()
+        .find(|r| r["name"] == "ECLIPSE_WEB_AUTH_TOKEN")
+        .expect("the token is documented");
+    assert_eq!(env["source"], "env");
+    assert_eq!(env["accepts"], "in `.env`");
+}
+
+#[test]
+fn config_explain_answers_for_a_key_and_for_a_variable() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(run(home.path(), &["config", "init"]).status.success());
+    let text = stdout(&run(
+        home.path(),
+        &["config", "explain", "provider.temperature"],
+    ));
+    assert!(text.contains("Sampling temperature"), "{text}");
+    assert!(text.contains("now:"), "{text}");
+    assert!(
+        text.contains("eclipse config set provider.temperature"),
+        "{text}"
+    );
+    let text = stdout(&run(
+        home.path(),
+        &["config", "explain", "ECLIPSE_WEB_USER"],
+    ));
+    assert!(text.contains("sign-in name"), "{text}");
+    // An unknown name gets the two commands that list the real ones, not a guess.
+    let out = run(home.path(), &["config", "explain", "provider.nonsense"]);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("config docs"),
+        "{out:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// `config migrate` — the file comes forward, the values stay.
+// ---------------------------------------------------------------------------------------------
+
+/// A config as an older build left it: no stamp, and one line missing entirely.
+fn an_older_config(home: &std::path::Path) -> std::path::PathBuf {
+    let out = run(home, &["config", "init"]);
+    assert!(out.status.success(), "{out:?}");
+    let path = home.join(".eclipse/config.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    let older = text
+        .replace("config_version = 1\n", "")
+        .replace("max_retries = 3\n", "");
+    std::fs::write(&path, &older).unwrap();
+    path
+}
+
+#[test]
+fn config_migrate_says_what_it_would_do_and_writes_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let path = an_older_config(home.path());
+    let before = std::fs::read_to_string(&path).unwrap();
+
+    let out = run(home.path(), &["config", "migrate", "--dry-run"]);
+    assert!(out.status.success(), "{out:?}");
+    let text = stdout(&out);
+    assert!(text.contains("config_version 0 -> 1"), "{text}");
+    assert!(text.contains("added    provider.max_retries"), "{text}");
+    assert!(text.contains("dry run: nothing was written"), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        before,
+        "a dry run does not touch the file"
+    );
+    assert!(
+        !home.path().join(".eclipse/config.toml.bak").exists(),
+        "and it does not leave a backup either"
+    );
+}
+
+#[test]
+fn config_migrate_adds_the_missing_key_stamps_the_file_and_keeps_a_backup() {
+    let home = tempfile::tempdir().unwrap();
+    let path = an_older_config(home.path());
+    let before = std::fs::read_to_string(&path).unwrap();
+
+    let out = run(home.path(), &["config", "migrate"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("migrated:"), "{}", stdout(&out));
+
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        after.contains("max_retries = 3"),
+        "the key is back: {after}"
+    );
+    assert!(after.contains("config_version = 1"), "and it is stamped");
+    assert_eq!(
+        std::fs::read_to_string(home.path().join(".eclipse/config.toml.bak")).unwrap(),
+        before,
+        "the file as it was survives in the backup"
+    );
+
+    // And the result is a config the build can read, with nothing stale in it.
+    let check = run(home.path(), &["config", "check", "--strict"]);
+    assert!(check.status.success(), "{check:?}");
+    let again = run(home.path(), &["config", "migrate"]);
+    assert!(
+        stdout(&again).contains("already current"),
+        "{}",
+        stdout(&again)
+    );
+}
+
+#[test]
+fn config_migrate_never_touches_a_value_someone_chose() {
+    let home = tempfile::tempdir().unwrap();
+    let path = an_older_config(home.path());
+    let set = run(
+        home.path(),
+        &["config", "set", "provider.timeout_secs", "300"],
+    );
+    assert!(set.status.success(), "{set:?}");
+    let set = run(
+        home.path(),
+        &["config", "set", "provider.model", "my-model"],
+    );
+    assert!(set.status.success(), "{set:?}");
+
+    let out = run(home.path(), &["config", "migrate"]);
+    assert!(out.status.success(), "{out:?}");
+
+    let after = std::fs::read_to_string(&path).unwrap();
+    assert!(after.contains("timeout_secs = 300"), "{after}");
+    assert!(after.contains("model = \"my-model\""), "{after}");
+    let shown = run(home.path(), &["config", "show"]);
+    let shown = stdout(&shown);
+    assert!(shown.contains("my-model"), "{shown}");
+    assert!(shown.contains("300"), "{shown}");
+}
+
+#[test]
+fn config_migrate_refuses_a_file_that_does_not_load() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = home.path().join(".eclipse");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.toml"), "this is not = toml [[[").unwrap();
+
+    let out = run(home.path(), &["config", "migrate"]);
+    assert!(!out.status.success(), "a broken file is not migrated");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("does not load"), "{err}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("config.toml")).unwrap(),
+        "this is not = toml [[[",
+        "and it is left exactly as it was"
+    );
+}
+
+#[test]
+fn config_migrate_says_nothing_to_migrate_when_there_is_no_config() {
+    let home = tempfile::tempdir().unwrap();
+    let out = run(home.path(), &["config", "migrate"]);
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("no config to migrate"), "{err}");
+}
+
+#[test]
+fn doctor_names_the_migration_when_the_file_is_a_shape_behind() {
+    let home = tempfile::tempdir().unwrap();
+    an_older_config(home.path());
+    let out = run(home.path(), &["doctor"]);
+    let text = stdout(&out);
+    assert!(text.contains("written for shape v0"), "{text}");
+    assert!(text.contains("eclipse config migrate --dry-run"), "{text}");
 }

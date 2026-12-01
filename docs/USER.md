@@ -71,6 +71,7 @@ without needing root and without touching a config that already exists.
 ./install.sh --dry-run             # print every step, change nothing
 ./install.sh --debug               # install the debug build instead of release
 ./install.sh --no-build            # install whatever is already in target/
+./install.sh --track develop       # follow develop: check the checkout out onto it and record it
 ```
 
 Then configure it. `install.sh` writes a starter `config.toml` under
@@ -127,22 +128,32 @@ On a **release** install the same three commands fetch a tag's tarball instead (
 2. It refuses to run **while a run is in progress**: if any session in this install's state
    (the default profile or a named one) is held by a live `eclipse` process it says which
    session and which pid. Replacing the binary mid-turn is a way to lose a session.
-3. It runs `git fetch`, prints how many commits are new and the first 20 of them
-   (`git log --oneline HEAD..@{u}`; twenty fits a screen, and the true count is always printed
-   so a cap never hides how far behind you are), then `git pull --ff-only`. A checkout that has
-   diverged from its upstream is refused with git's reason; it is never merged or rebased.
-4. It runs `install.sh --upgrade --prefix <the recorded prefix>`, which rebuilds with the
+3. It refuses a checkout that is **not on the branch its track follows** — `[update] track =
+   "release"` (the default) is `main`, `"develop"` is `develop` — naming both branches. The ref
+   comes from the setting, not from whatever the checkout's upstream happens to be, so a
+   checkout parked on a feature branch cannot quietly become an update channel.
+4. It runs `git fetch`, prints how many commits are new and the first 20 of them
+   (`git log --oneline HEAD..origin/<the track's branch>`; twenty fits a screen, and the true
+   count is always printed so a cap never hides how far behind you are), then
+   `git merge --ff-only origin/<that branch>`. A checkout that has diverged from it is refused
+   with git's reason; it is never merged or rebased.
+5. It runs `install.sh --upgrade --prefix <the recorded prefix>`, which rebuilds with the
    locked dependencies and only then replaces the binaries. If the build fails the old
    binaries stay in place, and running `eclipse upgrade` again rebuilds (an install that does
    not match its checkout counts as behind).
 
-Your config and sessions are never touched — the command says so once, and `--upgrade` tells
-`install.sh` not to create or change anything under the config directory. A running `eclipse`
-or `eclipse-web` keeps the old version until restarted.
+Your config, sessions and context files are never touched — the command says so once, and
+`--upgrade` tells `install.sh` not to create or change anything under the config directory, which
+is where `memory/AGENT.md`, `memory/USER.md` and `memory/MEMORY.md` live. An upgrade replaces the
+binaries and nothing an operator wrote. (The starter text *does* change between releases; the
+change reaches the next install, never this one.) A running `eclipse` or `eclipse-web` keeps the
+old version until restarted.
 
 It stops, and says why, when: the marker is missing (the message names the path it looked
 for); the marker's prefix has no `eclipse` in it (it will not install somewhere new); the
-checkout is gone; or the checkout has no upstream.
+checkout is gone; the checkout is on a branch the track does not follow; the remote carries no
+`origin/<the track's branch>`; or — on a release install — `[update] track` is `"develop"`,
+which has no build to download.
 
 #### A release install
 
@@ -243,6 +254,20 @@ commit id (a bare 40-hex body, or JSON with a `sha`) — a mirror or a fork. `[u
 "https://…"` points the second, and `eclipse upgrade` on a release install, at anything that
 answers with a release object (`tag_name`, `assets[].name`, `assets[].browser_download_url`).
 Because you named either, they may be hosts on your network.
+
+**A source install also has a track**, and it decides which branch the question and the upgrade
+are about: `[update] track = "release"` (the default) follows `main`, which is the branch
+releases are cut from, and asks `api.github.com/…/commits/main`; `"develop"` follows `develop`,
+the branch work lands on, and asks `…/commits/develop`. It is one word for the pair, not two
+names for one branch: `release` *is* `main`. The setting is the whole ref — `eclipse upgrade`
+pulls `origin/<the track's branch>` and refuses a checkout that is on anything else, so a lab
+checkout on `develop` is neither reported against `main` nor able to follow some feature branch
+by accident. `install.sh --track develop` records it for you (and checks the checkout out onto
+`develop` first if the tree is clean); `eclipse config set update.track develop` is the same
+thing on an install that already exists. A **release** install has no branch, so the develop
+track is refused there with the reason: the release workflow builds tags only, and there is no
+develop build to download. `[update] remote`, where you set it, still wins over either track —
+an explicit URL is the escape hatch, and a track never reroutes it.
 
 **It needs a repository that answers without a token, which today means a public one.** This
 repository is public, so the check works out of the box. If you point `[update] remote` (or
@@ -360,10 +385,108 @@ If `base_url` or `model` is missing, commands that talk to the model fail with
 
 ## Configuration
 
+### The file, and the manual that goes with it
+
+`eclipse config init` writes every setting this build reads, and nothing else: one key per line, in
+the section named after the thing it configures, with no prose between the lines. The explanation
+for a key is not in the file — it is in the manual, which is generated from the same table the
+program uses, so the two cannot disagree:
+
+```console
+$ eclipse config docs                       # writes ~/.eclipse/docs/configuration.html
+wrote /home/you/.eclipse/docs/configuration.html
+
+$ eclipse config docs --format text         # the same thing for a pipe
+$ eclipse config docs --format json         # the same thing for a model, one object per key
+$ eclipse config explain provider.temperature
+provider.temperature — decimal
+  Sampling temperature, unset leaves whatever the server defaults to
+  default: none — unset until you set it
+  now:     (not set)
+  takes effect: next run
+  change it:    eclipse config set provider.temperature <value>
+```
+
+The page is written by `config init`, so a fresh install already has it, and `eclipse upgrade`
+rewrites it after the binaries move — a manual that describes the previous build is worse than
+none. It is one self-contained HTML file: no fonts, no scripts, no requests, so it opens offline
+and works from a USB stick.
+
+Three conventions, and they are the whole file:
+
+- `key = value` — the setting is in use.
+- `key = ""` — not in use. **An empty value is the same as an absent one**, everywhere: in
+  `config.toml` a `base_url = ""` is no base URL, and in `.env` a `NAME=` line is a variable that
+  is not set. This is what lets the file be complete without being opinionated.
+- `# key =` — not in use, and no value could say so: a temperature, a token cap, a colour, an
+  explicit boolean. TOML has no empty number, so absence is the spelling. `config set` turns the
+  line into a real one.
+
+`.env` has a list of the same kind — every variable the build reads, all empty except the dashboard
+token `config init` generates — and the manual has a section for those too, including which ones
+have to be set in the shell because they are read before `.env` is opened
+(`ECLIPSE_HOME`, `ECLIPSE_CONFIG`, `ECLIPSE_PROFILE`).
+
+### Coming from an older version: `config migrate`
+
+The file starts with a line that is not a setting:
+
+```toml
+config_version = 1
+```
+
+It is the *shape* of the file — not the release you are running — and it exists so a newer build can
+tell what an older one wrote. A file without the line is version 0, which is every config written
+before this key existed.
+
+`eclipse config migrate` brings the file forward:
+
+```console
+$ eclipse config migrate --dry-run
+/home/you/.eclipse/config.toml: config_version 0 -> 1
+  added    tools.read_file = "allow"
+  added    # provider.temperature =   (not set)
+  91 other key(s) left as they are (a value you set stays yours)
+dry run: nothing was written
+
+$ eclipse config migrate
+migrated: wrote /home/you/.eclipse/config.toml (backup kept as config.toml.bak)
+```
+
+Six rules, in the order they run:
+
+1. **A key the file lacks is added** at the value this build ships.
+2. **A key whose only off state is absence is added as a comment** — `# provider.temperature =` — so
+   the file is complete without a key being turned on.
+3. **A default that moved takes effect only where the file still held the old one.** The build keeps
+   a copy of the template it generated (`~/.eclipse/state/config.baseline.toml`); if the file's line
+   matches that and this build says something else, nobody chose the old value and the new one
+   lands.
+4. **Anything else stays.** A value you set is never rewritten, whatever the new build prefers.
+5. **A renamed key keeps its value** under the new name, and its old line is left commented out as a
+   record.
+6. **Nothing is deleted.** A key this build does not know is left where it is; `config check` names
+   it, and you decide.
+
+Before the first change the file is copied to `config.toml.bak`, and the run ends by rewriting the
+baseline — so the next migration knows what this one shipped. Without a baseline (an install from
+before the copy was kept) it degrades to additions only and says so: with nothing to compare
+against, no value is touched.
+
+You do not have to remember to run it. `eclipse upgrade` runs it through the binary it just
+installed, printing only what changed. An install upgraded with `install.sh --upgrade` is the case
+that needs the command by hand — and `eclipse doctor` says so:
+
+```
+warn    config      the config file was written for shape v0 and this build writes v1: a setting
+                    added since then is filled by its default and never appears in the file
+        fix: eclipse config migrate --dry-run  # shows what it would add; then run it without
+```
+
 ### Changing a setting: `config set`, `/set`, and the dashboard
 
-`eclipse config init` writes a commented starter file and `config show` prints the result, but
-until 0.5.0 every change meant editing the file by hand. It does not now.
+The file is editable by hand and that is not going away, but a change through the tool is proved
+before it lands:
 
 ```console
 $ eclipse config keys                      # every key this build reads, with its value
@@ -613,9 +736,33 @@ OPENAI_API_KEY=sk-...
 ```
 
 - `${NAME}` is replaced at load time. An **unset** variable is an error naming the key —
-  `provider.api_key: OPENAI_API_KEY is not set` — never a silent empty string.
-- `${NAME:-fallback}` uses `fallback` when the variable is unset or empty.
+  `provider.api_key: OPENAI_API_KEY is not set` — never a silent empty string. That is why the
+  shipped spelling is `${OPENAI_API_KEY:-}`: a config that can work without a key must say so, and
+  `:-` also covers a variable that is set to nothing.
+- `${NAME:-fallback}` uses `fallback` when the variable is unset *or empty*.
 - `$$` is a literal `$`; a lone `$` (a price, a regex) is left alone.
+
+`config init` writes `.env` as the full list: every variable this build reads, in the order it
+matters, all empty except the dashboard token it generates for you.
+
+```sh
+# Secrets and per-host overrides. The shell beats this file. Mode 0600.
+ECLIPSE_BASE_URL=
+ECLIPSE_MODEL=
+ECLIPSE_API_KEY=
+…
+ECLIPSE_WEB_AUTH_TOKEN=9f2c…        # generated
+ECLIPSE_WEB_USER=
+ECLIPSE_WEB_PASSWORD_HASH=
+```
+
+**`NAME=` is not set.** An empty value is absent, everywhere — which is what makes a `.env` that
+names everything harmless: it behaves exactly like a one-line file until you fill something in. A
+later line still wins, so a profile's `.env` can unset something the shared one set.
+
+`ECLIPSE_HOME`, `ECLIPSE_CONFIG` and `ECLIPSE_PROFILE` are read *before* `.env` is opened (they are
+how the file is found), so setting them there does nothing: put them in the shell or on the command
+line. `eclipse config docs` marks each variable with where it belongs.
 - Nothing is interpolated *inside* `.env`, so the file cannot depend on itself.
 - A real environment variable always beats `.env`: `OPENAI_API_KEY=... eclipse run ...`
   works for a one-off, and `export`ing something never quietly does nothing.
@@ -662,102 +809,26 @@ config; `config show` always prints `api_key` and `auth_token` as `"<redacted>"`
 
 ### Keys and defaults
 
-`eclipse config show` prints the effective configuration as TOML (unset optional
-fields such as `workspace_root`, `sessions.dir`, `temperature`, `api_key` and
-`api_key_env` are simply omitted). The keys and their built-in defaults:
+`eclipse config keys` is the list: every key this build reads, what it is set to, its default, and
+whether a change takes effect on the next run or only when the dashboard restarts. `eclipse config
+docs` is the same list with a sentence each and the values a closed set accepts, as a page or as
+JSON. There is no third copy: this document does not restate the file.
 
-```toml
-[provider]
-base_url = ""                 # required
-model = ""                    # required
-api_key_env = ...             # optional; name of an env var holding the key
-api_key = ...                 # optional; discouraged, redacted by config show
-temperature = ...             # optional; sent only if set
-timeout_secs = 120            # silence budget: a stall this long fails (not a whole-reply deadline)
-stream = true                 # token streaming
-max_retries = 3               # what is worth repeating (see Provider failures below)
-retry_after_send = false      # repeat a request that failed after it went out (billed twice)
-retry_base_delay_ms = 2000    # backoff base: 2 s, 4 s, 8 s ...
-context_budget_tokens = 0     # 0 = no explicit rail: see Context compaction
-context_file_max_chars = 6000 # truncate a single AGENT/USER/MEMORY file past this
-context_files_budget_chars = 12000  # drop whole files past this total
-judge = true                  # in [context], not here: one bounded call for the handoff
-# How much a reasoning model thinks. Live, not commented: `medium` is what this build ships,
-# and a backend that declares no reasoning control is sent no field whatever it says.
-reasoning_effort = "medium"   # none / minimal / low / medium / high / xhigh / max
-# Optional, and each sent only when set:
-# top_p = 0.95
-# seed = 42
-# stop = ["</s>"]
-# parallel_tool_calls = true
-# tool_choice = "auto"        # auto / none / required / a tool name
-# extra_body = { chat_template_kwargs = { enable_thinking = false } }
+Three things worth knowing before you read that list:
 
-[agent]
-max_iterations = "unlimited"  # model <-> tool round-trips per run; a number caps it (see --max-iterations)
-system_prompt = "..."         # built-in default
+- **Two keys are required** — `provider.base_url` and `provider.model` — and both ship empty, so a
+  fresh install refuses to run a prompt until they are set. Everything else works as shipped.
+- **The shipped file has every key in it**, live or commented, and `config_version` at the top.
+  That number is the shape of the file, not the release; it is what lets a later version add a
+  setting without touching a value you chose.
+- **`config show` prints only what is set** (an unset optional is left out rather than shown as
+  `null`), while `config.toml` ships complete. The file is the inventory; `config show` is the
+  effect.
 
-[tools]
-workspace_root = ...          # default: current directory
-read_file = "allow"           # each of: "deny" | "ask" | "allow"
-write_file = "allow"          # the workspace boundary refuses the rest, so no prompt
-patch = "allow"               # same rule: the path guard is the boundary
-shell = "ask"
-fetch = "ask"
-script = "ask"                # runs a file from the scripts directory; listing is never asked
-delegate = "ask"              # hands a job to a child agent (see "Subagents: `delegate`")
-shell_timeout_secs = 30       # for `shell` and `script` alike
-fetch_timeout_secs = 20
-fetch_html = "text"           # "text" (convert HTML) | "raw"
-max_output_bytes = 32768      # cap on what any tool returns to the model
-concurrency = 1               # tool calls from one turn that may run at once (0 = 1)
-shell_allowlist = []          # empty = unrestricted `sh -c`
-
-[user]
-file = "USER.md"              # relative to this profile's directory
-memory_file = "MEMORY.md"
-memory_budget_chars = 3000    # the memory tool refuses past this
-
-[skills]
-index_budget_chars = 4000     # the skills index in the prompt; 0 = no cap
-
-[sessions]
-dir = ...                     # default: <state>/sessions
-retention_keep_days = 0       # 0 = no age limit
-retention_keep_count = 0      # 0 = no count limit
-auto_prune = false            # opt in to pruning at CLI startup
-lock_wait_secs = 30           # how long to wait for another process using the same session
-autotitle = true              # name each session from its opening message, then at most one call
-
-[plugins]
-dir = ...                     # default: <config dir>/plugins
-enabled = []                  # allowlist; nothing loads unless named here
-# mcp_timeout_secs = 30       # ceiling for [[mcp]] servers that state no timeout_secs (1–600)
-
-[web]
-host = "127.0.0.1"
-port = 8787
-auth_token = "<64 hex>"       # written by `config init`
-
-[update]
-check = "daily"              # "daily" | "weekly" | "off": the only non-model request; see Upgrading
-# remote = "https://…"       # optional: where to ask for the latest commit
-
-[hooks]
-order = ["redact-secrets"]   # absent = this, so only redact-secrets is ON; [] runs none
-[hooks.recall-sessions]      # shipped and OFF: name it in `order` to turn it on
-results = 3                   # earlier sessions one prompt may recall
-[hooks.redact-secrets]
-allow = []                    # literal strings that are never redacted
-```
-
-`[hooks]` is explained under [Memory across sessions](#memory-across-sessions-recall-sessions)
-and [Redacting secrets](#redacting-secrets). An unknown hook name in
-`order`, a `[hooks.<name>]` table for a hook that is not in `order`, and an unknown key in
-a table are all refused when the config loads.
-
-Under `[provider]` there are also `profile` (wire dialect: `openai` or `llamacpp`, default
-`openai`) and `max_tokens` (reply cap; unset = no cap).
+`[hooks]` is explained under [Memory across sessions](#memory-across-sessions-recall-sessions) and
+[Redacting secrets](#redacting-secrets): an unknown hook name in `order`, a `[hooks.<name>]` table
+for a hook that is not in `order`, and an unknown key in a table are all refused when the config
+loads.
 
 ### Provider options
 
@@ -2079,6 +2150,16 @@ root), `USER.md` (who you are), and `MEMORY.md` (what the agent has decided to r
 files, three jobs; there is no separate personality file. Installing seeds all three — `AGENT.md`
 and `USER.md` with starter text to edit, `MEMORY.md` empty — and never overwrites a file you
 have written.
+
+That second half is a rule, not a side effect: **a starter is written only where a file is
+absent, and its content is never revisited.** The starter text is compiled into the binary, which
+makes it look like a shipped asset to keep in sync with your copy — it is not. A better draft in a
+later release is better prose for the *next* install, and yours is never reopened, merged into, or
+marked up. There is no `--force` for these three files, unlike `config.toml`: a config can be
+regenerated from the wizard's questions, and `USER.md` cannot be regenerated from anything. The
+two sanctioned writers of a file that already exists are you (an editor, or the settings window)
+and the `memory` tool. A new profile is a first install, so its `memory/` is seeded the same way;
+an existing profile's files are not rewritten.
 
 **Upgrading from an older install.** Before this layout, config lived in
 `~/.config/eclipse`, state in `~/.local/state/eclipse`, and the binaries wherever `--prefix`

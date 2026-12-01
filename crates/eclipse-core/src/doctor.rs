@@ -171,7 +171,40 @@ pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
     check_shell(cfg, env, &mut found);
     check_tasks(cfg, env, &mut found);
     check_dashboard_auth(cfg, env, &mut found);
+    check_config_version(cfg, env, &mut found);
     found
+}
+
+/// The file's `config_version`, against the one this build writes.
+///
+/// A `Warn`, not a `Note`, for the reason `check_dashboard_auth` gives: `doctor` only prints a
+/// `fix:` line from `Warn` up, and the finding *is* the command. Only when a config file exists —
+/// a run against built-in defaults has nothing to migrate, and saying so would be noise on every
+/// box that never ran `config init`.
+fn check_config_version(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
+    let built = crate::config::CONFIG_VERSION;
+    if cfg.config_version >= built {
+        return;
+    }
+    // A run against built-in defaults has no file to migrate, and says nothing about it.
+    let Some(path) = crate::config::config_path(env) else {
+        return;
+    };
+    if !path.exists() {
+        return;
+    }
+    found.push(
+        Finding::new(
+            Level::Warn,
+            "config",
+            format!(
+                "the config file was written for shape v{} and this build writes v{}: a setting \
+                 added since then is filled by its default and never appears in the file",
+                cfg.config_version, built
+            ),
+        )
+        .fix("eclipse config migrate --dry-run  # shows what it would add; then run it without --dry-run"),
+    );
 }
 
 /// The dashboard's sign-in (`#266`), and whether the install has moved off the shared token.

@@ -3,6 +3,7 @@ mod bang;
 mod bg;
 mod compact_cli;
 mod cron_cli;
+mod docs_cli;
 mod farewell;
 mod gateway_cli;
 mod gateway_view;
@@ -509,6 +510,29 @@ enum ConfigCmd {
     },
     /// Comment a key out, so the file falls back to its default
     Unset { key: String },
+    /// The manual: every setting, what it does, and what it accepts
+    Docs {
+        /// `html` writes the page beside the config; `json` and `text` print to stdout
+        #[arg(long, value_name = "FORMAT", default_value = "html", value_parser = ["html", "json", "text"])]
+        format: String,
+        /// Write the page somewhere else; `-` prints it to stdout
+        #[arg(long, value_name = "PATH")]
+        out: Option<String>,
+        /// Open the page in a browser afterwards (html only)
+        #[arg(long)]
+        open: bool,
+    },
+    /// Explain one key: `eclipse config explain provider.temperature`
+    Explain { key: String },
+    /// Bring the file forward: add the settings a newer build reads, leave your values alone
+    Migrate {
+        /// Print what would change and write nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Machine-readable: one JSON object per change
+        #[arg(long)]
+        json: bool,
+    },
     /// Report config keys that nothing in this build reads
     Check {
         /// Exit 1 when there is something to report, for a script or a CI step
@@ -2710,6 +2734,20 @@ async fn real_main() -> Result<()> {
                         report.dotenv.display()
                     );
                 }
+                // The manual, beside the config: a file with no prose in it is only friendly if
+                // the prose is written for you. Best effort — a manual that cannot be written must
+                // not fail the install that just worked.
+                match config::Config::load_with(Some(&report.config), &process_env)
+                    .ok()
+                    .map(|cfg| {
+                        docs_cli::write_page(&report.config, &cfg, env!("CARGO_PKG_VERSION"))
+                    }) {
+                    Some(Ok(page)) => println!("{} {}", style.green("wrote"), page.display()),
+                    _ => eprintln!(
+                        "could not write the manual beside {}; `eclipse config docs` writes it",
+                        report.config.display()
+                    ),
+                }
                 println!(
                     "Edit {} to set provider.base_url and provider.model; put keys in the \
                      .env and refer to them as ${{NAME}}.",
@@ -2717,6 +2755,141 @@ async fn real_main() -> Result<()> {
                 );
             }
             ConfigCmd::Path => println!("{}", config_target(&cli)?.display()),
+            ConfigCmd::Docs { format, out, open } => {
+                let cfg = load_config(&cli)?;
+                let version = env!("CARGO_PKG_VERSION");
+                let config_path = config_target(&cli)?;
+                match format.as_str() {
+                    "json" => print!("{}", docs_cli::json(&cfg)),
+                    "text" => print!("{}", docs_cli::text(&cfg)),
+                    _ => {
+                        let page = if let Some(target) = out.as_deref().filter(|t| *t != "-") {
+                            let path = std::path::PathBuf::from(target);
+                            if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                                std::fs::create_dir_all(dir)
+                                    .with_context(|| format!("creating {}", dir.display()))?;
+                            }
+                            std::fs::write(&path, docs_cli::html(&cfg, version))
+                                .with_context(|| format!("writing {}", path.display()))?;
+                            path
+                        } else if out.as_deref() == Some("-") {
+                            print!("{}", docs_cli::html(&cfg, version));
+                            std::path::PathBuf::new()
+                        } else {
+                            docs_cli::write_page(&config_path, &cfg, version).with_context(
+                                || format!("writing the manual beside {}", config_path.display()),
+                            )?
+                        };
+                        if !page.as_os_str().is_empty() {
+                            println!("{} {}", style.green("wrote"), page.display());
+                            println!(
+                                "{}",
+                                style.dim(
+                                    "html for a person; `--format json` for a model, `--format text` for a pipe"
+                                )
+                            );
+                            if *open {
+                                let _ = std::process::Command::new("xdg-open").arg(&page).spawn();
+                            }
+                        }
+                    }
+                }
+            }
+            ConfigCmd::Explain { key } => {
+                let cfg = load_config(&cli)?;
+                match docs_cli::explain(&cfg, key) {
+                    Ok(text) => print!("{text}"),
+                    Err(message) => eprintln!("{message}"),
+                }
+            }
+            ConfigCmd::Migrate { dry_run, json } => {
+                let path = config_target(&cli)?;
+                // An overlay is a replacement list, not a complete config: writing every key into
+                // it would pin the base's defaults in the one file that exists to not do that. The
+                // target is normally the base file (`config_target` ignores `--profile`), so this
+                // only fires for `--config …/profiles/<name>/config.toml`.
+                if path
+                    .parent()
+                    .and_then(|dir| dir.parent())
+                    .and_then(|dir| dir.file_name())
+                    .is_some_and(|name| name == "profiles")
+                {
+                    bail!(
+                        "{} is a profile overlay, and a migration only ever writes a complete \
+                         config. The base file is the one to migrate: `eclipse config migrate` \
+                         without `--profile`",
+                        path.display()
+                    );
+                }
+                let ours = std::fs::read_to_string(&path).with_context(|| {
+                    format!(
+                        "reading {} — there is no config to migrate yet; `eclipse config init` \
+                         writes one",
+                        path.display()
+                    )
+                })?;
+                let baseline = std::fs::read_to_string(config::baseline_path(&path)).ok();
+                let theirs = config::starter_config()?;
+                let plan = config::migration_plan(&ours, baseline.as_deref(), &theirs)
+                    .map_err(|e| anyhow::anyhow!(e))?;
+                if *json {
+                    print!("{}", migration_json(&plan));
+                } else {
+                    println!(
+                        "{}: config_version {} -> {}",
+                        path.display(),
+                        plan.from,
+                        plan.to
+                    );
+                    if plan.baseline_missing {
+                        println!(
+                            "{}",
+                            style.dim(
+                                "no baseline was kept for this file, so only additions were \
+                                 decided; a value you changed stays whatever it is"
+                            )
+                        );
+                    }
+                    for change in plan.notable() {
+                        println!("  {change}");
+                    }
+                    if plan.kept() > 0 {
+                        println!(
+                            "  {}",
+                            style.dim(&format!(
+                                "{} other key(s) left as they are (a value you set stays yours)",
+                                plan.kept()
+                            ))
+                        );
+                    }
+                    if plan.notable().is_empty() && plan.from == plan.to {
+                        println!("{}", style.green("already current: nothing to do"));
+                    }
+                }
+                if *dry_run {
+                    if !*json {
+                        println!("{}", style.dim("dry run: nothing was written"));
+                    }
+                } else if plan.text != ours {
+                    let backup = path.with_extension("toml.bak");
+                    std::fs::copy(&path, &backup)
+                        .with_context(|| format!("writing {}", backup.display()))?;
+                    std::fs::write(&path, &plan.text)
+                        .with_context(|| format!("writing {}", path.display()))?;
+                    // The file that was just written *is* the current template, with edits: record
+                    // it as the baseline so the next migration can tell the two apart.
+                    let _ = config::migrate::write_baseline(&path);
+                    if !json {
+                        println!(
+                            "{} wrote {} ({} kept as {})",
+                            style.green("migrated:"),
+                            path.display(),
+                            style.dim("backup"),
+                            backup.display()
+                        );
+                    }
+                }
+            }
             ConfigCmd::Check { strict, json } => {
                 let cfg = load_config(&cli)?;
                 let code = check_config(&cfg, &cli, &style, *strict, *json)?;
@@ -3871,6 +4044,51 @@ async fn main() {
         eprintln!("{} {e:#}", Style::for_stderr().red("error:"));
         std::process::exit(1);
     }
+}
+
+/// One JSON object per change, for a script: `{"kind","key","from","to"}`.
+fn migration_json(plan: &config::Plan) -> String {
+    let mut out = String::from("{\n");
+    out.push_str(&format!(
+        "  \"from\":{},\n  \"to\":{},\n",
+        plan.from, plan.to
+    ));
+    out.push_str(&format!(
+        "  \"baseline_missing\":{},\n  \"changes\":[\n",
+        plan.baseline_missing
+    ));
+    for (index, change) in plan.changes.iter().enumerate() {
+        let (kind, key, from, to) = match change {
+            config::Change::Added { key, value } => ("added", key, None, Some(value.clone())),
+            config::Change::Commented { key } => ("commented", key, None, None),
+            config::Change::DefaultMoved { key, from, to } => {
+                ("default_moved", key, Some(from.clone()), Some(to.clone()))
+            }
+            config::Change::Renamed { from, to, value } => {
+                ("renamed", to, Some(from.clone()), Some(value.clone()))
+            }
+            config::Change::Kept { key } => ("kept", key, None, None),
+        };
+        out.push_str(&format!(
+            "    {{\"kind\":\"{kind}\",\"key\":\"{}\",\"from\":{},\"to\":{}}}{}\n",
+            key.replace('"', "\\\""),
+            from.map_or("null".to_string(), |v| format!(
+                "\"{}\"",
+                v.replace('"', "\\\"")
+            )),
+            to.map_or("null".to_string(), |v| format!(
+                "\"{}\"",
+                v.replace('"', "\\\"")
+            )),
+            if index + 1 == plan.changes.len() {
+                ""
+            } else {
+                ","
+            }
+        ));
+    }
+    out.push_str("  ]\n}\n");
+    out
 }
 
 #[cfg(test)]

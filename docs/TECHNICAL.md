@@ -473,6 +473,77 @@ but the model is given `- entry` lines: the separator is storage, and a model re
 between facts is reading noise. `USER.md` and `AGENT.md` go in verbatim — they are prose the
 user wrote for a model to read.
 
+**A starter is written once, and never revisited.** `seed_context_files` creates `AGENT.md`,
+`USER.md` and an empty `MEMORY.md` in a memory directory that lacks them, and skips any that exist.
+The starter text is compiled into the binary, which makes it look like a shipped asset to keep in
+sync with the copy on disk; it is not. A better draft in a later release reaches the *next* install
+— a new prefix, or a profile whose `memory/` has no such file — and never an existing one. There is
+no `--force`, no merge and no marker block inside these three, because unlike `config.toml` they
+cannot be regenerated from anything the tool knows. `config init` and `setup` are the only callers,
+and `install.sh` runs neither under `--upgrade`, so an upgrade cannot reach `memory/` at all (#295).
+
+**The settings file is generated, and the manual is generated from the same place.** `starter_config()`
+serialises `Config::default()`, adds [`settings::ABSENT_BY_DEFAULT`] for the keys whose only default
+is absence, applies `SHIPPED_SPELLING` (the `Option<String>` keys and the two write policies), and
+renders sections in a fixed order. So a field added to a struct reaches the next `config init`
+without a second edit, and `the_starter_config_carries_every_setting_the_build_reads` compares the
+file's keys against `Config::settings()` — the assertion is against the catalogue, not against a
+list written beside it.
+
+Two kinds of line, and the difference is the convention: `key = value` is in use, `key = ""` is not
+in use, and `# key =` is a key whose "off" state no value could express (a temperature, a cap, a
+colour). TOML has no empty number, so absence is the spelling and a comment is how the file still
+shows the key. `settings::set_in_text` turns a commented line into a real one, which is why
+`config set` works on a key the file does not yet set.
+
+`empty_is_none` (a `serde` `deserialize_with` on the eleven `Option<String>` file fields) is what
+makes `api_key = "${X:-}"` mean "no key" rather than "the empty key" when `X` is unset — without it
+the request goes out with a bearer header holding nothing and the failure appears at the far end.
+The same rule is applied to `.env` in one place (`Dotenv::load` drops an empty assignment, and a
+later empty line *removes* an earlier value), which is what lets the shipped `.env` name every
+variable and set none. `KNOWN_WHEN_EMPTY` in `config/check.rs` exists because that rule makes those
+keys disappear from the *loaded* config: without it the shipped file reports seven of its own keys
+as spellings nothing reads.
+
+The manual (`eclipse-cli/src/docs_cli.rs`) renders `config docs`: `html` beside the config, `json`
+and `text` to stdout, plus `config explain <key>`. The words come from `settings::about` and
+`settings::choices` — the same two tables the settings window and `config keys` read — so a key
+cannot be explained one way in a page and another way in the program. `ENV_ABOUT` does the same for
+the variables, and a source scan (`every_environment_variable_the_build_reads_is_classified`) fails
+the build when a new `ECLIPSE_*` literal appears in no list.
+
+**Bringing a file forward is a three-way merge, not a rewrite** (`config/migrate.rs`).
+`CONFIG_VERSION` is stamped as `config_version = 1` at the top of the file — the shape of the file,
+not the release, and metadata rather than a setting (`config set` refuses it). `plan(ours, base,
+theirs)` takes the file, the template it was generated from, and `starter_config()`, and decides:
+
+- a key *theirs* sets that *ours* does not → added at the shipped value;
+- a key with no shipped value → added as a comment, which is how the file says "present, not in use"
+  for a key whose off state has no spelling;
+- a key *ours* still holds at *base*'s value while *theirs* differs → the default moved, take it;
+- anything else → kept, whatever the new build prefers. This is the rule the module exists for, and
+  `a_default_that_moved_is_applied_only_where_the_file_still_held_it` is the test that fails if it
+  regresses;
+- a pair in `RENAMED` → value moves to the new name, the old line is commented out as a record. The
+  table is empty until there is a rename; `a_renamed_key_keeps_its_value` drives it with a fake pair
+  so the mechanism is proven before it is needed;
+- nothing is ever deleted. A key this build does not know is left alone and `config check` names it.
+
+The baseline lives at `<config dir>/state/config.baseline.toml` (`write_baseline`, called by
+`config init` and by every migration), because "the operator chose 120" and "0.9.0 shipped 120" are
+indistinguishable without it. A missing baseline degrades to additions only and `Plan.baseline_missing`
+says so in the output. Every edit goes through `settings::set_in_text`, so a hand-written comment
+above a moved key survives; the file is copied to `config.toml.bak` before the first change; and the
+whole result is read back through `Config::from_toml_str` before it is written, so a migration cannot
+produce a file the build will not load. A file that does not parse is refused rather than migrated,
+because there is no way to know what the operator meant by it.
+
+`eclipse upgrade` runs the migration as a **subprocess of `<prefix>/bin/eclipse`**, not in-process:
+the process doing the upgrading is the build being replaced, and its idea of "the settings this build
+reads" is the one being upgraded away from. A failed migration is a warning and exit 0 — the
+binaries were replaced and a config one shape behind still loads. `doctor` warns when a file is a
+shape behind and names the command, which is the path an `install.sh --upgrade` takes.
+
 **Writes.** `memory` is the only built-in tool that writes outside the workspace, and it exists
 to write exactly one configured file. Every mutation goes through one path: take
 `<file>.lock` with `flock` (5 s wait, then a config error naming the file), read, decide, check
@@ -1754,7 +1825,8 @@ which is what makes `config check`, `config set`, `/settings`, `/set`, `POST /ap
 
 **Two tables of words live beside it.** `about(path)` gives every key one line — what it does — and
 `choices(path)` gives a closed set the values it accepts (`cli.approval`: `ask`/`auto`; a tool's
-policy: `deny`/`ask`/`allow`; `update.check`: `daily`/`weekly`/`off`). They are here rather than in the
+policy: `deny`/`ask`/`allow`; `update.check`: `daily`/`weekly`/`off`; `update.track`:
+`release`/`develop`). They are here rather than in the
 page because all three surfaces have to say the same thing, and a doc comment is not a value at
 runtime. `Setting::about` and `Setting::choices` are filled from them in one loop after the rows are
 built, so a row cannot be explained by one surface and blank in another. A test walks the catalogue
@@ -2532,13 +2604,22 @@ old binaries untouched. `--upgrade` additionally skips creating a config (otherw
 
 **The path** (`upgrade::run`). `load_marker` turns the marker into a record or a refusal that
 names the path, and the binary under `<prefix>/bin` has to exist before either channel does
-anything. A `release` record is handed to `release::run` and never touches git. A `source` record
-needs `workspace` and an `install.sh` in it (`locate_checkout`). Then, in order: not a git
-checkout; **dirty tree** (`git status --porcelain -z --untracked-files=no`; files named; for
-`--check` a stderr warning instead); **held lock**; the upstream (`@{u}`, with a hint when there
-is none); `--dry-run` prints `fetch`, `log --oneline -n 20 HEAD..@{u}`, `pull --ff-only` and the
+anything. A `release` record is handed to `release::run` and never touches git — unless
+`[update] track = "develop"`, which is refused there: a track names a branch, `release.yml` builds
+tags only, and answering a release install with the release channel under a track it cannot have
+would make one word mean two things. A `source` record needs `workspace` and an `install.sh` in it
+(`locate_checkout`). Then, in order: not a git checkout; **dirty tree** (`git status --porcelain
+-z --untracked-files=no`; files named; for `--check` a stderr warning instead); **held lock**;
+**the branch** (`followed_branch`): `git rev-parse --abbrev-ref HEAD` must equal the track's
+branch (`main` for `release`, `develop` for `develop`), and the refusal names both — the ref comes
+from `[update] track`, never from `@{u}`, so a checkout parked on a feature branch (which has an
+upstream of its own) cannot become an update channel nobody chose; `--dry-run` prints `fetch`,
+`log --oneline -n 20 HEAD..origin/<branch>`, `merge --ff-only origin/<branch>` and the
 `install.sh` line and stops (it cannot say what is new without fetching, so it does not); `git
-fetch`; the list; `pull --ff-only` (only if the checkout is behind); `install.sh --upgrade`. The
+fetch`; the ref has to exist (`rev-parse --verify origin/<branch>^{commit}`, refused by name when
+the remote carries no such branch or is not called `origin`); the list; `merge --ff-only
+origin/<branch>` (only if the checkout is behind, and named explicitly so it does not depend on the
+branch's upstream being configured); `install.sh --upgrade`. The
 list is capped at 20 and always prefixed with the true count. "Current" means nothing to pull
 *and* the marker's commit equals HEAD, so a pulled-but-not-rebuilt checkout (a failed build, a
 manual `git pull`) still counts as behind, and the list then runs from the installed commit.
@@ -2616,7 +2697,10 @@ answer named (`v0.3.0`), and news means `Version::parse(latest) > installed`. A 
 is not a version — a commit id from before the install was a release, a captive portal — is not
 news, not an error. The request is `http::get` with a 2 s limit: `Reach::Public` (full SSRF
 vetting) for the built-in GitHub URL; `Reach::Anywhere` for a user-set `[update] remote`, which
-the user named and may be a LAN host. That is also the one place the tool does network I/O that
+the user named and may be a LAN host. Which built-in URL is `latest_question`'s one decision:
+`commits/main` for `[update] track = "release"`, `commits/develop` for `"develop"`, and a set
+`remote` wins over both — that function is the only place the track becomes a URL. That is also
+the one place the tool does network I/O that
 is not a provider call or a tool: `Fetch` calls the same function. The answer is parsed as a
 bare 40/64-hex body or JSON with `sha` (`Accept: application/vnd.github.sha` returns the
 former); anything else is a failed check and is not cached. Failures are never printed. A private
@@ -3311,8 +3395,8 @@ script CI runs. Numbers move; the shape does not. What the tests actually exerci
 
 | Area | Where | Covered |
 |------|-------|---------|
-| Config | `eclipse-core/src/config.rs` (34) | defaults (including `lock_wait_secs = 30`), TOML parse, unknown-policy rejection, env overrides and `api_key_env` precedence, XDG/`HOME` path derivation, explicit-vs-default missing file, starter config parses and matches defaults, refuses to overwrite, `auto_prune` default, `~` expansion, redaction of `api_key` and `web.auth_token` (the starter token itself is checked by the CLI integration tests); profile overlay merge, profile name validation, the environment/argument precedence, the default profile keeping the plain state dir, and plugin directory order; plus the in-place editor `setup` uses: filling a blank line, un-commenting a template key, not reaching into another section with the same key name, appending a missing section, and `0600` on the files it writes; `[tools] script` defaulting to `ask` and settable, and `scripts_dir` following the profile (the shared directory otherwise, always absolute) |
-| Update | `eclipse-core/src/update.rs` (21), `eclipse-cli/src/upgrade.rs` (17), `eclipse-cli/tests/upgrade.rs` (16) | marker missing/broken/tarball, cache once across two runs and silent when the server is down (loopback server), `off` and no-marker making no request, answer parsing, the ancestor rule; the badge outliving the notice (still there on the third run while `notified` has been spent), clearing from the rewritten marker alone, the short commit a source install names, `off` hiding a cached answer, a week-old answer not being claimed, and `refresh` writing the cache once per period with the request counted; missing marker, release marker and a prefix with no binary refused, a dirty tree refused naming the files with nothing fetched or changed, `--check` exit 0/1/2 against a local bare repo, `--dry-run` running no mutating command, a full upgrade then "already up to date", debug passthrough, a failed build then a rebuild, a non-fast-forward refused, a held session refused (`held_locks` in `session.rs`); the real `install.sh --no-build` writing and removing the marker; config and sessions byte-identical after an upgrade. All against local repos and loopback servers |
+| Config | `eclipse-core/src/config.rs` (35) | defaults (including `lock_wait_secs = 30`), TOML parse, unknown-policy rejection, env overrides and `api_key_env` precedence, XDG/`HOME` path derivation, explicit-vs-default missing file, starter config parses and matches defaults, refuses to overwrite, `auto_prune` default, `~` expansion, redaction of `api_key` and `web.auth_token` (the starter token itself is checked by the CLI integration tests); profile overlay merge, profile name validation, the environment/argument precedence, the default profile keeping the plain state dir, and plugin directory order; plus the in-place editor `setup` uses: filling a blank line, un-commenting a template key, not reaching into another section with the same key name, appending a missing section, and `0600` on the files it writes; `[tools] script` defaulting to `ask` and settable, and `scripts_dir` following the profile (the shared directory otherwise, always absolute); and the context starters: all three seeded where absent, re-seeding a directory that has them creating nothing and rewriting none of the three byte for byte, a profile that has never been used seeded exactly as a base install is, and an existing profile's files never rewritten (#295); and the shipped file itself: every catalogue key present, no prose beyond the three header lines, the hooks block the build defaults to, nothing `config check` calls unread, `config_version` stamped, the `.env` template naming every variable and setting none, an empty `.env` assignment reading as absent, a later empty line unsets an earlier one, an empty `Option<String>` loading as `None` through both `""` and `${VAR:-}`, and a source scan that fails when a new `ECLIPSE_*` literal is in none of the three classification lists; and the migration (`config/migrate.rs`): a shipped file is already current, a missing key is added, a default that moved is applied only where the file still held it while a chosen value survives, an unset key is added as a comment and not a value, a rename carries the value and comments out the old line, an unknown key is left where it is, a missing baseline degrades to additions, the stamp goes above the first table, and a file that does not parse is refused |
+| Update | `eclipse-core/src/update.rs` (22), `eclipse-cli/src/upgrade.rs` (23), `eclipse-cli/tests/upgrade.rs` (21) | marker missing/broken/tarball, cache once across two runs and silent when the server is down (loopback server), `off` and no-marker making no request, answer parsing, the ancestor rule; the badge outliving the notice (still there on the third run while `notified` has been spent), clearing from the rewritten marker alone, the short commit a source install names, `off` hiding a cached answer, a week-old answer not being claimed, and `refresh` writing the cache once per period with the request counted; missing marker, release marker and a prefix with no binary refused, a dirty tree refused naming the files with nothing fetched or changed, `--check` exit 0/1/2 against a local bare repo, `--dry-run` running no mutating command, a full upgrade then "already up to date", debug passthrough, a failed build then a rebuild, a non-fast-forward refused, a checkout on a branch the track does not name refused (with an upstream of its own, so `@{u}` would have followed it), a release install asked for the develop track refused, a remote with no `origin/develop` refused by name, the develop track reporting and fast-forwarding to develop and never to main (`--check` and a full upgrade, unit and through the binary), the track's URL chosen over main's unless `[update] remote` is set, a held session refused (`held_locks` in `session.rs`); the real `install.sh --no-build` writing and removing the marker, and a real `install.sh --upgrade` leaving the three context files byte for byte beside a config it does not touch (#295); config and sessions byte-identical after an upgrade. All against local repos and loopback servers |
 | Update badge on screen | `eclipse-cli/src/tui/view.rs`, `eclipse-web/src/app.rs`, `crates/eclipse-gateway/src/schedule.rs` (1) | the row at 80 columns right-aligned on the first line of the live region with the readout still on the last one, and no row at all when the install is current (`TestBackend` frame); `GET /api/update` reporting the cache the CLI reads, refusing a `POST`, and hiding the badge under `check = "off"`; the gateway's journal line naming both numbers and saying nothing when nothing was asked |
 | Naming | `naming.rs` (5) | the first line becoming the name (collapsed, markdown noise stripped, punctuation-only refused), the cap cutting at a word and never inside a character, and `clean_reply` taking a JSON object while throwing away prose, the wrong key, eleven words, a full stop and the opening message handed back |
 | Cron | `cron.rs` (29) | a view carrying the next fire and what last ran, a schedule shown in the form an editor submits back (and `hourly` = `every 1h`), a draft refusing an empty prompt, a bad schedule (in the parser's words), a bad name and a `workdir` that is not a directory, a draft that says nothing about `enabled` still being enabled, a run reading back with its answer, its capped text and the count of what was cut, and a job switched off keeping its prompt and schedule while leaving `due` empty |

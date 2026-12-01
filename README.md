@@ -288,8 +288,11 @@ rule and a habit. The one exception is the repository owner, who can still push 
 emergency — an unmergeable `main` during a broken CI run is its own outage. Never do that for a
 feature; do it only to restore the gate.
 
-A feature branch is deleted when it merges. `eclipse upgrade` follows whatever the checkout's
-upstream is, so a lab checkout can sit on `develop` without any special handling.
+A feature branch is deleted when it merges. `eclipse upgrade` follows a **track**, not whatever the
+checkout's upstream happens to be: `[update] track = "release"` (the default) follows `main`,
+`"develop"` follows `develop`, and a checkout sitting on any other branch is refused rather than
+pulled — so a lab checkout on `develop` needs no special handling, and a checkout on a forgotten
+feature branch cannot become an update channel by accident.
 
 ### Releasing
 
@@ -305,8 +308,10 @@ with nothing to remember by heart:
    previous one in `main..develop`.
 3. Tag the merge commit on `main`: `git tag vX.Y.Z && git push origin vX.Y.Z`. `release.yml`
    builds the binaries and refuses a tag whose commit is not on `main`.
-4. Fast-forward `develop` to `main` (`git merge --ff-only main`), so `main..develop` starts clean
-   at the release and holds exactly what is unreleased.
+4. Nothing is merged back. `develop`'s tip is an ancestor of the merge commit, so `main..develop`
+   is empty the moment the release lands, and the next pull request into `develop` starts the next
+   release's list. (A `git push` to `develop` would be refused anyway — both long-lived branches
+   only move through pull requests, which is the point.)
 
 ### Hotfixing
 
@@ -316,8 +321,9 @@ holding work that is not ready.
 1. `hotfix/X.Y.Z` from `main`: the fix and the patch bump in one pull request into `main`.
    `branch-policy` allows the name for exactly this.
 2. Squash-merge, tag, let the workflow build.
-3. **Merge `main` back into `develop` immediately.** Nothing automates this, and skipping it means
-   the next release, built from `develop`, silently reverts the fix.
+3. **Merge `main` back into `develop` immediately**, as a pull request — `develop` only moves that
+   way. Nothing automates this, and skipping it means the next release, built from `develop`,
+   silently reverts the fix.
 
 ## Testing
 
