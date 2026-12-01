@@ -19,10 +19,16 @@ the dark. Two variants, because a glow mark cannot work on both backgrounds.
 - **Web/UI on a light theme:** `eclipse-mark-light.svg`.
 - **Favicon:** `eclipse.ico`, or the 32/64 px PNGs if you prefer explicit sizes.
 - **README, social card, anything that should look photographic:** `eclipse-render.png`.
-- **The terminal interface:** none of these. `crates/eclipse-cli/src/tui/logo.rs` recomputes the
-  mark into truecolor half-blocks from the same geometry, because a TUI has no image protocol.
-  If you change a radius or a colour here, change it there too; it carries the same `optics()`
-  compromise, and more of it, since a terminal cell is a coarse pixel.
+- **The terminal interface:** none of these. There is no `tui/logo.rs` — the wordmark is block
+  letters drawn by `wordmark()` in `crates/eclipse-cli/src/tui/view.rs`, and the mark beside the
+  header line is the single character `◐` in `palette::ACCENT` (`header_line()` in the same file).
+  A terminal cell is a coarse pixel, so the ring is one glyph rather than a rendering.
+- **The dashboard:** `eclipse-mark.svg`'s *geometry*, served as `GET /logo.svg` — but not its
+  colours. `mark_svg()` in `crates/eclipse-web/src/app.rs` substitutes this file's four literals with
+  `eclipse_core::palette`'s `ACCENT`, `WORDMARK_TOP` and `BG`, so the brand is written down in one
+  place and the file keeps the radii, the filters and the layering. `eclipse.ico` is embedded and
+  served as `GET /favicon.ico`. Change a radius here and the dashboard follows on the next build;
+  change a colour here and it does not, on purpose.
 
 ## Regenerating
 

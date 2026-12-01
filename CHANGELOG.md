@@ -36,6 +36,18 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   Read-only: the verbs that change it stay outside the session, and nothing here writes a file or
   opens a store. `/platforms` prints the same report plus the truth about messaging platforms —
   there are none yet, and it shows the columns one will have rather than pretending. (#229)
+- **The dashboard wears the mark** — the mark and `eclipse` in the CLI's amber with the version
+  faint, the three things the terminal's header line carries, and the same mark as the tab's icon on
+  the sign-in page too. The mark is served as `/logo.svg` from `assets/logo`'s geometry with its four
+  colours replaced by `eclipse_core::palette`'s, so the brand is written down once; both icon routes
+  sit outside the login layer (an icon is requested before anyone signs in) and the page's CSP gains
+  `img-src 'self'` for exactly them. (#247)
+- **The model picker is in the stats row**, flush right, where the rest of "what is this doing"
+  lives — not a footnote under the wordmark styled as a link. Its menu opens upward over the
+  transcript, walks with `↑`/`↓`, closes one level at a time on `Escape` with focus handed back, and
+  carries a **Reasoning** submenu: the show/hide toggle is the page's own display and works now,
+  while the effort levels are listed and visibly disabled with the reason (the effort is fixed when
+  `eclipse-web` starts; `/reasoning` in the terminal is what changes it per request). (#238)
 - **The dashboard's column is the pane** — the transcript and the composer were a letter-sized
   ribbon centred between two gutters (`max-width:800px`/`840px`) while the sidebar ran to its own
   edge; both caps are gone, one 20px gutter is the only margin, and there is no breakpoint to jump

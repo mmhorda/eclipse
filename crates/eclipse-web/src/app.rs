@@ -24,6 +24,33 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, Semaphore};
 
 const INDEX_HTML: &str = include_str!("index.html");
+
+/// The logo's geometry, as committed. Its colours are *not* the ones served: `mark_svg` replaces
+/// them with the palette, so the brand is written down in one place (`eclipse_core::palette`) and
+/// the file keeps the radii, the filters and the layering that make it an eclipse.
+const MARK_SVG: &str = include_str!("../../../assets/logo/eclipse-mark.svg");
+
+/// The multi-size icon, byte for byte — the geometry of the same mark, already rasterised.
+const FAVICON_ICO: &[u8] = include_bytes!("../../../assets/logo/eclipse.ico");
+
+/// `GET /logo.svg`: the mark in this build's colours.
+///
+/// The source SVG names its own four colours (`#FF8A2B` halo, `#FFB45E` bloom, `#FFF7E8` ring,
+/// `#05060D` disc). Serving it verbatim would make the dashboard a second definition of the brand —
+/// the terminal draws the same mark from `palette::ACCENT`, and the two would drift the first time
+/// either moved. So the geometry is the file's and the colours are the table's: each literal is
+/// substituted below, and a test asserts the served bytes carry the palette's numbers.
+fn mark_svg() -> String {
+    use eclipse_core::palette as p;
+    let hex = |c: (u8, u8, u8)| format!("#{:02X}{:02X}{:02X}", c.0, c.1, c.2);
+    MARK_SVG
+        // The halo and the bloom are the accent, at two opacities.
+        .replace("#FF8A2B", &hex(p::ACCENT))
+        .replace("#FFB45E", &hex(p::ACCENT))
+        // The ring is the wordmark's hot end; the disc is the page's own background.
+        .replace("#FFF7E8", &hex(p::WORDMARK_TOP))
+        .replace("#05060D", &hex(p::BG))
+}
 const LOGIN_HTML: &str = include_str!("login.html");
 
 const SESSION_COOKIE: &str = "eclipse_session";
@@ -448,6 +475,10 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/api/chat", post(chat))
         .route("/api/approvals/:id", post(decide_approval))
         .route("/api/runs/:id/cancel", post(cancel_run))
+        // The mark and the tab's icon. No login: a favicon request carries no cookie the browser
+        // will use, and a sign-in page with a blank icon is exactly what #247 set out to fix.
+        .route("/logo.svg", get(logo))
+        .route("/favicon.ico", get(favicon))
         // Cron: the same jobs `eclipse cron` reads and the timer runs. Every write goes through
         // the store functions the CLI calls, and the layer's CSRF/origin guard covers these
         // routes with no per-handler ceremony.
@@ -510,11 +541,18 @@ fn login_html(error: &str, hint: &str) -> Html<String> {
     )
 }
 
-/// Everything except `/healthz` and the login/logout routes needs a valid login cookie.
+/// Everything except `/healthz`, the login/logout routes and the two icons needs a valid login
+/// cookie. The icons are here because a browser asks for them *before* anyone signs in — a sign-in
+/// page with a blank tab icon is the thing #247 set out to fix — and because a mark is not a secret;
+/// the response carries no state and no config.
 /// Without one, `/` answers 401 with the login form and everything else 401 with JSON.
 async fn require_login(State(st): State<Shared>, req: Request, next: Next) -> Response {
     let path = req.uri().path();
-    if matches!(path, "/healthz" | "/login" | "/logout") || is_logged_in(&st, req.headers()) {
+    if matches!(
+        path,
+        "/healthz" | "/login" | "/logout" | "/logo.svg" | "/favicon.ico"
+    ) || is_logged_in(&st, req.headers())
+    {
         return next.run(req).await;
     }
     if path == "/" {
@@ -848,8 +886,11 @@ pub async fn guard_local_origin(State(st): State<Shared>, req: Request, next: Ne
     h.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
+            // `img-src 'self'` is the header's mark and the tab's icon and nothing else: no
+            // data:, no remote host, so a transcript that renders a URL still cannot phone home.
             "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
-             connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+             img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; \
+             frame-ancestors 'none'",
         ),
     );
     h.insert(
@@ -947,8 +988,31 @@ async fn index(State(st): State<Shared>, headers: HeaderMap) -> Html<String> {
             .replace("{{PALETTE}}", &palette_css())
             .replace("{{CSRF}}", &escape_html(&csrf))
             .replace("{{MODEL}}", &escape_html(model))
+            .replace("{{VERSION}}", env!("CARGO_PKG_VERSION"))
             .replace("{{STATUS}}", &escape_html(status))
             .replace("{{SESSIONS}}", &sessions),
+    )
+}
+
+/// `GET /logo.svg` — the mark, in the palette's colours.
+async fn logo() -> impl IntoResponse {
+    (
+        [
+            ("content-type", "image/svg+xml; charset=utf-8"),
+            ("cache-control", "public, max-age=3600"),
+        ],
+        mark_svg(),
+    )
+}
+
+/// `GET /favicon.ico` — the committed multi-size icon.
+async fn favicon() -> impl IntoResponse {
+    (
+        [
+            ("content-type", "image/x-icon"),
+            ("cache-control", "public, max-age=3600"),
+        ],
+        FAVICON_ICO,
     )
 }
 
@@ -3530,6 +3594,193 @@ mod tests {
         );
     }
 
+    /// `#247`: the mark is served, its colours are the palette's, and the tab has an icon.
+    ///
+    /// The file on disk names four colours of its own. Serving it verbatim would make the dashboard
+    /// a second definition of the brand, which is exactly the drift the palette exists to stop — so
+    /// the test reads the served bytes, not the committed file.
+    #[tokio::test]
+    async fn the_mark_is_served_in_the_palettes_colours() {
+        use eclipse_core::palette as p;
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(state(dir.path(), true));
+
+        let r = app
+            .clone()
+            .oneshot(get_req("/logo.svg", "localhost:8787"))
+            .await
+            .unwrap();
+        // No login: a browser asks for this before anyone has signed in, and a mark is not a secret.
+        assert_eq!(r.status(), StatusCode::OK);
+        assert!(
+            r.headers()["content-type"]
+                .to_str()
+                .unwrap_or_default()
+                .starts_with("image/svg+xml"),
+            "{:?}",
+            r.headers()["content-type"]
+        );
+        let svg = text(r).await;
+        let hex = |c: (u8, u8, u8)| format!("#{:02X}{:02X}{:02X}", c.0, c.1, c.2);
+        for (label, colour) in [
+            ("the accent", p::ACCENT),
+            ("the wordmark's hot end", p::WORDMARK_TOP),
+            ("the page background", p::BG),
+        ] {
+            assert!(
+                svg.contains(&hex(colour)),
+                "{label} is {} in the served mark",
+                hex(colour)
+            );
+        }
+        // None of the file's own four survive: the geometry is the file's, the colour is the table's.
+        for literal in ["#FF8A2B", "#FFB45E", "#FFF7E8", "#05060D"] {
+            assert!(
+                !svg.contains(literal),
+                "{literal} is the file's, not the brand's"
+            );
+        }
+        // And the geometry did survive — it is an eclipse, not a substitute circle.
+        assert!(
+            svg.contains("feGaussianBlur"),
+            "the corona's blur is the file's"
+        );
+
+        let ico = app
+            .clone()
+            .oneshot(get_req("/favicon.ico", "localhost:8787"))
+            .await
+            .unwrap();
+        assert_eq!(ico.status(), StatusCode::OK);
+        assert_eq!(ico.headers()["content-type"], "image/x-icon");
+        let bytes = axum::body::to_bytes(ico.into_body(), 1 << 20)
+            .await
+            .unwrap();
+        assert_eq!(
+            bytes.len(),
+            FAVICON_ICO.len(),
+            "the committed icon, byte for byte"
+        );
+        assert!(bytes.starts_with(&[0, 0, 1, 0]), "an ICO header");
+
+        // Both pages name it, so neither tab is a blank page.
+        let page = text(
+            app.clone()
+                .oneshot(get_req("/", "localhost:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(page.matches("rel=\"icon\"").count(), 1, "one icon link");
+        assert!(page.contains("href=\"/favicon.ico\""), "{page:.0}");
+        // `get_req` carries the login cookie, and a signed-in request to `/login` is a redirect —
+        // the page in question is the one an *anonymous* browser gets.
+        let login = text(
+            app.oneshot(anon("GET", "/login").body(Body::empty()).unwrap())
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            login.contains("rel=\"icon\""),
+            "the sign-in page too: {:?}",
+            &login[..login.len().min(400)]
+        );
+    }
+
+    /// `#247`: the header says the same three things the terminal's header line does, and the mark is
+    /// decorative — the accessible name is the word, not a picture.
+    #[tokio::test]
+    async fn the_header_carries_the_mark_and_a_readable_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let html = text(
+            router(state(dir.path(), true))
+                .oneshot(get_req("/", "localhost:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let h1 = html
+            .split("<h1>")
+            .nth(1)
+            .and_then(|rest| rest.split("</h1>").next())
+            .expect("the header");
+        assert!(h1.contains("id=\"mark\""), "{h1}");
+        assert!(h1.contains("src=\"/logo.svg\""), "{h1}");
+        assert!(
+            h1.contains("aria-hidden=\"true\""),
+            "the picture is not the name: {h1}"
+        );
+        assert!(h1.contains("alt=\"\""), "{h1}");
+        assert!(h1.contains(">eclipse"), "the word is still there: {h1}");
+        assert!(
+            h1.contains(env!("CARGO_PKG_VERSION")),
+            "the version is the binary's: {h1}"
+        );
+    }
+
+    /// `#238`: the model is a control in the stats row, not a footnote under the wordmark.
+    #[tokio::test]
+    async fn the_model_picker_lives_in_the_stats_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let html = text(
+            router(state(dir.path(), true))
+                .oneshot(get_req("/", "localhost:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let aside = html
+            .split("<aside>")
+            .nth(1)
+            .and_then(|rest| rest.split("</aside>").next())
+            .expect("the sidebar");
+        assert!(
+            !aside.contains("id=\"model\""),
+            "the sidebar no longer carries a model control: {aside:.0}"
+        );
+        let row = html
+            .split("id=\"statsrow\"")
+            .nth(1)
+            .and_then(|rest| rest.split("<form id=\"form\"").next())
+            .expect("the stats row");
+        assert!(
+            row.contains("id=\"model\""),
+            "the button is in the row: {row}"
+        );
+        assert!(
+            row.contains("id=\"models\""),
+            "and its panel is anchored to it"
+        );
+        assert!(row.contains("role=\"menu\""), "a menu, not a panel");
+
+        // The submenu exists, its effort rows are disabled rather than pretending, and the note
+        // says why — the half that cannot work yet must not look like it does.
+        assert!(html.contains("showReasoning"), "the reasoning submenu");
+        assert!(html.contains("EFFORTS"), "the levels are listed");
+        assert!(
+            html.contains("the effort is fixed when eclipse-web starts"),
+            "the reason"
+        );
+        assert!(
+            html.contains("modelRow('effort', 'head', null, modelSub)"),
+            "a head row that cannot be picked"
+        );
+        // Keyboard: one level at a time, and focus goes back where it came from.
+        assert!(html.contains("focusRow"), "arrows walk the rows");
+        assert!(
+            html.contains("if (!modelSub.hidden) showModelList();"),
+            "esc is one level"
+        );
+        assert!(html.contains("modelLabel.focus()"), "and focus returns");
+
+        // The page cannot know the level the process loaded, so it must not mark one.
+        assert!(
+            !html.contains("· current' : level"),
+            "no guessed current effort"
+        );
+    }
+
     /// `#237`: the transcript and the composer are the pane, and only the person's turn is a block.
     ///
     /// The cap was the bug — `max-width:800px; margin:0 auto` on `.msg` and `840px` on `#form` made
@@ -3796,6 +4047,12 @@ mod tests {
             .to_str()
             .unwrap();
         assert!(csp.contains("frame-ancestors 'none'") && csp.contains("default-src 'none'"));
+        // The mark is the page's only image, and it arrives from this origin. Drop this and the
+        // header silently falls back to a broken-image box — which is how it was found.
+        assert!(
+            csp.contains("img-src 'self'"),
+            "the header's mark and the tab's icon are loadable: {csp}"
+        );
         assert_eq!(r.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     }
 
@@ -4549,9 +4806,10 @@ mod tests {
                 .unwrap(),
         )
         .await;
+        // `#238`: the choice is on the stats row's button now, as the bare name.
         assert!(
-            page.contains("model: picked"),
-            "the header follows the choice"
+            page.contains(">picked</button>") || page.contains(">picked\n"),
+            "the model button follows the choice: {page:.0}"
         );
 
         // Going back is a null, and the runtime choice is gone rather than replaced by a copy of
