@@ -60,6 +60,10 @@ pub async fn serve(st: &AppState, command: &Command, arg: &str, session: Option<
             Some(id) => id.to_string(),
             None => "(none yet — the next message opens one)".to_string(),
         }),
+        // No provider is not "no model": the read-out says why, in the refusal colour, the way
+        // `/reasoning` does — a dashboard started without a config is exactly when someone is
+        // looking for what is missing.
+        "/model" if st.agent.is_none() => Answer::refused(crate::app::unconfigured(st)),
         "/model" => match arg.is_empty() {
             true => Answer::said(model_readout(st)),
             false => match apply_model(st, Some(arg.to_string())).await {

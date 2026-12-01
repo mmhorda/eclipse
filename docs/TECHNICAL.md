@@ -1643,6 +1643,21 @@ outcomes, each of them the table's own:
 dashboard has no strip that shows it — a verb that stops the approval cards and says nothing is
 worse than one that says where it lives (#285).
 
+**The menu is the table, served (`#282`).** `GET /api/commands` answers `COMMANDS` filtered to
+`Front::Web`, in table order. The page fetches it once, keeps it, and filters by prefix as the word
+is typed — so a verb added to the table appears in the menu, a verb that stops being served here
+disappears, and the page spells no command name of its own (a test asserts the absence). `label` is
+the table's spelling, so `/set <key> <value>` shows its shape; completing a row puts `name` in the
+line plus a space when the command takes an argument, because the placeholders are help rather than
+syntax to type. `↑`/`↓` walk, `Tab` or `Enter` completes, `Escape` closes and leaves the line alone —
+a `/` line is also a legitimate prompt — and a word nothing matches says so on screen instead of
+vanishing, because the server is still going to answer it.
+
+**A command needs no model.** The parse runs before the agent is looked for, so `/help`, `/settings`
+and `/set` answer in a dashboard started without a provider — which is exactly when someone wants to
+read the keys back — and the verbs that do need one refuse in their own words instead of the handler
+answering 503 before the line is read.
+
 **One implementation per verb.** `POST /api/model`, `/api/reasoning` and `/api/settings` were each
 a handler that did the work; each is now `apply_model` / `apply_reasoning` / `apply_setting`, with
 the route as a thin wrapper over it and the composer's verb calling the same function. That is what
@@ -2810,6 +2825,7 @@ config does not stop startup: the agent is absent, `/healthz` reports
 | `GET /api/search?q=…&limit=…` | login | `[{session_id, seq, at_ms, role, snippet, title, updated_ms}]` — `SessionStore::search` per *message*, titles joined from one `list()`; empty or absent `q` is `[]`; `limit` defaults 20 and clamps at 100 |
 | `GET /api/sessions/:id` | login | the stored messages, each with a `calls` array beside it (one statement per tool call, by index; absent when the message made none) — the messages themselves are unchanged; 400 invalid id, 404 missing |
 | `GET /api/models` | login | `{model, configured, models: [name]}` — the list comes from the provider's `GET <base_url>/models` (a name the server does not serve cannot be asked for); `model` is what the next turn would use, `configured` what the file names; an unreachable endpoint is **502** with the reason, an endpoint listing nothing is a 200 with `[]` |
+| `GET /api/commands` | login | The composer's `/` menu: `COMMANDS` filtered to `Front::Web`, in table order, one row per command with `name`, `aliases`, `label` (the table's own spelling, `/set <key> <value>`), `args` (the shape, or null), `takes_arg` and `help`. Served rather than written into the page, so the menu cannot offer a row the server's parse would refuse (#282) |
 | `POST /api/model` | login | `{"model": "name"}` applies `Agent::set_model` for the next run, `{"model": null}` goes back to the configured one; 400 on a missing/blank field or a name that cannot build a provider; nothing is written to the config. A null is distinguished from an absent field by `Option<Option<String>>` with its own deserializer, so a malformed body cannot read as a reset |
 | `GET /api/reasoning` | login | `{effort, effort_detail, effort_session, effort_default, in_force, resolved, configured, levels, described, note}` — the same read-out `/reasoning` prints, plus `Policy::vocabulary()` for the route in force (`openai`: four rungs, no `none`; `llamacpp`: three and `none`; a profile that declares nothing: `[]` with the reason in `note`) and `Policy::describe` for each word, so a row can show what a click would actually send. `configured` is what the file names, `null` when it sets nothing |
 | `POST /api/reasoning` | login | `{"level": "high"}` applies `Dial::set_session` — the same dial `/reasoning high` turns in the terminal, so it is the next turn that changes, not the next process; `{"level": null}` is `clear_session` ("back to the file"). A level is refused with **400** and the policy's own sentence when `resolve` returns `Omit` (that is what keeps a clamp from being reported as a success), and an undeclared route takes only the ladder; nothing is written to the config — the durable write is `POST /api/settings`. Answers with the same shape as the `GET` |
