@@ -2243,6 +2243,73 @@ fn every_context_file_reaches_the_model_labelled_and_in_order() {
     );
 }
 
+/// `#268`: a save from the dashboard's editor is a save of the file the prompt reads, so the next
+/// run's system message contains it — proved on the request body, not on the screen.
+///
+/// The save goes through `context_files::write_file`, which is the function `POST /api/context`
+/// calls; the route's own tests prove that wiring. What this test adds is the other half: that what
+/// lands on disk is what the model is told on the next turn, with no restart and no cache in the
+/// way.
+#[test]
+fn a_save_from_the_dashboard_reaches_the_next_system_prompt() {
+    let (home, _repo, leaf) = context_fixture();
+    let cfg_path = home.path().join(".eclipse/config.toml");
+
+    // Point the fixture's provider at a server that hands the request body back.
+    let (base, server) = serve_capturing("ok");
+    let text = std::fs::read_to_string(&cfg_path)
+        .unwrap()
+        .replace("http://127.0.0.1:9/v1", &base);
+    std::fs::write(&cfg_path, text).unwrap();
+
+    // The dashboard's view of the same configuration: the file it was started with, read with the
+    // same `HOME` a run gets.
+    let env = |key: &str| match key {
+        "HOME" => Some(home.path().display().to_string()),
+        _ => None,
+    };
+    let cfg = eclipse_core::config::Config::load_with_profile(Some(&cfg_path), None, &env)
+        .expect("the fixture's config loads");
+
+    let user = eclipse_core::context_files::write_file(
+        &cfg,
+        &env,
+        eclipse_core::context_files::Which::User,
+        "USER FACT: edited in the browser\n",
+    )
+    .expect("a legal save");
+    // The row it answered with is the file it wrote, and nothing outside the fixture moved.
+    assert!(
+        user.path.starts_with(home.path()),
+        "{}",
+        user.path.display()
+    );
+    assert_eq!(
+        std::fs::read_to_string(&user.path).unwrap(),
+        "USER FACT: edited in the browser\n"
+    );
+
+    let out = run(home.path(), &["run", "hi"]);
+    let sent = server.join().unwrap();
+    assert!(out.status.success(), "{out:?}");
+    let body: serde_json::Value = serde_json::from_str(&sent).unwrap();
+    let system = body["messages"][0]["content"].as_str().unwrap();
+    assert!(
+        system.contains("USER FACT: edited in the browser"),
+        "the saved line is in the prompt:\n{system}"
+    );
+    assert!(
+        !system.contains("USER FACT: Max runs two servers"),
+        "the line it replaced is gone:\n{system}"
+    );
+    // And the workspace's own rules are still there: a save to one file is not a reset of the others.
+    assert!(
+        system.contains("LEAF RULE: this crate is no_std"),
+        "{system}"
+    );
+    let _ = leaf;
+}
+
 #[test]
 fn context_show_prints_what_would_be_injected() {
     let (home, repo, _leaf) = context_fixture();

@@ -496,6 +496,10 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/api/sessions/:id/delete", post(delete_session))
         .route("/api/search", get(search_sessions))
         .route("/api/settings", get(list_settings).post(write_setting))
+        // The three context files, resolved by the loader (`context_files::editable`) and written
+        // through the same lock and rename the `memory` tool uses. The request names one of three
+        // ids, never a path (#268).
+        .route("/api/context", get(list_context).post(write_context))
         .route("/api/models", get(list_models))
         .route("/api/commands", get(list_commands))
         .route("/api/model", post(choose_model))
@@ -1517,6 +1521,133 @@ pub(crate) async fn apply_setting(
             )),
         },
         Err((code, why)) => Err((code, why)),
+    }
+}
+
+/// One context file as the editor needs it (#268): where it is, what is in it, and what the prompt
+/// will do with it.
+fn context_json(
+    e: &eclipse_core::context_files::Editable,
+    home: Option<&std::path::Path>,
+) -> serde_json::Value {
+    json!({
+        "name": e.which.id(),
+        "file": e.file,
+        "path": short_path(&e.path, home),
+        "exists": e.exists,
+        "chars": e.chars,
+        "kept": e.kept,
+        "truncated": e.truncated(),
+        "max_chars": e.max_chars,
+        "own_budget": e.own_budget,
+        "total": e.total,
+        "total_budget": e.total_budget,
+        "position": e.position,
+        "others": e.others,
+        "kind": match e.which {
+            eclipse_core::context_files::Which::Memory => "memory",
+            _ => "prose",
+        },
+        "text": e.text,
+    })
+}
+
+/// `~`-shortened, the way `Status::workspace_short` spells the workspace, so the path a person reads
+/// on the page is the path they would type in a terminal.
+fn short_path(path: &std::path::Path, home: Option<&std::path::Path>) -> String {
+    let shown = path.to_string_lossy().into_owned();
+    match home {
+        Some(home) => {
+            let home = home.to_string_lossy();
+            match shown.strip_prefix(home.as_ref()) {
+                Some(rest) => format!("~{rest}"),
+                None => shown,
+            }
+        }
+        None => shown,
+    }
+}
+
+/// `GET /api/context` — the three files, with their paths, their sizes and their budgets.
+async fn list_context(State(st): State<Shared>) -> Response {
+    let cfg = match st.reload_config() {
+        Ok(cfg) => cfg,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
+    let home = cfg.home(&eclipse_core::config::process_env);
+    let files = blocking(move || {
+        eclipse_core::context_files::editable(&cfg, &eclipse_core::config::process_env)
+    })
+    .await;
+    match files {
+        Some(files) => Json(json!({
+            "profile": st.profile.clone(),
+            "files": files.iter().map(|e| context_json(e, home.as_deref())).collect::<Vec<_>>(),
+        }))
+        .into_response(),
+        None => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the context files took too long to read",
+        )
+        .into_response(),
+    }
+}
+
+#[derive(Deserialize)]
+struct ContextWrite {
+    /// One of `agent`, `user`, `memory` — an id from a closed set, never a path.
+    name: String,
+    text: String,
+}
+
+/// `POST /api/context` `{"name": "user", "text": "…"}` — write one file and answer with the row the
+/// file now stands as.
+///
+/// The name is looked up in the loader's own list, so an unknown name, a path, or a traversing
+/// string is a 400 before anything touches the disk. `MEMORY.md` goes through `Memory`, which takes
+/// its lock and refuses a body past its budget rather than clipping it silently; the two prose files
+/// are written temp-then-rename. Nothing here can name a file the prompt would not read.
+async fn write_context(State(st): State<Shared>, Json(body): Json<ContextWrite>) -> Response {
+    let Some(which) = eclipse_core::context_files::Which::from_id(&body.name) else {
+        return error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "name one of the three context files: \"agent\", \"user\" or \"memory\" — not {:?}",
+                body.name
+            ),
+        )
+        .into_response();
+    };
+    let cfg = match st.reload_config() {
+        Ok(cfg) => cfg,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
+    let home = cfg.home(&eclipse_core::config::process_env);
+    let text = body.text;
+    let written = blocking(move || {
+        eclipse_core::context_files::write_file(
+            &cfg,
+            &eclipse_core::config::process_env,
+            which,
+            &text,
+        )
+    })
+    .await;
+    match written {
+        Some(Ok(row)) => Json(json!({
+            "file": context_json(&row, home.as_deref()),
+            // Said once, in the wording the settings window uses: a turn in flight keeps the prompt
+            // it was built with.
+            "applies": "the next run uses it",
+        }))
+        .into_response(),
+        Some(Err(e)) => error(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        // A panic in the writer must not be reported as a success.
+        None => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the write did not finish",
+        )
+        .into_response(),
     }
 }
 
@@ -3457,6 +3588,179 @@ mod tests {
         );
     }
 
+    /// `#268`: the editor's list, resolved by the loader. The paths come from the config and the
+    /// discovery walk, so a request never names one — and a file that does not exist yet is
+    /// reported with where it would be created rather than being invented.
+    /// A dashboard whose three context files are all inside `dir`.
+    ///
+    /// The paths are absolute in `[user]`, on purpose: the dashboard reads `HOME` from the process,
+    /// and a test cannot set that for everyone else in the binary. An absolute path wins over the
+    /// memory directory (the documented rule), so these tests cannot reach a real `~/.eclipse` —
+    /// which they did once, harmlessly, because what they found there was the starter file.
+    fn context_fixture(dir: &std::path::Path) -> std::path::PathBuf {
+        let workspace = dir.join("work");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("AGENT.md"), "RULE: in the tree\n").unwrap();
+        let memory = dir.join("memory");
+        std::fs::create_dir_all(&memory).unwrap();
+        std::fs::write(memory.join("USER.md"), "USER FACT: one line").unwrap();
+        let path = dir.join(".eclipse/config.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            format!(
+                "[provider]\nmodel = \"m\"\n[tools]\nworkspace_root = \"{ws}\"\n\
+                 [user]\nfile = \"{user}\"\nmemory_file = \"{mem}\"\n",
+                ws = workspace.display(),
+                user = memory.join("USER.md").display(),
+                mem = memory.join("MEMORY.md").display(),
+            ),
+        )
+        .unwrap();
+        path
+    }
+
+    #[tokio::test]
+    async fn the_context_list_resolves_three_files_from_the_config_not_the_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("work");
+        let memory = dir.path().join("memory");
+        let path = context_fixture(dir.path());
+
+        let app = router(state_with(dir.path(), true, Some(path)));
+        let (jar, _csrf) = sign_in(&app).await;
+        let body = body_text(
+            app.oneshot(
+                HttpRequest::get("/api/context")
+                    .header("host", "127.0.0.1:8787")
+                    .header("cookie", &jar)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap(),
+        )
+        .await;
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("json");
+        let files = parsed["files"].as_array().expect("an array");
+        assert_eq!(
+            files
+                .iter()
+                .map(|f| f["name"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["agent", "user", "memory"]
+        );
+        let user = &files[1];
+        assert_eq!(user["file"], json!("USER.md"));
+        assert_eq!(user["exists"], json!(true));
+        assert_eq!(user["chars"], json!(19));
+        assert_eq!(user["text"], json!("USER FACT: one line"));
+        assert_eq!(user["kind"], json!("prose"));
+        assert!(
+            user["path"].as_str().unwrap().ends_with("memory/USER.md"),
+            "{user}"
+        );
+        // The nearest `AGENT.md` is the one in the workspace, and it exists.
+        assert_eq!(files[0]["exists"], json!(true));
+        assert!(
+            files[0]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("work/AGENT.md"),
+            "{}",
+            files[0]["path"]
+        );
+        // How many wider `AGENT.md` layers are also injected — a number, not a promise: the real
+        // `$HOME` always contributes the global one. The counting itself is a core test.
+        assert!(files[0]["others"].as_u64().is_some(), "{}", files[0]);
+        // The memory file's own budget travels with it; the prose files have none.
+        assert_eq!(files[2]["own_budget"], json!(3000));
+        assert_eq!(user["own_budget"], serde_json::Value::Null);
+        // A file that does not exist yet is still a row that says so, with where it would go.
+        assert_eq!(files[2]["exists"], json!(false));
+        assert!(
+            files[2]["path"]
+                .as_str()
+                .unwrap()
+                .ends_with("memory/MEMORY.md"),
+            "{}",
+            files[2]["path"]
+        );
+        // Nothing here is outside the fixture.
+        for f in files {
+            let shown = f["path"].as_str().unwrap();
+            assert!(!shown.contains("/home/mmhorda/.eclipse"), "{shown}");
+        }
+        let _ = (&workspace, &memory);
+    }
+
+    /// `#268`: a name that is not one of the three — a path, a traversal, a typo — is a 400 before
+    /// anything touches the disk. This is the whole reason the body carries an id and not a path.
+    #[tokio::test]
+    async fn a_context_write_may_not_name_a_path_and_lands_where_the_file_belongs() {
+        let dir = tempfile::tempdir().unwrap();
+        let memory = dir.path().join("memory");
+        let path = context_fixture(dir.path());
+
+        let app = router(state_with(dir.path(), true, Some(path)));
+        let (jar, csrf) = sign_in(&app).await;
+        let write = |body: &'static str| {
+            let app = app.clone();
+            let jar = jar.clone();
+            let csrf = csrf.clone();
+            async move {
+                app.oneshot(
+                    HttpRequest::post("/api/context")
+                        .header("host", "127.0.0.1:8787")
+                        .header("cookie", &jar)
+                        .header("x-eclipse-csrf", &csrf)
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+            }
+        };
+
+        for bad in [
+            r#"{"name":"../../../etc/passwd","text":"x"}"#,
+            r#"{"name":"/etc/passwd","text":"x"}"#,
+            r#"{"name":"AGENT.md","text":"x"}"#,
+            r#"{"name":"skill","text":"x"}"#,
+        ] {
+            let r = write(Box::leak(bad.to_string().into_boxed_str())).await;
+            assert_eq!(r.status(), StatusCode::BAD_REQUEST, "{bad}");
+            let said = body_text(r).await;
+            assert!(
+                said.contains("agent"),
+                "the refusal names the legal ones: {said}"
+            );
+        }
+        assert!(!dir.path().join("etc/passwd").exists());
+
+        // A legal name writes, and the answer is the file as it now stands.
+        let r = write(r#"{"name":"user","text":"USER FACT: written from the page"}"#).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let said: serde_json::Value = serde_json::from_str(&body_text(r).await).expect("json");
+        assert_eq!(said["file"]["name"], json!("user"));
+        assert_eq!(
+            said["file"]["text"],
+            json!("USER FACT: written from the page")
+        );
+        assert_eq!(said["applies"], json!("the next run uses it"));
+        assert_eq!(
+            std::fs::read_to_string(memory.join("USER.md")).unwrap(),
+            "USER FACT: written from the page"
+        );
+
+        // A memory save keeps the `§` layout the writer owns, and is visible to the memory type.
+        let r = write(r#"{"name":"memory","text":"one\n§\ntwo"}"#).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        let mem = eclipse_core::memory::Memory::new(memory.join("MEMORY.md"), 3000);
+        assert_eq!(mem.read().unwrap(), vec!["one", "two"]);
+    }
+
     /// A request may carry more than one `Cookie:` header. Both readers of it — `is_logged_in`
     /// (every header) and the origin guard (the first header only, before this) — have to agree
     /// about who is asking, or a signed-in browser is refused with a sentence about CSRF.
@@ -3637,14 +3941,67 @@ mod tests {
             "the meta tag the script reads"
         );
         // Every POST in the page goes through the helper that adds the header: model, reasoning,
-        // approval, chat, cancel, sign-out, and the session writes (rename, pin, delete).
+        // settings, the context files, approval, chat, cancel, sign-out, and the session writes
+        // (rename, pin, delete).
         assert_eq!(
             page.matches("await post(").count(),
-            8,
-            "model, reasoning, settings, approval, chat, cancel, logout and the session writes"
+            9,
+            "model, reasoning, settings, context, approval, chat, cancel, logout and the session \
+             writes"
         );
         assert!(page.contains("'X-Eclipse-CSRF': CSRF"), "{page:.0}");
         assert!(page.contains("id=\"logout\""), "sign-out is a fetch too");
+    }
+
+    /// `#268`: the window's second pane is the three context files — a textarea over the file, a
+    /// meter against the budget it is judged by, and a save that names the file by id rather than by
+    /// path. The names and the paths come from `GET /api/context`; the page spells none of them.
+    #[test]
+    fn the_context_pane_edits_the_files_by_id_and_shows_their_budget() {
+        assert!(
+            INDEX_HTML.contains("area.id = 'filetext'")
+                && INDEX_HTML.contains("const area = document.createElement('textarea')"),
+            "a textarea, because these are prose"
+        );
+        assert!(
+            INDEX_HTML.contains("fetch('/api/context')"),
+            "the list is the server's, not the page's"
+        );
+        assert!(
+            INDEX_HTML.contains("post('/api/context', { name: row.name, text: area.value })"),
+            "a save names an id and the text"
+        );
+        assert!(
+            INDEX_HTML.contains("row.own_budget === null"),
+            "MEMORY.md is measured against its own budget, not the per-file ceiling"
+        );
+        assert!(
+            INDEX_HTML.contains("a save applies to the next run"),
+            "what a save applies to is said once, in the same words the settings rows use"
+        );
+        assert!(
+            INDEX_HTML.contains("entries are separated by a line holding"),
+            "the `§` storage format is explained where it is edited"
+        );
+        // A file name may appear in a comment — the pane has to be explained somewhere — but never
+        // as a value the page could send or show on its own, and never as a path.
+        for literal in [
+            "'USER.md'",
+            "'MEMORY.md'",
+            "\"USER.md\"",
+            ".eclipse/memory",
+            "\"agent\"",
+            "\"memory\"",
+        ] {
+            assert!(
+                !INDEX_HTML.contains(literal),
+                "the page spells {literal}: the names come from `GET /api/context`"
+            );
+        }
+        assert!(
+            INDEX_HTML.contains("for (const f of ctxFiles)"),
+            "the rail's file entries are built from the server's list"
+        );
     }
 
     #[tokio::test]
