@@ -36,6 +36,17 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   Read-only: the verbs that change it stay outside the session, and nothing here writes a file or
   opens a store. `/platforms` prints the same report plus the truth about messaging platforms —
   there are none yet, and it shows the columns one will have rather than pretending. (#229)
+- **The dashboard's column is the pane** — the transcript and the composer were a letter-sized
+  ribbon centred between two gutters (`max-width:800px`/`840px`) while the sidebar ran to its own
+  edge; both caps are gone, one 20px gutter is the only margin, and there is no breakpoint to jump
+  on a resize. Only your own turn is still a block (panel fill, blue left rule): the model's answer,
+  its reasoning fold and its tool rows render on the page background with no fill and no frame, the
+  way the terminal prints them. Approvals and errors keep their frame — they are a question and a
+  verdict, not a turn. (#237)
+- **Send is Stop** — one control in the composer instead of two, one of which was always dead. It is
+  the height of one line rather than stretched to the textarea, and it names all three states: Send,
+  Starting… (the few hundred milliseconds before the run's id arrives — a press there says so
+  instead of doing nothing), and Stop, which cancels. (#236)
 - **The command menu is a function of the line** — one wrong letter used to cost it for the rest of
   the line: `refilter_menu` took the menu out and returned when nothing matched, so backspace had
   nothing left to filter and only clearing the line brought it back. Now every keystroke refilters,

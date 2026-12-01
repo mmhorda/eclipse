@@ -2683,6 +2683,23 @@ agree today.
   naming the CLI and create no file; `[n]` is honoured and the bare form equals `DEFAULT_LOGS`;
   `/cron run` reports a stand-in's exit code 3 and the composer takes the next command.
 
+**The transcript column is the pane (#237).** `.msg` and `#form` carried `max-width:800px/840px`
+with `margin:0 auto`, which made the conversation a ribbon between two gutters while the sidebar ran
+to its own edge. Both caps are gone; `#log`'s `padding:20px` is the only gutter, so there is no
+breakpoint and nothing to jump on a resize. Only `.msg.user` keeps a fill and the `--user` left rule
+— the model's turn, `details.reasoning` and `details.tool` are the page talking and carry no fill and
+no frame — and every framed variant (`.msg.user`, `.msg.approval`, `.msg.error`) now states its own
+padding, because `.msg` no longer has any. Re-adding a cap looks like a tidy-up, so a test asserts
+the *absence* of `max-width` and `margin:0 auto` in both rules rather than the presence of anything.
+
+**One control, three states (#236).** `#send` and `#stop` were two buttons for one job — `submit()`
+disabled one and enabled the other, so a dead button was always on screen — and neither had a height,
+so both stretched to the textarea. There is now one `button.go`, `align-self:center`, `height:34px`,
+whose label, `aria-label`, class and `disabled` all come from `setGo('idle'|'starting'|'stop')`. It is
+`type="button"` and dispatches itself: a submit button would also fire the form's submit on the same
+click and race the cancel. `starting` is the gap before `run_id` arrives with the `session` event;
+the old second button was enabled through that gap and swallowed the press.
+
 **One column, one view (#235).** `main.cron` hides `#log`, `#stats`, `#status`, `#form`, `#thinkbar`,
 `#notice` and `#open`, and it used to be a class only the cron button wrote — so a session row could
 swap the transcript in behind a pane nothing would remove. `setView(view)` is now the single writer:
