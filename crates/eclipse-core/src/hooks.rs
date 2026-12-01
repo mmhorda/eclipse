@@ -1228,16 +1228,14 @@ impl LoopHook for RedactSecrets {
 mod tests {
     use super::*;
 
-    /// A store with nothing in it: the tests that only care about redaction still have to hand
-    /// the builder one, because `recall-sessions` reads the archive.
-    fn scratch_store() -> crate::session::SessionStore {
-        static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-        let dir = DIR.get_or_init(|| {
-            let path = std::env::temp_dir().join(format!("eclipse-hooks-{}", std::process::id()));
-            let _ = std::fs::create_dir_all(&path);
-            path
-        });
-        crate::session::SessionStore::new(dir.join("sessions"))
+    /// A store with nothing in it: the tests that only care about redaction still have to hand the
+    /// builder one, because `recall-sessions` reads the archive. The directory is owned by the
+    /// returned store (see `Scratch`), so it is removed when the test statement ends instead of
+    /// being left in `$TMPDIR`.
+    fn scratch_store() -> crate::scratch::Scratch<crate::session::SessionStore> {
+        crate::scratch::Scratch::new("eclipse-hooks-", |path| {
+            crate::session::SessionStore::new(path.join("sessions"))
+        })
     }
 
     #[test]

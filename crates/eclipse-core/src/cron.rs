@@ -1090,19 +1090,14 @@ mod tests {
         }
     }
 
-    /// A directory no other test in this run can be using. The counter matters: tests run in
-    /// parallel threads of one process, so a pid and a millisecond are not enough to tell two
-    /// of them apart, and the two then delete each other's files.
-    fn temp_root() -> PathBuf {
-        static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "eclipse-cron-test-{}-{}-{n}",
-            std::process::id(),
-            crate::session::now_ms()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    /// A directory no other test in this run can be using, removed when the test ends.
+    fn temp_root() -> crate::scratch::Scratch<PathBuf> {
+        // Unique by construction: `tempfile` picks the name. It used to be
+        // `eclipse-cron-test-<pid>-<ms>-<n>` because parallel threads of one process could hand two
+        // tests the same name and they would delete each other's files; a `TempDir` gives the same
+        // guarantee and removes itself, which the hand-built path did not — one directory per cron
+        // test, each with a `cron/jobs.toml`, was left in `$TMPDIR` after every run.
+        crate::scratch::Scratch::dir("eclipse-cron-test-")
     }
 
     #[test]
