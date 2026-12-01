@@ -2025,8 +2025,13 @@ fn setup_turns_a_fresh_install_into_a_working_one() {
         text.contains("write_file = \"ask\""),
         "the standard preset is the default: {text}"
     );
-    // The commentary survives: this is the file the user reads.
-    assert!(text.contains("# Any OpenAI-compatible chat-completions server works"));
+    // The file stays settings-only: no paragraph was written into it by the wizard, and the
+    // three header lines are all the prose there is.
+    assert!(text.contains("# What one does, and what it accepts: `eclipse config docs`"));
+    assert!(
+        !text.contains("Any OpenAI-compatible"),
+        "the explanation moved to the manual: {text}"
+    );
     // The dashboard token is a secret in .env, never in the config.
     let dotenv = home.path().join(".eclipse/.env");
     let secrets = std::fs::read_to_string(&dotenv).unwrap();
@@ -4359,8 +4364,12 @@ fn config_set_changes_one_key_and_leaves_the_rest_of_the_file_alone() {
         "one line changed in place: no line added, none lost"
     );
     assert!(
-        after.starts_with("# eclipse configuration"),
-        "the header comment survived: {after}"
+        after.starts_with("# Every setting this build reads"),
+        "the header survived, and the file is still the shipped shape: {after}"
+    );
+    assert!(
+        after.contains("# A commented key is not in use"),
+        "and so did the convention line: {after}"
     );
 
     // A fresh load — which is what the next run does — reads the value back.
@@ -6894,5 +6903,99 @@ fn web_passwd_refuses_a_password_or_name_that_would_not_work() {
         text.trim(),
         "OTHER=1",
         "a refused run leaves .env alone: {text}"
+    );
+}
+
+// ---- the manual (#docs) ---------------------------------------------------------------
+
+/// The page the install carries: written beside the config, self-contained, and describing keys
+/// from the same catalogue the program reads. A manual that only exists in a repository is a
+/// manual the person who installed a tarball does not have.
+#[test]
+fn config_docs_writes_a_self_contained_page_beside_the_config() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(run(home.path(), &["config", "init"]).status.success());
+    let page = home.path().join(".eclipse/docs/configuration.html");
+
+    let out = run(home.path(), &["config", "docs"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("configuration.html"), "{out:?}");
+    let html = std::fs::read_to_string(&page).unwrap();
+    // Every key in the catalogue is on the page, by name.
+    for key in [
+        "timeout_secs",
+        "shell_isolate",
+        "reasoning_effort",
+        "memory_budget_chars",
+        "ECLIPSE_WEB_PASSWORD_HASH",
+    ] {
+        assert!(html.contains(key), "the manual names `{key}`");
+    }
+    // Self-contained: a page that fetches a font or a script is a page that breaks offline, and
+    // this is the documentation for a tool that runs offline.
+    assert!(!html.contains("<script"), "no scripts: {html:.2000}");
+    assert!(
+        !html.contains("http://") && !html.contains("https://"),
+        "no remote assets"
+    );
+    assert!(html.starts_with("<!doctype html>"), "{html:.200}");
+    // And `config init` already wrote it: the manual is part of a first install, not an extra step.
+    std::fs::remove_file(&page).unwrap();
+    assert!(run(home.path(), &["config", "init", "--force"])
+        .status
+        .success());
+    assert!(page.exists(), "a first install carries its manual");
+}
+
+/// The same rows for a model: `--format json` is what an agent reads when it needs to know what a
+/// key accepts, and it must parse — one document, both sources.
+#[test]
+fn config_docs_json_is_a_document_a_model_can_read() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(run(home.path(), &["config", "init"]).status.success());
+    let out = run(home.path(), &["config", "docs", "--format", "json"]);
+    assert!(out.status.success(), "{out:?}");
+    let text = stdout(&out);
+    let rows: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+    let rows = rows.as_array().expect("an array of rows");
+    assert!(rows.len() > 100, "every key and variable: {}", rows.len());
+    let one = rows
+        .iter()
+        .find(|r| r["name"] == "provider.max_retries")
+        .expect("a known key");
+    assert_eq!(one["kind"], "number");
+    assert!(!one["about"].as_str().unwrap().is_empty(), "{one}");
+    let env = rows
+        .iter()
+        .find(|r| r["name"] == "ECLIPSE_WEB_AUTH_TOKEN")
+        .expect("the token is documented");
+    assert_eq!(env["source"], "env");
+    assert_eq!(env["accepts"], "in `.env`");
+}
+
+#[test]
+fn config_explain_answers_for_a_key_and_for_a_variable() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(run(home.path(), &["config", "init"]).status.success());
+    let text = stdout(&run(
+        home.path(),
+        &["config", "explain", "provider.temperature"],
+    ));
+    assert!(text.contains("Sampling temperature"), "{text}");
+    assert!(text.contains("now:"), "{text}");
+    assert!(
+        text.contains("eclipse config set provider.temperature"),
+        "{text}"
+    );
+    let text = stdout(&run(
+        home.path(),
+        &["config", "explain", "ECLIPSE_WEB_USER"],
+    ));
+    assert!(text.contains("sign-in name"), "{text}");
+    // An unknown name gets the two commands that list the real ones, not a guess.
+    let out = run(home.path(), &["config", "explain", "provider.nonsense"]);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("config docs"),
+        "{out:?}"
     );
 }

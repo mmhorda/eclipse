@@ -385,10 +385,52 @@ If `base_url` or `model` is missing, commands that talk to the model fail with
 
 ## Configuration
 
+### The file, and the manual that goes with it
+
+`eclipse config init` writes every setting this build reads, and nothing else: one key per line, in
+the section named after the thing it configures, with no prose between the lines. The explanation
+for a key is not in the file — it is in the manual, which is generated from the same table the
+program uses, so the two cannot disagree:
+
+```console
+$ eclipse config docs                       # writes ~/.eclipse/docs/configuration.html
+wrote /home/you/.eclipse/docs/configuration.html
+
+$ eclipse config docs --format text         # the same thing for a pipe
+$ eclipse config docs --format json         # the same thing for a model, one object per key
+$ eclipse config explain provider.temperature
+provider.temperature — decimal
+  Sampling temperature, unset leaves whatever the server defaults to
+  default: none — unset until you set it
+  now:     (not set)
+  takes effect: next run
+  change it:    eclipse config set provider.temperature <value>
+```
+
+The page is written by `config init`, so a fresh install already has it, and `eclipse upgrade`
+rewrites it after the binaries move — a manual that describes the previous build is worse than
+none. It is one self-contained HTML file: no fonts, no scripts, no requests, so it opens offline
+and works from a USB stick.
+
+Three conventions, and they are the whole file:
+
+- `key = value` — the setting is in use.
+- `key = ""` — not in use. **An empty value is the same as an absent one**, everywhere: in
+  `config.toml` a `base_url = ""` is no base URL, and in `.env` a `NAME=` line is a variable that
+  is not set. This is what lets the file be complete without being opinionated.
+- `# key =` — not in use, and no value could say so: a temperature, a token cap, a colour, an
+  explicit boolean. TOML has no empty number, so absence is the spelling. `config set` turns the
+  line into a real one.
+
+`.env` has a list of the same kind — every variable the build reads, all empty except the dashboard
+token `config init` generates — and the manual has a section for those too, including which ones
+have to be set in the shell because they are read before `.env` is opened
+(`ECLIPSE_HOME`, `ECLIPSE_CONFIG`, `ECLIPSE_PROFILE`).
+
 ### Changing a setting: `config set`, `/set`, and the dashboard
 
-`eclipse config init` writes a commented starter file and `config show` prints the result, but
-until 0.5.0 every change meant editing the file by hand. It does not now.
+The file is editable by hand and that is not going away, but a change through the tool is proved
+before it lands:
 
 ```console
 $ eclipse config keys                      # every key this build reads, with its value
@@ -638,9 +680,33 @@ OPENAI_API_KEY=sk-...
 ```
 
 - `${NAME}` is replaced at load time. An **unset** variable is an error naming the key —
-  `provider.api_key: OPENAI_API_KEY is not set` — never a silent empty string.
-- `${NAME:-fallback}` uses `fallback` when the variable is unset or empty.
+  `provider.api_key: OPENAI_API_KEY is not set` — never a silent empty string. That is why the
+  shipped spelling is `${OPENAI_API_KEY:-}`: a config that can work without a key must say so, and
+  `:-` also covers a variable that is set to nothing.
+- `${NAME:-fallback}` uses `fallback` when the variable is unset *or empty*.
 - `$$` is a literal `$`; a lone `$` (a price, a regex) is left alone.
+
+`config init` writes `.env` as the full list: every variable this build reads, in the order it
+matters, all empty except the dashboard token it generates for you.
+
+```sh
+# Secrets and per-host overrides. The shell beats this file. Mode 0600.
+ECLIPSE_BASE_URL=
+ECLIPSE_MODEL=
+ECLIPSE_API_KEY=
+…
+ECLIPSE_WEB_AUTH_TOKEN=9f2c…        # generated
+ECLIPSE_WEB_USER=
+ECLIPSE_WEB_PASSWORD_HASH=
+```
+
+**`NAME=` is not set.** An empty value is absent, everywhere — which is what makes a `.env` that
+names everything harmless: it behaves exactly like a one-line file until you fill something in. A
+later line still wins, so a profile's `.env` can unset something the shared one set.
+
+`ECLIPSE_HOME`, `ECLIPSE_CONFIG` and `ECLIPSE_PROFILE` are read *before* `.env` is opened (they are
+how the file is found), so setting them there does nothing: put them in the shell or on the command
+line. `eclipse config docs` marks each variable with where it belongs.
 - Nothing is interpolated *inside* `.env`, so the file cannot depend on itself.
 - A real environment variable always beats `.env`: `OPENAI_API_KEY=... eclipse run ...`
   works for a one-off, and `export`ing something never quietly does nothing.
@@ -687,102 +753,26 @@ config; `config show` always prints `api_key` and `auth_token` as `"<redacted>"`
 
 ### Keys and defaults
 
-`eclipse config show` prints the effective configuration as TOML (unset optional
-fields such as `workspace_root`, `sessions.dir`, `temperature`, `api_key` and
-`api_key_env` are simply omitted). The keys and their built-in defaults:
+`eclipse config keys` is the list: every key this build reads, what it is set to, its default, and
+whether a change takes effect on the next run or only when the dashboard restarts. `eclipse config
+docs` is the same list with a sentence each and the values a closed set accepts, as a page or as
+JSON. There is no third copy: this document does not restate the file.
 
-```toml
-[provider]
-base_url = ""                 # required
-model = ""                    # required
-api_key_env = ...             # optional; name of an env var holding the key
-api_key = ...                 # optional; discouraged, redacted by config show
-temperature = ...             # optional; sent only if set
-timeout_secs = 120            # silence budget: a stall this long fails (not a whole-reply deadline)
-stream = true                 # token streaming
-max_retries = 3               # what is worth repeating (see Provider failures below)
-retry_after_send = false      # repeat a request that failed after it went out (billed twice)
-retry_base_delay_ms = 2000    # backoff base: 2 s, 4 s, 8 s ...
-context_budget_tokens = 0     # 0 = no explicit rail: see Context compaction
-context_file_max_chars = 6000 # truncate a single AGENT/USER/MEMORY file past this
-context_files_budget_chars = 12000  # drop whole files past this total
-judge = true                  # in [context], not here: one bounded call for the handoff
-# How much a reasoning model thinks. Live, not commented: `medium` is what this build ships,
-# and a backend that declares no reasoning control is sent no field whatever it says.
-reasoning_effort = "medium"   # none / minimal / low / medium / high / xhigh / max
-# Optional, and each sent only when set:
-# top_p = 0.95
-# seed = 42
-# stop = ["</s>"]
-# parallel_tool_calls = true
-# tool_choice = "auto"        # auto / none / required / a tool name
-# extra_body = { chat_template_kwargs = { enable_thinking = false } }
+Three things worth knowing before you read that list:
 
-[agent]
-max_iterations = "unlimited"  # model <-> tool round-trips per run; a number caps it (see --max-iterations)
-system_prompt = "..."         # built-in default
+- **Two keys are required** — `provider.base_url` and `provider.model` — and both ship empty, so a
+  fresh install refuses to run a prompt until they are set. Everything else works as shipped.
+- **The shipped file has every key in it**, live or commented, and `config_version` at the top.
+  That number is the shape of the file, not the release; it is what lets a later version add a
+  setting without touching a value you chose.
+- **`config show` prints only what is set** (an unset optional is left out rather than shown as
+  `null`), while `config.toml` ships complete. The file is the inventory; `config show` is the
+  effect.
 
-[tools]
-workspace_root = ...          # default: current directory
-read_file = "allow"           # each of: "deny" | "ask" | "allow"
-write_file = "allow"          # the workspace boundary refuses the rest, so no prompt
-patch = "allow"               # same rule: the path guard is the boundary
-shell = "ask"
-fetch = "ask"
-script = "ask"                # runs a file from the scripts directory; listing is never asked
-delegate = "ask"              # hands a job to a child agent (see "Subagents: `delegate`")
-shell_timeout_secs = 30       # for `shell` and `script` alike
-fetch_timeout_secs = 20
-fetch_html = "text"           # "text" (convert HTML) | "raw"
-max_output_bytes = 32768      # cap on what any tool returns to the model
-concurrency = 1               # tool calls from one turn that may run at once (0 = 1)
-shell_allowlist = []          # empty = unrestricted `sh -c`
-
-[user]
-file = "USER.md"              # relative to this profile's directory
-memory_file = "MEMORY.md"
-memory_budget_chars = 3000    # the memory tool refuses past this
-
-[skills]
-index_budget_chars = 4000     # the skills index in the prompt; 0 = no cap
-
-[sessions]
-dir = ...                     # default: <state>/sessions
-retention_keep_days = 0       # 0 = no age limit
-retention_keep_count = 0      # 0 = no count limit
-auto_prune = false            # opt in to pruning at CLI startup
-lock_wait_secs = 30           # how long to wait for another process using the same session
-autotitle = true              # name each session from its opening message, then at most one call
-
-[plugins]
-dir = ...                     # default: <config dir>/plugins
-enabled = []                  # allowlist; nothing loads unless named here
-# mcp_timeout_secs = 30       # ceiling for [[mcp]] servers that state no timeout_secs (1–600)
-
-[web]
-host = "127.0.0.1"
-port = 8787
-auth_token = "<64 hex>"       # written by `config init`
-
-[update]
-check = "daily"              # "daily" | "weekly" | "off": the only non-model request; see Upgrading
-# remote = "https://…"       # optional: where to ask for the latest commit
-
-[hooks]
-order = ["redact-secrets"]   # absent = this, so only redact-secrets is ON; [] runs none
-[hooks.recall-sessions]      # shipped and OFF: name it in `order` to turn it on
-results = 3                   # earlier sessions one prompt may recall
-[hooks.redact-secrets]
-allow = []                    # literal strings that are never redacted
-```
-
-`[hooks]` is explained under [Memory across sessions](#memory-across-sessions-recall-sessions)
-and [Redacting secrets](#redacting-secrets). An unknown hook name in
-`order`, a `[hooks.<name>]` table for a hook that is not in `order`, and an unknown key in
-a table are all refused when the config loads.
-
-Under `[provider]` there are also `profile` (wire dialect: `openai` or `llamacpp`, default
-`openai`) and `max_tokens` (reply cap; unset = no cap).
+`[hooks]` is explained under [Memory across sessions](#memory-across-sessions-recall-sessions) and
+[Redacting secrets](#redacting-secrets): an unknown hook name in `order`, a `[hooks.<name>]` table
+for a hook that is not in `order`, and an unknown key in a table are all refused when the config
+loads.
 
 ### Provider options
 

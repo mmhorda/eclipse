@@ -18,6 +18,14 @@ use std::path::{Path, PathBuf};
 
 pub const APP_DIR: &str = "eclipse";
 
+/// The shape of `config.toml` this build writes, stamped into the file as `config_version`.
+///
+/// A file with no stamp was written before the stamp existed (`0`), which is what makes the
+/// migration in [`config::migrate`] able to run against every install that ever shipped rather
+/// than only the ones made after this line was added. Bump it when the *shape* changes — a key
+/// added, renamed or given a different shipped default — not for every release.
+pub const CONFIG_VERSION: u32 = 1;
+
 /// Environment lookup, injectable so tests never touch the process environment.
 pub type EnvFn<'a> = &'a dyn Fn(&str) -> Option<String>;
 
@@ -154,7 +162,8 @@ mod settings;
 
 pub use check::{unknown_keys_in_file, UnknownKey};
 pub use settings::{
-    about, choices, parse_value, set_in_text, set_list_in_text, unset_in_text, Applies, Setting,
+    about, choices, parse_value, set_in_text, set_list_in_text, unset_in_text, Applies, Kind,
+    Setting,
 };
 
 /// `$ECLIPSE_CONFIG` or `<config_dir>/config.toml`.
@@ -313,7 +322,15 @@ impl Dotenv {
                 continue;
             }
             // Later files win, so a profile can override one key without restating the rest.
+            // An empty value is *not* a value: the shipped file names every variable and sets
+            // none of them, so `NAME=` has to mean "absent" everywhere, not just where a call
+            // site remembered to filter it. `config init` used to write one line for exactly
+            // that reason, and `setup` still filtered emptiness by hand at two call sites.
             for assignment in crate::dotenv::load(&path)? {
+                if assignment.value.is_empty() {
+                    values.remove(&assignment.key);
+                    continue;
+                }
                 values.insert(assignment.key, assignment.value);
             }
             files.push(path);
@@ -322,14 +339,32 @@ impl Dotenv {
     }
 }
 
+/// `Some("")` is `None` — an empty value is how a shipped config says "not in use".
+///
+/// The shipped file is complete: every key is live, and the ones that name a secret, an address,
+/// a route or a schema are live with `${VAR:-}` or `""`. Without this, `api_key = "${X:-}"` with no
+/// `X` would arrive as `Some("")` and be sent as `Authorization: Bearer *** ` — a failure that shows
+/// up at the far end of a request instead of in the file that caused it. It applies to the
+/// `Option<String>` keys only: `model = ""` and `base_url = ""` are not options but addresses, and
+/// "" already means "not configured" there.
+fn empty_is_none<'de, D>(d: D) -> std::result::Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    Ok(Option::<String>::deserialize(d)?.filter(|v| !v.is_empty()))
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProviderConfig {
     /// Base URL of an OpenAI-compatible API, e.g. a local server. No default.
     pub base_url: String,
     /// Prefer `api_key_env` or `ECLIPSE_API_KEY` over storing a key here.
+    #[serde(deserialize_with = "empty_is_none")]
     pub api_key: Option<String>,
     /// Name of an environment variable holding the key.
+    #[serde(deserialize_with = "empty_is_none")]
     pub api_key_env: Option<String>,
     pub model: String,
     pub temperature: Option<f64>,
@@ -361,6 +396,7 @@ pub struct ProviderConfig {
     pub max_tokens: Option<u32>,
     /// Wire profile: `openai` (default), `llamacpp`, or one a plugin declares. Profiles
     /// change how the request is shaped, never what the model is asked.
+    #[serde(deserialize_with = "empty_is_none")]
     pub profile: Option<String>,
     /// Nucleus sampling. Unset = do not send. Most local servers default to 1.0 anyway; set
     /// this when a model rambles.
@@ -373,6 +409,7 @@ pub struct ProviderConfig {
     /// declared default, which is `medium` on both shipped profiles, and nothing at all on a
     /// backend that declares no default (`#276`); a spelling this backend does not know comes back
     /// as a 400 naming the field.
+    #[serde(deserialize_with = "empty_is_none")]
     pub reasoning_effort: Option<String>,
     /// Ask for several tool calls in one reply. Unset = do not send.
     pub parallel_tool_calls: Option<bool>,
@@ -392,11 +429,13 @@ pub struct ProviderConfig {
     /// never the user's work. Only meaningful directly under `[provider]`; a route that carries
     /// one is a config error. Unset means "the route this run is on".
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "empty_is_none")]
     pub aux: Option<String>,
     /// The route a `delegate` call's child agent runs on unless the call names one. Only
     /// meaningful directly under `[provider]`; a route that carries one is a config error.
     /// Unset means "the route this run is on".
     #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(deserialize_with = "empty_is_none")]
     pub delegate: Option<String>,
     /// `[[provider.route]]`: named, complete provider configurations. Only meaningful
     /// directly under `[provider]`.
@@ -634,6 +673,7 @@ pub struct AgentConfig {
     /// A JSON Schema every reply must satisfy, as a path (relative to the working directory, like
     /// `workspace_root`) or an inline JSON document. A default for `eclipse run`; a schema is a
     /// contract, not a chat setting, so the interactive surfaces ignore it.
+    #[serde(deserialize_with = "empty_is_none")]
     pub output_schema: Option<String>,
     /// Truncate a single context file past this many characters (head and tail kept, with a
     /// visible marker). 0 = no per-file cap.
@@ -902,12 +942,14 @@ pub struct WebConfig {
     pub port: u16,
     /// Dashboard login secret, generated by `config init`. The dashboard refuses to
     /// start without one.
+    #[serde(deserialize_with = "empty_is_none")]
     pub auth_token: Option<String>,
     /// How long a browser stays signed in. `0` is read as the default rather than as
     /// "expire immediately", which would make the dashboard unusable.
     pub session_ttl_hours: u64,
     /// Which profile the dashboard serves when neither `--profile` nor `ECLIPSE_PROFILE`
     /// names one. `None` means the `default` profile.
+    #[serde(deserialize_with = "empty_is_none")]
     pub default_profile: Option<String>,
 }
 
@@ -1115,11 +1157,13 @@ pub struct UpdateConfig {
     /// http(s) URL that answers with a commit id, either as the whole body or as a JSON
     /// object with a `sha` field. Because the user wrote it, it may be a host on a private
     /// network, which the `fetch` tool's public-hosts rule would refuse.
+    #[serde(deserialize_with = "empty_is_none")]
     pub remote: Option<String>,
     /// Where the newest release is asked for, instead of the public GitHub repository: an
     /// http(s) URL answering with the same JSON shape (`tag_name`, `assets[].name` and
     /// `assets[].browser_download_url`). `eclipse upgrade` on a release install reads its
     /// download URLs from this answer, so a mirror is a mirror. May be a host on your network.
+    #[serde(deserialize_with = "empty_is_none")]
     pub releases: Option<String>,
 }
 
@@ -1139,6 +1183,13 @@ impl fmt::Debug for WebConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    /// The `config_version` the file was written with, and the one thing here that is metadata
+    /// rather than a setting: it is not in the catalogue, `config set` refuses it, and the agent
+    /// never reads it. `0` means "written before the stamp existed" and is the version every
+    /// install older than this key reports.
+    ///
+    /// Top-level because it describes the file, and it must survive a section rename.
+    pub config_version: u32,
     pub provider: ProviderConfig,
     pub agent: AgentConfig,
     pub tools: ToolsConfig,
@@ -2007,282 +2058,262 @@ fn redact_url(text: &str) -> Option<String> {
     Some(out)
 }
 
-pub const STARTER_CONFIG: &str = r#"# eclipse configuration
-#
-# Any OpenAI-compatible chat-completions server works (a local server such as
-# Ollama/llama.cpp/vLLM, or a hosted one). Nothing is configured by default.
-# Environment overrides: ECLIPSE_BASE_URL, ECLIPSE_MODEL, ECLIPSE_API_KEY.
+/// The keys whose shipped spelling is not their Rust default.
+///
+/// The file is generated from [`Config::default()`], so everything a struct holds appears without
+/// anyone maintaining a list — adding a field is enough. The exceptions are the `Option<String>`
+/// keys, which serialise to nothing when unset and would then be the only settings a person could
+/// not see. Each ships with the spelling the binary reads as "not in use":
+///
+/// - `""` for a path, a route, a profile name or an address nobody has chosen yet;
+/// - `${VAR:-}` for the two that name a secret, so the value lives in `.env` and a missing
+///   variable is "no secret" rather than a config that refuses to load. `${VAR}` without `:-`
+///   is a load error naming the key, which is right for a value a config cannot work without and
+///   wrong for one it can work without.
+///
+/// `reasoning_effort` is here for a different reason: its Rust default is `None` on purpose (an
+/// undeclared backend must not be handed a field it may reject), while the level a fresh install
+/// resolves is the shipped `medium`, and the file is where a person reads that.
+const SHIPPED_SPELLING: &[(&str, &str, &str)] = &[
+    ("provider", "api_key", "${OPENAI_API_KEY:-}"),
+    ("provider", "api_key_env", ""),
+    ("provider", "profile", ""),
+    (
+        "provider",
+        "reasoning_effort",
+        crate::reasoning::SHIPPED_DEFAULT,
+    ),
+    ("provider", "aux", ""),
+    ("provider", "delegate", ""),
+    ("agent", "output_schema", ""),
+    ("web", "auth_token", "${ECLIPSE_WEB_AUTH_TOKEN:-}"),
+    ("web", "default_profile", ""),
+    ("update", "remote", ""),
+    ("update", "releases", ""),
+    // Not a placeholder: the struct default is `allow`, and the shipped file has asked since the
+    // first install. A fresh install that writes files without a prompt would be a regression in
+    // everything but the type system, so the stricter value is the one the file carries.
+    ("tools", "write_file", "ask"),
+    ("tools", "patch", "ask"),
+];
 
-[provider]
-# Base URL up to and including the version prefix, e.g. "http://localhost:11434/v1"
-base_url = ""
-model = ""
-# Secrets belong in the .env file beside this one (written by `config init`, mode 0600),
-# not here: this file is the one people paste into bug reports.
-#   .env:   OPENAI_API_KEY=sk-...
-#   here:   api_key = "${OPENAI_API_KEY}"
-# `config init` writes ECLIPSE_WEB_AUTH_TOKEN there and the [web] section refers to it.
-# api_key = "${OPENAI_API_KEY}"
-# Or name the variable directly, with no interpolation:
-# api_key_env = "OPENAI_API_KEY"
-# temperature = 0.7
-timeout_secs = 120
-# How much a reasoning model thinks, before it answers: none, minimal, low, medium, high,
-# xhigh, max. `medium` is what this build ships, and it is here as a live key rather than a
-# commented example so the level an install reasons at is the one line you can see and edit.
-# A backend that declares no reasoning control — or none of the graded levels — is sent no
-# field whatever this says, and `/reasoning` changes the level for one session without
-# touching this file.
-reasoning_effort = "medium"
-# Stream replies token by token (falls back to a normal reply if the server cannot).
-# stream = true
-# Retry what is worth retrying: HTTP 408/429/5xx, and anything that never got an answer
-# (a refused, reset or timed-out connection). Waits 2s, 4s, 8s unless the server sends a
-# Retry-After (honoured up to 30s). 0 disables. A stream that breaks off is retried once,
-# and only when no text has been shown yet. A wrong key or a rejected option is never
-# retried — it would fail the same way every time.
-# max_retries = 3
-# retry_base_delay_ms = 2000
-# Optional sampling and tool knobs. Each is sent only when set, so a backend that rejects
-# unknown fields is never handed one.
-# top_p = 0.95
-# seed = 42
-# stop = ["</s>"]
-# parallel_tool_calls = true
-# tool_choice = "auto"               # auto / none / required / a tool name
-# Anything the fields above do not cover, merged into the request body as JSON:
-# extra_body = { chat_template_kwargs = { enable_thinking = false } }
-# Approximate cap (chars/4 estimate) on the context sent per request; the oldest turns
-# are trimmed past it. 0 = disabled.
-# context_budget_tokens = 0
-# How the request is shaped for this backend: "openai" (default), "llamacpp", or a profile
-# a plugin declares. Profiles change wire details (tool_choice, stream usage, extra body
-# fields), never what the model is asked.
-# profile = "openai"
-# Cap on the reply in tokens; unset means no cap.
-# max_tokens = 4096
+/// One entry of [`SHIPPED_SPELLING`] as TOML: quoted, escaped, and identical to what
+/// `toml::Value::String` writes, so a spelling that contains `"` or `\` cannot break the file.
+fn shipped_text(spelling: &str) -> String {
+    toml::Value::String(spelling.to_string()).to_string()
+}
 
-[agent]
-# Model <-> tool round trips allowed in one turn. No cap by default, the way Hermes' engine
-# defaults: the number that fits a one-line answer is not the number that fits a file plus its
-# tests plus a retry. A cap is a policy for the box, so it is set there — a number, or the word
-# `unlimited`. `0` and `-1` also mean no cap, because that is what people type when they mean off.
-# max_iterations = 40
-# Stop after this many tool calls in a row that could not be used at all (an unknown tool, or
-# arguments that are not JSON). 0 is off: one slip deserves another try, a repeat is a pattern.
-# max_consecutive_malformed_tool_calls = 3
-# system_prompt = "You are a helpful personal assistant."
-# Context files are layered onto the system prompt: AGENT.md (this directory, plus every one
-# between the workspace and its repository root), then USER.md, then MEMORY.md. Their paths
-# are labelled in the prompt, and `eclipse context show` prints exactly what goes in.
-# Truncate a single file past this many characters (head and tail kept, with a marker).
-# context_file_max_chars = 6000
-# Ceiling across all of them; whole files are dropped past it, broadest first, and said so.
-# context_files_budget_chars = 12000
+/// The order sections appear in the file: the ones a new install edits first, first.
+const SECTION_ORDER: &[&str] = &[
+    "provider", "agent", "tools", "sessions", "context", "plugins", "cli", "web", "gateway",
+    "update", "hooks", "user", "skills",
+];
 
-# Who you are, and what the agent remembers about you between sessions.
-[user]
-# Both are relative to this profile's directory (this one, or profiles/<name>/).
-# file = "USER.md"
-# memory_file = "MEMORY.md"
-# Ceiling for MEMORY.md; the `memory` tool refuses past it rather than overwriting.
-# memory_budget_chars = 3000
+/// The shipped `config.toml`: every setting this build reads, and no prose.
+///
+/// The file is for reading and editing — one key per line, in the section named after the thing it
+/// configures, with nothing between the lines to scroll past. The explanation for a key is not
+/// here: it is in the manual `eclipse config docs` renders from [`settings::about`], the same
+/// string the settings window and `config explain` show. One description per key in the whole
+/// product, so it cannot drift from the code.
+///
+/// Two kinds of line, and the difference is the convention:
+///
+/// - `key = value` — the setting is in use at that value. `""` and `[]` are how a key whose "off"
+///   state is empty is written, and `""` reads back as "not set" ([`empty_is_none`]). A secret is
+///   `"${VAR:-}"` so its value lives in `.env` and a missing variable means no secret.
+/// - `# key =` — the setting is not in use, and *no* value could express that: a temperature, a
+///   cap, a colour, an explicit boolean. TOML has no empty number, so absence is the spelling, and
+///   a commented line is how the file still shows the key and where it goes. `config set` turns it
+///   into a real line ([`settings::set_in_text`]).
+///
+/// Generated from the schema, never written by hand: `Config::default()` serialised, plus
+/// [`settings::ABSENT_BY_DEFAULT`] for the keys whose only default is absence, plus
+/// [`SHIPPED_SPELLING`]. A field added to a struct is in the next `config init` with no second
+/// edit, and `the_starter_config_carries_every_setting_the_build_reads` asserts the file's keys and
+/// the catalogue agree exactly, so neither can silently miss one.
+pub fn starter_config() -> Result<String> {
+    let defaults = toml::Value::try_from(Config::default())
+        .map_err(|e| Error::Config(format!("the default config does not serialise: {e}")))?;
+    let mut out = String::with_capacity(8 * 1024);
+    out.push_str("# Every setting this build reads, and nothing else.\n");
+    out.push_str("# What one does, and what it accepts: `eclipse config docs`.\n");
+    out.push_str("# A commented key is not in use; an empty value means the same.\n");
+    out.push_str(&format!("config_version = {CONFIG_VERSION}\n"));
+    for section in SECTION_ORDER {
+        out.push_str(&format!("\n[{section}]\n"));
+        let table = defaults.get(*section).and_then(toml::Value::as_table);
+        let mut lines: Vec<(String, String)> = Vec::new();
+        let mut nested: Vec<&str> = Vec::new();
+        if let Some(table) = table {
+            for (key, value) in table {
+                match value {
+                    toml::Value::Table(_) => nested.push(key.as_str()),
+                    other => {
+                        let shipped = SHIPPED_SPELLING
+                            .iter()
+                            .find(|(s, k, _)| s == section && k == key)
+                            .map(|(_, _, spelling)| shipped_text(spelling));
+                        lines.push((key.clone(), shipped.unwrap_or_else(|| other.to_string())));
+                    }
+                }
+            }
+        }
+        // Keys whose default is absence: visible, and set to nothing. A key the struct *does*
+        // write is never doubled — the schema and the hand-written list cannot disagree here.
+        for (abs_section, key, _) in settings::ABSENT_BY_DEFAULT {
+            if abs_section == section && !lines.iter().any(|(k, _)| k == key) {
+                let shipped = SHIPPED_SPELLING
+                    .iter()
+                    .find(|(s, k, _)| s == section && k == key)
+                    .map(|(_, _, spelling)| shipped_text(spelling));
+                lines.push(((*key).to_string(), shipped.unwrap_or_default()));
+            }
+        }
+        lines.sort();
+        for (key, text) in lines {
+            if text.is_empty() {
+                out.push_str(&format!("# {key} =\n"));
+            } else {
+                out.push_str(&format!("{key} = {text}\n"));
+            }
+        }
+        // A hook's own options are a table, not a setting, and are written as one so the block is
+        // copy-pasteable. `[hooks.<name>]` for a hook that is not in `order` is a parse error, so
+        // this follows the serialised default exactly rather than adding anything.
+        nested.sort();
+        for key in nested {
+            let Some(sub) = table.and_then(|t| t.get(key)) else {
+                continue;
+            };
+            let mut wrapped = toml::map::Map::new();
+            wrapped.insert(key.to_string(), sub.clone());
+            if let Ok(text) = toml::to_string(&toml::Value::Table(wrapped)) {
+                out.push('\n');
+                out.push_str(&text);
+            }
+        }
+        // The hook that is on by default has no settings table in the default config (its options
+        // are optional), and `order` has to name a hook this build has. Its block is written
+        // empty, with each key it accepts named and commented: the one place a table's shape comes
+        // from the hook's own declaration rather than from a hand-written section.
+        if *section == "hooks" {
+            let default_hooks = Config::default().hooks;
+            for name in &default_hooks.order {
+                if default_hooks.settings.contains_key(name) {
+                    continue;
+                }
+                let Some(info) = crate::hooks::SHIPPED.iter().find(|h| h.name == name) else {
+                    continue;
+                };
+                out.push_str(&format!("\n[hooks.{name}]\n"));
+                let mut keys = info.settings.to_vec();
+                keys.sort_unstable();
+                for key in keys {
+                    out.push_str(&format!("# {key} =\n"));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
 
-# Skills are procedures kept as SKILL.md files: <config dir>/skills, then this profile's, then
-# <workspace>/.eclipse/skills, then any enabled plugin's. The prompt carries an index (name and
-# description), and the agent loads a body with `skill_view` when it applies. `eclipse skills
-# list` shows what was found and what is broken.
-[skills]
-# Ceiling for that index, in characters. Entries that do not fit are left out and named by
-# `eclipse context show`; 0 = no cap.
-# index_budget_chars = 4000
+/// Every variable the shipped `.env` lists, in the order it lists them, with empty values.
+///
+/// Empty is the whole point: with [`Dotenv`] treating an empty assignment as absent — the same as
+/// the line not being there — a file that names every variable and sets none of them behaves
+/// exactly like a file with one line in it, and it is a directory of what can be set.
+///
+/// Only variables that are actually read from `.env` are here. `ECLIPSE_HOME`, `ECLIPSE_CONFIG` and
+/// `ECLIPSE_PROFILE` are read to *find* the file, so a `.env` cannot set them ([`ENV_SHELL_ONLY`]),
+/// and the rest are plumbing this tool puts in a child's environment ([`ENV_INTERNAL`]).
+pub const ENV_TEMPLATE: &[&str] = &[
+    "ECLIPSE_BASE_URL",
+    "ECLIPSE_MODEL",
+    "ECLIPSE_API_KEY",
+    "ECLIPSE_REASONING_EFFORT",
+    "ECLIPSE_ROUTE",
+    "OPENAI_API_KEY",
+    "ECLIPSE_WEB_AUTH_TOKEN",
+    "ECLIPSE_WEB_USER",
+    "ECLIPSE_WEB_PASSWORD_HASH",
+];
 
-# Tool policies: "deny" (never), "ask" (needs approval), "allow" (no prompt).
-# The CLI asks on the terminal; the web dashboard shows Approve/Deny buttons. An
-# unanswered request is declined.
-[tools]
-# File tools are confined to this directory, and it is where a run starts (default: the
-# directory you ran `eclipse` in). `~/.eclipse/workspace` exists for when you want one place for
-# everything the agent works on rather than "whatever I was standing in".
-# workspace_root = "~/.eclipse/workspace"
-read_file = "allow"
-write_file = "ask"
-# Edits a file that already exists: gives the text to replace and what to put there instead,
-# so a one-line change costs one line. Same default as `write_file` — same side effect, aimed.
-patch = "ask"
-shell = "ask"
-fetch = "ask"
-# Runs a file from `<config dir>/scripts/` (the profile's own `scripts/` under a profile);
-# `write_file` may write there too. Listing the scripts is never asked about.
-script = "ask"
-# Runs a short program the model writes for one job, from a temporary file it deletes afterwards.
-# The program can call tools with `eclipse tool <name> '{json}'`, through the same policy and
-# approvals; that is the reason to use it over a dozen separate tool calls.
-execute_code = "ask"
-# Hands a job to a child agent on a route (`[provider] delegate`, or the call's own `route`).
-# The child spends tokens and may run tools, so it is asked about like `shell`.
-delegate = "ask"
-# Timeout for `shell` and `script`.
-shell_timeout_secs = 30
-# When non-empty, `shell` runs only these programs, directly (no shell syntax).
-# shell_allowlist = ["ls", "git", "cat"]
-# What a `shell` command can reach. "off" is a plain process, as it always was. "process" runs
-# it in a private PID namespace through bubblewrap: the filesystem is unchanged, but nothing it
-# starts in the background outlives the call. "fs" also makes the machine read-only — the
-# workspace and the scripts directory stay writable, the paths below are emptied, and the
-# network is optional. `fs` refuses to run without `bwrap`; `process` runs plainly and says so
-# in the result rather than quietly pretending it was contained.
-# shell_isolate = "process"
-# Extra paths kept writable in "fs" mode, beyond the workspace and the scripts directory.
-# `~` is $HOME; a cargo build needs ~/.cargo here.
-# shell_isolate_writable = ["~/.cargo"]
-# Paths emptied in "fs" mode, so their contents cannot be read. `~` is $HOME.
-# shell_isolate_hide = ["~/.ssh", "~/.gnupg", "~/.aws", "~/.hermes"]
-# Whether "fs" mode keeps the network. A build needs it; a task that only edits files does not.
-# shell_isolate_network = true
-fetch_timeout_secs = 20
-# HTML responses from `fetch`: "text" (approximate plain text) or "raw" (the source).
-# fetch_html = "text"
-max_output_bytes = 32768
-# How many of one turn's tool calls may run at once. 1 (the default) runs them one after
-# another; 0 is treated as 1. Results are always committed in the order the model asked for
-# them, and approvals are still asked one at a time.
-# concurrency = 1
-# Tools to remove entirely, whatever their policy says: not offered to the model, and a call
-# that names one is refused. Stronger than "deny".
-# disabled = ["shell"]
-# Tools that stay registered and callable but are not described in the request, to save their
-# description on every turn. The model finds them with `tool_search`, reads them with
-# `tool_describe` and runs them with `tool_call` — through the same policy, approval and hooks
-# as a direct call. `"*"` defers everything; a trailing `*` is a prefix.
-deferred = []
-# The three tools that reach a deferred one. `allow` because none of them has a side effect of
-# its own: `tool_call` is a router, and the tool it routes to is what gets approved.
-# tool_search = "allow"
-# tool_describe = "allow"
-# tool_call = "allow"
+/// One line per variable, for the manual: what it is for.
+///
+/// The `.env` is shipped as a list of names and nothing else — a name with no explanation is a
+/// puzzle, and the explanation does not belong in a secrets file. This table is the other half,
+/// and [`every_classified_variable_has_a_description`] keeps it level with the three lists above.
+pub const ENV_ABOUT: &[(&str, &str)] = &[
+    ("ECLIPSE_BASE_URL", "The provider's base URL, up to and including the version: it beats `[provider] base_url` for this process only"),
+    ("ECLIPSE_MODEL", "The model name to ask for, beating `[provider] model`; the same as `--model`"),
+    ("ECLIPSE_API_KEY", "The provider's key, resolved by `api_key = \"${ECLIPSE_API_KEY}\"`; never put the key itself in `config.toml`"),
+    ("ECLIPSE_REASONING_EFFORT", "The reasoning level for this process: none, minimal, low, medium, high, xhigh, max"),
+    ("ECLIPSE_ROUTE", "Pin one named route and never fall back from it, the same as `--route`"),
+    ("OPENAI_API_KEY", "The variable the shipped `provider.api_key` line refers to; any name works, this one is the convention"),
+    ("ECLIPSE_WEB_AUTH_TOKEN", "The dashboard's bearer token, generated by `config init`; the dashboard refuses to start without it"),
+    ("ECLIPSE_WEB_USER", "The dashboard's sign-in name, when it asks for a name and a password instead of the token"),
+    ("ECLIPSE_WEB_PASSWORD_HASH", "That password, as `eclipse web passwd` writes it: `pbkdf2-sha256$<iterations>$<salt>$<digest>`"),
+    ("ECLIPSE_HOME", "The one directory everything lives in (`~/.eclipse` otherwise). Read from the shell, never from this file"),
+    ("ECLIPSE_CONFIG", "The config file to read (`<home>/config.toml` otherwise). Read from the shell, never from this file"),
+    ("ECLIPSE_PROFILE", "The profile to load, the same as `--profile`. Read from the shell, never from this file"),
+    ("ECLIPSE_BIN", "The `eclipse` binary a spawned job should use; this tool sets it, and only a test overrides it"),
+    ("ECLIPSE_ARGS", "The JSON arguments of the tool call a plugin or MCP server is being asked about; set by this tool"),
+    ("ECLIPSE_TOOL", "The tool name a bridged call is for; set by this tool"),
+    ("ECLIPSE_TOOL_SOCKET", "Where a script or plugin calls back into the running agent; set by this tool"),
+    ("ECLIPSE_WORKSPACE", "The workspace root, given to a child process; set by this tool from `[tools] workspace_root`"),
+    ("ECLIPSE_PLUGIN_DIR", "The plugin directory, given to a child process; set by this tool"),
+    ("ECLIPSE_SCRIPTS_DIR", "The scripts directory, given to a child process; set by this tool"),
+];
 
-[sessions]
-# dir = "~/.eclipse/state/sessions"
-# Defaults for `eclipse sessions prune` (0 = off).
-# retention_keep_days = 0
-# retention_keep_count = 0
-# Off by default. When true, the CLI (`run` and the REPL, not the dashboard) applies the
-# limits above at startup, but only deletes if at most 10 sessions would go; otherwise
-# it prints a warning and deletes nothing. Does nothing if both limits are 0.
-# auto_prune = false
-# How long a run waits for another process (the dashboard, another shell) to release the
-# same session before failing. 0 = fail immediately instead of waiting.
-# lock_wait_secs = 30
+/// What one variable is for, or `""` — the same lookup shape as [`settings::about`].
+pub fn env_about(name: &str) -> &'static str {
+    ENV_ABOUT
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, about)| *about)
+        .unwrap_or("")
+}
 
-[context]
-# What a request does when it no longer fits the model's window. The first turn and the newest
-# turns stay verbatim; what does not fit is replaced by the compiled handoff, which the system
-# prompt describes to the model.
-# Share of the window at which that happens: 0.85 = 85%. 0 turns the threshold off, leaving
-# only `provider.context_budget_tokens` (and `window_tokens` below does nothing).
-# compact_at = 0.85
-# Turns kept verbatim at the tail. 0 is read as 1: the newest turn is never dropped.
-# protect_last_n = 20
-# Ask one model ONE bounded question about the dropped turns — why the work went the way it did —
-# and add its answer as a section of the handoff. Off by default: it is the only part of
-# compaction that spends a provider request. Every path, port, number and dotted name in an
-# accepted bullet has to appear in the digest the model read, so it can explain a decision but
-# not invent one.
-# judge = true
-# How long that call may take before the deterministic handoff ships without it.
-# judge_timeout_secs = 20
-# The window to assume when the endpoint advertises none. 0 = assume nothing, so nothing is
-# dropped on a guessed window — set this for a server that will not say (e.g. 131072).
-# window_tokens = 0
-# Hard cap, in characters, on the compiled handoff that stands in for the dropped middle.
-# handoff_chars = 6000
+/// Variables read before a `.env` is opened, or from the process environment only. Setting one of
+/// these *inside* `.env` would be inert, which is worse than absent: it looks like a setting.
+pub const ENV_SHELL_ONLY: &[&str] = &["ECLIPSE_HOME", "ECLIPSE_CONFIG", "ECLIPSE_PROFILE"];
 
-[plugins]
-# Where shared plugins live (default: <config dir>/plugins). A profile's own
-# profiles/<name>/plugins directory is always searched first and wins on a name clash.
-# dir = "~/.eclipse/plugins"
-# Plugins are code execution: nothing loads unless it is named here.
-# enabled = ["git-tools"]
+/// Variables this tool sets in a child's environment (a plugin, an MCP server, a spawned tool
+/// call). Nobody sets these by hand, and a value in `.env` would be overwritten anyway.
+pub const ENV_INTERNAL: &[&str] = &[
+    "ECLIPSE_BIN",
+    "ECLIPSE_ARGS",
+    "ECLIPSE_TOOL",
+    "ECLIPSE_TOOL_SOCKET",
+    "ECLIPSE_WORKSPACE",
+    "ECLIPSE_PLUGIN_DIR",
+    "ECLIPSE_SCRIPTS_DIR",
+];
 
-[cli]
-# Colour in the terminal. Unset means decide from the stream: a terminal, and NO_COLOR unset.
-# color = true
-# Markdown in replies. Unset means on when colour is on, off when piping.
-# markdown = true
-# What an "ask" tool policy does: "ask" prompts, "auto" never does. "auto" is the same as
-# always passing --yes, so leaving this at "ask" is usually what you want.
-approval = "ask"
-# Commands remembered for arrow-up in the REPL.
-history_size = 1000
-# What an interactive exit does to the screen: "screen" clears what the interface drew and keeps
-# the scrollback, "all" clears that too, "off" clears nothing. Either way one line is printed, so
-# a clean exit cannot be mistaken for a crash.
-clear_on_exit = "screen"
-
-[web]
-host = "127.0.0.1"
-port = 8787
-# The dashboard login token. The value lives in .env (ECLIPSE_WEB_AUTH_TOKEN), which
-# `config init` writes with mode 0600; the dashboard refuses to start without it. The `:-`
-# default keeps a missing .env from failing every other command: an unset token loads as an
-# empty string, and only the dashboard refuses it.
-auth_token = "${ECLIPSE_WEB_AUTH_TOKEN:-}"
-# How long a browser stays signed in (hours). 0 is read as the default, 12.
-# session_ttl_hours = 12
-# Which profile the dashboard serves when no --profile/ECLIPSE_PROFILE is given.
-# default_profile = "work"
-
-[update]
-# The notice that says a newer commit exists. At most once per period, `eclipse` asks the public
-# repository (github.com/mmhorda/eclipse) for its latest commit: one unauthenticated GET, 2 s
-# timeout, answer cached in the state directory, failures silent. It is the only request this
-# tool makes that is not a model call or one you asked for. "daily", "weekly" or "off" (no
-# request at all). It only runs for an install made by install.sh, which records what to compare.
-check = "daily"
-# Which branch a source install follows. "release" is main, the branch releases are cut from;
-# "develop" is the branch work lands on, so a lab checkout is reported against what is coming
-# instead of what was released. A checkout on any other branch is refused, not pulled. A release
-# install compares tags and has no branch to follow.
-# track = "release"
-# Ask here instead: an http(s) URL answering with a commit id (the whole body, or JSON with a
-# `sha` field). May be a host on your own network.
-# remote = "https://git.example.org/api/eclipse/latest"
-# A release install compares a version with a tag instead, and asks a different question. Point
-# this at anything that answers with a release object (`tag_name`, `assets[].name`,
-# `assets[].browser_download_url`) — a mirror, or a proxy for api.github.com.
-# releases = "https://api.github.com/repos/mmhorda/eclipse/releases/latest"
-
-[hooks]
-# In-process hooks on the agent loop. ONE IS ON BY DEFAULT: what the agent does not know it will
-# get wrong.
-#   redact-secrets   keeps a secret out of a tool result (a `.env` you read, a command that
-#                    prints a key) before it reaches the model or the stored session.
-#   recall-sessions  searches this profile's archive with your prompt and puts up to `results`
-#                    earlier sessions in front of the model before its first request. It is NOT
-#                    in the default order and has no table here: a new session is a new session,
-#                    and a keyword match on the first prompt is a poor guess at what is relevant —
-#                    it puts the previous topic in front of a model asked about a different one.
-#                    The agent has `session_search` and can choose to use it. To turn recall on,
-#                    add "recall-sessions" to `order`; its settings are `results` (3),
-#                    `budget_chars` (1200), `min_query_chars` (24, so "yes" is not a query) and
-#                    `include_this_session` (false — the current transcript is already sent).
-# This list is the run order. `order = []` turns every hook off.
-order = ["redact-secrets"]
-
-[hooks.redact-secrets]
-# Literal strings that must never be redacted (a fixture key you use in tests, say). Matched
-# exactly. `config show` prints this list, so do not put a real secret here.
-allow = []
-"#;
+/// The shipped `.env`: every variable, nothing set, and the dashboard token already generated.
+///
+/// The token is the one value a first install cannot invent for you — the dashboard refuses to
+/// start without it — so `config init` fills exactly that one line and leaves the rest empty.
+pub fn starter_env(token: &str) -> String {
+    let mut out = String::with_capacity(1024);
+    out.push_str("# Secrets and per-host overrides. The shell beats this file. Mode 0600.\n");
+    out.push_str("# Every variable this build reads; an empty value is not set. `eclipse config docs` explains each.\n");
+    for name in ENV_TEMPLATE {
+        if *name == "ECLIPSE_WEB_AUTH_TOKEN" {
+            out.push_str(&format!("{name}={token}\n"));
+        } else {
+            out.push_str(&format!("{name}=\n"));
+        }
+    }
+    out
+}
 
 /// The file a named profile starts from: an overlay, not a whole config. Only the keys a
 /// profile usually changes are here, uncommented examples included — a profile that restated
 /// every default would pin them, and then a change to the base config would stop reaching it.
-pub const STARTER_PROFILE_CONFIG: &str = r#"# A profile overlay
-#
-# Keys here replace the base config's; anything not mentioned follows the base file.
-# This is the file `eclipse --profile <name> setup` writes.
+pub const STARTER_PROFILE_CONFIG: &str = r#"# A profile overlay: keys here replace the base config's, and a key left out follows it.
+# Examples are commented out on purpose — an empty value here *replaces* the base value.
 
 [provider]
 # base_url = "http://127.0.0.1:8080/v1"
@@ -2324,7 +2355,7 @@ pub fn write_starter_config(path: &Path, force: bool, env: EnvFn) -> Result<Init
     }
     let dir = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
-    write_private(path, STARTER_CONFIG)?;
+    write_private(path, &starter_config()?)?;
 
     let secrets_dir = config_dir(env).unwrap_or_else(|| dir.to_path_buf());
     std::fs::create_dir_all(&secrets_dir).map_err(|e| Error::io(&secrets_dir, e))?;
@@ -2332,12 +2363,7 @@ pub fn write_starter_config(path: &Path, force: bool, env: EnvFn) -> Result<Init
     let mut dotenv_written = false;
     if !dotenv.exists() {
         let token = crate::token::generate()?;
-        let body = format!(
-            "# eclipse secrets and local overrides. Read at startup; a real environment\n\
-             # variable beats anything set here. Never commit this file.\n\
-             ECLIPSE_WEB_AUTH_TOKEN={token}\n"
-        );
-        write_private(&dotenv, &body)?;
+        write_private(&dotenv, &starter_env(&token))?;
         dotenv_written = true;
     }
     Ok(InitReport {
@@ -2581,6 +2607,11 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    /// The shipped config, generated — the fixture every test about the file itself starts from.
+    fn starter() -> String {
+        starter_config().expect("the starter config generates")
+    }
+
     fn env_of(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let m: HashMap<String, String> = pairs
             .iter()
@@ -2704,51 +2735,271 @@ mod tests {
         assert!(err.contains("`typo`"), "{err}");
     }
 
+    /// An empty value is "not in use", and it has to be true in one place: a shipped `.env` names
+    /// every variable and sets none of them, so `NAME=` has to read as absent — in the loader that
+    /// resolves `${VAR}`, in the token the dashboard needs, and not one call site at a time.
     #[test]
-    fn the_starter_config_writes_the_hooks_block_and_it_loads_as_the_default() {
-        assert!(
-            STARTER_CONFIG.contains("[context]"),
-            "the section that decides what a long request drops is documented in the file"
-        );
-        assert!(STARTER_CONFIG.contains("protect_last_n"));
-        assert!(STARTER_CONFIG.contains("[hooks]"));
-        assert!(STARTER_CONFIG.contains("ON BY DEFAULT"));
-        assert!(STARTER_CONFIG.contains("order = []"));
-        let c = parse_text(STARTER_CONFIG).unwrap();
-        // Properties, not a restatement of the defaults: the starter file has to write the
-        // order this build actually defaults to, and every table in it has to survive
-        // validation — a sample config that fails `validate` is a first run that cannot start.
+    fn an_empty_value_is_not_a_value_in_the_dotenv() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        std::fs::create_dir_all(home.join(".eclipse")).unwrap();
+        let path = home.join(".eclipse/.env");
+        std::fs::write(
+            &path,
+            "ECLIPSE_API_KEY=\nECLIPSE_MODEL=m\nECLIPSE_WEB_AUTH_TOKEN=\n",
+        )
+        .unwrap();
+        let home_s = home.to_str().unwrap().to_string();
+        let env = env_of(&[("HOME", &home_s)]);
+        let loaded = Dotenv::load(&env, None).unwrap();
         assert_eq!(
-            c.hooks.order,
-            crate::hooks::DEFAULT_ORDER,
-            "the starter config writes the order it ships with"
+            loaded.values.get("ECLIPSE_MODEL").map(String::as_str),
+            Some("m")
         );
-        assert_eq!(c.hooks.order, Config::default().hooks.order);
-        // A settings table for a hook that is not in `order` would be a table that can never
-        // run — the config parser refuses it, correctly. So the starter documents the knob in
-        // the `[hooks]` comment and configures nothing.
         assert!(
-            !c.hooks.settings.contains_key("recall-sessions"),
-            "recall-sessions is off, so the starter must not configure it"
+            !loaded.values.contains_key("ECLIPSE_API_KEY"),
+            "an empty assignment is absent: {:?}",
+            loaded.values.keys().collect::<Vec<_>>()
         );
-        let text = STARTER_CONFIG;
-        for knob in [
-            "results",
-            "budget_chars",
-            "min_query_chars",
-            "include_this_session",
-        ] {
+        assert!(!loaded.values.contains_key("ECLIPSE_WEB_AUTH_TOKEN"));
+    }
+
+    /// A later line still wins even when it empties a key: "this host does not use it" is a thing
+    /// a profile's `.env` has to be able to say about the shared one.
+    #[test]
+    fn a_later_empty_assignment_unsets_an_earlier_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        std::fs::create_dir_all(home.join(".eclipse").join("profiles/work")).unwrap();
+        std::fs::write(home.join(".eclipse/.env"), "ECLIPSE_MODEL=big\n").unwrap();
+        std::fs::write(home.join(".eclipse/profiles/work/.env"), "ECLIPSE_MODEL=\n").unwrap();
+        let home_s = home.to_str().unwrap().to_string();
+        let env = env_of(&[("HOME", &home_s)]);
+        let loaded = Dotenv::load(&env, Some("work")).unwrap();
+        assert_eq!(loaded.files.len(), 2);
+        assert_eq!(loaded.values.get("ECLIPSE_MODEL"), None);
+    }
+
+    /// The shipped `.env` is a directory of what can be set: every variable the build reads from
+    /// it, nothing set, and the token the dashboard cannot invent for you.
+    #[test]
+    fn the_starter_env_lists_every_variable_and_sets_none_of_them() {
+        let text = starter_env("tok");
+        for name in ENV_TEMPLATE {
             assert!(
-                text.contains(knob),
-                "the starter should name `{knob}` somewhere"
+                text.contains(&format!("\n{name}=")),
+                "`{name}` is in the shipped .env"
             );
         }
-        assert!(
-            text.contains("session_search"),
-            "the starter should say what the agent uses instead"
+        for line in text.lines().filter(|l| !l.starts_with('#')) {
+            let (name, value) = line.split_once('=').expect("KEY=VALUE");
+            if name == "ECLIPSE_WEB_AUTH_TOKEN" {
+                assert_eq!(value, "tok", "the one value a first install cannot invent");
+            } else {
+                assert!(value.is_empty(), "`{name}` ships unset, found `{value}`");
+            }
+        }
+    }
+
+    /// The classification is exhaustive against the source, not against a list beside it: a new
+    /// `ECLIPSE_*` variable has to be decided on — shipped, shell-only, or internal — before it
+    /// compiles past this test. Without it the shipped `.env` silently stops being complete.
+    #[test]
+    fn every_environment_variable_the_build_reads_is_classified() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut seen = Vec::new();
+        let mut dirs = vec![
+            root.join("eclipse-core/src"),
+            root.join("eclipse-cli/src"),
+            root.join("eclipse-web/src"),
+        ];
+        while let Some(dir) = dirs.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                    continue;
+                }
+                if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+                    continue;
+                }
+                let text = std::fs::read_to_string(&path).unwrap_or_default();
+                for name in env_names(&text) {
+                    if !seen.contains(&name) {
+                        seen.push(name);
+                    }
+                }
+            }
+        }
+        assert!(seen.len() > 10, "the scan found the variables: {seen:?}");
+        for name in &seen {
+            let known = ENV_TEMPLATE.contains(&name.as_str())
+                || ENV_SHELL_ONLY.contains(&name.as_str())
+                || ENV_INTERNAL.contains(&name.as_str());
+            assert!(
+                known,
+                "`{name}` is read by the build and is in none of ENV_TEMPLATE, ENV_SHELL_ONLY, ENV_INTERNAL"
+            );
+        }
+        // And the other direction: a name in the template has to be one something acts on — read
+        // by the build, or interpolated by the config the build ships. A variable nobody consumes
+        // is a line in a secrets file that does nothing, which reads as a setting that is broken.
+        let shipped = starter();
+        for name in ENV_TEMPLATE {
+            let read = seen.iter().any(|s| s == name);
+            let interpolated = shipped.contains(&format!("${{{name}"));
+            assert!(
+                read || interpolated,
+                "`{name}` is in the shipped .env and nothing reads or interpolates it"
+            );
+        }
+    }
+
+    /// The manual's environment table and the `.env` template describe the same set: a name in
+    /// one and not the other is either a variable nobody can look up or a paragraph about a
+    /// variable that does not exist.
+    #[test]
+    fn every_classified_variable_has_a_description() {
+        let classified: Vec<&str> = ENV_TEMPLATE
+            .iter()
+            .chain(ENV_SHELL_ONLY)
+            .chain(ENV_INTERNAL)
+            .copied()
+            .collect();
+        for name in &classified {
+            assert!(
+                !env_about(name).is_empty(),
+                "`{name}` is classified and has no line in ENV_ABOUT"
+            );
+        }
+        for (name, about) in ENV_ABOUT {
+            assert!(
+                classified.contains(name),
+                "ENV_ABOUT explains `{name}`, which the build does not read"
+            );
+            assert!(
+                about.len() > 30 && !about.ends_with('.'),
+                "one sentence, no full stop: {about}"
+            );
+        }
+    }
+
+    /// Every `"ECLIPSE_…"` literal in a source file, quoted form only (a doc comment naming one is
+    /// prose, not a read).
+    fn env_names(text: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut rest = text;
+        while let Some(at) = rest.find("\"ECLIPSE_") {
+            let after = &rest[at + 1..];
+            let Some(end) = after.find('"') else {
+                break;
+            };
+            let name = &after[..end];
+            // A name, not a prefix: `"ECLIPSE_"` used to build one at run time ends in an
+            // underscore, and this scanner's own search literal is in the tree it scans.
+            let complete = name
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+            if complete
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+            {
+                out.push(name.to_string());
+            }
+            rest = &after[end + 1..];
+        }
+        out
+    }
+
+    #[test]
+    fn an_empty_optional_string_loads_as_unset() {
+        // The shipped spelling of a secret is `${VAR:-}`, which resolves to "" when the variable
+        // is absent — and "" has to mean "no secret", not "an empty one".
+        let c = Config::from_toml_str(
+            "[provider]\napi_key = \"\"\napi_key_env = \"\"\nmodel = \"m\"\n[web]\nauth_token = \"\"\n",
+        )
+        .unwrap();
+        assert_eq!(c.provider.api_key, None);
+        assert_eq!(c.provider.api_key_env, None);
+        assert_eq!(c.web.auth_token, None);
+        // A path is not an option and "" is already its absent state.
+        assert_eq!(c.provider.model, "m");
+        // The shipped spelling is `${VAR:-}`, and that resolves through the *loader* — an absent
+        // variable is no key, not the string with the braces left in it.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "[provider]\napi_key = \"${NOT_SET_ANYWHERE:-}\"\n").unwrap();
+        let from_var = Config::load_with(Some(&path), &env_of(&[])).unwrap();
+        assert_eq!(
+            from_var.provider.api_key, None,
+            "an absent variable is no key"
         );
+    }
+
+    /// The file ships every setting and no prose, and it is the schema's own file: the assertion
+    /// is against the catalogue, not against a list written here, so a field added to a struct
+    /// cannot reach this build without reaching the next install's config.
+    #[test]
+    fn the_starter_config_carries_every_setting_the_build_reads() {
+        let text = starter();
+        let c = parse_text(&text).unwrap();
+        let settings = Config::default().settings();
+        assert!(
+            settings.len() > 80,
+            "the catalogue is the yardstick: {settings:?}"
+        );
+        for setting in &settings {
+            let key = setting.key.clone();
+            let present = text.lines().any(|l| {
+                l.trim_start_matches("# ")
+                    .trim_start()
+                    .starts_with(&format!("{key} ="))
+            });
+            assert!(
+                present,
+                "[{}] `{key}` is missing from the shipped file:\n{text}",
+                setting.section
+            );
+        }
+        // No prose: the header is three lines, and every other comment is a `key =` that is not
+        // in use. A paragraph in this file is the thing the manual exists to replace.
+        for line in text.lines().filter(|l| l.starts_with('#')) {
+            assert!(
+                line.starts_with("# ") && line[2..].contains(" =") || line.len() < 120,
+                "a comment in the settings file should be a key, not a sentence: {line}"
+            );
+        }
+        let prose = text
+            .lines()
+            .filter(|l| l.starts_with('#') && !l[1..].trim_start().contains(" ="))
+            .count();
+        assert!(prose <= 3, "only the three header lines: {prose}");
+        // It loads, and the hooks block it writes is the order this build actually defaults to.
+        assert_eq!(c.hooks.order, crate::hooks::DEFAULT_ORDER);
+        assert_eq!(c.hooks.order, Config::default().hooks.order);
         assert!(c.hooks.settings.contains_key("redact-secrets"));
         crate::hooks::validate(&c.hooks).expect("the starter config's hooks validate");
+        assert!(
+            !c.hooks.settings.contains_key("recall-sessions"),
+            "a settings table for a hook that is not in `order` cannot run"
+        );
+        // And every key in it is one the build reads: a config that answers "nothing reads this"
+        // about its own file is a config that teaches people to ignore the checker.
+        let value: toml::Value = toml::from_str(&text).unwrap();
+        let unknown = c.unknown_keys(&value);
+        assert!(
+            unknown.is_empty(),
+            "unknown keys in the shipped file: {unknown:?}"
+        );
+        assert_eq!(
+            c.config_version, CONFIG_VERSION,
+            "the file stamps its shape"
+        );
     }
 
     #[test]
@@ -2820,25 +3071,24 @@ mod tests {
     /// losing `.env`, must not take every command down behind a dashboard credential. The token
     /// loads empty and only the dashboard refuses it.
     #[test]
-    fn the_starter_config_loads_without_a_dotenv_and_leaves_the_token_empty() {
+    fn the_starter_config_loads_without_a_dotenv_and_leaves_the_token_unset() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
-        std::fs::write(&path, STARTER_CONFIG).unwrap();
+        std::fs::write(&path, starter()).unwrap();
         // `|_| None` is the whole environment: nothing set, and no config dir to find a `.env`
         // in, which is exactly what a copied file sees on a new machine.
         let c = Config::load_with(Some(&path), &|_| None)
             .expect("the starter config loads with no .env at all");
         assert_eq!(
-            c.web.auth_token.as_deref(),
-            Some(""),
-            "an unset token is an empty value, not a load error"
+            c.web.auth_token, None,
+            "an unset token loads as no token, not as a load error and not as an empty secret"
         );
         assert_eq!(c.provider.model, Config::default().provider.model);
     }
 
     #[test]
     fn starter_config_parses_and_matches_defaults() {
-        let c = Config::from_toml_str(STARTER_CONFIG).unwrap();
+        let c = Config::from_toml_str(&starter()).unwrap();
         let d = Config::default();
         assert_eq!(c.tools.read_file, d.tools.read_file);
         assert_eq!(c.tools.fetch, d.tools.fetch);
@@ -3467,13 +3717,13 @@ mod tests {
     // ---- editing a config file in place (what `eclipse setup` does) ----------------------
 
     #[test]
-    fn setting_a_key_fills_the_blank_line_and_keeps_every_comment() {
-        let text = toml_set_string(STARTER_CONFIG, "provider", "base_url", "http://h:1/v1");
+    fn setting_a_key_fills_the_empty_value_and_keeps_every_other_line() {
+        let text = toml_set_string(&starter(), "provider", "base_url", "http://h:1/v1");
         let text = toml_set_string(&text, "provider", "model", "some-model");
         assert!(text.contains("base_url = \"http://h:1/v1\""), "{text}");
         assert!(text.contains("model = \"some-model\""), "{text}");
-        // The starter is the file a person reads: everything else must survive.
-        assert!(text.contains("# Any OpenAI-compatible chat-completions server works"));
+        // The shipped file is what a person reads and edits: nothing else may move.
+        assert!(text.contains("# Every setting this build reads"));
         assert!(text.contains("[agent]"));
         assert!(
             !text.contains("base_url = \"\""),
@@ -3487,9 +3737,8 @@ mod tests {
 
     #[test]
     fn setting_a_key_turns_a_commented_template_line_into_the_real_one() {
-        let text = toml_set_string(STARTER_CONFIG, "provider", "profile", "llamacpp");
+        let text = toml_set_string(&starter(), "provider", "profile", "llamacpp");
         assert!(text.contains("\nprofile = \"llamacpp\""), "{text}");
-        assert!(!text.contains("# profile = \"openai\""), "{text}");
         assert_eq!(
             text.matches("\nprofile = ").count(),
             1,
@@ -3502,7 +3751,7 @@ mod tests {
     #[test]
     fn setting_a_key_does_not_reach_into_another_section_with_the_same_name() {
         // `[sessions] dir` and `[plugins] dir` both exist; only the one asked for may change.
-        let text = toml_set_string(STARTER_CONFIG, "sessions", "dir", "/tmp/sessions-here");
+        let text = toml_set_string(&starter(), "sessions", "dir", "/tmp/sessions-here");
         let cfg: Config = toml::from_str(&text).unwrap();
         assert_eq!(
             cfg.sessions.dir.as_deref(),
@@ -3520,22 +3769,21 @@ mod tests {
     }
 
     #[test]
-    fn reading_a_key_ignores_the_commented_template() {
+    fn reading_a_key_sees_the_live_line_and_not_the_commented_one() {
+        let text = starter();
         assert_eq!(
-            toml_value(STARTER_CONFIG, "provider", "base_url"),
+            toml_value(&text, "provider", "base_url"),
             Some(String::new())
         );
-        assert_eq!(toml_value(STARTER_CONFIG, "provider", "profile"), None);
-        // The starter keeps the knob as a comment: a fresh install has no cap, and copying a
-        // number out of the template would quietly impose one.
+        // An absent-by-default key is present in the file *as a comment*, and reads as unset:
+        // nothing is imposed by shipping the key, which is the whole point of the two kinds of
+        // line. `config set` is what turns one into a value.
+        assert_eq!(toml_value(&text, "provider", "temperature"), None);
+        assert!(text.contains("# temperature ="), "{text}");
         assert_eq!(
-            toml_value(STARTER_CONFIG, "agent", "max_iterations"),
-            None,
-            "no cap is written into a new config"
-        );
-        assert!(
-            STARTER_CONFIG.contains("# max_iterations = 40"),
-            "the knob is documented, just not set"
+            toml_value(&text, "agent", "max_iterations"),
+            Some("unlimited".to_string()),
+            "the cap is written, and its off value is the word `unlimited`"
         );
     }
 
@@ -3682,7 +3930,7 @@ output_schema = \"schemas/plan.json\"
         assert_eq!(Config::default().tools.script, Policy::Ask);
         let cfg = Config::from_toml_str("[tools]\nscript = \"deny\"\n").unwrap();
         assert_eq!(cfg.tools.script, Policy::Deny);
-        let starter = Config::from_toml_str(STARTER_CONFIG).unwrap();
+        let starter = Config::from_toml_str(&super::tests::starter()).unwrap();
         assert_eq!(starter.tools.script, Policy::Ask);
         assert!(Config::from_toml_str("[tools]\nscript = \"yolo\"\n").is_err());
     }
@@ -3692,8 +3940,8 @@ output_schema = \"schemas/plan.json\"
         assert_eq!(Config::default().skills.index_budget_chars, 4000);
         let cfg = Config::from_toml_str("[skills]\nindex_budget_chars = 250\n").unwrap();
         assert_eq!(cfg.skills.index_budget_chars, 250);
-        assert!(STARTER_CONFIG.contains("[skills]"));
-        let starter = Config::from_toml_str(STARTER_CONFIG).unwrap();
+        assert!(starter().contains("[skills]"));
+        let starter = Config::from_toml_str(&super::tests::starter()).unwrap();
         assert_eq!(starter.skills.index_budget_chars, 4000);
     }
 
@@ -3707,14 +3955,13 @@ output_schema = \"schemas/plan.json\"
     }
 
     #[test]
-    fn the_starter_documents_the_context_files_without_sending_them() {
-        // Commented keys are documentation: the starter must still parse, and must not start
-        // sending a field a backend might reject.
-        let cfg = Config::from_toml_str(STARTER_CONFIG).unwrap();
+    fn the_starter_writes_the_context_file_settings() {
+        let text = starter();
+        let cfg = Config::from_toml_str(&text).unwrap();
         assert_eq!(cfg.user.memory_file, "MEMORY.md");
-        assert!(STARTER_CONFIG.contains("context_files_budget_chars"));
-        assert!(STARTER_CONFIG.contains("[user]"));
-        assert!(STARTER_CONFIG.contains("USER.md"));
+        for key in ["context_files_budget_chars", "[user]", "USER.md"] {
+            assert!(text.contains(key), "the shipped file names `{key}`");
+        }
     }
 
     // ---- routes (M12, slice 1) ----
@@ -4012,8 +4259,10 @@ model = \"cm\"
             e.contains("provider.delegate names `ghost`") && e.contains("default, cheap"),
             "{e}"
         );
-        let e = refusal(&WITH_AUX.replace("aux = \"cheap\"", "delegate = \"\""));
-        assert!(e.contains("provider.delegate is empty"), "{e}");
+        // Empty means unset, the same as an absent line — the shipped config writes it that way.
+        let c = parse(&WITH_AUX.replace("aux = \"cheap\"", "delegate = \"\""));
+        c.validate_routes()
+            .expect("an empty delegate is a config that loads");
         let e = refusal(
             "[[provider.route]]\nname=\"r\"\nbase_url=\"u\"\nmodel=\"m\"\ndelegate=\"r\"\n\
              [provider]\nfallback=[\"r\"]\n",
@@ -4031,7 +4280,7 @@ model = \"cm\"
         assert_eq!(Config::default().tools.delegate, Policy::Ask);
         let cfg = Config::from_toml_str("[tools]\ndelegate = \"deny\"\n").unwrap();
         assert_eq!(cfg.tools.delegate, Policy::Deny);
-        let starter = Config::from_toml_str(STARTER_CONFIG).unwrap();
+        let starter = Config::from_toml_str(&super::tests::starter()).unwrap();
         assert_eq!(starter.tools.delegate, Policy::Ask);
         assert!(Config::from_toml_str("[tools]\ndelegate = \"yolo\"\n").is_err());
     }
@@ -4058,8 +4307,13 @@ model = \"cm\"
             e.contains("provider.aux names `ghost`") && e.contains("default, cheap"),
             "{e}"
         );
-        let e = refusal(&WITH_AUX.replace("aux = \"cheap\"", "aux = \"\""));
-        assert!(e.contains("provider.aux is empty"), "{e}");
+        // Empty is not a misspelling to refuse any more: it is the shipped spelling of "no aux
+        // route", and the file a first install writes has it in it (`empty_is_none`). A name that
+        // is *set* and unknown is still refused, above.
+        let c = parse(&WITH_AUX.replace("aux = \"cheap\"", "aux = \"\""));
+        c.validate_routes()
+            .expect("an empty aux route is a config that loads");
+        assert!(c.chain().unwrap().aux.is_none());
     }
 
     #[test]

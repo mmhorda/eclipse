@@ -886,15 +886,15 @@ mod tests {
                 "and an unconfigured request carries it"
             );
         }
-        let starter = crate::config::Config::from_toml_str(crate::config::STARTER_CONFIG)
-            .expect("the starter config parses");
+        let shipped = crate::config::starter_config().expect("the starter config generates");
+        let starter = crate::config::Config::from_toml_str(&shipped).expect("it parses");
         assert_eq!(
             starter.provider.reasoning_effort.as_deref(),
             Some(SHIPPED_DEFAULT),
             "`config init` writes the same level on a live line"
         );
         assert!(
-            crate::config::STARTER_CONFIG.contains(SHIPPED_DEFAULT),
+            shipped.contains(&format!("reasoning_effort = \"{SHIPPED_DEFAULT}\"")),
             "and it is on a line a person can read"
         );
     }

@@ -3,6 +3,7 @@ mod bang;
 mod bg;
 mod compact_cli;
 mod cron_cli;
+mod docs_cli;
 mod farewell;
 mod gateway_cli;
 mod gateway_view;
@@ -509,6 +510,20 @@ enum ConfigCmd {
     },
     /// Comment a key out, so the file falls back to its default
     Unset { key: String },
+    /// The manual: every setting, what it does, and what it accepts
+    Docs {
+        /// `html` writes the page beside the config; `json` and `text` print to stdout
+        #[arg(long, value_name = "FORMAT", default_value = "html", value_parser = ["html", "json", "text"])]
+        format: String,
+        /// Write the page somewhere else; `-` prints it to stdout
+        #[arg(long, value_name = "PATH")]
+        out: Option<String>,
+        /// Open the page in a browser afterwards (html only)
+        #[arg(long)]
+        open: bool,
+    },
+    /// Explain one key: `eclipse config explain provider.temperature`
+    Explain { key: String },
     /// Report config keys that nothing in this build reads
     Check {
         /// Exit 1 when there is something to report, for a script or a CI step
@@ -2710,6 +2725,20 @@ async fn real_main() -> Result<()> {
                         report.dotenv.display()
                     );
                 }
+                // The manual, beside the config: a file with no prose in it is only friendly if
+                // the prose is written for you. Best effort — a manual that cannot be written must
+                // not fail the install that just worked.
+                match config::Config::load_with(Some(&report.config), &process_env)
+                    .ok()
+                    .map(|cfg| {
+                        docs_cli::write_page(&report.config, &cfg, env!("CARGO_PKG_VERSION"))
+                    }) {
+                    Some(Ok(page)) => println!("{} {}", style.green("wrote"), page.display()),
+                    _ => eprintln!(
+                        "could not write the manual beside {}; `eclipse config docs` writes it",
+                        report.config.display()
+                    ),
+                }
                 println!(
                     "Edit {} to set provider.base_url and provider.model; put keys in the \
                      .env and refer to them as ${{NAME}}.",
@@ -2717,6 +2746,53 @@ async fn real_main() -> Result<()> {
                 );
             }
             ConfigCmd::Path => println!("{}", config_target(&cli)?.display()),
+            ConfigCmd::Docs { format, out, open } => {
+                let cfg = load_config(&cli)?;
+                let version = env!("CARGO_PKG_VERSION");
+                let config_path = config_target(&cli)?;
+                match format.as_str() {
+                    "json" => print!("{}", docs_cli::json(&cfg)),
+                    "text" => print!("{}", docs_cli::text(&cfg)),
+                    _ => {
+                        let page = if let Some(target) = out.as_deref().filter(|t| *t != "-") {
+                            let path = std::path::PathBuf::from(target);
+                            if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+                                std::fs::create_dir_all(dir)
+                                    .with_context(|| format!("creating {}", dir.display()))?;
+                            }
+                            std::fs::write(&path, docs_cli::html(&cfg, version))
+                                .with_context(|| format!("writing {}", path.display()))?;
+                            path
+                        } else if out.as_deref() == Some("-") {
+                            print!("{}", docs_cli::html(&cfg, version));
+                            std::path::PathBuf::new()
+                        } else {
+                            docs_cli::write_page(&config_path, &cfg, version).with_context(
+                                || format!("writing the manual beside {}", config_path.display()),
+                            )?
+                        };
+                        if !page.as_os_str().is_empty() {
+                            println!("{} {}", style.green("wrote"), page.display());
+                            println!(
+                                "{}",
+                                style.dim(
+                                    "html for a person; `--format json` for a model, `--format text` for a pipe"
+                                )
+                            );
+                            if *open {
+                                let _ = std::process::Command::new("xdg-open").arg(&page).spawn();
+                            }
+                        }
+                    }
+                }
+            }
+            ConfigCmd::Explain { key } => {
+                let cfg = load_config(&cli)?;
+                match docs_cli::explain(&cfg, key) {
+                    Ok(text) => print!("{text}"),
+                    Err(message) => eprintln!("{message}"),
+                }
+            }
             ConfigCmd::Check { strict, json } => {
                 let cfg = load_config(&cli)?;
                 let code = check_config(&cfg, &cli, &style, *strict, *json)?;
