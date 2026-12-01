@@ -1644,6 +1644,7 @@ you> ...
 | `/id` | print the current session id (`(none yet)` before the first message) |
 | `/profile` | which profile this session is, from which file, under which home (`/profile list` shows every profile) |
 | `/gateway`, `/platforms` | what the gateway is doing: its state and age, the port it serves and whether it answers, the jobs and the newest run |
+| `/cron` | the scheduled jobs: the table, `/cron run <name>` to fire one now, `/cron logs <name> [n]` for its last runs |
 | `/reasoning` | how much the model thinks (`low` · `medium` · `high` · `none` …) and how much of it is drawn (`show` · `hide` · `clamp <n>`) |
 | `/yolo` | stop asking before every tool call, until `/yolo off` (`on` and `off` also work) |
 | `/status` | tokens, cache and timings for this process |
@@ -1791,6 +1792,51 @@ gateway: up
 - **Read-only.** Starting, stopping and restarting stay `eclipse gateway start|stop|restart`: done
   from inside a session they would take the store the turn is writing to out from under it. Nothing
   here writes a file, and the session store is never opened to count anything.
+
+## The scheduled jobs: `/cron`
+
+`eclipse cron list|run|add|remove` existed and the composer knew nothing about it, so looking at the
+table or firing a job before it fires itself meant leaving the session. `/cron` is that half — read
+verbs only:
+
+```console
+you> /cron
+job    schedule        next                  last
+brief  every day 07:30  in 4 h 12 m           3 h ago ok
+prices every hour      in 41 m               41 m ago ok
+scheduler: eclipse-cron.timer is enabled; the last tick was 41 m ago
+
+you> /cron run prices
+ok prices /home/you/.eclipse/cron/runs/prices/2026-12-01T0830.md
+said: Brent 74.10, down 0.8% (+212 more chars in /home/you/.eclipse/cron/runs/prices/2026-12-01T0830.md)
+exit code: 0
+```
+
+- **The table is `eclipse cron list`'s table**, printed by the same function, so the two cannot drift
+  apart by a column. The test compares the composer's output with the command's rather than with a
+  second copy of the strings.
+- **`/cron run <name>` runs the job in a child process** — the same `eclipse cron run <name>` the
+  timer invokes, with the job's own route, workspace and approval mode. It waits, because an exit
+  code that arrives later in another pane is not a report, and the composer is still there
+  afterwards. Its summary is the run file's own first line: nothing here reformats an answer.
+- **`/cron logs <name> [n]`** prints the last runs newest first, defaulting to the same five
+  `eclipse cron logs` defaults to.
+- **Adding and removing stay in the CLI.** A job is a file with a schedule and a tool policy, and
+  `cron add` validates the schedule and every named tool while it is typed; a whitespace grammar for
+  that is how someone ends up with a job that was *almost* right. `/cron add` refuses and names the
+  command.
+- **An unknown name lists the names that exist**, because "no job named `breg`" is a dead end when
+  the answer is one typo away.
+- **A session always wins the column.** Opening one from the list, from a find hit, `+ New session`,
+  or a run that starts one closes the cron pane; the pane is one view of the same column, not a
+  layer over it, and its button stops reading as pressed when it closes.
+- **The line under the table says what is firing it.** With no timer installed it says so and names
+  `eclipse cron install-timer`; a timer that is installed but not enabled says that, because a
+  timer that disappears at reboot is exactly how a job silently stops; a healthy one says when the
+  last tick was, and says nothing at all until a tick has happened. It is not the gateway's state:
+  the gateway deliberately does not tick cron (`schedule.rs`: *cron keeps its own timer so a wedged
+  tick cannot take the dashboard with it*), so saying "the scheduler is down" whenever the gateway
+  is down would be wrong in the normal case where a timer is firing jobs and no gateway is running.
 
 `/platforms` prints the same report and, under it, the platform table. There are no platforms yet —
 the gateway carries the dashboard API and the scheduler, and no messaging front end is attached to
@@ -3111,6 +3157,7 @@ row each (the command, its argument, one line of help; at most eight rows, then 
 | `/id` | show the current session id |
 | `/profile` | which profile, from which file, under which home (`/profile list` shows every profile) |
 | `/gateway`, `/platforms` | what the gateway is doing: state, age, port and whether it answers, job count and the newest run |
+| `/cron` | the scheduled jobs: the table, `/cron run <name>` to fire one now, `/cron logs <name> [n]` for its last runs |
 | `/reasoning` | how much it thinks (`low` · `medium` · `high` · `none` …) and how much is drawn (`show` · `hide` · `clamp <n>`) |
 | `/yolo` | stop asking before every tool call, until `/yolo off` (`on` and `off` also work) |
 | `/status` | tokens, cache, timings for this process |

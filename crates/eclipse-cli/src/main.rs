@@ -432,7 +432,7 @@ enum CronCmd {
     /// The most recent runs of a job, newest first
     Logs {
         name: String,
-        #[arg(long, default_value_t = 5)]
+        #[arg(long, default_value_t = cron_cli::DEFAULT_LOGS)]
         limit: usize,
         /// The runs as the dashboard reads them: the answer, the text, and how much more there is
         #[arg(long)]
@@ -1012,6 +1012,19 @@ fn repl_command(
             };
             ReplStep::Say(report.trim_end().to_string())
         }
+        // `#230`: the job table, and the two things you do to a job while working. Read verbs only
+        // — `add` and `remove` refuse and name the CLI, because a job is a file with a schedule and a
+        // tool policy, and validating that while it is typed is what `cron add` is for. The table is
+        // the one `eclipse cron list` prints, from the same function.
+        "/cron" => match place.and_then(|p| p.home.clone()) {
+            None => ReplStep::Refused(
+                "this session has no state directory, so there are no jobs to show".into(),
+            ),
+            Some(root) => match cron_cli::composer(place, &root, arg.trim(), out) {
+                Ok(said) => ReplStep::Say(said),
+                Err(why) => ReplStep::Refused(why.to_string()),
+            },
+        },
         "/set" => {
             let Some((at, Some(path))) = place.map(|p| (p, p.config.as_deref())) else {
                 return Some(ReplStep::Refused(

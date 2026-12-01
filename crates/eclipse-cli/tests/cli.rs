@@ -4698,6 +4698,177 @@ fn run_cmd(home: &std::path::Path, config_toml: &str, base: &str, args: &[&str])
         .unwrap()
 }
 
+/// `#230`: `/cron` in the composer is the table `eclipse cron list` prints — the same bytes, because
+/// both go through `cron_cli::table` — and it says what is not going to fire it.
+///
+/// The comparison is against the command's own stdout rather than a copy of the strings: a second
+/// copy is exactly what the issue asks not to grow.
+#[cfg(unix)]
+#[test]
+fn the_cron_verb_prints_the_table_the_command_prints() {
+    let home = tempfile::tempdir().unwrap();
+    let config = "[tools]\n";
+    let added = run_cmd(
+        home.path(),
+        config,
+        "http://127.0.0.1:9/v1",
+        &[
+            "cron",
+            "add",
+            "--name",
+            "brief",
+            "--schedule",
+            "every 1h",
+            "--prompt",
+            "summarise",
+        ],
+    );
+    assert!(added.status.success(), "{added:?}");
+
+    let listed = run_cmd(
+        home.path(),
+        config,
+        "http://127.0.0.1:9/v1",
+        &["cron", "list"],
+    );
+    let listed_text = String::from_utf8_lossy(&listed.stdout)
+        .trim_end()
+        .to_string();
+    assert!(listed_text.contains("brief"), "{listed_text}");
+
+    let said = repl_says(home.path(), config, "/cron\n/quit\n");
+    assert!(
+        said.contains(&listed_text),
+        "the composer's table is the command's table, byte for byte:\n-- command --\n{listed_text}\n-- composer --\n{said}"
+    );
+    // This scratch home has no timer unit, which is the "nothing is scheduling these" case.
+    assert!(
+        said.contains("scheduler:") && said.contains("install-timer"),
+        "the line under it names what is missing and how to fix it: {said}"
+    );
+}
+
+/// `/cron run <name>` fires the job, reports its exit code, and leaves the composer open.
+///
+/// `ECLIPSE_BIN` points at a stand-in, so what is being tested is the composer's half — spawn, wait,
+/// report — and not a model call. The follow-up command is the proof the session survived it.
+#[cfg(unix)]
+#[test]
+fn the_cron_verb_runs_a_job_and_stays_in_the_composer() {
+    use std::os::unix::fs::PermissionsExt;
+    let home = tempfile::tempdir().unwrap();
+    let config = "[tools]\n";
+    run_cmd(
+        home.path(),
+        config,
+        "http://127.0.0.1:9/v1",
+        &[
+            "cron",
+            "add",
+            "--name",
+            "brief",
+            "--schedule",
+            "every 1h",
+            "--prompt",
+            "summarise",
+        ],
+    );
+
+    // A stand-in that reports what it was asked and fails, so the exit code is not the happy one.
+    let stub = home.path().join("stand-in-eclipse");
+    std::fs::write(&stub, "#!/bin/sh\necho \"stand-in ran: $*\"\nexit 3\n").unwrap();
+    std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let said = repl_says_env(
+        home.path(),
+        config,
+        &[("ECLIPSE_BIN", stub.to_str().unwrap())],
+        "/cron run brief\n/id\n/quit\n",
+    );
+    assert!(
+        said.contains("stand-in ran: cron run brief"),
+        "the job's own child ran, with the job's name: {said}"
+    );
+    assert!(
+        said.contains("exit code: 3"),
+        "and its code is reported: {said}"
+    );
+    assert!(
+        said.contains("(none yet)"),
+        "the composer took the next command: {said}"
+    );
+
+    // An unknown name refuses, and says which names exist.
+    let refused = repl_says(home.path(), config, "/cron run breg\n/quit\n");
+    assert!(
+        refused.contains("breg") && refused.contains("`brief`"),
+        "{refused}"
+    );
+}
+
+/// `#230`: adding a job is the CLI's, and the refusal names the command.
+#[cfg(unix)]
+#[test]
+fn the_cron_verb_refuses_to_add_or_remove_and_names_the_cli() {
+    let home = tempfile::tempdir().unwrap();
+    let config = "[tools]\n";
+    let said = repl_says(
+        home.path(),
+        config,
+        "/cron add --name x\n/cron remove brief\n/quit\n",
+    );
+    assert!(said.contains("eclipse cron add"), "{said}");
+    assert!(said.contains("eclipse cron remove"), "{said}");
+    // Nothing was written: a refusal that still leaves a job behind is not a refusal.
+    assert!(
+        !home.path().join(".eclipse/cron/jobs.toml").exists(),
+        "no job file was created"
+    );
+}
+
+/// A REPL run on a scratch home with nothing typed at a terminal.
+fn repl_says(home: &std::path::Path, config_toml: &str, input: &str) -> String {
+    repl_says_env(home, config_toml, &[], input)
+}
+
+/// The same, with extra environment for the child.
+fn repl_says_env(
+    home: &std::path::Path,
+    config_toml: &str,
+    env: &[(&str, &str)],
+    input: &str,
+) -> String {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_eclipse"));
+    command
+        .env_clear()
+        .env("HOME", home)
+        .env("PATH", std::env::var("PATH").unwrap_or_default())
+        .env("ECLIPSE_BASE_URL", "http://127.0.0.1:9/v1")
+        .env("ECLIPSE_MODEL", "m")
+        .env("NO_COLOR", "1")
+        .env("ECLIPSE_CONFIG", home.join("c.toml"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (key, value) in env {
+        command.env(key, value);
+    }
+    let mut child = command.spawn().unwrap();
+    std::fs::write(home.join("c.toml"), config_toml).unwrap();
+    {
+        let stdin = child.stdin.as_mut().unwrap();
+        write!(stdin, "{input}").unwrap();
+        stdin.flush().unwrap();
+    }
+    drop(child.stdin.take());
+    let out = child.wait_with_output().unwrap();
+    format!(
+        "{}\n--stderr--\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    )
+}
+
 /// M13's done-when, end to end across two processes: a run that stops on a gate it cannot answer
 /// leaves the call on record, `approve` resolves it, the resumed run really executes it, and the
 /// transcript carries the approval as the tool result instead of "interrupted".

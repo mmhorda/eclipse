@@ -3530,6 +3530,82 @@ mod tests {
         );
     }
 
+    /// `#235`: the cron pane is one view of the main column, and every path that changes that view
+    /// closes it. The failure was structural — `main.cron` was a class only the cron button ever
+    /// cleared — so the test is structural too: each function that switches the column must route
+    /// through `setView`, which sets the class, the button and `aria-expanded` together.
+    ///
+    /// It cannot see a *new* function forgetting the call; what it can see is the three switches
+    /// that exist, and the shape of the helper they must use. The browser sequence is covered in
+    /// `TECHNICAL.md`'s dashboard notes and was driven for real when this landed.
+    #[tokio::test]
+    async fn every_view_switch_closes_the_cron_pane() {
+        let dir = tempfile::tempdir().unwrap();
+        let html = text(
+            router(state(dir.path(), true))
+                .oneshot(get_req("/", "localhost:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+
+        // The helper owns every dependent bit, so no caller can set one without the others.
+        let helper = function_body(&html, "setView").expect("setView is the one switch");
+        for bit in [
+            "main').classList.toggle('cron'",
+            "cronBtn.classList.toggle('on'",
+            "aria-expanded",
+            "cronPane.hidden",
+        ] {
+            assert!(helper.contains(bit), "`setView` sets {bit}: {helper}");
+        }
+        // And nothing else may write that class.
+        let writers = html.matches("classList.toggle('cron'").count();
+        assert_eq!(writers, 1, "the class is written in one place, not two");
+
+        // `showCron` is a thin rename, so the button and the interval cannot bypass the helper.
+        let wrapper = function_body(&html, "showCron").expect("showCron still exists");
+        assert!(
+            wrapper.contains("setView(open ? 'cron' : 'session')"),
+            "{wrapper}"
+        );
+
+        // The three paths that replace the column: a stored session, a new one, a run's first turn.
+        let loads = function_body(&html, "loadSession").expect("loadSession");
+        assert!(
+            loads.contains("setView('session')"),
+            "opening a session closes the pane: {loads}"
+        );
+        let new_session = html
+            .split("getElementById('new').addEventListener")
+            .nth(1)
+            .and_then(|rest| rest.split("\n  });").next())
+            .expect("the + New session handler");
+        assert!(new_session.contains("setView('session')"), "{new_session}");
+        let stream = html
+            .split("case 'session':")
+            .nth(1)
+            .and_then(|rest| rest.split("break;").next())
+            .expect("the SSE session case");
+        assert!(
+            stream.contains("setView('session')"),
+            "a run that starts a session takes the column: {stream}"
+        );
+    }
+
+    /// The body of `function <name>(`: a one-liner closes on its own line, a block at its indent.
+    fn function_body<'a>(html: &'a str, name: &str) -> Option<&'a str> {
+        let start = html.find(&format!("function {name}("))?;
+        let rest = &html[start..];
+        if let Some(line) = rest.split('\n').next() {
+            if line.contains('}') {
+                return Some(line);
+            }
+        }
+        let end = rest.find("\n  }")? + 3;
+        Some(&rest[..end])
+    }
+
     #[tokio::test]
     async fn rejects_foreign_host_and_origin() {
         let dir = tempfile::tempdir().unwrap();

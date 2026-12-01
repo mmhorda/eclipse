@@ -18,38 +18,29 @@ use eclipse_core::session::now_ms;
 use eclipse_core::tools::AllowAll;
 use std::path::Path;
 
-/// `eclipse cron list`: what is scheduled, what ran, and when it fires next.
+/// How many runs `logs` prints when nobody says: the CLI's flag default and `/cron logs`'s, named
+/// once so the two cannot disagree (#230).
+pub const DEFAULT_LOGS: usize = 5;
+
+/// The table: what is scheduled, what ran, and when it fires next.
 ///
-/// `--json` prints the same `cron::JobView` the dashboard renders. One struct, two renderings: a
-/// second formatting path would be a second place for "next" to mean something else.
-pub fn list(cfg: &Config, root: &Path, json: bool, style: &Style) -> Result<()> {
+/// Returned as text rather than printed, because two surfaces draw it — `eclipse cron list` and
+/// `/cron` (#230). The done-when there is that they are the *same* table, and the test compares
+/// this function's output against the command's rather than against a second copy of the strings.
+pub fn table(root: &Path, style: &Style) -> Result<String> {
     let jobs = cron::load(root)?;
     let state = cron::load_state(root)?;
     let now = now_ms() as i64;
-    if json {
-        let views = cron::views(root, now)?;
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "now_ms": now,
-                "jobs_file": cron::jobs_path(root).display().to_string(),
-                "jobs": views,
-            }))?
-        );
-        return Ok(());
-    }
     if jobs.is_empty() {
-        println!("{}", style.yellow("no jobs are scheduled."));
-        println!(
-            "  add one with `eclipse cron add --name brief --schedule \"daily 07:30\" \\\n\
+        return Ok(format!(
+            "{}\n  add one with `eclipse cron add --name brief --schedule \"daily 07:30\" \\\n\
              --prompt \"...\"`, or edit {}",
+            style.yellow("no jobs are scheduled."),
             cron::jobs_path(root).display()
-        );
-        return Ok(());
+        ));
     }
-    let now = now_ms() as i64;
     let name_w = jobs.iter().map(|j| j.name.len()).max().unwrap_or(4).max(4);
-    println!(
+    let mut out = format!(
         "{:<name_w$}  {:<18}  {:<20}  last",
         "job",
         "schedule",
@@ -69,15 +60,34 @@ pub fn list(cfg: &Config, root: &Path, json: bool, style: &Style) -> Result<()> 
             (None, _) => "never".to_string(),
             (Some(outcome), None) => outcome.clone(),
         };
-        println!(
-            "{:<name_w$}  {:<18}  {:<20}  {}",
+        out.push_str(&format!(
+            "\n{:<name_w$}  {:<18}  {:<20}  {}",
             job.name,
             job.schedule.describe(),
             next,
             last,
             name_w = name_w
-        );
+        ));
     }
+    Ok(out)
+}
+
+/// `eclipse cron list`: the shared table, plus the one note only this command can be given.
+pub fn list(cfg: &Config, root: &Path, json: bool, style: &Style) -> Result<()> {
+    if json {
+        let now = now_ms() as i64;
+        let views = cron::views(root, now)?;
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "now_ms": now,
+                "jobs_file": cron::jobs_path(root).display().to_string(),
+                "jobs": views,
+            }))?
+        );
+        return Ok(());
+    }
+    println!("{}", table(root, style)?);
     if cfg.route_pin.is_some() {
         println!(
             "\n{}",
@@ -511,12 +521,11 @@ pub fn remove(root: &Path, name: &str, style: &Style) -> Result<()> {
 /// `--json` hands the page the same `cron::RunView` — the answer, the beginning of the text and how
 /// long the rest is — so neither surface has to parse a run file to know what happened.
 pub fn logs(root: &Path, name: &str, limit: usize, json: bool, style: &Style) -> Result<()> {
-    let jobs = cron::load(root)?;
-    if !jobs.iter().any(|j| j.name == name) {
-        bail!("no job named `{name}`");
-    }
-    let runs = cron::runs(root, name, limit);
     if json {
+        if !cron::load(root)?.iter().any(|j| j.name == name) {
+            bail!("no job named `{name}`");
+        }
+        let runs = cron::runs(root, name, limit);
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
@@ -527,15 +536,41 @@ pub fn logs(root: &Path, name: &str, limit: usize, json: bool, style: &Style) ->
         );
         return Ok(());
     }
-    if runs.is_empty() {
-        println!("{}", style.dim("no runs yet"));
-        return Ok(());
-    }
-    for run in runs {
-        println!("{}  {}", style.dim(&run.at), run.answer);
-        println!("    {}", style.dim(&run.path));
-    }
+    println!("{}", log_text(root, name, limit, style)?);
     Ok(())
+}
+
+/// The same lines `eclipse cron logs` prints, for `/cron logs` (#230).
+pub fn log_text(root: &Path, name: &str, limit: usize, style: &Style) -> Result<String> {
+    if !cron::load(root)?.iter().any(|j| j.name == name) {
+        bail!("no job named `{name}`; {}", names(root)?);
+    }
+    let runs = cron::runs(root, name, limit);
+    if runs.is_empty() {
+        return Ok(style.dim("no runs yet"));
+    }
+    Ok(runs
+        .iter()
+        .map(|run| {
+            format!(
+                "{}  {}\n    {}",
+                style.dim(&run.at),
+                run.answer,
+                style.dim(&run.path)
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+/// The names that exist, for a refusal that says what to type instead of only what was wrong.
+pub fn names(root: &Path) -> Result<String> {
+    let jobs = cron::load(root)?;
+    if jobs.is_empty() {
+        return Ok("no jobs are scheduled".to_string());
+    }
+    let list: Vec<String> = jobs.iter().map(|j| format!("`{}`", j.name)).collect();
+    Ok(format!("jobs: {}", list.join(", ")))
 }
 
 /// The systemd user units, written where `systemctl --user` looks for them.
@@ -724,6 +759,209 @@ fn expand_path(text: &str) -> std::path::PathBuf {
     std::path::PathBuf::from(text)
 }
 
+/// Whether anything is firing jobs, read off the filesystem.
+///
+/// `#230` asks the composer's table to say "the scheduler is not running" when it is not. The honest
+/// source for that is **not** the gateway: `eclipse-gateway` deliberately does not tick cron
+/// (`schedule.rs`: "cron keeps its own timer so a wedged tick cannot take the dashboard with it"), so
+/// a gateway that is down has no bearing on whether a job fires. What fires jobs is the systemd user
+/// timer `cron install-timer` writes, and a unit file plus its enablement symlink answer that
+/// question without starting a process.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Scheduler {
+    /// The timer unit file, when `cron install-timer` has been run.
+    pub timer: Option<std::path::PathBuf>,
+    /// Whether that timer is wanted by `default.target` — installed is not the same as enabled, and
+    /// a timer that vanishes at reboot is exactly how a job silently stops.
+    pub enabled: bool,
+    /// The newest `last_started_ms` across the jobs: evidence of a tick, not an intent to tick.
+    pub last_tick_ms: Option<i64>,
+}
+
+/// What is scheduling these jobs, from the units on disk and the state file.
+pub fn scheduler(root: &Path) -> Scheduler {
+    let units = units_dir().ok();
+    let timer = units
+        .as_ref()
+        .map(|dir| dir.join(TIMER_NAME))
+        .filter(|path| path.is_file());
+    let enabled = units
+        .as_ref()
+        .map(|dir| dir.join("default.target.wants").join(TIMER_NAME))
+        .is_some_and(|path| path.exists());
+    let last_tick_ms = cron::load_state(root)
+        .map(|state| {
+            state
+                .jobs
+                .values()
+                .filter_map(|entry| entry.last_started_ms)
+                .max()
+        })
+        .ok()
+        .flatten();
+    Scheduler {
+        timer,
+        enabled,
+        last_tick_ms,
+    }
+}
+
+/// The line under the table when nothing is going to fire it, or `None` when something is.
+///
+/// Silent in the healthy case on purpose: a table that shouts "running" every time teaches people to
+/// stop reading the line that matters.
+pub fn scheduler_note(sched: &Scheduler, style: &Style) -> Option<String> {
+    let now = now_ms() as i64;
+    match (&sched.timer, sched.enabled) {
+        (Some(_), true) => sched.last_tick_ms.map(|at| {
+            style.dim(&format!(
+                "scheduler: {} is enabled; the last tick was {}",
+                TIMER_NAME,
+                describe_when_past(at, now)
+            ))
+        }),
+        (Some(_), false) => Some(format!(
+            "scheduler: {} is installed but not enabled, so nothing fires after a reboot — \
+             `systemctl --user enable --now {TIMER_NAME}`",
+            TIMER_NAME
+        )),
+        (None, _) => Some(
+            "scheduler: nothing is installed to run these, so a job fires only when you ask — \
+             `eclipse cron install-timer` installs it"
+                .to_string(),
+        ),
+    }
+}
+
+/// Where the `eclipse` binary is, for the one thing this process should not do in-process.
+///
+/// `/cron run` spawns `eclipse cron run <name>` rather than driving an agent inside the composer, so
+/// the job runs with its own route, workspace and approval mode — the same binary the timer invokes,
+/// which is the only way a hand-run and a scheduled run cannot drift. `ECLIPSE_BIN` first so a test
+/// can point at a stand-in.
+fn eclipse_bin() -> std::path::PathBuf {
+    if let Some(path) = std::env::var_os("ECLIPSE_BIN") {
+        return std::path::PathBuf::from(path);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let beside = dir.join("eclipse");
+            if beside.is_file() {
+                return beside;
+            }
+        }
+    }
+    std::path::PathBuf::from("eclipse")
+}
+
+/// `/cron run <name>`: fire one job now, in a child process, and report what it did.
+///
+/// Waits: the issue asks for the exit code, and an exit code that arrives later in another pane is
+/// not a report. The job's own lines come from the child, its summary from the run file the child
+/// wrote — so nothing here re-renders a job's answer.
+pub fn run_now(
+    place: Option<&eclipse_core::config::Where>,
+    root: &Path,
+    name: &str,
+    style: &Style,
+) -> Result<String> {
+    if !cron::load(root)?.iter().any(|j| j.name == name) {
+        bail!("no job named `{name}`; {}", names(root)?);
+    }
+    let mut command = std::process::Command::new(eclipse_bin());
+    if let Some(profile) = place.and_then(|p| p.profile.as_deref()) {
+        command.arg("--profile").arg(profile);
+    }
+    let output = command
+        .args(["cron", "run", name])
+        .output()
+        .map_err(|e| anyhow::anyhow!("could not start {}: {e}", eclipse_bin().display()))?;
+    let mut out = String::from_utf8_lossy(&output.stdout)
+        .trim_end()
+        .to_string();
+    let err = String::from_utf8_lossy(&output.stderr)
+        .trim_end()
+        .to_string();
+    if !err.is_empty() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(err.trim_end());
+    }
+    let code = output.status.code().unwrap_or(-1);
+    // The run file is the summary: the answer's first line and how much more of it there is.
+    if let Some(run) = cron::runs(root, name, 1).first() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&format!(
+            "{} {}{}",
+            style.dim("said:"),
+            run.answer,
+            if run.truncated || run.chars > run.answer.chars().count() {
+                format!(" (+{} more chars in {})", run.chars, run.path)
+            } else {
+                String::new()
+            }
+        ));
+    }
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "{} {}",
+        style.dim("exit code:"),
+        if code == 0 {
+            style.green("0")
+        } else {
+            style.red(&code.to_string())
+        }
+    ));
+    Ok(out)
+}
+
+/// Everything `/cron` can be asked, as text (#230).
+///
+/// Read verbs only. Adding a job stays in the CLI: `cron add` validates the schedule and the tool
+/// name against the schema while it is typed, and a whitespace grammar for that is how somebody ends
+/// up with a job that was almost right.
+pub fn composer(
+    place: Option<&eclipse_core::config::Where>,
+    root: &Path,
+    arg: &str,
+    style: &Style,
+) -> Result<String> {
+    let words: Vec<&str> = arg.split_whitespace().collect();
+    match words.as_slice() {
+        [] => {
+            let mut out = table(root, style)?;
+            if let Some(note) = scheduler_note(&scheduler(root), style) {
+                out.push('\n');
+                out.push('\n');
+                out.push_str(&note);
+            }
+            Ok(out)
+        }
+        ["run", name, ..] => run_now(place, root, name, style),
+        ["logs", name] => log_text(root, name, DEFAULT_LOGS, style),
+        ["logs", name, count, ..] => {
+            let limit = count.parse::<usize>().map_err(|_| {
+                anyhow::anyhow!("`{count}` is not a number of lines; `eclipse cron logs {name} -n {count}`")
+            })?;
+            log_text(root, name, limit, style)
+        }
+        ["add", ..] => bail!(
+            "a job is a file with a schedule and a tool policy: `eclipse cron add --name ... --schedule ... --prompt ...`"
+        ),
+        ["remove", ..] | ["rm", ..] => {
+            bail!("`eclipse cron remove <name>` — removing is a file change, and the CLI is where a file changes")
+        }
+        [other, ..] => bail!(
+            "`/cron` shows the table, `/cron run <name>` and `/cron logs <name> [n]`; `{other}` is not one of those"
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -765,6 +1003,159 @@ mod tests {
             plain.tools.workspace_root,
             Some(std::path::PathBuf::from("/work"))
         );
+    }
+
+    /// `#230`: the composer's table is the command's table, not a second rendering of the same
+    /// facts. The two surfaces are compared as bytes here; the end-to-end test in `tests/cli.rs`
+    /// does the same through the built binary.
+    #[test]
+    fn the_composer_shows_the_table_the_command_prints() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        cron::append_job(root, &job(None)).unwrap();
+        let style = Style::plain();
+
+        let tabled = table(root, &style).unwrap();
+        let composed = composer(None, root, "", &style).unwrap();
+        assert!(
+            composed.starts_with(&tabled),
+            "the same table, then whatever the scheduler has to say:\n{tabled}\n---\n{composed}"
+        );
+        // Whatever follows is the scheduler line, or nothing at all — never a second table.
+        let rest = composed.strip_prefix(&tabled).unwrap().trim();
+        assert!(
+            rest.is_empty() || rest.starts_with("scheduler:"),
+            "only the scheduler line may follow: {rest:?}"
+        );
+    }
+
+    /// The three states of "is anything firing this", said by a pure function so the answer does not
+    /// depend on what this machine happens to have installed.
+    #[test]
+    fn the_scheduler_line_names_the_thing_that_is_missing() {
+        let style = Style::plain();
+        let timer = std::path::PathBuf::from("/home/x/.config/systemd/user/eclipse-cron.timer");
+
+        let none = scheduler_note(
+            &Scheduler {
+                timer: None,
+                enabled: false,
+                last_tick_ms: None,
+            },
+            &style,
+        )
+        .unwrap();
+        assert!(none.contains("nothing is installed"), "{none}");
+        assert!(
+            none.contains("eclipse cron install-timer"),
+            "it says how to fix it: {none}"
+        );
+
+        let off = scheduler_note(
+            &Scheduler {
+                timer: Some(timer.clone()),
+                enabled: false,
+                last_tick_ms: None,
+            },
+            &style,
+        )
+        .unwrap();
+        assert!(off.contains("installed but not enabled"), "{off}");
+
+        let on = scheduler_note(
+            &Scheduler {
+                timer: Some(timer),
+                enabled: true,
+                last_tick_ms: Some(now_ms() as i64 - 90_000),
+            },
+            &style,
+        )
+        .unwrap();
+        assert!(on.contains("is enabled"), "{on}");
+        assert!(on.contains("last tick"), "{on}");
+
+        // Enabled, and no tick recorded yet: nothing to claim, so nothing is said.
+        assert_eq!(
+            scheduler_note(
+                &Scheduler {
+                    timer: Some(std::path::PathBuf::from("/u/eclipse-cron.timer")),
+                    enabled: true,
+                    last_tick_ms: None,
+                },
+                &style,
+            ),
+            None
+        );
+    }
+
+    /// A name that does not exist refuses with the names that do, because "no job named `breg`" is a
+    /// dead end when the answer is one typo away.
+    #[test]
+    fn an_unknown_job_name_lists_the_ones_that_exist() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        cron::append_job(root, &job(None)).unwrap();
+        let style = Style::plain();
+        for asked in ["logs breg", "run breg"] {
+            let refused = composer(None, root, asked, &style).unwrap_err().to_string();
+            assert!(refused.contains("breg"), "{refused}");
+            assert!(
+                refused.contains("`brief`"),
+                "the names that exist: {refused}"
+            );
+        }
+    }
+
+    /// Writing a job stays in the CLI, and the refusal says which command — a composer that silently
+    /// accepted a half-valid schedule would be the worst of both shapes.
+    #[test]
+    fn adding_and_removing_refuse_and_name_the_cli() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        let style = Style::plain();
+        let added = composer(None, root, "add --name x", &style)
+            .unwrap_err()
+            .to_string();
+        assert!(added.contains("eclipse cron add"), "{added}");
+        let removed = composer(None, root, "remove brief", &style)
+            .unwrap_err()
+            .to_string();
+        assert!(removed.contains("eclipse cron remove"), "{removed}");
+        // And a word that is not a verb at all says what the verb does take.
+        let other = composer(None, root, "watch", &style)
+            .unwrap_err()
+            .to_string();
+        assert!(other.contains("/cron run <name>"), "{other}");
+    }
+
+    /// `[n]` is honoured and the bare form uses the same default the CLI flag does — the constant is
+    /// the flag's `default_value_t`, so the two cannot drift.
+    #[test]
+    fn logs_defaults_to_the_flag_default_and_honours_a_count() {
+        let home = tempfile::tempdir().unwrap();
+        let root = home.path();
+        cron::append_job(root, &job(None)).unwrap();
+        let style = Style::plain();
+        for minute in 0..7 {
+            cron::write_run(
+                root,
+                "brief",
+                1_700_000_000_000 + minute * 60_000,
+                &format!("# brief — run {minute}\n\n---\n\nanswer {minute}\n"),
+            )
+            .unwrap();
+        }
+        let bare = log_text(root, "brief", DEFAULT_LOGS, &style).unwrap();
+        assert_eq!(bare.matches("answer ").count(), DEFAULT_LOGS, "{bare}");
+        let two = log_text(root, "brief", 2, &style).unwrap();
+        assert_eq!(two.matches("answer ").count(), 2, "{two}");
+        // The composer's own parsing reaches the same function.
+        let through = composer(None, root, "logs brief 2", &style).unwrap();
+        assert_eq!(through, two);
+        let unparsable = composer(None, root, "logs brief nine", &style)
+            .unwrap_err()
+            .to_string();
+        assert!(unparsable.contains("-n nine"), "{unparsable}");
     }
 
     /// `~/notes` is what a person types, and `add` accepts it — so `run` has to expand it too, or

@@ -2644,6 +2644,45 @@ config does not stop startup: the agent is absent, `/healthz` reports
 | `POST /api/cron/:name/run` | login + CSRF | spawns `<eclipse> cron run <name>` and answers **202** `{started, pid, enabled}`; 404 unknown, 500 naming the binary when it cannot be started |
 | `GET /api/cron/:name/logs?limit=3` | login | `{job, runs_dir, runs: [RunView]}` — `answer` (first line, cut at 160), `text` (cut at 4 000), `chars`, `truncated`, `path`; `limit` clamps to 1–20 |
 
+**`/cron` in the composer (#230).** One renderer, two surfaces. `cron_cli::table(root, style)` and
+`log_text(root, name, limit, style)` return text; `cron list` and `cron logs` print it, and
+`cron_cli::composer` composes it for both fronts. `DEFAULT_LOGS` is the const the `--limit` flag's
+`default_value_t` names, so "the same number of lines" is one value rather than two literals that
+agree today.
+
+- **`/cron run <name>` spawns, it does not drive.** `run_now` executes `<sibling>/eclipse
+  [--profile p] cron run <name>` and waits, so a hand-run uses the same binary, route, workspace and
+  approval mode the timer uses; `ECLIPSE_BIN` overrides the path for a test. It reports the child's
+  lines plus the newest run file's first line — the summary is the run's, not a re-render of it.
+- **The scheduler line is not the gateway's state.** `eclipse-gateway` does not tick cron
+  (`schedule.rs`), so gateway-down and nothing-firing are different facts. `cron_cli::scheduler`
+  reads the timer unit and its `default.target.wants` symlink (installed is not enabled) and the
+  newest `last_started_ms` (evidence of a tick, not an intent), all from disk — no subprocess, so it
+  still answers when systemd is not the thing that is broken. `scheduler_note` is pure over those
+  three states.
+- **`cron logs`'s existence check moved into `log_text`**, so `/cron logs` cannot print "no runs yet"
+  for a job that does not exist.
+- A new command moves the same six assertions as every other one: `COMMANDS` plus its three order
+  lists in `commands.rs`, `repl.rs`'s bare-slash list, `tui/mod.rs`'s `menu_names` list and the
+  `len()` after two backspaces (18 → 19), and both command tables in `USER.md`. Inserting after
+  `/gateway` leaves the help-column `nth(1)`/`nth(5)` indices alone.
+- Test rows: the composer's table is `cron list`'s stdout byte for byte and only a `scheduler:` line
+  may follow it (unit and `tests/cli.rs`); the three scheduler states, and silence when a timer is
+  enabled but has not ticked; an unknown name lists the names that exist; `add`/`remove` refuse
+  naming the CLI and create no file; `[n]` is honoured and the bare form equals `DEFAULT_LOGS`;
+  `/cron run` reports a stand-in's exit code 3 and the composer takes the next command.
+
+**One column, one view (#235).** `main.cron` hides `#log`, `#stats`, `#status`, `#form`, `#thinkbar`,
+`#notice` and `#open`, and it used to be a class only the cron button wrote — so a session row could
+swap the transcript in behind a pane nothing would remove. `setView(view)` is now the single writer:
+it sets the class, `cronBtn.classList.on`, `aria-expanded`, `cronPane.hidden` and `cronOpen`, and
+`showCron(open)` is a one-line rename of it. The three switches that replace the column — `loadSession`,
+the `+ New session` handler, and the SSE `case 'session'` — all call `setView('session')`. The test is
+structural for that reason: it asserts the helper owns every dependent bit, that `classList.toggle('cron'`
+appears exactly once in the page, and that each of the three switches calls it. Removing any one call
+fails it (checked by mutation). It cannot see a *future* switch forgetting the call, which is what the
+helper is for; a browser run is the only thing that would.
+
 **Cron in the dashboard (#167).** One store, two front ends, and the boundary is `cron::Draft`:
 the page's form and `cron add` both fill it in and both call `to_job()`, so "what a job is" is
 decided once — name alphabet, a schedule `Schedule::parse` accepts, a non-empty prompt, a `workdir`
