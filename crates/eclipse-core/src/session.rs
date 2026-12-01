@@ -1144,6 +1144,50 @@ impl SessionStore {
         })
     }
 
+    /// Record what a model that can see said about one picture on a stored message (`#346`).
+    ///
+    /// Written once, on the turn that attached the picture, and read back by every later request.
+    /// Without it a session that once attached a screenshot pays for the same description on every
+    /// turn afterwards, and the prompt for a past turn changes under the conversation that is still
+    /// talking about it — two ways to be wrong, both silent.
+    pub fn set_image_seen(&self, id: &str, seq: u64, index: usize, text: &str) -> Result<()> {
+        validate_id(id)?;
+        let seq = i64::try_from(seq)
+            .map_err(|_| Error::Session(format!("sequence {seq} is out of range")))?;
+        self.with_db(|db| {
+            let row: Option<String> = db
+                .conn
+                .query_row(
+                    "SELECT body FROM messages WHERE session_id = ?1 AND seq = ?2",
+                    params![id, seq],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(body) = row else {
+                // The message is gone with its session. The description was for a turn that
+                // already happened; losing the note about it is not a reason to fail the run.
+                return Ok(());
+            };
+            let mut message: crate::message::Message = serde_json::from_str(&body)
+                .map_err(|e| Error::Session(format!("a stored message did not decode: {e}")))?;
+            let Some(image) = message.images.get_mut(index) else {
+                return Ok(());
+            };
+            image.seen = Some(text.to_string());
+            let encoded = serde_json::to_string(&message)
+                .map_err(|e| Error::Session(format!("a message did not encode: {e}")))?;
+            db.conn.execute(
+                "UPDATE messages SET body = ?3 WHERE session_id = ?1 AND seq = ?2",
+                params![id, seq, encoded],
+            )?;
+            db.conn.execute(
+                "UPDATE messages_fts SET content = ?3 WHERE session_id = ?1 AND seq = ?2",
+                params![id, seq, searchable(&message)],
+            )?;
+            Ok(())
+        })
+    }
+
     /// The last turn's numbers for one session, or `None` — never having run and having lost the
     /// record are the same answer here, because both mean "there is nothing honest to show".
     pub fn last_cost(&self, id: &str) -> Result<Option<TurnCost>> {

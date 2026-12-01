@@ -57,6 +57,16 @@ pub trait ChatProvider: Send + Sync {
     fn take_usage(&self) -> Option<TurnUsage> {
         None
     }
+
+    /// Whether this provider's manifest claims it can read a picture (`#346`).
+    ///
+    /// `false` by default, which is the honest answer for anything that is not an
+    /// OpenAI-compatible client with a profile: a test double or an embedder cannot see, and
+    /// `[vision] mode = "native"` against one refuses the attach instead of sending bytes into a
+    /// void.
+    fn can_see(&self) -> bool {
+        false
+    }
 }
 
 /// The optional knobs `[provider]` exposes: *what we want* sent. The wire profile is the
@@ -594,8 +604,23 @@ impl OpenAiProvider {
             .enumerate()
             .map(|(i, m)| {
                 let mut v = serde_json::to_value(m).expect("a message serializes");
-                if !self.profile.send_reasoning || i < live_from {
-                    if let Some(obj) = v.as_object_mut() {
+                if let Some(obj) = v.as_object_mut() {
+                    // `#346`: a picture is a content part on the wire, never a key of its own.
+                    // A message without pictures takes no branch here and serialises to exactly
+                    // the bytes it did before this existed — the whole history passes through
+                    // this loop, so one changed byte throws away every warm prefix cache.
+                    if !m.images.is_empty() {
+                        obj.remove("images");
+                        match m.wire_content() {
+                            Some(content) => {
+                                obj.insert("content".to_string(), content);
+                            }
+                            None => {
+                                obj.remove("content");
+                            }
+                        }
+                    }
+                    if !self.profile.send_reasoning || i < live_from {
                         obj.remove("reasoning_content");
                     }
                 }
@@ -993,6 +1018,10 @@ impl OpenAiProvider {
 
 #[async_trait]
 impl ChatProvider for OpenAiProvider {
+    fn can_see(&self) -> bool {
+        self.profile.vision == Some(true)
+    }
+
     async fn chat(&self, messages: &[Message], tools: &[ToolSpec]) -> Result<Message> {
         let started = std::time::Instant::now();
         let resp = self.send(&self.request_body(messages, tools)).await?;

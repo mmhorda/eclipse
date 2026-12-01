@@ -2479,9 +2479,12 @@ const MAX_ATTACHED_CHARS: usize = 192 * 1024;
 ///
 /// `Err` is a sentence for the operator, not a 500: every refusal here is something the page could
 /// have prevented, and the point of the sentence is that it says which item and why.
-fn compose_attachments(message: &str, items: &[Attachment]) -> Result<String, String> {
+fn compose_attachments(
+    message: &str,
+    items: &[Attachment],
+) -> Result<(String, Vec<eclipse_core::message::ImagePart>), String> {
     if items.is_empty() {
-        return Ok(message.to_string());
+        return Ok((message.to_string(), Vec::new()));
     }
     if items.len() > MAX_ATTACHMENTS {
         return Err(format!(
@@ -2490,6 +2493,7 @@ fn compose_attachments(message: &str, items: &[Attachment]) -> Result<String, St
         ));
     }
     let mut blocks: Vec<String> = Vec::new();
+    let mut pictures: Vec<eclipse_core::message::ImagePart> = Vec::new();
     let mut added = 0usize;
     for item in items {
         let name = if item.name.trim().is_empty() {
@@ -2534,10 +2538,20 @@ fn compose_attachments(message: &str, items: &[Attachment]) -> Result<String, St
                 }
                 format!("--- attached link: {url} (fetch it if you need it) ---")
             }
+            // `#346`: a picture is the one kind that is neither a reference nor text, so it
+            // travels as the message's own part and never as a line in the composed body. Its
+            // block is a line saying so — the words still have to read sensibly if a model is
+            // being sent a description instead.
+            "image" => {
+                let parts = image_parts(std::slice::from_ref(item))?;
+                let part = parts.into_iter().next().expect("one item, one part");
+                pictures.push(part.clone());
+                format!("--- attached picture: {} ({}) ---", name, part.mime)
+            }
             other => {
                 return Err(format!(
                     "this page cannot attach {other} yet: the request has no part for one, so it would \
-                     be dropped rather than read. Attach a file, a path or a link."
+                     be dropped rather than read. Attach a file, a picture, a path or a link."
                 ))
             }
         };
@@ -2553,11 +2567,74 @@ fn compose_attachments(message: &str, items: &[Attachment]) -> Result<String, St
     // separate them from.
     let blocks = blocks.join("\n\n");
     let head = message.trim_end();
-    Ok(if head.is_empty() {
+    let text = if head.is_empty() {
         blocks
     } else {
         format!("{head}\n\n{blocks}")
-    })
+    };
+    Ok((text, pictures))
+}
+
+/// The picture types a page may attach, and how big one may carry (`#346`).
+///
+/// Checked here rather than left to the model: a 40 MB phone photo becomes a 54 MB data URL that
+/// rides in the request body and in every later request's history, and the symptom would be
+/// "the dashboard got slow", months later. The cap is on the decoded size.
+const MAX_PICTURE_BYTES: usize = 2 * 1024 * 1024;
+const PICTURE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif"];
+
+/// Turn the composer's `image` rows into parts the message can carry.
+///
+/// A picture has to arrive as a `data:` URL, because the page is the only thing that has read it:
+/// a path would be a reference the model resolves with `read_file` (a tool call the user sees, and
+/// a confinement question), and a URL would be `fetch`. Neither is a picture.
+fn image_parts(items: &[Attachment]) -> Result<Vec<eclipse_core::message::ImagePart>, String> {
+    let mut out = Vec::new();
+    for item in items {
+        let name = if item.name.trim().is_empty() {
+            "picture".to_string()
+        } else {
+            item.name.trim().to_string()
+        };
+        let url = item.value.trim();
+        let Some(rest) = url.strip_prefix("data:") else {
+            return Err(format!(
+                "{name}: a picture has to come from the page's own file picker (a data: URL); \
+                 attach it as a path if the agent should read the file itself"
+            ));
+        };
+        let Some((meta, payload)) = rest.split_once(',') else {
+            return Err(format!("{name}: that data URL has no body"));
+        };
+        let mut bits = meta.split(';');
+        let mime = bits.next().unwrap_or("").to_ascii_lowercase();
+        if !bits.any(|bit| bit.eq_ignore_ascii_case("base64")) {
+            return Err(format!("{name}: only base64 data URLs are accepted"));
+        }
+        if !PICTURE_TYPES.contains(&mime.as_str()) {
+            return Err(format!(
+                "{name}: {mime} is not a picture this build can carry ({}). Convert it, or \
+                 attach it as a path and let the agent decide",
+                PICTURE_TYPES.join(", ")
+            ));
+        }
+        // Three bytes per four base64 characters, rounded up: a bound for the message, not a
+        // decoder. The cap is what has to hold, and being a byte out either way does not matter.
+        let bytes = payload.len() / 4 * 3 + 3;
+        if bytes > MAX_PICTURE_BYTES {
+            return Err(format!(
+                "{name}: about {} KB, and a picture may be at most {} KB",
+                bytes / 1024,
+                MAX_PICTURE_BYTES / 1024
+            ));
+        }
+        out.push(eclipse_core::message::ImagePart::new(
+            name,
+            mime,
+            url.to_string(),
+        ));
+    }
+    Ok(out)
 }
 
 enum Out {
@@ -2721,7 +2798,7 @@ async fn chat(
     // the chips were in (#239). A refusal here is a sentence — a path that is not one, a file over
     // the cap, a kind the wire has no part for — because every one of them is something the page
     // could have caught and the person should be told about rather than see a 500.
-    let message = compose_attachments(&req.message, &req.attachments)
+    let (message, pictures) = compose_attachments(&req.message, &req.attachments)
         .map_err(|e| error(StatusCode::BAD_REQUEST, e))?;
     let Some(agent) = st.agent.clone() else {
         return Err(error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)));
@@ -2777,6 +2854,9 @@ async fn chat(
         // The dashboard process outlives the turn, and the name it writes shows up in the sidebar
         // a few seconds later: this is exactly the surface the naming call is for.
         title: true,
+        // `#346`: the pictures ride on the user message the run stores, so the transcript still
+        // shows them and `[vision]` decides what the model is sent.
+        images: pictures,
     };
     // `#264`: the denominator and the tripwire are facts about the run, not about a turn, so they
     // are read once, here — before the agent is moved into the task. Each `stats` event then hands
@@ -3352,6 +3432,7 @@ mod tests {
         let app = router(st);
 
         let r = app
+            .clone()
             .oneshot(get_req(&format!("/api/sessions/{id}"), "127.0.0.1:8787"))
             .await
             .unwrap();
@@ -3422,6 +3503,7 @@ mod tests {
         let app = router(st);
 
         let r = app
+            .clone()
             .oneshot(get_req(&format!("/api/sessions/{id}"), "127.0.0.1:8787"))
             .await
             .unwrap();
@@ -3470,6 +3552,7 @@ mod tests {
         let app = router(st);
 
         let r = app
+            .clone()
             .oneshot(get_req(&format!("/api/sessions/{id}"), "127.0.0.1:8787"))
             .await
             .unwrap();
@@ -3841,6 +3924,7 @@ mod tests {
         let app = router(state_with(dir.path(), true, Some(path.clone())));
         let (jar, csrf) = sign_in(&app).await;
         let r = app
+            .clone()
             .oneshot(
                 HttpRequest::post("/api/settings")
                     .header("host", "127.0.0.1:8787")
@@ -4757,6 +4841,7 @@ mod tests {
             assert_eq!(r.status(), StatusCode::OK, "{uri} with cookie");
         }
         let r = app
+            .clone()
             .oneshot(anon("GET", "/healthz").body(Body::empty()).unwrap())
             .await
             .unwrap();
@@ -4835,6 +4920,7 @@ mod tests {
             .unwrap()
             .contains("Max-Age=0"));
         let r = app
+            .clone()
             .oneshot(
                 anon("GET", "/api/sessions")
                     .header("cookie", cookie)
@@ -6428,6 +6514,7 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
         let r = app
+            .clone()
             .oneshot(decision_req("deadbeef", json!({"approve": true})))
             .await
             .unwrap();
@@ -6454,6 +6541,7 @@ mod tests {
         // with a `notice` whose text says where the verb lives, because a refused command is an
         // answer in the transcript rather than an HTTP error the page has to translate.
         let r = app
+            .clone()
             .oneshot(chat_req(json!({"message": "/bg count the files"})))
             .await
             .unwrap();
@@ -6493,6 +6581,7 @@ mod tests {
             "{html}"
         );
         let r = app
+            .clone()
             .oneshot(get_req("/api/sessions", "127.0.0.1:1"))
             .await
             .unwrap();
@@ -6547,6 +6636,7 @@ mod tests {
 
         // A word nobody said finds nothing rather than falling over.
         let r = app
+            .clone()
             .oneshot(get_req("/api/search?q=zebra", "127.0.0.1:1"))
             .await
             .unwrap();
@@ -6626,6 +6716,7 @@ mod tests {
 
         // A silly limit is clamped rather than trusted.
         let r = app
+            .clone()
             .oneshot(get_req("/api/search?q=needle&limit=99999", "127.0.0.1:1"))
             .await
             .unwrap();
@@ -6641,6 +6732,7 @@ mod tests {
         let (st, _agent) = provider_state(dir.path(), &base, "small");
         let app = router(st);
         let r = app
+            .clone()
             .oneshot(get_req("/api/models", "127.0.0.1:8787"))
             .await
             .unwrap();
@@ -6686,6 +6778,7 @@ mod tests {
         // Going back is a null, and the runtime choice is gone rather than replaced by a copy of
         // the configured name.
         let r = app
+            .clone()
             .oneshot(model_req(json!({ "model": null })))
             .await
             .unwrap();
@@ -6716,6 +6809,7 @@ mod tests {
         // what tests use for the rest of the page; switching has nothing to check a name against.
         let app = router(state(dir.path(), true));
         let r = app
+            .clone()
             .oneshot(model_req(json!({ "model": "picked" })))
             .await
             .unwrap();
@@ -6734,6 +6828,7 @@ mod tests {
         let (st, _agent) = provider_state(dir.path(), "http://127.0.0.1:9/v1", "m");
         let app = router(st);
         let r = app
+            .clone()
             .oneshot(get_req("/api/models", "127.0.0.1:8787"))
             .await
             .unwrap();
@@ -6778,6 +6873,7 @@ mod tests {
 
         // A prompt still cannot run: prose is the agent's, and there is no agent.
         let r = app
+            .clone()
             .oneshot(chat_req(json!({"message": "hello"})))
             .await
             .unwrap();
@@ -7772,6 +7868,7 @@ mod tests {
         assert_eq!(agent.context_window(), 0, "nothing probed yet");
         let app = router(st);
         let r = app
+            .clone()
             .oneshot(model_req(json!({ "model": "big" })))
             .await
             .unwrap();
@@ -8066,7 +8163,8 @@ mod tests {
                 value: "ERROR: the pool was rebuilt\n".into(),
             }],
         )
-        .unwrap();
+        .unwrap()
+        .0;
         assert!(said.starts_with("here is the trace"), "{said}");
         assert!(
             said.contains("--- attached file: trace.txt (27 chars) ---"),
@@ -8095,7 +8193,8 @@ mod tests {
                 },
             ],
         )
-        .unwrap();
+        .unwrap()
+        .0;
         assert!(
             said.contains("attached path: crates/eclipse-core/src/session.rs"),
             "{said}"
@@ -8112,19 +8211,45 @@ mod tests {
         // No text, no words: the block is the whole turn, and it does not start with a blank line.
         assert!(said.starts_with("--- attached path:"), "{said:?}");
 
-        // The wire has no image or audio part yet, and a chip that arrives as a filename would be
-        // a lie the model then answers around. Refused by name, with what has to land first.
-        let refused = compose_attachments(
+        // `#346`: a picture is a part on the message, not a block in the text — the words say one
+        // was attached, and the bytes travel where the API puts them.
+        let (said, pictures) = compose_attachments(
             "look",
             &[Attachment {
                 kind: "image".into(),
                 name: "shot.png".into(),
-                value: "data:image/png;base64,AAAA".into(),
+                value: "data:image/png;base64,iVBORw0KGgo=".into(),
             }],
         )
-        .unwrap_err();
-        assert!(refused.contains("cannot attach image"), "{refused}");
-        assert!(refused.contains("dropped rather than read"), "{refused}");
+        .unwrap();
+        assert_eq!(pictures.len(), 1, "{pictures:?}");
+        assert_eq!(pictures[0].name, "shot.png");
+        assert_eq!(pictures[0].mime, "image/png");
+        assert!(
+            said.contains("--- attached picture: shot.png (image/png) ---"),
+            "the words still read sensibly when a model is sent a description: {said}"
+        );
+        // Not a picture, not a `data:` URL, and too big: three refusals with a sentence each.
+        assert!(compose_attachments(
+            "x",
+            &[Attachment {
+                kind: "image".into(),
+                name: "shot.svg".into(),
+                value: "data:image/svg+xml;base64,AAAA".into(),
+            }]
+        )
+        .unwrap_err()
+        .contains("not a picture this build can carry"));
+        assert!(compose_attachments(
+            "x",
+            &[Attachment {
+                kind: "image".into(),
+                name: "shot.png".into(),
+                value: "/tmp/shot.png".into(),
+            }]
+        )
+        .unwrap_err()
+        .contains("data: URL"));
 
         // Bounded, and the sentence says which item and which number.
         let big = "x".repeat(MAX_ATTACHMENT_CHARS + 1);
@@ -8166,7 +8291,7 @@ mod tests {
 
         // Nothing attached is the message, untouched — not the message plus a blank line.
         assert_eq!(
-            compose_attachments("just words", &[]).unwrap(),
+            compose_attachments("just words", &[]).unwrap().0,
             "just words"
         );
         let many: Vec<Attachment> = (0..=MAX_ATTACHMENTS)
@@ -8245,8 +8370,11 @@ mod tests {
             "{events:?}"
         );
 
-        // A kind the wire cannot carry is a 400 with the sentence, not a run that answers around it.
+        // `#346`: a picture that did not come from the file picker is a 400 with the sentence,
+        // not a run that answers around it. The bytes have to be the page's own reading — a path
+        // here would be a reference the model resolves, which is a different thing.
         let r = app
+            .clone()
             .oneshot(chat_req(json!({
                 "message": "look at this",
                 "attachments": [{ "kind": "image", "name": "shot.png", "value": "AAAA" }]
@@ -8255,7 +8383,22 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
         assert!(
-            body_text(r).await.contains("cannot attach image"),
+            body_text(r).await.contains("data: URL"),
+            "the refusal says what a picture has to be"
+        );
+
+        // A kind nothing can carry is still refused by name.
+        let r = app
+            .clone()
+            .oneshot(chat_req(json!({
+                "message": "listen to this",
+                "attachments": [{ "kind": "audio", "name": "clip.wav", "value": "AAAA" }]
+            })))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            body_text(r).await.contains("cannot attach audio"),
             "the refusal names the kind"
         );
     }
@@ -8275,9 +8418,21 @@ mod tests {
                 "the {kind} row exists"
             );
         }
-        // The two that cannot work are present and say what has to land first — a row that
-        // disappears teaches nothing, and one that works would be a lie.
-        assert!(INDEX_HTML.contains("needs an image part on the wire"));
+        // `#346`: the picture row works now — it reads the file here and sends it with the turn —
+        // and audio still says what has to land first. A row that disappears teaches nothing, and
+        // one that works would be a lie.
+        assert!(
+            INDEX_HTML.contains("accept=\"image/png,image/jpeg,image/webp,image/gif\""),
+            "the picture picker exists and is limited to what the wire carries"
+        );
+        assert!(
+            INDEX_HTML.contains("readAsDataURL"),
+            "and it reads the bytes here, because the page is the only thing that has them"
+        );
+        assert!(
+            !INDEX_HTML.contains("data-attach=\"image\" disabled"),
+            "the picture row is no longer a disabled row"
+        );
         assert!(INDEX_HTML.contains("needs a transcription endpoint"));
         // A chip is removable, and the request is built from the chips rather than from anything
         // the page kept aside.
@@ -8329,6 +8484,7 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
         let r = app
+            .clone()
             .oneshot(get_req("/api/sessions/a.b", "127.0.0.1:1"))
             .await
             .unwrap();
@@ -8781,6 +8937,7 @@ mod tests {
         assert!(store.load(&id).is_err(), "the transcript went with it");
 
         let r = app
+            .clone()
             .oneshot(get_req(&format!("/api/sessions/{id}"), "127.0.0.1:8787"))
             .await
             .unwrap();
@@ -8824,6 +8981,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let app = router(state(dir.path(), true));
         let r = app
+            .clone()
             .oneshot(write_session(
                 "no-such-session",
                 "pin",
@@ -8915,6 +9073,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let app = router(cron_state(dir.path()));
         let r = app
+            .clone()
             .oneshot(cron_req(
                 "POST",
                 "/api/cron",
@@ -8933,6 +9092,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let app = router(cron_state(dir.path()));
         let r = app
+            .clone()
             .oneshot(cron_req(
                 "POST",
                 "/api/cron",
@@ -8963,6 +9123,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let app = router(cron_state(dir.path()));
         let r = app
+            .clone()
             .oneshot(cron_req(
                 "POST",
                 "/api/cron",
@@ -8988,6 +9149,7 @@ mod tests {
         seed_job(dir.path(), "brief", "the first one");
         let app = router(cron_state(dir.path()));
         let r = app
+            .clone()
             .oneshot(cron_req(
                 "POST",
                 "/api/cron",
@@ -9008,6 +9170,7 @@ mod tests {
         seed_job(dir.path(), "brief", "the old prompt");
         let app = router(cron_state(dir.path()));
         let r = app
+            .clone()
             .oneshot(cron_req(
                 "PUT",
                 "/api/cron/brief",
@@ -9036,6 +9199,7 @@ mod tests {
         seed_job(dir.path(), "brief", "keep me");
         let app = router(cron_state(dir.path()));
         let r = app
+            .clone()
             .oneshot(cron_req(
                 "PUT",
                 "/api/cron/brief",
@@ -9104,6 +9268,7 @@ mod tests {
         );
         // And a second removal is a 404, not a silent success.
         let r = app
+            .clone()
             .oneshot(cron_req("DELETE", "/api/cron/brief", Some(TEST_CSRF), None))
             .await
             .unwrap();
@@ -9169,6 +9334,7 @@ mod tests {
         let app = router(cron_state(dir.path()));
         let started = std::time::Instant::now();
         let r = app
+            .clone()
             .oneshot(cron_req(
                 "POST",
                 "/api/cron/brief/run",

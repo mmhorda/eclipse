@@ -27,6 +27,11 @@ pub enum Error {
     /// reason is the point, and a caller that retries a cancelled run should not retry this.
     #[error("stopped by a hook: {0}")]
     Stopped(String),
+    /// The turn was not started because it could not carry its pictures (`#346`). The sentence is
+    /// the refusal itself — what cannot be done and what to change — because every surface prints
+    /// it as it is, and two surfaces wording it differently is how a bug gets reported twice.
+    #[error("{0}")]
+    Vision(String),
     /// The run stopped on an approval nobody has answered: the calls are recorded, the turn is
     /// not, and any later process can answer them. Not a cancellation — nothing was stopped on
     /// purpose — and not a denial, which would be a decision made on the user's behalf.

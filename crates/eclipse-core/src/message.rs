@@ -30,11 +30,71 @@ fn function_kind() -> String {
     "function".into()
 }
 
+/// One picture attached to a message (`#346`).
+///
+/// The bytes travel *in* the message as a `data:` URL, not as a path. A path is a reference the
+/// model resolves with `read_file` — a tool call the user sees — and a stored session has to be
+/// able to show what was sent without the file still being where it was. The cap and the type
+/// check live where an image enters (`attach`), because this struct is also what a session reads
+/// back from disk and re-checking every row on every load would be a cost for no gain.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImagePart {
+    /// What the user called it, for the transcript and the compaction placeholder. Empty when a
+    /// picture arrives without a name.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    pub mime: String,
+    /// `data:<mime>;base64,<…>` — the wire's own spelling of a picture, so nothing has to
+    /// reassemble it at request time.
+    pub url: String,
+    /// What a model that can see said about this picture (`#346`), written once.
+    ///
+    /// Kept beside the picture rather than in the prompt: a session replayed a week later must not
+    /// pay for the same description again, and the prompt for a past turn must not change under the
+    /// session that is still talking about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seen: Option<String>,
+}
+
+impl ImagePart {
+    pub fn new(name: impl Into<String>, mime: impl Into<String>, url: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            mime: mime.into(),
+            url: url.into(),
+            seen: None,
+        }
+    }
+
+    /// This picture, with the description a seeing model gave of it.
+    pub fn with_seen(mut self, text: impl Into<String>) -> Self {
+        self.seen = Some(text.into());
+        self
+    }
+
+    /// What one picture is called in text a model reads when it cannot see it: the compaction
+    /// handoff, a transcript line, a refusal sentence.
+    pub fn label(&self) -> String {
+        let name = if self.name.is_empty() {
+            "image"
+        } else {
+            self.name.as_str()
+        };
+        format!("[{name} ({})]", self.mime)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
     pub role: Role,
     #[serde(default)]
     pub content: Option<String>,
+    /// Pictures this message carries (`#346`). Kept apart from `content` so every existing reader
+    /// of the text — compaction, memory, the transcript, naming — sees exactly what it saw before
+    /// pictures existed, and the wire's parts array is built at request time by `wire_content`.
+    /// Skipped when empty, so a text-only message serialises byte-identically to how it always did.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<ImagePart>,
     /// Reasoning/thinking text emitted by reasoning-capable models. Kept so a backend that
     /// needs it round-tripped in the next request can get it — but only included in the
     /// request body when the profile says the backend wants it.
@@ -70,6 +130,7 @@ impl PartialEq for Message {
             && self.finish_reason == other.finish_reason
             && self.tool_calls == other.tool_calls
             && self.tool_call_id == other.tool_call_id
+            && self.images == other.images
     }
 }
 
@@ -94,6 +155,7 @@ impl Message {
             finish_reason: None,
             tool_calls: calls,
             tool_call_id: None,
+            images: Vec::new(),
             seq: None,
         }
     }
@@ -106,8 +168,62 @@ impl Message {
             finish_reason: None,
             tool_calls: Vec::new(),
             tool_call_id: Some(call_id.into()),
+            images: Vec::new(),
             seq: None,
         }
+    }
+
+    /// Attach a picture to this message. Builder-shaped because the usual case is "a user turn
+    /// plus what they pasted", and the alternative is every caller spelling out six fields.
+    pub fn with_image(mut self, image: ImagePart) -> Self {
+        self.images.push(image);
+        self
+    }
+
+    /// The same message with its pictures removed — what a turn model is sent when the mode says
+    /// it must never see bytes (`[vision] mode = "text"`).
+    pub fn without_images(mut self) -> Self {
+        self.images.clear();
+        self
+    }
+
+    /// The `content` field as the chat-completions API defines it: a plain string, or — when the
+    /// message carries pictures — the array of parts. `None` when the message has neither.
+    ///
+    /// Only the provider calls this: the store keeps `images` as a key of its own, and a text-only
+    /// message is a string here, which is what keeps the wire bytes identical to what they were
+    /// before pictures existed (`#346`).
+    pub fn wire_content(&self) -> Option<serde_json::Value> {
+        if self.images.is_empty() {
+            return self.content.clone().map(serde_json::Value::String);
+        }
+        let mut parts: Vec<serde_json::Value> = Vec::with_capacity(self.images.len() + 1);
+        // Text first: the question is what the picture is *for*, and a backend that reads parts in
+        // order (most local VLMs do) then reads the prompt before the picture.
+        if let Some(text) = self.content.as_ref().filter(|text| !text.is_empty()) {
+            parts.push(serde_json::json!({"type": "text", "text": text}));
+        }
+        for image in &self.images {
+            parts.push(serde_json::json!({
+                "type": "image_url",
+                "image_url": {"url": image.url},
+            }));
+        }
+        Some(serde_json::Value::Array(parts))
+    }
+
+    /// What this message says in text, with each picture standing in as `[name (mime)]`. The
+    /// compaction handoff and the transcript use it, so a picture is never silently dropped from
+    /// the account of a session.
+    pub fn text_with_pictures(&self) -> String {
+        let mut out = self.content.clone().unwrap_or_default();
+        for image in &self.images {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(&image.label());
+        }
+        out
     }
 
     fn text(role: Role, text: impl Into<String>) -> Self {
@@ -118,7 +234,104 @@ impl Message {
             finish_reason: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
+            images: Vec::new(),
             seq: None,
         }
+    }
+}
+
+#[cfg(test)]
+mod picture_tests {
+    use super::*;
+
+    /// The whole session history goes through this struct on every request. If adding pictures
+    /// changed the JSON of a message with none, every warm prefix cache in the fleet would be
+    /// thrown away on upgrade — so this asserts the bytes, not the shape.
+    #[test]
+    fn a_text_only_message_serialises_exactly_as_it_did_before_pictures_existed() {
+        assert_eq!(
+            serde_json::to_string(&Message::user("hi")).unwrap(),
+            r#"{"role":"user","content":"hi"}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Message::tool_result("call-1", "ok")).unwrap(),
+            r#"{"role":"tool","content":"ok","tool_call_id":"call-1"}"#
+        );
+    }
+
+    #[test]
+    fn a_picture_becomes_an_image_url_part_and_no_key_of_its_own() {
+        let m = Message::user("what is this?").with_image(ImagePart::new(
+            "shot.png",
+            "image/png",
+            "data:image/png;base64,AAAA",
+        ));
+        let content = m.wire_content().expect("pictures make parts");
+        assert_eq!(
+            content,
+            serde_json::json!([
+                {"type": "text", "text": "what is this?"},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            ])
+        );
+        // The store's shape is not the wire's: the key stays off the wire entirely.
+        let stored = serde_json::to_value(&m).unwrap();
+        assert_eq!(stored["images"][0]["name"], "shot.png");
+        assert!(stored.get("content").is_some());
+    }
+
+    #[test]
+    fn a_picture_with_no_words_is_a_parts_array_with_only_the_picture() {
+        let mut m = Message::user(String::new());
+        m.content = None;
+        let m = m.with_image(ImagePart::new(
+            "",
+            "image/png",
+            "data:image/png;base64,AAAA",
+        ));
+        assert_eq!(
+            m.wire_content().unwrap(),
+            serde_json::json!([
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}}
+            ])
+        );
+    }
+
+    #[test]
+    fn an_empty_text_does_not_become_an_empty_text_part() {
+        // A text part holding "" is a part some backends reject, and it says nothing.
+        let m = Message::user("").with_image(ImagePart::new(
+            "a.png",
+            "image/png",
+            "data:image/png;base64,AAAA",
+        ));
+        let parts = m.wire_content().unwrap();
+        assert_eq!(parts.as_array().unwrap().len(), 1);
+        assert_eq!(parts[0]["type"], "image_url");
+    }
+
+    #[test]
+    fn stripping_the_pictures_leaves_the_words() {
+        let m = Message::user("look")
+            .with_image(ImagePart::new(
+                "a.png",
+                "image/png",
+                "data:image/png;base64,AAAA",
+            ))
+            .without_images();
+        assert!(m.images.is_empty());
+        assert_eq!(m.wire_content().unwrap(), serde_json::json!("look"));
+    }
+
+    #[test]
+    fn the_text_form_names_each_picture_instead_of_dropping_it() {
+        let m = Message::user("look").with_image(ImagePart::new(
+            "shot.png",
+            "image/png",
+            "data:image/png;base64,AAAA",
+        ));
+        assert_eq!(m.text_with_pictures(), "look [shot.png (image/png)]");
+        // Two messages are the same only when they carry the same pictures.
+        assert_ne!(Message::user("look"), m);
     }
 }

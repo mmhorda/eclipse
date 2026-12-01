@@ -3475,3 +3475,37 @@ Not used: no OpenSSL, no HTML-parsing crate (`html` is hand-written, std-only), 
 markdown crate (the renderer is hand-written), no YAML crate (the `SKILL.md` frontmatter
 parser is hand-written: the offline registry has none, and a dozen keys do not justify a new
 dependency), no JS build step.
+
+## Sight: how a picture reaches a model (`#346`)
+
+`Message.content` stays `Option<String>` and gains `images: Vec<ImagePart>`. That is the whole
+reason this section exists: 128 places read `.content` for text — compaction, memory, the
+transcript, naming, cassettes, delegate — and an enum there would have rewritten all of them to
+arrive at the same string. The wire shape is built where the wire is built.
+
+- **`Message::wire_content()`** returns the API's `content`: a plain string, or the parts array
+  `[{type:text}, {type:image_url}]` when the message carries pictures. `request_body_with` calls it
+  and drops the `images` key, which is the store's shape and never the wire's. A message with no
+  pictures takes no branch, and `a_text_only_message_serialises_exactly_as_it_did_before_pictures_existed`
+  asserts the exact bytes: the whole history goes through that loop, and one changed byte throws away
+  every warm prefix cache.
+- **`ImagePart { name, mime, url, seen }`** — `url` is a `data:` URL, because the bytes have to
+  travel with the message; `seen` is the description, written once on the turn that attached it
+  (`SessionStore::set_image_seen`) and read back by every later request. Without it a session that
+  once attached a screenshot pays for the same description on every turn afterwards, and the prompt
+  for a past turn changes under the conversation still talking about it.
+- **`vision::Choice::plan()`** is pure: the mode, the turn provider's declared capability, the
+  describe route's manifest, and the picture count in; `Native`, `Describe { route }` or a refusal
+  sentence out. The sentences live in core (`vision::no_native`, `described_block`, `cloud`) so the
+  CLI and the dashboard cannot describe the same refusal two ways.
+- **`Runtime::sight`** runs on the last thing before a request: after hooks, preambles and documents,
+  so nothing can slip a picture in behind it. `text` rewrites each picture-bearing message into text
+  with a block that says where the account came from; the stored history keeps the picture.
+- **One fallback.** `auto` + a backend that refuses the part (400/422 naming `image_url`) gets one
+  second attempt, described, and no third: a loop over a refusal is a way to spend money failing
+  slowly.
+- **`ChatProvider::can_see()`** defaults to `false`; `OpenAiProvider` answers from its profile's
+  `vision`. `doctor` reports `native` with no route declaring vision, and `text` with no route.
+- **`RunOptions.images`** is how a surface hands a picture to a turn, so the web, the gateway, cron
+  and the terminal all take the same path.
+

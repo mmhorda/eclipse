@@ -3549,6 +3549,34 @@ read. That is deliberate: a card that yanks you is the same bug with a better ex
 The state is the page's, not the server's, and it is decided per read: open a stored session and it
 lands at its end; send a prompt and it follows, unless you have scrolled away.
 
+### Pictures
+
+Attach one with the `+` menu's **image…** row (or a paste), and `[vision] mode` decides which model
+sees it.
+
+- **`native`** — the turn's own model gets the bytes. If its manifest does not declare
+  `vision = true`, the attach is refused *before* the turn with a sentence naming the model, because
+  sending it and letting the backend answer 400 is the same information, later, worded worse.
+- **`text`** — the turn's model never sees a picture. `[vision] route` (a route name, like
+  `[provider] aux`) is asked to describe it, and the turn reads that description. The turn model is
+  told it is reading a description: a model given nothing says "I can see…" about something it never
+  looked at.
+- **`auto`** — the default. `native` when the turn's model declares vision, `text` otherwise.
+
+**The one thing `auto` cannot do:** notice a backend that accepts an image and quietly ignores it.
+It reacts to a declared capability and to an outright refusal (a 400/422 naming the image part), and
+to nothing else — a model that says "I don't see an image", or invents one, is indistinguishable from
+a model that looked. When the answer depends on something small, ask about it in words as well.
+
+The description is stored beside the picture, so a session reopened an hour later shows what was
+sent, reading it costs nothing, and the prompt for a past turn does not change under you. A picture
+is capped at 2 MB and four types (png, jpeg, webp, gif); a path is not a picture — that is a
+reference, and `read_file` is the tool that resolves one.
+
+**Privacy.** A description route that is not on this machine is refused unless
+`[vision] allow_cloud = true`. A screenshot is the most private thing this agent touches, and one
+that went to somebody's API cannot be un-sent by reading a log.
+
 ### The row above the composer
 
 `ctx 121K/262K ██████░░░░│░ 46% · first 0.8s · wall 13s · ↑63 t/s · ⚡121K (100%)` is what the last

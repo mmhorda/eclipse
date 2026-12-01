@@ -285,6 +285,10 @@
      a wall of panels that made the conversation look like a form. */
   /* The user's own words: the CLI's blue is the edge, not the fill — a filled block in a
      second colour competed with the answer for the eye. */
+  /* `#346`: a picture the turn carried. Bounded so one screenshot cannot take the pane, and a
+     max-height rather than a fixed size so a tall shot and a wide one both read. */
+  .msg img.sent { display:block; margin-top:8px; max-width:100%; max-height:340px;
+                  border:1px solid var(--line); border-radius:8px; }
   .msg.user { background:var(--panel); border-left:3px solid var(--user); border-radius:0 8px 8px 0; padding:10px 14px; }
   /* The line that was a command (#254): the person's own words, unboxed — it is not a turn, so
      it does not wear a turn's panel. */
@@ -556,12 +560,13 @@
         <button type="button" role="menuitem" data-attach="file"><b>file…</b><span>read here, sent with the turn</span></button>
         <button type="button" role="menuitem" data-attach="path"><b>path…</b><span>a file on this machine: the agent reads it</span></button>
         <button type="button" role="menuitem" data-attach="url"><b>link…</b><span>a page: the agent fetches it</span></button>
-        <button type="button" role="menuitem" data-attach="image" disabled
-                title="the request has no image part yet: see docs/TODO.md, the auxiliaries"><b>image</b><span>needs an image part on the wire</span></button>
+        <button type="button" role="menuitem" data-attach="image"
+                title="a picture, read here and sent with the turn"><b>image…</b><span>a picture: read here, sent with the turn</span></button>
         <button type="button" role="menuitem" data-attach="audio" disabled
                 title="there is no transcription endpoint yet"><b>audio</b><span>needs a transcription endpoint</span></button>
       </div>
       <input id="attachfile" type="file" hidden>
+      <input id="attachpicture" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden>
       <textarea id="input" rows="2" placeholder="Message (Enter to send, Shift+Enter for newline)" autofocus></textarea>
       <button class="go" id="go" type="button" data-state="idle" aria-label="Send">Send</button>
     </div>
@@ -1199,7 +1204,21 @@
         attachOutput(byCall.get(m.tool_call_id), m.content);
         continue;
       }
-      if (m.content) {
+      // `#346`: a picture the turn carried is shown with it, because the session has to be able to
+      // explain what was sent — and the model's answer is about something the reader can see.
+      const pictures = m.images || [];
+      if (pictures.length) {
+        const box = m.role === 'user' ? userMessage(m.content || '') : add(m.role, m.content || '');
+        for (const picture of pictures) {
+          const img = document.createElement('img');
+          img.className = 'sent';
+          img.src = picture.url;
+          img.alt = picture.name || 'attached picture';
+          img.title = (picture.name || 'picture') + ' (' + picture.mime + ')' +
+            (picture.seen ? ' — described: ' + picture.seen : '');
+          box.appendChild(img);
+        }
+      } else if (m.content) {
         if (m.role === 'user') userMessage(m.content);
         else add(m.role, m.content);
       }
@@ -2359,8 +2378,13 @@
   // tools that own those rules. The cap is the server's, restated here so a file over it is refused
   // before it is read rather than after it is sent.
   const ATTACH_MAX_CHARS = 65536;
+  // A picture's cap is on the decoded size, matching the server's: bytes are what a request body
+  // and every later request's history have to carry.
+  const PICTURE_MAX_BYTES = 2 * 1024 * 1024;
+  const PICTURE_TYPES = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'];
   const attached = [];
   const attachFile = document.getElementById('attachfile');
+  const pictureInput = document.getElementById('attachpicture');
   const attachMenu = document.getElementById('attachmenu');
   const plus = document.getElementById('plus');
 
@@ -2374,6 +2398,7 @@
       const label = document.createElement('span');
       label.textContent = a.kind === 'text'
         ? a.name + ' · ' + a.value.length + ' chars'
+        : a.kind === 'image' ? 'picture: ' + a.name
         : a.kind === 'path' ? 'path: ' + a.value : 'link: ' + a.value;
       const x = document.createElement('button');
       x.type = 'button';
@@ -2415,6 +2440,14 @@
       status.textContent = 'attached path: ' + value;
       return;
     }
+    // `#346`: a picture is read here, as a data URL, because the page is the only thing that has
+    // it — a path would be a reference the model resolves with `read_file`, which is a different
+    // act, and a link would be `fetch`.
+    if (kind === 'image') {
+      closeAttach();
+      pictureInput.click();
+      return;
+    }
     if (kind === 'url') {
       closeAttach();
       const typed = window.prompt('Link (the agent fetches it)', 'https://');
@@ -2453,6 +2486,41 @@
     attached.push({ kind: 'text', name: f.name, value: text });
     renderAttached();
     status.textContent = 'attached ' + f.name + ' · ' + text.length + ' chars';
+    input.focus();
+  });
+
+  // 2 MB decoded is the cap the server enforces; checked here too, so a 40 MB phone photo is a
+  // sentence rather than a request that dies halfway.
+  pictureInput.addEventListener('change', async e => {
+    const f = e.target.files && e.target.files[0];
+    e.target.value = '';
+    if (!f) return;
+    if (f.size > PICTURE_MAX_BYTES) {
+      status.textContent = f.name + ' is ' + Math.round(f.size / 1024) + ' KB and a picture may be ' +
+        Math.round(PICTURE_MAX_BYTES / 1024) + ' KB';
+      return;
+    }
+    let url;
+    try {
+      url = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(reader.error || 'could not read it');
+        reader.readAsDataURL(f);
+      });
+    } catch (err) {
+      status.textContent = f.name + ' could not be read: ' + err;
+      return;
+    }
+    const mime = (url.match(/^data:([^;,]+)/) || [])[1] || f.type || '';
+    if (!PICTURE_TYPES.includes(mime)) {
+      status.textContent = f.name + ' is ' + (mime || 'an unknown type') +
+        '; this build carries ' + PICTURE_TYPES.join(', ');
+      return;
+    }
+    attached.push({ kind: 'image', name: f.name, value: url });
+    renderAttached();
+    status.textContent = 'attached picture: ' + f.name + ' · ' + Math.round(f.size / 1024) + ' KB';
     input.focus();
   });
 
