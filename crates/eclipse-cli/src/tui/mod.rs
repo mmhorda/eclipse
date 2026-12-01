@@ -1336,14 +1336,12 @@ fn command(app: &mut App, cmd: &str) -> Command {
         }
         "/status" => {
             let mut detail = app.status.detail(&crate::ui::Style::plain());
-            // `#227`: quiet while the effort matches the file; explicit when it does not.
-            if let Some(live) = &app.reasoning {
-                if live.dial.overridden() {
-                    detail.push_str(&format!(
-                        "\neffort: {} (this session; config.toml says {})",
-                        live.dial.effort().as_deref().unwrap_or("(unset)"),
-                        live.dial.configured().unwrap_or("nothing")
-                    ));
+            // `#227`: quiet while the effort matches the file; explicit when it does not. The
+            // wording is the report's (`#264`, `#276`), so `/status` cannot describe the dial
+            // differently from `/reasoning` or the read-out above the prompt.
+            if let Some(report) = app.effort_report() {
+                if report.session {
+                    detail.push_str(&format!("\neffort: {}", report.in_force));
                 }
             }
             app.note(NoteKind::Info, detail.trim_start().to_string());
@@ -1404,11 +1402,22 @@ fn command(app: &mut App, cmd: &str) -> Command {
         // default because it is read on a different screen.
         "/reasoning" => {
             let control = app.reasoning_control.clone();
-            let said = match app.reasoning.as_mut() {
-                Some(live) => live.apply(arg, &|level| {
-                    eclipse_core::reasoning::sentence(control.as_ref(), level)
-                }),
-                None => Err(
+            let dial = app.reasoning.as_ref().map(|live| live.dial.clone());
+            let said = match (&dial, app.reasoning.as_mut()) {
+                (Some(dial), Some(live)) => {
+                    // The report this call is about to change, read from the same dial the arm
+                    // moves (`#276`): the route's declared default included, so `/reasoning` on a
+                    // fresh install answers `medium` and not `not sent`.
+                    let report = |dial: &std::sync::Arc<eclipse_core::reasoning::Dial>| {
+                        eclipse_core::reasoning::report_for(dial, control.as_ref())
+                    };
+                    live.apply(
+                        arg,
+                        &|level| eclipse_core::reasoning::sentence(control.as_ref(), level),
+                        &|| report(dial),
+                    )
+                }
+                _ => Err(
                     "this interface was started without a config file: there is no dial to turn"
                         .to_string(),
                 ),

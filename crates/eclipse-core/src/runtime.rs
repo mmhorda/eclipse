@@ -751,10 +751,7 @@ impl Agent {
     /// From the dial and the route's own profile — never from `[provider] reasoning_effort`, which
     /// stops being the answer the moment `/reasoning` runs.
     pub fn reasoning_report(&self) -> crate::reasoning::InForce {
-        let dial = self.reasoning();
-        let mut report = dial.in_force_report();
-        report.resolved = self.describe_effort(dial.effort().as_deref());
-        report
+        crate::reasoning::report_for(&self.reasoning(), self.reasoning_control().as_ref())
     }
 
     /// The context budget the loop will use for the next request: `provider.context_budget_tokens`
@@ -3220,9 +3217,12 @@ mod tests {
             "9% of the window, with the threshold drawn where it is"
         );
 
-        // The dial is the source. `config` here says nothing, so anything but `(unset)` could only
-        // have come from the dial.
-        assert_eq!(agent.reasoning_report().label, "(unset)");
+        // The dial is the source. This agent was built without a provider configuration, so there
+        // is no route to declare a default: `not sent` is the honest label, and a level here could
+        // only have come from the dial (`#276` keeps the label and the wire saying the same thing).
+        let quiet = agent.reasoning_report();
+        assert_eq!(quiet.label, crate::reasoning::NOT_SENT);
+        assert!(!quiet.by_default);
         agent.reasoning().set_session(Some("high".into()));
         let report = agent.reasoning_report();
         assert_eq!(report.label, "high");

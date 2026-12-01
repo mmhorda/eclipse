@@ -309,6 +309,22 @@ pub enum Reasoning {
     Undeclared,
 }
 
+impl Reasoning {
+    /// The level this route sends when neither the file nor the session asked for one: the
+    /// policy's own declared `default` (`#276`), and `None` where there is nothing to send —
+    /// an undeclared backend, a model that does not reason, or a policy with no dial.
+    ///
+    /// One method rather than a `match` per read-out: the dashboard strip, the TUI, `/reasoning`
+    /// and `/status` all have to answer this the same way, or one of them will describe a default
+    /// the request does not carry.
+    pub fn declared_default(&self) -> Option<&str> {
+        match self {
+            Reasoning::Policy(policy) if policy.has_dial() => policy.default_effort(),
+            Reasoning::Policy(_) | Reasoning::Off | Reasoning::Undeclared => None,
+        }
+    }
+}
+
 impl ProviderProfile {
     /// The reasoning control for `model`: its own manifest entry, else the profile's.
     pub fn reasoning_for(&self, model: &str) -> Reasoning {
@@ -2334,8 +2350,8 @@ mod tests {
         );
         assert_eq!(
             shipped_effort("provider-profile-llamacpp", "mmnuc/inkling-2-mini", None),
-            json!(null),
-            "nothing asked, nothing sent"
+            json!("medium"),
+            "nothing asked resolves the profile's declared default (`#276`)"
         );
 
         // ollama-cloud: `xhigh` is `max` (its top rung), `minimal` is `low` because `minimal` 400s.
@@ -2365,7 +2381,8 @@ mod tests {
         );
         assert_eq!(
             shipped_effort("provider-profile-ollama-cloud", "gpt-oss:120b", None),
-            json!(null)
+            json!("medium"),
+            "the cloud profile ships the same default"
         );
 
         // A model the profile knows is not a reasoning model gets no field at all — and its off
@@ -2376,7 +2393,18 @@ mod tests {
                 "mmnuc/gemma-4-12b-it-qat",
                 Some("high")
             ),
-            json!(null)
+            json!(null),
+            "an off-only model refuses a graded level"
+        );
+        assert_eq!(
+            shipped_effort(
+                "provider-profile-llamacpp",
+                "mmnuc/gemma-4-12b-it-qat",
+                None
+            ),
+            json!(null),
+            "and with nothing asked it still sends nothing: its entry declares no default, so \
+             `not sent` is the truth about this model rather than the shipped `medium` (`#276`)"
         );
         let gemma = {
             let plugin = shipped("provider-profile-llamacpp");
@@ -3043,18 +3071,22 @@ mod tests {
     fn optional_fields_are_absent_from_the_body_until_asked_for() {
         let p = OpenAiProvider::new(&cfg("http://h/v1")).unwrap();
         let body = p.request_body(&[Message::user("hi")], &[]);
-        for key in [
-            "top_p",
-            "seed",
-            "stop",
-            "reasoning_effort",
-            "parallel_tool_calls",
-        ] {
+        for key in ["top_p", "seed", "stop", "parallel_tool_calls"] {
             assert!(
                 body.get(key).is_none(),
                 "{key} must not be sent unless configured: {body}"
             );
         }
+        // Reasoning is the one optional field with a shipped answer (`#276`): a route that
+        // declares a default is sent it, because "an install that was never configured reasons
+        // at medium" is the whole point of the default. Every field without a declared default
+        // stays off the wire — and a backend that declares none gets nothing here either,
+        // which `the_shipped_profiles_send_exactly_what_they_promise` covers.
+        assert_eq!(
+            body.get("reasoning_effort"),
+            Some(&serde_json::json!(crate::reasoning::SHIPPED_DEFAULT)),
+            "the route's declared default is the level an unconfigured request carries: {body}"
+        );
     }
 
     #[test]

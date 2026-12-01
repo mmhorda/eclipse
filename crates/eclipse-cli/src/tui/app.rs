@@ -725,28 +725,34 @@ impl App {
     /// Called from the painter rather than from `/reasoning`'s arm: the dial is shared with the
     /// agent, `/model` can change what a level *becomes*, and a read-out refreshed at one call site
     /// eventually disagrees with another. The expensive half — resolving the provider profile into
-    /// a sentence — only runs when the level or the override state actually moved, so an idle
-    /// screen costs two mutex reads a frame.
+    /// a sentence — only runs when the level, the origin or the override state actually moved, so
+    /// an idle screen costs two mutex reads a frame.
     pub fn refresh_effort(&mut self) {
-        let Some(live) = self.reasoning.as_ref() else {
+        let Some(report) = self.effort_report() else {
             self.status.effort = None;
             return;
         };
-        let level = live.dial.effort();
-        let label = level.clone().unwrap_or_else(|| "(unset)".to_string());
-        let session = live.dial.overridden();
-        if self
-            .status
-            .effort
-            .as_ref()
-            .is_some_and(|e| e.label == label && e.session == session)
-        {
+        if self.status.effort.as_ref().is_some_and(|e| {
+            e.label == report.label
+                && e.session == report.session
+                && e.by_default == report.by_default
+        }) {
             return;
         }
-        let mut report = live.dial.in_force_report();
-        report.resolved =
-            eclipse_core::reasoning::sentence(self.reasoning_control.as_ref(), level.as_deref());
         self.status.effort = Some(report);
+    }
+
+    /// The dial's answer for this screen, with the route's declared default in hand (`#276`).
+    ///
+    /// The same three answers `Agent::reasoning_report()` gives — session, file, backend default —
+    /// built from the dial and the control this interface already holds, so `/reasoning`, the
+    /// read-out and `/status` cannot describe the same dial differently.
+    pub fn effort_report(&self) -> Option<eclipse_core::reasoning::InForce> {
+        let live = self.reasoning.as_ref()?;
+        Some(eclipse_core::reasoning::report_for(
+            &live.dial,
+            self.reasoning_control.as_ref(),
+        ))
     }
 
     /// `/tasks`: the background runs (#225).

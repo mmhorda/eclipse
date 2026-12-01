@@ -2065,14 +2065,22 @@ of the window was drawn nowhere. `Reading::pieces` exists for the two surfaces t
 take the numbers, the bar and the percentage and style them, and no surface computes a percentage
 of its own. No denominator is `ctx 12.3K tokens · no budget` in words, never a guess.
 
-**`Status::effort` is the dial's answer, copied once per turn** (#264). `Dial::in_force_report()`
-gives an `InForce { label, in_force, session, resolved }`; `Agent::reasoning_report()` fills
-`resolved` from `describe_effort`, which is the provider profile's own sentence. The plain REPL
+**`Status::effort` is the dial's answer, copied once per turn** (#264). `Dial::in_force_report(default)`
+gives an `InForce { label, in_force, session, by_default, resolved }` — the `default` argument is
+the route's declared default (`Reasoning::declared_default`, `#276`), so a file that says nothing
+over a profile that declares `medium` reports `medium (this backend's default; config.toml sets
+nothing)` instead of a level-less shrug. `Agent::reasoning_report()` and the full-screen
+`App::effort_report()` both build it through `reasoning::report_for(dial, control)`, which fills
+`resolved` from `describe_effort`, the provider profile's own sentence. The plain REPL
 refreshes it at the top of each turn and paints `effort high` (amber only while `session`);
 `App::refresh_effort` does the same on every paint in the TUI, but re-asks the profile *only* when
-the level or the override bit moved — the resolution clones a provider profile and the tick is
-eleven frames a second. Nothing reads `[provider] reasoning_effort` for display: it stops being
-the answer the first time `/reasoning` runs, which is exactly the state that used to be invisible.
+the level, the origin or the override bit moved — the resolution clones a provider profile and the
+tick is eleven frames a second. Nothing reads `[provider] reasoning_effort` for display: it stops
+being the answer the first time `/reasoning` runs, which is exactly the state that used to be
+invisible. `not sent` (`reasoning::NOT_SENT`) is the label when the next request carries no
+reasoning field at all — an off-switch-only model, a model that does not reason, a backend nobody
+described — and in that case `InForce::sentence()` prints the backend's reason alone, because
+"not sent · on this backend: not sent: nothing asked" is one contradiction too many.
 
 **`status.rs` (CLI) is pure formatting** over that data: `short_duration`, `budget_line`,
 `Status::line`, `Status::detail`, `Panel::render`. All take a `Style`, so they are tested without a
@@ -2677,6 +2685,22 @@ plugin manifest's `[provider_profile.reasoning]` plus per-model entries under
 `Reasoning::{Policy, Off, Undeclared}` — three cases because "nobody described this backend" must keep
 the old behaviour (a configured level goes out as `reasoning_effort`, verbatim) while "this model does
 not reason" must send nothing at all.
+
+**`medium` is the shipped level, and it is declared twice on purpose** (`#276`). `Policy::openai()`
+and `Policy::llamacpp()` (and the two manifests in `plugins/`, which win over the built-ins when
+installed) carry `default = medium`, and `config init` writes `reasoning_effort = "medium"` as a live
+key. The pairing is the point: a file that says the level and a resolver that agrees cannot drift,
+`reasoning::SHIPPED_DEFAULT` is the one constant both spell, and
+`the_shipped_profiles_and_the_starter_file_agree_on_the_default` asserts them together. The default
+deliberately does **not** live on `ProviderConfig::default()`: that would hand `reasoning_effort` to
+every backend, including one nobody described, and "unset = do not send" is what keeps a server that
+rejects the field from answering 400. What an install resolves, in order: the session
+(`/reasoning <level>`), the file, then the route's declared default — and `not sent` when the route
+declares none, which is the honest answer for an off-switch-only model and for a backend with no
+policy. `eclipse config keys` reports `medium` as both value and default on a fresh install
+(`config::settings::absent_default`), `config unset` says what the file now falls back to, and
+`Dial::effort()` still returns only what a person asked for, so the request body keeps resolving the
+default through `Policy::resolve_at` rather than through the read-out.
 
 **The effort is read per request, not per client.** `reasoning::Dial` (an `Arc`) holds the configured
 level and an `Option<Option<String>>` session override; `OpenAiProvider::request_body_with` asks it for

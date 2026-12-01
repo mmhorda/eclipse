@@ -354,8 +354,10 @@ pub struct ProviderConfig {
     pub seed: Option<i64>,
     /// Up to four sequences the reply must stop at. Unset = do not send.
     pub stop: Option<Vec<String>>,
-    /// `low`, `medium` or `high` on backends that have a reasoning knob. Unset = do not send;
-    /// a spelling this backend does not know comes back as a 400 naming the field.
+    /// `low`, `medium` or `high` on backends that have a reasoning knob. Unset = the route's own
+    /// declared default, which is `medium` on both shipped profiles, and nothing at all on a
+    /// backend that declares no default (`#276`); a spelling this backend does not know comes back
+    /// as a 400 naming the field.
     pub reasoning_effort: Option<String>,
     /// Ask for several tool calls in one reply. Unset = do not send.
     pub parallel_tool_calls: Option<bool>,
@@ -1968,6 +1970,13 @@ model = ""
 # api_key_env = "OPENAI_API_KEY"
 # temperature = 0.7
 timeout_secs = 120
+# How much a reasoning model thinks, before it answers: none, minimal, low, medium, high,
+# xhigh, max. `medium` is what this build ships, and it is here as a live key rather than a
+# commented example so the level an install reasons at is the one line you can see and edit.
+# A backend that declares no reasoning control — or none of the graded levels — is sent no
+# field whatever this says, and `/reasoning` changes the level for one session without
+# touching this file.
+reasoning_effort = "medium"
 # Stream replies token by token (falls back to a normal reply if the server cannot).
 # stream = true
 # Retry what is worth retrying: HTTP 408/429/5xx, and anything that never got an answer
@@ -1982,7 +1991,6 @@ timeout_secs = 120
 # top_p = 0.95
 # seed = 42
 # stop = ["</s>"]
-# reasoning_effort = "high"          # low / medium / high, on backends that have it
 # parallel_tool_calls = true
 # tool_choice = "auto"               # auto / none / required / a tool name
 # Anything the fields above do not cover, merged into the request body as JSON:

@@ -6,6 +6,15 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Changed
+
+- **`reasoning_effort` ships `medium`.** A fresh install reasons at `medium` instead of putting no
+  level on the wire at all: both shipped provider profiles declare `default = "medium"`,
+  `config init` writes the key on a live line, and the read-out says `medium` before the first turn.
+  A backend that declares no reasoning control — and a model whose only switch is on/off — still
+  sends no field, and its read-out now says `not sent` rather than `(unset)`, the label that used to
+  mean both "nothing configured" and "nothing sent". (#276)
+
 ## [0.8.0] — 2026-12-01
 
 The release where the two surfaces became one program. Twenty-six commits closed seventeen issues,

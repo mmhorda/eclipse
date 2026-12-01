@@ -682,11 +682,13 @@ context_budget_tokens = 0     # 0 = no explicit rail: see Context compaction
 context_file_max_chars = 6000 # truncate a single AGENT/USER/MEMORY file past this
 context_files_budget_chars = 12000  # drop whole files past this total
 judge = true                  # in [context], not here: one bounded call for the handoff
+# How much a reasoning model thinks. Live, not commented: `medium` is what this build ships,
+# and a backend that declares no reasoning control is sent no field whatever it says.
+reasoning_effort = "medium"   # none / minimal / low / medium / high / xhigh / max
 # Optional, and each sent only when set:
 # top_p = 0.95
 # seed = 42
 # stop = ["</s>"]
-# reasoning_effort = "high"   # low / medium / high
 # parallel_tool_calls = true
 # tool_choice = "auto"        # auto / none / required / a tool name
 # extra_body = { chat_template_kwargs = { enable_thinking = false } }
@@ -761,8 +763,13 @@ Under `[provider]` there are also `profile` (wire dialect: `openai` or `llamacpp
 
 `top_p`, `seed`, `stop`, `reasoning_effort`, `parallel_tool_calls` and `tool_choice` are
 typed fields. **An unset one is not sent at all**, so a backend that rejects unknown fields
-is never handed one — which is why the default config sends none of them. `tool_choice`
-takes `auto`, `none`, `required`, or a bare tool name (`tool_choice = "read_file"`); leaving
+is never handed one — which is why the default config sends none of them. `reasoning_effort`
+is the one with a shipped answer underneath: leave it out and the route's own profile decides
+(`medium` on both profiles this build ships, nothing on a backend that declares no default), so
+deleting the line is "let the backend decide" rather than "stop reasoning"; writing a level is
+the override, and `/reasoning` moves it for one session without touching the file.
+`tool_choice` takes `auto`, `none`, `required`, or a bare tool name
+(`tool_choice = "read_file"`); leaving
 it unset keeps the profile's own default (`auto` for `openai`, nothing for `llamacpp`), and
 setting it explicitly has your decision override the profile. Anything these fields do not
 cover goes in `extra_body`, a JSON blob merged into every request body (`chat_template_kwargs`
@@ -1350,11 +1357,12 @@ eclipse run --max-iterations 3 "what changed today?"  # this run gets 3 turns, n
   (`eclipse_core::contextbar`), and the dashboard prints its answer too, so a percentage means the
   same thing on both screens.
 - **The effort is on the line, every turn.** The status line carries `effort high` — dim while it is
-  the file's level, amber while `/reasoning` has overridden it for this process — and the
-  full-screen interface paints the same word in its readout. It is read from the running dial once
-  per turn, so `[provider] reasoning_effort` is only ever the *first* answer: after `/reasoning
-  high` the line says `high` and the file still says `low`. `/status` gives the long form, with the
-  level, its origin and the field it will be sent as:
+  the file's level (or the level the backend declares by default), amber while `/reasoning` has
+  overridden it for this process — and the full-screen interface paints the same word in its
+  readout. It is read from the running dial once per turn, so `[provider] reasoning_effort` is only
+  ever the *first* answer: after `/reasoning high` the line says `high` and the file still says
+  `low`. A route that takes no level at all says `effort not sent`. `/status` gives the long form,
+  with the level, its origin and the field it will be sent as:
   `reasoning  high (this session; config.toml says low) · on this backend: reasoning_effort`.
 - **Cassettes.** `eclipse run --cassette <name>` records the run's provider traffic to
   `<state>/cassettes/<name>.json` and saves on a completed run (a half-recorded cassette
@@ -1875,6 +1883,18 @@ note: this session only — `--global high` writes config.toml and starts the ne
 - **Effort is per request.** The level is read when the body is built, so `/reasoning high` changes
   the very next request. `--global high` writes `provider.reasoning_effort` and starts the next
   process with it; `default` drops the session override and puts the file back in charge.
+- **`medium` is where an install starts.** `config init` writes `reasoning_effort = "medium"` on a
+  live line, and both shipped profiles declare `medium` as their default, so a route nobody
+  configured still reasons at medium. Delete the line and the answer does not change — the report
+  says `medium (this backend's default; config.toml sets nothing)`, which is the honest version of
+  "the file is silent and something else decided". `config keys` reports `medium` as both the value
+  and the default on a fresh install, and `config unset provider.reasoning_effort` says what the
+  file now falls back to instead of printing `(not set)`.
+- **`not sent` is what a backend that cannot take a level says.** An off-switch-only model, a model
+  that does not reason, and a backend nobody described all get no field at all, and their read-out
+  says `not sent` with the reason rather than claiming `medium`. That label used to be `(unset)`,
+  which meant both "nothing configured" and "nothing sent"; after the shipped default it only means
+  the second, so it now says so.
 - **`none` is the off switch** on the backends that have one. So is `minimal` mapped to it where a
   vendor says so.
 - **What the level becomes is the backend's answer, not this verb's.** Each provider profile
@@ -3569,8 +3589,10 @@ the top of this file).
   stored messages carry no usage — but it clears to `ctx --/328K ░░░░░░░░░░│░`, not to `ctx --`:
   the window and the threshold are facts about the process, not about a turn.
 - **The effort in force** stands beside the model at the right of that row: `effort high` when the
-  file asks for it, `effort (unset)` when nothing does, and the same row in the accent colour while
-  `/reasoning` has overridden it for this process. Hovering it gives the long sentence the terminal
+  file asks for it, `effort medium (this backend's default; config.toml sets nothing)` when the
+  route declares the level and the file is silent, `effort not sent` when the backend takes no
+  level at all — and the same row in the accent colour while `/reasoning` has overridden it for
+  this process. Hovering it gives the long sentence the terminal
   gives — `high (this session; config.toml says low) · on this backend: reasoning_effort` — so the
   level, its origin and the field it is sent as are all in one place. It is read from the running
   dial, never from `config.toml`: `/reasoning high` in a terminal changes it mid-session, and a

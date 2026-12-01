@@ -1114,7 +1114,7 @@ async fn index(State(st): State<Shared>, headers: HeaderMap) -> Html<String> {
         }
         None => (
             "ctx --".to_string(),
-            "(unset)".to_string(),
+            eclipse_core::reasoning::NOT_SENT.to_string(),
             "no provider is configured: there is no effort to be in force".to_string(),
             false,
         ),
@@ -4247,13 +4247,14 @@ mod tests {
             html.contains("modelRow('effort · '"),
             "a head row that names the level and cannot be picked"
         );
-        // The level is in the page before the first turn, from the agent — `(unset)` when the file
-        // says nothing, which is a fact and not an absence.
+        // The level is in the page before the first turn, from the agent — `not sent` when the
+        // configured route cannot take a level, which is a fact about the backend and not an
+        // absence (`#276`: an unset file on a route that declares a default says that level).
         assert!(
             html.contains("id=\"effort\""),
             "the row carries the effort the next turn will ask for"
         );
-        assert!(html.contains(">effort (unset)</span>"), "{html:.0}");
+        assert!(html.contains(">effort not sent</span>"), "{html:.0}");
         assert!(
             !html.contains("{{EFFORT}}") && !html.contains("{{CTX}}"),
             "every placeholder is filled on the way out"
@@ -4801,8 +4802,9 @@ mod tests {
         assert_eq!(stats["window_tokens"], json!(0), "nobody stated a window");
         assert_eq!(
             stats["effort"],
-            json!("(unset)"),
-            "the dial has no level, and `(unset)` is what the terminal prints"
+            json!("not sent"),
+            "this agent has no provider configuration, so nothing is sent — and the label says \
+             that rather than naming a level"
         );
         assert_eq!(stats["effort_session"], json!(false), "nothing overrode it");
         assert!(
