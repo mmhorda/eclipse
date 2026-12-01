@@ -6,6 +6,8 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.10.0] — 2026-12-01
+
 ### Added
 
 - **`eclipse config migrate` — a config file comes forward without its values being touched.** The
