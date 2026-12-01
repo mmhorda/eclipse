@@ -6,6 +6,8 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.11.2] — 2026-12-01
+
 ### Fixed
 
 - **The transcript stops dragging you back** (#339). Every streamed token scrolled the pane to the
