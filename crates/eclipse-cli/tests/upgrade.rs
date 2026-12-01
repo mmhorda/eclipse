@@ -874,3 +874,49 @@ fn a_failed_migration_warns_and_leaves_the_upgrade_successful() {
     assert!(shown.contains("config migrate"), "{shown}");
     assert!(shown.contains("the file does not load"), "{shown}");
 }
+
+/// The transition case: the binaries are already new (an `install.sh --upgrade`, or a build from
+/// before `config migrate` existed) and the file is a shape behind. `eclipse upgrade` with nothing
+/// to install is exactly what a person runs to "catch up", so it has to migrate — and `--check`,
+/// which is a question, must not.
+#[test]
+fn an_upgrade_with_nothing_to_install_still_migrates_the_config() {
+    let i = Install::new();
+    let calls = i.prefix.join("migrate-calls");
+    std::fs::write(
+        i.prefix.join("bin/eclipse"),
+        format!(
+            "#!/bin/sh\necho \"$@\" >> {}\necho \"migrated: wrote something\"\n",
+            calls.display()
+        ),
+    )
+    .unwrap();
+    Command::new("chmod")
+        .arg("+x")
+        .arg(i.prefix.join("bin/eclipse"))
+        .status()
+        .unwrap();
+
+    // Already on the target commit and not stale: the "already up to date" branch.
+    let head = i.head();
+    i.write_marker("source", Some(&head));
+
+    let out = i.upgrade(&[]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(text(&out.stdout).contains("already up to date"), "{out:?}");
+    assert_eq!(
+        std::fs::read_to_string(&calls).unwrap_or_default().trim(),
+        "config migrate",
+        "the config catches up even when no binary moved"
+    );
+
+    // And `--check` asks without touching anything.
+    std::fs::remove_file(&calls).unwrap();
+    let checked = i.upgrade(&["--check"]);
+    assert!(checked.status.success(), "{checked:?}");
+    assert!(
+        !calls.exists(),
+        "--check is a question: {} was written",
+        calls.display()
+    );
+}
