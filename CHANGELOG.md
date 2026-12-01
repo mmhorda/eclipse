@@ -36,6 +36,23 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   Read-only: the verbs that change it stay outside the session, and nothing here writes a file or
   opens a store. `/platforms` prints the same report plus the truth about messaging platforms —
   there are none yet, and it shows the columns one will have rather than pretending. (#229)
+- **`/cron`** — the job table from the composer, and the two things you do to a job while working:
+  look at it, or fire one now because it is about to be wrong. The table is the bytes
+  `eclipse cron list` prints (one renderer, and the test compares the two rather than a copy);
+  `/cron run <name>` runs the same `<binary> cron run` the timer runs, in a child process with the
+  job's own route, workspace and approvals, waits, and reports the run's own summary and its exit
+  code with the composer still open; `/cron logs <name> [n]` prints the last runs, defaulting to the
+  same five as the command. The line under the table says what is actually firing the jobs — the
+  systemd timer, which is not the gateway, since the gateway deliberately keeps cron on its own
+  timer — so "installed but not enabled" and "nothing installed" are named instead of guessed.
+  `add` and `remove` refuse and name the CLI, where the schedule and every named tool are validated
+  while they are typed. (#230)
+- **The cron pane no longer swallows the next session** — opening a session from the list, a hit in
+  the find box, `+ New session` or a run that starts one all close the pane. The class behind it
+  (`main.cron`) was written by the cron button and cleared by nothing else, so a session row still
+  highlighted and its transcript was written into the DOM behind a pane only a reload would remove.
+  One `setView(view)` now owns the column's class, the button's `.on` and its `aria-expanded`, and
+  every path that changes what the column shows calls it. (#235)
 - **`/reasoning`** — how much the model thinks, and how much of it you see, both from the composer.
   The effort is read **per request** (it used to be frozen into the client at startup, so the one
   moment you wanted a different level was the one the session could not do): `/reasoning high`

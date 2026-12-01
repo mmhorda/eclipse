@@ -350,6 +350,7 @@ mod tests {
                 "/id",
                 "/profile",
                 "/gateway",
+                "/cron",
                 "/reasoning",
                 "/settings",
                 "/set",

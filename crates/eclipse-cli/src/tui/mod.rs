@@ -1372,6 +1372,24 @@ fn command(app: &mut App, cmd: &str) -> Command {
             };
             app.note(NoteKind::Info, report.trim_end().to_string());
         }
+        // `#230`: the same table, the same two read verbs. `app.place.home` is the cron root — the
+        // one directory both surfaces read — and `/cron run` blocks here for as long as the job
+        // takes, because an exit code reported later in another pane is not a report.
+        "/cron" => match app.place.as_ref().and_then(|p| p.home.clone()) {
+            None => app.note(
+                NoteKind::Warn,
+                "this session has no state directory, so there are no jobs to show".to_string(),
+            ),
+            Some(root) => match crate::cron_cli::composer(
+                app.place.as_ref(),
+                &root,
+                arg.trim(),
+                &crate::ui::Style::plain(),
+            ) {
+                Ok(said) => app.note(NoteKind::Info, said),
+                Err(why) => app.note(NoteKind::Warn, why.to_string()),
+            },
+        },
         // `#227`: effort for this session, and how much of it is drawn here. The display flags are
         // this screen's own — the plain REPL has no block to fold, and the dashboard keeps its
         // default because it is read on a different screen.
@@ -1966,6 +1984,7 @@ mod tests {
                 "/id",
                 "/profile",
                 "/gateway",
+                "/cron",
                 "/reasoning",
                 "/settings",
                 "/set",
@@ -2059,7 +2078,7 @@ mod tests {
         act(&mut a, key(KeyCode::Backspace));
         assert_eq!(menu_names(&a), ["/resume", "/settings", "/set", "/status"]);
         act(&mut a, key(KeyCode::Backspace));
-        assert_eq!(menu_names(&a).len(), 18, "back to the bare slash");
+        assert_eq!(menu_names(&a).len(), 19, "back to the bare slash");
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "an empty line has no menu");
 

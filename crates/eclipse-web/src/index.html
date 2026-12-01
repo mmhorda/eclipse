@@ -672,6 +672,8 @@
     catch (e) { return add('error', String(e)); }
     if (r.status === 401) return location.reload();
     if (!r.ok) return add('error', 'Could not load session');
+    // A stored transcript is the session view: the pane must not stay in front of it.
+    setView('session');
     sessionId = id;
     clearLog();
     clearStats();
@@ -748,6 +750,7 @@
   });
   document.getElementById('new').addEventListener('click', () => {
     if (busy) return;
+    setView('session');
     sessionId = null; clearLog(); markActive(); clearStats(); input.focus();
   });
 
@@ -1040,6 +1043,8 @@
   function handle(event, data) {
     switch (event) {
       case 'session':
+        // A run that starts a session takes the column, whatever was in it.
+        setView('session');
         sessionId = data.session_id;
         runId = data.run_id || null;
         // A session that starts while the find box has text would otherwise be prepended into a
@@ -1521,14 +1526,22 @@
     crName.focus();
   });
 
-  function showCron(open) {
-    cronOpen = open;
-    cronPane.hidden = !open;
-    document.querySelector('main').classList.toggle('cron', open);
-    cronBtn.classList.toggle('on', open);
-    cronBtn.setAttribute('aria-expanded', String(open));
-    if (open) loadCron(); else cancelForm();
+  // One column, one view. Opening the cron pane used to be one-way: a session row still
+  // highlighted, its transcript was written into the DOM, and the pane stayed in front of it —
+  // because `main.cron` was a class only the cron button ever cleared, and a reload was the only
+  // way back. Every path that decides what `main` shows now calls this, so a view added later
+  // cannot forget the one it replaces.
+  function setView(view) {
+    const cron = view === 'cron';
+    cronOpen = cron;
+    cronPane.hidden = !cron;
+    document.querySelector('main').classList.toggle('cron', cron);
+    cronBtn.classList.toggle('on', cron);
+    cronBtn.setAttribute('aria-expanded', String(cron));
+    if (cron) loadCron(); else cancelForm();
   }
+
+  function showCron(open) { setView(open ? 'cron' : 'session'); }
 
   cronBtn.addEventListener('click', () => showCron(!cronOpen));
   // While the pane is open: the same two files re-read every ten seconds, so a job that fired on
