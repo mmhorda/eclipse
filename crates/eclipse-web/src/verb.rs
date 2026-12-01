@@ -41,6 +41,32 @@ impl Answer {
     }
 }
 
+/// The composer's `!` lines, refused (`#283`).
+///
+/// **The decision, taken on the issue and not to be re-opened by a patch: there is no `!command` in
+/// the browser.** `bang::Surface` has no `Web` variant for this reason — a bang exists on the
+/// promise that a person is typing *and watching*, and this surface is one shared token, one
+/// machine, and whoever holds the token. So the line is not run.
+///
+/// It is not forwarded either, which is what an unhandled line does today. Forwarding quietly
+/// redefines the keystroke: `!ls` would become a prompt the model may answer by calling `shell`,
+/// so the person would be approving a command they thought they had already typed. Refusing says
+/// what happened, in one row, and runs nothing.
+///
+/// The rule is `bang::parse`'s: a leading `!` after indentation. `!!x` is a bang too — the terminal
+/// hands `!x` to the shell, because `!!` is history expansion and the extra bang is what the typist
+/// meant. Anything else (`fix it!`, `a ! b`) is prose and reaches the model as it always did.
+pub fn bang_refusal(line: &str) -> Option<Answer> {
+    if !line.trim_start().starts_with('!') {
+        return None;
+    }
+    Some(Answer::refused(
+        "`!command` runs a shell in a terminal and nowhere else — nothing was run here. A `!` line \
+         is refused rather than sent on, because sending it would turn \"run this\" into \"ask the \
+         model about this\". Type it in the terminal, or send it without the `!` to ask about it.",
+    ))
+}
+
 /// Run one command and answer it. `arg` is the text after the word, trimmed, exactly as `parse`
 /// gives it; `session` is the session the composer is holding, if any.
 pub async fn serve(st: &AppState, command: &Command, arg: &str, session: Option<&str>) -> Answer {

@@ -41,6 +41,15 @@ pub const CEILING: Duration = Duration::from_secs(120);
 const KEPT: usize = 64 * 1024;
 
 /// Where a line was typed, because that decides whether `!` means anything.
+///
+/// **There is deliberately no `Web`.** The dashboard decided this in `#283`, and the decision is in
+/// the code twice: this enum has no variant for it, and `eclipse-web`'s `verb::bang_refusal` answers
+/// a `!` line with a refusal instead of forwarding it. The reason a browser is not a keyboard here
+/// is not squeamishness about shells — it is that a bang is a promise that somebody is typing *and
+/// watching* what it prints, and the dashboard is one token, one machine, and whoever holds it. A
+/// `Web` variant is the change that decision forbids; if it is ever wanted, the issue says what has
+/// to come first (a `[web] bang` key off by default, the key named on the startup line, the run
+/// isolated and cancellable) before anyone writes it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Surface {
     /// The full-screen interface.
@@ -308,6 +317,23 @@ mod tests {
             Line::Bang(b) => Some(b.script),
             Line::Prompt(_) => None,
         }
+    }
+
+    /// `#283`: the surfaces are a closed list, and the dashboard is not on it. This test exists so
+    /// that adding a variant is a decision somebody typed rather than a variant that arrived —
+    /// `Surface::Web` would make `keyboard()` true for a browser behind one shared token.
+    #[test]
+    fn only_the_two_surfaces_with_a_person_at_them_have_a_keyboard() {
+        assert!(Surface::Tui.keyboard());
+        assert!(Surface::Repl.keyboard());
+        assert!(!Surface::Run.keyboard());
+        assert!(!Surface::Cron.keyboard());
+        assert!(refusal(Surface::Tui).is_none());
+        assert!(refusal(Surface::Repl).is_none());
+        // ...and the refusal a script meets names the shell and points somewhere it can be typed.
+        let said = refusal(Surface::Run).unwrap();
+        assert!(said.contains("nobody at one"), "{said}");
+        assert!(said.contains("terminal"), "{said}");
     }
 
     #[test]

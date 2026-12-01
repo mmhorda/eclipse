@@ -37,8 +37,16 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   `POST /api/model`, `/api/reasoning` and `/api/settings` became `apply_model` / `apply_reasoning` /
   `apply_setting` so the verb and the route are one function. (#281)
 
-### Added
+### Changed
 
+- **A `!` line in the dashboard's composer is refused, not forwarded.** There is no `!command` in the
+  browser and there will not be one (`#283`): the dashboard is one shared token and one machine, and a
+  bang promises somebody is typing *and watching*. Until now the line fell through to the model as
+  prose, which quietly redefined the keystroke — `!ls` became a prompt the model could answer by
+  calling `shell`, so the person approved a command they thought they had already typed. It now
+  answers with one refusal row and runs nothing. The rule is the terminal's: a leading `!` after
+  indentation, `!!x` included; `fix the bug!` is still prose. `bang::Surface` documents the missing
+  variant and a launch-hint test pins the surfaces, so adding one is a decision somebody types. (#283)
 - **`AGENT.md`, `USER.md` and `MEMORY.md` are editable from the dashboard.** The settings window's
   rail lists them beside the config sections; each opens as a textarea over the file as stored, with
   its resolved path, a meter against the budget it is judged by (`MEMORY.md` has its own), whether the
