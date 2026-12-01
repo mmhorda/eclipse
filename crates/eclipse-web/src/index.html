@@ -129,6 +129,9 @@
   /* The user's own words: the CLI's blue is the edge, not the fill — a filled block in a
      second colour competed with the answer for the eye. */
   .msg.user { background:var(--panel); border-left:3px solid var(--user); border-radius:0 8px 8px 0; padding:10px 14px; }
+  /* The line that was a command (#254): the person's own words, unboxed — it is not a turn, so
+     it does not wear a turn's panel. */
+  .msg.command { font:12px/1.5 ui-monospace, monospace; color:var(--dim); padding:2px 0; }
   .msg.assistant { padding:2px 0; }
   .msg.tool { font:12px/1.4 ui-monospace, monospace; color:var(--dim); border-left:3px solid var(--line); border-radius:0; padding:4px 10px; }
   .msg.approval { border:1px solid var(--accent); background:var(--panel); border-radius:8px; padding:10px 14px; }
@@ -137,6 +140,11 @@
   .msg.approval button { border:1px solid var(--line); border-radius:6px; padding:4px 14px; cursor:pointer; color:var(--fg); background:transparent; }
   .msg.approval button.yes { background:var(--accent); color:var(--ink); border:0; font-weight:600; }
   .msg.error { color:var(--bad); border:1px solid var(--bad); border-radius:8px; padding:10px 14px; }
+  /* A command's answer (#254): the app talking, in columns that have to keep their alignment. */
+  .msg.notice { font:12px/1.55 ui-monospace, monospace; color:var(--fg); background:transparent;
+    border-left:3px solid var(--accent); border-radius:0; padding:6px 10px; white-space:pre-wrap;
+    overflow-wrap:anywhere; }
+  .msg.notice.refusal { color:var(--bad); border-left-color:var(--bad); }
   /* Folds. A reasoning model can think for a page and a half before it says anything, and a
      write_file carries a whole file in its arguments: both belong behind a summary row, with the
      text one click (or one Enter, on the focused summary) away. <details> gives the keyboard for
@@ -404,6 +412,7 @@
   }
   let busy = false;
   let live = null; // assistant bubble currently being filled by `delta` events
+  let deferredLine = null; // a `/` line whose echo waits for the server's answer (#254)
   let thinking = null; // reasoning block currently being filled by `reasoning` events
   let composing = null; // tool block whose arguments are still arriving
 
@@ -1337,6 +1346,7 @@
       case 'session':
         // A run that starts a session takes the column, whatever was in it.
         setView('session');
+        if (deferredLine) { userMessage(deferredLine); deferredLine = null; }
         sessionId = data.session_id;
         runId = data.run_id || null;
         if (runId && busy) setGo('stop');
@@ -1418,6 +1428,20 @@
         // The final text is authoritative; it replaces whatever was streamed.
         thinking = null; composing = null;
         if (live) { live.textContent = data.text; live = null; } else add('assistant', data.text);
+        break;
+      case 'notice':
+        // A line the server answered instead of the model (`#254`): a command's result, or the
+        // reason it was refused. No turn happened, so the line the person typed is drawn here —
+        // as a command, not as a question the model was asked.
+        endBlocks();
+        if (deferredLine) { add('command', deferredLine); deferredLine = null; }
+        {
+          const row = add('notice', data.text);
+          if (data.kind === 'refusal') row.classList.add('refusal');
+        }
+        // `/new` is a promise, not a switch: the page stops holding a session and the next
+        // message opens one.
+        if (data.clear_session) { sessionId = null; runId = null; markActive(); }
         break;
       case 'approval_request': showApproval(data); break;
       case 'approval_resolved': resolveApproval(data); break;
@@ -1508,7 +1532,9 @@
     pastes.length = 0;
     renderPastes();
     input.dataset.last = text.slice(0, 50);
-    userMessage(text);
+    // A line that starts with `/` is a command the server answers, not a turn (#254), so the echo
+    // waits for the answer: a refused command must not look like something the model was asked.
+    if (text.startsWith('/')) deferredLine = text; else userMessage(text);
     setGo('starting'); status.textContent = 'thinking…';
     try {
       const resp = await post('/api/chat', { message: text, session_id: sessionId });

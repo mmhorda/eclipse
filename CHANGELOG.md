@@ -20,6 +20,17 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   with that same sentence instead of being accepted and quietly clamped. A route with no dial shows
   the reason where the rows would be. (#275)
 
+### Added
+
+- **The dashboard's composer speaks the terminal's commands.** A line the command table serves for
+  the web is parsed on the server and executed there — `/help`, `/model`, `/reasoning`, `/settings`,
+  `/set`, `/status`, `/cron`, `/compress`, `/id`, `/new` — and its result is one row in the
+  transcript, not a turn: no request, no tokens, no session. A verb the terminal has and the page
+  does not (`/resume`, `/bg`, `/yolo`) says where it lives in the table's own words, and a `/` word
+  the table does not know is refused the way the REPL refuses it instead of being sent to the model.
+  `POST /api/model`, `/api/reasoning` and `/api/settings` became `apply_model` / `apply_reasoning` /
+  `apply_setting` so the verb and the route are one function. (#281)
+
 ### Changed
 
 - **The command table moved into `eclipse-core` and names its fronts as a list.** `commands.rs`

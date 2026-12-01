@@ -3516,6 +3516,19 @@ the top of this file).
 
 - The page lists your sessions, lets you open one, and starts new chats. It shows plain
   text (no markdown rendering).
+- **The composer speaks the terminal's commands.** Type `/help` and the server answers with this
+  surface's own list; `/model`, `/reasoning`, `/settings`, `/set`, `/status`, `/cron`, `/compress`,
+  `/id` and `/new` work the same way, parsed on the server against the same table the terminal uses,
+  so a verb cannot mean one thing here and another there. A command is a row in the transcript, not
+  a turn: no request goes to the model, no tokens are spent, and nothing is written to the session.
+  A verb the terminal has and this page does not — `/resume`, `/bg`, `/yolo` — says so in the table's
+  own words instead of becoming a question about resumes. A `/` word the table does not know is
+  refused with `unknown command; try /help`, exactly as the REPL refuses it, so the two surfaces
+  agree about the keystroke. What you type is echoed when the answer arrives, which is why a refused
+  command no longer looks like something the model was asked.
+- **`/yolo` is not here yet.** Turning the approval cards off is a promise that has to be *visible*
+  — the terminal paints an amber word on the bar — and this page has nowhere to show it, so the
+  verb stays in the terminal until the page can say so (#285).
 - **One palette, two surfaces.** The dashboard is the terminal's amber, not a blue of its own:
   `crates/eclipse-core/src/palette.rs` is the only place a brand or semantic colour is written
   down. The full-screen interface converts those triples to terminal colours and the page is handed

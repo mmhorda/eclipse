@@ -199,7 +199,10 @@ pub const COMMANDS: &[Command] = &[
         aliases: &[],
         args: Args::Unshown,
         help: "stop asking before every tool call, until `/yolo off` (this session only)",
-        fronts: &[Tui, Repl, Web],
+        // Not the dashboard: `Yolo` promises approvals off *visibly*, and the browser has no strip
+        // that shows it (#285). A verb that turns the cards off and says nothing is worse than one
+        // that says where it lives.
+        fronts: &[Tui, Repl],
     },
     Command {
         name: "/status",
@@ -398,10 +401,15 @@ pub fn help(front: Front) -> String {
     // Not a slash command — it has no name to complete and no menu entry — so it is named here,
     // where someone reads what the composer will accept. A leading bang changes what Enter does,
     // and something that changes what Enter does is not discoverable enough on its own.
-    lines.push(format!(
-        "{:<width$}  run a shell command here: no turn, no tokens, nothing added to the session",
-        "!command"
-    ));
+    //
+    // Only where `!` means something: the dashboard has no bang (`#283`), so naming a leading bang
+    // there would teach a syntax that is prose.
+    if front.keyboard() {
+        lines.push(format!(
+            "{:<width$}  run a shell command here: no turn, no tokens, nothing added to the session",
+            "!command"
+        ));
+    }
     lines.join("\n")
 }
 
@@ -720,9 +728,10 @@ mod tests {
             web.len() < terminal.len(),
             "the web set is not a subset anyone has to think about: {web:?}"
         );
-        // Named, so a verb cannot gain or lose the dashboard by accident: this is the list part 2
-        // of #254 has to give words to, and `/resume` is not on it because the sidebar is not a
-        // typed verb.
+        // Named, so a verb cannot gain or lose the dashboard by accident: this is the list the
+        // composer gives words to. Two deliberate absences — `/resume`, because opening a stored
+        // session in the browser is the sidebar rather than a line to type, and `/yolo`, because
+        // approvals off has to be *visible* and this surface has nowhere to show it (#285).
         assert_eq!(
             web,
             [
@@ -733,7 +742,6 @@ mod tests {
                 "/reasoning",
                 "/settings",
                 "/set",
-                "/yolo",
                 "/status",
                 "/compress",
                 "/help"
@@ -743,6 +751,7 @@ mod tests {
             !lookup("/resume").unwrap().serves(Front::Web),
             "opening a stored session is the sidebar, not a line to type"
         );
+        assert!(!lookup("/yolo").unwrap().serves(Front::Web));
     }
 
     #[test]
