@@ -1002,6 +1002,15 @@ const MENU_ROWS: usize = 8;
 /// The menu's lines, each at most `width` columns: `› /name args  help`, the cursor's row
 /// marked and bold, and a `… N more` line when the list is longer than the window.
 fn menu_lines(menu: &Menu, rows: usize, width: usize) -> Vec<Line<'static>> {
+    // A line that is a command word with nothing matching it keeps the menu, and the menu says what
+    // is wrong rather than disappearing: a list that vanishes reads as "the menu broke", and it left
+    // no way back but clearing the line (#253).
+    if menu.items.is_empty() {
+        return vec![Line::from(Span::styled(
+            truncate("  no command matches — esc closes this", width),
+            Style::default().fg(FAINT),
+        ))];
+    }
     let rows = rows.min(MENU_ROWS).min(menu.items.len());
     let label_width = menu
         .items
@@ -1052,9 +1061,10 @@ fn menu(f: &mut Frame, area: Rect, composer: Rect, menu: &Menu) {
     if room < 3 || area.width < 6 {
         return;
     }
-    let mut rows = MENU_ROWS.min(menu.items.len()).min(room - 2);
+    let wanted = menu.items.len().max(1);
+    let mut rows = MENU_ROWS.min(wanted).min(room - 2);
     // A "more" line takes a row of its own, so give a row up for it when the list is cut.
-    if menu.items.len() > rows && rows + 3 > room {
+    if wanted > rows && rows + 3 > room {
         rows = rows.saturating_sub(1).max(1);
     }
     let mut lines = menu_lines(menu, rows, area.width as usize - 2);
@@ -2031,6 +2041,25 @@ mod tests {
         );
     }
 
+    /// `#253`: a command word with nothing matching keeps the box, and the box says why. An empty
+    /// menu would have drawn a bare border with no explanation, which is why the row exists.
+    #[test]
+    fn a_menu_with_nothing_matching_says_so_in_one_row() {
+        let menu = Menu {
+            items: Vec::new(),
+            cursor: 0,
+        };
+        let lines = menu_lines(&menu, 8, 60);
+        assert_eq!(lines.len(), 1, "one row, not none");
+        let text = text_of(&lines);
+        assert!(text.contains("no command matches"), "{text}");
+        assert!(text.contains("esc"), "and the way out: {text}");
+        assert!(!text.contains("›"), "nothing is highlighted: {text}");
+        // A narrow frame truncates it rather than spilling.
+        let narrow = text_of(&menu_lines(&menu, 8, 12));
+        assert!(narrow.chars().count() <= 12, "{narrow:?}");
+    }
+
     #[test]
     fn the_menu_draws_inside_any_frame_without_overflowing_it() {
         use ratatui::backend::TestBackend;
@@ -2042,7 +2071,7 @@ mod tests {
         );
         app.input = "/".into();
         app.cursor = 1;
-        app.open_menu_for_slash();
+        app.refilter_menu();
         assert!(app.menu.is_some());
         for (w, h) in [(80, 24), (30, 12), (20, 6), (8, 5), (80, 4), (3, 3)] {
             let mut term = ratatui::Terminal::new(TestBackend::new(w, h)).expect("test terminal");

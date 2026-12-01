@@ -2644,6 +2644,17 @@ config does not stop startup: the agent is absent, `/healthz` reports
 | `POST /api/cron/:name/run` | login + CSRF | spawns `<eclipse> cron run <name>` and answers **202** `{started, pid, enabled}`; 404 unknown, 500 naming the binary when it cannot be started |
 | `GET /api/cron/:name/logs?limit=3` | login | `{job, runs_dir, runs: [RunView]}` — `answer` (first line, cut at 160), `text` (cut at 4 000), `chars`, `truncated`, `path`; `limit` clamps to 1–20 |
 
+**The command menu is a function of the line (#253).** `App::refilter_menu` used to `take()` the
+menu and `return` on `Completion::None` — so the first non-matching character consumed it, and since
+nothing refilters a menu that is not there, only clearing the line brought it back. Now the rule is
+one predicate, `commands::is_command_word` (leading `/`, no whitespace): while it holds the menu
+exists and is `matching(line)`; when it stops holding the menu is dropped; and an empty `items` is a
+*menu with nothing to offer*, which `view::menu_lines` renders as one `no command matches` row (an
+empty list must stay on screen — `open_menu` refused empty lists, which is why "no match" had to
+become a row rather than no menu). `menu_dismissed` is the one piece of state Esc owns: `refilter`
+returns early while it is set, and only `open_menu` clears it, which is reached from `Tab` alone.
+`take()` and `kill_line()` clear it too, because the line it was about is gone.
+
 **`/cron` in the composer (#230).** One renderer, two surfaces. `cron_cli::table(root, style)` and
 `log_text(root, name, limit, style)` return text; `cron list` and `cron logs` print it, and
 `cron_cli::composer` composes it for both fronts. `DEFAULT_LOGS` is the const the `--limit` flag's
