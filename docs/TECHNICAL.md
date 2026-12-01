@@ -103,6 +103,7 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 |--------|---------|
 | `main` | Args (`--config`/`ECLIPSE_CONFIG`, `--host`, `--port`), token-length check, `bind_addr` loopback enforcement, graceful Ctrl-C shutdown. |
 | `app` | Router, middleware (`guard_local_origin`, `require_login`), login store, SSE chat, approvals, concurrency semaphore. |
+| `verb` | The composer's slash commands, executed on the server (`#254`): one `notice` per line, no turn. A verb that changes something calls the same `apply_model` / `apply_reasoning` / `apply_setting` its API route calls, so a line and a click cannot disagree. |
 | `index.html`, `login.html` | The two pages, embedded with `include_str!`; vanilla JS, no external assets. |
 
 ## Data flow
@@ -1622,6 +1623,32 @@ forgetting the arm fails the first test.
 two are a separate change. `matching`, `complete` and `help` filter by front, so each interface
 lists, offers and completes only what it has.
 
+**The dashboard parses the same lines (`#254`).** `chat()` runs `parse(&message, Front::Web)` before
+the agent sees anything, and `eclipse-web/src/verb.rs` answers what the table serves. Three
+outcomes, each of them the table's own:
+
+- `Run` — executed, and the answer is one `notice` on the same SSE stream a turn uses, followed by
+  `done`, so the page has one transport and the composer returns to idle by the path it already
+  has. No run is started: no session lock, no chat slot, no tokens, nothing written to the store.
+  The page defers the echo of a `/` line until that answer arrives, so a refused command is not
+  drawn as a question the model was asked.
+- `Elsewhere` — a real verb this surface does not have, refused with `unavailable_in`'s sentence.
+  `/bg` used to be a hardcoded refusal inside `chat()`; it is this arm now, which is why it says
+  "the full-screen interface and the plain REPL" rather than something invented for the browser.
+- `Unknown` — a line starting with `/` is refused with `unknown command; try /help`, the terminal's
+  sentence, because the two surfaces answering differently about the same keystroke was the split
+  this closes. Anything else is a prompt, exactly as before.
+
+`/yolo` is deliberately **not** served here. `Yolo`'s promise is approvals off *visibly*, and the
+dashboard has no strip that shows it — a verb that stops the approval cards and says nothing is
+worse than one that says where it lives (#285).
+
+**One implementation per verb.** `POST /api/model`, `/api/reasoning` and `/api/settings` were each
+a handler that did the work; each is now `apply_model` / `apply_reasoning` / `apply_setting`, with
+the route as a thin wrapper over it and the composer's verb calling the same function. That is what
+makes `/model gemma` in the composer and a pick in the stats row one thing rather than two that
+happen to agree.
+
 **Completion.** `complete(line, front)` answers only while the command word is being typed (the
 line starts with `/` and has no whitespace); anything else is `None`, which is what keeps Tab out
 of prose. `Command::spelling(prefix)` chooses the name unless only an alias starts with the
@@ -2786,7 +2813,7 @@ config does not stop startup: the agent is absent, `/healthz` reports
 | `POST /api/model` | login | `{"model": "name"}` applies `Agent::set_model` for the next run, `{"model": null}` goes back to the configured one; 400 on a missing/blank field or a name that cannot build a provider; nothing is written to the config. A null is distinguished from an absent field by `Option<Option<String>>` with its own deserializer, so a malformed body cannot read as a reset |
 | `GET /api/reasoning` | login | `{effort, effort_detail, effort_session, effort_default, in_force, resolved, configured, levels, described, note}` — the same read-out `/reasoning` prints, plus `Policy::vocabulary()` for the route in force (`openai`: four rungs, no `none`; `llamacpp`: three and `none`; a profile that declares nothing: `[]` with the reason in `note`) and `Policy::describe` for each word, so a row can show what a click would actually send. `configured` is what the file names, `null` when it sets nothing |
 | `POST /api/reasoning` | login | `{"level": "high"}` applies `Dial::set_session` — the same dial `/reasoning high` turns in the terminal, so it is the next turn that changes, not the next process; `{"level": null}` is `clear_session` ("back to the file"). A level is refused with **400** and the policy's own sentence when `resolve` returns `Omit` (that is what keeps a clamp from being reported as a success), and an undeclared route takes only the ladder; nothing is written to the config — the durable write is `POST /api/settings`. Answers with the same shape as the `GET` |
-| `POST /api/chat` | login | SSE stream (below) |
+| `POST /api/chat` | login | SSE stream (below). A line the command table serves for `Front::Web` never reaches the model (#254): it is parsed first, executed, and answered with one `notice` then `done` — no run, so no session lock, no chat slot, no tokens. A real command this surface does not have is a `notice` with `kind: "refusal"` carrying the table's own sentence; a line starting with `/` that is not a command is refused the way the terminal refuses it (`unknown command; try /help`) rather than sent as prose; everything else is a prompt, unchanged |
 | `POST /api/approvals/:id` | login | `{"approved": bool}` → `{"ok":true}`; 400 non-hex/over-64-char id, 404 unknown or already answered |
 | `POST /api/runs/:id/cancel` | login | Cancels that chat run → `{"cancelled":true}`; 400 non-hex/over-64-char id, 404 unknown or already finished |
 | `GET /api/cron` | login | `{now_ms, jobs_file, runs_dir, jobs: [JobView]}` — `cron::views`, the same struct `cron list --json` prints; a `jobs.toml` the store cannot parse is a **500** with its error, never an empty list |

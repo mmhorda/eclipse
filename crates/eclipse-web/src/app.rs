@@ -1,6 +1,7 @@
 //! HTTP routes for the local dashboard.
 
 use crate::calls;
+use crate::verb::{self, Answer};
 use async_trait::async_trait;
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
@@ -10,6 +11,7 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Form, Json, Router};
 use eclipse_core::cancel::Cancel;
+use eclipse_core::commands::{Front, Parsed};
 use eclipse_core::contextbar::Reading;
 use eclipse_core::runtime::{Agent, AgentEvent, RunOptions};
 use eclipse_core::tools::Approver;
@@ -425,7 +427,7 @@ impl AppState {
     }
 
     /// The config as the file says *now*.
-    fn reload_config(&self) -> Result<eclipse_core::config::Config, String> {
+    pub(crate) fn reload_config(&self) -> Result<eclipse_core::config::Config, String> {
         let path = self
             .config_path
             .as_ref()
@@ -452,7 +454,7 @@ impl AppState {
 
     /// The model the configuration names — the startup value, untouched by a runtime choice.
     /// The page offers it as the way back only when it differs from the current one.
-    fn configured_model(&self) -> Option<String> {
+    pub(crate) fn configured_model(&self) -> Option<String> {
         (!self.model.is_empty()).then(|| self.model.clone())
     }
 
@@ -1388,15 +1390,33 @@ struct SettingWrite {
 /// `POST /api/settings` `{"key": "provider.model", "value": "qwen"}` — one key, proved before it
 /// is written, then read back from disk to answer with what the file now says.
 async fn write_setting(State(st): State<Shared>, Json(body): Json<SettingWrite>) -> Response {
+    match apply_setting(&st, &body.key, &body.value).await {
+        Ok(setting) => Json(setting).into_response(),
+        Err((code, why)) => error(code, why).into_response(),
+    }
+}
+
+/// Write one key — the body of `POST /api/settings`, and what `/set <key> <value>` in the composer
+/// runs (`#254`). Reads, rewrites and re-parses the file, so the answer is what the file now says
+/// rather than what was asked for; the next run loads the file.
+///
+/// All four trips to disk are on the blocking pool, or every other request waits behind this one.
+pub(crate) async fn apply_setting(
+    st: &AppState,
+    key: &str,
+    value: &str,
+) -> Result<serde_json::Value, (StatusCode, String)> {
     let Some(path) = st.config_path.clone() else {
-        return error(
+        return Err((
             StatusCode::SERVICE_UNAVAILABLE,
-            "this dashboard was started without a config file",
-        )
-        .into_response();
+            "this dashboard was started without a config file".to_string(),
+        ));
     };
-    let (key, value) = (body.key.clone(), body.value.clone());
-    let app = Arc::clone(&st);
+    let (key, value) = (key.to_string(), value.to_string());
+    let edited_key = key.clone();
+    // A free function rather than a clone of the state: the closure only needs the two fields
+    // `reload_config` reads, and `AppState` is not `Clone` (it holds locks and a semaphore).
+    let profile = st.profile.clone();
     // Read, rewrite, re-parse: four trips to the same file, and the last one builds a whole config.
     // All of it on the blocking pool, or every other request waits behind this one.
     let written = blocking(
@@ -1408,32 +1428,34 @@ async fn write_setting(State(st): State<Shared>, Json(body): Json<SettingWrite>)
                 )
             })?;
             let typed = eclipse_core::config::parse_value(&value);
-            let edited = eclipse_core::config::set_in_text(&text, &key, &typed)
+            let edited = eclipse_core::config::set_in_text(&text, &edited_key, &typed)
                 .map_err(|why| (StatusCode::BAD_REQUEST, why))?;
             eclipse_core::config::save_config_text(&path, &edited)
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-            app.reload_config()
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))
+            eclipse_core::config::Config::load_with_profile(
+                Some(&path),
+                profile.as_deref(),
+                &eclipse_core::config::process_env,
+            )
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
         },
     )
     .await;
     let Some(written) = written else {
-        return error(
+        return Err((
             StatusCode::INTERNAL_SERVER_ERROR,
-            "the write did not finish",
-        )
-        .into_response();
+            "the write did not finish".to_string(),
+        ));
     };
     match written {
-        Ok(cfg) => match cfg.setting(&body.key) {
-            Some(setting) => Json(setting_json(&setting)).into_response(),
-            None => error(
+        Ok(cfg) => match cfg.setting(&key) {
+            Some(setting) => Ok(setting_json(&setting)),
+            None => Err((
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("`{}` is not in the file it was just written to", body.key),
-            )
-            .into_response(),
+                format!("`{key}` is not in the file it was just written to"),
+            )),
         },
-        Err((code, why)) => error(code, why).into_response(),
+        Err((code, why)) => Err((code, why)),
     }
 }
 
@@ -1441,9 +1463,6 @@ async fn write_setting(State(st): State<Shared>, Json(body): Json<SettingWrite>)
 /// goes back to the configured one. Nothing is written to the config file, and a run already in
 /// flight keeps the provider it started with — the same rule `/model` follows in the terminal.
 async fn choose_model(State(st): State<Shared>, Json(choice): Json<ModelChoice>) -> Response {
-    let Some(agent) = st.agent.clone() else {
-        return error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)).into_response();
-    };
     let Some(choice) = choice.model else {
         return error(
             StatusCode::BAD_REQUEST,
@@ -1451,11 +1470,29 @@ async fn choose_model(State(st): State<Shared>, Json(choice): Json<ModelChoice>)
         )
         .into_response();
     };
-    let picked = match choice {
+    match apply_model(&st, choice).await {
+        Ok(answer) => Json(answer).into_response(),
+        Err((code, why)) => error(code, why).into_response(),
+    }
+}
+
+/// Pick the model for the next turn — the body of `POST /api/model`, and what `/model <name>` in
+/// the composer runs (`#254`). One function so a click and a line cannot disagree.
+///
+/// `None` goes back to the configured model. The window is re-probed in the background because it
+/// belongs to the model rather than to the process; a slow endpoint costs the pick nothing.
+pub(crate) async fn apply_model(
+    st: &AppState,
+    picked: Option<String>,
+) -> Result<serde_json::Value, (StatusCode, String)> {
+    let Some(agent) = st.agent.clone() else {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, unconfigured(st)));
+    };
+    let picked = match picked {
         Some(name) => {
             let name = name.trim().to_string();
             if name.is_empty() {
-                return error(StatusCode::BAD_REQUEST, "model is empty").into_response();
+                return Err((StatusCode::BAD_REQUEST, "model is empty".to_string()));
             }
             Some(name)
         }
@@ -1476,18 +1513,17 @@ async fn choose_model(State(st): State<Shared>, Json(choice): Json<ModelChoice>)
                     probe.set_advertised_window(window);
                 }
             });
-            Json(json!({
+            Ok(json!({
                 "model": st.current_model(),
                 "configured": st.configured_model(),
             }))
-            .into_response()
         }
-        Err(e) => error(StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => Err((StatusCode::BAD_REQUEST, e.to_string())),
     }
 }
 
 /// Why there is no agent, in the words the startup error used.
-fn unconfigured(st: &AppState) -> String {
+pub(crate) fn unconfigured(st: &AppState) -> String {
     st.config_error
         .clone()
         .unwrap_or_else(|| "agent is not configured".into())
@@ -1578,11 +1614,6 @@ async fn choose_reasoning(
     State(st): State<Shared>,
     Json(choice): Json<ReasoningChoice>,
 ) -> Response {
-    use eclipse_core::provider::Reasoning;
-    use eclipse_core::reasoning::Wire;
-    let Some(agent) = st.agent.clone() else {
-        return error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)).into_response();
-    };
     let Some(level) = choice.level else {
         return error(
             StatusCode::BAD_REQUEST,
@@ -1590,62 +1621,80 @@ async fn choose_reasoning(
         )
         .into_response();
     };
+    match apply_reasoning(&st, level).await {
+        Ok(answer) => Json(answer).into_response(),
+        Err((code, why)) => error(code, why).into_response(),
+    }
+}
+
+/// Turn the dial — the body of `POST /api/reasoning`, and what `/reasoning <level>` in the composer
+/// runs (`#254`, `#275`). `None` is `clear_session`: "back to the file".
+///
+/// Refuses a level this route cannot take with the policy's own sentence, because a clamp reported
+/// as a success is the failure mode the menu exists to prevent.
+pub(crate) async fn apply_reasoning(
+    st: &AppState,
+    level: Option<String>,
+) -> Result<serde_json::Value, (StatusCode, String)> {
+    use eclipse_core::provider::Reasoning;
+    use eclipse_core::reasoning::Wire;
+    let Some(agent) = st.agent.clone() else {
+        return Err((StatusCode::SERVICE_UNAVAILABLE, unconfigured(st)));
+    };
     match level {
         Some(level) => {
             let level = level.trim().to_lowercase();
             if level.is_empty() {
-                return error(StatusCode::BAD_REQUEST, "level is empty").into_response();
+                return Err((StatusCode::BAD_REQUEST, "level is empty".to_string()));
             }
             // Refused where the route cannot take it, with the policy's own sentence (`#275`): a
             // click that is clamped or dropped in silence is the thing the menu exists to stop.
             match agent.reasoning_control() {
                 Some(Reasoning::Policy(policy)) => {
                     if matches!(policy.resolve(Some(&level)), Wire::Omit(_)) {
-                        return error(
+                        return Err((
                             StatusCode::BAD_REQUEST,
                             format!(
                                 "{} — this route takes: {}",
                                 policy.describe(Some(&level)),
                                 policy.vocabulary().join(" · ")
                             ),
-                        )
-                        .into_response();
+                        ));
                     }
                 }
                 Some(Reasoning::Off) => {
-                    return error(
+                    return Err((
                         StatusCode::BAD_REQUEST,
-                        "no reasoning control on this model: it has no field to carry a level",
-                    )
-                    .into_response();
+                        "no reasoning control on this model: it has no field to carry a level"
+                            .to_string(),
+                    ));
                 }
                 // An undeclared backend is sent a level verbatim, so the only thing to check is
                 // that the word is one of ours — the ladder `/reasoning` accepts in the terminal.
                 Some(Reasoning::Undeclared) => {
                     if !eclipse_core::reasoning::is_level(&level) {
-                        return error(
+                        return Err((
                             StatusCode::BAD_REQUEST,
                             format!(
                                 "{level:?} is not a level; the ladder is {}",
                                 eclipse_core::reasoning::LADDER.join(" · ")
                             ),
-                        )
-                        .into_response();
+                        ));
                     }
                 }
                 None => {
-                    return error(
+                    return Err((
                         StatusCode::SERVICE_UNAVAILABLE,
-                        "this dashboard has no provider configuration, so there is no dial to turn",
-                    )
-                    .into_response();
+                        "this dashboard has no provider configuration, so there is no dial to turn"
+                            .to_string(),
+                    ));
                 }
             }
             agent.reasoning().set_session(Some(level));
         }
         None => agent.reasoning().clear_session(),
     }
-    Json(reasoning_json(&agent)).into_response()
+    Ok(reasoning_json(&agent))
 }
 
 async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Response {
@@ -2142,6 +2191,30 @@ fn sse(name: &str, data: serde_json::Value) -> Event {
     Event::default().event(name).data(data.to_string())
 }
 
+/// The response body every `POST /api/chat` answer is: one SSE stream, whichever kind of answer it
+/// is. Boxed because a command's answer and a run are two different streams in one handler — and
+/// an unboxed `impl Stream` cannot be one of two types.
+type EventStream = Sse<std::pin::Pin<Box<dyn Stream<Item = Result<Event, Infallible>> + Send>>>;
+
+/// A command's whole answer, as the same kind of stream a run uses: one `notice`, then `done`.
+///
+/// The page already reads one transport, so a command needs no second one — and a stream that ends
+/// with `done` returns the composer to idle by the path it already has.
+fn notice_stream(answer: Answer) -> EventStream {
+    let events = vec![
+        Ok(sse(
+            "notice",
+            json!({
+                "text": answer.text,
+                "kind": if answer.refused { "refusal" } else { "command" },
+                "clear_session": answer.clear_session,
+            }),
+        )),
+        Ok(sse("done", json!({}))),
+    ];
+    Sse::new(stream::iter(events).boxed())
+}
+
 /// Streams agent progress as server-sent events: `session`, then `delta` (assistant text
 /// as it is generated, when the provider streams), `tool_call` / `tool_result` as they
 /// happen, then `message` (the complete text, always sent) or `error`, then `done`.
@@ -2151,20 +2224,37 @@ fn sse(name: &str, data: serde_json::Value) -> Event {
 async fn chat(
     State(st): State<Shared>,
     Json(req): Json<ChatRequest>,
-) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
+) -> Result<EventStream, ApiError> {
     let Some(agent) = st.agent.clone() else {
         return Err(error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)));
     };
     if req.message.trim().is_empty() {
         return Err(error(StatusCode::BAD_REQUEST, "message is empty"));
     }
-    // `/bg` needs a composer to return to and a registry of its own. The dashboard has neither,
-    // and sending the line to the model as prose would be a silent no.
-    if eclipse_core::tasks::bg_prompt(&req.message).is_some() {
-        return Err(error(
-            StatusCode::BAD_REQUEST,
-            eclipse_core::tasks::bg_refusal("the dashboard"),
-        ));
+    // The composer speaks the terminal's commands (`#254`), parsed here so a verb cannot mean one
+    // thing in the browser and another in a terminal. Three outcomes, and each is the table's:
+    //
+    //   * `Run` — execute it and answer with one `notice`. No run, so no session lock, no chat
+    //     slot and no tokens.
+    //   * `Elsewhere` — a real command this surface does not have, refused in the table's own
+    //     words. `/bg` is here now; the dashboard used to special-case it in this function.
+    //   * `Unknown` — prose, and it reaches the model exactly as before. A line that starts with
+    //     `/` is not prose, though: the terminal answers `/nope` with "unknown command; try
+    //     /help" rather than asking the model about it, and this surface did the opposite.
+    match eclipse_core::commands::parse(&req.message, Front::Web) {
+        Parsed::Run(command, arg) => {
+            let answer = verb::serve(&st, command, arg, req.session_id.as_deref()).await;
+            return Ok(notice_stream(answer));
+        }
+        Parsed::Elsewhere(command) => {
+            return Ok(notice_stream(Answer::refused(
+                command.unavailable_in(Front::Web),
+            )))
+        }
+        Parsed::Unknown(line) if line.starts_with('/') => {
+            return Ok(notice_stream(Answer::refused("unknown command; try /help")))
+        }
+        Parsed::Unknown(_) => {}
     }
     if req.max_iterations == Some(0) {
         return Err(error(
@@ -2397,7 +2487,7 @@ async fn chat(
         };
         Some((Ok::<_, Infallible>(ev), (rx, guard, rail, report)))
     });
-    Ok(Sse::new(first.chain(rest)).keep_alive(KeepAlive::default()))
+    Ok(Sse::new(first.chain(rest).boxed()).keep_alive(KeepAlive::default()))
 }
 
 #[cfg(test)]
@@ -5435,15 +5525,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::BAD_REQUEST);
-        // `/bg` is the composer's verb and its registry is the CLI's: refused here, in the same
-        // sentence `eclipse run` uses, rather than sent to the model as prose.
+        // `#254`: `/bg` is the table's refusal now, not a special case in this handler — a 200
+        // with a `notice` whose text says where the verb lives, because a refused command is an
+        // answer in the transcript rather than an HTTP error the page has to translate.
         let r = app
             .oneshot(chat_req(json!({"message": "/bg count the files"})))
             .await
             .unwrap();
-        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(r.status(), StatusCode::OK);
         let said = text(r).await;
-        assert!(said.contains("/bg") && said.contains("dashboard"), "{said}");
+        assert!(
+            said.contains("only in the full-screen interface and the plain REPL"),
+            "{said}"
+        );
 
         let r = router(state(dir.path(), false))
             .oneshot(chat_req(json!({"message": "x"})))
@@ -5721,6 +5815,240 @@ mod tests {
         assert_eq!(r.status(), StatusCode::BAD_GATEWAY);
         let body = text(r).await;
         assert!(body.contains("\"error\""), "{body}");
+    }
+
+    /// The SSE body of a command's answer, as `(event, json)` pairs.
+    async fn notices(resp: Response) -> Vec<(String, serde_json::Value)> {
+        let body = text(resp).await;
+        let mut out = Vec::new();
+        for block in body.split("\n\n") {
+            let mut event = "message".to_string();
+            let mut data = String::new();
+            for line in block.split('\n') {
+                if let Some(rest) = line.strip_prefix("event:") {
+                    event = rest.trim().to_string();
+                } else if let Some(rest) = line.strip_prefix("data:") {
+                    data.push_str(rest.trim());
+                }
+            }
+            if !data.is_empty() {
+                out.push((event, serde_json::from_str(&data).unwrap_or_default()));
+            }
+        }
+        out
+    }
+
+    /// `#254`: a line the table serves for the dashboard is executed by the server, and its result
+    /// is a row — not a turn. `Unknown` prose still reaches the model; a `/` word that is not a
+    /// command is refused, exactly as the terminal refuses it.
+    #[tokio::test]
+    async fn the_composer_speaks_the_table_and_a_command_is_a_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = eclipse_core::config::ProviderConfig {
+            base_url: "http://127.0.0.1:9/v1".into(),
+            model: "m".into(),
+            ..Default::default()
+        };
+        let (st, agent) = agent_state(dir.path(), cfg, Default::default());
+        let app = router(st);
+
+        // `/help` prints the table for this front: the verbs, and no `!command` line, because the
+        // dashboard has no bang.
+        let events = notices(
+            app.clone()
+                .oneshot(chat_req(json!({"message": "/help"})))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(events.len(), 2, "{events:?}");
+        assert_eq!(events[0].0, "notice");
+        assert_eq!(events[1].0, "done", "the composer returns to idle");
+        let help = events[0].1["text"].as_str().unwrap();
+        assert_eq!(events[0].1["kind"], json!("command"));
+        assert!(help.contains("/reasoning"), "{help}");
+        assert!(!help.contains("!command"), "no bang in a browser: {help}");
+        assert!(
+            !help.contains("/resume"),
+            "a terminal-only verb is not in this list: {help}"
+        );
+
+        // `/reasoning` reads the dial; `/reasoning high` turns it, and the dial is the one the
+        // strip and the submenu read.
+        let events = notices(
+            app.clone()
+                .oneshot(chat_req(json!({"message": "/reasoning"})))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(events[0].1["text"]
+            .as_str()
+            .unwrap()
+            .contains("effort: medium"));
+        let events = notices(
+            app.clone()
+                .oneshot(chat_req(json!({"message": "/reasoning high"})))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(events[0].1["text"]
+            .as_str()
+            .unwrap()
+            .contains("effort: high"));
+        assert_eq!(agent.reasoning().effort(), Some("high".to_string()));
+
+        // A level this route cannot take is refused in the policy's words, in the transcript.
+        let events = notices(
+            app.clone()
+                .oneshot(chat_req(json!({"message": "/reasoning none"})))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(events[0].1["kind"], json!("refusal"));
+        assert!(events[0].1["text"]
+            .as_str()
+            .unwrap()
+            .contains("this route takes"));
+
+        // A terminal-only verb says where it lives instead of becoming a question for the model.
+        let events = notices(
+            app.clone()
+                .oneshot(chat_req(json!({"message": "/resume"})))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(events[0].1["kind"], json!("refusal"));
+        assert!(events[0].1["text"]
+            .as_str()
+            .unwrap()
+            .contains("only in the full-screen interface"));
+
+        // `/bg` used to be a hardcoded refusal in this handler; it is the table's refusal now.
+        let events = notices(
+            app.clone()
+                .oneshot(chat_req(json!({"message": "/bg write me a poem"})))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(events[0].1["text"]
+            .as_str()
+            .unwrap()
+            .contains("only in the full-screen interface and the plain REPL"));
+
+        // A word the table does not know is a refusal, not prose — the terminal's own sentence.
+        let events = notices(
+            app.clone()
+                .oneshot(chat_req(json!({"message": "/nope"})))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(events[0].1["kind"], json!("refusal"));
+        assert_eq!(events[0].1["text"], json!("unknown command; try /help"));
+
+        // `/new` is a promise plus a flag the page acts on.
+        let events = notices(
+            app.clone()
+                .oneshot(chat_req(json!({"message": "/new"})))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(events[0].1["clear_session"], json!(true));
+    }
+
+    /// The verbs that change something go through the same function their route does — one
+    /// implementation, so a line in the composer and a click in a panel cannot disagree.
+    #[tokio::test]
+    async fn a_verb_and_its_route_are_one_implementation() {
+        use eclipse_core::config::ProviderConfig;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            "[provider]\nbase_url = \"http://h:1/v1\"\nmodel = \"m\"\n",
+        )
+        .unwrap();
+        let cfg = ProviderConfig {
+            base_url: "http://h:1/v1".into(),
+            model: "m".into(),
+            ..Default::default()
+        };
+        let (st, agent) = agent_state(dir.path(), cfg, Default::default());
+        let st = match Arc::try_unwrap(st) {
+            Ok(st) => Arc::new(st.with_config_path(Some(path.clone()), None)),
+            Err(_) => panic!("a state built here is not shared yet"),
+        };
+        let app = router(st);
+
+        // `/reasoning low` in the composer, then the picker's own `GET /api/reasoning`.
+        let _ = notices(
+            app.clone()
+                .oneshot(chat_req(json!({"message": "/reasoning low"})))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let body = json_body(
+            app.clone()
+                .oneshot(get_req("/api/reasoning", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            body["effort"],
+            json!("low"),
+            "the route sees the command's pick"
+        );
+
+        // `/set` writes the file through `apply_setting`, and `GET /api/settings` reads it back.
+        let _ = notices(
+            app.clone()
+                .oneshot(chat_req(json!({"message": "/set provider.model other"})))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("model = \"other\""),
+            "the file is the store: {text}"
+        );
+        let body = json_body(
+            app.clone()
+                .oneshot(get_req("/api/settings", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let row = body["settings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["key"] == json!("provider.model"))
+            .expect("the key");
+        assert_eq!(row["value"], json!("\"other\""));
+
+        // `/model` with no argument is a read-out of what is in force, not a switch.
+        let events = notices(
+            app.clone()
+                .oneshot(chat_req(json!({"message": "/model"})))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(events[0].1["text"]
+            .as_str()
+            .unwrap()
+            .contains("configured:"));
+        let _ = agent;
     }
 
     /// A dashboard whose agent has this provider configuration, and — when given — these plugins,

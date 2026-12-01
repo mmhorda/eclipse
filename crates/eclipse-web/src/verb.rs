@@ -1,0 +1,280 @@
+//! The composer's verbs, executed on the server (`#254`).
+//!
+//! A line the table serves for `Front::Web` never reaches the model. `chat()` parses it first and
+//! this module answers it: one row in the transcript, no turn, no tokens, nothing written to the
+//! session store.
+//!
+//! Three rules hold it together. **One implementation.** A verb that changes something calls the
+//! same `apply_*` function its API route calls — `/model` and the picker are one function, so a
+//! pick in one shows in the other. **The table decides what exists.** Nothing here names a command
+//! that `COMMANDS` does not mark `Web`; a word this module has no arm for is a bug the table's own
+//! test cannot see, so the `other` arm says so instead of guessing. **A refusal is a row too.**
+//! `/resume` in the browser says where it lives rather than becoming a question about resuming.
+
+use crate::app::{apply_model, apply_reasoning, apply_setting, AppState};
+use eclipse_core::commands::{self, Command, Front};
+
+/// What a served command answers with: the row, whether it is a refusal, and whether the page
+/// should forget the session it is holding (only `/new` does).
+#[derive(Debug, Clone)]
+pub struct Answer {
+    pub text: String,
+    pub refused: bool,
+    pub clear_session: bool,
+}
+
+impl Answer {
+    fn said(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            refused: false,
+            clear_session: false,
+        }
+    }
+
+    pub(crate) fn refused(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            refused: true,
+            clear_session: false,
+        }
+    }
+}
+
+/// Run one command and answer it. `arg` is the text after the word, trimmed, exactly as `parse`
+/// gives it; `session` is the session the composer is holding, if any.
+pub async fn serve(st: &AppState, command: &Command, arg: &str, session: Option<&str>) -> Answer {
+    let arg = arg.trim();
+    match command.name {
+        // The table's own words, for this front: no `!command` line, because the dashboard has no
+        // bang.
+        "/help" => Answer::said(commands::help(Front::Web)),
+        // The dashboard has no session until a message arrives, so this is a promise rather than a
+        // switch: the page drops the id it holds and the next turn opens a new one.
+        "/new" => Answer {
+            text: "a new session starts with the next message".to_string(),
+            refused: false,
+            clear_session: true,
+        },
+        "/id" => Answer::said(match session.filter(|s| !s.is_empty()) {
+            Some(id) => id.to_string(),
+            None => "(none yet — the next message opens one)".to_string(),
+        }),
+        "/model" => match arg.is_empty() {
+            true => Answer::said(model_readout(st)),
+            false => match apply_model(st, Some(arg.to_string())).await {
+                Ok(answer) => Answer::said(format!(
+                    "model: {} (the next turn uses it; config.toml is not touched)",
+                    answer["model"].as_str().unwrap_or("?")
+                )),
+                Err((_, why)) => Answer::refused(why),
+            },
+        },
+        "/reasoning" => match arg.is_empty() {
+            true => Answer::said(reasoning_readout(st)),
+            false => {
+                let level = if arg == "default" {
+                    None
+                } else {
+                    Some(arg.to_string())
+                };
+                match apply_reasoning(st, level).await {
+                    Ok(answer) => Answer::said(reasoning_line(&answer)),
+                    Err((_, why)) => Answer::refused(why),
+                }
+            }
+        },
+        "/status" => Answer::said(status_readout(st, session)),
+        "/settings" => Answer::said(settings_readout(st)),
+        "/set" => {
+            let Some((key, value)) = split_set(arg) else {
+                return Answer::refused("usage: /set <key> <value> — the keys are in /settings");
+            };
+            match apply_setting(st, key, value).await {
+                Ok(setting) => Answer::said(format!(
+                    "{} = {} — written; the next run uses it",
+                    setting["key"].as_str().unwrap_or(key),
+                    setting["value"].as_str().unwrap_or(value)
+                )),
+                Err((_, why)) => Answer::refused(why),
+            }
+        }
+        "/cron" => Answer::said(cron_readout(st)),
+        // The dashboard has no `/bg`, no registry of its own and no composer to return to: the
+        // table refuses it before this module is asked. This arm is what `/compress` is for.
+        "/compress" => match st.agent.clone() {
+            Some(agent) => {
+                agent.compress_now();
+                Answer::said(
+                    "compacting: the older turns are replaced with the handoff on the next request",
+                )
+            }
+            None => Answer::refused(crate::app::unconfigured(st)),
+        },
+        // Unreachable while the table and this module agree: `Front::Web` is only marked on names
+        // with an arm above. Said plainly rather than invented, because a silent no is what this
+        // change exists to remove.
+        other => Answer::refused(format!(
+            "{other} has no implementation in the dashboard — that is a bug, not a refusal"
+        )),
+    }
+}
+
+/// `/set <key> <value>`: the key, then everything after it. Split at the first space, not the last,
+/// because a value may contain one (`/set provider.system_prompt be brief`).
+fn split_set(arg: &str) -> Option<(&str, &str)> {
+    let (key, value) = arg.split_once(char::is_whitespace)?;
+    let value = value.trim();
+    (!key.is_empty() && !value.is_empty()).then_some((key, value))
+}
+
+fn model_readout(st: &AppState) -> String {
+    let current = st.current_model().unwrap_or_else(|| "(none)".into());
+    let configured = st.configured_model().unwrap_or_else(|| "(none)".into());
+    format!(
+        "model: {current} (configured: {configured}) — the picker in the stats row lists what the \
+         endpoint serves"
+    )
+}
+
+/// One line for the dial, in the words the submenu and `/reasoning` in a terminal already use.
+fn reasoning_line(answer: &serde_json::Value) -> String {
+    let effort = answer["effort"].as_str().unwrap_or("?");
+    let detail = answer["effort_detail"].as_str().unwrap_or("");
+    format!("effort: {effort} — {detail}")
+}
+
+fn reasoning_readout(st: &AppState) -> String {
+    let Some(agent) = st.agent.as_ref() else {
+        return crate::app::unconfigured(st);
+    };
+    let report = agent.reasoning_report();
+    let mut out = format!("effort: {} — {}", report.label, report.sentence());
+    match agent.reasoning_control() {
+        Some(eclipse_core::provider::Reasoning::Policy(policy)) => {
+            let words = policy.vocabulary();
+            if !words.is_empty() {
+                out.push_str(&format!("\nthis route takes: {}", words.join(" · ")));
+            }
+        }
+        Some(eclipse_core::provider::Reasoning::Off) => {
+            out.push_str("\nno reasoning control on this model");
+        }
+        Some(eclipse_core::provider::Reasoning::Undeclared) => {
+            out.push_str("\nthis backend declares no reasoning control");
+        }
+        None => {}
+    }
+    out
+}
+
+/// The numbers a person asks `/status` for, from what this process knows outside a turn: the ones
+/// a *turn* reports (tokens, cache, wall) belong to the run, and the strip under the composer
+/// already carries them.
+fn status_readout(st: &AppState, session: Option<&str>) -> String {
+    let model = st.current_model().unwrap_or_else(|| "(none)".into());
+    let window = st.agent.as_ref().map(|a| a.context_window()).unwrap_or(0);
+    let mut out = format!(
+        "model: {model}\ncontext window: {}",
+        match window {
+            0 => "not stated by the endpoint".to_string(),
+            n => format!("{n} tokens"),
+        }
+    );
+    if let Some(agent) = st.agent.as_ref() {
+        out.push_str(&format!(
+            "\neffort: {} — {}",
+            agent.reasoning_report().label,
+            agent.reasoning_report().sentence()
+        ));
+        out.push_str(&format!("\nmax iterations: {}", agent.max_iterations()));
+    }
+    out.push_str(&format!(
+        "\nsession: {}",
+        session.filter(|s| !s.is_empty()).unwrap_or("(none yet)")
+    ));
+    out
+}
+
+/// `/settings`: every key, its value and whether it is the default — the same rows
+/// `GET /api/settings` serves, in the shape `eclipse config keys` prints.
+fn settings_readout(st: &AppState) -> String {
+    let cfg = match st.reload_config() {
+        Ok(cfg) => cfg,
+        Err(why) => return why,
+    };
+    let mut out = format!(
+        "{} key(s), profile {}\n",
+        cfg.settings().len(),
+        cfg.profile_name()
+    );
+    for s in cfg.settings() {
+        let shown = if s.secret {
+            if s.value.is_some() {
+                "(set)".to_string()
+            } else {
+                "(not set)".to_string()
+            }
+        } else {
+            s.rendered()
+        };
+        out.push_str(&format!(
+            "{} = {}{}\n",
+            s.path(),
+            shown,
+            if s.is_default() { "  (default)" } else { "" }
+        ));
+    }
+    out.push_str("\n/set <key> <value> writes one");
+    out
+}
+
+/// `/cron`: the jobs the pane lists, in the shape `eclipse cron list` prints — name, schedule, next
+/// fire, and how the last run ended.
+///
+/// The clock face comes from `cron::local_parts`, the same call the terminal's table makes; the
+/// relative "in 3h 10m" the terminal adds is left out rather than reimplemented here, because a
+/// second humaniser is a second thing that can say a different time.
+fn cron_readout(st: &AppState) -> String {
+    let Some(root) = st.cron_root.as_ref() else {
+        return "this dashboard was started without an install root, so it has no cron state"
+            .to_string();
+    };
+    let now = eclipse_core::session::now_ms() as i64;
+    let jobs = match eclipse_core::cron::views(root, now) {
+        Ok(jobs) => jobs,
+        Err(e) => {
+            return format!(
+                "{} could not be read: {e}",
+                eclipse_core::cron::jobs_path(root).display()
+            )
+        }
+    };
+    if jobs.is_empty() {
+        return format!(
+            "nothing scheduled — {} holds no jobs",
+            eclipse_core::cron::jobs_path(root).display()
+        );
+    }
+    let width = jobs.iter().map(|j| j.name.len()).max().unwrap_or(4).max(4);
+    let mut out = format!("{:<width$}  {:<18}  next", "job", "schedule");
+    for job in &jobs {
+        let next = match (job.enabled, job.next_ms) {
+            (false, _) => "— (disabled)".to_string(),
+            (true, Some(ms)) => {
+                let (_, _, _, h, m) = eclipse_core::cron::local_parts(ms);
+                format!("{h:02}:{m:02}")
+            }
+            (true, None) => "—".to_string(),
+        };
+        out.push_str(&format!(
+            "\n{:<width$}  {:<18}  {next}",
+            job.name, job.schedule
+        ));
+        if let Some(outcome) = &job.last_outcome {
+            out.push_str(&format!(", last {outcome}"));
+        }
+    }
+    out.push_str("\nthe cron pane runs, edits and removes them");
+    out
+}
