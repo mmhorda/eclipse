@@ -5025,6 +5025,63 @@ mod tests {
         );
     }
 
+    /// `#339`: the transcript pane decides where the pane is, in one place.
+    ///
+    /// The bug was nine call sites each ending in the same scroll to the bottom, so every streamed
+    /// token dragged the reader back — reading anything older than the newest word was impossible.
+    /// One rule now, and this is what keeps it one: a tenth site would pass every behavioural test
+    /// (they all go through `follow`) while quietly restoring the drag for its own event.
+    #[test]
+    fn only_the_pane_decides_where_the_pane_is() {
+        let assignments: Vec<&str> = INDEX_HTML
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .filter(|l| l.contains("log.scrollTop ="))
+            .collect();
+        assert_eq!(
+            assignments.len(),
+            1,
+            "the pane is scrolled from `pin()` and nowhere else, found: {assignments:?}"
+        );
+        // …and `pin()` is the one that holds it.
+        let pin = INDEX_HTML
+            .split("function pin()")
+            .nth(1)
+            .expect("the page has a `pin()`");
+        let body = pin.split("\n  }").next().unwrap_or_default();
+        assert!(
+            body.contains("log.scrollTop = log.scrollHeight"),
+            "the single assignment lives in `pin()`: {body:?}"
+        );
+        // The reader's own intent is read from the pane, not inferred.
+        assert!(
+            INDEX_HTML.contains("log.addEventListener('scroll'"),
+            "the page learns where the reader is by listening to the pane"
+        );
+    }
+
+    /// `#339`: the button that gets a reader back down exists, starts hidden, and is not a tenth
+    /// place that scrolls.
+    #[test]
+    fn the_way_back_down_is_a_button_on_the_stats_row() {
+        assert!(
+            INDEX_HTML.contains(r#"<button id="jump" type="button" hidden"#),
+            "the control starts hidden and says what it is"
+        );
+        let css = INDEX_HTML
+            .split("#statsrow #yolo[hidden] { display:none; }")
+            .nth(1)
+            .expect("the stats row's rules come before the button's");
+        assert!(
+            css.contains("#jump { position:absolute") && css.contains("bottom:calc(100% + 8px)"),
+            "it floats over the transcript's corner, the way the model menu does"
+        );
+        assert!(
+            INDEX_HTML.contains("jump.addEventListener('click'"),
+            "and clicking it is wired"
+        );
+    }
+
     /// `#269` / `#265`: every `var(--x)` either page asks for is a `--x` the generated `:root`
     /// emits.
     ///

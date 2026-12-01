@@ -3532,6 +3532,23 @@ door this install has: `sign in with web.auth_token from your config` until you 
 `sign in with the user and password from .env` afterwards. Open that address in a browser on the
 same machine. Ctrl-C shuts it down gracefully.
 
+### Reading while a run is in progress
+
+The transcript follows the answer as it streams, but only while you are at the bottom of it. Scroll
+up to re-read something and the pane stays exactly where you put it — nothing a run does moves it,
+not a token, not a tool result, not an approval card asking for you. A small `↓ n newer` button
+appears over the bottom-right corner of the transcript while you are away; clicking it goes back to
+the newest line and hands the scroll back to the run. Scrolling back down yourself does the same
+thing, so the button disappears on its own.
+
+An approval card is the one message that genuinely needs you, and it still does not steal the scroll:
+the button turns to the alert colour and names it — `↓ 1 approval` — so the card is as reachable as
+it would be if the page had dragged you to it, without interrupting the sentence you went back to
+read. That is deliberate: a card that yanks you is the same bug with a better excuse.
+
+The state is the page's, not the server's, and it is decided per read: open a stored session and it
+lands at its end; send a prompt and it follows, unless you have scrolled away.
+
 ### Startup rules
 
 - **Auth token required.** It refuses to start unless `web.auth_token` is set and at
