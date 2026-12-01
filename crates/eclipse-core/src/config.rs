@@ -1023,6 +1023,42 @@ impl UpdateCheck {
     }
 }
 
+/// Which branch a *source* install follows: `[update] track`.
+///
+/// Two names, because there are two long-lived branches and nothing else: `main` only ever takes
+/// a release or a hotfix, `develop` is where work lands. `release` and `main` are one ref by
+/// construction, so a second word for the branch would be the confusion the branch model exists
+/// to end — the key names a track, and a track names a branch.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Track {
+    /// `main`: the branch releases are cut from, and what every install did before the key
+    /// existed. The default.
+    #[default]
+    Release,
+    /// `develop`: the branch work lands on — tomorrow's commits, for a checkout that wants them.
+    Develop,
+}
+
+impl Track {
+    /// The word the setting takes and the surfaces print.
+    pub fn label(self) -> &'static str {
+        match self {
+            Track::Release => "release",
+            Track::Develop => "develop",
+        }
+    }
+
+    /// The branch it follows. `release` is `main`; this is why the key names a track rather than
+    /// making a person choose between two words for one branch.
+    pub fn branch(self) -> &'static str {
+        match self {
+            Track::Release => "main",
+            Track::Develop => "develop",
+        }
+    }
+}
+
 /// `[hooks]`: which in-process loop hooks run, and their settings.
 ///
 /// `order` is the composition order, and the only list: a hook that is not named in it does
@@ -1056,6 +1092,12 @@ impl Default for HooksConfig {
 #[serde(default)]
 pub struct UpdateConfig {
     pub check: UpdateCheck,
+    /// Which branch a *source* install follows: `release` is `main`, `develop` is the branch work
+    /// lands on. The ref comes from here rather than from the checkout's upstream, so a checkout
+    /// parked on a feature branch is refused instead of quietly becoming an update channel
+    /// nobody chose. A `release` install has no branch to follow at all: it compares tags, and
+    /// `eclipse upgrade` refuses the develop track there rather than pretending.
+    pub track: Track,
     /// Where the latest commit is asked for, instead of the public GitHub repository: an
     /// http(s) URL that answers with a commit id, either as the whole body or as a JSON
     /// object with a `sha` field. Because the user wrote it, it may be a host on a private
@@ -2185,6 +2227,11 @@ auth_token = "${ECLIPSE_WEB_AUTH_TOKEN:-}"
 # tool makes that is not a model call or one you asked for. "daily", "weekly" or "off" (no
 # request at all). It only runs for an install made by install.sh, which records what to compare.
 check = "daily"
+# Which branch a source install follows. "release" is main, the branch releases are cut from;
+# "develop" is the branch work lands on, so a lab checkout is reported against what is coming
+# instead of what was released. A checkout on any other branch is refused, not pulled. A release
+# install compares tags and has no branch to follow.
+# track = "release"
 # Ask here instead: an http(s) URL answering with a commit id (the whole body, or JSON with a
 # `sha` field). May be a host on your own network.
 # remote = "https://git.example.org/api/eclipse/latest"
@@ -2921,6 +2968,26 @@ mod tests {
         let t = c.to_toml_redacted().unwrap();
         assert!(!t.contains("hunter2"));
         assert_eq!(Config::from_toml_str(&t).unwrap().provider.model, "m");
+    }
+
+    /// The update track is a word in the file and a branch in the code: `release` and `main` are
+    /// one ref, which is why the key names a track. A word this build does not know is a parse
+    /// error, never a silent fall back to the release track.
+    #[test]
+    fn the_update_track_names_a_branch_and_takes_two_words() {
+        assert_eq!(Config::default().update.track, Track::Release);
+        assert_eq!(Track::Release.branch(), "main");
+        assert_eq!(Track::Develop.branch(), "develop");
+        let cfg = Config::from_toml_str("[update]\ntrack = \"develop\"\n").unwrap();
+        assert_eq!(cfg.update.track, Track::Develop);
+        assert_eq!(cfg.update.track.label(), "develop");
+        let err = Config::from_toml_str("[update]\ntrack = \"main\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("main") && err.contains("develop"),
+            "the refusal lists the words it takes: {err}"
+        );
     }
 
     /// A URL is printed as it is, because that is how you check what you configured — but a URL can

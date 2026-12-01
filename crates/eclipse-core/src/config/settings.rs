@@ -526,6 +526,7 @@ pub fn about(path: &str) -> &'static str {
         ("update.check", "How often the update check asks: `daily`, `weekly` or `off`"),
         ("update.releases", "Where the newest release is asked for, instead of the public GitHub repository"),
         ("update.remote", "Where the latest commit is asked for, instead of the public GitHub repository"),
+        ("update.track", "Which branch a source install follows: `release` is main, `develop` is the branch work lands on"),
         // [user]
         ("user.file", "The user model file, relative to the config directory unless absolute"),
         ("user.memory_budget_chars", "Ceiling for `MEMORY.md` in characters"),
@@ -609,6 +610,7 @@ pub fn choices(path: &str) -> &'static [&'static str] {
         "tools.shell_ask" => &["dangerous", "always"],
         "tools.shell_isolate" => &["off", "process", "fs"],
         "update.check" => &["daily", "weekly", "off"],
+        "update.track" => &["release", "develop"],
         _ => &[],
     }
 }

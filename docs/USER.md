@@ -71,6 +71,7 @@ without needing root and without touching a config that already exists.
 ./install.sh --dry-run             # print every step, change nothing
 ./install.sh --debug               # install the debug build instead of release
 ./install.sh --no-build            # install whatever is already in target/
+./install.sh --track develop       # follow develop: check the checkout out onto it and record it
 ```
 
 Then configure it. `install.sh` writes a starter `config.toml` under
@@ -127,11 +128,16 @@ On a **release** install the same three commands fetch a tag's tarball instead (
 2. It refuses to run **while a run is in progress**: if any session in this install's state
    (the default profile or a named one) is held by a live `eclipse` process it says which
    session and which pid. Replacing the binary mid-turn is a way to lose a session.
-3. It runs `git fetch`, prints how many commits are new and the first 20 of them
-   (`git log --oneline HEAD..@{u}`; twenty fits a screen, and the true count is always printed
-   so a cap never hides how far behind you are), then `git pull --ff-only`. A checkout that has
-   diverged from its upstream is refused with git's reason; it is never merged or rebased.
-4. It runs `install.sh --upgrade --prefix <the recorded prefix>`, which rebuilds with the
+3. It refuses a checkout that is **not on the branch its track follows** — `[update] track =
+   "release"` (the default) is `main`, `"develop"` is `develop` — naming both branches. The ref
+   comes from the setting, not from whatever the checkout's upstream happens to be, so a
+   checkout parked on a feature branch cannot quietly become an update channel.
+4. It runs `git fetch`, prints how many commits are new and the first 20 of them
+   (`git log --oneline HEAD..origin/<the track's branch>`; twenty fits a screen, and the true
+   count is always printed so a cap never hides how far behind you are), then
+   `git merge --ff-only origin/<that branch>`. A checkout that has diverged from it is refused
+   with git's reason; it is never merged or rebased.
+5. It runs `install.sh --upgrade --prefix <the recorded prefix>`, which rebuilds with the
    locked dependencies and only then replaces the binaries. If the build fails the old
    binaries stay in place, and running `eclipse upgrade` again rebuilds (an install that does
    not match its checkout counts as behind).
@@ -142,7 +148,9 @@ or `eclipse-web` keeps the old version until restarted.
 
 It stops, and says why, when: the marker is missing (the message names the path it looked
 for); the marker's prefix has no `eclipse` in it (it will not install somewhere new); the
-checkout is gone; or the checkout has no upstream.
+checkout is gone; the checkout is on a branch the track does not follow; the remote carries no
+`origin/<the track's branch>`; or — on a release install — `[update] track` is `"develop"`,
+which has no build to download.
 
 #### A release install
 
@@ -243,6 +251,20 @@ commit id (a bare 40-hex body, or JSON with a `sha`) — a mirror or a fork. `[u
 "https://…"` points the second, and `eclipse upgrade` on a release install, at anything that
 answers with a release object (`tag_name`, `assets[].name`, `assets[].browser_download_url`).
 Because you named either, they may be hosts on your network.
+
+**A source install also has a track**, and it decides which branch the question and the upgrade
+are about: `[update] track = "release"` (the default) follows `main`, which is the branch
+releases are cut from, and asks `api.github.com/…/commits/main`; `"develop"` follows `develop`,
+the branch work lands on, and asks `…/commits/develop`. It is one word for the pair, not two
+names for one branch: `release` *is* `main`. The setting is the whole ref — `eclipse upgrade`
+pulls `origin/<the track's branch>` and refuses a checkout that is on anything else, so a lab
+checkout on `develop` is neither reported against `main` nor able to follow some feature branch
+by accident. `install.sh --track develop` records it for you (and checks the checkout out onto
+`develop` first if the tree is clean); `eclipse config set update.track develop` is the same
+thing on an install that already exists. A **release** install has no branch, so the develop
+track is refused there with the reason: the release workflow builds tags only, and there is no
+develop build to download. `[update] remote`, where you set it, still wins over either track —
+an explicit URL is the escape hatch, and a track never reroutes it.
 
 **It needs a repository that answers without a token, which today means a public one.** This
 repository is public, so the check works out of the box. If you point `[update] remote` (or

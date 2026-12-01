@@ -771,6 +771,7 @@ mod tests {
                 session_dirs: Vec::new(),
                 update: UpdateConfig {
                     check: eclipse_core::config::UpdateCheck::Off,
+                    track: eclipse_core::config::Track::Release,
                     remote: None,
                     releases: Some(self.url.clone()),
                 },

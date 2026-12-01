@@ -4,6 +4,23 @@ All notable changes to Eclipse. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses semantic
 versioning once it reaches 1.0; before that, minor versions may break things.
 
+## [Unreleased]
+
+### Added
+
+- **An update track: `[update] track = "release"` | `"develop"` (#305).** `release` keeps what
+  every install did before the key existed — a release install asks `releases/latest`, a source
+  install follows `main` and asks `commits/main`. `develop` makes a source install follow
+  `origin/develop` and ask `commits/develop`, so a lab checkout on the branch work lands on is
+  reported against what is coming instead of what was released. The ref comes from the setting and
+  not from `@{u}`: `eclipse upgrade` now refuses a checkout that is on any branch other than the
+  one its track names, naming both, instead of pulling whatever branch it is sitting on. A release
+  install asked for `develop` refuses with the reason — the release workflow builds tags only, so
+  there is no develop build to download. `[update] remote`, where it is set, still wins over
+  either track. `install.sh --track develop` records the setting for an install that does not
+  exist yet, checking the checkout out onto `develop` first when the tree is clean (never over
+  edits), and `eclipse config set update.track develop` is the same change on an existing one.
+
 ## [0.9.0] — 2026-12-01
 
 The release where the dashboard stopped being a viewer. Twenty-one commits closed seventeen

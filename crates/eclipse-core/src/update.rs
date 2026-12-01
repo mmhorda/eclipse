@@ -18,7 +18,7 @@
 //! install is behind — which is why a surface that repaints asks [`Watch`] again instead of
 //! remembering what it was told.
 
-use crate::config::{state_dir, EnvFn, UpdateCheck, UpdateConfig};
+use crate::config::{state_dir, EnvFn, Track, UpdateCheck, UpdateConfig};
 use crate::error::{Error, Result};
 use crate::http::{self, Reach};
 use serde::{Deserialize, Serialize};
@@ -29,10 +29,28 @@ use std::time::Duration;
 pub const MARKER_FILE: &str = "install.json";
 pub const CACHE_FILE: &str = "update.json";
 
-/// The public repository's latest commit on `main`. GitHub answers with the bare id when asked
-/// for `application/vnd.github.sha`, and with a JSON object carrying `sha` otherwise; both are
-/// understood so `[update] remote` can point at either kind of server.
+/// The public repository's latest commit on `main`, which is the branch releases are cut from.
+/// GitHub answers with the bare id when asked for `application/vnd.github.sha`, and with a JSON
+/// object carrying `sha` otherwise; both are understood so `[update] remote` can point at either
+/// kind of server.
 pub const DEFAULT_LATEST_URL: &str = "https://api.github.com/repos/mmhorda/eclipse/commits/main";
+
+/// The same question about `develop`, for a source install that follows that track
+/// (`[update] track = "develop"`): the commits that are coming, not the ones that were released.
+pub const DEVELOP_LATEST_URL: &str = "https://api.github.com/repos/mmhorda/eclipse/commits/develop";
+
+/// The commit question for a track: the branch the track names, unless the user pointed
+/// `[update] remote` somewhere of their own — an explicit URL is the escape hatch, and a track
+/// must not quietly reroute it.
+fn latest_question(cfg: &UpdateConfig) -> (&str, Reach) {
+    match cfg.remote.as_deref() {
+        Some(remote) => (remote, Reach::Anywhere),
+        None => match cfg.track {
+            Track::Release => (DEFAULT_LATEST_URL, Reach::Public),
+            Track::Develop => (DEVELOP_LATEST_URL, Reach::Public),
+        },
+    }
+}
 
 /// The newest release. A `release` install compares a tag with a version, not a commit with a
 /// commit, so it asks a different question; the answer carries the tag and the asset URLs that
@@ -351,12 +369,10 @@ async fn get_body(
         })
 }
 
-/// Ask for the latest commit. One `GET` through [`http::get`], inside [`CHECK_TIMEOUT`].
+/// Ask for the latest commit on the track's branch. One `GET` through [`http::get`], inside
+/// [`CHECK_TIMEOUT`].
 pub async fn fetch_latest(cfg: &UpdateConfig) -> std::result::Result<String, String> {
-    let (raw, reach) = match cfg.remote.as_deref() {
-        Some(r) => (r, Reach::Anywhere),
-        None => (DEFAULT_LATEST_URL, Reach::Public),
-    };
+    let (raw, reach) = latest_question(cfg);
     let body = get_body(
         raw,
         reach,
@@ -818,6 +834,7 @@ mod tests {
         .unwrap();
         let cfg = UpdateConfig {
             check,
+            track: Track::Release,
             remote: Some(remote.to_string()),
             releases: None,
         };
@@ -903,6 +920,7 @@ mod tests {
         let home = tempfile::tempdir().unwrap();
         let cfg = UpdateConfig {
             check: UpdateCheck::Daily,
+            track: Track::Release,
             remote: Some(url),
             releases: None,
         };
@@ -927,6 +945,35 @@ mod tests {
         );
         for bad in ["", "main", "abc123", r#"{"sha":"nope"}"#, "<html></html>"] {
             assert_eq!(parse_latest(bad), None, "{bad:?}");
+        }
+    }
+
+    /// The track names a branch, and the question follows it — unless the person wrote a URL,
+    /// which is the escape hatch a track must not quietly reroute.
+    #[test]
+    fn the_commit_question_follows_the_tracks_branch_unless_a_remote_was_set() {
+        let asked = |track, remote: Option<&str>| {
+            let cfg = UpdateConfig {
+                check: UpdateCheck::Daily,
+                track,
+                remote: remote.map(str::to_string),
+                releases: None,
+            };
+            latest_question(&cfg).0.to_string()
+        };
+        assert_eq!(asked(Track::Release, None), DEFAULT_LATEST_URL);
+        assert_eq!(
+            asked(Track::Develop, None),
+            DEVELOP_LATEST_URL,
+            "a develop checkout is asked about develop, never about main"
+        );
+        assert!(DEVELOP_LATEST_URL.ends_with("/commits/develop"));
+        for track in [Track::Release, Track::Develop] {
+            assert_eq!(
+                asked(track, Some("http://mirror/latest")),
+                "http://mirror/latest",
+                "an explicit remote wins on either track"
+            );
         }
     }
 
@@ -1052,6 +1099,7 @@ mod tests {
         .unwrap();
         let cfg = UpdateConfig {
             check: UpdateCheck::Daily,
+            track: Track::Release,
             remote: None,
             releases: Some(url.to_string()),
         };
@@ -1108,6 +1156,7 @@ mod tests {
         .unwrap();
         let cfg = UpdateConfig {
             check: UpdateCheck::Daily,
+            track: Track::Release,
             remote: None,
             releases: Some(url),
         };
