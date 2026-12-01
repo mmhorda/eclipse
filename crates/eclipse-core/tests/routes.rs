@@ -101,11 +101,27 @@ async fn serve_recording(body: &'static str) -> (String, Arc<Mutex<Vec<String>>>
     (base, seen)
 }
 
-/// A base URL with nothing listening on it.
+/// A base URL nothing can be listening on.
+///
+/// Port 1 is privileged, so no unprivileged process — this test run included — can bind it. The
+/// obvious version of this function binds `127.0.0.1:0`, reads the port and drops the listener,
+/// which leaves the port *free*: every other test in this file also binds `:0`, and cargo runs them
+/// in parallel threads of one process, so a neighbour's server can be handed that exact port and
+/// the "dead" route starts answering with the neighbour's body. That is #329 — it made
+/// `a_pinned_route_fails_instead_of_falling_back` fail with `reply: "hello from here"` on a route
+/// that should have refused.
 fn dead() -> String {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}/v1", listener.local_addr().unwrap());
-    drop(listener);
+    let base = "http://127.0.0.1:1/v1".to_string();
+    // Say the assumption out loud: on a machine where something does answer on port 1, "the pinned
+    // route failed" would be testing the wrong thing.
+    assert!(
+        std::net::TcpStream::connect_timeout(
+            &"127.0.0.1:1".parse().unwrap(),
+            std::time::Duration::from_millis(500)
+        )
+        .is_err(),
+        "something answers on 127.0.0.1:1, so `dead()` is not dead on this machine"
+    );
     base
 }
 
