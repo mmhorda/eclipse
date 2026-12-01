@@ -1330,6 +1330,7 @@ fn command(app: &mut App, cmd: &str) -> Command {
             let snapshot = crate::gateway_view::probe(
                 &crate::gateway_view::System,
                 &eclipse_core::config::process_env,
+                app.place.as_ref(),
             );
             let typed = cmd.split_whitespace().next().unwrap_or_default();
             let report = if typed == "/platforms" {

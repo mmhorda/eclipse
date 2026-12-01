@@ -1779,7 +1779,9 @@ gateway: up
 - **`serves` answers "`--profile` again".** The profile and the config file are read from the unit's
   own `Environment=` lines, so a gateway installed for another profile is reported as another
   profile. Three answers: this session's own, the same profile over a *different* file, or another
-  profile entirely (with the one this session loaded named).
+  profile entirely (with the one this session loaded named). With no unit installed there is no
+  record to read, so the line says the unit was not read and shows the profile and file this
+  session would serve instead.
 - **`jobs` counts what is scheduled and what is enabled**, and the newest run across all of them —
   `running` when a tick has started and not finished, because the previous outcome is about the run
   before that one. A `jobs.toml` that does not parse is reported as unreadable, not counted as zero.
