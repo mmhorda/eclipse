@@ -6,6 +6,8 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.12.0] — 2026-12-02
+
 ### Added
 
 - **Sight: a picture on a turn, and three honest ways to send it** (`#346`). `[vision] mode` decides
