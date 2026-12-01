@@ -436,7 +436,7 @@ dependencies = [
 
 [[package]]
 name = "eclipse-cli"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -453,7 +453,7 @@ dependencies = [
 
 [[package]]
 name = "eclipse-core"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -475,7 +475,7 @@ dependencies = [
 
 [[package]]
 name = "eclipse-gateway"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -492,7 +492,7 @@ dependencies = [
 
 [[package]]
 name = "eclipse-web"
-version = "0.10.1"
+version = "0.10.2"
 dependencies = [
  "anyhow",
  "async-trait",

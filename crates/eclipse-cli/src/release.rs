@@ -88,6 +88,12 @@ pub fn run(
             term.style.green("already up to date:"),
             latest.tag
         )?;
+        // Same reason as the source channel: nothing to install does not mean nothing to do. A
+        // machine that took its binaries from `install.sh --upgrade` has the new build and the old
+        // file, and `eclipse upgrade` is what a person runs to catch up. `--check` writes nothing.
+        if !opts.check {
+            crate::upgrade::migrate_config(term, &marker.prefix)?;
+        }
         return Ok(Verdict::Current);
     }
 
@@ -165,6 +171,9 @@ pub fn run(
     // than printing a reminder: this is the reason the upgrade was asked for.
     if matches!(done, Ok(Verdict::Upgraded)) {
         crate::upgrade::after_the_binaries(term, runner, opts)?;
+        // The binaries just changed, so the file may be a shape behind: the same step the source
+        // channel takes after installing, through the binary that was just put in place.
+        crate::upgrade::migrate_config(term, &marker.prefix)?;
     }
     // The unpacked tree is scaffolding either way; the tarball is the only trace worth keeping,
     // and it is not worth keeping.
@@ -615,7 +624,12 @@ mod tests {
         let inside = staging.join(name);
         std::fs::create_dir_all(&inside).unwrap();
         for (file, body) in [
-            ("eclipse", format!("#!/bin/sh\necho \"eclipse {says}\"\n")),
+            // Records how it was called: the upgrade runs `config migrate` through the binary it
+            // just installed, so "was it called, and with what" is the only observable.
+            (
+                "eclipse",
+                format!("#!/bin/sh\necho \"$@\" >> \"${{0%/*}}/calls\"\necho \"eclipse {says}\"\n"),
+            ),
             ("eclipse-web", "#!/bin/sh\nexit 0\n".to_string()),
             ("eclipse-gateway", "#!/bin/sh\nexit 0\n".to_string()),
         ] {
@@ -763,6 +777,11 @@ mod tests {
                 url,
                 hits,
             }
+        }
+
+        /// What the installed binary was called with, one invocation per line.
+        fn calls(&self) -> String {
+            std::fs::read_to_string(self.prefix.join("bin/calls")).unwrap_or_default()
         }
 
         fn setup(&self) -> Setup {
@@ -989,6 +1008,57 @@ mod tests {
             i.marker_json()["version"],
             "0.2.0",
             "the record is untouched"
+        );
+    }
+
+    /// The release channel has its own "already current" return, so the source-channel fix does not
+    /// reach it: a machine that took 0.10.1's binaries from `install.sh` has the new build and an
+    /// old file, and this is the channel it upgrades on. Found by running the released binary.
+    #[test]
+    fn an_upgrade_with_nothing_to_install_migrates_the_config_on_the_release_channel() {
+        let i = Install::new("0.3.0", "v0.3.0", "0.3.0");
+        // A stand-in for the installed build, since the fixture's is not executable.
+        let script = i.prefix.join("bin/eclipse");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> {}\necho 'migrated: wrote something'\n",
+                i.prefix.join("bin/calls").display()
+            ),
+        )
+        .unwrap();
+        chmod_x(&script);
+
+        let (verdict, out, err) = i.go(UPGRADE);
+        assert_eq!(verdict.unwrap(), Verdict::Current, "err: {err}");
+        assert!(out.contains("already up to date"), "{out}");
+        assert_eq!(
+            i.calls().trim(),
+            "config migrate",
+            "the config catches up even when no binary moved"
+        );
+
+        // `--check` is a question and writes nothing.
+        std::fs::remove_file(i.prefix.join("bin/calls")).unwrap();
+        let (verdict, _out, err) = i.go(CHECK);
+        assert_eq!(verdict.unwrap(), Verdict::Current, "err: {err}");
+        assert!(
+            !i.prefix.join("bin/calls").exists(),
+            "--check must not run the migration"
+        );
+    }
+
+    /// And after a real upgrade the same step runs, through the tarball's binary — which is what the
+    /// source channel does too.
+    #[test]
+    fn a_release_upgrade_migrates_the_config_after_the_swap() {
+        let i = Install::new("0.2.0", "v0.3.0", "0.3.0");
+        let (verdict, out, err) = i.go(UPGRADE);
+        assert_eq!(verdict.unwrap(), Verdict::Upgraded, "out: {out} err: {err}");
+        assert_eq!(
+            i.calls().trim(),
+            "config migrate",
+            "the binary that was just installed is asked to bring the file forward: {out}"
         );
     }
 
