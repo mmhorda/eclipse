@@ -1,6 +1,7 @@
 use std::io::{Read, Write};
 use std::process::{Command, Output, Stdio};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc};
 use std::time::Duration;
 
 fn run(home: &std::path::Path, args: &[&str]) -> Output {
@@ -3468,20 +3469,47 @@ fn serve_replies(
     (base, rx, handle)
 }
 
-/// One failing request, then one answer: the shape of a turn that failed and was retried.
+/// Hand the answer to the kernel and then close the way a server is supposed to.
+///
+/// `write!` only queues bytes. Closing while the client still has anything in flight — a request
+/// body half sent, or our answer not yet read — makes the kernel send an RST instead of a FIN, and
+/// an RST throws away what the client has not read: that is how a request that *was* answered came
+/// back as "the connection dropped while reading it" (#310). So: half-close to say the answer is
+/// complete, then read until the client hangs up, bounded so a client that never closes cannot hang
+/// the test.
 #[cfg(unix)]
-fn serve_failure_then_answer(content: &str) -> (String, std::thread::JoinHandle<()>) {
+fn answer_and_hang_up(s: &mut std::net::TcpStream) {
+    let _ = s.flush();
+    let _ = s.shutdown(std::net::Shutdown::Write);
+    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+    let mut sink = [0u8; 1024];
+    while let Ok(n) = s.read(&mut sink) {
+        if n == 0 {
+            break;
+        }
+    }
+}
+
+/// One failing request, then one answer: the shape of a turn that failed and was retried.
+///
+/// Counts the chat requests it saw, because "the retry was answered" is only true if nothing else
+/// was: a session-title call is a `/chat/completions` request too, and when one of those took the
+/// answer this test passed on the strength of the first turn's reply (#310).
+#[cfg(unix)]
+fn serve_failure_then_answer(
+    content: &str,
+) -> (String, std::thread::JoinHandle<()>, Arc<AtomicUsize>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}/v1", listener.local_addr().unwrap());
     let content = content.to_string();
+    let asked = Arc::new(AtomicUsize::new(0));
+    let counted = asked.clone();
     let handle = std::thread::spawn(move || {
-        // The probe for `/models` is not a turn: it is answered every time, and only the chat
-        // requests decide which one fails.
-        let mut asked = 0usize;
         for conn in listener.incoming().flatten() {
             let mut s = conn;
-            // Drain the request first: answering while the client is still writing looks like a
-            // broken connection rather than a 502.
+            // The head first, then the body `content-length` promises: answering a client that is
+            // still writing looks like a broken connection rather than a 502, and a byte left
+            // unread in the buffer is what turns the close into a reset.
             let mut req = Vec::new();
             let mut chunk = [0u8; 4096];
             while !req.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -3494,8 +3522,21 @@ fn serve_failure_then_answer(content: &str) -> (String, std::thread::JoinHandle<
             // A connection that opened and closed without a request is not a turn — a reachability
             // probe looks exactly like that, and answering the next real request with its 502
             // would make the test pass or fail for the wrong reason.
-            if !req.windows(4).any(|w| w == b"\r\n\r\n") {
+            let Some(split) = req.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4) else {
                 continue;
+            };
+            let head = String::from_utf8_lossy(&req[..split]).to_ascii_lowercase();
+            let want: usize = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse().ok())
+                .unwrap_or(0);
+            while req.len() < split + want {
+                let n = s.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                req.extend_from_slice(&chunk[..n]);
             }
             let line = req
                 .split(|b| *b == b'\n')
@@ -3516,29 +3557,35 @@ fn serve_failure_then_answer(content: &str) -> (String, std::thread::JoinHandle<
                     "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
                     body.len()
                 );
+                answer_and_hang_up(&mut s);
                 continue;
             }
-            asked += 1;
-            if asked == 1 {
+            let attempt = counted.fetch_add(1, Ordering::SeqCst) + 1;
+            if attempt == 1 {
                 let _ = write!(
                     s,
                     "HTTP/1.1 502 Bad Gateway\r\ncontent-type: text/plain\r\ncontent-length: 4\r\nconnection: close\r\n\r\nboom"
                 );
-            } else {
-                let body = serde_json::json!({"choices": [
-                    {"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}
-                ]})
-                .to_string();
-                let _ = write!(
-                    s,
-                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                    body.len()
-                );
-                return;
+                answer_and_hang_up(&mut s);
+                continue;
             }
+            let body = serde_json::json!({"choices": [
+                {"message": {"role": "assistant", "content": content}, "finish_reason": "stop"}
+            ]})
+            .to_string();
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            // The client hangs up here, which is the signal that the answer arrived whole; then
+            // the loop (and the listener) ends. Dropping the listener the instant the bytes were
+            // written is what refused the *next* connection while this one was still closing.
+            answer_and_hang_up(&mut s);
+            return;
         }
     });
-    (base, handle)
+    (base, handle, asked)
 }
 
 /// The REPL, driven by a pipe, against a given endpoint.
@@ -3596,8 +3643,12 @@ fn repl_with_args(
 #[test]
 fn a_retry_runs_the_last_question_without_storing_it_twice() {
     let home = tempfile::tempdir().unwrap();
-    let (base, server) = serve_failure_then_answer("the sky is blue");
-    let config = "[provider]\nmax_retries = 0\n";
+    let (base, server, asked) = serve_failure_then_answer("the sky is blue");
+    // `autotitle = false` is not tidiness: the session title is a `/chat/completions` request of
+    // its own, so with it on the mock's "the first attempt fails" lands on the title call and the
+    // answer goes to the turn rather than the retry — the test then passed on the first turn's
+    // reply while the retry was refused (#310).
+    let config = "[provider]\nmax_retries = 0\n[sessions]\nautotitle = false\n";
     let out = repl_against(
         home.path(),
         config,
@@ -3611,6 +3662,24 @@ fn a_retry_runs_the_last_question_without_storing_it_twice() {
     assert!(
         text.contains("the sky is blue"),
         "the retry was answered: {text}"
+    );
+    // And it is the *retry's* answer: the first chat request fails, so an answer printed before
+    // the retry line would mean the mock answered a request that was not the retry — exactly how
+    // this test passed on the wrong reply before #310.
+    let printed = stdout(&out);
+    let at = |needle: &str| {
+        printed
+            .find(needle)
+            .unwrap_or_else(|| panic!("{needle:?} is missing from stdout: {printed}"))
+    };
+    assert!(
+        at("retrying the last question") < at("the sky is blue"),
+        "the answer comes after the retry: {printed}"
+    );
+    assert_eq!(
+        asked.load(Ordering::SeqCst),
+        2,
+        "one turn that failed and one retry that answered, and nothing else asked: {text}"
     );
 
     let sessions = home.path().join(".eclipse/state/sessions");
