@@ -1,0 +1,39 @@
+name: Branch policy
+
+# A pull request into `main` comes from `develop`, or from a `hotfix/` branch cut from main.
+#
+# Nothing else, because `main` is what `eclipse upgrade` follows and what `release.yml` demands a
+# tag sit on. A commit that reached `main` without passing through `develop` is a commit nobody can
+# place in `main..develop` — and a commit on `main` that no release named is one every install
+# takes. This job is the rule as a required check, so it holds on a hurried evening too.
+#
+# The head ref is read through `env` and never interpolated into the script: a branch name is a
+# value that comes from outside this file, and `env:` hands it over as a value rather than as text
+# spliced into the shell. Quoted and matched with `case`, it never reaches a command.
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  from-develop:
+    name: from-develop
+    runs-on: ubuntu-latest
+    steps:
+      - name: Which branch a release lands from
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+        run: |
+          set -euo pipefail
+          case "$HEAD_REF" in
+            develop)
+              echo "into main from develop: this is how a release lands" ;;
+            hotfix/*)
+              echo "into main from $HEAD_REF: a hotfix, which has to be merged back into develop" ;;
+            *)
+              echo "::error::a pull request into main comes from develop or from hotfix/*, not from $HEAD_REF. Open it against develop — main holds only released commits."
+              exit 1 ;;
+          esac
