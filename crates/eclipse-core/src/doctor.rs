@@ -193,7 +193,7 @@ fn check_dashboard_auth(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) 
         .web
         .auth_token
         .as_deref()
-        .map_or(true, |t| t.trim().is_empty())
+        .is_none_or(|t| t.trim().is_empty())
     {
         return; // no dashboard: nothing to say
     }

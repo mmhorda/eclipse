@@ -69,6 +69,19 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Changed
 
+- **The crates are packaging-honest now (#241).** `LICENSE` is in every tarball (one text at the
+  root, a symlink in each crate, verified byte-identical inside the packed `.crate`), each crate has
+  its own `README.md` and a manifest that points at it, and `rust-version` says **1.95** — the floor
+  a new `msrv` job in `ci.yml` builds and tests on, and a number that job found rather than assumed
+  (the dependencies declare 1.89, but `rustyline` 19 needs `cfg_select!`, stable in 1.95, which the
+  job's first run proved). The old `1.75` was a claim nothing checked and nothing could have built
+  with. The manifests
+  also carry `repository` now, which silences cargo's missing-metadata warning honestly rather than
+  with an invented URL. Raising the number surfaced four lints clippy had been suppressing as
+  "newer than the MSRV" (`is_none_or` in `config/check.rs` and `doctor.rs`, `is_multiple_of` in
+  `auth.rs` and the TUI's tick counter) — the first thing the honest floor bought. `cargo publish`
+  is still unrun: it needs a credential and a clean tree on the release tag.
+
 - **The reasoning submenu opens with a switch, not a verb.** The first row used to be
   `show reasoning` / `hide reasoning` — a fold control borrowed from the transcript, wearing a
   label that renamed itself every render, in a menu of settings twelve pixels away from the real
