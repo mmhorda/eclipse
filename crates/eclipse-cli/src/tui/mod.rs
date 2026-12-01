@@ -952,7 +952,10 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
             // the command and pressing Enter does.
             KeyCode::Enter => app.accept_menu(),
             KeyCode::Esc => {
+                // The one keystroke that means "I do not want this", and the only thing that
+                // outlasts it is the line being committed or killed (#253).
                 app.menu = None;
+                app.menu_dismissed = true;
                 return Action::None;
             }
             KeyCode::Char(ch) if !ctrl => {
@@ -1051,7 +1054,10 @@ pub fn act(app: &mut App, key: KeyEvent) -> Action {
                 return Action::None;
             }
             app.insert(ch);
-            app.open_menu_for_slash();
+            // The menu is a function of the line: a `/` at the start opens it, every further
+            // character filters it, and a line that stops being a command word closes it. That is
+            // how a wrong letter stops being fatal (#253).
+            app.refilter_menu();
             Action::None
         }
         KeyCode::Tab => {
@@ -2081,10 +2087,68 @@ mod tests {
         assert_eq!(menu_names(&a).len(), 19, "back to the bare slash");
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "an empty line has no menu");
+    }
 
-        typed(&mut a, "/z");
-        assert!(a.menu.is_none(), "nothing matches, so nothing to show");
-        assert_eq!(a.input, "/z");
+    /// `#253`: the menu belongs to the line, not to the keystroke that opened it. A wrong letter
+    /// used to consume it — `refilter_menu` took the menu and returned — so nothing brought it back
+    /// but clearing the line.
+    #[test]
+    fn a_wrong_letter_says_so_and_backspace_brings_the_list_back() {
+        let mut a = app();
+        typed(&mut a, "/s");
+        typed(&mut a, "z");
+        assert_eq!(a.input, "/sz");
+        assert!(a.menu.is_some(), "the menu stays up to say it has nothing");
+        assert!(menu_names(&a).is_empty(), "and offers nothing");
+
+        // The same keystroke that dropped it for good now puts the list back.
+        act(&mut a, key(KeyCode::Backspace));
+        assert_eq!(menu_names(&a), ["/resume", "/settings", "/set", "/status"]);
+        act(&mut a, key(KeyCode::Backspace));
+        assert_eq!(a.input, "/");
+        assert_eq!(
+            menu_names(&a).len(),
+            19,
+            "and all the way back to everything"
+        );
+
+        // Backspacing through a real command filters out the way typing it filtered in.
+        let mut a = app();
+        typed(&mut a, "/cron");
+        assert_eq!(menu_names(&a), ["/cron"]);
+        act(&mut a, key(KeyCode::Backspace));
+        assert_eq!(menu_names(&a), ["/cron"]);
+        act(&mut a, key(KeyCode::Backspace));
+        assert!(menu_names(&a).contains(&"/cron"));
+        for _ in 0..2 {
+            act(&mut a, key(KeyCode::Backspace));
+        }
+        assert_eq!(a.input, "/");
+        assert_eq!(menu_names(&a).len(), 19);
+        act(&mut a, key(KeyCode::Backspace));
+        assert!(a.menu.is_none(), "deleting the `/` closes it");
+    }
+
+    /// Esc still wins for the rest of the line, and Tab is the one thing that outranks it.
+    #[test]
+    fn esc_keeps_the_menu_shut_until_a_line_is_finished_or_tab_asks() {
+        let mut a = app();
+        typed(&mut a, "/s");
+        act(&mut a, key(KeyCode::Esc));
+        assert!(a.menu.is_none());
+        // Neither more typing nor a backspace brings it back.
+        typed(&mut a, "e");
+        assert!(a.menu.is_none(), "the next keystroke must not undo esc");
+        assert_eq!(a.input, "/se");
+        act(&mut a, key(KeyCode::Backspace));
+        assert!(a.menu.is_none());
+        // Tab is an explicit ask, and it opens it again.
+        act(&mut a, key(KeyCode::Tab));
+        assert!(a.menu.is_some(), "tab outranks the earlier esc");
+        // And once the line is committed, the next one starts clean.
+        act(&mut a, key(KeyCode::Enter));
+        typed(&mut a, "/");
+        assert!(a.menu.is_some(), "a new line is not the dismissed one");
     }
 
     #[test]

@@ -36,6 +36,13 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   Read-only: the verbs that change it stay outside the session, and nothing here writes a file or
   opens a store. `/platforms` prints the same report plus the truth about messaging platforms —
   there are none yet, and it shows the columns one will have rather than pretending. (#229)
+- **The command menu is a function of the line** — one wrong letter used to cost it for the rest of
+  the line: `refilter_menu` took the menu out and returned when nothing matched, so backspace had
+  nothing left to filter and only clearing the line brought it back. Now every keystroke refilters,
+  a no-match line keeps the menu with one row saying `no command matches — esc closes this`, and
+  backspace walking `/cron` → `/cr` → `/` filters the list out again. A space still ends the command
+  word, `esc` still shuts it for that line, and `Tab` — an explicit ask — is the one thing that
+  reopens it. (#253)
 - **`/cron`** — the job table from the composer, and the two things you do to a job while working:
   look at it, or fire one now because it is about to be wrong. The table is the bytes
   `eclipse cron list` prints (one renderer, and the test compares the two rather than a copy);

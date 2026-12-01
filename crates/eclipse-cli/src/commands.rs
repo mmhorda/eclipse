@@ -273,6 +273,15 @@ pub enum Completion {
     None,
 }
 
+/// Whether `line` is a command word being typed: a leading `/` and no whitespace yet.
+///
+/// `complete` answers `None` for three different situations — prose, an argument, and a command
+/// word with no match — and the menu has to tell them apart: the first two close it for good, the
+/// third stays on screen saying so (#253).
+pub fn is_command_word(line: &str) -> bool {
+    line.starts_with('/') && !line.contains(char::is_whitespace)
+}
+
 /// What Tab does to `line`. Only while the command word is being typed: the line starts with
 /// `/` and has no whitespace yet. Anything else — prose, or an argument — is `None`, so Tab
 /// stays whatever the editor already made it.
@@ -393,6 +402,28 @@ mod tests {
         let model = lookup("/model").expect("in the table");
         assert_eq!(model.fill("/mo"), "/model ");
         assert_eq!(model.label(), "/model", "and the label is just its name");
+    }
+
+    /// The three `None`s are not the same `None` (#253).
+    #[test]
+    fn a_command_word_is_told_apart_from_prose_and_from_an_argument() {
+        assert!(is_command_word("/"));
+        assert!(is_command_word("/cr"));
+        assert!(
+            is_command_word("/zzz"),
+            "a word with no match is still a word"
+        );
+        assert!(!is_command_word(""));
+        assert!(!is_command_word("hello"));
+        assert!(!is_command_word("/cron brief"), "an argument is not a word");
+        assert!(!is_command_word("/cron "), "a trailing space ends the word");
+        // The menu's list for a word with no match is empty rather than `None`.
+        assert!(matching("/zzz", Front::Tui).is_empty());
+        let served = COMMANDS
+            .iter()
+            .filter(|c| c.front.serves(Front::Tui))
+            .count();
+        assert_eq!(matching("/", Front::Tui).len(), served);
     }
 
     #[test]

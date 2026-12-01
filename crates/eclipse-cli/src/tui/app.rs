@@ -227,6 +227,10 @@ pub struct App {
     /// The slash-command list, when it is up. It owns a few keys, not the keyboard: anything it
     /// does not use goes to the line as usual.
     pub menu: Option<Menu>,
+    /// Esc said no to the menu for the rest of this line. Without it the filter — which now runs on
+    /// every keystroke, so a wrong letter can be taken back — would undo the one keystroke that
+    /// means "I do not want this" (#253).
+    pub menu_dismissed: bool,
     /// What the endpoint last said it serves; empty until `/model` asks.
     pub models: Vec<String>,
     /// True while `/model` is waiting on the endpoint's answer. Visible in the readout and
@@ -680,6 +684,7 @@ impl App {
             listing_models: false,
             picker: None,
             menu: None,
+            menu_dismissed: false,
             workspace: workspace.to_string(),
             quit: false,
             ticks: 0,
@@ -1247,32 +1252,37 @@ impl App {
     /// Open the menu for the line as it stands. Not while a picker or an approval is up, and
     /// only for a line that is a command word being typed.
     fn open_menu(&mut self, items: Vec<&'static Command>) {
-        if self.picker.is_some() || self.approval.is_some() || items.is_empty() {
+        if self.picker.is_some() || self.approval.is_some() {
             return;
         }
+        // Reaching here is an explicit ask — Tab — and an explicit ask outranks an earlier Esc:
+        // Esc said "not the list as I type", not "never complete this line for me".
+        self.menu_dismissed = false;
+        // An empty list is still a menu: the line is a command word and nothing matches it, and
+        // that is worth one row of screen rather than a menu that vanishes (#253).
         self.menu = Some(Menu { items, cursor: 0 });
     }
 
-    /// The line became exactly `/`: show every command.
-    pub fn open_menu_for_slash(&mut self) {
-        if self.input == "/" {
-            self.open_menu(commands::matching("/", Front::Tui));
-        }
-    }
-
-    /// Re-filter after the line changed; closes the menu when nothing matches or the line is no
-    /// longer a command word. Keeps the highlight on the same command when it is still listed.
+    /// Re-filter after the line changed. Keeps the highlight on the same command when it is still
+    /// listed.
+    ///
+    /// The menu belongs to the line rather than to the keystroke that opened it: while the line is a
+    /// command word the list is on screen, filtered, and when nothing matches it says so. This used
+    /// to `take()` the menu and return on `Completion::None`, so the first wrong letter dropped it
+    /// for the rest of the line and backspace had nothing left to refilter (#253).
     pub fn refilter_menu(&mut self) {
-        let Some(menu) = self.menu.take() else {
+        if self.menu_dismissed || self.picker.is_some() || self.approval.is_some() {
             return;
-        };
-        let items = match commands::complete(&self.input, Front::Tui) {
-            Completion::Unique(c) => vec![c],
-            Completion::Several(found) => found,
-            Completion::None => return,
-        };
-        let cursor = menu
-            .current()
+        }
+        // A space, or the `/` deleted: the line is prose now, and the menu goes for good.
+        if !commands::is_command_word(&self.input) {
+            self.menu = None;
+            return;
+        }
+        // Where the highlight was, before the list it pointed into is replaced.
+        let was = self.menu.take().and_then(|menu| menu.current());
+        let items = commands::matching(&self.input, Front::Tui);
+        let cursor = was
             .and_then(|c| items.iter().position(|i| *i == c))
             .unwrap_or(0);
         self.menu = Some(Menu { items, cursor });
@@ -1307,6 +1317,7 @@ impl App {
     pub fn take(&mut self) -> String {
         let text = std::mem::take(&mut self.input);
         self.cursor = 0;
+        self.menu_dismissed = false;
         self.history.reset();
         text
     }
@@ -1362,6 +1373,9 @@ impl App {
     pub fn kill_line(&mut self) {
         self.input.clear();
         self.cursor = 0;
+        // The line is gone, so the dismissal was about a line that no longer exists.
+        self.menu_dismissed = false;
+        self.menu = None;
     }
 
     pub fn earlier(&mut self) {

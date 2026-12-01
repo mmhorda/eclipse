@@ -3149,6 +3149,13 @@ parked on an approval — that one is answered at the prompt, not re-run underne
 row each (the command, its argument, one line of help; at most eight rows, then `… N more`).
 `/help` prints the same list.
 
+The menu follows the line rather than the keystroke that opened it: every character filters it, a
+wrong letter leaves a single row saying `no command matches — esc closes this`, and backspace walking
+the line back through `/cron` → `/cr` → `/` filters it back out to everything. A space after the
+command word closes it for good (that is an argument, not a command), and `esc` keeps it shut for the
+rest of that line — `Tab` is the one thing that reopens it, because asking for completion is a
+different thing from being offered a list.
+
 | Command | Effect |
 |---|---|
 | `/new` | start a new session |
