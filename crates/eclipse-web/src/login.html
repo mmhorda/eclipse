@@ -26,18 +26,31 @@
   .error:empty { display:none; }
   .hint { color:var(--dim); font-size:12px; margin:12px 0 0; }
   .hint:empty { display:none; }
+  /* Two shapes, one document (#266): the server says which, and the page shows the fields that
+     shape has. A token install has no username, so asking for one would be a lie with a label. */
+  body.token #userrow { display:none; }
+  body.token label.pass { display:none; }
+  body:not(.token) label.tok { display:none; }
 </style>
 </head>
-<body>
+<body class="{{AUTH_MODE}}">
 <main>
   <h1><img id="mark" src="/logo.svg" alt="" aria-hidden="true" width="22" height="22">eclipse
     <small class="version">v{{VERSION}}</small></h1>
-  <p>Enter the dashboard token from <code>auth_token</code> in your config file.</p>
+  <p>{{AUTH_INTRO}}</p>
   <div class="error" role="alert">{{ERROR}}</div>
   <p class="hint">{{HINT}}</p>
-  <form method="post" action="/login" autocomplete="off">
-    <label for="token">Token</label>
-    <input id="token" name="token" type="password" autocomplete="off" autofocus required>
+  <!-- `autocomplete` is the point of the two fields: a password manager can fill this, which it
+       could never do for a 64-character token in a box called "Token". -->
+  <form method="post" action="/login">
+    <div id="userrow">
+      <label for="username">User</label>
+      <input id="username" name="username" type="text" autocomplete="username" autofocus>
+    </div>
+    <label for="password" class="pass">Password</label>
+    <label for="password" class="tok">Token</label>
+    <input id="password" name="password" type="password" autocomplete="current-password"
+           autofocus required>
     <button type="submit">Sign in</button>
   </form>
 </main>

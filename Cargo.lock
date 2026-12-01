@@ -461,6 +461,7 @@ dependencies = [
  "libc",
  "regex-automata",
  "reqwest",
+ "ring",
  "rusqlite",
  "serde",
  "serde_json",

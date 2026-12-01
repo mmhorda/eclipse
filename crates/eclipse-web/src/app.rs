@@ -321,6 +321,11 @@ pub struct AppState {
     cancels: Mutex<HashMap<String, Cancel>>,
     approval_timeout: Duration,
     auth_token: String,
+    /// What a *human* sign-in is checked against: a username and a password hash from `.env`, or
+    /// — on an install that predates the password form — the shared token. The token above stays
+    /// whatever this says: `/v1`'s `Authorization: Bearer` is a machine credential and the
+    /// dashboard's human door does not replace it.
+    auth: eclipse_core::auth::Credentials,
     /// How long a login lasts. The cookie's max-age and the server-side expiry must agree,
     /// or the browser holds a cookie the server has already forgotten.
     login_ttl: Duration,
@@ -362,6 +367,9 @@ impl AppState {
             cancels: Mutex::default(),
             approval_timeout: APPROVAL_TIMEOUT,
             auth_token,
+            // Token mode unless the caller says otherwise, so an install with no password set
+            // behaves exactly as it did before there was a form with two fields.
+            auth: eclipse_core::auth::Credentials::Token,
             login_ttl,
             logins: Logins::new(login_ttl),
             throttle: LoginThrottle::default(),
@@ -386,6 +394,17 @@ impl AppState {
     /// public field: the token is a credential, and the only readers should be auth checks.
     pub fn token(&self) -> &str {
         &self.auth_token
+    }
+
+    /// What a person signs in with. Set at startup from `.env`; `Token` until then.
+    pub fn with_credentials(mut self, auth: eclipse_core::auth::Credentials) -> Self {
+        self.auth = auth;
+        self
+    }
+
+    /// How the sign-in page should describe itself: `password` or `token`.
+    pub fn auth_mode(&self) -> &'static str {
+        self.auth.mode()
     }
 
     /// Where cron state lives, for the health check.
@@ -579,11 +598,24 @@ fn session_cookie(value: &str, max_age_secs: u64) -> HeaderValue {
 /// hand-typed `:root` with `--accent:#5aa2ff` — the blue the dashboard's own scan test bans, one
 /// character from the `#5aa9ff` it was meant to have replaced — so the first screen anyone saw was a
 /// different brand from the one behind it.
-fn login_html(error: &str, hint: &str) -> Html<String> {
+fn login_html(mode: &str, error: &str, hint: &str) -> Html<String> {
+    // The page is one document in two shapes (`#266`): `password` asks for a user and a password,
+    // `token` asks for the one secret an install that predates them still has. Which shape it is
+    // comes from the server, not from the page — a page that guessed would be guessing about a
+    // credential.
+    let intro = match mode {
+        "password" => {
+            "Sign in with the user from <code>ECLIPSE_WEB_USER</code> in <code>.env</code>, and \
+             the password <code>eclipse web passwd</code> set for it."
+        }
+        _ => "Enter the dashboard token from <code>auth_token</code> in your config file.",
+    };
     Html(
         LOGIN_HTML
             .replace("{{PALETTE}}", &palette_css())
             .replace("{{VERSION}}", env!("CARGO_PKG_VERSION"))
+            .replace("{{AUTH_MODE}}", mode)
+            .replace("{{AUTH_INTRO}}", intro)
             .replace("{{ERROR}}", &escape_html(error))
             .replace("{{HINT}}", &escape_html(hint)),
     )
@@ -604,7 +636,7 @@ async fn require_login(State(st): State<Shared>, req: Request, next: Next) -> Re
         return next.run(req).await;
     }
     if path == "/" {
-        return (StatusCode::UNAUTHORIZED, login_html("", "")).into_response();
+        return (StatusCode::UNAUTHORIZED, login_html(st.auth_mode(), "", "")).into_response();
     }
     error(StatusCode::UNAUTHORIZED, "login required").into_response()
 }
@@ -613,7 +645,7 @@ async fn login_page(State(st): State<Shared>, headers: HeaderMap) -> Response {
     if is_logged_in(&st, &headers) {
         return redirect_home(None);
     }
-    login_html("", frame_hint(&headers)).into_response()
+    login_html(st.auth_mode(), "", frame_hint(&headers)).into_response()
 }
 
 /// Said on the sign-in page when the request arrives from inside a frame. A frame that cannot
@@ -715,8 +747,17 @@ fn redirect_home(cookie: Option<HeaderValue>) -> Response {
     resp
 }
 
+/// `POST /login`'s body, in either shape. The password form posts `username` + `password`; the
+/// token form (and anything scripted against the old route) posts `token`. All three are optional
+/// so a browser that submits an empty username field does not 400 into an empty page: the check is
+/// what refuses a bad sign-in, and it says so in words.
 #[derive(Deserialize)]
 struct LoginForm {
+    #[serde(default)]
+    username: String,
+    #[serde(default)]
+    password: String,
+    #[serde(default)]
     token: String,
 }
 
@@ -740,8 +781,9 @@ async fn login(
         let mut resp = (
             StatusCode::TOO_MANY_REQUESTS,
             login_html(
-                &format!("Too many wrong tokens. Try again in {secs} s."),
-                "Each wrong token makes the next attempt wait longer. Nothing is locked for good: \
+                st.auth_mode(),
+                &format!("Too many wrong sign-ins. Try again in {secs} s."),
+                "Each wrong sign-in makes the next attempt wait longer. Nothing is locked for good: \
                  wait it out, or restart the dashboard to clear the counter.",
             ),
         )
@@ -752,7 +794,17 @@ async fn login(
         );
         return resp;
     }
-    if !eclipse_core::token::constant_time_eq(form.token.trim(), &st.auth_token) {
+    // `#266`: both halves, in `eclipse_core::auth`. `secret` is the password in password mode and
+    // the token in token mode, so one code path covers the migration case. The throttle above is
+    // paid before this comparison either way, and `Credentials::check` computes the username and
+    // the PBKDF2 derivation before looking at either — a stopwatch cannot tell an unknown user
+    // from a wrong password.
+    let secret = if form.password.is_empty() {
+        form.token.as_str()
+    } else {
+        form.password.as_str()
+    };
+    if !st.auth.check(&form.username, secret, &st.auth_token) {
         st.throttle.fail();
         // An opaque origin on the way in is the same story as an origin-less frame: the token may
         // well be right, and the cookie is what will not survive.
@@ -760,12 +812,22 @@ async fn login(
             "" if headers.contains_key(header::ORIGIN) => {
                 "Your browser sent Origin: null, so it will not say which page submitted this \
                  form (a sandboxed frame, an embedded pane, a file:// page, or an extension that \
-                 rewrites headers). If the token is right and you land back here, open the \
+                 rewrites headers). If the credential is right and you land back here, open the \
                  dashboard in its own tab."
             }
             other => other,
         };
-        return (StatusCode::UNAUTHORIZED, login_html("Wrong token.", hint)).into_response();
+        let wrong = match st.auth_mode() {
+            // One answer for a wrong user and a wrong password: telling them apart would turn the
+            // form into a way to enumerate usernames.
+            "password" => "Wrong user or password.",
+            _ => "Wrong token.",
+        };
+        return (
+            StatusCode::UNAUTHORIZED,
+            login_html(st.auth_mode(), wrong, hint),
+        )
+            .into_response();
     }
     st.throttle.reset();
     match st.logins.create() {
@@ -3263,6 +3325,183 @@ mod tests {
             .unwrap()
     }
 
+    /// The password form's POST (`#266`).
+    fn pair_req(user: &str, password: &str) -> HttpRequest<Body> {
+        anon("POST", "/login")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .header("origin", "http://127.0.0.1:8787")
+            .body(Body::from(format!("username={user}&password={password}")))
+            .unwrap()
+    }
+
+    /// A dashboard whose human door is a username and a password.
+    /// A dashboard whose human door is a username and a password. The throttle is wide open so a
+    /// test about *which* answers are refused is not measuring the throttle instead.
+    fn state_with_password(dir: &std::path::Path, user: &str, password: &str) -> Arc<AppState> {
+        state_with_password_throttled(
+            dir,
+            user,
+            password,
+            LoginThrottle::new(100, Duration::from_millis(1), Duration::from_millis(1)),
+        )
+    }
+
+    fn state_with_password_throttled(
+        dir: &std::path::Path,
+        user: &str,
+        password: &str,
+        throttle: LoginThrottle,
+    ) -> Arc<AppState> {
+        let mut st = match Arc::try_unwrap(state_with_password_inner(dir, user, password)) {
+            Ok(st) => st,
+            Err(_) => panic!("a state built here is not shared yet"),
+        };
+        st.throttle = throttle;
+        Arc::new(st)
+    }
+
+    fn state_with_password_inner(
+        dir: &std::path::Path,
+        user: &str,
+        password: &str,
+    ) -> Arc<AppState> {
+        let hash = eclipse_core::auth::hash_password(password).unwrap();
+        Arc::new(
+            authed(None, SessionStore::new(dir.join("sessions")), "m", None).with_credentials(
+                eclipse_core::auth::Credentials::Password {
+                    user: user.into(),
+                    hash: eclipse_core::auth::Stored::parse(&hash).unwrap(),
+                },
+            ),
+        )
+    }
+
+    /// `#266`: the door a person actually walks through. A right pair signs in, and three kinds of
+    /// wrong answer all get the same one — telling a wrong user from a wrong password apart would
+    /// turn the form into a way to enumerate usernames.
+    #[tokio::test]
+    async fn a_username_and_password_sign_in_and_every_wrong_answer_is_the_same() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(state_with_password(dir.path(), "max", "open sesame"));
+
+        let r = app
+            .clone()
+            .oneshot(pair_req("max", "open sesame"))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::SEE_OTHER, "the right pair");
+        assert!(
+            r.headers().get("set-cookie").is_some(),
+            "and it hands out the session cookie"
+        );
+
+        for (user, password) in [
+            ("max", "open sesam"),
+            ("mor", "open sesame"),
+            ("", "open sesame"),
+            ("max", ""),
+        ] {
+            let r = app.clone().oneshot(pair_req(user, password)).await.unwrap();
+            assert_eq!(r.status(), StatusCode::UNAUTHORIZED, "{user}/{password}");
+            let body = text(r).await;
+            assert!(body.contains("Wrong user or password."), "{body}");
+            assert!(
+                !body.contains("Wrong token."),
+                "the page does not offer the old wording in this mode: {body}"
+            );
+        }
+    }
+
+    /// `#266`'s last case: the wait is a delay, not a lockout. A wrong pair starts the clock, the
+    /// next attempt is refused with the seconds remaining, and once those pass the right pair gets
+    /// in — which is also what says the password comparison did not eat the session it had just
+    /// created.
+    #[tokio::test]
+    async fn the_right_pair_gets_in_after_the_failed_attempt_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(state_with_password_throttled(
+            dir.path(),
+            "max",
+            "open sesame",
+            // Zero free attempts, so the first wrong pair starts the wait; two seconds, not
+            // milliseconds, because a PBKDF2 comparison in a debug build is slow enough to outrun
+            // a short one — a test that race would be flaky in the way it is meant to disprove.
+            LoginThrottle::new(0, Duration::from_secs(2), Duration::from_secs(2)),
+        ));
+
+        let wrong = app.clone().oneshot(pair_req("max", "nope")).await.unwrap();
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+
+        // The attempt clock is running: the next one is refused before any comparison happens.
+        let held = app
+            .clone()
+            .oneshot(pair_req("max", "open sesame"))
+            .await
+            .unwrap();
+        assert_eq!(held.status(), StatusCode::TOO_MANY_REQUESTS);
+        let wait: u64 = held
+            .headers()
+            .get("retry-after")
+            .expect("the wait says how long")
+            .to_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(wait >= 1, "at least a second: {wait}");
+
+        // Past the wait, the right pair signs in: the delay is a delay, not a lockout.
+        tokio::time::sleep(Duration::from_millis(2_100)).await;
+        let r = app.oneshot(pair_req("max", "open sesame")).await.unwrap();
+        assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    }
+
+    /// The migration case: an install whose `.env` has only `ECLIPSE_WEB_AUTH_TOKEN` keeps signing
+    /// in with it, through the same form, until somebody runs `eclipse web passwd`.
+    #[tokio::test]
+    async fn a_token_only_install_still_signs_in_through_the_new_form() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(state(dir.path(), true));
+        let r = app.clone().oneshot(pair_req("", TOKEN)).await.unwrap();
+        assert_eq!(r.status(), StatusCode::SEE_OTHER, "the token still works");
+        // And the page says which shape it is, so the username box is not on screen.
+        let r = router(state(dir.path(), true))
+            .oneshot(anon("GET", "/login").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let html = text(r).await;
+        assert!(html.contains("class=\"token\""), "token mode: {html:.0}");
+        assert!(html.contains("Enter the dashboard token from"), "{html:.0}");
+        assert!(!html.contains("ECLIPSE_WEB_USER"), "no password advice yet");
+    }
+
+    /// The password mode's page: two fields a password manager can fill, and no hint of the token.
+    #[tokio::test]
+    async fn the_password_page_asks_for_a_user_and_a_password() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = router(state_with_password(dir.path(), "max", "open sesame"))
+            .oneshot(anon("GET", "/login").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let html = text(r).await;
+        assert!(
+            html.contains("class=\"password\""),
+            "password mode: {html:.0}"
+        );
+        assert!(html.contains("autocomplete=\"username\""), "{html:.0}");
+        assert!(
+            html.contains("autocomplete=\"current-password\""),
+            "{html:.0}"
+        );
+        assert!(
+            html.contains("ECLIPSE_WEB_USER"),
+            "it names where the user comes from"
+        );
+        assert!(
+            !html.contains("auth_token"),
+            "the token is the machine credential; the page does not offer it as a human one"
+        );
+    }
+
     /// The point of `blocking` is *where* the work runs: on a worker it stalls every other request
     /// for as long as the disk takes, including the `/healthz` a supervisor polls.
     #[tokio::test]
@@ -3444,14 +3683,18 @@ mod tests {
             .unwrap();
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
         let html = text(r).await;
-        assert!(html.contains("name=\"token\"") && html.contains("method=\"post\""));
+        // `#266`: the form is a username and a password now. This state has no password hash, so
+        // it is still the token door — but the field is named for what a person is typing, and the
+        // page says which of the two shapes it is.
+        assert!(html.contains("name=\"username\"") && html.contains("name=\"password\""));
+        assert!(html.contains("method=\"post\"") && html.contains("class=\"token\""));
         assert!(!html.contains("secret preview") && !html.contains("test-&lt;model"));
         let r = router(state(dir.path(), true))
             .oneshot(anon("GET", "/login").body(Body::empty()).unwrap())
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::OK);
-        assert!(text(r).await.contains("name=\"token\""));
+        assert!(text(r).await.contains("name=\"password\""));
     }
 
     #[tokio::test]
@@ -3770,7 +4013,7 @@ mod tests {
     #[test]
     fn the_sign_in_page_is_the_same_brand() {
         use eclipse_core::palette as p;
-        let page = login_html("", "").0;
+        let page = login_html("token", "", "").0;
 
         assert!(
             page.contains(&format!(

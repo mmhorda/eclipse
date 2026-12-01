@@ -96,6 +96,20 @@ pub fn bind_addr(host: &str, port: u16) -> Result<SocketAddr> {
     Ok(SocketAddr::new(ip, port))
 }
 
+/// Who may sign in (`#266`): a username and a password hash from `.env`, or — on an install that
+/// has no hash yet — the shared token, which keeps working until `eclipse web passwd` runs.
+///
+/// The lookup order is the config loader's: a real environment variable beats `.env`, so exporting
+/// one to try something appears to work, exactly as `${ECLIPSE_WEB_AUTH_TOKEN}` does for the token.
+/// A hash that does not parse refuses to start: quietly falling back to the token would be a
+/// security decision taken by a typo.
+pub fn credentials(cfg: &Config) -> Result<eclipse_core::auth::Credentials> {
+    eclipse_core::auth::Credentials::resolve(|name| {
+        process_env(name).or_else(|| cfg.dotenv.values.get(name).cloned())
+    })
+    .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
 /// Load the config, build the agent and the store, and decide the address. Shared by the
 /// dashboard and the gateway so the two can never disagree about what a profile means.
 pub async fn prepare(opts: &Options) -> Result<Prepared> {
@@ -105,6 +119,7 @@ pub async fn prepare(opts: &Options) -> Result<Prepared> {
         &process_env,
     )?;
     let token = auth_token(&cfg)?;
+    let credentials = credentials(&cfg)?;
     let ttl_hours = match cfg.web.session_ttl_hours {
         0 => eclipse_core::config::DEFAULT_SESSION_TTL_HOURS,
         h => h.min(MAX_TTL_HOURS),
@@ -146,6 +161,7 @@ pub async fn prepare(opts: &Options) -> Result<Prepared> {
         }
     };
     let mut state = AppState::new(agent, store, model_name, config_error, token, login_ttl)
+        .with_credentials(credentials)
         // The settings page reads and writes this file, so the process has to say which one
         // it was started with — including the overlay, which is where a profile's writes go.
         .with_config_path(
