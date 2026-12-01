@@ -39,6 +39,15 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Added
 
+- **The settings button opens a window.** A `<dialog>` over the page instead of a 40vh scroll box in
+  the sidebar: sections down the left with a count each, one row per key on the right, and a filter
+  that matches the key *and* its description. A row is drawn entirely from the catalogue — a boolean
+  is a toggle, a number is a number field, a closed set is a select over `choices`, a list is one
+  item per line, a secret is a write-only box that is never filled — with the current value, the
+  default, whether it is already the default, and whether a change needs a dashboard restart. Writes
+  go through `POST /api/settings` and the row is redrawn from the file's answer; a refusal appears
+  next to the field. **reset** sends `{"value": null}` and puts the key back to its default. (#267)
+
 - **The settings catalogue explains itself.** `config/settings.rs` carries `about` — one line per
   key, beside the row it describes — and `choices`, the values a closed set accepts (`cli.approval`:
   `ask`/`auto`; a tool's policy: `deny`/`ask`/`allow`). `GET /api/settings` now serves both with the

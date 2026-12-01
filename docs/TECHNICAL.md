@@ -104,7 +104,7 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 | `main` | Args (`--config`/`ECLIPSE_CONFIG`, `--host`, `--port`), token-length check, `bind_addr` loopback enforcement, graceful Ctrl-C shutdown. |
 | `app` | Router, middleware (`guard_local_origin`, `require_login`), login store, SSE chat, approvals, concurrency semaphore. |
 | `verb` | The composer's slash commands, executed on the server (`#254`): one `notice` per line, no turn. A verb that changes something calls the same `apply_model` / `apply_reasoning` / `apply_setting` its API route calls, so a line and a click cannot disagree. |
-| `index.html`, `login.html` | The two pages, embedded with `include_str!`; vanilla JS, no external assets. |
+| `index.html`, `login.html` | The two pages, embedded with `include_str!`; vanilla JS, no external assets. The settings window (`#267`) is a `<dialog>` drawn entirely from `GET /api/settings`: the control from `kind`, a select's options from `choices`, the sentence from `about`, and `reset` from `is_default`. |
 
 ## Data flow
 
@@ -1652,6 +1652,16 @@ line plus a space when the command takes an argument, because the placeholders a
 syntax to type. `↑`/`↓` walk, `Tab` or `Enter` completes, `Escape` closes and leaves the line alone —
 a `/` line is also a legitimate prompt — and a word nothing matches says so on screen instead of
 vanishing, because the server is still going to answer it.
+
+**Settings is a window, and it is a view.** The settings button opens a `<dialog>`: sections down
+the left, one row per key on the right, a filter over the key *and* the description. The page holds
+no key and no legal value — `kind` picks the control (a boolean is a toggle, `list` is one item per
+line, a closed set is a `<select>` over `choices`), `about` is the sentence, `is_default` disables
+`reset`, and `applies` decides whether the row says "the next run uses it" or, in the alert colour,
+"needs a dashboard restart". Every write goes through `POST /api/settings` and the row is redrawn
+from the answer — which is the file, re-read — never from what was typed, and a refusal appears
+beside the field it came from rather than in a footer. `reset` sends `{"value": null}`. It is a
+second view of one writer, never a second writer: the same route the composer's `/set` calls.
 
 **A command needs no model.** The parse runs before the agent is looked for, so `/help`, `/settings`
 and `/set` answer in a dashboard started without a provider — which is exactly when someone wants to

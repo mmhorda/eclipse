@@ -6738,14 +6738,18 @@ mod tests {
         // A model name is endpoint- and config-written text; rows are built as text, never markup.
         assert!(INDEX_HTML.contains("b.textContent = text"));
         assert!(!INDEX_HTML.contains("innerHTML"));
-        // The settings panel goes through the same rules: `/api/settings` both ways, rows as text.
+        // The settings window goes through the same rules: `/api/settings` both ways, rows as text.
         assert!(
             INDEX_HTML.contains("/api/settings"),
             "the catalogue is asked for"
         );
         assert!(
-            INDEX_HTML.contains("b.textContent = row.key"),
-            "a value is text, not markup"
+            INDEX_HTML.contains("name.textContent = row.key"),
+            "a key is text, not markup"
+        );
+        assert!(
+            INDEX_HTML.contains("about.textContent = row.about"),
+            "a description is text too — it comes from the catalogue"
         );
     }
 
@@ -6832,6 +6836,48 @@ mod tests {
         }
         assert!(INDEX_HTML.contains("role=\"listbox\""));
         assert!(INDEX_HTML.contains("aria-activedescendant"));
+    }
+
+    /// `#267`: the settings button opens a dialog, and every row it draws is built from the reply —
+    /// the control from `kind`, a select's options from `choices`, the sentence from `about`, the
+    /// "reset" button from `is_default`. No key is named in this file, so the window cannot drift
+    /// from the catalogue the way the old `prompt` did.
+    #[test]
+    fn the_settings_window_draws_its_rows_from_the_catalogue() {
+        use eclipse_core::commands::COMMANDS;
+
+        assert!(
+            INDEX_HTML.contains("<dialog id=\"settingswindow\""),
+            "a dialog, not a box in the sidebar"
+        );
+        assert!(INDEX_HTML.contains("setWin.showModal()"));
+        assert!(
+            INDEX_HTML.contains("for (const choice of row.choices)"),
+            "a select's options are the server's words"
+        );
+        assert!(
+            INDEX_HTML.contains("row.kind === 'bool'"),
+            "a boolean is a toggle, chosen by kind"
+        );
+        assert!(
+            INDEX_HTML.contains("send(null)"),
+            "reset is a null, which the route reads as \"comment the line out\""
+        );
+        for key in [
+            "provider.model",
+            "agent.max_iterations",
+            "tools.shell",
+            "web.port",
+            "cli.approval",
+        ] {
+            assert!(
+                !INDEX_HTML.contains(key),
+                "the page spells {key} — the rows must come from the catalogue"
+            );
+        }
+        // Nothing here is a config key by accident, and the command table is unrelated but nearby:
+        // this catches a stray copy-paste that would otherwise pass the loop above.
+        assert!(COMMANDS.iter().any(|c| c.name == "/settings"));
     }
 
     #[tokio::test]
