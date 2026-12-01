@@ -389,6 +389,30 @@ do_install() {
     link_binary "$WEB" "$BIN_DIR/$WEB" "$LINK_DIR/$WEB"
     link_binary "$GATEWAY" "$BIN_DIR/$GATEWAY" "$LINK_DIR/$GATEWAY"
 
+    # The shipped provider profiles: the wire shape and the reasoning levels each backend takes,
+    # as editable manifests rather than code. Never overwritten — an install that quietly replaced
+    # a file somebody tuned is worse than one that ships nothing.
+    step "provider profiles"
+    profiles="$here/plugins"
+    if [ -d "$profiles" ]; then
+        while IFS= read -r manifest; do
+            dir="$(dirname "$manifest")"
+            name="$(basename "$dir")"
+            to="$CONFIG_DIR/plugins/$name"
+            if [ -e "$to/plugin.toml" ]; then
+                say "  kept $to/plugin.toml (it is yours to edit)"
+            else
+                run mkdir -p "$to"
+                run cp "$manifest" "$to/plugin.toml"
+                [ "$DRY_RUN" = 1 ] || say "  wrote $to/plugin.toml"
+            fi
+        done <<EOF
+$(find "$profiles" -mindepth 2 -maxdepth 2 -name plugin.toml | sort)
+EOF
+    else
+        say "  no shipped profiles in $profiles"
+    fi
+
     step "config"
     if [ "$UPGRADE" = 1 ]; then
         say "  --upgrade: config and sessions are not touched"

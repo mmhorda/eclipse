@@ -104,6 +104,10 @@ jobs:
           # version too, but a name is not a file the script can trust after a rename.
           printf '%s\n' "${GITHUB_REF_NAME#v}" > "dist/$name/VERSION"
           cp LICENSE README.md CHANGELOG.md install.sh "dist/$name/"
+          # The shipped provider profiles: a release install has no checkout to copy them from, and
+          # a profile that exists only in the repository is silently missing on every machine
+          # installed from a tarball.
+          cp -r plugins "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           cd dist
           # Only the tarball: `*` would also match the staging directory it was built from, and

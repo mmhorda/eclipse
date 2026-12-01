@@ -36,6 +36,17 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   Read-only: the verbs that change it stay outside the session, and nothing here writes a file or
   opens a store. `/platforms` prints the same report plus the truth about messaging platforms —
   there are none yet, and it shows the columns one will have rather than pretending. (#229)
+- **`/reasoning`** — how much the model thinks, and how much of it you see, both from the composer.
+  The effort is read **per request** (it used to be frozen into the client at startup, so the one
+  moment you wanted a different level was the one the session could not do): `/reasoning high`
+  changes the next body, `--global high` writes `[provider] reasoning_effort`, and `default` drops
+  the session override. The display is this process's screen — `show`/`full`, `hide`, `clamp <n>` —
+  and is never written to the file. What a level *becomes* is the backend's answer: a provider
+  profile declares its vocabulary, its off switch and any vendor renames, so `xhigh` on llama.cpp
+  reports `xhigh → sends high` and a model with an off switch and no graded dial says `no levels`
+  instead of sending a level that is ignored. Two manifests ship and are editable
+  (`provider-profile-llamacpp`, `provider-profile-ollama-cloud`), with the levels measured on
+  Inkling 2 Mini, gemma-4-12b-it-qat and PC1's 125B. (#227)
 
 ## [0.7.0] — 2026-11-30
 

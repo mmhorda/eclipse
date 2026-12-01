@@ -1,0 +1,367 @@
+//! `/reasoning`: how much the model thinks, and how much of it you see.
+//!
+//! Two dials, and the issue that asked for them says why they are separate. **Effort** is a
+//! request: `[provider] reasoning_effort` until `/reasoning high` overrides it for this process.
+//! That half lives in [`eclipse_core::reasoning`] — the ladder, the clamp, and the per-backend
+//! policy a manifest declares — because the provider is what puts the number on the wire.
+//!
+//! **Display** is a screen: whether a reasoning block appears at all, whether it is folded, and how
+//! much of it a folded block previews. Nothing here is written to `config.toml`, because a display
+//! flag is not behaviour and must not outlive the interface that chose it.
+//!
+//! The words are one table for both fronts, so `/help`, Tab completion and the two `match` arms
+//! cannot drift.
+
+use eclipse_core::reasoning::{self, Dial};
+
+/// What a `/reasoning <word>` changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Change {
+    /// The effort from the next request on, in this process.
+    Effort(String),
+    /// The effort written to `config.toml` as well: the next process starts with it.
+    Global(String),
+    /// Forget the session override: the configuration is in force again.
+    Reset,
+    /// How much of a reasoning block is drawn.
+    Display(Mode),
+    /// `/reasoning` with nothing after it.
+    Report,
+}
+
+/// How reasoning is drawn, for this process.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Mode {
+    /// Folded to a preview with a count, which is what the interface has always done.
+    #[default]
+    Folded,
+    /// Never folded: the whole block, always.
+    Full,
+    /// No block at all. The text is still stored in the session — hiding a display is not
+    /// discarding what the model said.
+    Hidden,
+    /// Folded, previewing at most this many characters and one ellipsis.
+    Clamp(usize),
+}
+
+impl Mode {
+    /// One word for the report.
+    pub fn word(self) -> String {
+        match self {
+            Mode::Folded => "folded".to_string(),
+            Mode::Full => "full".to_string(),
+            Mode::Hidden => "hidden".to_string(),
+            Mode::Clamp(n) => format!("clamped at {n} chars"),
+        }
+    }
+
+    /// Whether a reasoning block is drawn at all.
+    pub fn hidden(self) -> bool {
+        self == Mode::Hidden
+    }
+
+    /// Whether a block that would be folded is drawn whole instead.
+    pub fn unfolded(self) -> bool {
+        self == Mode::Full
+    }
+
+    /// The character cap of a folded block's preview, when one was asked for.
+    pub fn clamp(self) -> Option<usize> {
+        match self {
+            Mode::Clamp(n) => Some(n),
+            _ => None,
+        }
+    }
+}
+
+/// The effort words a person may type, in ladder order, for `/help` and for a refusal.
+pub const EFFORT_WORDS: &[&str] = reasoning::LADDER;
+
+/// Parse the argument of `/reasoning`.
+///
+/// Accepts one word (`high`), two (`--global high`, `clamp 200`), and the display words. Anything
+/// else is `Err` with the word that was not understood, because a typo that silently does nothing
+/// is the worst outcome for a knob.
+pub fn parse(arg: &str) -> Result<Change, String> {
+    let words: Vec<&str> = arg.split_whitespace().collect();
+    match words.as_slice() {
+        [] => Ok(Change::Report),
+        ["show"] | ["full"] => Ok(Change::Display(Mode::Full)),
+        ["hide"] => Ok(Change::Display(Mode::Hidden)),
+        ["fold"] | ["folded"] => Ok(Change::Display(Mode::Folded)),
+        ["default"] | ["reset"] | ["auto"] => Ok(Change::Reset),
+        ["clamp", n] => match n.parse::<usize>() {
+            Ok(0) => Err("clamp needs a positive number of characters".to_string()),
+            Ok(chars) => Ok(Change::Display(Mode::Clamp(chars))),
+            Err(_) => Err(format!("{n:?} is not a number of characters")),
+        },
+        ["clamp"] => Err("clamp needs a number: `/reasoning clamp 200`".to_string()),
+        ["--global", level] | ["global", level] => match checked_level(level) {
+            Ok(level) => Ok(Change::Global(level)),
+            Err(why) => Err(why),
+        },
+        ["--global"] | ["global"] => {
+            Err("--global needs a level: `/reasoning --global high`".to_string())
+        }
+        [level] => Ok(Change::Effort(checked_level(level)?)),
+        [first, ..] => Err(format!("{first:?} is not something /reasoning does")),
+    }
+}
+
+/// Whether an argument only changes what is *drawn*, for a front end that draws nothing.
+pub fn is_display(arg: &str) -> bool {
+    matches!(parse(arg), Ok(Change::Display(_)))
+}
+
+fn checked_level(word: &str) -> Result<String, String> {
+    let level = word.trim().to_lowercase();
+    if reasoning::is_level(&level) {
+        return Ok(level);
+    }
+    Err(format!(
+        "{word:?} is not a level; the ladder is {}",
+        reasoning::LADDER.join(" · ")
+    ))
+}
+
+/// The report `/reasoning` prints: what is in force, and what it becomes on this backend.
+///
+/// `wire` is the sentence the policy produced for the level in force. It is passed in rather than
+/// worked out here because only the provider knows which policy its model resolved to — and a
+/// report that guessed would be the thing this verb exists to stop.
+pub fn report(dial: &Dial, wire: &str, display: Mode) -> String {
+    let in_force = dial.effort();
+    let mut out = String::new();
+    out.push_str(&format!(
+        "effort: {}{}\n",
+        in_force.as_deref().unwrap_or("(unset)"),
+        match (dial.overridden(), dial.configured()) {
+            (true, Some(configured)) => format!(" (this session; config.toml says {configured})"),
+            (true, None) => " (this session; config.toml sets nothing)".to_string(),
+            (false, _) => String::new(),
+        }
+    ));
+    out.push_str(&format!("  on this backend  {wire}\n"));
+    out.push_str(&format!("  display          {}\n", display.word()));
+    out.push('\n');
+    out.push_str("levels: ");
+    out.push_str(&EFFORT_WORDS.join(" · "));
+    out.push('\n');
+    out.push_str(
+        "note: `/reasoning high` is this session; `--global high` writes config.toml; `default` \n\
+         drops the session override; `show` · `hide` · `clamp <n>` change what is drawn",
+    );
+    out
+}
+
+/// Everything `/reasoning` needs and keeps between calls.
+///
+/// The backend sentence is **not** stored here: it is passed to [`Live::apply`] as a closure, so one
+/// implementation serves the plain REPL (which borrows the agent for one call) and the full-screen
+/// interface (which owns it for the whole loop) without either of them owning a `'static` copy of
+/// something that can change with `/model`.
+pub struct Live {
+    pub dial: eclipse_core::reasoning::Shared,
+    /// `config.toml`, for `--global`.
+    pub config: Option<std::path::PathBuf>,
+    pub profile: Option<String>,
+    /// What this process draws. The plain REPL has no block to fold, and says so.
+    pub display: Mode,
+}
+
+impl Live {
+    pub fn new(
+        dial: eclipse_core::reasoning::Shared,
+        config: Option<std::path::PathBuf>,
+        profile: Option<String>,
+    ) -> Self {
+        Self {
+            dial,
+            config,
+            profile,
+            display: Mode::Folded,
+        }
+    }
+
+    /// A context with no config file: what a test builds, and what a session started without a
+    /// config file has.
+    #[cfg(test)]
+    pub fn bare(dial: eclipse_core::reasoning::Shared) -> Self {
+        Self::new(dial, None, None)
+    }
+
+    /// Run one `/reasoning ...` and return what to print.
+    ///
+    /// `describe` is asked twice at most, with the level that will be in force *after* this call —
+    /// which is why it takes the level rather than reading a field.
+    pub fn apply(
+        &mut self,
+        arg: &str,
+        describe: &dyn Fn(Option<&str>) -> String,
+    ) -> Result<String, String> {
+        match parse(arg)? {
+            Change::Report => Ok(report(
+                &self.dial,
+                &describe(self.dial.effort().as_deref()),
+                self.display,
+            )),
+            Change::Effort(level) => {
+                self.dial.set_session(Some(level.clone()));
+                Ok(format!(
+                    "effort: {level}\n  {}\nnote: this session only — `--global {level}` writes \
+                     config.toml and starts the next process with it",
+                    describe(Some(&level))
+                ))
+            }
+            Change::Global(level) => {
+                let Some(path) = self.config.clone() else {
+                    return Err(
+                        "no config file to write: this session was started without one".to_string(),
+                    );
+                };
+                crate::settings_cli::set_one(
+                    &path,
+                    self.profile.as_deref(),
+                    "provider.reasoning_effort",
+                    &level,
+                )?;
+                self.dial.set_session(Some(level.clone()));
+                Ok(format!(
+                    "effort: {level} — written to {}, and in force here\n  {}",
+                    path.display(),
+                    describe(Some(&level))
+                ))
+            }
+            Change::Reset => {
+                self.dial.clear_session();
+                Ok(match self.dial.effort() {
+                    Some(configured) => format!(
+                        "effort: {configured} — the session override is gone, config.toml is in charge"
+                    ),
+                    None => "effort: (unset) — the session override is gone and nothing is configured"
+                        .to_string(),
+                })
+            }
+            Change::Display(mode) => {
+                self.display = mode;
+                Ok(match mode {
+                    Mode::Hidden => {
+                        "reasoning: hidden — no block is drawn; it is still stored in the session"
+                            .to_string()
+                    }
+                    Mode::Full => "reasoning: shown whole — never folded".to_string(),
+                    Mode::Folded => "reasoning: folded to a preview with a count".to_string(),
+                    Mode::Clamp(n) => {
+                        format!("reasoning: folded, previewing {n} characters and an ellipsis")
+                    }
+                })
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_word_is_a_level_and_the_display_words_are_their_own() {
+        assert_eq!(parse("high"), Ok(Change::Effort("high".into())));
+        assert_eq!(parse("  HIGH  "), Ok(Change::Effort("high".into())));
+        assert_eq!(parse(""), Ok(Change::Report));
+        for (word, mode) in [
+            ("show", Mode::Full),
+            ("full", Mode::Full),
+            ("hide", Mode::Hidden),
+            ("fold", Mode::Folded),
+            ("folded", Mode::Folded),
+            ("clamp 200", Mode::Clamp(200)),
+        ] {
+            assert_eq!(parse(word), Ok(Change::Display(mode)), "{word}");
+        }
+        assert_eq!(parse("default"), Ok(Change::Reset));
+        assert_eq!(parse("--global high"), Ok(Change::Global("high".into())));
+    }
+
+    /// A typo that silently does nothing is the worst outcome for a knob, so every refusal names
+    /// the word and, for a level, the ladder.
+    #[test]
+    fn a_word_it_does_not_know_is_refused_with_the_ladder() {
+        let why = parse("turbo").unwrap_err();
+        assert!(why.contains("turbo"), "{why}");
+        assert!(why.contains("xhigh"), "the ladder is spelled: {why}");
+        assert!(
+            parse("").is_ok(),
+            "no argument is the report, not a refusal"
+        );
+        assert!(parse("clamp").unwrap_err().contains("clamp 200"));
+        assert!(parse("clamp 0").unwrap_err().contains("positive"));
+        assert!(parse("clamp lots").unwrap_err().contains("lots"));
+        assert!(parse("--global").unwrap_err().contains("needs a level"));
+    }
+
+    #[test]
+    fn the_report_names_the_session_override_only_when_there_is_one() {
+        let dial = Dial::new(Some("low".into()));
+        let quiet = report(&dial, "sends low", Mode::Folded);
+        assert!(quiet.contains("effort: low\n"), "{quiet}");
+        assert!(
+            !quiet.contains("(this session"),
+            "the steady state stays quiet — the note at the bottom is instructions, not state: \
+             {quiet}"
+        );
+        dial.set_session(Some("high".into()));
+        let loud = report(&dial, "sends high", Mode::Folded);
+        assert!(
+            loud.contains("effort: high (this session; config.toml says low)"),
+            "{loud}"
+        );
+        assert!(loud.contains("display          folded"), "{loud}");
+        assert!(loud.contains("clamp <n>"), "{loud}");
+    }
+
+    /// The backend sentence is the policy's, not this module's: a level the wire clamps is reported
+    /// as clamped, and a backend with no dial says so.
+    #[test]
+    fn the_backend_sentence_comes_from_the_policy() {
+        let policy = reasoning::Policy::llamacpp();
+        let say = |policy: Option<reasoning::Policy>| {
+            move |level: Option<&str>| match &policy {
+                Some(policy) => policy.describe(level),
+                None => "sent as-is (this backend declares no reasoning control)".to_string(),
+            }
+        };
+        let mut clamped = Live::bare(std::sync::Arc::new(Dial::new(None)));
+        let said = clamped.apply("xhigh", &say(Some(policy))).unwrap();
+        assert!(said.contains("effort: xhigh"), "{said}");
+        assert!(said.contains("xhigh → sends high"), "{said}");
+        assert!(said.contains("--global xhigh"), "{said}");
+
+        let off_only = reasoning::Policy {
+            field: "reasoning_effort".into(),
+            levels: Vec::new(),
+            off: Some("none".into()),
+            ..Default::default()
+        };
+        let mut said = Live::bare(std::sync::Arc::new(Dial::new(None)))
+            .apply("high", &say(Some(off_only)))
+            .unwrap();
+        assert!(said.contains("no levels"), "{said}");
+        said = Live::bare(std::sync::Arc::new(Dial::new(None)))
+            .apply("high", &say(None))
+            .unwrap();
+        assert!(said.contains("sent as-is"), "{said}");
+    }
+
+    #[test]
+    fn an_unset_effort_says_unset_rather_than_naming_a_default() {
+        let dial = Dial::new(None);
+        let said = report(
+            &dial,
+            "not sent: nothing asked and this backend declares no default",
+            Mode::Hidden,
+        );
+        assert!(said.contains("effort: (unset)"), "{said}");
+        assert!(said.contains("display          hidden"), "{said}");
+    }
+}

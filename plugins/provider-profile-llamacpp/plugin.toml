@@ -1,0 +1,61 @@
+# The llama.cpp wire profile, with the reasoning control each model on this fleet was measured to
+# have. Edit this file to teach Eclipse about a new model or a new build — nothing here needs a
+# rebuild, and a manifest that only declares provider profiles is loaded without being listed in
+# `[plugins] enabled`.
+#
+# Point a provider at it with:
+#
+#   [provider]
+#   base_url = "https://llama.mhnets.com/v1"
+#   profile  = "llamacpp"
+#
+# How a level is chosen (see `crates/eclipse-core/src/reasoning.rs`):
+#   * `levels` are the graded levels this wire accepts, weakest first. A level outside this list is
+#     clamped to the nearest *weaker* one — never upward, so asking for more never costs more than
+#     asking for less — and `none` is never a clamping target.
+#   * `map` is consulted before the ladder, for a vendor's own naming.
+#   * `off` is the value that turns thinking off. No `off` = this backend cannot be switched off.
+#   * `default` is sent when nothing was set. Absent = send nothing and let the server decide.
+name = "provider-profile-llamacpp"
+version = "0.1.0"
+api = 1
+description = "llama.cpp wire profile: no tool_choice, no stream_options, with measured reasoning levels"
+
+[[provider_profile]]
+name = "llamacpp"
+tool_choice = false
+stream_usage = false
+max_tokens_field = "max_tokens"
+
+[provider_profile.reasoning]
+field = "reasoning_effort"
+levels = ["low", "medium", "high"]
+off = "none"
+
+[provider_profile.reasoning.map]
+# `minimal` on llama.cpp with a Qwen3-family template is not "a little thinking" — measured on
+# pc1/qwen-3.8-125b it produced zero reasoning tokens, i.e. it turned thinking off. Clamping it up to
+# `low` keeps "think a bit" from meaning "do not think".
+minimal = "low"
+xhigh = "high"
+max = "high"
+
+# Per model. A missing entry inherits everything above.
+[provider_profile.models]
+
+# Measured 2026-12-01: every graded level produced exactly the same 273 characters of reasoning
+# (137 total tokens); only `none` and `chat_template_kwargs.enable_thinking = false` changed
+# anything (0 characters, 41 tokens). So this model has an off switch and no dial, and `/reasoning
+# high` on it says so instead of sending a level the server ignores.
+"mmnuc/gemma-4-12b-it-qat" = { field = "reasoning_effort", levels = [], off = "none" }
+
+# Basalt on mmNUC. Measured 2026-12-01: `low` 205 chars / 105 tokens, `high` = the model's default
+# 233 / 115, `none` 0 / 43, and `xhigh` behaves as `high`. A real dial, three rungs, no ceiling
+# above `high` — the profile's own policy, stated here so a future build that changes it is one
+# line away from being fixed.
+"mmnuc/inkling-2-mini" = { field = "reasoning_effort", levels = ["low", "medium", "high"], off = "none", map = { minimal = "low", xhigh = "high", max = "high" } }
+
+# PC1's 125B. Measured 2026-12-01: `low` 20 reasoning tokens, `high` 63 (the default), `none` 0,
+# `xhigh` = `high`. Same shape as Inkling, and `minimal` measured as an off switch — the map above
+# is what keeps an enabled ask from landing there.
+"pc1/qwen-3.8-125b" = { field = "reasoning_effort", levels = ["low", "medium", "high"], off = "none", map = { minimal = "low", xhigh = "high", max = "high" } }

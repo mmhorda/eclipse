@@ -9,6 +9,7 @@ mod gateway_cli;
 mod gateway_view;
 mod markdown;
 mod profiles_cli;
+mod reasoning_cli;
 mod release;
 mod repl;
 mod retry;
@@ -930,6 +931,8 @@ fn repl_command(
     place: Option<&eclipse_core::config::Where>,
     update: Option<&eclipse_core::update::Watch>,
     spawner: Option<&bg::Spawner>,
+    reasoning: &mut reasoning_cli::Live,
+    describe: &dyn Fn(Option<&str>) -> String,
 ) -> Option<ReplStep> {
     use commands::{Front, Parsed};
     if !line.starts_with('/') {
@@ -956,6 +959,16 @@ fn repl_command(
         },
         "/status" => {
             let mut detail = status.detail(out);
+            // `#227`: the readout says nothing while the effort matches the file, and says which
+            // way it differs when a session override is in force.
+            if reasoning.dial.overridden() {
+                detail.push('\n');
+                detail.push_str(&out.dim(&format!(
+                    "effort: {} (this session; config.toml says {})",
+                    reasoning.dial.effort().as_deref().unwrap_or("(unset)"),
+                    reasoning.dial.configured().unwrap_or("nothing")
+                )));
+            }
             // Asked again, not remembered: an `eclipse upgrade` in another terminal rewrites the
             // marker, and the next `/status` is where the badge goes away.
             if let Some(line) = update.and_then(|w| w.read()).map(|b| b.line()) {
@@ -1015,6 +1028,20 @@ fn repl_command(
                 _ => ReplStep::Refused("usage: /set <key> <value>".into()),
             }
         }
+        // `#227`: how much it thinks, and how much of it is drawn. The effort half reaches the
+        // provider through the dial the agent holds; the display half is a screen, and this screen
+        // has no block to fold — the plain REPL prints prose and nothing else.
+        "/reasoning" => match reasoning.apply(arg, describe) {
+            Ok(said) => {
+                let said = if reasoning_cli::is_display(arg) {
+                    format!("{said}\nnote: the plain REPL draws no reasoning block; `eclipse` does")
+                } else {
+                    said
+                };
+                ReplStep::Say(said)
+            }
+            Err(why) => ReplStep::Refused(why),
+        },
         "/compress" => ReplStep::Compress,
         "/retry" => ReplStep::Retry,
         "/bg" => match spawner {
@@ -1081,6 +1108,9 @@ async fn repl(
     // One set for the whole session: "allow shell for this session" has to survive the turn
     // that answered it, or the menu is a longer way of typing `y`.
     let session_allows = SessionAllows::new();
+    // `/reasoning show|hide|...` is a decision about this process's screen, so it has to outlive
+    // the line that made it.
+    let mut reasoning_mode = reasoning_cli::Mode::Folded;
     let budget = resolved_budget_tokens(&agent, cfg).await;
     let mut status = build_status(&agent, cfg, budget);
     status.session = session.clone();
@@ -1151,7 +1181,13 @@ async fn repl(
         // already stored. Both kinds reach the run through the call below, so how a result is
         // reported cannot drift between them.
         let mut again: Option<String> = None;
-        match repl_command(
+        let mut reasoning = reasoning_cli::Live::new(
+            agent.reasoning(),
+            place.as_ref().and_then(|at| at.config.clone()),
+            place.as_ref().and_then(|at| at.profile.clone()),
+        );
+        reasoning.display = reasoning_mode;
+        let step = repl_command(
             line,
             &mut session,
             &status,
@@ -1160,7 +1196,11 @@ async fn repl(
             place,
             update.as_ref(),
             spawner.as_ref(),
-        ) {
+            &mut reasoning,
+            &|level| agent.describe_effort(level),
+        );
+        reasoning_mode = reasoning.display;
+        match step {
             None => {}
             Some(ReplStep::Quit) => break,
             Some(ReplStep::Say(text)) => {
@@ -3547,6 +3587,14 @@ async fn real_main() -> Result<()> {
                 let read_from = config_target(&cli).ok();
                 let setup = tui::Setup {
                     status,
+                    // `/reasoning`: the dial the agent's providers read, and what the route offers
+                    // as data — this interface never sees the agent, on purpose.
+                    reasoning: Some((
+                        agent.reasoning(),
+                        agent.reasoning_control(),
+                        read_from.clone(),
+                        cfg.profile.clone(),
+                    )),
                     groups: by_source.into_iter().collect(),
                     skills: skills_found.by_source(),
                     history,
@@ -3693,6 +3741,20 @@ mod tests {
         );
     }
 
+    fn reasoning_for_tests() -> reasoning_cli::Live {
+        reasoning_cli::Live::bare(std::sync::Arc::new(eclipse_core::reasoning::Dial::new(
+            None,
+        )))
+    }
+
+    /// A backend sentence for a test that is not about the sentence.
+    fn no_backend(level: Option<&str>) -> String {
+        match level {
+            Some(level) => format!("{level} (no backend declared)"),
+            None => "not sent".to_string(),
+        }
+    }
+
     fn repl_status() -> status::Status {
         status::Status::new("m", "h:1", 1000, "/w".into())
     }
@@ -3713,6 +3775,8 @@ mod tests {
                     None,
                     None,
                     None,
+                    &mut reasoning_for_tests(),
+                    &no_backend,
                 );
                 if c.front.serves(Front::Repl) {
                     // `/set` with no argument is handled and says how to use it, which is not the
@@ -3777,6 +3841,8 @@ mod tests {
                 None,
                 None,
                 None,
+                &mut reasoning_for_tests(),
+                &no_backend,
             ) {
                 Some(ReplStep::Refused(why)) => assert!(why.contains("unknown"), "{word}: {why}"),
                 _ => panic!("{word:?} ran"),
@@ -3797,7 +3863,9 @@ mod tests {
                 &yolo::Yolo::new(false),
                 None,
                 None,
-                None
+                None,
+                &mut reasoning_for_tests(),
+                &no_backend
             )
             .is_none());
         }
@@ -3815,6 +3883,8 @@ mod tests {
             None,
             None,
             None,
+            &mut reasoning_for_tests(),
+            &no_backend,
         ) else {
             panic!("/help did not print");
         };
@@ -3848,6 +3918,8 @@ mod tests {
             Some(&place),
             None,
             None,
+            &mut reasoning_for_tests(),
+            &no_backend,
         ) else {
             panic!("/profile did not answer");
         };
@@ -3871,6 +3943,8 @@ mod tests {
             Some(&place),
             None,
             None,
+            &mut reasoning_for_tests(),
+            &no_backend,
         ) else {
             panic!("/profile list did not answer");
         };
@@ -3889,6 +3963,8 @@ mod tests {
             Some(&place),
             None,
             None,
+            &mut reasoning_for_tests(),
+            &no_backend,
         ) else {
             panic!("a profile cannot be switched into");
         };
@@ -3930,6 +4006,8 @@ mod tests {
             None,
             None,
             Some(&spawner),
+            &mut reasoning_for_tests(),
+            &no_backend,
         ) else {
             panic!("/tasks did not print");
         };
@@ -3947,6 +4025,8 @@ mod tests {
             None,
             None,
             Some(&spawner),
+            &mut reasoning_for_tests(),
+            &no_backend,
         ) else {
             panic!("a running task must not be opened");
         };
@@ -3965,6 +4045,8 @@ mod tests {
             None,
             None,
             Some(&spawner),
+            &mut reasoning_for_tests(),
+            &no_backend,
         ) else {
             panic!("a finished task opens");
         };
@@ -3981,6 +4063,8 @@ mod tests {
             None,
             None,
             Some(&spawner),
+            &mut reasoning_for_tests(),
+            &no_backend,
         ) else {
             panic!("nothing matched, nothing opened");
         };
@@ -4000,6 +4084,8 @@ mod tests {
             None,
             None,
             None,
+            &mut reasoning_for_tests(),
+            &no_backend,
         ) else {
             panic!("/id did not print");
         };
@@ -4013,7 +4099,9 @@ mod tests {
                 &yolo::Yolo::new(false),
                 None,
                 None,
-                None
+                None,
+                &mut reasoning_for_tests(),
+                &no_backend
             ),
             Some(ReplStep::Say(_))
         ));

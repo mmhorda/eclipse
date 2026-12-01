@@ -154,6 +154,15 @@ impl Drop for Terminal {
     }
 }
 
+/// `(dial, what the route offers, the config file, the profile)` — one tuple because the four are
+/// always set together by the caller that read the config, and never apart.
+pub type ReasoningSetup = (
+    eclipse_core::reasoning::Shared,
+    Option<eclipse_core::provider::Reasoning>,
+    Option<std::path::PathBuf>,
+    Option<String>,
+);
+
 /// What the interface needs to open, gathered by the caller that read the config.
 pub struct Setup {
     pub status: crate::status::Status,
@@ -194,6 +203,10 @@ pub struct Setup {
     /// `/bg` and `/tasks`: the registry and the flags a background run inherits. `None` when this
     /// session has no state directory, and then both verbs say so instead of guessing.
     pub spawner: Option<crate::bg::Spawner>,
+    /// `/reasoning`: the dial, the control the next request's route resolves to (as data, so this
+    /// interface never has to borrow the agent it does not own), the config file `--global` writes,
+    /// and the profile that file is overlaid on.
+    pub reasoning: Option<ReasoningSetup>,
 }
 
 /// Run the interface until the user quits. Blocking: call it from `block_in_place` (or a
@@ -216,11 +229,20 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
         hook_notes,
         sandbox,
         spawner,
+        reasoning,
     } = setup;
     let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
     spawn_input(tx.clone());
 
     let mut app = App::new(status, &model, &workspace, profile);
+    if let Some((dial, control, config, at)) = &reasoning {
+        app.reasoning_control = control.clone();
+        app.reasoning = Some(crate::reasoning_cli::Live::new(
+            std::sync::Arc::clone(dial),
+            config.clone(),
+            at.clone(),
+        ));
+    }
     match history {
         // Resuming: the transcript is the session, not an empty screen with an old id in the
         // header — which is what the first version of this did.
@@ -1304,7 +1326,17 @@ fn command(app: &mut App, cmd: &str) -> Command {
             app.note(NoteKind::Info, id);
         }
         "/status" => {
-            let detail = app.status.detail(&crate::ui::Style::plain());
+            let mut detail = app.status.detail(&crate::ui::Style::plain());
+            // `#227`: quiet while the effort matches the file; explicit when it does not.
+            if let Some(live) = &app.reasoning {
+                if live.dial.overridden() {
+                    detail.push_str(&format!(
+                        "\neffort: {} (this session; config.toml says {})",
+                        live.dial.effort().as_deref().unwrap_or("(unset)"),
+                        live.dial.configured().unwrap_or("nothing")
+                    ));
+                }
+            }
             app.note(NoteKind::Info, detail.trim_start().to_string());
         }
         "/settings" => app.note(NoteKind::Info, settings_table(app)),
@@ -1339,6 +1371,25 @@ fn command(app: &mut App, cmd: &str) -> Command {
                 crate::gateway_view::text(&snapshot, app.place.as_ref())
             };
             app.note(NoteKind::Info, report.trim_end().to_string());
+        }
+        // `#227`: effort for this session, and how much of it is drawn here. The display flags are
+        // this screen's own — the plain REPL has no block to fold, and the dashboard keeps its
+        // default because it is read on a different screen.
+        "/reasoning" => {
+            let control = app.reasoning_control.clone();
+            let said = match app.reasoning.as_mut() {
+                Some(live) => live.apply(arg, &|level| {
+                    eclipse_core::reasoning::sentence(control.as_ref(), level)
+                }),
+                None => Err(
+                    "this interface was started without a config file: there is no dial to turn"
+                        .to_string(),
+                ),
+            };
+            match said {
+                Ok(said) => app.note(NoteKind::Info, said),
+                Err(why) => app.note(NoteKind::Warn, why),
+            }
         }
         // `#226`: the same switch the plain REPL flips, on the same flag — the readout is where
         // this front says it is on, and it repaints on the next frame.
@@ -1915,6 +1966,7 @@ mod tests {
                 "/id",
                 "/profile",
                 "/gateway",
+                "/reasoning",
                 "/settings",
                 "/set",
                 "/yolo",
@@ -2007,7 +2059,7 @@ mod tests {
         act(&mut a, key(KeyCode::Backspace));
         assert_eq!(menu_names(&a), ["/resume", "/settings", "/set", "/status"]);
         act(&mut a, key(KeyCode::Backspace));
-        assert_eq!(menu_names(&a).len(), 17, "back to the bare slash");
+        assert_eq!(menu_names(&a).len(), 18, "back to the bare slash");
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "an empty line has no menu");
 

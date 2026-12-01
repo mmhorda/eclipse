@@ -24,6 +24,7 @@ pub mod netguard;
 pub mod palette;
 pub mod plugins;
 pub mod provider;
+pub mod reasoning;
 pub mod redact;
 pub mod risk;
 pub mod router;

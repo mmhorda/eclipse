@@ -137,6 +137,22 @@ pub struct ProfileDef {
     /// code change (e.g. `chat_template_kwargs` or `reasoning_effort`).
     #[serde(default)]
     pub body: Option<toml::Value>,
+    /// How this backend takes a reasoning effort — the field, the levels it has, what turns it off
+    /// and any vendor renames. Declared here and not in code: a new backend quirk is a manifest
+    /// edit, and a model that differs is one entry in `models` below.
+    #[serde(default)]
+    pub reasoning: Option<crate::reasoning::Policy>,
+    /// Per-model overrides, keyed by the model id this profile serves.
+    #[serde(default)]
+    pub models: BTreeMap<String, ModelReasoningDef>,
+}
+
+/// A model's own reasoning entry: `reasoning = false` (it does not think), or a policy of its own.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum ModelReasoningDef {
+    Toggle(bool),
+    Policy(crate::reasoning::Policy),
 }
 
 fn yes() -> bool {
@@ -288,7 +304,23 @@ impl Plugins {
                         .body
                         .as_ref()
                         .and_then(|v| serde_json::to_value(v).ok())
-                        .unwrap_or(Value::Null),
+                        .unwrap_or_else(|| serde_json::json!({})),
+                    reasoning: def.reasoning.clone(),
+                    models: def
+                        .models
+                        .iter()
+                        .map(|(id, entry)| {
+                            let mapped = match entry {
+                                ModelReasoningDef::Toggle(on) => {
+                                    crate::provider::ModelReasoning::Toggle(*on)
+                                }
+                                ModelReasoningDef::Policy(policy) => {
+                                    crate::provider::ModelReasoning::Policy(policy.clone())
+                                }
+                            };
+                            (id.clone(), mapped)
+                        })
+                        .collect(),
                 };
                 match out.iter_mut().find(|p| p.name == profile.name) {
                     Some(slot) => *slot = profile,
@@ -522,8 +554,24 @@ impl McpSettings {
     }
 }
 
+/// A manifest that declares provider profiles and nothing that *does* anything.
+///
+/// A profile is configuration — a wire shape and a reasoning vocabulary — and declares no tool,
+/// prompt, hook or server, so it cannot run, read or send anything on its own. The reason it
+/// loads without being listed is that a shipped profile nobody remembered to enable is a profile
+/// that silently does not exist, and the symptom is a `/reasoning` that says "no control on this
+/// backend" about a backend somebody already described.
+fn declares_only_profiles(manifest: &Manifest) -> bool {
+    !manifest.provider_profiles.is_empty()
+        && manifest.tools.is_empty()
+        && manifest.prompts.is_empty()
+        && manifest.hooks.is_empty()
+        && manifest.mcp.is_empty()
+}
+
 /// Discover and load plugins from `dirs`, in order: the first plugin with a given name wins
-/// (so a profile's copy shadows the shared one). Only names in `enabled` are considered.
+/// (so a profile's copy shadows the shared one). Only names in `enabled` are considered, except a
+/// manifest that declares nothing but provider profiles (see [`declares_only_profiles`]).
 /// A missing manifest, a manifest that does not parse, a name that does not match its
 /// directory, or a newer `api` becomes a problem entry, never an error.
 pub fn load(dirs: &[PathBuf], enabled: &[String]) -> Plugins {
@@ -549,7 +597,21 @@ pub fn load(dirs: &[PathBuf], enabled: &[String]) -> Plugins {
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
-            if !enabled.contains(&dir_name) || loaded.contains(&dir_name) {
+            let listed = enabled.contains(&dir_name);
+            if loaded.contains(&dir_name) {
+                continue;
+            }
+            if !listed {
+                // Not enabled: it still loads when it is nothing but a wire profile, and a manifest
+                // that fails to parse here stays quiet — an unenabled plugin is not the user's
+                // problem until they enable it.
+                match read_manifest(&path, &dir_name) {
+                    Ok(plugin) if declares_only_profiles(&plugin.manifest) => {
+                        loaded.push(dir_name);
+                        out.plugins.push(plugin);
+                    }
+                    _ => continue,
+                }
                 continue;
             }
             match read_manifest(&path, &dir_name) {

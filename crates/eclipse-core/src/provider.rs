@@ -70,7 +70,6 @@ pub struct RequestOptions {
     pub top_p: Option<f64>,
     pub seed: Option<i64>,
     pub stop: Option<Vec<String>>,
-    pub reasoning_effort: Option<String>,
     pub parallel_tool_calls: Option<bool>,
     pub tool_choice: Option<ToolChoice>,
     /// Merged into the body after every standing field and before a per-turn patch.
@@ -91,9 +90,6 @@ impl RequestOptions {
         if self.stop.is_some() {
             keys.push("stop");
         }
-        if self.reasoning_effort.is_some() {
-            keys.push("reasoning_effort");
-        }
         if self.parallel_tool_calls.is_some() {
             keys.push("parallel_tool_calls");
         }
@@ -113,6 +109,11 @@ pub struct OpenAiProvider {
     max_tokens: Option<u32>,
     options: RequestOptions,
     profile: ProviderProfile,
+    /// The effort this backend takes, resolved from the profile and its per-model entries.
+    reasoning: Reasoning,
+    /// Where the effort is read from on every request: the session's `/reasoning` override, else
+    /// `[provider] reasoning_effort`. Shared, so setting it does not rebuild the client.
+    dial: crate::reasoning::Shared,
     stream: bool,
     max_retries: u32,
     /// Repeat a request that failed after it went out. See `ProviderConfig::retry_after_send`.
@@ -150,6 +151,24 @@ pub struct ProviderProfile {
     /// Merged into every request body last, so it wins over the fields above. This is the
     /// escape hatch for `chat_template_kwargs`, `reasoning_effort` and friends.
     pub body: serde_json::Value,
+    /// How this backend takes a reasoning effort, when a manifest declares it. Absent = nobody said,
+    /// and then a configured level is sent as `reasoning_effort` verbatim and an unset one is not
+    /// sent at all — the behaviour from before this existed.
+    pub reasoning: Option<crate::reasoning::Policy>,
+    /// Per-model overrides, keyed by the model id this profile serves. A model that reasons on/off
+    /// only, or not at all, is one entry in a manifest — not a code change.
+    pub models: std::collections::BTreeMap<String, ModelReasoning>,
+}
+
+/// What a model says about its own reasoning, in a manifest.
+#[derive(Debug, Clone, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(untagged)]
+pub enum ModelReasoning {
+    /// `reasoning = false`: this model does not reason, so no field is ever sent; `true` inherits the
+    /// profile's policy.
+    Toggle(bool),
+    /// A policy of its own: the shape when the model has an off switch but no graded levels.
+    Policy(crate::reasoning::Policy),
 }
 
 impl Default for ProviderProfile {
@@ -168,6 +187,8 @@ impl ProviderProfile {
             supports_tools: true,
             send_reasoning: false,
             body,
+            reasoning: None,
+            models: std::collections::BTreeMap::new(),
         }
     }
 
@@ -177,11 +198,18 @@ impl ProviderProfile {
             "openai" | "" => {
                 let mut p = Self::make("openai", true, true, json!({}));
                 p.send_reasoning = true;
+                p.reasoning = Some(crate::reasoning::Policy::openai());
                 Some(p)
             }
             // llama.cpp (and most local servers) accept `tools` but choke on
             // `stream_options`; they have no `tool_choice` knob worth sending.
-            "llamacpp" => Some(Self::make("llamacpp", false, false, json!({}))),
+            "llamacpp" => {
+                let mut p = Self::make("llamacpp", false, false, json!({}));
+                // Measured on the local builds (see the shipped manifest): a graded dial on some
+                // models, `none` as the off switch, and `minimal` mapping to nothing at all.
+                p.reasoning = Some(crate::reasoning::Policy::llamacpp());
+                Some(p)
+            }
             _ => None,
         }
     }
@@ -198,6 +226,39 @@ impl ProviderProfile {
                  plugin declares"
             ))
         })
+    }
+}
+
+/// What a model's reasoning control is, once the profile and its per-model entries are consulted.
+///
+/// Three cases, because "nobody declared it" and "it has none" have to behave differently: the
+/// first keeps the old behaviour (a configured level goes out verbatim), the second sends nothing at
+/// all no matter what is asked.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Reasoning {
+    /// A declared policy: the manifest says what this backend takes.
+    Policy(crate::reasoning::Policy),
+    /// The model does not reason: no field, ever.
+    Off,
+    /// Nobody said. A configured or asked-for level is sent as `reasoning_effort` verbatim.
+    Undeclared,
+}
+
+impl ProviderProfile {
+    /// The reasoning control for `model`: its own manifest entry, else the profile's.
+    pub fn reasoning_for(&self, model: &str) -> Reasoning {
+        match self.models.get(model) {
+            Some(ModelReasoning::Toggle(false)) => Reasoning::Off,
+            Some(ModelReasoning::Toggle(true)) => match &self.reasoning {
+                Some(policy) => Reasoning::Policy(policy.clone()),
+                None => Reasoning::Undeclared,
+            },
+            Some(ModelReasoning::Policy(policy)) => Reasoning::Policy(policy.clone()),
+            None => match &self.reasoning {
+                Some(policy) => Reasoning::Policy(policy.clone()),
+                None => Reasoning::Undeclared,
+            },
+        }
     }
 }
 
@@ -321,12 +382,30 @@ impl fmt::Debug for OpenAiProvider {
 
 impl OpenAiProvider {
     pub fn new(cfg: &ProviderConfig) -> Result<Self> {
-        Self::with_profiles(cfg, &[])
+        Self::with_dial(cfg, &[], None)
+    }
+
+    /// The constructor every caller that can be told `/reasoning` uses: the dial is where the
+    /// effort is read from on each request, so it has to outlive the client.
+    pub fn with_dial(
+        cfg: &ProviderConfig,
+        from_plugins: &[ProviderProfile],
+        dial: Option<crate::reasoning::Shared>,
+    ) -> Result<Self> {
+        Self::build(cfg, from_plugins, dial)
     }
 
     /// Build the provider, resolving `provider.profile` against the built-in profiles and
     /// the ones plugins declared.
     pub fn with_profiles(cfg: &ProviderConfig, from_plugins: &[ProviderProfile]) -> Result<Self> {
+        Self::build(cfg, from_plugins, None)
+    }
+
+    fn build(
+        cfg: &ProviderConfig,
+        from_plugins: &[ProviderProfile],
+        dial: Option<crate::reasoning::Shared>,
+    ) -> Result<Self> {
         let base = cfg.base_url.trim().trim_end_matches('/');
         if base.is_empty() {
             return Err(Error::Config("provider.base_url is not set".into()));
@@ -354,11 +433,6 @@ impl OpenAiProvider {
                         .collect::<Vec<_>>()
                 })
                 .filter(|s: &Vec<String>| !s.is_empty()),
-            reasoning_effort: cfg
-                .reasoning_effort
-                .clone()
-                .map(|r| r.trim().to_string())
-                .filter(|r| !r.is_empty()),
             parallel_tool_calls: cfg.parallel_tool_calls,
             tool_choice: cfg.tool_choice.clone(),
             extra_body: cfg.extra_body.clone().unwrap_or(serde_json::Value::Null),
@@ -380,6 +454,10 @@ impl OpenAiProvider {
             temperature: cfg.temperature,
             max_tokens: cfg.max_tokens,
             options,
+            reasoning: profile.reasoning_for(&cfg.model),
+            dial: dial.unwrap_or_else(|| {
+                std::sync::Arc::new(crate::reasoning::Dial::new(cfg.reasoning_effort.clone()))
+            }),
             profile,
             stream: cfg.stream,
             max_retries: cfg.max_retries,
@@ -393,6 +471,17 @@ impl OpenAiProvider {
     /// The profile in force, for diagnostics.
     pub fn profile_name(&self) -> &str {
         &self.profile.name
+    }
+
+    /// What this request will ask for: the session's override, else `[provider] reasoning_effort`.
+    pub fn reasoning_effort(&self) -> Option<String> {
+        self.dial.effort()
+    }
+
+    /// The control this backend offers, for a report that has to say whether the level will do
+    /// anything.
+    pub fn reasoning(&self) -> &Reasoning {
+        &self.reasoning
     }
 
     pub fn request_body(&self, messages: &[Message], tools: &[ToolSpec]) -> Value {
@@ -461,8 +550,24 @@ impl OpenAiProvider {
         if let Some(stop) = &self.options.stop {
             body["stop"] = json!(stop);
         }
-        if let Some(effort) = &self.options.reasoning_effort {
-            body["reasoning_effort"] = json!(effort);
+        // Reasoning is read **here**, per request, not out of the options the client was built
+        // with: `/reasoning high` in a running session has to change the next body. The policy
+        // (from a manifest) decides the field and the value; a backend nobody described gets the
+        // level verbatim, which is what the config did before any of this existed.
+        let asked = self.reasoning_effort();
+        match &self.reasoning {
+            Reasoning::Off => {}
+            Reasoning::Policy(policy) => {
+                let wire = policy.resolve(asked.as_deref());
+                if let crate::reasoning::Wire::Set(_) = wire {
+                    merge_json(&mut body, wire.body(policy));
+                }
+            }
+            Reasoning::Undeclared => {
+                if let Some(level) = &asked {
+                    body["reasoning_effort"] = json!(level);
+                }
+            }
         }
         if let Some(parallel) = self.options.parallel_tool_calls {
             body["parallel_tool_calls"] = json!(parallel);
@@ -500,6 +605,12 @@ impl OpenAiProvider {
 /// Merge `over` into `base`: objects merge key by key, anything else replaces.
 fn merge_json(base: &mut Value, over: Value) {
     match (base, over) {
+        // Nothing to merge is nothing to do: a profile or a patch that says `null` (a manifest with
+        // no `[provider_profile.body]` table is exactly that) must not be able to replace the
+        // request with it. This is how a profile with no body produced a fifteen-byte request
+        // containing only `{"stream":true}` — the body had been nulled and the index-then-assign
+        // rebuilt an object with that one key in it.
+        (_, Value::Null) => {}
         (Value::Object(base), Value::Object(over)) => {
             for (key, value) in over {
                 match base.get_mut(&key) {
@@ -2038,6 +2149,156 @@ mod tests {
         assert!(body.get("tool_choice").is_none());
     }
 
+    /// A profile that declares no `body` table must not replace the request with `null`. It did:
+    /// `merge_json(body, Null)` assigned the null, and the next index-then-assign (`stream: true`)
+    /// rebuilt an object containing only that key — a fifteen-byte request the endpoint could only
+    /// answer with "no model id could be identified". Every example manifest had a `body` table, so
+    /// nothing caught it until a shipped profile without one ran against a real server.
+    #[test]
+    fn a_profile_with_no_body_does_not_replace_the_request_with_null() {
+        let mut plugin = ProviderProfile::builtin("llamacpp").unwrap();
+        plugin.name = "no-body".into();
+        plugin.body = serde_json::Value::Null;
+        let mut c = cfg("http://h/v1");
+        c.profile = Some("no-body".into());
+        let p = OpenAiProvider::with_profiles(&c, &[plugin]).unwrap();
+        let body = p.request_body(&[Message::user("hi")], &[]);
+        assert_eq!(body["model"], json!("m"), "the model survives the merge");
+        assert!(body["messages"].is_array(), "{body}");
+    }
+
+    /// #227's headline: `/reasoning high` changes the next request's body in the *same* provider,
+    /// because the effort is read per request instead of being frozen into the client's options.
+    #[test]
+    fn the_effort_is_read_per_request_so_a_session_override_reaches_the_next_body() {
+        use crate::reasoning::Dial;
+        let mut c = cfg("http://h/v1");
+        c.reasoning_effort = Some("low".into());
+        let dial = std::sync::Arc::new(Dial::new(c.reasoning_effort.clone()));
+        let p = OpenAiProvider::with_dial(&c, &[], Some(dial.clone())).unwrap();
+
+        let body = p.request_body(&[Message::user("hi")], &[]);
+        assert_eq!(
+            body["reasoning_effort"],
+            json!("low"),
+            "the configured level"
+        );
+
+        dial.set_session(Some("high".into()));
+        let body = p.request_body(&[Message::user("hi")], &[]);
+        assert_eq!(
+            body["reasoning_effort"],
+            json!("high"),
+            "the same provider, the next request: no restart"
+        );
+
+        // The built-in OpenAI profile declares no off switch — that endpoint rejects `none` — so
+        // the field is omitted rather than sent to be refused, which is the difference between a
+        // 400 and a quiet no-op.
+        dial.set_session(Some("none".into()));
+        assert!(p
+            .request_body(&[Message::user("hi")], &[])
+            .get("reasoning_effort")
+            .is_none());
+    }
+
+    /// A level the wire does not have is never sent as itself, and a model with no graded dial gets
+    /// no field at all — the two ways "it did nothing" used to look like "it worked".
+    #[test]
+    fn a_level_the_backend_lacks_is_clamped_or_omitted_never_sent_as_itself() {
+        use crate::reasoning::{Dial, Policy};
+        use std::collections::BTreeMap;
+        let mut c = cfg("http://h/v1");
+        c.profile = Some("llamacpp".into());
+        c.reasoning_effort = Some("xhigh".into());
+        let dial = std::sync::Arc::new(Dial::new(c.reasoning_effort.clone()));
+
+        // The built-in llama.cpp policy: three rungs, and a declared map for `xhigh`.
+        let p = OpenAiProvider::with_dial(&c, &[], Some(dial.clone())).unwrap();
+        assert_eq!(
+            p.request_body(&[Message::user("hi")], &[])["reasoning_effort"],
+            json!("high"),
+            "xhigh is not a rung llama.cpp has; the nearest weaker one is"
+        );
+
+        // A model that only switches on or off: no graded level goes out at all.
+        let mut models = BTreeMap::new();
+        models.insert(
+            "gemma-4-12b".to_string(),
+            ModelReasoning::Policy(Policy {
+                field: "reasoning_effort".into(),
+                kind: crate::reasoning::Kind::Level,
+                off: Some("none".into()),
+                levels: Vec::new(),
+                map: BTreeMap::new(),
+                default: None,
+            }),
+        );
+        let mut plugin = ProviderProfile::builtin("llamacpp").unwrap();
+        plugin.models = models;
+        let mut c2 = c.clone();
+        c2.model = "gemma-4-12b".into();
+        let p = OpenAiProvider::with_dial(&c2, &[plugin], Some(dial.clone())).unwrap();
+        assert!(
+            p.request_body(&[Message::user("hi")], &[])
+                .get("reasoning_effort")
+                .is_none(),
+            "a level this model has nowhere to put is omitted, not sent and ignored"
+        );
+        // ...and its off switch still works.
+        dial.set_session(Some("none".into()));
+        assert_eq!(
+            p.request_body(&[Message::user("hi")], &[])["reasoning_effort"],
+            json!("none")
+        );
+    }
+
+    /// Ollama Cloud's declared mapping, as a manifest writes it: `xhigh` is `max`, `minimal` is
+    /// `low` (it 400s), and `none` is the only off switch.
+    #[test]
+    fn a_declared_vendor_mapping_is_what_reaches_an_ollama_cloud_body() {
+        use crate::reasoning::{Dial, Policy};
+        use std::collections::BTreeMap;
+        let mut map = BTreeMap::new();
+        map.insert("minimal".to_string(), "low".to_string());
+        map.insert("xhigh".to_string(), "max".to_string());
+        let policy = Policy {
+            field: "reasoning_effort".into(),
+            kind: crate::reasoning::Kind::Level,
+            off: Some("none".into()),
+            levels: vec!["low".into(), "medium".into(), "high".into(), "max".into()],
+            map,
+            default: None,
+        };
+        let mut plugin = ProviderProfile::builtin("openai").unwrap();
+        plugin.name = "ollama-cloud".into();
+        plugin.reasoning = Some(policy);
+        let mut c = cfg("https://ollama.com/v1");
+        c.profile = Some("ollama-cloud".into());
+        let dial = std::sync::Arc::new(Dial::new(None));
+        let p = OpenAiProvider::with_dial(&c, &[plugin], Some(dial.clone())).unwrap();
+
+        for (asked, sent) in [("xhigh", "max"), ("minimal", "low"), ("high", "high")] {
+            dial.set_session(Some(asked.into()));
+            assert_eq!(
+                p.request_body(&[Message::user("hi")], &[])["reasoning_effort"],
+                json!(sent),
+                "{asked} on ollama-cloud"
+            );
+        }
+        dial.set_session(Some("none".into()));
+        assert_eq!(
+            p.request_body(&[Message::user("hi")], &[])["reasoning_effort"],
+            json!("none")
+        );
+        // Never `think`: that is Ollama's native flag, and this wire ignores it.
+        dial.set_session(Some("none".into()));
+        assert!(p
+            .request_body(&[Message::user("hi")], &[])
+            .get("think")
+            .is_none());
+    }
+
     #[test]
     fn a_plugin_profile_can_replace_a_builtin_and_add_body_fields() {
         let mut c = cfg("http://h/v1");
@@ -2050,6 +2311,8 @@ mod tests {
             supports_tools: true,
             send_reasoning: false,
             body: json!({"chat_template_kwargs": {"enable_thinking": false}}),
+            reasoning: None,
+            models: std::collections::BTreeMap::new(),
         };
         let p = OpenAiProvider::with_profiles(&c, &[plugin]).unwrap();
         let tools = vec![ToolSpec {
@@ -2081,6 +2344,8 @@ mod tests {
             supports_tools: false,
             send_reasoning: false,
             body: json!({}),
+            reasoning: None,
+            models: std::collections::BTreeMap::new(),
         };
         let p = OpenAiProvider::with_profiles(&c, &[plugin]).unwrap();
         let tools = vec![ToolSpec {
