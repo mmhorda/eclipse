@@ -3581,9 +3581,17 @@ the top of this file).
   (`agent`, `cli`, `tools`, `provider`, `web`, …), one row per key on the right, and a filter that
   matches the key *and* what it does — you usually remember the sentence, not the name. Each row
   shows what the key is set to, what this build defaults to, and whether it is already at that
-  default, and each is editable in the shape it takes: a boolean is a toggle, a number is a number
-  field, `cli.approval` and every tool's policy are a select over the values the config actually
-  accepts, a list is one item per line. A key that is a secret is never shown — the box is empty and
+  default, and each is editable in the shape it takes: a boolean is a **switch** with the state
+  written beside it, a number is a number field, `cli.approval` and every tool's policy are a select
+  over the values the config actually accepts, a list is one item per line. Three shapes, three
+  silhouettes — you can tell a switch from a knob from an enumeration without reading the key.
+- **The window is one size, and it stays that size.** It opens at `min(1040px, 94vw)` by
+  `min(760px, 84vh)` and only the rows pane scrolls inside it, with the scrollbar's width reserved.
+  That is deliberate: a dialog that grew for `all` and shrank for a section with six rows read as a
+  page reload every time a section was picked, and a window that moves cannot be said to have a
+  shape. Each section's heading carries one line saying what the section is *for* — the page's own
+  words about its own layout, not about a key, which is why it is the one sentence in there the
+  server does not send. Everything else in a row comes from the catalogue. A key that is a secret is never shown — the box is empty and
   leaving it alone keeps what is set. **reset** puts a key back to its default by commenting the
   line out (the same thing `eclipse config unset` does), and every write is read back from the file
   before the row redraws, so a value the parser took differently than you meant shows that way. A
