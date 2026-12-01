@@ -781,7 +781,9 @@ impl RecallSessions {
         if terms.is_empty() {
             return None;
         }
-        let listed = self.store.list().ok()?;
+        // Archived rows included: a match in one is still a match, and the line below names the
+        // session it was found in — an id with no title beside it reads as a deleted session.
+        let listed = self.store.list_with_archived().ok()?;
         let by_id: std::collections::HashMap<&str, &crate::session::SessionInfo> =
             listed.iter().map(|s| (s.id.as_str(), s)).collect();
 

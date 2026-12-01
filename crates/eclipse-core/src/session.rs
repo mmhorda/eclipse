@@ -43,6 +43,9 @@ pub struct SessionInfo {
     /// Set with `pin`: the session sorts first in every listing and no retention policy
     /// deletes it.
     pub pinned: bool,
+    /// Set with `archive`: out of every listing, still in the search, and out of a prune's
+    /// reach unless the prune asks for it (`#240`).
+    pub archived: bool,
 }
 
 /// What a subagent session says about itself: the session whose run started it and the route
@@ -145,6 +148,10 @@ pub struct PrunePlan {
     pub candidates: Vec<String>,
     /// How many sessions matched the policy and were kept anyway because they are pinned.
     pub pinned_kept: usize,
+    /// How many matched and were kept because they are archived, and this prune did not ask for
+    /// them (`--archived`). Counted apart from `pinned_kept` so the sentence that says why each
+    /// one survived can name the flag that would have changed the answer.
+    pub archived_kept: usize,
 }
 
 /// Title sidecar of a legacy `<id>.jsonl` session: read once, at import.
@@ -1091,6 +1098,27 @@ impl SessionStore {
         })
     }
 
+    /// Archive or unarchive a session: an archived one is out of [`list`](Self::list) and out
+    /// of every retention policy, and keeps its messages, its title and its place in
+    /// [`search`](Self::search).
+    ///
+    /// The same shape as [`set_pinned`](Self::set_pinned) on purpose — one column, one
+    /// `UPDATE`, and one function both surfaces call — so `archived` cannot be a thing the CLI
+    /// knows and the dashboard guesses at.
+    pub fn set_archived(&self, id: &str, archived: bool) -> Result<()> {
+        validate_id(id)?;
+        self.with_db(|db| {
+            let n = db.conn.execute(
+                "UPDATE sessions SET archived = ?2 WHERE id = ?1",
+                params![id, i64::from(archived)],
+            )?;
+            if n == 0 {
+                return Err(Error::Session(format!("no such session {id:?}")));
+            }
+            Ok(())
+        })
+    }
+
     /// The session's stored memory. `Ok(None)` if there is none; an error if the row is
     /// unreadable, too large or not valid JSON of the expected shape. The content is not
     /// validated here: see [`Memory::validate`] and [`usable_memory`](Self::usable_memory).
@@ -1262,11 +1290,18 @@ impl SessionStore {
     /// its place in the ranking: the policy keeps N sessions, and a pinned one among them is
     /// still one of the N — the same accounting [`auto_prune`](Self::auto_prune)'s `protect` has
     /// always used.
+    ///
+    /// **An archived session is not a candidate either**, unless `include_archived` says so
+    /// (`#240`): archiving is how a finished conversation stops taking a row, and a prune that
+    /// quietly deleted the thing a person filed away would be a worse version of the delete it
+    /// was chosen over. It keeps its place in the ranking too, like a pin, and is counted in
+    /// [`PrunePlan::archived_kept`] so the caller can name the flag that would have taken it.
     pub fn prune_candidates(
         &self,
         keep_days: u64,
         keep_count: usize,
         now_ms: u64,
+        include_archived: bool,
     ) -> Result<PrunePlan> {
         if keep_days == 0 && keep_count == 0 {
             return Ok(PrunePlan::default());
@@ -1275,13 +1310,15 @@ impl SessionStore {
         sessions.sort_by(|a, b| b.cmp(a));
         let cutoff = now_ms.saturating_sub(keep_days.saturating_mul(86_400_000));
         let mut plan = PrunePlan::default();
-        for (i, (last, id, pinned)) in sessions.into_iter().enumerate() {
+        for (i, (last, id, pinned, archived)) in sessions.into_iter().enumerate() {
             let over = (keep_count > 0 && i >= keep_count) || (keep_days > 0 && last < cutoff);
             if !over {
                 continue;
             }
             if pinned {
                 plan.pinned_kept += 1;
+            } else if archived && !include_archived {
+                plan.archived_kept += 1;
             } else {
                 plan.candidates.push(id);
             }
@@ -1289,17 +1326,18 @@ impl SessionStore {
         Ok(plan)
     }
 
-    /// `(updated_ms, id, pinned)` for every session, oldest first.
-    fn session_ages(&self) -> Result<Vec<(u64, String, bool)>> {
+    /// `(updated_ms, id, pinned, archived)` for every session, oldest first.
+    fn session_ages(&self) -> Result<Vec<(u64, String, bool, bool)>> {
         self.with_db(|db| {
-            let mut stmt = db
-                .conn
-                .prepare("SELECT updated_ms, id, pinned FROM sessions ORDER BY updated_ms")?;
+            let mut stmt = db.conn.prepare(
+                "SELECT updated_ms, id, pinned, archived FROM sessions ORDER BY updated_ms",
+            )?;
             let rows = stmt.query_map([], |r| {
                 let ms: i64 = r.get(0)?;
                 let id: String = r.get(1)?;
                 let pinned: i64 = r.get(2)?;
-                Ok((ms.max(0) as u64, id, pinned != 0))
+                let archived: i64 = r.get(3)?;
+                Ok((ms.max(0) as u64, id, pinned != 0, archived != 0))
             })?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
         })
@@ -1310,6 +1348,10 @@ impl SessionStore {
     /// most [`PRUNE_CONFIRM_ABOVE`] sessions, otherwise it deletes nothing and reports
     /// how many it would have removed. With both limits 0 it never deletes. `protect`
     /// (the session about to be resumed) is never deleted, even if it is old.
+    ///
+    /// An archived session is never deleted here: a policy that runs with nobody watching has
+    /// no way to be given `--archived`, so the flag that would allow it is not one this path
+    /// can take.
     pub fn auto_prune(
         &self,
         keep_days: u64,
@@ -1320,7 +1362,7 @@ impl SessionStore {
         if keep_days == 0 && keep_count == 0 {
             return Ok(AutoPrune::NoLimits);
         }
-        let plan = self.prune_candidates(keep_days, keep_count, now_ms)?;
+        let plan = self.prune_candidates(keep_days, keep_count, now_ms, false)?;
         let doomed: Vec<String> = plan
             .candidates
             .into_iter()
@@ -1360,20 +1402,43 @@ impl SessionStore {
         }
     }
 
-    /// Sessions sorted newest first, pinned ones first of all.
+    /// Sessions sorted newest first, pinned ones first of all — the list a person reads.
     ///
     /// Every surface lists through this method — `sessions list`, the `/resume` picker and the
     /// dashboard — so pinning is one ordering rule in one place rather than three.
+    ///
+    /// An **archived** session is not here, and that is the whole of what archiving means
+    /// (`#240`): it keeps its messages, [`search`](Self::search) still finds it and
+    /// [`list_with_archived`](Self::list_with_archived) still names it, so the one query that
+    /// has to know about the flag is this one.
     pub fn list(&self) -> Result<Vec<SessionInfo>> {
+        self.list_rows(false)
+    }
+
+    /// Every session, archived ones included and marked, in the same order.
+    ///
+    /// For the places that have to *show* an archived row: `sessions list --archived`, the
+    /// dashboard's filter, and the name lookups behind `search` and the recall block — a hit in
+    /// an archived session is still a hit, and a session named by an id with no title beside it
+    /// reads as a session that was deleted.
+    pub fn list_with_archived(&self) -> Result<Vec<SessionInfo>> {
+        self.list_rows(true)
+    }
+
+    /// One query, one `WHERE`, so the two listings cannot disagree about ordering.
+    fn list_rows(&self, include_archived: bool) -> Result<Vec<SessionInfo>> {
         self.with_db(|db| {
             let mut stmt = db.conn.prepare(
-                "SELECT id, title, preview, messages, updated_ms, origin, pinned FROM sessions
-                 ORDER BY pinned DESC, updated_ms DESC, id DESC",
+                "SELECT id, title, preview, messages, updated_ms, origin, pinned, archived
+                   FROM sessions
+                  WHERE archived = 0 OR ?1
+                  ORDER BY pinned DESC, updated_ms DESC, id DESC",
             )?;
-            let rows = stmt.query_map([], |r| {
+            let rows = stmt.query_map(params![i64::from(include_archived)], |r| {
                 let updated: i64 = r.get(4)?;
                 let messages: i64 = r.get(3)?;
                 let pinned: i64 = r.get(6)?;
+                let archived: i64 = r.get(7)?;
                 Ok(SessionInfo {
                     id: r.get(0)?,
                     title: r.get(1)?,
@@ -1382,6 +1447,7 @@ impl SessionStore {
                     updated_ms: updated.max(0) as u64,
                     origin: r.get(5)?,
                     pinned: pinned != 0,
+                    archived: archived != 0,
                 })
             })?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -1421,7 +1487,7 @@ impl SessionStore {
         let mut named = db.conn.prepare(
             "SELECT id, title, updated_ms FROM sessions
               WHERE title LIKE '%' || ?1 || '%' ESCAPE '\\'
-              ORDER BY pinned DESC, updated_ms DESC LIMIT ?2",
+              ORDER BY pinned DESC, archived ASC, updated_ms DESC LIMIT ?2",
         )?;
         let rows = named.query_map(params![like_literal(q), limit], |r| {
             Ok((
@@ -1660,6 +1726,14 @@ impl Db {
             conn.execute_batch("ALTER TABLE sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
                 .map_err(db_err(&path))?;
         }
+        // `#240`: an archive flag. The `DEFAULT 0` is the whole migration — every session that
+        // existed before this column was in the list, and stays there.
+        if !has_column(&conn, "sessions", "archived").map_err(db_err(&path))? {
+            conn.execute_batch(
+                "ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
+            )
+            .map_err(db_err(&path))?;
+        }
         // `title_source` says who wrote a title and `title_note` says what happened to the naming
         // attempt, which is also what stops a second one. Added as a pair: a database with one and
         // not the other would open and then fail on the first `NULL` it read.
@@ -1835,6 +1909,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   messages    INTEGER NOT NULL DEFAULT 0,
   origin      TEXT NOT NULL DEFAULT 'native',
   pinned      INTEGER NOT NULL DEFAULT 0,
+  archived    INTEGER NOT NULL DEFAULT 0,
   title_source TEXT,
   title_note  TEXT
 );
@@ -2263,23 +2338,23 @@ mod tests {
         seed(&store, "new", now - day / 24);
 
         assert_eq!(
-            store.prune_candidates(3, 0, now).unwrap().candidates,
+            store.prune_candidates(3, 0, now, false).unwrap().candidates,
             ["old"],
             "older than three days"
         );
         assert_eq!(
-            store.prune_candidates(0, 2, now).unwrap().candidates,
+            store.prune_candidates(0, 2, now, false).unwrap().candidates,
             ["old"],
             "all but the newest two"
         );
-        let both = store.prune_candidates(3, 10, now).unwrap();
+        let both = store.prune_candidates(3, 10, now, false).unwrap();
         assert_eq!(
             both.candidates,
             ["old"],
             "a session selected by either rule is pruned once"
         );
         assert!(store
-            .prune_candidates(0, 0, now)
+            .prune_candidates(0, 0, now, false)
             .unwrap()
             .candidates
             .is_empty());
@@ -2300,7 +2375,7 @@ mod tests {
         assert!(!list[1].pinned);
 
         // The age rule would take it; the pin keeps it and says so.
-        let plan = store.prune_candidates(7, 0, now).unwrap();
+        let plan = store.prune_candidates(7, 0, now, false).unwrap();
         assert!(plan.candidates.is_empty(), "{:?}", plan.candidates);
         assert_eq!(plan.pinned_kept, 1);
 
@@ -2311,10 +2386,130 @@ mod tests {
 
         store.set_pinned("oldest", false).unwrap();
         assert_eq!(
-            store.prune_candidates(7, 0, now).unwrap().candidates,
+            store.prune_candidates(7, 0, now, false).unwrap().candidates,
             ["oldest"]
         );
         assert!(!store.list().unwrap()[0].pinned, "unpinning is not sticky");
+    }
+
+    /// `#240`: archiving is not a soft delete. The session leaves the list and stays everywhere
+    /// else — the search, the detail, the transcript — and a prune leaves it alone until it is
+    /// told to take it.
+    #[test]
+    fn an_archived_session_leaves_the_list_and_stays_in_the_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let now = 1_700_000_000_000u64;
+        seed(&store, "kept", now - 86_400_000);
+        seed(&store, "filed", now - 10 * 86_400_000);
+        store.rename("filed", "the nginx migration").unwrap();
+        store
+            .append("filed", &Message::user("the zfs pool was rebuilt"))
+            .unwrap();
+        // Writing a message makes a row the newest one; put it back where the policy will find
+        // it, so this test is about the flag and not about the clock.
+        store
+            .with_db(|db| {
+                db.conn.execute(
+                    "UPDATE sessions SET updated_ms = ?2 WHERE id = ?1",
+                    params!["filed", (now - 10 * 86_400_000) as i64],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+
+        store.set_archived("filed", true).unwrap();
+
+        // Out of the list a person reads, in the one that says what happened to every row.
+        let listed = store.list().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, "kept");
+        let all = store.list_with_archived().unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all.iter().find(|s| s.id == "filed").unwrap().archived);
+        assert!(!all.iter().find(|s| s.id == "kept").unwrap().archived);
+
+        // Still found, by its name and by what was said in it — that is the difference between
+        // an archive and a delete.
+        assert!(
+            store
+                .search("nginx", 20)
+                .unwrap()
+                .iter()
+                .any(|h| h.session_id == "filed"),
+            "a name hit survives archiving"
+        );
+        assert!(
+            store
+                .search("zfs", 20)
+                .unwrap()
+                .iter()
+                .any(|h| h.session_id == "filed"),
+            "a message hit survives archiving"
+        );
+        assert_eq!(
+            store.load("filed").unwrap().len(),
+            1,
+            "the transcript is there"
+        );
+
+        // A prune leaves it alone and counts it, and the flag is what changes the answer.
+        let plan = store.prune_candidates(7, 0, now, false).unwrap();
+        assert!(plan.candidates.is_empty(), "{:?}", plan.candidates);
+        assert_eq!(plan.archived_kept, 1);
+        assert_eq!(
+            plan.pinned_kept, 0,
+            "counted apart, so the sentence can differ"
+        );
+        assert_eq!(
+            store.prune_candidates(7, 0, now, true).unwrap().candidates,
+            ["filed"]
+        );
+        // The unattended path has no way to be given the flag, so it never takes one.
+        assert_eq!(
+            store.auto_prune(7, 0, now, None).unwrap(),
+            AutoPrune::Nothing
+        );
+
+        // And unarchiving is the same write in the other direction.
+        store.set_archived("filed", false).unwrap();
+        assert_eq!(store.list().unwrap().len(), 2);
+        assert!(matches!(
+            store.set_archived("nope", true),
+            Err(Error::Session(_))
+        ));
+    }
+
+    /// The archive flag on a row that was written before it existed: the column arrives with a
+    /// default, so an old row is in the list and nothing has to be backfilled.
+    #[test]
+    fn a_database_from_before_archiving_gains_the_column_in_place() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let dir = dir.path().join("sessions");
+            std::fs::create_dir_all(&dir).unwrap();
+            let conn = Connection::open(dir.join(DB_FILE)).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sessions (
+                   id TEXT PRIMARY KEY, created_ms INTEGER NOT NULL, updated_ms INTEGER NOT NULL,
+                   title TEXT, preview TEXT, messages INTEGER NOT NULL DEFAULT 0,
+                   origin TEXT NOT NULL DEFAULT 'native');
+                 INSERT INTO sessions (id, created_ms, updated_ms, preview, messages, origin)
+                   VALUES ('s1', 1, 2, 'an old session', 1, 'native');",
+            )
+            .unwrap();
+        }
+        let store = store(dir.path());
+        let list = store.list().unwrap();
+        assert_eq!(
+            list.len(),
+            1,
+            "the old row is in the list, not archived by omission"
+        );
+        assert!(!list[0].archived);
+        store.set_archived("s1", true).unwrap();
+        assert!(store.list().unwrap().is_empty());
+        assert!(store.list_with_archived().unwrap()[0].archived);
     }
 
     #[test]
@@ -2346,7 +2541,9 @@ mod tests {
         store.set_pinned(&id, true).unwrap();
         assert!(store.list().unwrap()[0].pinned);
         assert_eq!(
-            store.prune_candidates(0, 1, 1_700_000_000_000).unwrap(),
+            store
+                .prune_candidates(0, 1, 1_700_000_000_000, false)
+                .unwrap(),
             PrunePlan::default(),
             "one session, newest one kept"
         );

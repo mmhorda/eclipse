@@ -2434,10 +2434,14 @@ terminal calls.
   `a_session_write_names_an_unknown_session_rather_than_creating_one`).
 
 **Deliberately not done.** No export from the web (a binary download is a different job), no
-multi-select or bulk delete, no tags or folders, no "archived" flag — pin is the whole ordering
-story. `rename` and `delete` are not keyboard shortcuts; they are buttons on a row that already
-does one thing on click. There is no undo: delete is the whole session, because a soft delete is a
-query every later reader has to remember to exclude. A web title is not marked as web-written, and
+multi-select or bulk delete, no tags or folders. `rename` and `delete` are not keyboard shortcuts;
+they are buttons on a row that already does one thing on click. There is no undo: delete is the
+whole session, because a soft delete is a query every later reader has to remember to exclude.
+**The "archived" flag that used to be ruled out here on that principle exists now (`#240`), and the
+reason it is not the same thing is the reason the objection was worth answering**: an archived
+session keeps every message and stays in `sessions search` — the only query that has to know is the
+list, and the one filter that asks for it — where a soft delete would have made `search`, the
+recall block, `show`, `export` and every future reader remember a flag. A web title is not marked as web-written, and
 nothing records which surface last touched a session.
 
 ## M24 — Settings in both surfaces, and `eclipse doctor`

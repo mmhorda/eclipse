@@ -1463,6 +1463,58 @@ fn command(app: &mut App, cmd: &str) -> Command {
         }
         "/tasks" => return Command::Tasks,
         "/compress" => return Command::Compress,
+        // `#240`: the same three words the REPL answers, from the same renderer for `list`. The
+        // store is opened for the one `UPDATE`; the interface holds no handle to it.
+        "/archive" => match app.place.as_ref().and_then(|p| p.sessions.clone()) {
+            None => app.note(
+                NoteKind::Warn,
+                "this session has no state directory, so there is nothing to file".to_string(),
+            ),
+            Some(dir) => match arg.trim() {
+                "list" => match crate::archived_list(&dir, &crate::ui::Style::plain()) {
+                    Ok(said) => app.note(NoteKind::Info, said),
+                    Err(why) => app.note(NoteKind::Warn, why.to_string()),
+                },
+                "off" => match app.session.clone() {
+                    None => app.note(
+                        NoteKind::Warn,
+                        "no session is open yet: there is nothing to put back".to_string(),
+                    ),
+                    Some(id) => {
+                        match eclipse_core::session::SessionStore::new(dir).set_archived(&id, false) {
+                            Ok(()) => app.note(
+                                NoteKind::Info,
+                                format!("unarchived {id} — back in the list, and a prune may take it again"),
+                            ),
+                            Err(why) => app.note(NoteKind::Warn, why.to_string()),
+                        }
+                    }
+                },
+                "" => match app.session.clone() {
+                    None => app.note(
+                        NoteKind::Warn,
+                        "no session is open yet: the next message opens one".to_string(),
+                    ),
+                    Some(id) => {
+                        match eclipse_core::session::SessionStore::new(dir).set_archived(&id, true)
+                        {
+                            Ok(()) => app.note(
+                                NoteKind::Info,
+                                format!(
+                                    "archived {id} — out of `sessions list`, still in `sessions \
+                                     search`; `/archive off` puts it back"
+                                ),
+                            ),
+                            Err(why) => app.note(NoteKind::Warn, why.to_string()),
+                        }
+                    }
+                },
+                other => app.note(
+                    NoteKind::Warn,
+                    format!("/archive takes `list` or `off`, not {other:?}"),
+                ),
+            },
+        },
         "/resume" => return Command::Sessions,
         "/model" => return Command::Ask(arg.to_string()),
         other => {
@@ -2009,6 +2061,7 @@ mod tests {
                 "/yolo",
                 "/status",
                 "/compress",
+                "/archive",
                 "/clear",
                 "/help",
                 "/exit"
@@ -2096,7 +2149,7 @@ mod tests {
         act(&mut a, key(KeyCode::Backspace));
         assert_eq!(menu_names(&a), ["/resume", "/settings", "/set", "/status"]);
         act(&mut a, key(KeyCode::Backspace));
-        assert_eq!(menu_names(&a).len(), 19, "back to the bare slash");
+        assert_eq!(menu_names(&a).len(), 20, "back to the bare slash");
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "an empty line has no menu");
     }
@@ -2120,7 +2173,7 @@ mod tests {
         assert_eq!(a.input, "/");
         assert_eq!(
             menu_names(&a).len(),
-            19,
+            20,
             "and all the way back to everything"
         );
 
@@ -2136,7 +2189,7 @@ mod tests {
             act(&mut a, key(KeyCode::Backspace));
         }
         assert_eq!(a.input, "/");
-        assert_eq!(menu_names(&a).len(), 19);
+        assert_eq!(menu_names(&a).len(), 20);
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "deleting the `/` closes it");
     }

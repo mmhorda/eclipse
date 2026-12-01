@@ -523,7 +523,11 @@ enum ConfigCmd {
 #[derive(Subcommand)]
 enum SessionsCmd {
     /// List sessions, newest first
-    List,
+    List {
+        /// Include the archived ones, marked; out of the list otherwise
+        #[arg(long)]
+        archived: bool,
+    },
     /// Print a session transcript
     Show {
         id: String,
@@ -547,6 +551,11 @@ enum SessionsCmd {
     Pin { id: String },
     /// Undo `pin`
     Unpin { id: String },
+    /// File a session away: out of `sessions list`, still in `sessions search`, and out of a
+    /// prune's reach until `--archived` says otherwise
+    Archive { id: String },
+    /// Undo `archive`: back in the list, and a prune may take it again
+    Unarchive { id: String },
     /// Delete old sessions (and their titles and memory) by age and/or count. Limits default to
     /// `sessions.retention_keep_days` / `retention_keep_count`; 0 disables a limit.
     Prune {
@@ -556,6 +565,9 @@ enum SessionsCmd {
         /// Keep only the newest N sessions
         #[arg(long)]
         keep_count: Option<usize>,
+        /// Let the policy take archived sessions too; without it they are counted and kept
+        #[arg(long)]
+        archived: bool,
         /// Required when more than 10 sessions would be deleted
         #[arg(long)]
         force: bool,
@@ -934,6 +946,38 @@ enum ReplStep {
     Refused(String),
 }
 
+/// `/archive list` — the sessions that are out of every listing, and where they went.
+///
+/// One renderer for both terminal fronts, because the sentence that says "still in `sessions
+/// search`" is the whole of what archiving promises, and two copies of it would drift (`#240`).
+fn archived_list(dir: &std::path::Path, style: &Style) -> Result<String, eclipse_core::Error> {
+    let rows: Vec<_> = SessionStore::new(dir.to_path_buf())
+        .list_with_archived()?
+        .into_iter()
+        .filter(|s| s.archived)
+        .collect();
+    if rows.is_empty() {
+        return Ok("nothing is archived: every session is in the list".to_string());
+    }
+    let mut out = format!(
+        "{} archived session(s) — out of `sessions list`, still in `sessions search`:",
+        rows.len()
+    );
+    for s in rows {
+        out.push_str(&format!(
+            "\n  {}  {}  {:>3} msgs  {}",
+            style.cyan(&s.id),
+            style.dim(&format_utc(s.updated_ms)),
+            s.messages,
+            sanitize(s.label(), false)
+        ));
+    }
+    out.push_str(
+        "\n`sessions unarchive <id>` puts one back; `/archive off` puts this session back",
+    );
+    Ok(out)
+}
+
 /// Run `line` if it is a slash command; `None` means it is a prompt for the model.
 ///
 /// The words come from `commands::COMMANDS`, so `/help` and Tab cannot name something this
@@ -1071,6 +1115,50 @@ fn repl_command(
             Err(why) => ReplStep::Refused(why),
         },
         "/compress" => ReplStep::Compress,
+        // `#240`: filing the open session away. No argument archives it, `list` shows the filed
+        // ones, `off` puts this one back. The store is opened for the one `UPDATE` and dropped:
+        // the REPL holds no handle, and this is not a reader.
+        "/archive" => {
+            let Some(dir) = place.and_then(|p| p.sessions.clone()) else {
+                return Some(ReplStep::Refused(
+                    "this session has no state directory, so there is nothing to file".into(),
+                ));
+            };
+            match arg.trim() {
+                "list" => match archived_list(&dir, out) {
+                    Ok(said) => ReplStep::Say(said),
+                    Err(e) => ReplStep::Refused(e.to_string()),
+                },
+                "off" => match session.as_deref() {
+                    None => ReplStep::Refused(
+                        "no session is open yet: there is nothing to put back".into(),
+                    ),
+                    Some(id) => match SessionStore::new(dir).set_archived(id, false) {
+                        Ok(()) => ReplStep::Say(format!(
+                            "{} {id} — back in the list, and a prune may take it again",
+                            out.green("unarchived")
+                        )),
+                        Err(e) => ReplStep::Refused(e.to_string()),
+                    },
+                },
+                "" => match session.as_deref() {
+                    None => ReplStep::Refused(
+                        "no session is open yet: the next message opens one".into(),
+                    ),
+                    Some(id) => match SessionStore::new(dir).set_archived(id, true) {
+                        Ok(()) => ReplStep::Say(format!(
+                            "{} {id} — out of `sessions list`, still in `sessions search`; \
+                             `/archive off` puts it back",
+                            out.green("archived")
+                        )),
+                        Err(e) => ReplStep::Refused(e.to_string()),
+                    },
+                },
+                other => {
+                    ReplStep::Refused(format!("/archive takes `list` or `off`, not {other:?}"))
+                }
+            }
+        }
         "/retry" => ReplStep::Retry,
         "/bg" => match spawner {
             None => ReplStep::Refused(
@@ -3023,8 +3111,14 @@ async fn real_main() -> Result<()> {
             let cfg = load_config(&cli)?;
             let store = SessionStore::new(cfg.sessions_dir(&process_env)?);
             match action {
-                SessionsCmd::List => {
-                    let list = store.list()?;
+                SessionsCmd::List { archived } => {
+                    // `--archived` is the same listing with the filed-away rows back in it, marked:
+                    // a second method would be a second ordering rule (`#240`).
+                    let list = if *archived {
+                        store.list_with_archived()?
+                    } else {
+                        store.list()?
+                    };
                     if list.is_empty() {
                         println!("no sessions in {}", store.dir().display());
                     }
@@ -3049,8 +3143,17 @@ async fn real_main() -> Result<()> {
                         } else {
                             "  ".to_string()
                         };
+                        // And an archived row says so in a word rather than a mark: `\u{2298}` is
+                        // how the transcript marks a declined tool call, and one glyph is not two
+                        // meanings on one surface. It is here only because `--archived` asked for
+                        // it, and the next `sessions list` will not have it.
+                        let archive = if s.archived {
+                            style.dim("archived  ")
+                        } else {
+                            String::new()
+                        };
                         println!(
-                            "{pin}{}  {}  {:>3} msgs  {origin}{}",
+                            "{pin}{}  {}  {:>3} msgs  {archive}{origin}{}",
                             style.cyan(&s.id),
                             style.dim(&format_utc(s.updated_ms)),
                             s.messages,
@@ -3065,6 +3168,7 @@ async fn real_main() -> Result<()> {
                 SessionsCmd::Prune {
                     keep_days,
                     keep_count,
+                    archived,
                     force,
                 } => {
                     let days = keep_days.unwrap_or(cfg.sessions.retention_keep_days);
@@ -3075,7 +3179,7 @@ async fn real_main() -> Result<()> {
                              sessions.retention_keep_days / retention_keep_count in the config"
                         );
                     }
-                    let plan = store.prune_candidates(days, count, now_ms())?;
+                    let plan = store.prune_candidates(days, count, now_ms(), *archived)?;
                     if plan.candidates.len() > PRUNE_CONFIRM_ABOVE && !*force {
                         bail!(
                             "{} sessions would be deleted; nothing was removed \
@@ -3097,6 +3201,15 @@ async fn real_main() -> Result<()> {
                             plan.pinned_kept
                         );
                     }
+                    // Archived rows are kept by default, and the sentence names the flag that
+                    // would have taken them — a count with no way to act on it is noise (`#240`).
+                    if plan.archived_kept > 0 {
+                        println!(
+                            "{} archived session(s) were left alone (pass --archived to let a \
+                             prune take them)",
+                            plan.archived_kept
+                        );
+                    }
                 }
                 SessionsCmd::Rename { id, title } => {
                     store.rename(id, title)?;
@@ -3112,6 +3225,20 @@ async fn real_main() -> Result<()> {
                 SessionsCmd::Unpin { id } => {
                     store.set_pinned(id, false)?;
                     println!("{} session {id}", style.green("unpinned"));
+                }
+                SessionsCmd::Archive { id } => {
+                    store.set_archived(id, true)?;
+                    println!(
+                        "{} session {id} (out of `sessions list`, still in `sessions search`)",
+                        style.green("archived")
+                    );
+                }
+                SessionsCmd::Unarchive { id } => {
+                    store.set_archived(id, false)?;
+                    println!(
+                        "{} session {id} (back in the list, and a prune may take it again)",
+                        style.green("unarchived")
+                    );
                 }
                 SessionsCmd::Export {
                     id,

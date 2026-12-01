@@ -1,8 +1,8 @@
 //! The composer's verbs, executed on the server (`#254`).
 //!
 //! A line the table serves for `Front::Web` never reaches the model. `chat()` parses it first and
-//! this module answers it: one row in the transcript, no turn, no tokens, nothing written to the
-//! session store.
+//! this module answers it: one row in the transcript, no turn, no tokens, and nothing written to
+//! the session store except the one column a verb names (`/archive`'s flag).
 //!
 //! Three rules hold it together. **One implementation.** A verb that changes something calls the
 //! same `apply_*` function its API route calls — `/model` and the picker are one function, so a
@@ -141,6 +141,57 @@ pub async fn serve(st: &AppState, command: &Command, arg: &str, session: Option<
             }
             None => Answer::refused(crate::app::unconfigured(st)),
         },
+        // `#240`: the open session out of the list, `list` for the ones already filed, `off` to
+        // put this one back. The store call is the CLI's `set_archived`, and the sentence names
+        // what did *not* change — the messages, the search — because that is the difference
+        // between this and the `delete` three pixels below it in the menu.
+        "/archive" => {
+            let store = st.store.clone();
+            match arg {
+                "list" => match store.list_with_archived() {
+                    // A store that cannot answer is not an empty archive. `unwrap_or_default()`
+                    // would turn a locked database into "nothing is archived: every session is in
+                    // the list" — a claim about the archive made from no data, and the one person
+                    // who could tell it was wrong is the one who filed something.
+                    Err(e) => Answer::refused(format!("cannot read the archive: {e}")),
+                    Ok(listed) => {
+                        let filed: Vec<_> = listed.iter().filter(|s| s.archived).collect();
+                        if filed.is_empty() {
+                            Answer::said("nothing is archived: every session is in the list")
+                        } else {
+                            let mut out = format!(
+                                "{} archived session(s) — out of the list, still in the find box:",
+                                filed.len()
+                            );
+                            for s in filed {
+                                out.push_str(&format!("\n{} · {}", s.id, s.label()));
+                            }
+                            Answer::said(out)
+                        }
+                    }
+                },
+                "off" => match session.filter(|id| !id.is_empty()) {
+                    None => Answer::refused("no session is open yet: there is nothing to put back"),
+                    Some(id) => match store.set_archived(id, false) {
+                        Ok(()) => Answer::said(format!(
+                            "{id} is back in the list, and a prune may take it again"
+                        )),
+                        Err(e) => Answer::refused(e.to_string()),
+                    },
+                },
+                "" => match session.filter(|id| !id.is_empty()) {
+                    None => Answer::refused("no session is open yet: the next message opens one"),
+                    Some(id) => match store.set_archived(id, true) {
+                        Ok(()) => Answer::said(format!(
+                            "{id} is out of the list and still in the find box — `/archive off` \
+                             puts it back"
+                        )),
+                        Err(e) => Answer::refused(e.to_string()),
+                    },
+                },
+                other => Answer::refused(format!("/archive takes `list` or `off`, not {other:?}")),
+            }
+        }
         // Unreachable while the table and this module agree: `Front::Web` is only marked on names
         // with an arm above. Said plainly rather than invented, because a silent no is what this
         // change exists to remove.

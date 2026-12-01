@@ -357,6 +357,7 @@ mod tests {
                 "/yolo",
                 "/status",
                 "/compress",
+                "/archive",
                 "/help",
                 "/exit"
             ]

@@ -1666,6 +1666,7 @@ you> ...
 | `/yolo` | stop asking before every tool call, until `/yolo off` (`on` and `off` also work) |
 | `/status` | tokens, cache and timings for this process |
 | `/compress`, `/compact` | compact this session now: from the next message on, the first turn and the newest turns stay verbatim and the middle is the compiled handoff |
+| `/archive` | file this session away: out of `sessions list` and the dashboard, still in `sessions search`. `/archive list` shows what is filed away and `/archive off` puts this one back |
 | `/bg <prompt>` | start it as a task that keeps running after this prompt comes back |
 | `/tasks` | the background runs, and what each one last did (`/tasks 2` opens one) |
 | `/exit`, `/quit` | leave (so does Ctrl-D / end of input) |
@@ -2400,6 +2401,9 @@ eclipse sessions show <id> --last 20        # just the end, before switching int
 eclipse sessions rename <id> "My title"     # shown by list and the dashboard
 eclipse sessions pin <id>                   # first in every listing, and no prune will take it
 eclipse sessions unpin <id>
+eclipse sessions archive <id>               # out of every listing, still in search, out of a prune
+eclipse sessions unarchive <id>
+eclipse sessions list --archived            # the same list, with the filed-away rows back in it
 eclipse sessions delete <id>                # transcript + title + memory + lock file
 eclipse sessions export <id> out.json       # --format json (default) | markdown
 eclipse sessions export <id> --format markdown --force out.md
@@ -2483,6 +2487,29 @@ has always had. `sessions list` marks a pinned row with `★`, `/resume` says `p
 age, and a prune that left something alone says how many it kept out of reach. `-c` still means
 "the most recently used", not "the top of the list", so a pin does not hijack it.
 
+**Archiving.** `sessions archive <id>` is the answer to a finished conversation taking a row in a
+list ordered by recency. It is not a soft delete: the messages stay, `sessions show` still prints
+them, `sessions search` and the agent's own `session_search` still find it, and the row is out of
+`sessions list`, out of `/resume`, out of the dashboard and out of `-c`'s reach. One column changes
+and nothing else. `sessions list --archived` is the same listing with those rows back in it, each
+one marked `archived` (a word rather than a mark: `⊘` already means a declined tool call in a
+transcript, and one glyph is not two meanings on one surface). `sessions unarchive <id>` puts it
+back. From the composer, `/archive` files the open session away, `/archive list` prints what is
+filed away, and `/archive off` puts the open one back.
+
+**Filing the session you are sitting in does not close it.** `/archive` with no argument marks the
+one that is open and keeps it open: the next message lands in it and the row is gone from the
+sidebar, which is how you see that it worked. That is the terminal's behaviour, deliberately — a
+session you are using is not a session you have finished with, and un-filing it behind your back
+would be a worse surprise than the row disappearing. `/archive off` (or the row menu's `unarchive`,
+under `show archived`) is the way back.
+
+**A prune leaves an archived session alone** unless it is told otherwise, and says so: `N archived
+session(s) were left alone (pass --archived to let a prune take them)`. `sessions prune --archived`
+takes them. `auto_prune` can never take one — it runs unattended and has no way to be given a flag.
+The accounting is a pin's: an archived session still holds its slot in the ranking the retention
+policy keeps, so filing one away does not silently cost a live neighbour its place.
+
 **Upgrading from the JSONL version.** The first time the new build runs it imports every
 `<id>.jsonl` transcript into the database, once, in one transaction — titles and memory
 memory records included. The files are left where they are: nothing is deleted on import, and if
@@ -2499,7 +2526,8 @@ eclipse sessions prune --keep-count 20 --force
 - **list** prints `id  <UTC time of last message>  <n> msgs  <label>`; the label is
   the title if set, else the first user message (collapsed to one line, cut at 60
   characters), else the id. With no sessions it prints `no sessions in <dir>`.
-  Sessions that cannot be read are skipped.
+  Sessions that cannot be read are skipped. `--archived` adds the filed-away rows,
+  marked `archived`, in the same order.
 - **show** prints `role: content` per message, with tool calls as
   `[call name(args)]`. If the session has a valid **memory** record it is printed after
   the transcript, under `compiled handoff (deterministic compile; stands in for N turn(s),
@@ -2510,6 +2538,9 @@ eclipse sessions prune --keep-count 20 --force
 - **rename** sets a title of 1–200 characters (control characters are rejected). The
   session must exist.
 - **pin** / **unpin** set the `pinned` column. Nothing else about the session changes.
+- **archive** / **unarchive** set the `archived` column. The session leaves `sessions
+  list`, the `/resume` picker, `-c` and the dashboard, and a prune will not take it
+  unless you pass `--archived`; every message stays, and `search` still finds them.
 - **delete** removes the transcript, title and memory files; it errors if the session
   does not exist.
 - **export** writes the full transcript (turns and tool calls and results) to the path
@@ -2525,7 +2556,9 @@ eclipse sessions prune --keep-count 20 --force
   prune`. "Age" is the timestamp of the last record (the file's modification time if
   there is no readable record). If **more than 10** sessions would be deleted, nothing
   is removed unless you add `--force`. Pinned sessions are never selected: a prune works
-  under a pin, and says how many it left alone for that reason.
+  under a pin, and says how many it left alone for that reason. Archived sessions are
+  never selected either, unless you pass `--archived`; the summary names that flag. An
+  archived session still counts against `--keep-count`, exactly like a pinned one.
 
 ### Automatic pruning (opt-in)
 
@@ -2550,7 +2583,7 @@ Everything about a session lives in `<state>/sessions/sessions.db`, created `060
 that is yours alone (WAL, so a reader never blocks a run):
 
 - `sessions`: one row per session — id, created/updated, title, preview, message count, origin,
-  pinned.
+  pinned, archived.
 - `messages`: one row per message (`session_id`, `seq`, `at_ms`, `role`, `body`), cascading when the
   session is deleted.
 - `messages_fts`: an FTS5 index over message bodies, which is what `sessions search` queries.
@@ -3207,6 +3240,7 @@ different thing from being offered a list.
 | `/reasoning` | how much it thinks (`low` · `medium` · `high` · `none` …) and how much is drawn (`show` · `hide` · `clamp <n>`) |
 | `/yolo` | stop asking before every tool call, until `/yolo off` (`on` and `off` also work) |
 | `/status` | tokens, cache, timings for this process |
+| `/archive` | file this session away: out of the list, still in `sessions search` (`/archive list` shows what is filed away, `/archive off` puts this one back) |
 | `/retry` | run the last question again — one question, another answer, nothing stored twice |
 | `/bg <prompt>` | start it as a task that keeps running after this prompt comes back |
 | `/tasks` | the background runs: state, age and what each last did (↑↓, enter opens one) |
@@ -3528,9 +3562,10 @@ the top of this file).
   text (no markdown rendering).
 - **The composer speaks the terminal's commands.** Type `/help` and the server answers with this
   surface's own list; `/model`, `/reasoning`, `/settings`, `/set`, `/status`, `/cron`, `/compress`,
-  `/id` and `/new` work the same way, parsed on the server against the same table the terminal uses,
-  so a verb cannot mean one thing here and another there. A command is a row in the transcript, not
-  a turn: no request goes to the model, no tokens are spent, and nothing is written to the session.
+  `/archive`, `/id` and `/new` work the same way, parsed on the server against the same table the
+  terminal uses, so a verb cannot mean one thing here and another there. A command is a row in the
+  transcript, not a turn: no request goes to the model, no tokens are spent, and nothing is written
+  to a session — `/archive` writes the one column it is named for and says so.
   A verb the terminal has and this page does not — `/resume`, `/bg`, `/yolo` — says so in the table's
   own words instead of becoming a question about resumes. `!command` is the one terminal *keystroke*
   this page refuses outright, and the refusal is deliberate: read the reasons in [the bang section](#command-a-shell-command-that-is-not-a-turn). A `/` word the table does not know is
@@ -3585,24 +3620,32 @@ the top of this file).
   seconds after a turn ends for exactly that reason: the naming call runs beside the turn.
 - **The ⋮ menu on a session.** Each row carries one `⋮` instead of four buttons — at ten sessions
   that was forty controls on screen, with the irreversible one at the same weight as the rest.
-  It opens `pin`/`unpin`, `rename`, `copy id` and `delete`, with `delete` last and in red. The
-  button is reachable by Tab, the menu opens with Enter or Space, Escape closes it and puts the
-  focus back on the `⋮`, and clicking anywhere else closes it. Each item is a `POST` on this
-  page's CSRF token
-  (`POST /api/sessions/<id>/rename`, `/pin`, `/delete`) and each calls the same store function as
-  the terminal, so a rename here is the rename `eclipse sessions rename` performs: the list, the
-  `/resume` picker and `sessions list` all show the new title, and a pinned session heads all
-  three. A pinned row is marked `★` and a prune works under it. `delete` asks first and takes the
-  transcript, the title and the memory with it; `copy id` puts the id on the clipboard so a web
+  It opens `pin`/`unpin`, `archive`/`unarchive`, `rename`, `copy id` and `delete`, with `delete`
+  last and in red. The button is reachable by Tab, the menu opens with Enter or Space, Escape
+  closes it and puts the focus back on the `⋮`, and clicking anywhere else closes it. Each item is
+  a `POST` on this page's CSRF token
+  (`POST /api/sessions/<id>/rename`, `/pin`, `/archive`, `/delete`) and each calls the same store
+  function as the terminal, so a rename here is the rename `eclipse sessions rename` performs: the
+  list, the `/resume` picker and `sessions list` all show the new title, and a pinned session heads
+  all three. A pinned row is marked `★` and a prune works under it. `delete` asks first and takes
+  the transcript, the title and the memory with it; `copy id` puts the id on the clipboard so a web
   session can be opened in a terminal. `rename` uses the browser's own prompt, and a title the
   store refuses (empty, over 200 characters, control characters) is reported in its words.
+  `archive` is the quiet one: filed away is not deleted, so it carries no red and no confirmation —
+  the row leaves the list and the status line says where it went.
+- **`show archived`, the filter under the find box.** Off is the list a person reads; on is the
+  same list with the filed-away rows back in it, under an `Archived` heading at the bottom and
+  dimmed. It is a checkbox because it filters and does nothing else, and it re-asks the server
+  (`GET /api/sessions?archived=1`) rather than filtering in the page: the rows on screen are the
+  store's rows in the store's order, which is the same rule `sessions list --archived` follows.
 - **The list is sectioned by when.** `Pinned` first — a pin is a promise the session stays at the
   top — then `Today`, `Yesterday`, `Last week`, `Last month` and `Older`, each with a hairline out
   to the edge. An empty section is not drawn. The boundary is *your* midnight, not the gateway's:
   the page buckets rows from the `updated_ms` the API already returns, because the person reading
   may not be on the machine serving it. Within a section the order is the store's — the same one
   `eclipse sessions list` prints — because a list that sorted by its own key would be a second
-  ordering rule to keep in step.
+  ordering rule to keep in step. `Archived` is the last section, and only exists while the filter
+  is on: looking at what you filed away must not move a live row.
 - **Thinking and tool calls are folded.** A reasoning model can think for a page before it says
   anything, so `reasoning_content` arrives as one collapsed row — `💭 Thinking · 14 lines` —
   opened with a click or with Enter on the row, and one block at a time. The `expand all thinking`

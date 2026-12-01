@@ -410,9 +410,20 @@ fn check_sessions(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
         return;
     };
     let store = crate::session::SessionStore::new(dir.clone());
-    match store.list() {
+    match store.list_with_archived() {
         Ok(list) => {
-            let mut detail = format!("{} session(s) in {}", list.len(), dir.display());
+            // Every row, archived ones included: "0 session(s)" on a store of filed-away work
+            // would read as a lost database (`#240`).
+            let archived = list.iter().filter(|s| s.archived).count();
+            let mut detail = match archived {
+                0 => format!("{} session(s) in {}", list.len(), dir.display()),
+                n => format!(
+                    "{} session(s) in {} ({} archived, out of the list — `sessions list --archived`)",
+                    list.len(),
+                    dir.display(),
+                    n
+                ),
+            };
             if !store.has_fts() {
                 detail.push_str("; full-text search is unavailable in this build (LIKE is used instead)");
             }

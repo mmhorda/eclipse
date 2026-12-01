@@ -77,7 +77,10 @@ impl SessionSearchTool {
             .search(query, limit.clamp(1, 10))
             .map_err(store_error)?;
         let clean = crate::compact::clean(query, 120);
-        let listed = self.store.list().map_err(store_error)?;
+        // `#240`: the labels come from every session, archived ones included. A hit in an
+        // archived session is still a hit and still gets a name — the flag decides what the list
+        // shows, not what the archive answers.
+        let listed = self.store.list_with_archived().map_err(store_error)?;
         let by_id: std::collections::HashMap<&str, &crate::session::SessionInfo> =
             listed.iter().map(|s| (s.id.as_str(), s)).collect();
 
