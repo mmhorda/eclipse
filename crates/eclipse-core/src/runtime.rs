@@ -2363,12 +2363,40 @@ Rules, and an answer that breaks them is thrown away whole:
             }
             let ttft = first_delta.load(std::sync::atomic::Ordering::Relaxed);
             usage.ttft_ms = (ttft > 0).then_some(ttft);
+            let context_tokens: usize = messages
+                .iter()
+                .map(crate::context::estimate_message_tokens)
+                .sum();
+            // `#344`: a turn's numbers are written down beside the session as it ends, in the one
+            // place a turn's accounting exists. Three sinks would be three chances to forget, and
+            // a dashboard row that shows numbers for a browser turn but `--` for a terminal one is
+            // worse than no numbers at all. The read-back is what the row paints, so nothing here
+            // may be a number a surface would not print: `ctx` is `context_reading`'s own string,
+            // the same call the status line makes.
+            let cost = crate::session::TurnCost {
+                at_ms: crate::session::now_ms(),
+                ctx: self
+                    .context_reading(
+                        usage
+                            .prompt_tokens
+                            .or((context_tokens > 0).then_some(context_tokens as u64)),
+                    )
+                    .text(12),
+                prompt_tokens: usage.prompt_tokens,
+                completion_tokens: usage.completion_tokens,
+                cached_tokens: usage.cached_tokens,
+                ttft_ms: usage.ttft_ms,
+                latency_ms: (usage.latency_ms > 0).then_some(usage.latency_ms),
+                tokens_per_sec: usage.tokens_per_sec(),
+                window_tokens: (self.context_window() > 0).then(|| self.context_window() as u64),
+            };
+            // Bookkeeping, not conversation: a store that cannot take it must not fail the turn
+            // that already happened. Written in the `Proceed` arm below, never before the hook
+            // decides — a `Repeat` says the turn never happened, and the record must not claim
+            // otherwise.
             on_event(AgentEvent::TurnStats {
                 usage,
-                context_tokens: messages
-                    .iter()
-                    .map(crate::context::estimate_message_tokens)
-                    .sum(),
+                context_tokens,
                 budget_tokens: self.context_budget(),
             });
             match self
@@ -2376,7 +2404,11 @@ Rules, and an answer that breaks them is thrown away whole:
                 .model_turn_finished(session_id, turn + 1, &reply)
                 .await
             {
-                crate::hooks::TurnAction::Proceed => {}
+                crate::hooks::TurnAction::Proceed => {
+                    if let Err(e) = self.store.set_last_cost(session_id, &cost) {
+                        tracing::debug!(error = %e, "a turn's cost was not recorded");
+                    }
+                }
                 crate::hooks::TurnAction::Repeat => {
                     // Nothing is stored: a repeat is as if the turn never happened. It still
                     // counts against `max_iterations`, so a hook cannot loop forever.
@@ -3013,6 +3045,55 @@ mod tests {
             "the prompt estimate is measured, not zero"
         );
         assert!(got.ttft_ms.is_some(), "the first delta was timed");
+    }
+
+    /// A turn's numbers are written beside its session as it ends (#344), so the dashboard can
+    /// still say what a session cost after the page has been left and come back. Written where the
+    /// event is built, which is why a `cron` run and a terminal run record it too — the record is
+    /// not a property of the surface that watched.
+    #[tokio::test]
+    async fn a_finished_turn_is_written_down_so_a_row_can_still_say_what_it_cost() {
+        let dir = tempfile::tempdir().unwrap();
+        let usage = crate::usage::TurnUsage {
+            prompt_tokens: Some(2000),
+            completion_tokens: Some(40),
+            total_tokens: Some(2040),
+            cached_tokens: Some(1700),
+            prompt_ms: Some(250),
+            completion_ms: Some(2000),
+            latency_ms: 2400,
+            ttft_ms: None,
+        };
+        let a = agent_with(
+            Arc::new(Metered {
+                usage: usage.clone(),
+            }),
+            dir.path(),
+            5,
+        )
+        .with_context_budget(4096);
+        a.run(None, "go", &DenyAll, &|_| {}).await.unwrap();
+        let listed = a.store.list().unwrap();
+        assert_eq!(listed.len(), 1, "one session, the one the turn ran in");
+        let cost = listed[0]
+            .cost
+            .as_ref()
+            .expect("the turn is recorded beside the session it happened in");
+        assert_eq!(cost.prompt_tokens, usage.prompt_tokens);
+        assert_eq!(cost.cached_tokens, usage.cached_tokens);
+        assert_eq!(cost.completion_tokens, usage.completion_tokens);
+        assert_eq!(cost.latency_ms, Some(2400));
+        assert!(cost.at_ms > 0, "the row knows when it was written");
+        assert_eq!(
+            cost.ctx,
+            a.context_reading(usage.prompt_tokens).text(12),
+            "the stored string is the reader's own, not a second rendering of the same numbers"
+        );
+        assert!(
+            cost.ctx.contains("4.1K"),
+            "the denominator is the rail the request was planned against: {:?}",
+            cost.ctx
+        );
     }
 
     /// The event carries the rail the request was *planned against*, not merely a number someone
