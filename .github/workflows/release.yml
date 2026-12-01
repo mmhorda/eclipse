@@ -108,6 +108,10 @@ jobs:
           # a profile that exists only in the repository is silently missing on every machine
           # installed from a tarball.
           cp -r plugins "dist/$name/"
+          # And the shipped skills, for the same reason: a release install has no checkout, so a
+          # skill that exists only in the repository never reaches the machine that installed from
+          # a tarball.
+          cp -r skills "dist/$name/"
           tar -C dist -czf "dist/$name.tar.gz" "$name"
           cd dist
           # Only the tarball: `*` would also match the staging directory it was built from, and
