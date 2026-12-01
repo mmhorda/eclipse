@@ -6,6 +6,18 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.10.2] — 2026-12-01
+
+### Fixed
+
+- **The release channel migrates the config too.** #318 wired the migration into the path that
+  installs a binary on the *source* channel; `release::run` has its own "already up to date" return
+  and its own install path, and neither called it — so a tarball install upgraded to a new version
+  and left its file a shape behind. Both channels now call the same `upgrade::migrate_config`,
+  through the binary just installed: after the swap, and on the already-current branch (`--check`
+  still writes nothing). The release fixture's tarball binary now records how it is called, which is
+  the observable the missing test needed.
+
 ## [0.10.1] — 2026-12-01
 
 ### Fixed
