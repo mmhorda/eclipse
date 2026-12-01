@@ -1209,6 +1209,7 @@ pub struct Config {
     pub context: ContextPolicyConfig,
     pub user: UserConfig,
     pub skills: SkillsConfig,
+    pub vision: VisionConfig,
     /// Which profile this was loaded as. Not part of the file: it comes from `--profile` /
     /// `ECLIPSE_PROFILE`, and only decides which overlay and which directories apply.
     #[serde(skip)]
@@ -1323,6 +1324,37 @@ impl Default for UserConfig {
 /// One field, because one thing reads it. Where skills are searched is fixed by the layout
 /// (shared, profile, workspace, plugins), and a skill is off by being absent; a `dirs` or
 /// `enabled` key would be a setting nothing consumes.
+/// `[vision]`: what happens to a picture on a turn (`#346`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VisionConfig {
+    /// `native`, `text` or `auto`. The default is `auto`: a model that declares vision gets the
+    /// bytes, a model that does not gets a description instead.
+    #[serde(default)]
+    pub mode: VisionMode,
+    /// The route that describes pictures, for `text` and for `auto`'s fallback. Empty means there
+    /// is none, which makes `text` a refusal rather than a silent no-op.
+    #[serde(default)]
+    pub route: String,
+    /// Let a description leave this machine. Off by default: a screenshot is the most private
+    /// thing this agent touches, and "it went to an API once" cannot be undone by reading a log.
+    #[serde(default)]
+    pub allow_cloud: bool,
+}
+
+/// The three modes, spelled in the file the way a person would say them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum VisionMode {
+    /// The turn's own model sees the picture, or the attach is refused.
+    Native,
+    /// The picture is described by `[vision] route` and the turn model reads the description.
+    Text,
+    /// Native when the turn model declares vision, a description otherwise.
+    #[default]
+    Auto,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SkillsConfig {
@@ -1556,7 +1588,8 @@ impl Config {
         out
     }
 
-    fn route_names(&self) -> String {
+    /// The routes that exist, for a sentence that has to name them.
+    pub fn route_names(&self) -> String {
         let names: Vec<String> = self.declared_routes().into_iter().map(|r| r.name).collect();
         if names.is_empty() {
             "none".to_string()
@@ -1687,6 +1720,21 @@ impl Config {
                     self.route_names()
                 )));
             }
+        }
+        // `[vision] route` is checked here for the same reason `aux` is: a name that matches no
+        // route would otherwise be a picture described by the fallback route the run happens to be
+        // on, which is a picture sent somewhere nobody chose (`#346`).
+        let vision_route = self.vision.route.trim();
+        if !vision_route.is_empty()
+            && !self
+                .declared_routes()
+                .iter()
+                .any(|r| r.name == vision_route)
+        {
+            return Err(Error::Config(format!(
+                "vision.route names `{vision_route}`, which is not a route. Routes that exist: {}",
+                self.route_names()
+            )));
         }
         Ok(())
     }
@@ -2112,7 +2160,7 @@ fn shipped_text(spelling: &str) -> String {
 /// The order sections appear in the file: the ones a new install edits first, first.
 const SECTION_ORDER: &[&str] = &[
     "provider", "agent", "tools", "sessions", "context", "plugins", "cli", "web", "gateway",
-    "update", "hooks", "user", "skills",
+    "update", "hooks", "user", "skills", "vision",
 ];
 
 /// The shipped `config.toml`: every setting this build reads, and no prose.
@@ -4037,6 +4085,60 @@ output_schema = \"schemas/plan.json\"
     }
 
     #[test]
+    fn sight_defaults_to_auto_with_no_route_and_no_cloud() {
+        let cfg = Config::default();
+        assert_eq!(cfg.vision.mode, VisionMode::Auto);
+        assert_eq!(cfg.vision.route, "");
+        assert!(!cfg.vision.allow_cloud);
+    }
+
+    #[test]
+    fn the_three_vision_modes_are_spelled_in_the_file_the_way_a_person_says_them() {
+        for (text, mode) in [
+            ("native", VisionMode::Native),
+            ("text", VisionMode::Text),
+            ("auto", VisionMode::Auto),
+        ] {
+            let cfg = Config::from_toml_str(&format!("[vision]\nmode = \"{text}\"\n")).unwrap();
+            assert_eq!(cfg.vision.mode, mode, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_vision_mode_nobody_implements_is_a_load_error_that_lists_the_three() {
+        let err = Config::from_toml_str("[vision]\nmode = \"telepathy\"\n").unwrap_err();
+        let sentence = err.to_string();
+        assert!(sentence.contains("telepathy"), "{sentence}");
+        assert!(sentence.contains("native"), "{sentence}");
+        assert!(sentence.contains("text"), "{sentence}");
+        assert!(sentence.contains("auto"), "{sentence}");
+    }
+
+    #[test]
+    fn a_vision_route_that_is_not_a_route_is_refused_by_name() {
+        let cfg = Config::from_toml_str(
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n\
+             [vision]\nroute = \"sight\"\n",
+        )
+        .unwrap();
+        let err = cfg.validate_routes().unwrap_err().to_string();
+        assert!(err.contains("vision.route"), "{err}");
+        assert!(err.contains("sight"), "{err}");
+        assert!(err.contains("default"), "{err}");
+    }
+
+    #[test]
+    fn a_vision_route_that_exists_validates() {
+        let cfg = Config::from_toml_str(
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n\
+             [vision]\nroute = \"default\"\n",
+        )
+        .unwrap();
+        cfg.validate_routes().unwrap();
+        assert_eq!(cfg.vision.route, "default");
+    }
+
+    #[test]
     fn the_skills_budget_has_its_documented_default_and_can_be_set_in_the_file() {
         assert_eq!(Config::default().skills.index_budget_chars, 4000);
         let cfg = Config::from_toml_str("[skills]\nindex_budget_chars = 250\n").unwrap();
@@ -4583,10 +4685,19 @@ model = \"cm\"
     }
 
     #[test]
-    fn a_config_without_routes_prints_no_route_keys() {
+    fn a_config_without_routes_prints_no_provider_route_keys() {
+        // The table, not the letters: `[vision] route` is a key of its own, and a substring check
+        // for the word would have made that a regression instead of a setting.
         let c = parse("[provider]\nbase_url=\"u\"\nmodel=\"m\"\n");
         let t = c.to_toml_redacted().unwrap();
-        assert!(!t.contains("route") && !t.contains("fallback"), "{t}");
+        let parsed: toml::Value = toml::from_str(&t).unwrap();
+        let provider = parsed.get("provider").expect("a provider table");
+        for absent in ["route", "fallback", "aux", "delegate"] {
+            assert!(
+                provider.get(absent).is_none(),
+                "`provider.{absent}` printed for a config with one route: {t}"
+            );
+        }
     }
 
     #[test]

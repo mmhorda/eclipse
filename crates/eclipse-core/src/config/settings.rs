@@ -504,6 +504,10 @@ pub fn about(path: &str) -> &'static str {
         ("sessions.retention_keep_days", "Default for `sessions prune --keep-days`: delete sessions idle longer than this; 0 = disabled"),
         // [skills]
         ("skills.index_budget_chars", "Ceiling for the skill index in the system prompt, in characters"),
+        // [vision]
+        ("vision.mode", "A picture goes to the turn's model (`native`), to a route that describes it (`text`), or wherever the model's declared vision allows (`auto`)"),
+        ("vision.route", "The route that describes a picture, for `text` and for `auto`'s fallback; empty means there is none"),
+        ("vision.allow_cloud", "Let a picture be described by a route that is not on this machine"),
         // [tools]
         ("tools.concurrency", "How many of one turn's tool calls run at the same time; 1 runs them in order"),
         ("tools.deferred", "Tools that stay callable but are not described in the request, so they cost no tokens until needed"),

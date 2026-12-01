@@ -559,6 +559,14 @@ impl OpenAiProvider {
         self.dial.effort()
     }
 
+    /// Whether the manifest describing this connection claims it can read a picture (`#346`).
+    ///
+    /// A declaration, not a probe — see [`crate::vision::route_sees`]. The one caller that must
+    /// trust it is `auto`: it has nothing else to go on, and the limitation is documented.
+    pub fn can_see(&self) -> bool {
+        self.profile.vision == Some(true)
+    }
+
     /// The control this backend offers, for a report that has to say whether the level will do
     /// anything.
     pub fn reasoning(&self) -> &Reasoning {

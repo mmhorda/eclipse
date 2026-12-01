@@ -168,6 +168,7 @@ pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
     check_sessions(cfg, env, &mut found);
     check_plugins(cfg, env, &mut found);
     check_skills(cfg, env, &mut found);
+    check_vision(cfg, env, &mut found);
     check_shell(cfg, env, &mut found);
     check_tasks(cfg, env, &mut found);
     check_dashboard_auth(cfg, env, &mut found);
@@ -568,6 +569,83 @@ fn check_skills(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
 }
 
 /// `shell`: the isolation the config asks for, and whether this machine can provide it.
+/// `[vision]`: a mode that names a promise the routes cannot keep (`#346`).
+///
+/// Only the two explicit modes are reported. `auto` on a fleet without a vision model is not a
+/// fault — it refuses an attach with a sentence that says exactly what is missing, at the moment
+/// somebody attaches something — and warning about it on every `doctor` run would be noise on
+/// every install that never attaches a picture.
+fn check_vision(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
+    use crate::config::VisionMode;
+    let mode = cfg.vision.mode;
+    if mode == VisionMode::Auto {
+        return;
+    }
+    // Only a manifest can answer "can this backend see", so the manifests have to be read. It is a
+    // file read per plugin, no process is started.
+    let plugins = crate::plugins::load(&cfg.plugins_dirs(env), &cfg.plugins.enabled);
+    let routes = cfg.declared_routes();
+    let seeing: Vec<String> = routes
+        .iter()
+        .filter(|r| crate::vision::route_sees(&r.config, &plugins.provider_profiles()))
+        .map(|r| r.name.clone())
+        .collect();
+
+    if mode == VisionMode::Native && seeing.is_empty() {
+        found.push(
+            Finding::new(
+                Level::Warn,
+                "vision",
+                format!(
+                    "`[vision] mode = \"native\"` with no route that declares vision: every \
+                     attach is refused. Routes: {}",
+                    routes
+                        .iter()
+                        .map(|r| r.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+            )
+            .fix(
+                "set `vision mode = \"auto\"` and name a route that can see in `vision route`, \
+                 or point a route at a model whose manifest says `vision = true`",
+            ),
+        );
+        return;
+    }
+    if mode == VisionMode::Text {
+        let route = cfg.vision.route.trim();
+        if route.is_empty() {
+            found.push(
+                Finding::new(
+                    Level::Warn,
+                    "vision",
+                    "`[vision] mode = \"text\"` with no `vision route`: there is nothing to \
+                     describe a picture, so every attach is refused",
+                )
+                .fix("set `vision route` to the route that can see"),
+            );
+        } else if let Some(named) = routes.iter().find(|r| r.name == route) {
+            if !crate::vision::route_sees(&named.config, &plugins.provider_profiles()) {
+                found.push(
+                    Finding::new(
+                        Level::Warn,
+                        "vision",
+                        format!(
+                            "`vision route = \"{route}\"` does not declare vision, so a picture \
+                             sent there would be unreadable"
+                        ),
+                    )
+                    .fix(
+                        "name a route whose manifest says `vision = true`, or describe it in \
+                          that manifest if it is true",
+                    ),
+                );
+            }
+        }
+    }
+}
+
 fn check_shell(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
     use crate::config::ShellIsolate;
     let sandbox = crate::sandbox::Sandbox::new(&cfg.tools, &cfg.workspace_root(env), None);
@@ -630,6 +708,60 @@ mod tests {
 
     fn areas<'a>(findings: &'a [Finding], area: &str) -> Vec<&'a Finding> {
         findings.iter().filter(|f| f.area == area).collect()
+    }
+
+    /// #346: `native` is a promise that the turn's model can see. A config that makes it and has
+    /// no route declaring vision refuses every attach, and `doctor` is where that is found before
+    /// somebody attaches a screenshot at 1am.
+    #[test]
+    fn native_with_no_route_that_declares_vision_is_reported_and_says_what_to_change() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        let cfg = Config::from_toml_str(
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n\
+             [vision]\nmode = \"native\"\n",
+        )
+        .unwrap();
+        let findings = check(&cfg, &env);
+        let found = areas(&findings, "vision")
+            .into_iter()
+            .find(|f| f.level == Level::Warn)
+            .expect("a warn");
+        assert!(found.detail.contains("native"), "{}", found.detail);
+        let fix = found.fix.as_deref().expect("a fix");
+        assert!(fix.contains("auto"), "{fix}");
+    }
+
+    #[test]
+    fn text_without_a_route_is_reported() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        let cfg = Config::from_toml_str(
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n\
+             [vision]\nmode = \"text\"\n",
+        )
+        .unwrap();
+        let findings = check(&cfg, &env);
+        let found = areas(&findings, "vision")
+            .into_iter()
+            .find(|f| f.level == Level::Warn)
+            .expect("a warn");
+        assert!(found.detail.contains("vision route"), "{}", found.detail);
+    }
+
+    /// `auto` is the default and it is not a fault: a fleet with no vision model refuses an attach
+    /// with a sentence at the moment it matters, and a warning on every `doctor` run would be noise
+    /// on every install that never attaches a picture.
+    #[test]
+    fn auto_says_nothing_even_when_nothing_can_see() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        let cfg = Config::from_toml_str(
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n",
+        )
+        .unwrap();
+        let findings = check(&cfg, &env);
+        assert!(areas(&findings, "vision").is_empty(), "{findings:?}");
     }
 
     /// #327: the sentence used to read "is held by pid X, which is not running", which sounds like a

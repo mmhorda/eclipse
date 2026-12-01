@@ -1,0 +1,371 @@
+//! Sight: what the harness does with a picture on a turn (`#346`).
+//!
+//! Three modes, and each one is a promise about which model sees the bytes:
+//!
+//! - [`VisionMode::Native`] — the turn's own model, and nothing else. A model that cannot see
+//!   means the attach is refused **before the turn starts**, with a sentence naming the model.
+//!   Sending it and letting the backend answer 400 is the same information later and worse.
+//! - [`VisionMode::Text`] — the turn's model never sees a picture. The picture goes to the
+//!   describe route, its answer enters the turn as text, and the turn model is told it is reading
+//!   a description rather than looking at something.
+//! - [`VisionMode::Auto`] — native when the turn model declares vision, the describe route
+//!   otherwise.
+//!
+//! The one thing `auto` cannot do is notice a backend that accepts an image and quietly ignores
+//! it. It reacts to a declared capability and to an outright refusal (a 400 or 422 naming the
+//! part), and to nothing else; a model that says "I see no image", or invents one, is
+//! indistinguishable from a model that looked. That limitation is in `docs/USER.md` in one
+//! sentence because the failure mode is a confident wrong answer.
+//!
+//! The decision itself ([`Choice::plan`]) is pure: the caller resolves the two facts a config
+//! cannot know — the turn provider's own capability, and the describe route's manifest — and the
+//! sentences live here so the CLI and the dashboard cannot describe the same refusal differently.
+
+use crate::config::{Config, NamedRoute, ProviderConfig, VisionMode};
+use crate::provider::ProviderProfile;
+
+/// The route that describes pictures, as the planner needs to know it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Describe {
+    /// The route's name, for the sentence that names it.
+    pub route: String,
+    /// Whether its manifest claims it can see.
+    pub sees: bool,
+    /// Whether it points at this machine or the LAN.
+    pub local: bool,
+}
+
+impl Describe {
+    /// Resolve `[vision] route` against the routes this config declares.
+    ///
+    /// `None` when the key is empty **or** names nothing: a name that matches no route is a load
+    /// error elsewhere ([`Config::validate`](crate::config::Config)), and reaching here with one
+    /// means a hand-built config in a test, which must behave like "no route set" rather than
+    /// panic.
+    pub fn resolve(cfg: &Config, profiles: &[ProviderProfile]) -> Option<Self> {
+        let name = cfg.vision.route.trim();
+        if name.is_empty() {
+            return None;
+        }
+        let route = resolve_route(cfg, name)?;
+        Some(Self {
+            route: route.name.clone(),
+            sees: route_sees(&route.config, profiles),
+            local: is_local_url(&route.config.base_url),
+        })
+    }
+}
+
+/// The route `name` calls itself, wherever it is declared: `[provider]` is `default`.
+///
+/// `declared_routes` is the one answer to "which routes does this config have", so `[vision] route`
+/// resolves through it rather than reimplementing the `default` rule.
+fn resolve_route(cfg: &Config, name: &str) -> Option<NamedRoute> {
+    cfg.declared_routes().into_iter().find(|r| r.name == name)
+}
+
+/// Whether the manifest that describes this connection claims it can see a picture.
+///
+/// A *claim*, not a probe: `vision = true` in a plugin manifest is an assertion by whoever wrote
+/// it, and the alternative — posting a 1×1 PNG at startup to see if it answers 200 — costs a
+/// request per model per start and is answered happily by a backend that ignores images anyway.
+pub fn route_sees(config: &ProviderConfig, profiles: &[ProviderProfile]) -> bool {
+    ProviderProfile::resolve(config.profile.as_deref().unwrap_or("openai"), profiles)
+        .map(|profile| profile.vision == Some(true))
+        .unwrap_or(false)
+}
+
+/// Whether a URL points at this machine or the LAN, judged by the host alone.
+///
+/// The same addresses [`crate::netguard`] refuses to fetch are the ones that are local here, so
+/// the two agree by construction. A name that is not an IP literal is local only when it is
+/// obviously ours — `localhost`, a single label, `.local`, `.lan`, `.home.arpa` — because
+/// `api.openai.com` is the internet and a privacy gate must refuse rather than guess.
+pub fn is_local_url(url: &str) -> bool {
+    let Ok(url) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    url.host_str().map(host_is_local).unwrap_or(false)
+}
+
+fn host_is_local(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return crate::netguard::blocked_reason(ip).is_some();
+    }
+    host == "localhost"
+        || !host.contains('.')
+        || host.ends_with(".local")
+        || host.ends_with(".lan")
+        || host.ends_with(".home.arpa")
+}
+
+/// What the harness will do with this turn's pictures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Plan {
+    /// The bytes go to the turn's own model.
+    Native,
+    /// The bytes go to `route`; the turn model gets a description as text.
+    Describe { route: String },
+    /// The turn does not start. The sentence says why and what to do about it.
+    Refuse { sentence: String },
+}
+
+impl Plan {
+    pub fn refusal(&self) -> Option<&str> {
+        match self {
+            Plan::Refuse { sentence } => Some(sentence),
+            _ => None,
+        }
+    }
+}
+
+/// The facts a planner needs, all of which a surface can answer without asking a model anything.
+#[derive(Debug, Clone)]
+pub struct Choice<'a> {
+    pub mode: VisionMode,
+    /// The turn's model, named in a refusal so the reader knows which one cannot see.
+    pub model: &'a str,
+    /// How many pictures are on the turn. Zero means there is nothing to route.
+    pub pictures: usize,
+    /// Whether the turn's own provider declares vision.
+    pub turn_sees: bool,
+    /// The resolved `[vision] route`, if the config names one.
+    pub describe: Option<Describe>,
+    /// `[vision] allow_cloud`: let a description leave this machine.
+    pub allow_cloud: bool,
+}
+
+impl Choice<'_> {
+    pub fn plan(&self) -> Plan {
+        if self.pictures == 0 {
+            return Plan::Native;
+        }
+        match self.mode {
+            VisionMode::Native => {
+                if self.turn_sees {
+                    Plan::Native
+                } else {
+                    Plan::Refuse {
+                        sentence: no_native(self.model),
+                    }
+                }
+            }
+            VisionMode::Auto if self.turn_sees => Plan::Native,
+            VisionMode::Text | VisionMode::Auto => {
+                let Some(describe) = &self.describe else {
+                    return Plan::Refuse {
+                        sentence: no_route(self.mode, self.model),
+                    };
+                };
+                if !describe.sees {
+                    return Plan::Refuse {
+                        sentence: route_blind(self.mode, &describe.route),
+                    };
+                }
+                if !describe.local && !self.allow_cloud {
+                    return Plan::Refuse {
+                        sentence: cloud(&describe.route),
+                    };
+                }
+                Plan::Describe {
+                    route: describe.route.clone(),
+                }
+            }
+        }
+    }
+}
+
+/// `native` with a model that cannot see. Names the model and both ways out, because the reader
+/// is mid-task and the fix is one of two keystrokes.
+pub fn no_native(model: &str) -> String {
+    format!(
+        "{model} cannot see images — `/model` to one that can, or set `[vision] mode = \"text\"` \
+         and name a route that describes pictures in `[vision] route`"
+    )
+}
+
+fn no_route(mode: VisionMode, model: &str) -> String {
+    match mode {
+        VisionMode::Auto => format!(
+            "{model} does not declare vision and no `[vision] route` is set to describe the \
+             picture instead — set one, or `[vision] mode = \"native\"` with a model that can see"
+        ),
+        _ => "`[vision] mode = \"text\"` needs a route that describes pictures: set \
+              `[vision] route`, or `[vision] mode = \"native\"` with a model that can see"
+            .to_string(),
+    }
+}
+
+fn route_blind(mode: VisionMode, route: &str) -> String {
+    let why = if mode == VisionMode::Auto {
+        "and `auto` fell back to it because the turn's model does not declare vision"
+    } else {
+        ""
+    };
+    format!(
+        "`[vision] route = \"{route}\"` {why}{}— its manifest does not declare `vision = true`, \
+         so it would be sent a picture it cannot read",
+        if why.is_empty() { "" } else { " " }
+    )
+}
+
+/// The privacy gate. It is a refusal and not a warning because the thing it protects is a
+/// screenshot, and "it went to an API once" cannot be undone by reading a log.
+pub fn cloud(route: &str) -> String {
+    format!(
+        "`[vision] route = \"{route}\"` is not on this machine, and describing a picture there \
+         would send it off it — set `[vision] allow_cloud = true` if that is what you want"
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn describe(sees: bool, local: bool) -> Option<Describe> {
+        Some(Describe {
+            route: "sight".into(),
+            sees,
+            local,
+        })
+    }
+
+    fn choice(mode: VisionMode, turn_sees: bool, describe: Option<Describe>) -> Choice<'static> {
+        Choice {
+            mode,
+            model: "stub-stream",
+            pictures: 1,
+            turn_sees,
+            describe,
+            allow_cloud: false,
+        }
+    }
+
+    #[test]
+    fn native_sends_the_picture_to_a_model_that_declares_vision() {
+        let plan = choice(VisionMode::Native, true, None).plan();
+        assert_eq!(plan, Plan::Native);
+    }
+
+    #[test]
+    fn native_refuses_before_the_turn_when_the_model_cannot_see() {
+        let plan = choice(VisionMode::Native, false, describe(true, true)).plan();
+        let sentence = plan.refusal().expect("a refusal");
+        assert!(
+            sentence.starts_with("stub-stream cannot see images"),
+            "{sentence}"
+        );
+        assert!(sentence.contains("mode = \"text\""), "{sentence}");
+    }
+
+    #[test]
+    fn text_never_uses_the_turn_model_even_when_it_could_see() {
+        // The mode is a promise, not a preference: `text` on a vision model still describes.
+        let plan = choice(VisionMode::Text, true, describe(true, true)).plan();
+        assert_eq!(
+            plan,
+            Plan::Describe {
+                route: "sight".into()
+            }
+        );
+    }
+
+    #[test]
+    fn auto_is_native_when_the_turn_model_declares_vision_and_says_nothing_about_the_route() {
+        // A vision model plus an unreachable describe route is still a working configuration.
+        let plan = choice(VisionMode::Auto, true, None).plan();
+        assert_eq!(plan, Plan::Native);
+    }
+
+    #[test]
+    fn auto_falls_back_to_the_description() {
+        let plan = choice(VisionMode::Auto, false, describe(true, true)).plan();
+        assert_eq!(
+            plan,
+            Plan::Describe {
+                route: "sight".into()
+            }
+        );
+    }
+
+    #[test]
+    fn a_mode_that_needs_a_route_says_which_key_is_missing() {
+        let sentence = choice(VisionMode::Text, false, None)
+            .plan()
+            .refusal()
+            .expect("a refusal")
+            .to_string();
+        assert!(sentence.contains("[vision] route"), "{sentence}");
+        let auto = choice(VisionMode::Auto, false, None)
+            .plan()
+            .refusal()
+            .expect("a refusal")
+            .to_string();
+        // An `auto` refusal explains both halves: why the fallback happened and what is missing.
+        assert!(auto.contains("does not declare vision"), "{auto}");
+        assert!(auto.contains("[vision] route"), "{auto}");
+    }
+
+    #[test]
+    fn a_describe_route_that_cannot_see_is_refused_by_name() {
+        let sentence = choice(VisionMode::Text, false, describe(false, true))
+            .plan()
+            .refusal()
+            .expect("a refusal")
+            .to_string();
+        assert!(sentence.contains("vision = true"), "{sentence}");
+        assert!(sentence.contains("sight"), "{sentence}");
+    }
+
+    #[test]
+    fn a_route_off_this_machine_is_refused_until_allow_cloud() {
+        let plan = choice(VisionMode::Text, false, describe(true, false)).plan();
+        let sentence = plan.refusal().expect("a refusal").to_string();
+        assert!(sentence.contains("allow_cloud = true"), "{sentence}");
+
+        let mut allowing = choice(VisionMode::Text, false, describe(true, false));
+        allowing.allow_cloud = true;
+        assert_eq!(
+            allowing.plan(),
+            Plan::Describe {
+                route: "sight".into()
+            }
+        );
+    }
+
+    #[test]
+    fn no_pictures_means_no_decision_and_no_refusal() {
+        for mode in [VisionMode::Native, VisionMode::Text, VisionMode::Auto] {
+            let mut c = choice(mode, false, None);
+            c.pictures = 0;
+            assert_eq!(c.plan(), Plan::Native, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn local_means_this_machine_or_the_lan_and_nothing_else() {
+        for local in [
+            "http://127.0.0.1:18045/v1",
+            "http://localhost:18011/v1",
+            "http://[::1]:8080/v1",
+            "http://192.168.1.120:8080/v1",
+            "http://172.17.0.1:8899/",
+            "http://mmnuc:8080/v1",
+            "http://eclipse.local:8080/v1",
+            "http://box.lan/v1",
+        ] {
+            assert!(is_local_url(local), "{local} is local");
+        }
+        for remote in [
+            "https://api.openai.com/v1",
+            "https://ollama.com/v1",
+            "https://openrouter.ai/api/v1",
+            "not a url",
+            "",
+        ] {
+            assert!(!is_local_url(remote), "{remote} is not local");
+        }
+    }
+}

@@ -55,6 +55,7 @@ pub mod tools_session;
 pub mod tools_skills;
 pub mod update;
 pub mod usage;
+pub mod vision;
 pub mod yolo;
 
 pub use error::{Error, Result};
