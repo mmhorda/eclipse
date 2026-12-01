@@ -140,6 +140,23 @@ fn rule(f: &mut Frame, area: Rect) {
 /// How many wrapped lines of reasoning a folded block shows before the count takes over.
 const REASONING_PREVIEW: usize = 5;
 
+/// How many whole wrapped lines fit in `chars` characters, and whether the last one has to be cut.
+///
+/// `/reasoning clamp <n>` is a character budget, because that is what the five-line preview really
+/// is: a number of characters a folded block is allowed to show. Cutting on a line boundary keeps
+/// the preview readable; the one ellipsis marks that there was more.
+fn clamp_chars(wrapped: &[String], chars: usize) -> (usize, bool) {
+    let mut used = 0usize;
+    for (i, line) in wrapped.iter().enumerate() {
+        let len = line.chars().count();
+        if used + len > chars {
+            return (i, true);
+        }
+        used += len;
+    }
+    (wrapped.len(), false)
+}
+
 /// The same lines the pane is windowed from, for tests that need to see what a block renders as.
 #[cfg(test)]
 pub fn lines_for_test(app: &App, width: usize, height: usize) -> Vec<Line<'static>> {
@@ -321,24 +338,41 @@ fn build_lines_of(blocks: &[Block], app: &App, width: usize, height: usize) -> V
                 on_rule = *done;
             }
             Block::Reasoning { text, done } => {
+                // `/reasoning hide`: no block at all. Nothing is lost — the text is in the session —
+                // and a hidden block contributes no lines, so the printer's count stays honest.
+                let display = app.display_for(out_block_index);
+                if display.hidden() {
+                    continue;
+                }
                 let wrapped = wrap(text, width.saturating_sub(4));
                 // The fold state this block renders at: its own, once it has been printed, so a
                 // line already in the scrollback cannot change height under it. `^T` still opens
                 // the tail — everything not yet printed — which is the only part it can.
-                let open = app.fold_for(out_block_index);
+                let open = app.fold_for(out_block_index) || display.unfolded();
                 // Folded, the block is a status line, not a wall of dim text: five lines and a
                 // count that grows while the model is still going, which is what tells a person
-                // the run is alive. `^T` opens it for good.
+                // the run is alive. `^T` opens it for good, and `/reasoning full` keeps it open.
+                // `/reasoning clamp <n>` caps the preview by characters and marks the cut.
+                let cut = display.clamp().map(|chars| clamp_chars(&wrapped, chars));
                 let shown: &[String] = if open {
                     &wrapped
                 } else {
-                    &wrapped[..wrapped.len().min(REASONING_PREVIEW)]
+                    match &cut {
+                        Some(cut) => &wrapped[..wrapped.len().min(cut.0)],
+                        None => &wrapped[..wrapped.len().min(REASONING_PREVIEW)],
+                    }
                 };
                 for (i, l) in shown.iter().enumerate() {
                     let head = if i == 0 { "💭 " } else { "  " };
+                    // One ellipsis where a character clamp cut the preview, so the truncation is
+                    // visible in the text rather than only in the count below it.
+                    let body = match &cut {
+                        Some((_, true)) if !open && i + 1 == shown.len() => format!("{l}…"),
+                        _ => l.clone(),
+                    };
                     out.push(Line::from(vec![
                         Span::styled(format!("{indent}{head}"), Style::default().fg(FAINT)),
-                        Span::styled(l.clone(), Style::default().fg(DIM)),
+                        Span::styled(body, Style::default().fg(DIM)),
                     ]));
                 }
                 let hidden = wrapped.len().saturating_sub(shown.len());
@@ -1936,6 +1970,65 @@ mod tests {
                 assert!(w <= width, "{w} > {width}");
             }
         }
+    }
+
+    /// `#227`: `/reasoning hide|full|clamp <n>` is the screen's dial, and it is tested where the
+    /// screen draws — a preview of five lines, the whole block, nothing at all, and a character cap
+    /// with one ellipsis.
+    #[test]
+    fn the_reasoning_dial_changes_what_the_transcript_draws() {
+        use crate::reasoning_cli::{Live, Mode};
+        let long: String = (0..12)
+            .map(|i| format!("thought line {i}\n"))
+            .collect::<String>();
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.blocks.push(app::Block::Reasoning {
+            text: long,
+            done: true,
+        });
+        let dial: eclipse_core::reasoning::Shared =
+            std::sync::Arc::new(eclipse_core::reasoning::Dial::new(None));
+
+        // Folded by default: a preview and a count.
+        let folded = text_of(&transcript_lines(&app, 80, 24));
+        assert!(folded.contains("thought line 0"), "{folded}");
+        assert!(folded.contains("line(s)"), "the count takes over: {folded}");
+
+        // Whole: every line, no count to open.
+        app.reasoning = Some(Live::bare(std::sync::Arc::clone(&dial)));
+        if let Some(live) = app.reasoning.as_mut() {
+            live.display = Mode::Full;
+        }
+        let full = text_of(&transcript_lines(&app, 80, 24));
+        assert!(
+            full.contains("thought line 11"),
+            "the tail is drawn: {full}"
+        );
+
+        // Hidden: nothing at all, and the block contributes no lines.
+        if let Some(live) = app.reasoning.as_mut() {
+            live.display = Mode::Hidden;
+        }
+        let hidden = text_of(&transcript_lines(&app, 80, 24));
+        assert!(!hidden.contains("thought line"), "{hidden}");
+
+        // Clamped: a character budget, and one ellipsis where it was cut.
+        if let Some(live) = app.reasoning.as_mut() {
+            live.display = Mode::Clamp(40);
+        }
+        let clamped = text_of(&transcript_lines(&app, 80, 24));
+        assert!(clamped.contains("thought line 0"), "{clamped}");
+        assert!(clamped.contains("…"), "the cut is marked once: {clamped}");
+        assert_eq!(
+            clamped.matches('…').count(),
+            1,
+            "one ellipsis, not one per line: {clamped}"
+        );
     }
 
     #[test]

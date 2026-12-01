@@ -191,6 +191,17 @@ pub struct App {
     /// block above the watermark inserts lines the printer has already passed, and the next frame
     /// prints them again.
     pub fold: Vec<Option<bool>>,
+    /// `/reasoning`: what this screen draws, and the dial it writes to. `display` is the screen's
+    /// own — the plain REPL and the dashboard each have theirs — and it is frozen per printed block
+    /// in `frozen_display` for the same reason `fold` exists: a terminal only appends, so a block
+    /// already in the scrollback cannot change height under the pointer.
+    /// The dial and the screen's own mode; `None` in an interface built without a provider.
+    pub reasoning: Option<crate::reasoning_cli::Live>,
+    /// What the next request's route offers, as data: `/reasoning` answers for any level from this
+    /// without touching the agent.
+    pub reasoning_control: Option<eclipse_core::provider::Reasoning>,
+    /// The mode each printed block was rendered at, frozen like `fold`.
+    pub frozen_display: Vec<crate::reasoning_cli::Mode>,
     /// Set by `^T` when there is nothing left it can open in place: the printed, folded reasoning
     /// block whose text the next paint should append below everything. A terminal only appends, so
     /// this is the one honest way to show reasoning that is already behind the boundary.
@@ -648,6 +659,9 @@ impl App {
     pub fn new(status: Status, model: &str, workspace: &str, profile: Option<String>) -> Self {
         Self {
             blocks: Vec::new(),
+            reasoning: None,
+            reasoning_control: None,
+            frozen_display: Vec::new(),
             input: String::new(),
             cursor: 0,
             history: History::default(),
@@ -1379,6 +1393,21 @@ impl App {
             .unwrap_or(self.show_thinking)
     }
 
+    /// What `/reasoning`'s display flag says for one block: its frozen value once printed, the live
+    /// one before that. Same rule as [`App::fold_for`], for the same reason — a printed block cannot
+    /// change height in the terminal's scrollback.
+    pub fn display_for(&self, index: usize) -> crate::reasoning_cli::Mode {
+        if index < self.printed {
+            if let Some(frozen) = self.frozen_display.get(index) {
+                return *frozen;
+            }
+        }
+        self.reasoning
+            .as_ref()
+            .map(|live| live.display)
+            .unwrap_or(crate::reasoning_cli::Mode::Folded)
+    }
+
     /// Freeze everything before `upto` at the fold state it is about to be printed with.
     pub fn freeze_printed(&mut self, upto: usize) {
         if self.fold.len() < self.blocks.len() {
@@ -1387,6 +1416,23 @@ impl App {
         for slot in self.fold.iter_mut().take(upto) {
             if slot.is_none() {
                 *slot = Some(self.show_thinking);
+            }
+        }
+        // The display mode is frozen with it, and only for the blocks being printed now: `/reasoning
+        // hide` after a turn must not retract lines the terminal already holds, and `/reasoning
+        // full` must not claim to open them.
+        if self.frozen_display.len() < self.blocks.len() {
+            self.frozen_display
+                .resize(self.blocks.len(), crate::reasoning_cli::Mode::Folded);
+        }
+        let live = self
+            .reasoning
+            .as_ref()
+            .map(|live| live.display)
+            .unwrap_or(crate::reasoning_cli::Mode::Folded);
+        for i in self.printed..upto {
+            if let Some(slot) = self.frozen_display.get_mut(i) {
+                *slot = live;
             }
         }
         self.printed = upto;

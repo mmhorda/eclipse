@@ -1644,6 +1644,7 @@ you> ...
 | `/id` | print the current session id (`(none yet)` before the first message) |
 | `/profile` | which profile this session is, from which file, under which home (`/profile list` shows every profile) |
 | `/gateway`, `/platforms` | what the gateway is doing: its state and age, the port it serves and whether it answers, the jobs and the newest run |
+| `/reasoning` | how much the model thinks (`low` · `medium` · `high` · `none` …) and how much of it is drawn (`show` · `hide` · `clamp <n>`) |
 | `/yolo` | stop asking before every tool call, until `/yolo off` (`on` and `off` also work) |
 | `/status` | tokens, cache and timings for this process |
 | `/compress`, `/compact` | compact this session now: from the next message on, the first turn and the newest turns stay verbatim and the middle is the compiled handoff |
@@ -1796,6 +1797,74 @@ the gateway carries the dashboard API and the scheduler, and no messaging front 
 it — so what it prints is `platforms: none configured` and the columns one will have
 (`name · transport · state · requests carried`). An alias that pretended otherwise would be worse
 than no alias.
+
+## How much it thinks: `/reasoning`
+
+`[provider] reasoning_effort` is a file setting, so it took effect in the *next* process — which meant
+the one moment you want a different level, right after a turn that thought too little, was the one
+the running session could not do. `/reasoning` asks and changes it from inside the session:
+
+```console
+you> /reasoning
+effort: low
+  on this backend  xhigh → sends high
+  display          folded
+levels: none · minimal · low · medium · high · xhigh · max
+
+you> /reasoning high
+effort: high
+  sends high
+note: this session only — `--global high` writes config.toml and starts the next process with it
+```
+
+- **Effort is per request.** The level is read when the body is built, so `/reasoning high` changes
+  the very next request. `--global high` writes `provider.reasoning_effort` and starts the next
+  process with it; `default` drops the session override and puts the file back in charge.
+- **`none` is the off switch** on the backends that have one. So is `minimal` mapped to it where a
+  vendor says so.
+- **What the level becomes is the backend's answer, not this verb's.** Each provider profile
+  declares a vocabulary and a clamp, and the report says `xhigh → sends high` rather than echoing
+  the request. A backend that only switches thinking on and off says `no levels`; one that was
+  never described says `sent as-is`.
+- **Display is this process's screen.** `show` (also `full`) draws reasoning whole, `hide` draws
+  none of it, `clamp 200` folds to 200 characters and one ellipsis, and the default folds to five
+  lines with a count. None of it is written to `config.toml`; the dashboard keeps its own default,
+  because it is read on a different screen. A block already in the terminal's scrollback keeps the
+  shape it was printed at — `/reasoning` governs what comes next, for the same reason `^T` prints
+  an old block again instead of reaching back into it.
+- `/status` says `effort: high (this session; config.toml says low)` only while the two differ.
+
+### Where the per-backend knowledge lives
+
+Not in the binary. A provider profile — a plugin manifest that declares `[[provider_profile]]` — may
+also declare how its backend takes a reasoning effort, and what each model on it accepts:
+
+```toml
+[provider_profile.reasoning]
+field  = "reasoning_effort"      # dotted path into the request body
+levels = ["low", "medium", "high"]   # what this wire accepts, weakest first
+off    = "none"                  # the value that disables it; absent = cannot be switched off
+map    = { minimal = "low", xhigh = "high" }   # vendor renames, before the ladder
+default = "medium"               # sent when nothing is set; absent = send nothing
+
+[provider_profile.models]
+# This model has an off switch and no graded dial: every level measured the same.
+"mmnuc/gemma-4-12b-it-qat" = { field = "reasoning_effort", levels = [], off = "none" }
+# A model that does not reason at all:
+# "some-model" = false
+```
+
+`install.sh` writes two of these to `~/.eclipse/plugins/` — `provider-profile-llamacpp` and
+`provider-profile-ollama-cloud` — and never overwrites one you have edited. Point a provider at one
+with `profile = "llamacpp"` (or `"ollama-cloud"`). A manifest that declares nothing but provider
+profiles is loaded without being listed in `[plugins] enabled`: it cannot run anything, and one that
+is silently not loaded is a `/reasoning` that reports "no control" about a backend somebody already
+described.
+
+The levels in the shipped llama.cpp manifest were measured, not assumed: Inkling 2 Mini and PC1's
+125B answer a graded `reasoning_effort` (`low` thinks visibly less than `high`), gemma-4-12b-it-qat
+ignores the graded levels entirely and only obeys on/off, and `minimal` on a Qwen3-family template
+turns thinking *off* — which is why it is mapped to `low` rather than passed through.
 
 ## Background tasks: `/bg` and `/tasks`
 
@@ -2980,6 +3049,7 @@ row each (the command, its argument, one line of help; at most eight rows, then 
 | `/id` | show the current session id |
 | `/profile` | which profile, from which file, under which home (`/profile list` shows every profile) |
 | `/gateway`, `/platforms` | what the gateway is doing: state, age, port and whether it answers, job count and the newest run |
+| `/reasoning` | how much it thinks (`low` · `medium` · `high` · `none` …) and how much is drawn (`show` · `hide` · `clamp <n>`) |
 | `/yolo` | stop asking before every tool call, until `/yolo off` (`on` and `off` also work) |
 | `/status` | tokens, cache, timings for this process |
 | `/retry` | run the last question again — one question, another answer, nothing stored twice |

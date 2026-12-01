@@ -259,6 +259,10 @@ pub struct Agent {
     /// Shared with the `delegate` tool, so a child sent to the selected route uses the model
     /// the user switched to as well.
     model_override: Arc<Mutex<Option<String>>>,
+    /// How much the model thinks, read per request: `/reasoning` sets the session's level and the
+    /// provider asks this on every body it builds. Shared with every route this agent opened, so a
+    /// fallback hop does not revert to the configured level halfway through a turn.
+    reasoning: crate::reasoning::Shared,
     /// A route chosen at runtime, by `/model`'s provider step: the next run starts from it and
     /// the rest of the chain follows in configured order. `None` means the first route, which is
     /// what a chain is without anyone choosing.
@@ -589,6 +593,7 @@ impl Agent {
             chain_source: crate::config::ChainSource::Default,
             model_override: Arc::default(),
             route_override: Arc::default(),
+            reasoning: std::sync::Arc::new(crate::reasoning::Dial::new(None)),
             aux: Arc::clone(&provider),
             aux_name: None,
             delegate_name: None,
@@ -1126,8 +1131,13 @@ impl Agent {
             let mut cfg = cfg;
             cfg.model = name.clone();
             // Build it once to prove the name is acceptable; the result is dropped and the run
-            // will build its own.
-            OpenAiProvider::with_profiles(&cfg, &self.plugins.provider_profiles())?;
+            // will build its own. The dial goes in so the probe resolves the policy for *that*
+            // model — a model with no reasoning control is a different body, not a different name.
+            OpenAiProvider::with_dial(
+                &cfg,
+                &self.plugins.provider_profiles(),
+                Some(std::sync::Arc::clone(&self.reasoning)),
+            )?;
         }
         if let Ok(mut slot) = self.model_override.lock() {
             *slot = model;
@@ -1156,8 +1166,12 @@ impl Agent {
                 let mut cfg = cfg;
                 cfg.model = model;
                 let provider: Arc<dyn ChatProvider> = Arc::new(
-                    OpenAiProvider::with_profiles(&cfg, &self.plugins.provider_profiles())
-                        .map_err(|e| self.name_route(chosen, e))?,
+                    OpenAiProvider::with_dial(
+                        &cfg,
+                        &self.plugins.provider_profiles(),
+                        Some(std::sync::Arc::clone(&self.reasoning)),
+                    )
+                    .map_err(|e| self.name_route(chosen, e))?,
                 );
                 provider
             }
@@ -1266,14 +1280,20 @@ impl Agent {
         reporting: crate::hooks::Reporting,
     ) -> Result<Self> {
         let chain = cfg.chain()?;
+        // One dial for the whole session, built before any route is: every provider below reads the
+        // effort from it, so `/reasoning` reaches a fallback hop as readily as the first route.
+        let reasoning = std::sync::Arc::new(crate::reasoning::Dial::new(
+            cfg.provider.reasoning_effort.clone(),
+        ));
         let mut loaded = plugins::load(&cfg.plugins_dirs(env), &cfg.plugins.enabled)
             .with_scripts_dir(cfg.scripts_dir(env))
             .with_mcp(plugins::McpSettings::from_config(cfg));
         let mut routes = Vec::with_capacity(chain.routes.len());
         for route in &chain.routes {
-            let provider = OpenAiProvider::with_profiles(
+            let provider = OpenAiProvider::with_dial(
                 &route.config,
                 &loaded.provider_profiles(),
+                Some(std::sync::Arc::clone(&reasoning)),
             )
             .map_err(|e| match (chain.source, e) {
                 (crate::config::ChainSource::Default, e) => e,
@@ -1326,14 +1346,15 @@ impl Agent {
         // A provider of its own, so the aux request never shares a usage slot with the turn.
         let aux = match &chain.aux {
             Some(route) => {
-                let provider =
-                    OpenAiProvider::with_profiles(&route.config, &loaded.provider_profiles())
-                        .map_err(|e| match e {
-                            Error::Config(m) => {
-                                Error::Config(format!("aux route `{}`: {m}", route.name))
-                            }
-                            e => e,
-                        })?;
+                let provider = OpenAiProvider::with_dial(
+                    &route.config,
+                    &loaded.provider_profiles(),
+                    Some(std::sync::Arc::clone(&reasoning)),
+                )
+                .map_err(|e| match e {
+                    Error::Config(m) => Error::Config(format!("aux route `{}`: {m}", route.name)),
+                    e => e,
+                })?;
                 Some(AgentRoute {
                     name: route.name.clone(),
                     config: route.config.clone(),
@@ -1370,11 +1391,63 @@ impl Agent {
         .with_delegate_route(chain.delegate.as_ref().map(|r| r.name.clone()))
         .with_hooks(loop_hooks)
         .with_plugins(loaded)
+        .with_reasoning(reasoning)
         .with_trace_content(cfg.agent.trace_content);
         Ok(match aux {
             Some(aux) => agent.with_aux_route(aux),
             None => agent,
         })
+    }
+
+    /// The session's reasoning dial: `/reasoning` sets it, every request reads it.
+    pub fn reasoning(&self) -> crate::reasoning::Shared {
+        std::sync::Arc::clone(&self.reasoning)
+    }
+
+    /// What a level becomes on the route the next request will use, in words.
+    ///
+    /// Read here rather than worked out by a front end: the policy comes from the profile the
+    /// provider will actually be built with (which a manifest may replace), and the model may have
+    /// its own entry in it. A front end that resolved this itself would be a second guess.
+    pub fn describe_effort(&self, level: Option<&str>) -> String {
+        crate::reasoning::sentence(self.reasoning_control().as_ref(), level)
+    }
+
+    /// The reasoning control the next request's route resolves to, as data: a front end that keeps
+    /// it can answer for any level without borrowing the agent.
+    pub fn reasoning_control(&self) -> Option<crate::provider::Reasoning> {
+        use crate::provider::ProviderProfile;
+        let (cfg, model) = self.report_route()?;
+        ProviderProfile::resolve(
+            cfg.profile.as_deref().unwrap_or("openai"),
+            &self.plugins.provider_profiles(),
+        )
+        .ok()
+        .map(|profile| profile.reasoning_for(&model))
+    }
+
+    /// The provider configuration and model the next request would use, for a report.
+    fn report_route(&self) -> Option<(crate::config::ProviderConfig, String)> {
+        let chosen = self.selected_index();
+        let base = match self.routes.get(chosen) {
+            Some(route) => route.config.clone(),
+            None => self.effective_cfg()?,
+        };
+
+        let model = self
+            .model_override
+            .lock()
+            .ok()
+            .and_then(|m| m.clone())
+            .unwrap_or_else(|| base.model.clone());
+        Some((base, model))
+    }
+
+    /// Use this dial instead of the one [`Agent::new`] made. The builder hands in the dial it gave
+    /// every route, so the fronts and the providers are looking at the same number.
+    pub fn with_reasoning(mut self, dial: crate::reasoning::Shared) -> Self {
+        self.reasoning = dial;
+        self
     }
 
     pub fn store(&self) -> &SessionStore {

@@ -1,0 +1,32 @@
+# Ollama Cloud, over its OpenAI-compatible wire at https://ollama.com/v1.
+#
+#   [provider]
+#   base_url = "https://ollama.com/v1"
+#   profile  = "ollama-cloud"
+#
+# Notes that cost somebody an afternoon:
+#   * `minimal` is rejected with HTTP 400 on this wire; `map` sends `low` instead so a request for
+#     "a little thinking" arrives as the least thinking the endpoint actually has.
+#   * `max` is real but undocumented (it is what `xhigh` means here). Sending `xhigh` itself is a
+#     400, which is why the ladder tops out at `max` for this profile.
+#   * Thinking defaults ON. The only off switch is a top-level `reasoning_effort: "none"` — the
+#     `think: false` that Ollama's native API takes is ignored here, and is deliberately not sent.
+name = "provider-profile-ollama-cloud"
+version = "0.1.0"
+api = 1
+description = "Ollama Cloud wire profile: xhigh->max, minimal->low, reasoning_effort:none as the off switch"
+
+[[provider_profile]]
+name = "ollama-cloud"
+tool_choice = true
+stream_usage = true
+max_tokens_field = "max_tokens"
+
+[provider_profile.reasoning]
+field = "reasoning_effort"
+levels = ["low", "medium", "high", "max"]
+off = "none"
+
+[provider_profile.reasoning.map]
+minimal = "low"
+xhigh = "max"

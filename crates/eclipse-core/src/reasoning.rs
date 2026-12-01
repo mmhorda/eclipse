@@ -1,0 +1,632 @@
+//! How much a model thinks, and where the number goes.
+//!
+//! Two halves, and the split is the point. **What the user asks for** is one ladder, shared by every
+//! backend: `none < minimal < low < medium < high < xhigh < max`. **What a backend accepts** is not
+//! knowable from here — llama.cpp takes a graded `reasoning_effort` on some models and ignores it on
+//! others, a bool-valued chat-template kwarg is the only switch on a third, and an endpoint may
+//! reject a level with a 400 — so it is *declared*, per provider profile and per model, in an
+//! editable manifest (see the `[[provider_profile.reasoning]]` table). This module holds the math
+//! and the manifest shape; the manifests hold the knowledge.
+//!
+//! The clamping rule is borrowed from Hermes' `agent/reasoning_effort.clamp_effort`, and the
+//! per-model mapping shape from Pi's `thinkingLevelMap` — both are the same idea: a requested level
+//! resolves to a level *this* wire has, never upward, and a level that maps to nothing is omitted
+//! rather than guessed.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// The ladder, weakest first. A request is clamped *down* it and never up: a level a backend does
+/// not have must not quietly cost more than the one that was asked for.
+pub const LADDER: &[&str] = &["none", "minimal", "low", "medium", "high", "xhigh", "max"];
+
+/// The levels a `/reasoning` argument may name. `none` is here because it is also the off switch on
+/// every backend measured so far; a manifest that has no disable maps it to nothing instead.
+pub fn is_level(word: &str) -> bool {
+    LADDER.contains(&word.trim().to_lowercase().as_str())
+}
+
+fn rank(level: &str) -> Option<usize> {
+    LADDER.iter().position(|l| *l == level)
+}
+
+/// What a backend's reasoning field takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    /// Graded: the level itself goes on the wire (`reasoning_effort: "high"`).
+    #[default]
+    Level,
+    /// A bool-valued switch (`chat_template_kwargs: {enable_thinking: true}`): every graded level
+    /// means "on", the off level means "off", and there is nothing in between to send.
+    Bool,
+}
+
+/// One backend's reasoning policy, as a manifest declares it.
+///
+/// ```toml
+/// [provider_profile.reasoning]
+/// field  = "reasoning_effort"     # dotted path on the request body
+/// kind   = "level"                # "level" (default) or "bool"
+/// off    = "none"                 # level kind: what turns it off
+/// levels = ["low", "medium", "high"]
+/// map    = { minimal = "low", xhigh = "high" }
+/// default = "medium"              # when nothing was set; absent = send nothing
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Policy {
+    /// Dotted path into the request body: `reasoning_effort`, or
+    /// `chat_template_kwargs.enable_thinking`.
+    pub field: String,
+    #[serde(default)]
+    pub kind: Kind,
+    /// The level that disables reasoning. `None` = this backend cannot be switched off.
+    #[serde(default)]
+    pub off: Option<String>,
+    /// The graded levels this wire accepts, weakest first. Empty = it has no graded dial (on/off
+    /// only, or nothing at all).
+    #[serde(default)]
+    pub levels: Vec<String>,
+    /// Declared vendor mappings, consulted before the ladder: `minimal = "low"`, `xhigh = "high"`.
+    #[serde(default)]
+    pub map: BTreeMap<String, String>,
+    /// What to send when the user set nothing. Absent = send nothing and let the server default
+    /// apply — which is the honest default, because an endpoint's own default is not ours to guess.
+    #[serde(default)]
+    pub default: Option<String>,
+}
+
+/// What one request should carry, and what can be said about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Wire {
+    /// Put this value at the policy's field. `true`/`false` for a bool field, a string for a level.
+    Set(serde_json::Value),
+    /// Send nothing: the backend has no dial for this ask (or no dial at all).
+    Omit(Omitted),
+}
+
+/// Why nothing is being sent — the sentence `/reasoning` prints instead of pretending.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Omitted {
+    /// The policy has no field at all: this model does not reason, or nobody declared how it does.
+    NoPolicy,
+    /// A graded level was asked of a backend with no graded levels (it has an off switch only).
+    NoLevels,
+    /// The level resolves to nothing on this wire (its `map` says `null`, or it is not on the
+    /// ladder and not in `levels`).
+    NotOnThisWire,
+    /// Nothing was asked and the policy declares no default.
+    NothingAsked,
+}
+
+impl Wire {
+    /// The body patch this puts on the wire, as one dotted key.
+    pub fn body(&self, policy: &Policy) -> serde_json::Value {
+        match self {
+            Wire::Set(value) => put(&policy.field, value.clone()),
+            Wire::Omit(_) => serde_json::json!({}),
+        }
+    }
+}
+
+/// `{"a.b": v}` as a nested object: `{"a": {"b": v}}`.
+fn put(field: &str, value: serde_json::Value) -> serde_json::Value {
+    let mut parts: Vec<&str> = field.split('.').filter(|p| !p.is_empty()).collect();
+    let Some(last) = parts.pop() else {
+        return serde_json::json!({});
+    };
+    let mut out = serde_json::json!({ last: value });
+    for part in parts.into_iter().rev() {
+        out = serde_json::json!({ part: out });
+    }
+    out
+}
+
+impl Policy {
+    /// The real OpenAI API's graded vocabulary. No off switch: `reasoning_effort: "none"` is not
+    /// something that endpoint accepts, and inventing it would be a 400.
+    pub fn openai() -> Self {
+        Self {
+            field: "reasoning_effort".into(),
+            kind: Kind::Level,
+            off: None,
+            levels: vec![
+                "minimal".into(),
+                "low".into(),
+                "medium".into(),
+                "high".into(),
+            ],
+            map: BTreeMap::new(),
+            default: None,
+        }
+    }
+
+    /// What a llama.cpp server was measured to take on this fleet: a graded dial on some models,
+    /// `none` as the off switch everywhere, `minimal` silently meaning "no thinking", and nothing
+    /// above `high`. A model that ignores the graded levels overrides this in a manifest.
+    pub fn llamacpp() -> Self {
+        let mut map = BTreeMap::new();
+        map.insert("minimal".to_string(), "low".to_string());
+        map.insert("xhigh".to_string(), "high".to_string());
+        map.insert("max".to_string(), "high".to_string());
+        Self {
+            field: "reasoning_effort".into(),
+            kind: Kind::Level,
+            off: Some("none".into()),
+            levels: vec!["low".into(), "medium".into(), "high".into()],
+            map,
+            default: None,
+        }
+    }
+
+    /// Whether this backend has any reasoning control at all.
+    pub fn has_dial(&self) -> bool {
+        !self.field.is_empty() && (self.off.is_some() || !self.levels.is_empty())
+    }
+
+    /// Whether it has graded levels, as opposed to only off/on.
+    pub fn has_levels(&self) -> bool {
+        !self.levels.is_empty()
+    }
+
+    /// The effort in force when nothing was asked *and* nothing was configured.
+    pub fn default_effort(&self) -> Option<&str> {
+        self.default.as_deref()
+    }
+
+    /// Resolve a requested level into what this request carries.
+    pub fn resolve(&self, requested: Option<&str>) -> Wire {
+        if !self.has_dial() {
+            return Wire::Omit(Omitted::NoPolicy);
+        }
+        let asked = requested
+            .map(|r| r.trim().to_lowercase())
+            .filter(|r| !r.is_empty());
+        let Some(asked) = asked.or_else(|| self.default_effort().map(str::to_string)) else {
+            return Wire::Omit(Omitted::NothingAsked);
+        };
+        if asks_off(&asked, self) {
+            return match self.off_value() {
+                Some(value) => Wire::Set(value),
+                None => Wire::Omit(Omitted::NotOnThisWire),
+            };
+        }
+        match self.kind {
+            Kind::Bool => match self.on_value() {
+                Some(value) => Wire::Set(value),
+                None => Wire::Omit(Omitted::NotOnThisWire),
+            },
+            Kind::Level => {
+                if !self.has_levels() {
+                    // An off switch and nothing else: an enabled ask has nowhere to go. Sending
+                    // the level anyway is how a "high" that changed nothing gets reported as if it
+                    // had worked.
+                    return Wire::Omit(Omitted::NoLevels);
+                }
+                match clamp(&asked, self) {
+                    Some(level) => Wire::Set(serde_json::Value::String(level)),
+                    None => Wire::Omit(Omitted::NotOnThisWire),
+                }
+            }
+        }
+    }
+
+    /// A sentence for a report: what this ask becomes on this backend.
+    pub fn describe(&self, requested: Option<&str>) -> String {
+        if !self.has_dial() {
+            return "no reasoning control on this backend".to_string();
+        }
+        let asked = requested
+            .map(|r| r.trim().to_lowercase())
+            .filter(|r| !r.is_empty())
+            .or_else(|| self.default_effort().map(str::to_string));
+        let Some(asked) = asked else {
+            return "not sent: nothing asked and this backend declares no default".to_string();
+        };
+        match self.resolve(Some(&asked)) {
+            Wire::Set(serde_json::Value::String(clamped)) if clamped == asked => {
+                format!("sends {clamped}")
+            }
+            // A clamp is said out loud: a report that echoed the request would claim a level this
+            // backend does not have.
+            Wire::Set(serde_json::Value::String(clamped)) => format!("{asked} → sends {clamped}"),
+            Wire::Set(serde_json::Value::Bool(true)) => "sends thinking on".to_string(),
+            Wire::Set(serde_json::Value::Bool(false)) => "sends thinking off".to_string(),
+            Wire::Set(_) => "sends it".to_string(),
+            Wire::Omit(Omitted::NoLevels) => {
+                "not sent: this backend has no levels, only on or off".to_string()
+            }
+            Wire::Omit(Omitted::NotOnThisWire) => {
+                format!("not sent: {asked} is not a level this backend takes")
+            }
+            Wire::Omit(Omitted::NothingAsked) => "not sent: nothing asked".to_string(),
+            Wire::Omit(Omitted::NoPolicy) => "no reasoning control on this backend".to_string(),
+        }
+    }
+
+    fn off_value(&self) -> Option<serde_json::Value> {
+        match self.kind {
+            Kind::Bool => Some(serde_json::Value::Bool(false)),
+            Kind::Level => self
+                .off
+                .as_ref()
+                .map(|off| serde_json::Value::String(off.clone())),
+        }
+    }
+
+    fn on_value(&self) -> Option<serde_json::Value> {
+        match self.kind {
+            Kind::Bool => Some(serde_json::Value::Bool(true)),
+            Kind::Level => self.levels.first().cloned().map(serde_json::Value::String),
+        }
+    }
+}
+
+/// Whether this ask is the off switch — by name, or by a declared `map` that points at it.
+fn asks_off(asked: &str, policy: &Policy) -> bool {
+    if asked == "none" {
+        return true;
+    }
+    match (policy.map.get(asked), policy.off.as_deref()) {
+        (Some(mapped), Some(off)) => mapped == off,
+        _ => false,
+    }
+}
+
+/// The nearest level this wire has, never stronger than the one asked for.
+///
+/// Verbatim when supported; a declared `map` wins over the ladder; otherwise the nearest *weaker*
+/// supported level, and only when nothing weaker exists the weakest supported one. `none` is never
+/// a degradation target: clamping an enabled ask down to it would silently switch thinking off.
+fn clamp(asked: &str, policy: &Policy) -> Option<String> {
+    // Verbatim against the *declared* list, whatever the levels are called: a custom endpoint's
+    // bespoke name (`turbo`) is a level, even though it is not a rung of our ladder.
+    if let Some(level) = policy
+        .levels
+        .iter()
+        .find(|level| level.to_lowercase() == asked)
+    {
+        return Some(level.clone());
+    }
+    if let Some(mapped) = policy.map.get(asked) {
+        let known = policy
+            .levels
+            .iter()
+            .find(|level| level.as_str() == mapped.as_str());
+        return Some(known.cloned().unwrap_or_else(|| mapped.clone()));
+    }
+    // Clamping needs the ladder: only a named rung has a "nearest weaker" one.
+    let supported: Vec<&String> = policy
+        .levels
+        .iter()
+        .filter(|level| rank(&level.to_lowercase()).is_some())
+        .collect();
+    if supported.is_empty() {
+        return None;
+    }
+    let asked_rank = rank(asked)?;
+    let mut weaker: Vec<&&String> = supported
+        .iter()
+        .filter(|level| level.to_lowercase() != "none")
+        .filter(|level| {
+            rank(&level.to_lowercase())
+                .map(|r| r < asked_rank)
+                .unwrap_or(false)
+        })
+        .collect();
+    weaker.sort_by_key(|level| rank(&level.to_lowercase()));
+    if let Some(best) = weaker.pop() {
+        return Some((**best).clone());
+    }
+    let mut any: Vec<&&String> = supported
+        .iter()
+        .filter(|level| level.to_lowercase() != "none")
+        .collect();
+    any.sort_by_key(|level| rank(&level.to_lowercase()));
+    any.first().map(|level| (**level).clone())
+}
+
+/// The effort a request carries, read **per request**.
+///
+/// The issue this exists for: `[provider] reasoning_effort` is copied into the client's options when
+/// the client is built, so the one moment you want a different level — right after a turn that
+/// thought too little — is the one the running session cannot do. So the configured level stays the
+/// *default*, and a session override sits in front of it, in an `Arc` shared by every route the
+/// session opened.
+#[derive(Debug, Default)]
+pub struct Dial {
+    /// `[provider] reasoning_effort`, as loaded.
+    configured: Option<String>,
+    /// `/reasoning <level>` for this process. `None` = follow the configuration; `Some(None)` =
+    /// follow it *and* ignore it, which is what `/reasoning default` means after a session override.
+    session: std::sync::Mutex<Option<Option<String>>>,
+}
+
+impl Dial {
+    pub fn new(configured: Option<String>) -> Self {
+        Self {
+            configured: configured
+                .map(|c| c.trim().to_lowercase())
+                .filter(|c| !c.is_empty()),
+            session: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// What the next request should ask for: the session's override, else the configuration.
+    pub fn effort(&self) -> Option<String> {
+        let session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        match session.as_ref() {
+            Some(level) => level.clone(),
+            None => self.configured.clone(),
+        }
+    }
+
+    /// `/reasoning <level>`: from the next request on, in this process only.
+    pub fn set_session(&self, level: Option<String>) {
+        let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        *session = Some(level.map(|l| l.trim().to_lowercase()));
+    }
+
+    /// Drop the override: the configuration is in force again.
+    pub fn clear_session(&self) {
+        let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        *session = None;
+    }
+
+    /// What was configured, for a report that has to say "the same as the file".
+    pub fn configured(&self) -> Option<&str> {
+        self.configured.as_deref()
+    }
+
+    /// Whether a session override is in force.
+    pub fn overridden(&self) -> bool {
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some()
+    }
+}
+
+/// A dial every route of one session shares.
+pub type Shared = std::sync::Arc<Dial>;
+
+/// One sentence for a level, given the control a route resolved to. The single wording for
+/// `/reasoning`, the launch panel and the readout, so a clamp is described the same way wherever it
+/// is reported.
+///
+/// `None` means this agent could not resolve a profile at all — not "no reasoning control", which
+/// is [`crate::provider::Reasoning::Off`].
+pub fn sentence(control: Option<&crate::provider::Reasoning>, level: Option<&str>) -> String {
+    use crate::provider::Reasoning;
+    match control {
+        None => "unknown: this agent has no provider configuration to describe".to_string(),
+        Some(Reasoning::Policy(policy)) => policy.describe(level),
+        Some(Reasoning::Off) => "no reasoning control on this model".to_string(),
+        Some(Reasoning::Undeclared) => match level {
+            Some(_) => "sent as-is (this backend declares no reasoning control)".to_string(),
+            None => "not sent: nothing was asked and nothing is configured".to_string(),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_session_override_wins_over_the_configured_level_until_it_is_cleared() {
+        let dial = Dial::new(Some("low".into()));
+        assert_eq!(dial.effort().as_deref(), Some("low"));
+        assert!(!dial.overridden());
+        dial.set_session(Some(" HIGH ".into()));
+        assert_eq!(
+            dial.effort().as_deref(),
+            Some("high"),
+            "trimmed, lowercased"
+        );
+        assert!(dial.overridden());
+        dial.clear_session();
+        assert_eq!(
+            dial.effort().as_deref(),
+            Some("low"),
+            "the configuration is back in force"
+        );
+        assert!(!dial.overridden());
+    }
+
+    /// `/reasoning default` after a session override asks for *nothing*, which is not the same as
+    /// asking for what the file says.
+    #[test]
+    fn an_explicit_absence_is_a_decision_not_a_fallthrough() {
+        let dial = Dial::new(Some("low".into()));
+        dial.set_session(None);
+        assert_eq!(dial.effort(), None);
+        assert!(dial.overridden(), "the override is still a decision");
+        dial.clear_session();
+        assert_eq!(dial.effort().as_deref(), Some("low"));
+    }
+
+    #[test]
+    fn an_unset_configuration_means_no_effort_is_asked_for() {
+        let dial = Dial::new(None);
+        assert_eq!(dial.effort(), None);
+        assert_eq!(dial.configured(), None);
+        let blank = Dial::new(Some("   ".into()));
+        assert_eq!(blank.effort(), None, "blank is absent, not a level");
+    }
+
+    fn level_policy(levels: &[&str]) -> Policy {
+        Policy {
+            field: "reasoning_effort".into(),
+            kind: Kind::Level,
+            off: Some("none".into()),
+            levels: levels.iter().map(|l| l.to_string()).collect(),
+            map: BTreeMap::new(),
+            default: None,
+        }
+    }
+
+    fn set(value: &str) -> Wire {
+        Wire::Set(serde_json::Value::String(value.into()))
+    }
+
+    #[test]
+    fn a_level_the_wire_has_is_sent_verbatim() {
+        let p = level_policy(&["low", "medium", "high"]);
+        assert_eq!(p.resolve(Some("high")), set("high"));
+        assert_eq!(p.resolve(Some("low")), set("low"));
+    }
+
+    /// Clamping goes down, never up: asking for a level a backend does not have must not cost more
+    /// than asking for one it does.
+    #[test]
+    fn a_level_it_does_not_have_clamps_to_the_nearest_weaker_one() {
+        let three = level_policy(&["low", "medium", "high"]);
+        assert_eq!(three.resolve(Some("xhigh")), set("high"));
+        assert_eq!(three.resolve(Some("max")), set("high"));
+        // Nothing weaker than `low`: the floor is the closest honest answer.
+        let floor = level_policy(&["medium", "high"]);
+        assert_eq!(floor.resolve(Some("low")), set("medium"));
+        // And `minimal` on a wire that starts at `low`.
+        assert_eq!(three.resolve(Some("minimal")), set("low"));
+    }
+
+    /// `none` is the off switch, not a degradation target — and a wire that cannot be switched off
+    /// says so rather than sending a level that would look like it had.
+    #[test]
+    fn off_is_its_own_answer_and_never_a_clamp_target() {
+        let p = level_policy(&["low", "medium", "high"]);
+        assert_eq!(p.resolve(Some("none")), set("none"));
+        let mut no_off = level_policy(&["low", "high"]);
+        no_off.off = None;
+        assert_eq!(
+            no_off.resolve(Some("none")),
+            Wire::Omit(Omitted::NotOnThisWire)
+        );
+    }
+
+    /// A declared mapping wins over the ladder, which is how a vendor's bespoke naming is
+    /// expressed without inventing a rung for it.
+    #[test]
+    fn a_declared_mapping_is_consulted_before_the_ladder() {
+        let mut p = level_policy(&["low", "high", "max"]);
+        p.map.insert("medium".into(), "high".into());
+        p.map.insert("xhigh".into(), "max".into());
+        assert_eq!(
+            p.resolve(Some("medium")),
+            set("high"),
+            "K3-shaped: the middle rung is `high`"
+        );
+        assert_eq!(p.resolve(Some("xhigh")), set("max"));
+        // A mapping that points at the off value is the off switch.
+        let mut off_by_map = level_policy(&["low", "high", "max"]);
+        off_by_map.map.insert("minimal".into(), "none".into());
+        assert_eq!(off_by_map.resolve(Some("minimal")), set("none"));
+    }
+
+    /// A bool-valued backend has an on and an off, and nothing else; a graded ask is omitted with a
+    /// reason instead of being sent as `true` and reported as "high".
+    #[test]
+    fn a_bool_backend_sends_on_or_off_and_says_when_it_has_no_levels() {
+        let p = Policy {
+            field: "chat_template_kwargs.enable_thinking".into(),
+            kind: Kind::Bool,
+            off: Some("none".into()),
+            levels: vec!["low".into()],
+            map: BTreeMap::new(),
+            default: None,
+        };
+        assert_eq!(
+            p.resolve(Some("high")),
+            Wire::Set(serde_json::Value::Bool(true))
+        );
+        assert_eq!(
+            p.resolve(Some("none")),
+            Wire::Set(serde_json::Value::Bool(false))
+        );
+        assert_eq!(
+            p.describe(Some("high")),
+            "sends thinking on",
+            "the report says on, not `high`"
+        );
+    }
+
+    /// A backend with an off switch and no graded dial is the measured shape of gemma on llama.cpp:
+    /// every level it was sent produced the same number of reasoning tokens.
+    #[test]
+    fn an_off_only_backend_refuses_an_enabled_ask_by_name() {
+        let p = level_policy(&[]);
+        assert!(p.has_dial() && !p.has_levels());
+        assert_eq!(p.resolve(Some("high")), Wire::Omit(Omitted::NoLevels));
+        assert_eq!(p.resolve(Some("none")), set("none"));
+        assert!(p.describe(Some("high")).contains("no levels"));
+    }
+
+    #[test]
+    fn a_model_with_no_policy_gets_no_field_at_all() {
+        let p = Policy::default();
+        assert!(!p.has_dial());
+        assert_eq!(p.resolve(Some("high")), Wire::Omit(Omitted::NoPolicy));
+        assert_eq!(
+            p.describe(Some("high")),
+            "no reasoning control on this backend"
+        );
+    }
+
+    /// Nothing asked and no declared default: send nothing. A default that is *declared* is sent,
+    /// which is how "an unset effort leaves the endpoint's ceiling in charge" is fixed deliberately
+    /// rather than by accident.
+    #[test]
+    fn an_unasked_level_is_omitted_unless_the_manifest_declares_a_default() {
+        let mut p = level_policy(&["low", "medium", "high"]);
+        assert_eq!(p.resolve(None), Wire::Omit(Omitted::NothingAsked));
+        assert_eq!(p.describe(None).split(':').next(), Some("not sent"));
+        p.default = Some("medium".into());
+        assert_eq!(p.resolve(None), set("medium"));
+        assert_eq!(p.describe(None), "sends medium");
+    }
+
+    /// The field is a dotted path, so a backend that wants a nested object gets one.
+    #[test]
+    fn a_dotted_field_becomes_a_nested_body_key() {
+        let p = Policy {
+            field: "chat_template_kwargs.enable_thinking".into(),
+            kind: Kind::Bool,
+            off: Some("none".into()),
+            levels: Vec::new(),
+            map: BTreeMap::new(),
+            default: None,
+        };
+        assert_eq!(
+            p.resolve(Some("none")).body(&p),
+            serde_json::json!({"chat_template_kwargs": {"enable_thinking": false}})
+        );
+        let flat = level_policy(&["high"]);
+        assert_eq!(
+            flat.resolve(Some("high")).body(&flat),
+            serde_json::json!({"reasoning_effort": "high"})
+        );
+    }
+
+    /// A bespoke level a custom endpoint invented is passed through rather than dropped: the ladder
+    /// is Hermes'/Pi's vocabulary, not a closed set every server agrees on.
+    #[test]
+    fn a_bespoke_level_passes_through_when_the_wire_lists_it() {
+        let p = level_policy(&["low", "turbo"]);
+        assert_eq!(p.resolve(Some("turbo")), set("turbo"));
+        // And one nobody lists is refused with the level named.
+        assert_eq!(p.resolve(Some("warp")), Wire::Omit(Omitted::NotOnThisWire));
+        assert!(p.describe(Some("warp")).contains("warp"));
+    }
+
+    #[test]
+    fn the_ladder_is_ordered_and_answers_what_it_accepts() {
+        for level in LADDER {
+            assert!(is_level(level), "{level}");
+        }
+        assert!(is_level(" HIGH "), "trimmed and lowercased");
+        assert!(!is_level("turbo"));
+        assert!(!is_level(""));
+    }
+}
