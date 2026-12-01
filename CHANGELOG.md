@@ -6,6 +6,21 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.12.0] — 2026-12-02
+
+### Added
+
+- **Sight: a picture on a turn, and three honest ways to send it** (`#346`). `[vision] mode` decides
+  who sees the bytes — `native` sends them to the turn's own model, `text` has `[vision] route`
+  describe them and gives the turn the description, `auto` picks by whether the manifest declares
+  `vision = true`. A picture is a content part on the wire (`image_url`), a `data:` URL in the store,
+  and the description is written beside it, so a session reopened later shows what was sent and does
+  not pay to describe it twice. `native` with a model that cannot see refuses the attach before the
+  turn, naming the model; a backend that declares vision and then refuses the part gets one
+  described retry. A describe route that is not on this machine needs `[vision] allow_cloud = true`.
+  The dashboard's `+` menu attaches a picture, and the transcript shows it with the turn that
+  carried it.
+
 ## [0.11.3] — 2026-12-01
 
 ### Fixed
