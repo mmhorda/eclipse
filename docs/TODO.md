@@ -99,7 +99,7 @@ gap, so nothing in M8 is open. The follow-up tail closed with it: **M5.4's lefto
 **The next two are new, and neither is started.** M24 and M25 below — settings you can change
 without editing TOML, and the gateway that keeps the whole thing running. **M23 is done**
 (`## M23 state`), and so is **M26** (`## M26 state`), which was the gap Max found between the two:
-cross-session search existed as a tool and never as a memory. The *Later* list keeps the auxiliaries (search, sight, hands) and the
+cross-session search existed as a tool and never as a memory. The *Later* list keeps the auxiliaries (search, hands — sight shipped with `[vision]`, `#346`) and the
 session-recall and self-knowledge requests; none of those has a design yet.
 
 **Still to build** — the whole of it, in the order above:
@@ -108,7 +108,7 @@ session-recall and self-knowledge requests; none of those has a design yet.
 |---|---|---|---|
 | **M24** | Settings in the TUI and the web, and `eclipse doctor` | every setting is still a file edit, and a typo is found by a command nobody runs | L |
 | **M25** | The gateway: one process, one unit, the API and the web on one pid | cron, the dashboard and the upgrade check are three things a person must remember to start | L |
-| — | The auxiliaries — search, sight, hands — behind a setup wizard | after installing, three senses are missing; each is a client for something already running locally | L |
+| — | The auxiliaries — search, hands — behind a setup wizard | after installing, two senses are missing; each is a client for something already running locally. **Sight shipped in 0.12.0** (`[vision]`, `#346`) | L |
 
 M1 → M2 → M4 is the spine: config decides where the files live, M2 defines what goes into
 the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved.
@@ -118,7 +118,7 @@ the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved
 **Released: 0.6.0 (2026-11-30)** — M23, M24, M25 and M26 are in it, and M25 shipped as the
 third binary (`eclipse-gateway`, its own crate; `eclipse-web` is the library plus a thin
 dashboard binary). What is left of the plan is the `Later` list, which starts with the
-auxiliaries (search, sight, hands) and the setup wizard that walks through them.
+auxiliaries (search, hands) and the setup wizard that walks through them.
 
 **State:** every milestone through **M23** is done. M23 landed after 0.4.1 and is unreleased; the
 plan for the three was agreed with Max on 2026-11-29, in the order he set: the two small
@@ -2659,7 +2659,8 @@ injected block itself says which session and row each line came from.
 Not milestones. Nothing here has a design yet, none of it blocks the order above, and all of it
 is a request rather than a plan: kept so it is not lost in a chat log.
 
-- **The auxiliaries: search, sight, hands — and a setup wizard that walks you through them.**
+- **The auxiliaries: search, hands — and a setup wizard that walks through them.** (Sight is done:
+  `[vision]`, `#346`.)
   After `eclipse` is installed it must be usable, which today means three things it cannot do:
   find something out (`fetch` needs a URL you already have; there is no search), look at an
   image (no `image_url` part in the wire, `read_file` refuses a picture), and drive a page

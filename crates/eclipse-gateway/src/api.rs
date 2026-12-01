@@ -210,6 +210,12 @@ pub async fn chat_completions(
         // A headless call: the session is tagged `api` and named from its opening message, and no
         // naming call is spent on a turn nobody is going to read in a list.
         title: false,
+        // `#346` ships sight for the agent's own turns. This endpoint takes OpenAI-shaped
+        // `messages` and flattens them to text, so a client's `image_url` part is not read here
+        // yet — it never was, and the flattening is what would have to change. Nothing is dropped
+        // silently: a body whose `content` is a parts array does not deserialize into a string and
+        // is refused.
+        images: Vec::new(),
     };
     let result = agent
         .run_with(Some(&session_id), &prompt, &DenyAll, &|_event| {}, &opts)
