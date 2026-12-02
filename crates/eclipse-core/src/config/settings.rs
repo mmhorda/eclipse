@@ -467,6 +467,10 @@ pub fn about(path: &str) -> &'static str {
         ("agent.output_schema", "A JSON Schema every reply must satisfy, as a path or inline JSON"),
         ("agent.system_prompt", "The standing instructions every run starts with, added to the built-in prompt rather than replacing it"),
         ("agent.trace_content", "Include prompts, arguments and results in trace spans"),
+        (
+            "agent.prompt_blocks",
+            "Standing prompt blocks after system_prompt: `auto` (per model family), a list of names, or `off`",
+        ),
         // [cli]
         ("cli.approval", "What an `ask` policy does: `ask` prompts, `auto` never does"),
         ("cli.clear_on_exit", "What an interactive exit does to the screen: `screen`, `all` or `off`"),

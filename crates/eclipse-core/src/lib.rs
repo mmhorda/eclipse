@@ -28,6 +28,7 @@ pub mod netguard;
 pub mod palette;
 pub mod paste;
 pub mod plugins;
+pub mod prompt_blocks;
 pub mod provider;
 pub mod reasoning;
 pub mod redact;
