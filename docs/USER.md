@@ -717,6 +717,12 @@ hooks, same workspace limits as a live turn — their results join the transcrip
 carries on from there. A denial arrives as the tool result, reason included, which is the whole
 point of giving one.
 
+**One call, one row, however it was routed.** A `[tools] deferred` tool is reachable only through
+`tool_call`, and that is the call the model actually issued — so it is the one recorded, and the
+answer unblocks it; the inner tool leaves no row of its own (`#369`). Before that fix the nested
+call's "not answered" was collapsed into an ordinary failure: the turn carried on, nothing appeared
+in `eclipse approve`, and the model was told something was waiting when nothing was.
+
 Three things it will not do:
 
 - **Guess.** A call nobody answered is never treated as approved, and resuming without an answer
@@ -1210,6 +1216,11 @@ current entries instead of overwriting anything, so the next attempt can prune r
 guess. Writes take a lock and replace the file atomically: the CLI and the dashboard cannot
 interleave, and a crash cannot leave half a file. Every change shows up in the transcript as
 `memory: …`, so nothing is remembered behind your back.
+
+`patch` needs `old` (the text that identifies the entry) and takes an optional `text`: **omitting
+it deletes the entry**, which is deliberate — and a `text` that is not a string is refused rather
+than read as "omitted", because the two outcomes are an edit and a deletion and only one of them
+can be undone.
 
 By hand:
 
@@ -2090,7 +2101,9 @@ sends: low → low · medium → medium · high → high · minimal → low · x
 with `profile = "llamacpp"` (or `"ollama-cloud"`). A manifest that declares nothing but provider
 profiles is loaded without being listed in `[plugins] enabled`: it cannot run anything, and one that
 is silently not loaded is a `/reasoning` that reports "no control" about a backend somebody already
-described.
+described. "Loaded" is not "enabled" there, and the difference is visible: a plugin loaded for its
+profiles gets no hooks, no tools, no prompt fragments and **no skills** — a `skills/` directory it
+ships stays invisible until you enable it.
 
 The levels in the shipped llama.cpp manifest were measured, not assumed: Inkling 2 Mini and PC1's
 125B answer a graded `reasoning_effort` (`low` thinks visibly less than `high`), gemma-4-12b-it-qat
@@ -2213,10 +2226,10 @@ The model can call:
 
 | Tool | Default | What it does |
 |------|---------|--------------|
-| `read_file` | `allow` | Read a UTF-8 regular file inside the workspace (output capped at `max_output_bytes`). |
+| `read_file` | `allow` | Read a UTF-8 regular file inside the workspace (output capped at `max_output_bytes`). Anything that is not a regular file — a directory, a socket, a FIFO — is refused before it is opened, because reading a FIFO with no writer blocks for ever; and a file that is not UTF-8 is an error at any size, not lossy text. A file cut at the cap keeps the text up to the character the cut landed in. |
 | `search_files` | `allow` | Find where something is, without reading files one at a time: a regex over the lines of every file under a path, or a glob over their names (see [Finding things](#finding-things)). |
 | `write_file` | `allow` | Create or overwrite a file inside the workspace, or inside the scripts directory (creates parent directories; no size limit on the content). |
-| `patch` | `allow` | Edit part of a file that already exists: the text to replace and the text to put there instead. The old text must occur exactly once, or `replace_all` says it meant every one. Returns a small diff. Indentation and trailing spaces are forgiven when nothing matches verbatim, and it says so. |
+| `patch` | `allow` | Edit part of a file that already exists: the text to replace and the text to put there instead. The old text must occur exactly once, or `replace_all` says it meant every one. Returns a small diff. Indentation and trailing spaces are forgiven when nothing matches verbatim, and it says so. The file keeps its mode (an executable script stays executable) and, if the path is a symlink, the **link stays a link** — the file it points at is what gets edited. |
 | `shell` | `ask` | Run a command in the workspace root with a timeout and output cap. An optional `cwd` runs it in another directory inside the workspace, in the scripts directory or inside a skill's own directory; any other directory is refused. The scripts directory is first on `PATH`. |
 | `script` | `ask` | List the scripts in your scripts directory, or run one by name (see [Scripts](#scripts)). A script can call back into the run's tools — see [Reaching tools from a script](#reaching-tools-from-a-script). |
 | `execute_code` | `ask` | Run a short program written for one job, from a temporary file that is deleted afterwards. Same sandbox and limits as `script`, and `sh`/`bash`/`python` by name. |
@@ -3163,6 +3176,14 @@ What to expect:
 - A tool whose name is already taken (`read_file`, `write_file` — the reference filesystem server
   has both) is **refused** with a warning that says which name and how to replace it. Use `prefix`
   or `override = true`.
+- **A name the endpoint cannot take is made safe, and you are told.** A server names its own tools,
+  and that name is copied into the `tools` array of every request; an OpenAI-compatible endpoint
+  rejects the *whole request* on the first name outside `[A-Za-z0-9_-]` or longer than 64 characters,
+  which used to leave the session unusable with an error naming the model rather than the server.
+  So `get repo` becomes `get_repo` and a 200-character name is cut to 64, with a note naming the
+  server — the model calls the safe name, and the server is still asked for the one it published.
+  A description is cut at 2000 characters and an input schema over 16 KiB is replaced by a plain
+  object, with `[truncated]` in the description: a tool's prompt cost is paid on every request.
 - A call that does not answer within `timeout_secs` is a tool error and the server is stopped; the
   next call starts a fresh one. A server that crashes is the same story: one failed call, and the
   next call restarts it. Stderr from the server is kept for the error message, so a server that
@@ -3196,10 +3217,15 @@ imports *tools*; a plugin is a process, and a process is what stdio gives you.
   `{"tool": "...", "arguments": {...}, "plugin": "...", "workspace": "/abs/path"}`.
   The model's arguments are passed through as it wrote them.
 - **environment**: a fixed minimum (`PATH`, `HOME`, `LANG`, `TZ`), plus the names in the
-  tool's `env`, plus `ECLIPSE_TOOL`, `ECLIPSE_ARGS` (the same JSON as stdin),
-  `ECLIPSE_WORKSPACE`, `ECLIPSE_PLUGIN_DIR` and `ECLIPSE_SCRIPTS_DIR` (where the agent's
+  tool's `env`, plus `ECLIPSE_TOOL`, `ECLIPSE_ARGS` (the same JSON as stdin, up to 64 KiB — see
+  below), `ECLIPSE_WORKSPACE`, `ECLIPSE_PLUGIN_DIR` and `ECLIPSE_SCRIPTS_DIR` (where the agent's
   scripts live; `PATH` is not changed for plugins). **The rest of the agent's environment
   is not passed**, so an API key in your shell is not exposed to plugin code by accident.
+  **stdin is the authoritative copy of the payload** (`#371`): one environment string cannot exceed
+  131072 bytes, and duplicating a larger payload into `ECLIPSE_ARGS` made `spawn` fail with `E2BIG`
+  — which a `before` hook then reported as "could not run", i.e. a refusal with no mention of size.
+  Above 64 KiB `ECLIPSE_ARGS` is not set at all; `ECLIPSE_ARGS_BYTES` carries the size instead, so
+  a plugin can tell "nothing" from "too big to duplicate". Read the payload from stdin.
 - **stdout** becomes the tool result (capped by `tools.max_output_bytes`); a non-zero exit
   is a tool error that carries stdout *and* stderr back to the model.
 

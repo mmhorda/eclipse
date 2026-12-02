@@ -6,6 +6,94 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.12.3] — 2026-12-02
+
+### Fixed
+
+- **A malformed `memory` patch no longer deletes the entry** (`#420`). `patch` takes an optional
+  `text`, and omitting it is the documented way to delete — but `args["text"].as_str().unwrap_or("")`
+  made a `text` that is *not a string* take the same path, so `{"action": "patch", "old": "x",
+  "text": 5}` deleted an entry silently, under an `allow` policy with no prompt and no undo. Absent
+  (or null) still deletes; anything else is refused with a message saying so.
+- **An MCP server can no longer exhaust memory one line at a time, and dies as a group** (`#418`).
+  `BufReader::lines()` grew a `Vec` to whatever the server sent, so one that never wrote a newline
+  could take the machine's memory before any cap existed; `read_line_capped` keeps at most 8 MiB of
+  a line and reports the drop. The reader-to-request channel is bounded, so a chatty server blocks
+  on its next write instead of queueing. And `Drop for Conn` killed only the direct child: a server
+  started through `npx` or `sh -c` is a grandchild that inherits the stdout pipe, so it outlived the
+  connection and held a reader thread blocked for the life of the process. Servers now run in their
+  own process group and the drop takes the tree.
+- **A plugin that is not enabled cannot expose its skills** (`#419`). A manifest that declares
+  nothing but provider profiles is loaded while *not* enabled — its wire settings are needed before
+  anyone opts in — and it was pushed into the same list as enabled plugins, which
+  `skills::roots_for` walked to add `<plugin>/skills` for every entry. A user-installed plugin with
+  a `skills/` directory on disk therefore had its skills visible without being turned on. `Plugin`
+  now carries `enabled`, set false on the profile-only path, and only an enabled plugin's skills are
+  roots.
+- **`read_file` refuses a FIFO instead of hanging the turn** (`#416`). The "not a regular file" check
+  ran *after* `open(2)`, and opening a FIFO with no writer blocks until somebody writes — so the check
+  was never reached, the tool call and the turn hung, and a blocking-pool thread went with them.
+  `/dev/stdin` is confined, but a FIFO inside the workspace is not, so this was reachable. The stat
+  now comes first and anything that is not a regular file is refused before it is opened. The same
+  tool answered a *binary* file with lossy garbage when it was over `max_output_bytes` and with an
+  error when it was under — one file, two answers depending on size, and the model reasoned about the
+  garbage. Not-UTF-8 is an error at any size now; the only exception is the character the cap cut in
+  half, whose prefix is kept.
+- **A remote MCP tool name can no longer break every request** (`#373`). A server names its own
+  tools, and those names were registered as published — straight into the `tools` array of every
+  chat request. An OpenAI-compatible endpoint rejects the *whole request* with a 400 on the first
+  name outside `[A-Za-z0-9_-]` or past 64 characters, so one third-party server advertising
+  `a.b` or `get repo` made the agent unusable for the session, with an error that named the model
+  rather than the server. Names are sanitised the way plugin command tools already were, with a
+  `problems` entry naming the server and the name actually used; the wire keeps the published name.
+  A description is capped at 2000 characters and an input schema over 16 KiB becomes a plain
+  object, marked in the description — a tool costs its prompt on every request.
+- **A patch keeps the file's mode, and edits through a symlink instead of replacing it** (`#374`).
+  `patch` and `skill_manage` write beside the target and rename over it, and the rename brought the
+  temp file's default mode with it: an executable script came back `0644`, so `./run.sh` — and
+  anything on the scripts `PATH` — stopped working while the edit reported success. A symlinked path
+  was replaced by a regular file, leaving the real file untouched, which is the opposite of what
+  "edit this path" means. Both keep the mode and resolve the link first, so the link stays a link
+  and the file it points at is what changes.
+- **A shell keyword, a quote or a backslash no longer hides the program** (`#372`). The classifier
+  takes the first word of each segment, and a loop starts its segment with `do`: `for f in *.o; do
+  rm "$f"; done` was read as `for`, `do`, `done`, so nothing was asked — and a loop over `rm` is
+  ordinary model output under a policy whose default word is `Dangerous`. `then`, `else`, `elif`,
+  `if`, `while`, `until`, `{`, `}`, `!` join the skip list; a leading `\` and shell quotes are
+  stripped, so `\rm x` and `'rm' x` are `rm` as the shell runs them. `-delete`/`--delete` is a shape
+  wherever it appears (`find . -delete`, `rsync -a --delete`), and `git push origin +main` — `-f`
+  spelled another way — is caught like `--force`.
+- **A replayed reply in a non-ASCII script no longer panics** (`#417`). The replay provider speaks a
+  recorded answer in two chunks, split at `text.len() / 2` — bytes, not characters — so a reply like
+  `日本語` (9 bytes) split at byte 4, inside `本`, and `--replay-cassette` died on a slice rather
+  than replaying. The split moves to the nearest character boundary below.
+- **A large payload no longer stops a plugin from starting** (`#371`). The whole call payload — and
+  for `after` hooks the output — was copied into `ECLIPSE_ARGS`, and one environment string cannot
+  exceed 131072 bytes: past it `spawn` failed with `E2BIG`, which every `before` hook reported as
+  "could not run", i.e. deny, with a message that never mentioned size. Above 64 KiB the variable is
+  not set and `ECLIPSE_ARGS_BYTES` carries the size instead; stdin was always the authoritative
+  copy. The stdin write also moved inside the run's timeout, so a plugin that never reads its input
+  and never exits can no longer hold the call on a full pipe.
+- **A deferral inside `tool_call` pauses the turn instead of failing quietly** (`#369`). A
+  `[tools] deferred` tool is reachable only through `tool_call`, and the nested call collapsed the
+  gate's "not answered yet" into an ordinary failure: no row reached `eclipse approve`, the turn
+  carried on, and the model was told something was waiting when nothing was. The deferral goes up
+  as the same "waiting" outcome a top-level call produces, and the outer call's id travels with it,
+  so the answer recorded against `tool_call` is the one a resumed run matches.
+- **A background child cannot keep the call alive** (`#368`). The output readers end at pipe EOF,
+  which is when the *last* holder of the write end closes it — and `sleep 1000 & echo started`
+  leaves that holder behind. `wait` returned in a millisecond, the guard was disarmed, and the turn
+  then sat in the drain for as long as the grandchild lived. The result of a finished child is
+  complete the moment it is reaped, so a pipe still quiet after half a second is abandoned: the
+  text read so far is returned with a sentence saying the call did not wait. `shell_isolate =
+  "process"` usually ends the holder with the namespace, which is why this only bit where
+  bubblewrap was missing.
+- **`replace_all` no longer panics on a needle that matches inside itself** (`#367`). A needle of
+  repeated lines (`x\nx\n` in a file of `x` lines) produced overlapping hits, and the walk that
+  applied them sliced `before[8..4]` — a panic out of a tool call and into the turn. The scan is
+  leftmost-first and non-overlapping, like `str::matches`, so a repeated pattern is one match at a
+  time rather than two shared bytes.
+
 ## [0.12.2] — 2026-12-02
 
 ### Fixed

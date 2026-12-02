@@ -372,13 +372,21 @@ impl Tool for ToolCall {
 
         // The funnel. Everything below this line is a direct call: same policy, same disabled
         // list, same hooks, same approval prompt (on the inner tool's own describe_call), same
-        // output cap, same malformed accounting.
+        // output cap, same malformed accounting. The outer call's id travels with it (`#369`): the
+        // answer that unblocks this call is recorded against `tool_call`, so the inner prompt has to
+        // name the same row or a resumed run can never match the decision it was given.
         let outcome = scope
             .registry
-            .dispatch_scoped(&name, &raw, scope.approver, None, scope.run)
+            .dispatch_scoped(&name, &raw, scope.approver, scope.call_id, scope.run)
             .await;
         if outcome.malformed {
             return Err(ToolError::InvalidArgs(outcome.output));
+        }
+        // `#369`: the gate has not answered. Collapsing this into a failure told the model a call
+        // was waiting while the turn carried on and no row reached `eclipse approve`; the deferral
+        // goes up instead, and the runtime records it and stops.
+        if outcome.deferred {
+            return Err(ToolError::Deferred(outcome.output));
         }
         if outcome.is_error {
             return Err(ToolError::Failed(outcome.output));
@@ -456,6 +464,59 @@ mod tests {
         approver: &dyn crate::tools::Approver,
     ) -> crate::tools::ToolOutcome {
         r.dispatch(name, &args.to_string(), approver).await
+    }
+
+    /// `#369`: with `--approvals-out`, a gated call made *through* `tool_call` came back as a plain
+    /// failure — `Deferred` was collapsed into `Failed` — so no row reached `eclipse approve`, the
+    /// turn carried on, and the model was told something was waiting when nothing was. A nested
+    /// call now pauses the turn exactly like a top-level one, and the row it leaves names the outer
+    /// call, which is the id `decision_for` looks up on resume.
+    #[tokio::test]
+    async fn a_deferral_inside_tool_call_comes_back_as_waiting() {
+        struct Asked(std::sync::Mutex<Vec<String>>);
+        #[async_trait]
+        impl crate::tools::Approver for Asked {
+            async fn decide(&self, call: &crate::approvals::Pending) -> crate::approvals::Decision {
+                self.0.lock().unwrap().push(call.call_id.clone());
+                crate::approvals::Decision::Defer
+            }
+        }
+
+        let r = registry(Policy::Ask, &["notes_add"]);
+        let asked = Asked(std::sync::Mutex::new(Vec::new()));
+        let outcome = r
+            .dispatch_call(
+                "tool_call",
+                &json!({"name": "notes_add", "arguments": {"msg": "hi"}}).to_string(),
+                &asked,
+                Some("call-7"),
+            )
+            .await;
+        assert!(
+            !outcome.malformed,
+            "a deferral is not a broken call: {}",
+            outcome.output
+        );
+        assert!(
+            outcome.deferred,
+            "the deferral survives the funnel: {}",
+            outcome.output
+        );
+        assert!(
+            outcome.output.contains("not approved yet"),
+            "and says what it is: {}",
+            outcome.output
+        );
+        assert!(
+            !outcome.output.contains("echo:"),
+            "the tool did not run: {}",
+            outcome.output
+        );
+        assert_eq!(
+            asked.0.lock().unwrap().as_slice(),
+            ["call-7".to_string()],
+            "the prompt names the call the answer will be recorded against"
+        );
     }
 
     fn names(specs: &[ToolSpec]) -> Vec<String> {

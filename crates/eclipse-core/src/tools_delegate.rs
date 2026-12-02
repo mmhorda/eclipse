@@ -785,6 +785,7 @@ mod tests {
                 approver,
                 run,
                 registry: &registry,
+                call_id: None,
             },
         )
         .await

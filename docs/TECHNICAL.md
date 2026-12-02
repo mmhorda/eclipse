@@ -1517,7 +1517,7 @@ they never stop the agent, because a broken plugin must not lock you out of your
 | stdout | the tool result / the hook's new output, capped at `max_output_bytes` (`read_capped`, same as `shell`) |
 | stderr | carried back to the model on failure; the refusal reason for `before_tool` |
 | exit | `0` = success; anything else = failure (or refusal, for `before_tool`) |
-| env | `env_clear()` then `PATH`, `HOME`, `LANG`, `TZ`, the manifest's `env` names, `ECLIPSE_TOOL`, `ECLIPSE_ARGS`, `ECLIPSE_WORKSPACE`, `ECLIPSE_PLUGIN_DIR`, and `ECLIPSE_SCRIPTS_DIR` when a scripts directory is known (`PATH` itself is passed unchanged) — never the agent's whole environment, which can hold the API key |
+| env | `env_clear()` then `PATH`, `HOME`, `LANG`, `TZ`, the manifest's `env` names, `ECLIPSE_TOOL`, `ECLIPSE_ARGS` (the payload, only when it fits in 64 KiB — one env string cannot exceed 131072 bytes and a bigger one made `spawn` fail with `E2BIG`, `#371`; `ECLIPSE_ARGS_BYTES` states the size when it does not), `ECLIPSE_WORKSPACE`, `ECLIPSE_PLUGIN_DIR`, and `ECLIPSE_SCRIPTS_DIR` when a scripts directory is known (`PATH` itself is passed unchanged) — never the agent's whole environment, which can hold the API key |
 | lifetime | `kill_on_drop(true)`, own process group on Unix, timeout default 30 s clamped to 1–600 s |
 
 Hooks: a `before_tool` hook that cannot run (spawn failure, timeout, no such file) yields
@@ -1555,6 +1555,18 @@ filtering on its id (notifications and stale answers share the pipe). On timeout
 and with it the child, via `Drop for Conn` — is destroyed: one stuck request would otherwise leave
 an answer nobody reads arriving in the middle of the next one. The next call starts a fresh server,
 which is the whole of "crash restarts on next call"; there is no supervisor thread.
+
+**Reading is capped, and the queue is bounded** (`#418`). `BufReader::lines()` grows a `Vec` to
+whatever the writer sends, so a server that never sends a newline could take the machine's memory
+before any limit was consulted; `read_line_capped` keeps at most `MAX_LINE` (8 MiB) of a line,
+counts the rest, and reports the drop as `eclipse_unparsable` rather than leaving the caller to time
+out. The channel between the reader and the request is a `sync_channel(LINE_QUEUE)`: a chatty server
+blocks on its next write instead of queueing without limit.
+
+**A server dies as a process group, not as a pid** (`#418`). `Cmd::process_group(0)` at spawn,
+`pgroup::kill_now` in `Drop for Conn`: a server started through `npx` or `sh -c` is a *grandchild*,
+it inherits the stdout pipe, and killing only the direct child left it running with the reader
+thread blocked on that pipe for the life of the process.
 
 **Blocking on purpose, called from `spawn_blocking`.** Registry construction is synchronous and
 happens before any turn, so `Server::start` blocks; `Tool::call` is async and does not own an `Arc`
@@ -2092,7 +2104,12 @@ directory. Two rules make it usable:
   `cat x | xargs /bin/rm` is caught, `echo done; rm -rf out` is caught, and a path does not hide a
   name because the last component is what is compared.
 - **Program position only.** A word is a program at the start of a segment and nowhere else, so
-  `grep -rn 'rm -rf' docs/` mentions the pattern without running it.
+  `grep -rn 'rm -rf' docs/` mentions the pattern without running it. What counts as the start is
+  past `VAR=value`, past the wrappers (`nohup`, `time`, `env`, `nice`, `xargs`), and past the
+  shell's own keywords (`do`, `then`, `else`, `elif`, `while`, `until`, `if`, `{`, `}`, `!`) — a
+  loop is where `rm` actually runs, and `for f in *.o; do rm "$f"; done` was read as `for`, `do`,
+  `done`. A leading `\` (`\rm`, which escapes an alias) and shell quotes (`'rm'`, `"rm"`) are
+  stripped before the name is compared, because the shell runs the same program either way.
 - **A shell is followed into its `-c`.** `bash -c "rm -rf ./target"` deletes the directory exactly
   as the bare command does, and it is the spelling a model reaches for as soon as there is a pipe,
   so the words after a `-c`-style flag are read as a command line of their own — up to
@@ -2103,7 +2120,10 @@ directory. Two rules make it usable:
   prompt in front of `bash -c "ls"` and teach the answer that a real `rm` then arrives on.
 
 Whole-command shapes catch what a program name cannot: `git push --force`, `curl … | sh`,
-`of=/dev/sda`, `chmod -R 777 /`. Deliberately absent: `cargo`, `npm`, `git status`, and a plain
+`of=/dev/sda`, `chmod -R 777 /`, `-delete`/`--delete` wherever it appears (`find . -delete` and
+`rsync -a --delete` were unremarked while only `find / -delete` was named), and a forced refspec —
+`git push origin +main` is `-f` spelled another way, and matched none of the flag shapes.
+Deliberately absent: `cargo`, `npm`, `git status`, and a plain
 `>` redirect — building, inspecting and writing inside the workspace are the job, and redirect
 targets are what `shell_isolate = "fs"` is for.
 
@@ -2426,7 +2446,10 @@ Three rules, in `tools_patch.rs`:
 
 - **One place or nothing.** More than one match is an error naming the line numbers; `replace_all`
   is the only way to mean several. Zero matches writes nothing at all, so there is never a
-  half-applied edit.
+  half-applied edit. "Several" is counted leftmost-first and non-overlapping, like `str::matches`: a
+  needle of repeated lines that would match again inside the match before it (`x\nx\n` in
+  `x\nx\nx\n`) is one match, not two — and the walk that applies them can never meet a hit that
+  begins before the one it just applied (`#367`).
 - **Exact first, then indentation-blind.** When the verbatim match fails, the text is looked for
   line by line with `trim()` on both sides — a model re-indenting a block it quoted from a read
   is the commonest near miss. The span is cut to the needle's shape, so a needle without a
@@ -2513,6 +2536,13 @@ mitigated and not tested.
 - **Output cap**: stdout and stderr are each capped at `max_output_bytes`; when the cap is
   hit the reader pipe is dropped, so a child that keeps writing gets `SIGPIPE`. Result
   format: `exit code: N`, `stdout:`, `stderr:`, with `[truncated]` notes.
+- **The drain cannot outlive the call** (`#368`). Reading ends at pipe EOF, and EOF is when the
+  *last* holder of the write end closes it — so a background process the command started
+  (`sleep 1000 &`) kept a returned child's drain open for as long as it lived, and the turn with
+  it. The output of a finished child is complete the moment it is reaped, so a still-quiet pipe
+  after half a second is abandoned: what was read is returned with a sentence saying so, and the
+  reader is dropped, which closes our end. Under `shell_isolate = "process"` the namespace usually
+  ends the holder first, which is why the stall only showed where bubblewrap was missing.
 - `[tools] shell_isolate` decides what a command can touch: `off` (a plain process), `process`
   (the default — a private PID namespace, filesystem unchanged) or `fs` (the same namespace plus
   `/` read-only, a fresh `/tmp`, the workspace and scripts directory writable, `shell_isolate_hide`

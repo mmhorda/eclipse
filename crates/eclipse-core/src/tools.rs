@@ -28,6 +28,13 @@ pub enum ToolError {
     InvalidArgs(String),
     #[error("{0}")]
     Failed(String),
+    /// The gate has not answered (`#369`). Not something the model should read: `tool_call` — the
+    /// only route to a deferred tool — re-dispatches inside a tool, and its one channel back is an
+    /// error. [`ToolRegistry::dispatch_scoped`] turns this back into
+    /// [`ToolOutcome::awaiting`](ToolOutcome), so a nested call pauses the turn exactly like a
+    /// top-level one instead of collapsing into "failed" and letting the run carry on.
+    #[error("{0}")]
+    Deferred(String),
 }
 
 #[async_trait]
@@ -97,6 +104,11 @@ pub struct CallScope<'a> {
     pub approver: &'a dyn Approver,
     pub run: &'a RunScope,
     pub registry: &'a ToolRegistry,
+    /// The id of the call this one belongs to, when it belongs to one (`#369`). `tool_call` is a
+    /// funnel: the call it re-dispatches *is* the call the answer is about, so the id travels with
+    /// it — a nested row is then matchable by `approvals::decision_for` on resume, which otherwise
+    /// looks for `""` and finds nothing. A tool that makes a call of its own leaves this `None`.
+    pub call_id: Option<&'a str>,
 }
 
 /// Decides whether a tool with `Policy::Ask` may run.
@@ -753,9 +765,14 @@ impl ToolRegistry {
             approver,
             run,
             registry: self,
+            call_id,
         };
         let outcome = match entry.tool.call_scoped(args.clone(), &scope).await {
             Ok(out) => ToolOutcome::ok(truncate(out, self.max_output_bytes)),
+            // `#369`: a call made through `tool_call` met a deferral and handed it back. The gate
+            // has not answered, so this is not a result for the model to read — it goes up as the
+            // same "waiting" outcome a top-level call produces, and the turn stops on it.
+            Err(ToolError::Deferred(message)) => ToolOutcome::awaiting(message),
             Err(e) => ToolOutcome::err(truncate(e.to_string(), self.max_output_bytes)),
         };
         self.hooks.after(name, &args, outcome, call_id).await
@@ -785,12 +802,31 @@ pub(crate) fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolErr
 /// Write `content` beside `path` and rename it over, so a reader sees the old file or the new
 /// one and a crash leaves no half-written file. `patch` and `skill_manage` both edit in place;
 /// one implementation, so neither can be the one that truncates on a full disk.
+///
+/// `#374`: a rename does not carry over two things about the file it replaces.
+///
+/// **The mode.** The temp file was written with the umask's default and renamed into place, so
+/// patching an executable script left it `0644` — `./run.sh`, and anything on the scripts `PATH`,
+/// stopped working, silently, while the edit reported success. The mode belongs to the file, not to
+/// the write.
+///
+/// **The link.** `patch` edits the file it was pointed at. Writing through a symlink and leaving the
+/// link in place is what someone editing `link -> real` means; replacing the link with a regular file
+/// leaves `real` untouched, which is the opposite of what they asked for. So the target is resolved
+/// first and the link stays a link.
 pub(crate) fn replace_file(path: &Path, content: &str) -> Result<(), ToolError> {
-    let mut tmp = path.as_os_str().to_owned();
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mode = std::fs::metadata(&target).ok().map(|m| m.permissions());
+    let mut tmp = target.as_os_str().to_owned();
     tmp.push(format!(".tmp{}", std::process::id()));
     let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, content)
-        .and_then(|_| std::fs::rename(&tmp, path))
+    let wrote = std::fs::write(&tmp, content);
+    let wrote = match (wrote, mode) {
+        (Ok(()), Some(mode)) => std::fs::set_permissions(&tmp, mode),
+        (wrote, _) => wrote,
+    };
+    wrote
+        .and_then(|_| std::fs::rename(&tmp, &target))
         .map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             ToolError::Failed(format!("cannot write {}: {e}", path.display()))
@@ -856,24 +892,51 @@ impl Tool for ReadFile {
     async fn call(&self, args: Value) -> Result<String, ToolError> {
         let path = confine(&self.root, str_arg(&args, "path")?)?;
         let fail = |e: std::io::Error| ToolError::Failed(format!("{}: {e}", path.display()));
-        let file = tokio::fs::File::open(&path).await.map_err(fail)?;
-        if !file.metadata().await.map_err(fail)?.is_file() {
+        // `#416`: `open(2)` on a FIFO with no writer blocks until somebody writes, so the check came
+        // after the one call that could never return — the tool call and the turn hung, and a pool
+        // thread went with them. `/dev/stdin` is only one spelling of that; a FIFO inside the
+        // workspace is confined like any other path. Stat first, refuse what is not a regular file,
+        // and open only what passed. (A file swapped between the two calls is a race this heuristic
+        // does not try to win: the alternative is `O_NONBLOCK` and a read loop that means nothing to
+        // this tool.)
+        let meta = tokio::fs::metadata(&path).await.map_err(fail)?;
+        if !meta.is_file() {
             return Err(ToolError::Failed(format!(
                 "{}: not a regular file",
                 path.display()
             )));
         }
+        let file = tokio::fs::File::open(&path).await.map_err(fail)?;
         // Read one byte past the cap so the registry can tell the output was cut.
         let mut buf = Vec::new();
         file.take(self.max_bytes as u64 + 1)
             .read_to_end(&mut buf)
             .await
             .map_err(fail)?;
-        if buf.len() > self.max_bytes {
-            return Ok(String::from_utf8_lossy(&buf).into_owned());
+        // `#416`: the cap is a byte count, so the cut can land inside a character — and the old
+        // code answered that with lossy text while a *smaller* binary file was an error. Same file,
+        // same content, two answers depending on size: a big binary came back as garbage the model
+        // then reasoned about. Now the rule is the file's, not the cut's: what is not UTF-8 is an
+        // error, and the one exception is the character this tool cut in half, whose text is kept.
+        let cut = buf.len() > self.max_bytes;
+        match String::from_utf8(buf) {
+            Ok(text) => Ok(text),
+            Err(e) if cut && e.utf8_error().error_len().is_none() => {
+                // The cut fell inside a character — `error_len() == None` means "input ended
+                // mid-sequence", which is this tool's doing and not the file's. Keep the text and
+                // leave one replacement character where the cut landed, so the string is still past
+                // the cap and the registry marks it as cut rather than passing a silently shorter
+                // file off as the whole one.
+                let valid = e.utf8_error().valid_up_to();
+                let mut bytes = e.into_bytes();
+                bytes.truncate(valid);
+                Ok(format!("{}\u{FFFD}", String::from_utf8_lossy(&bytes)))
+            }
+            Err(_) => Err(ToolError::Failed(format!(
+                "{}: not valid UTF-8",
+                path.display()
+            ))),
         }
-        String::from_utf8(buf)
-            .map_err(|_| ToolError::Failed(format!("{}: not valid UTF-8", path.display())))
     }
 }
 
@@ -1080,7 +1143,7 @@ pub(crate) const SHELL_KILL_GRACE: Duration = Duration::from_secs(2);
 /// The shell runs in its own process group so a timeout can stop background
 /// grandchildren too, not just the direct child.
 #[cfg(unix)]
-mod pgroup {
+pub(crate) mod pgroup {
     use std::time::{Duration, Instant};
 
     fn signal(pgid: u32, sig: libc::c_int) {
@@ -1208,6 +1271,16 @@ mod pgroup {
         rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
     }
 
+    /// SIGKILL to the group and to every descendant reachable by its parent link, synchronously.
+    ///
+    /// For a `Drop` with no runtime to wait on: an MCP server is driven over plain blocking pipes
+    /// (`#418`), and killing only its direct child left an `npx`/`sh -c` grandchild running — and
+    /// holding the stdout pipe, so the reader thread stayed blocked on a connection nobody owned.
+    pub(crate) fn kill_now(pgid: u32) {
+        let tree = descendants(pgid);
+        stop_tree(pgid, libc::SIGKILL, &tree);
+    }
+
     /// Kills the group if the run is cancelled (future dropped) before it finishes.
     pub struct Guard(Option<u32>);
 
@@ -1251,17 +1324,93 @@ mod pgroup {
 
 /// Read at most `cap` bytes, then drop the pipe so a flooding child gets SIGPIPE
 /// instead of growing our memory.
-pub(crate) async fn read_capped<R: AsyncRead + Unpin>(
+///
+/// The text lands in a buffer the caller also holds, not in the future's return value: `#368` — a
+/// reader only ends at pipe EOF, and a background process the command started inherits the write
+/// end, so the drain can outlive the call by hours. Publishing as it goes lets `finish` take what
+/// has been read and let the reader go, instead of waiting for an EOF that is not coming.
+pub(crate) struct Drain {
+    buf: Arc<std::sync::Mutex<Vec<u8>>>,
+    cap: usize,
+    /// Set when the pipe was abandoned with more behind it, so the text says it is short.
+    cut: Arc<std::sync::atomic::AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drain {
+    pub(crate) fn start<R: AsyncRead + Unpin + Send + 'static>(
+        pipe: Option<R>,
+        cap: usize,
+    ) -> Self {
+        let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let task = tokio::spawn(drain_into(pipe, cap, buf.clone(), cut.clone()));
+        Self {
+            buf,
+            cap,
+            cut,
+            task,
+        }
+    }
+
+    /// What has been read so far, and whether that is all of it.
+    pub(crate) fn take(&self) -> (String, bool) {
+        let buf = self
+            .buf
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let short = self.cut.load(std::sync::atomic::Ordering::SeqCst) || buf.len() > self.cap;
+        let text = String::from_utf8_lossy(&buf[..buf.len().min(self.cap)]).into_owned();
+        (text, short)
+    }
+}
+
+impl Drop for Drain {
+    /// A dropped caller is a cancelled run: the reader has nobody to publish to, and holding the
+    /// pipe open would be the one thing `#368` is about.
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// [`Drain`] for a caller that wants the finished text and nothing in between — the plugin host,
+/// which already bounds the whole run with its own timeout.
+pub(crate) async fn read_capped<R: AsyncRead + Unpin + Send + 'static>(
     pipe: Option<R>,
     cap: usize,
 ) -> (String, bool) {
-    let mut buf = Vec::new();
-    if let Some(pipe) = pipe {
-        let _ = pipe.take(cap as u64 + 1).read_to_end(&mut buf).await;
+    let mut drain = Drain::start(pipe, cap);
+    let _ = (&mut drain.task).await;
+    drain.take()
+}
+
+async fn drain_into<R: AsyncRead + Unpin>(
+    pipe: Option<R>,
+    cap: usize,
+    buf: Arc<std::sync::Mutex<Vec<u8>>>,
+    cut: Arc<std::sync::atomic::AtomicBool>,
+) {
+    let Some(mut pipe) = pipe else { return };
+    let mut chunk = [0u8; 8192];
+    loop {
+        let room = (cap + 1).saturating_sub(buf.lock().map(|b| b.len()).unwrap_or(0));
+        // Dropping the pipe is the point: a child that floods past the cap gets SIGPIPE rather than
+        // an ever-growing buffer in this process.
+        if room == 0 {
+            cut.store(true, std::sync::atomic::Ordering::SeqCst);
+            return;
+        }
+        let want = room.min(chunk.len());
+        match pipe.read(&mut chunk[..want]).await {
+            Ok(0) => return,
+            Ok(n) => {
+                if let Ok(mut buf) = buf.lock() {
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+            }
+            Err(_) => return,
+        }
     }
-    let cut = buf.len() > cap;
-    buf.truncate(cap);
-    (String::from_utf8_lossy(&buf).into_owned(), cut)
 }
 
 const SHELL_META: &[char] = &[
@@ -1485,8 +1634,9 @@ and named in `ECLIPSE_SCRIPTS_DIR`, so a script there runs as a bare command."
 /// This is what `shell` and `script` have in common, so they keep the same guarantees by
 /// being the same code: the run is bounded by `timeout`, a timeout stops the whole process
 /// group (a background child cannot keep the run alive) and is reported as a timeout, output
-/// is read up to `max_bytes` per stream and a flooding child is cut off, and dropping the
-/// future kills the group.
+/// is read up to `max_bytes` per stream and a flooding child is cut off, dropping the
+/// future kills the group, and a child that exits is not waited on beyond a short grace even
+/// when what it started still holds the output pipe (`DRAIN_GRACE`, `#368`).
 /// Start a child built on demand, trying again when the kernel refuses the file for a moment.
 ///
 /// `ETXTBSY` ("Text file busy") does not mean the file is wrong: it means someone still holds it
@@ -1553,6 +1703,10 @@ pub(crate) async fn run_to_completion(
     Ok(running.finish(status).await)
 }
 
+/// How long a finished child's pipes get to reach EOF before the drain is abandoned. A real drain
+/// has nothing left to read once the child is reaped; only an inherited write end keeps it open.
+const DRAIN_GRACE: Duration = Duration::from_millis(500);
+
 /// A child that has been started, with its output being drained.
 ///
 /// Split out of [`run_to_completion`] so that the one place which decides what a child process
@@ -1566,8 +1720,8 @@ pub(crate) struct Running {
     guard: pgroup::Guard,
     pgid: Option<u32>,
     pub(crate) child: tokio::process::Child,
-    out: tokio::task::JoinHandle<(String, bool)>,
-    err: tokio::task::JoinHandle<(String, bool)>,
+    out: Drain,
+    err: Drain,
 }
 
 pub(crate) fn spawn(cmd: tokio::process::Command, max_bytes: usize) -> Result<Running, ToolError> {
@@ -1592,8 +1746,8 @@ pub(crate) fn start(
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     // Readers are their own tasks so that a child filling one pipe cannot block on the other,
     // and so that a caller which waits some other way still drains both.
-    let out = tokio::spawn(async move { read_capped(stdout, max_bytes).await });
-    let err = tokio::spawn(async move { read_capped(stderr, max_bytes).await });
+    let out = Drain::start(stdout, max_bytes);
+    let err = Drain::start(stderr, max_bytes);
     Ok(Running {
         guard,
         pgid,
@@ -1629,16 +1783,39 @@ impl Running {
     }
 
     /// The result text every process tool returns, in one spelling.
+    ///
+    /// `#368`: the drain ends at pipe EOF, which is when the *last* holder of the write end closes
+    /// it — and a background process the command started inherits that end. `sh -c 'sleep 1000 &
+    /// echo started'` exits in a millisecond, so `wait` returned, the guard was disarmed, and the
+    /// turn then sat in this function for 1000 seconds. After the child is reaped a real drain has
+    /// nothing left to read; whatever is still quiet after the grace is not this call's output, so
+    /// it is taken as it stands and the reader is let go.
     pub(crate) async fn finish(mut self, status: std::process::ExitStatus) -> String {
         self.guard.disarm();
-        let (out, out_cut) = self.out.await.unwrap_or_default();
-        let (err, err_cut) = self.err.await.unwrap_or_default();
+        let stalled = tokio::time::timeout(DRAIN_GRACE, async {
+            let _ = (&mut self.out.task).await;
+            let _ = (&mut self.err.task).await;
+        })
+        .await
+        .is_err();
+        if stalled {
+            self.out.task.abort();
+            self.err.task.abort();
+        }
+        let (out, out_cut) = self.out.take();
+        let (err, err_cut) = self.err.take();
         let note = |cut| if cut { "\n[truncated]" } else { "" };
+        let held = if stalled {
+            "\n[a process the command started still holds its output pipe; this call did not wait \
+             for it]"
+        } else {
+            ""
+        };
         format!(
-            "exit code: {}\nstdout:\n{out}{}\nstderr:\n{err}{}",
+            "exit code: {}\nstdout:\n{out}{}\nstderr:\n{err}{}{held}",
             status.code().map_or("signal".into(), |c| c.to_string()),
             note(out_cut),
-            note(err_cut)
+            note(err_cut),
         )
     }
 }
@@ -2354,6 +2531,68 @@ mod tests {
         assert!(out.is_error && out.output.contains("not a regular"));
     }
 
+    /// `#416`: `open(2)` on a FIFO with no writer blocks until somebody writes — and the "not a
+    /// regular file" check ran *after* the open, so it was never reached. The call hung, so did the
+    /// turn, and a blocking-pool thread went with it. A workspace-local FIFO is confined like any
+    /// other path, which is why this is reachable at all.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fifo_is_refused_instead_of_hanging_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new("mkfifo")
+            .arg(dir.path().join("pipe"))
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false));
+        let r = builtin(dir.path(), |_| {});
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            r.dispatch("read_file", r#"{"path":"pipe"}"#, &DenyAll),
+        )
+        .await
+        .expect("a FIFO must not block the read");
+        assert!(out.is_error, "{}", out.output);
+        assert!(out.output.contains("not a regular"), "{}", out.output);
+    }
+
+    /// The other half of `#416`: the cap is a byte count, so a cut can land inside a character —
+    /// and a binary file used to come back as lossy garbage when it was over the cap while the same
+    /// content under the cap was an error.
+    #[tokio::test]
+    async fn a_binary_file_is_not_text_at_any_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut binary = vec![0u8; 200];
+        binary[10] = 0xff;
+        std::fs::write(dir.path().join("small.bin"), &binary[..50]).unwrap();
+        std::fs::write(dir.path().join("big.bin"), &binary).unwrap();
+        // A text file whose cut falls inside the `é` in the middle of it.
+        std::fs::write(dir.path().join("text.txt"), "aaéé".repeat(40)).unwrap();
+        let r = builtin(dir.path(), |c| c.max_output_bytes = 64);
+
+        let out = r
+            .dispatch("read_file", r#"{"path":"small.bin"}"#, &DenyAll)
+            .await;
+        assert!(
+            out.is_error,
+            "an under-cap binary is not text: {}",
+            out.output
+        );
+        let out = r
+            .dispatch("read_file", r#"{"path":"big.bin"}"#, &DenyAll)
+            .await;
+        assert!(
+            out.is_error,
+            "an over-cap binary is not text either: {}",
+            out.output
+        );
+        // The cut landing mid-character is this tool's own doing, and that one is text.
+        let out = r
+            .dispatch("read_file", r#"{"path":"text.txt"}"#, &DenyAll)
+            .await;
+        assert!(!out.is_error, "{}", out.output);
+        assert!(out.output.starts_with("aaé"), "{}", out.output);
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn shell_output_is_capped_and_flooding_child_stops() {
@@ -2366,6 +2605,42 @@ mod tests {
         assert!(!out.is_error, "{}", out.output);
         assert!(out.output.contains("[truncated]") || out.output.contains("[output truncated]"));
         assert!(out.output.len() < 300);
+    }
+
+    /// `#368`: a drain ends at pipe EOF, which is when the *last* holder of the write end closes it
+    /// — and a background process the command started inherits that end. `sleep 5 & echo started`
+    /// returns in a millisecond and then held the turn for five seconds, because `wait` saw the
+    /// child go and the drain did not.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_background_child_does_not_hold_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = builtin(dir.path(), |c| {
+            c.max_output_bytes = 4096;
+            c.shell_timeout_secs = 30;
+            // `#368` needs the state the issue names: no PID namespace, so a background process
+            // really does inherit the pipe. Under `process` the namespace closes it for us.
+            c.shell_isolate = crate::config::ShellIsolate::Off;
+        });
+        let asked = std::time::Instant::now();
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            r.dispatch("shell", r#"{"command":"sleep 5 & echo started"}"#, &DenyAll),
+        )
+        .await
+        .expect("a background child must not hold the call — `#368`");
+        assert!(!out.is_error, "{}", out.output);
+        assert!(
+            out.output.contains("started"),
+            "what the child itself printed: {}",
+            out.output
+        );
+        assert!(
+            out.output.contains("still holds its output pipe"),
+            "the result says why it stopped reading: {}",
+            out.output
+        );
+        assert!(asked.elapsed() < std::time::Duration::from_secs(3));
     }
 
     #[cfg(unix)]
@@ -3280,5 +3555,48 @@ mod tests {
         let v = serde_json::to_value(registry(Policy::Allow).specs()).unwrap();
         assert_eq!(v[0]["type"], "function");
         assert_eq!(v[0]["function"]["name"], "echo");
+    }
+
+    /// `#374`: `patch` and `skill_manage` write beside the file and rename over it, and the rename
+    /// brought the temp file's default mode with it — an executable script came back `0644`, so
+    /// `./run.sh` and anything on the scripts `PATH` stopped running while the edit said success.
+    #[cfg(unix)]
+    #[test]
+    fn replacing_a_file_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run.sh");
+        std::fs::write(&path, "#!/bin/sh\necho one\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        replace_file(&path, "#!/bin/sh\necho two\n").expect("the edit lands");
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "an executable stays executable");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "#!/bin/sh\necho two\n"
+        );
+    }
+
+    /// The other half of `#374`: editing through a symlink used to replace the *link* with a regular
+    /// file, leaving the real file untouched — the opposite of what "patch this path" means.
+    #[cfg(unix)]
+    #[test]
+    fn replacing_through_a_symlink_edits_the_target_and_keeps_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.sh");
+        let link = dir.path().join("link.sh");
+        std::fs::write(&real, "old\n").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        replace_file(&link, "new\n").expect("the edit lands");
+
+        let meta = std::fs::symlink_metadata(&link).unwrap();
+        assert!(
+            meta.file_type().is_symlink(),
+            "the link is still a link, not a copy of the file"
+        );
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "new\n");
     }
 }

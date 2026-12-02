@@ -25,6 +25,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -102,9 +104,78 @@ impl Drop for Conn {
     fn drop(&mut self) {
         // Dropping a `Child` leaves it running, so a connection that ends — a timeout, a crash, the
         // agent exiting — has to say so. This is the only place a server process dies.
+        //
+        // `#418`: killing the *direct* child was not enough. A server started through `npx` or
+        // `sh -c` is a grandchild, it inherits the stdout pipe, and it outlives its parent — so the
+        // reader thread stayed blocked on a pipe nobody would ever write to again, for the life of
+        // the process. The server is started in its own process group, so the group and the tree go
+        // together, and the direct child is still killed for the group-less (non-unix) path.
+        #[cfg(unix)]
+        crate::tools::pgroup::kill_now(self.child.id());
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// The longest line a server may send. A JSON-RPC message is a line, and a tool result can be
+/// large — but not gigabytes: `BufReader::lines()` allocated whatever arrived with no newline in
+/// sight, so a server that never sent one could exhaust memory before any cap was consulted
+/// (`#418`). Past this the line is discarded and reported, not buffered.
+const MAX_LINE: usize = 8 * 1024 * 1024;
+
+/// How many parsed messages may wait between the reader thread and the request that reads them.
+/// Unbounded was the default, which let a chatty server queue without limit; a full queue now stops
+/// the reader, which stops the server on its next write — back-pressure instead of growth.
+const LINE_QUEUE: usize = 64;
+
+/// One line, or the fact that it was too long to keep.
+enum Line {
+    Text(String),
+    TooLong(usize),
+}
+
+/// Read one `\n`-terminated line without ever holding more than `max` bytes of it.
+///
+/// `read_until` and `lines()` both grow a `Vec` to whatever the writer sent; this consumes the
+/// buffer as it goes and keeps counting after the cap, so a server that writes a gigabyte without a
+/// newline costs a counter rather than the rest of the machine's memory.
+fn read_line_capped<R: BufRead>(reader: &mut R, max: usize) -> std::io::Result<Option<Line>> {
+    let mut kept: Vec<u8> = Vec::new();
+    let mut seen = 0usize;
+    let mut over = false;
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            if seen == 0 {
+                return Ok(None);
+            }
+            break;
+        }
+        let newline = avail.iter().position(|b| *b == b'\n');
+        let take = newline.unwrap_or(avail.len());
+        seen += take;
+        if !over {
+            if kept.len() + take > max {
+                over = true;
+                kept.clear();
+            } else {
+                kept.extend_from_slice(&avail[..take]);
+            }
+        }
+        match newline {
+            Some(_) => {
+                reader.consume(take + 1);
+                break;
+            }
+            None => reader.consume(take),
+        }
+    }
+    if over {
+        return Ok(Some(Line::TooLong(seen)));
+    }
+    Ok(Some(Line::Text(
+        String::from_utf8_lossy(&kept).into_owned(),
+    )))
 }
 
 /// How long a wait may run before it looks at the cancellation flag again. A tool call is a blocking
@@ -362,6 +433,10 @@ impl Server {
         }
         cmd.env("ECLIPSE_PLUGIN_DIR", &self.plugin_dir)
             .env("ECLIPSE_WORKSPACE", &self.workspace);
+        // `#418`: its own process group, so `Conn::drop` can take the whole tree down. Without it a
+        // server started through `npx` leaves a grandchild holding the pipe.
+        #[cfg(unix)]
+        cmd.process_group(0);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("could not start `{}`: {e}", self.spec.command))?;
@@ -393,11 +468,30 @@ impl Server {
                 }
             });
         }
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(LINE_QUEUE);
         std::thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines() {
-                let Ok(line) = line else { break };
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let line = match read_line_capped(&mut reader, MAX_LINE) {
+                    Ok(Some(Line::Text(line))) => line,
+                    // A line this build cannot keep is a message the caller never sees; saying so is
+                    // better than a request that waits out its timeout for an answer already thrown
+                    // away (`#418`).
+                    Ok(Some(Line::TooLong(bytes))) => {
+                        if tx
+                            .send(json!({
+                                "eclipse_unparsable": format!(
+                                    "a line of {bytes} bytes is over the {MAX_LINE}-byte limit and was dropped"
+                                )
+                            }))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                    Ok(None) | Err(_) => break,
+                };
                 if line.trim().is_empty() {
                     continue;
                 }
@@ -467,7 +561,10 @@ impl Server {
     /// still empty.
     fn stderr_tail_soon(&self) -> String {
         let mut tail = self.stderr_tail();
-        for _ in 0..20 {
+        // 200 ms was not always enough for a thread to be *scheduled* on a loaded machine, and the
+        // test that asserts this text went red about once a full-suite run. Half a second costs
+        // nothing on the happy path — the loop breaks as soon as there is something to say.
+        for _ in 0..50 {
             if !tail.is_empty() {
                 break;
             }
@@ -594,6 +691,49 @@ pub struct McpTool {
     server: Arc<Server>,
 }
 
+/// The most a tool name may be. OpenAI-compatible endpoints cap it at 64 characters and reject the
+/// whole request past it — the same ceiling the config's tool ids live under.
+pub const TOOL_NAME_MAX: usize = 64;
+
+/// What a remote description is cut to. A description is worth a sentence or two of prompt; a
+/// server that sends its whole README should not get to charge that to every request.
+pub const DESCRIPTION_MAX: usize = 2000;
+
+/// What a remote input schema may serialize to. See `McpTool::new` for what happens past it.
+pub const SCHEMA_MAX: usize = 16 * 1024;
+
+/// A remote tool name, made safe to put in a chat request.
+///
+/// A third-party server names its own tools, and a name is not a private detail: it is copied into
+/// the `tools` array of every request, and one name outside `[A-Za-z0-9_-]` makes an
+/// OpenAI-compatible endpoint reject the entire request — so the agent is unusable and the error
+/// names the model, not the server. Anything outside the alphabet becomes `_`, and the result is
+/// truncated to `TOOL_NAME_MAX`; the raw name still goes to the server on the wire.
+pub fn sanitize_tool_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    cleaned.chars().take(TOOL_NAME_MAX).collect()
+}
+
+/// Text cut to at most `max` **chars**, with a mark saying it was cut, so a truncated description
+/// cannot be mistaken for the whole one.
+fn cap_text(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max).collect();
+    out.push_str("… [truncated]");
+    out
+}
+
 impl McpTool {
     /// The one path a call goes through. The pipe blocks, so it runs on a blocking thread — and the
     /// run's cancellation flag travels with it, because a cancelled run must not sit here for a
@@ -613,16 +753,40 @@ impl McpTool {
     }
 
     pub fn new(server: Arc<Server>, remote: &RemoteTool) -> Self {
-        let name = format!("{}{}", server.prefix(), remote.name);
+        // `#373`: a remote name goes into the `tools` array of every chat request, and an
+        // OpenAI-compatible server rejects the *whole request* with a 400 on the first name outside
+        // `[A-Za-z0-9_-]` — one third-party server, one advertised `a.b` or `get repo`, and the
+        // session is unusable with an error that names no server. Plugin command tools are already
+        // held to that alphabet; a server's tools are held to it here, and the raw name is kept for
+        // the wire (`remote`), which is the only place it is correct.
+        let name = sanitize_tool_name(&format!("{}{}", server.prefix(), remote.name));
         let description = if remote.description.trim().is_empty() {
             format!("`{}` on the `{}` MCP server", remote.name, server.name())
         } else {
-            remote.description.clone()
+            cap_text(&remote.description, DESCRIPTION_MAX)
         };
         let parameters = remote
             .input_schema
             .clone()
             .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+        // A tool's schema is copied into the prompt verbatim; a server that ships a megabyte of it
+        // costs that much of every request in the session. Past the cap the model is told the tool
+        // takes an object and the description says so — better than a prompt nobody can afford, and
+        // better than a silent downgrade the model has no way to notice.
+        let over_cap = serde_json::to_string(&parameters).map_or(0, |s| s.len()) > SCHEMA_MAX;
+        let parameters = if over_cap {
+            json!({ "type": "object", "properties": {} })
+        } else {
+            parameters
+        };
+        let description = if over_cap {
+            format!(
+                "{description} [its input schema is over {SCHEMA_MAX} bytes and was not included; \
+                 the tool takes a JSON object]"
+            )
+        } else {
+            description
+        };
         Self {
             name,
             remote: remote.name.clone(),
@@ -632,8 +796,7 @@ impl McpTool {
             server,
         }
     }
-
-    /// The server's own name, for a message that has to name where a tool came from.
+    /// A server's own name, for a message that has to name where a tool came from.
     pub fn server_name(&self) -> &str {
         &self.plugin
     }
@@ -774,6 +937,155 @@ sys.exit(3)
             prefix: String::new(),
             override_builtin: false,
             disabled: false,
+        }
+    }
+
+    /// `#373`: a remote server names its own tools, and that name is copied into the `tools` array of
+    /// every chat request. An OpenAI-compatible endpoint rejects the *whole request* on the first name
+    /// outside `[A-Za-z0-9_-]`, so one third-party server advertising `get repo` left the agent
+    /// unusable for the session with an error naming the model rather than the server.
+    #[test]
+    fn a_remote_tool_name_is_made_safe_for_a_request() {
+        // The alphabet is the one plugin command tools are already held to.
+        assert_eq!(sanitize_tool_name("get repo"), "get_repo");
+        assert_eq!(sanitize_tool_name("a.b"), "a_b");
+        assert_eq!(sanitize_tool_name("日本"), "__");
+        assert_eq!(sanitize_tool_name("read_file"), "read_file");
+        // Long names are cut, not rejected: a 64-character ceiling is what the endpoint enforces.
+        let long = "x".repeat(200);
+        assert_eq!(sanitize_tool_name(&long).chars().count(), TOOL_NAME_MAX);
+        assert_eq!(
+            sanitize_tool_name(&format!("{}_tail", "y".repeat(63)))
+                .chars()
+                .count(),
+            TOOL_NAME_MAX
+        );
+
+        // A description and a schema are copied into the prompt too.
+        let long_desc = "d".repeat(DESCRIPTION_MAX * 2);
+        let capped = cap_text(&long_desc, DESCRIPTION_MAX);
+        assert!(capped.starts_with(&"d".repeat(DESCRIPTION_MAX)));
+        assert!(capped.ends_with("[truncated]"), "{capped}");
+        assert_eq!(cap_text("short", DESCRIPTION_MAX), "short");
+    }
+
+    /// The name the endpoint sees is safe; the name the *server* is asked for is the one it
+    /// published — those are two different strings and both have to be right.
+    #[test]
+    fn the_wire_keeps_the_name_the_server_published() {
+        if !have_python() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = script(dir.path(), "fake.py", FAKE);
+        let (server, _tools) = Server::start(
+            &spec(&path, 10),
+            dir.path(),
+            dir.path(),
+            DEFAULT_TEST_TIMEOUT,
+        )
+        .expect("the fake server starts");
+        let remote = RemoteTool {
+            name: "get repo".into(),
+            description: "Read a repository".into(),
+            input_schema: None,
+        };
+        let tool = McpTool::new(Arc::clone(&server), &remote);
+        assert_eq!(tool.name(), "get_repo");
+        assert_eq!(
+            tool.remote, "get repo",
+            "the server is asked for the name it published, not the sanitised one"
+        );
+    }
+
+    /// `#418`: `BufReader::lines()` grew a `Vec` to whatever the writer sent, so a server that wrote
+    /// a gigabyte without a newline cost a gigabyte before any cap was consulted. The reader keeps
+    /// at most `MAX_LINE` bytes and counts the rest.
+    #[test]
+    fn a_line_over_the_cap_is_counted_and_dropped_not_buffered() {
+        // A line that never ends, 4× the cap.
+        let big = vec![b'x'; MAX_LINE * 4];
+        let mut reader = BufReader::new(&big[..]);
+        match read_line_capped(&mut reader, MAX_LINE).unwrap() {
+            Some(Line::TooLong(bytes)) => assert_eq!(bytes, MAX_LINE * 4),
+            Some(Line::Text(t)) => panic!("kept {} bytes of it", t.len()),
+            None => panic!("nothing read at all"),
+        }
+        // And an ordinary line still arrives whole, with the newline consumed.
+        let mut reader = BufReader::new(&b"{\"a\":1}\n{\"b\":2}\n"[..]);
+        match read_line_capped(&mut reader, MAX_LINE).unwrap() {
+            Some(Line::Text(text)) => assert_eq!(text, "{\"a\":1}"),
+            other => panic!("{:?}", other.is_some()),
+        }
+        match read_line_capped(&mut reader, MAX_LINE).unwrap() {
+            Some(Line::Text(text)) => assert_eq!(text, "{\"b\":2}"),
+            _ => panic!("the second line did not survive"),
+        }
+        assert!(read_line_capped(&mut reader, MAX_LINE).unwrap().is_none());
+    }
+
+    /// `#418`: killing only the direct child left the real server running when it was started
+    /// through `npx`/`sh -c` — the grandchild held the stdout pipe, so the reader thread stayed
+    /// blocked on it for the life of the process. The server is in its own process group now and
+    /// the drop takes the tree with it.
+    #[cfg(unix)]
+    #[test]
+    fn dropping_a_connection_kills_the_grandchild_holding_the_pipe() {
+        if !have_python() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let fake = script(dir.path(), "fake.py", FAKE);
+        let pid_file = dir.path().join("grandchild.pid");
+        let wrapper = format!(
+            "#!/bin/sh\nsleep 300 &\necho $! > {}\nexec python3 {}\n",
+            pid_file.display(),
+            fake.display()
+        );
+        let path = script(dir.path(), "wrapper.sh", &wrapper);
+        let mut spec = spec(&fake, 10);
+        spec.command = "sh".into();
+        spec.args = vec![path.to_string_lossy().into_owned()];
+        let (server, tools) = Server::start(&spec, dir.path(), dir.path(), DEFAULT_TEST_TIMEOUT)
+            .expect("the wrapped server still speaks the protocol");
+        assert_eq!(tools.len(), 2);
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("the wrapper recorded its child")
+            .trim()
+            .parse()
+            .expect("a pid");
+        assert!(pid_alive(pid), "the grandchild is running");
+
+        drop(server);
+
+        // The group kill is synchronous inside `Drop`, but a pid can linger as a zombie if it was
+        // not reaped by its own parent; `pid_alive` treats a zombie as gone.
+        for _ in 0..50 {
+            if !pid_alive(pid) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!pid_alive(pid), "the grandchild outlived the connection");
+    }
+
+    #[cfg(unix)]
+    fn pid_alive(pid: u32) -> bool {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: signal 0 asks the kernel whether the pid exists.
+        let rc = unsafe { libc::kill(pid, 0) };
+        if rc != 0 {
+            return false;
+        }
+        // A zombie still answers signal 0; read its state and call it gone.
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => match stat.rsplit_once(')') {
+                Some((_, rest)) => !rest.trim_start().starts_with('Z'),
+                None => true,
+            },
+            Err(_) => false,
         }
     }
 

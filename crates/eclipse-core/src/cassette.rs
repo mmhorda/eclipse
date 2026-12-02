@@ -323,7 +323,10 @@ impl ChatProvider for ReplayProvider {
         // delivered once, in two chunks, to exercise the same rendering path as a real
         // stream rather than the "no deltas" path.
         if let Some(text) = &recorded.reply.content {
-            let mid = text.len() / 2;
+            // `#417`: `len()` is bytes, so half of it is regularly *inside* a character — `日本語`
+            // is 9 bytes and its midpoint is 4 — and slicing there panics. The split only exists to
+            // exercise the two-chunk rendering path, so it is moved to the nearest boundary below.
+            let mid = text.floor_char_boundary(text.len() / 2);
             on_delta(crate::stream::Delta::Text(text[..mid].to_string()));
             on_delta(crate::stream::Delta::Text(text[mid..].to_string()));
         }
@@ -484,6 +487,42 @@ mod tests {
             })
             .collect();
         assert_eq!(text, "hello world");
+    }
+
+    /// `#417`: the two-chunk split took `text.len() / 2`, and `len()` is bytes — a reply in any
+    /// non-ASCII script lands that midpoint inside a character regularly (`日本語` is 9 bytes, so
+    /// the midpoint is 4) and the slice panicted. Every recorded reply in that script crashed
+    /// `--replay-cassette`.
+    #[tokio::test]
+    async fn replay_splits_a_reply_at_a_character_boundary() {
+        let inner = Arc::new(Stub {
+            replies: vec![msg("日本語")],
+        });
+        let recorder = RecordingProvider::new(inner);
+        recorder.chat(&[Message::user("hi")], &[]).await.unwrap();
+        let cassette = Cassette {
+            version: CASSETTE_VERSION,
+            name: "d".into(),
+            requests: recorder.effects(),
+        };
+        let replay = ReplayProvider::new(cassette);
+        let deltas = std::sync::Mutex::new(Vec::new());
+        let collected = |d: crate::stream::Delta| deltas.lock().unwrap().push(d);
+        let reply = replay
+            .chat_stream(&[Message::user("hi")], &[], &collected)
+            .await
+            .expect("a reply in a non-ASCII script is not a slice error");
+        assert_eq!(reply.content.as_deref(), Some("日本語"));
+        let text: String = deltas
+            .into_inner()
+            .unwrap()
+            .iter()
+            .filter_map(|d| match d {
+                crate::stream::Delta::Text(t) => Some(t.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "日本語", "the chunks still add up to the reply");
     }
 
     #[tokio::test]
