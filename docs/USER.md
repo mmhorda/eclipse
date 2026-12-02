@@ -3684,6 +3684,15 @@ sent, reading it costs nothing, and the prompt for a past turn does not change u
 is capped at 2 MB and four types (png, jpeg, webp, gif); a path is not a picture — that is a
 reference, and `read_file` is the tool that resolves one.
 
+A picture is checked once, when it arrives: the payload is decoded, so an empty or corrupt one is
+refused at the door rather than stored and re-sent on every later turn of the session, its size is
+the decoded size, and the bytes have to begin like the type the data URL claims (a PNG renamed
+`image/jpeg` is refused). Its name is cleaned into one line of at most 100 characters — control
+characters out, whitespace collapsed, `picture` if there is nothing left — because that name is
+interpolated into the block a model reads. The turn's own size cap is derived from these rules
+(8 × 2 MB pictures plus the text allowance), so attaching what the rules promise cannot fail on a
+limit that disagrees with them.
+
 **Privacy.** A description route that is not on this machine is refused unless
 `[vision] allow_cloud = true`. A screenshot is the most private thing this agent touches, and one
 that went to somebody's API cannot be un-sent by reading a log.
