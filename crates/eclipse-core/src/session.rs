@@ -483,6 +483,9 @@ pub fn held_locks(dir: &Path) -> Vec<HeldLock> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StaleLock {
     pub path: PathBuf,
+    /// The session the lock belongs to, taken from the file name — what `doctor` compares with the
+    /// store to tell a leftover from a lock whose session is gone (`#497`).
+    pub id: String,
     /// What the file says held it, for the message: `pid 1234`, or `another process`.
     pub holder: String,
 }
@@ -520,7 +523,8 @@ pub fn stale_locks(dir: &Path) -> Vec<StaleLock> {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "another process".to_string());
-        stale.push(StaleLock { path, holder });
+        let id = id.to_string();
+        stale.push(StaleLock { path, id, holder });
     }
     stale.sort_by(|a, b| a.path.cmp(&b.path));
     stale
@@ -1691,6 +1695,40 @@ impl SessionStore {
                 snippet: title,
             });
         }
+
+        // Own-tail rows are skipped, and a skipped row does not count toward `limit`, so the read
+        // is wider than the answer. If even that page held nothing but the caller's own calls,
+        // widen again rather than answer "no match" about a transcript that does match: the last
+        // few searches must never be able to hide the archive (`#498`).
+        let mut budget = limit.saturating_mul(4).max(limit + 8);
+        loop {
+            let (found, read) = Self::message_hits(db, q, limit, budget, use_fts)?;
+            let room_to_widen = read >= budget && budget < OWN_TAIL_BUDGET_CAP;
+            if !found.is_empty() || !room_to_widen {
+                out.extend(found);
+                break;
+            }
+            budget = (budget * 4).min(OWN_TAIL_BUDGET_CAP);
+        }
+        Ok(out)
+    }
+
+    /// Up to `limit` message hits, read out of `budget` matching rows, and how many rows were read
+    /// — the caller widens the budget when a page turned out to hold nothing.
+    ///
+    /// `use_fts = false` is the fallback a build without FTS5 takes. It is a parameter rather than
+    /// a read of `db.fts` so the tests can hold the fallback to the same answers on a build that
+    /// has FTS5 — the two must agree, because which one runs depends on how SQLite was compiled
+    /// and nobody should get different results from two installs.
+    fn message_hits(
+        db: &Db,
+        q: &str,
+        limit: i64,
+        budget: i64,
+        use_fts: bool,
+    ) -> Result<(Vec<SearchHit>, i64)> {
+        let mut found = Vec::new();
+        let mut read = 0i64;
         if use_fts {
             // Every term quoted: a search box is not a place to raise a syntax error,
             // and doubled quotes are how FTS5 escapes one.
@@ -1709,7 +1747,7 @@ impl SessionStore {
                  ORDER BY m.at_ms DESC, m.seq DESC
                  LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![terms.join(" "), limit], |r| {
+            let rows = stmt.query_map(params![terms.join(" "), budget], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, i64>(1)?,
@@ -1718,8 +1756,15 @@ impl SessionStore {
             })?;
             for row in rows {
                 let (session_id, seq, content) = row?;
-                if let Some(found) = hit(&db.conn, session_id, seq, &content)? {
-                    out.push(found);
+                read += 1;
+                if is_own_tail(&db.conn, &session_id, seq)? {
+                    continue;
+                }
+                if let Some(found_hit) = hit(&db.conn, session_id, seq, &content)? {
+                    found.push(found_hit);
+                    if found.len() as i64 >= limit {
+                        break;
+                    }
                 }
             }
         } else {
@@ -1730,7 +1775,7 @@ impl SessionStore {
                  WHERE body LIKE '%' || ?1 || '%' ESCAPE '\\'
                  ORDER BY at_ms DESC, seq DESC LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![like_literal(q), limit], |r| {
+            let rows = stmt.query_map(params![like_literal(q), budget], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, i64>(1)?,
@@ -1739,14 +1784,21 @@ impl SessionStore {
             })?;
             for row in rows {
                 let (session_id, seq, body) = row?;
+                read += 1;
                 let message: Message = serde_json::from_str(&body)
                     .map_err(|e| Error::Session(format!("{session_id}:{seq}: {e}")))?;
-                if let Some(found) = hit(&db.conn, session_id, seq, &searchable(&message))? {
-                    out.push(found);
+                if is_own_tail(&db.conn, &session_id, seq)? {
+                    continue;
+                }
+                if let Some(found_hit) = hit(&db.conn, session_id, seq, &searchable(&message))? {
+                    found.push(found_hit);
+                    if found.len() as i64 >= limit {
+                        break;
+                    }
                 }
             }
         }
-        Ok(out)
+        Ok((found, read))
     }
 
     /// Whether full-text search is available (the bundled library normally has it).
@@ -1800,6 +1852,78 @@ fn hit(
         role,
         snippet: snippet(content, 160),
     }))
+}
+
+/// The tool whose own calls are never a search result.
+///
+/// `session_search` searches the archive it is writing to, so every call it makes adds a row the
+/// next call finds: the top hit is always the search that just ran, the result set grows, and the
+/// model spends a turn re-reading its own tail instead of the answer (`#498`). A call to it, and
+/// the answer to one, are the only rows a search drops.
+const OWN_TAIL_TOOL: &str = "session_search";
+
+/// How far back to look for the assistant row that made a tool call. A transcript's calls and
+/// their answers are adjacent; anything further is another turn's call and cannot be this row's.
+const OWN_TAIL_LOOKBACK: i64 = 20;
+
+/// The most rows one search will read to get past the caller's own calls. A page of 512 matching
+/// rows that is *all* own tail is not a search problem any more; the answer is "no match".
+const OWN_TAIL_BUDGET_CAP: i64 = 512;
+
+/// Whether the row at `(session_id, seq)` is a call to [`OWN_TAIL_TOOL`], or the answer to one.
+///
+/// Both shapes are dropped: the call row is the `assistant` message carrying the `tool_calls`, and
+/// the answer is the `tool` message whose `tool_call_id` names that call. A row we cannot parse is
+/// not ours — a search is not the place to fail on a body this build no longer understands.
+fn is_own_tail(conn: &Connection, session_id: &str, seq: i64) -> Result<bool> {
+    let body: Option<String> = conn
+        .query_row(
+            "SELECT body FROM messages WHERE session_id = ?1 AND seq = ?2",
+            params![session_id, seq],
+            |r| r.get(0),
+        )
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            other => Err(other),
+        })?;
+    let Some(body) = body else {
+        return Ok(false);
+    };
+    let Ok(message) = serde_json::from_str::<Message>(&body) else {
+        return Ok(false);
+    };
+    if message
+        .tool_calls
+        .iter()
+        .any(|call| call.function.name == OWN_TAIL_TOOL)
+    {
+        return Ok(true);
+    }
+    let Some(answer_to) = message.tool_call_id.as_deref() else {
+        return Ok(false);
+    };
+    let mut stmt = conn.prepare(
+        "SELECT body FROM messages
+          WHERE session_id = ?1 AND seq < ?2 AND role = 'assistant'
+          ORDER BY seq DESC LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(params![session_id, seq, OWN_TAIL_LOOKBACK], |r| {
+        r.get::<_, String>(0)
+    })?;
+    for row in rows {
+        let Ok(called) = serde_json::from_str::<Message>(&row?) else {
+            continue;
+        };
+        if called
+            .tool_calls
+            .iter()
+            .any(|call| call.id == answer_to && call.function.name == OWN_TAIL_TOOL)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// A search string as a `LIKE` literal: `\`, `%` and `_` mean themselves in a search box, and the
@@ -3041,6 +3165,48 @@ mod tests {
         let hits = store.search("noted", 10).unwrap();
         assert!(hits.iter().all(|h| h.role != "title"));
         assert_eq!(hits.len(), 1);
+    }
+
+    /// `#498`: the rows a `session_search` writes into its own session are not results, and a page
+    /// that holds nothing but them must not be reported as "no match" — the caller would be told
+    /// its archive holds nothing while the match sat one row further down.
+    #[test]
+    fn a_page_of_the_tools_own_calls_does_not_hide_the_match_behind_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.new_id();
+        store
+            .append(&id, &Message::user("the needle is here"))
+            .unwrap();
+        for i in 0..12 {
+            let call = crate::message::ToolCall {
+                id: format!("call-{i}"),
+                kind: "function".to_string(),
+                function: crate::message::FunctionCall {
+                    name: "session_search".to_string(),
+                    arguments: "{\"query\":\"needle\"}".to_string(),
+                },
+            };
+            store
+                .append(&id, &Message::assistant_tool_calls(None, vec![call]))
+                .unwrap();
+            store
+                .append(
+                    &id,
+                    &Message::tool_result(format!("call-{i}"), "archive: no match for needle"),
+                )
+                .unwrap();
+        }
+
+        for fts in [true, false] {
+            // A limit of 1 is a budget of 9 rows, and the twenty-four own-tail rows are newer than
+            // the match: without the widening this answers "no match" on both backends.
+            let hits = store
+                .with_db(|db| SessionStore::search_in(db, "needle", 1, fts))
+                .unwrap();
+            assert_eq!(hits.len(), 1, "fts={fts}: {hits:?}");
+            assert_eq!(hits[0].role, "user", "fts={fts}: {hits:?}");
+        }
     }
 
     /// A database from before names existed gains the two columns in place, and every title it
