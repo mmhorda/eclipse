@@ -130,15 +130,23 @@ impl Runner for SystemRunner {
 }
 
 /// The directories to look for live runs in: the configured sessions directory (when the config
-/// could be read), the plain state directory's, and every profile's, because the binary being
-/// replaced is shared by all of them.
-pub fn session_dirs(state: &Path, configured: Option<PathBuf>) -> Vec<PathBuf> {
+/// could be read), the default profile's, and every named profile's — `<root>/profiles/<name>/state
+/// /sessions`, beside that profile's config — because the binary being replaced is shared by all of
+/// them.
+///
+/// `#376`: this used to build `<state>/profiles/<name>/sessions` from the *state* directory, a
+/// layout that stopped existing when a profile became `<root>/profiles/<name>` with its own
+/// `state/` inside. The guard that stops an upgrade replacing the binary under a live turn
+/// therefore saw only the profile the upgrade itself was run from, and silently did nothing for
+/// every other one. The test made the old shape by hand, so it passed while the real one was
+/// uncovered.
+pub fn session_dirs(root: &Path, configured: Option<PathBuf>) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = configured.into_iter().collect();
-    dirs.push(state.join("sessions"));
-    if let Ok(profiles) = std::fs::read_dir(state.join("profiles")) {
+    dirs.push(root.join("state").join("sessions"));
+    if let Ok(profiles) = std::fs::read_dir(root.join("profiles")) {
         let mut found: Vec<PathBuf> = profiles
             .flatten()
-            .map(|p| p.path().join("sessions"))
+            .map(|p| p.path().join("state").join("sessions"))
             .collect();
         found.sort();
         dirs.extend(found);
@@ -789,6 +797,9 @@ mod tests {
         prefix: PathBuf,
         marker: PathBuf,
         state: PathBuf,
+        /// The install root: `<root>/state` is `state`, and a profile's sessions are
+        /// `<root>/profiles/<name>/state/sessions` — which is what `session_dirs` now takes.
+        root: PathBuf,
     }
 
     impl Fixture {
@@ -841,6 +852,7 @@ mod tests {
                 prefix,
                 marker: state.join("install.json"),
                 state,
+                root: base.clone(),
             };
             f.write_marker("source", Some(&f.head()), None);
             f
@@ -919,7 +931,7 @@ mod tests {
         fn setup_on(&self, track: Track) -> Setup {
             Setup {
                 marker: self.marker.clone(),
-                session_dirs: session_dirs(&self.state, None),
+                session_dirs: session_dirs(&self.root, None),
                 update: UpdateConfig {
                     track,
                     ..UpdateConfig::default()
@@ -1274,18 +1286,28 @@ mod tests {
 
     #[test]
     fn profiles_sessions_are_searched_for_runs_too() {
-        let state = Path::new("/s");
-        let dirs = session_dirs(state, Some(PathBuf::from("/s/sessions")));
-        assert_eq!(dirs, [PathBuf::from("/s/sessions")], "no duplicates");
         let _serial = crate::repl::serial();
         let tmp = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(tmp.path().join("profiles/work")).unwrap();
+        // The *real* layout: a profile is `<root>/profiles/<name>` with its own `state/` inside,
+        // not `<root>/state/profiles/<name>`. The old test built the second shape by hand, which is
+        // why it passed while the guard saw nothing on a real install (`#376`).
+        std::fs::create_dir_all(tmp.path().join("profiles/work/state/sessions")).unwrap();
         let dirs = session_dirs(tmp.path(), None);
         assert!(
-            dirs.contains(&tmp.path().join("profiles/work/sessions")),
+            dirs.contains(&tmp.path().join("profiles/work/state/sessions")),
             "{dirs:?}"
         );
-        assert!(dirs.contains(&tmp.path().join("sessions")), "{dirs:?}");
+        assert!(
+            dirs.contains(&tmp.path().join("state/sessions")),
+            "{dirs:?}"
+        );
+        assert!(
+            !dirs.contains(&tmp.path().join("profiles/work/sessions")),
+            "the pre-0.9 shape is not a place to look: {dirs:?}"
+        );
+        // And a configured directory that *is* the default one is not listed twice.
+        let dirs = session_dirs(Path::new("/s"), Some(PathBuf::from("/s/state/sessions")));
+        assert_eq!(dirs, [PathBuf::from("/s/state/sessions")], "{dirs:?}");
     }
 
     /// The headline the issue asks for: the ref comes from the setting, so a checkout on

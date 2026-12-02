@@ -2724,9 +2724,10 @@ cron-driven upgrade from silently crossing a breaking change.
 **The lock.** A run holds a per-session advisory `flock` on `<sessions>/<id>.lock` for its
 duration (`Agent::run`). `session::held_locks(dir)` probes each `*.lock` with a non-blocking
 *shared* `flock` (never creating a file, never waiting) and reports the ones that refuse, with
-the holder pid from the file. `upgrade` scans the configured sessions directory, `<state>/sessions`
-and every `<state>/profiles/*/sessions`: "this workspace" is read as "this install's state, any
-profile", since a binary is shared by all of them. A config that fails to parse only narrows
+the holder pid from the file. `upgrade` scans the configured sessions directory, `<home>/state/sessions`
+and every `<home>/profiles/*/state/sessions` — a profile keeps its own `state/` beside its config,
+so the scan starts from the **root**, not from the default profile's state directory (`#376`).
+"this workspace" is read as "this install, any profile", since a binary is shared by all of them. A config that fails to parse only narrows
 that list; it never stops an upgrade. Non-unix builds report none. The probe is a snapshot: a
 run that starts a moment later is not stopped.
 
