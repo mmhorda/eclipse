@@ -104,10 +104,27 @@ mod tests {
         }
     }
 
+    /// A backend that never answers, with the two things a failure text carries that a caller must
+    /// not be handed: the endpoint and whatever the server said.
+    struct Unreachable;
+
+    #[async_trait]
+    impl ChatProvider for Unreachable {
+        async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> CoreResult<Message> {
+            Err(eclipse_core::Error::provider(
+                "could not reach http://10.1.2.3:9/v1/chat/completions: connection refused",
+            ))
+        }
+    }
+
     fn state(dir: &std::path::Path) -> Shared {
+        state_with(dir, Arc::new(Canned))
+    }
+
+    fn state_with(dir: &std::path::Path, provider: Arc<dyn ChatProvider>) -> Shared {
         let store = SessionStore::new(dir.join("sessions"));
         let agent = Arc::new(Agent::new(
-            Arc::new(Canned),
+            provider,
             Arc::new(ToolRegistry::default()),
             store.clone(),
             "sys".into(),
@@ -301,6 +318,30 @@ mod tests {
                 .unwrap_or("")
                 .starts_with("the request body"),
             "{v}"
+        );
+    }
+
+    /// `#394`: a backend that does not answer is the upstream's failure, and the answer to the caller
+    /// names that much and nothing else — the endpoint and the server's own words stay in the log,
+    /// where the operator can read them and no client can map the machine.
+    #[tokio::test]
+    async fn a_backend_that_does_not_answer_is_a_502_without_its_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let resp = gateway_router(state_with(dir.path(), Arc::new(Unreachable)))
+            .oneshot(req(
+                serde_json::json!({"messages": [{"role": "user", "content": "hello"}]}),
+                Some(TOKEN),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        let said = body_text(resp).await;
+        let v: serde_json::Value = serde_json::from_str(&said).unwrap();
+        assert_eq!(v["error"]["type"], "server_error", "{said}");
+        assert!(!said.contains("10.1.2.3"), "the endpoint leaked: {said}");
+        assert!(
+            !said.contains("connection refused"),
+            "the backend's words leaked: {said}"
         );
     }
 

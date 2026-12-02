@@ -2851,6 +2851,14 @@ the dashboard routes only; a layer applied before a merge does not reach what is
 it, so the gateway layers `guard_local_origin` onto its own sub-router before merging. Both
 halves therefore refuse a non-loopback `Host` and a foreign `Origin`.
 
+**A failed run** (`#394`) is answered by its class, not by its `to_string()`: a provider failure is a
+502, a refusal the core words (`Error::Vision`, `Error::MaxIterations`) keeps its sentence — 400 and
+502 respectively, because a refusal is not a server error and a caller cannot act on "internal" — and
+anything of this process's own (a store, a config, a file) is a 500. The text that says *where* —
+the endpoint, the model server's body, a path on this machine — goes to the gateway's stderr only.
+Both the live failure and the classification are covered: the mapper has its own test, and a backend
+that does not answer drives the route and asserts the address is not in the reply.
+
 **Background work** (`crates/eclipse-gateway/src/schedule.rs`): a minute probe of the provider
 (`provider::advertised_context_window`, 2 s) cached on `AppState::model_probe` so `/healthz`
 is a read; `update::refresh` every `[gateway] check_interval_hours` (and once at startup, which
