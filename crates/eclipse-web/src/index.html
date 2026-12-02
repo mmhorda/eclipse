@@ -529,7 +529,7 @@
          back down when they are not, and it says how much is waiting there. It sits in this row
          (already `position:relative`) for the same reason the model menu does. -->
     <button id="jump" type="button" hidden title="the newest line — this pane stops following when you scroll up"></button>
-    <span id="effort" class="{{EFFORT_CLASS}}" title="{{EFFORT_DETAIL}}">effort {{EFFORT}}</span>
+    <span id="effort" class="{{EFFORT_CLASS}}" data-label="{{EFFORT}}" title="{{EFFORT_DETAIL}}">effort {{EFFORT}}</span>
     <!-- The model is the most-changed setting in the app, so it sits in the row that already
          answers "what is this doing", not under the wordmark styled as a footnote (#238). -->
     <button id="model" type="button" aria-expanded="false" aria-haspopup="menu" aria-controls="models"
@@ -605,9 +605,14 @@
   // What the process knows before a turn has run (#264). The context text comes from the same
   // `eclipse_core::contextbar` reading the CLI prints — the page does no arithmetic of its own, so
   // a reload shows the window and the tripwire instead of dropping to `ctx --`.
-  const EFFORT0 = "{{EFFORT}}";
-  const EFFORT_DETAIL0 = "{{EFFORT_DETAIL}}";
+  //
+  // `#401`: the level and its sentence are read from the element that already shows them, never
+  // interpolated into this script. An HTML-escaped value inside a JS string printed `&#39;` in the
+  // fallback tooltip, and one ending in a backslash made the string unterminated — a page that did
+  // not run at all.
   const effortEl = document.getElementById('effort');
+  const EFFORT0 = effortEl.dataset.label;
+  const EFFORT_DETAIL0 = effortEl.title;
   // The level as last reported, so the picker's head row can name it without parsing the row.
   let effortLabel = EFFORT0;
   let sessionId = null;
