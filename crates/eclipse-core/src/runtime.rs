@@ -601,6 +601,13 @@ fn base_registry(
         Arc::new(crate::tools_skills::SkillViewTool::new(roots.clone())),
         crate::config::Policy::Allow,
     );
+    // `#350`: the index can only fit so many skills, and a skill it could not name was invisible
+    // to the one reader that could have asked for it. `skill_search` is that reader's verb; it
+    // reads files and nothing else, so `allow`.
+    registry.register(
+        Arc::new(crate::tools_skills::SkillSearchTool::new(roots.clone())),
+        crate::config::Policy::Allow,
+    );
     if crate::skills::user_root(&roots).is_some() {
         registry.register(
             Arc::new(crate::tools_skills::SkillManageTool::new(roots)),

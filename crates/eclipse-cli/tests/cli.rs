@@ -2782,7 +2782,8 @@ fn tools_list_shows_policy_provenance_and_whether_the_model_is_offered_a_tool() 
     );
     // Disabled is not the same as denied, and the listing says which.
     assert!(listed.contains("no (disabled)"), "{listed}");
-    assert!(listed.contains("14 offered to the model"), "{listed}");
+    // `#350` added `skill_search`, so every count here moved by one.
+    assert!(listed.contains("15 offered to the model"), "{listed}");
 
     // --json is the same facts, machine-readable.
     let out = run(home.path(), &["tools", "list", "--json"]);
@@ -2840,9 +2841,9 @@ fn a_deferred_tool_is_listed_as_deferred_and_adds_exactly_three_offered_tools() 
         flat(&listed).contains("shell ask builtin deferred Run a command"),
         "{listed}"
     );
-    // Fourteen built-ins, of which one is deferred, plus the three that reach it.
+    // Fifteen built-ins, of which one is deferred, plus the three that reach it.
     assert!(
-        listed.contains("17 tools, 16 offered to the model"),
+        listed.contains("18 tools, 17 offered to the model"),
         "{listed}"
     );
     assert!(listed.contains("tool_search"), "{listed}");
@@ -2857,7 +2858,8 @@ fn a_deferred_tool_is_listed_as_deferred_and_adds_exactly_three_offered_tools() 
     );
     let listed = stdout(&run(plain.path(), &["tools", "list"]));
     assert!(!listed.contains("tool_search"), "{listed}");
-    assert!(listed.contains("14 offered to the model"), "{listed}");
+    // `#350` added `skill_search`, so every count here moved by one.
+    assert!(listed.contains("15 offered to the model"), "{listed}");
 
     // A deferred tool is in the schema's `$defs` and not in its `oneOf`, like a disabled one:
     // the document says what may be called and still describes what may not.
