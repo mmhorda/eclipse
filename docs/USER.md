@@ -1721,6 +1721,10 @@ curl -H "Authorization: Bearer <web.auth_token>" \
   polling the endpoint therefore reaches a steady state instead of filling `sessions.db`.
 - `/healthz` reports `configured`, the cached model reachability probe (`model_reachable`,
   refreshed once a minute) and `cron` (failed jobs, last tick) — one line, read, not probed.
+- A run that fails answers by its class: **502** when the model backend did not answer (**500** when
+  the gateway itself could not), and a **400** with the core's own sentence when the turn was refused
+  (for example a picture the answering model cannot see). Where the failure happened — the endpoint,
+  the backend's error body, a path on this machine — is in the gateway's log, not in the reply.
 
 ### The scheduled upgrade check
 
