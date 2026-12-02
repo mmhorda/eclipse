@@ -42,6 +42,16 @@ pub async fn get(
         let port = url.port_or_known_default().unwrap_or(80);
         let addrs = netguard::resolve_public(&host, port, timeout).await?;
         builder = builder.resolve_to_addrs(&host, &addrs);
+        // A resolver override is keyed by the host reqwest is about to look up, which is the
+        // string in the URL — and `check_url_host` trims a trailing dot, so `example.com.` was
+        // vetted under one name and pinned under another. Pin both (`#422`).
+        if let Some(named) = url.host_str() {
+            if named != host {
+                builder = builder.resolve_to_addrs(named, &addrs);
+            }
+        }
+        // A proxy decides where the bytes go; vetting a name locally says nothing about it.
+        builder = builder.no_proxy();
     }
     let client = builder.build().map_err(|e| e.to_string())?;
     let mut request = client.get(url.clone());

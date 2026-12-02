@@ -596,7 +596,15 @@ pub fn run(opts: &Opts, setup: &Setup, runner: &dyn Runner, term: &mut Term) -> 
     )?;
     // The binaries are new; the process is not. Say it and do it — the line that used to stand
     // here told the reader to remember to restart, which is the one thing a command should not do.
-    after_the_binaries(term, runner, opts)?;
+    // `#404`: a restart that cannot run is a warning, not a failed upgrade.
+    if let Err(e) = after_the_binaries(term, runner, opts) {
+        writeln!(
+            term.out,
+            "{}",
+            term.style
+                .dim(&format!("the gateway was not restarted ({e})"))
+        )?;
+    }
     migrate_config(term, &marker.prefix)?;
     refresh_manual(term)?;
     Ok(Verdict::Upgraded)

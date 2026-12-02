@@ -574,8 +574,17 @@ EOF
     else
         say "  $("$BIN_DIR/$NAME" --version 2>/dev/null || echo "$NAME $v")"
     fi
-    # An upgrade is not a first run: no PATH lecture, no "next steps".
-    [ "$UPGRADE" = 0 ] || return 0
+    # An upgrade is not a first run: no PATH lecture, no "next steps". `--with-timer` is not
+    # ignored on the way out, though: it used to return here and leave the flag doing nothing,
+    # which reads as "installed the timer" when no timer was installed.
+    if [ "$UPGRADE" = 1 ]; then
+        if [ "$WITH_TIMER" = 1 ]; then
+            say ""
+            step "scheduled prompts (--with-timer)"
+            run "$PREFIX/bin/$NAME" cron install-timer
+        fi
+        return 0
+    fi
     case ":$PATH:" in
         *":$LINK_DIR:"*) ;;
         *) say ""

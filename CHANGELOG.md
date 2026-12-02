@@ -145,6 +145,31 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 - **`session_search`'s truncation notice counts what is left** (`#421`). It printed the size of the
   whole window, so a reader shown four of six messages was told six were left, and a model decides
   whether to read further from exactly that number.
+- **`config set` refuses a route name that does not exist** (`#385`). `set_in_text` proves an edit
+  with `parse_text`, which does not run the route checks `load` runs, so `config set vision.route
+  <typo>` was written happily and the *next* load failed. The keys that name a route are validated
+  by the command that writes them; other keys are not held hostage by a file that was already broken
+  elsewhere.
+- **`gateway.*` says "restart", not "next run"** (`#403`). `gateway.check_interval_hours` and
+  `gateway.api_session_ttl_hours` are captured when `eclipse-gateway` starts, and both were
+  classified as taking effect on the next run — so `config set` printed no note and the settings
+  page promised something that does not happen.
+- **A restart that cannot run is a warning, not a failed upgrade** (`#404`). `after_the_binaries`
+  was `?`'d, so a gateway unit whose `systemctl` failed reported failure for an upgrade whose
+  binaries were already in place — and skipped the config migration and the cleanup behind it,
+  leaving the file a shape behind while the next run said "up to date".
+- **A fetch pins the host name reqwest will actually look up** (`#422`). `check_url_host` trims a
+  trailing dot, so `example.com.` was vetted under one name and pinned under another, leaving the
+  rebinding window the pin exists to close. Both spellings are pinned, and a vetted fetch does not
+  go through `HTTP_PROXY`.
+- **A release answer over the cap says so** (`#426`). The body was cut mid-JSON and parsed, so a
+  larger answer read as a serde error; and an upgrade's tarball is unpacked with
+  `--no-same-owner --no-same-permissions`, with its single directory chosen through
+  `symlink_metadata` rather than a `is_dir()` that follows a link. `install.sh --upgrade
+  --with-timer` installs the timer now instead of returning before the flag is read.
+- **`bridge_available` is gone** (`#423`). Nothing called it, so the sentence it was written to
+  guarantee — "the tool and the docs cannot disagree about when a script gets a bridge" — guaranteed
+  nothing.
 
 ## [0.12.4] — 2026-12-02
 
