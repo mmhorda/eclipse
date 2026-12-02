@@ -41,6 +41,11 @@ pub struct RecordedRequest {
     pub reply: Message,
 }
 
+/// The cassette format this build writes. Bumped to 2 when a picture started being stored as its
+/// digest rather than its bytes (`#375`): a version-1 file carries base64, so it is not silently
+/// accepted and quietly compared against stubs.
+pub const CASSETTE_VERSION: u32 = 2;
+
 /// A cassette file on disk: a name plus the effects of one run, in order.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Cassette {
@@ -79,9 +84,10 @@ impl Cassette {
             .map_err(|e| Error::Config(format!("cannot read cassette {path:?}: {e}")))?;
         let cassette: Cassette = serde_json::from_str(&text)
             .map_err(|e| Error::Config(format!("cannot read cassette {path:?}: {e}")))?;
-        if cassette.version != 1 {
+        if cassette.version != CASSETTE_VERSION {
             return Err(Error::Config(format!(
-                "cassette {path:?} has unsupported version {} (expected 1)",
+                "cassette {path:?} is version {} and this build reads {CASSETTE_VERSION}: a version-1 \
+                 cassette stores a picture's bytes where this one stores its digest. Re-record it",
                 cassette.version
             )));
         }
@@ -95,8 +101,50 @@ impl RecordedRequest {
             .iter()
             .map(|t| serde_json::to_value(t).expect("a tool spec serializes"))
             .collect();
-        self.messages == messages && self.tools == live
+        // The live side is stubbed too, so a picture is compared by its digest (`#375`).
+        self.messages == stubbed(messages) && self.tools == live
     }
+}
+
+/// What a cassette stores in place of a picture's bytes (`#375`).
+///
+/// A cassette is a fixture that gets committed: a screenshot's base64 in one is megabytes in a
+/// diff, a repository that grows on every re-record, and a person's picture sitting in version
+/// control. Replay does not need the bytes — the reply is what it replays — but it does need to
+/// notice that the picture changed, and the SHA-256 of the payload does that exactly.
+///
+/// The `stubbed:` scheme keeps the result from being mistakable for a picture: nothing that reads
+/// a `data:` URL will accept it back.
+fn stub(url: &str) -> String {
+    let Some(rest) = url.strip_prefix("data:") else {
+        return url.to_string();
+    };
+    let Some((meta, payload)) = rest.split_once(',') else {
+        return url.to_string();
+    };
+    // The type, not the encoding: the `;base64` in a data URL's meta describes bytes that are no
+    // longer here.
+    let mime = meta.split(';').next().unwrap_or("");
+    let digest = ring::digest::digest(&ring::digest::SHA256, payload.as_bytes());
+    let mut hex = String::with_capacity(digest.as_ref().len() * 2);
+    for byte in digest.as_ref() {
+        hex.push_str(&format!("{byte:02x}"));
+    }
+    format!("stubbed:{mime};len={};sha256={hex}", payload.len())
+}
+
+/// The messages as a cassette stores them: each picture replaced by its stub.
+fn stubbed(messages: &[Message]) -> Vec<Message> {
+    messages
+        .iter()
+        .map(|message| {
+            let mut message = message.clone();
+            for image in &mut message.images {
+                image.url = stub(&image.url);
+            }
+            message
+        })
+        .collect()
 }
 
 /// A provider that records every request and reply through to disk.
@@ -124,7 +172,7 @@ impl RecordingProvider {
     pub fn save(&self, path: &std::path::Path, name: &str) -> Result<()> {
         let effects = self.effect.lock().unwrap().clone();
         let cassette = Cassette {
-            version: 1,
+            version: CASSETTE_VERSION,
             name: name.to_string(),
             requests: effects,
         };
@@ -137,7 +185,7 @@ impl ChatProvider for RecordingProvider {
     async fn chat(&self, messages: &[Message], tools: &[ToolSpec]) -> Result<Message> {
         let reply = self.inner.chat(messages, tools).await?;
         self.effect.lock().unwrap().push(RecordedRequest {
-            messages: messages.to_vec(),
+            messages: stubbed(messages),
             tools: tools
                 .iter()
                 .map(|t| serde_json::to_value(t).expect("a tool spec serializes"))
@@ -155,7 +203,7 @@ impl ChatProvider for RecordingProvider {
     ) -> Result<Message> {
         let reply = self.inner.chat_stream(messages, tools, on_delta).await?;
         self.effect.lock().unwrap().push(RecordedRequest {
-            messages: messages.to_vec(),
+            messages: stubbed(messages),
             tools: tools
                 .iter()
                 .map(|t| serde_json::to_value(t).expect("a tool spec serializes"))
@@ -177,7 +225,7 @@ impl ChatProvider for RecordingProvider {
             .chat_stream_patched(messages, tools, on_delta, patch)
             .await?;
         self.effect.lock().unwrap().push(RecordedRequest {
-            messages: messages.to_vec(),
+            messages: stubbed(messages),
             tools: tools
                 .iter()
                 .map(|t| serde_json::to_value(t).expect("a tool spec serializes"))
@@ -355,7 +403,7 @@ mod tests {
         recorder.save(&path, "a").unwrap();
 
         let cassette = Cassette::load(&path).unwrap();
-        assert_eq!(cassette.version, 1);
+        assert_eq!(cassette.version, CASSETTE_VERSION);
         assert_eq!(cassette.name, "a");
         assert_eq!(cassette.requests.len(), 1);
 
@@ -397,7 +445,7 @@ mod tests {
         recorder.chat(&messages, &[]).await.unwrap();
         let effects = recorder.effects();
         let replay = ReplayProvider::new(Cassette {
-            version: 1,
+            version: CASSETTE_VERSION,
             name: "c".into(),
             requests: effects,
         });
@@ -414,7 +462,7 @@ mod tests {
         let recorder = RecordingProvider::new(inner);
         recorder.chat(&[Message::user("hi")], &[]).await.unwrap();
         let cassette = Cassette {
-            version: 1,
+            version: CASSETTE_VERSION,
             name: "d".into(),
             requests: recorder.effects(),
         };
@@ -446,7 +494,7 @@ mod tests {
         let recorder = RecordingProvider::new(inner);
         recorder.chat(&[Message::user("hi")], &[]).await.unwrap();
         let cassette = Cassette {
-            version: 1,
+            version: CASSETTE_VERSION,
             name: "e".into(),
             requests: recorder.effects(),
         };
@@ -455,5 +503,60 @@ mod tests {
         let reply = replay.chat(&[Message::user("hi")], &[]).await.unwrap();
         assert_eq!(reply.tool_calls.len(), 1);
         assert_eq!(reply.tool_calls[0].function.name, "read_file");
+    }
+
+    /// `#375`: a cassette is a fixture that gets committed. A screenshot in one is megabytes in a
+    /// diff, a repository that grows on every re-record, and a person's picture in version control.
+    /// What replay actually needs is to notice the picture changed, so the payload is stored as a
+    /// length and a digest.
+    #[tokio::test]
+    async fn a_picture_is_recorded_as_a_digest_and_still_catches_a_different_one() {
+        let png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFAAH/q842iQAAAABJRU5ErkJggg==";
+        let shot = |url: &str| {
+            Message::user("what is this?").with_image(crate::message::ImagePart::new(
+                "shot.png",
+                "image/png",
+                url,
+            ))
+        };
+        let inner = Arc::new(Stub {
+            replies: vec![msg("a red square")],
+        });
+        let recorder = RecordingProvider::new(inner);
+        let live = shot(png);
+        recorder
+            .chat(std::slice::from_ref(&live), &[])
+            .await
+            .unwrap();
+        let cassette = Cassette {
+            version: CASSETTE_VERSION,
+            name: "p".into(),
+            requests: recorder.effects(),
+        };
+
+        let json = serde_json::to_string(&cassette).unwrap();
+        assert!(
+            !json.contains("iVBORw0KGgo"),
+            "the picture's bytes are not in the file: {json}"
+        );
+        assert!(json.contains("stubbed:image/png;len="), "{json}");
+        assert!(json.contains("sha256="), "{json}");
+
+        // The same picture replays, because the digest matches.
+        let replay = ReplayProvider::new(cassette.clone());
+        replay.chat(&[live], &[]).await.unwrap();
+
+        // A different picture is a divergence, named at the turn — not a silent pass on the
+        // strength of "a picture was attached".
+        let replay = ReplayProvider::new(cassette);
+        let other = shot("data:image/png;base64,AAAA");
+        let err = replay.chat(&[other], &[]).await.unwrap_err();
+        assert!(err.to_string().contains("diverged at turn 0"), "{err}");
+
+        // And a stub can never be sent as a picture by mistake.
+        assert!(
+            crate::message::ImagePart::from_data_url("shot.png", &stub(png)).is_err(),
+            "a stubbed part is not a data URL"
+        );
     }
 }

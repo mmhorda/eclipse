@@ -56,7 +56,61 @@ pub struct ImagePart {
     pub seen: Option<String>,
 }
 
+/// The picture types a message may carry, and how big one may be once decoded.
+///
+/// Every surface that accepts a picture checks this — the dashboard's composer and the gateway's
+/// `image_url` parts alike — because a 40 MB phone photo is a 54 MB data URL that rides in the
+/// request body and in every later request's history, and the symptom months later is "the
+/// dashboard got slow" (`#346`, `#364`).
+pub const PICTURE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif"];
+pub const MAX_PICTURE_BYTES: usize = 2 * 1024 * 1024;
+
 impl ImagePart {
+    /// A picture from a `data:` URL — the wire's own spelling, and the only one that *is* a
+    /// picture. A path is a reference the agent resolves with `read_file` (a tool call the user
+    /// sees, and a confinement question), and a link is `fetch`; neither is bytes.
+    ///
+    /// One sentence per refusal, on every surface: two surfaces wording the same refusal
+    /// differently is how one bug gets reported twice (`#364`).
+    pub fn from_data_url(name: &str, url: &str) -> Result<Self, String> {
+        let name = match name.trim() {
+            "" => "picture",
+            given => given,
+        };
+        let url = url.trim();
+        let Some(rest) = url.strip_prefix("data:") else {
+            return Err(format!(
+                "{name}: a picture has to be a base64 data: URL; a path or a link is a reference \
+                 the agent resolves itself, not a picture"
+            ));
+        };
+        let Some((meta, payload)) = rest.split_once(',') else {
+            return Err(format!("{name}: that data URL has no body"));
+        };
+        let mut bits = meta.split(';');
+        let mime = bits.next().unwrap_or("").to_ascii_lowercase();
+        if !bits.any(|bit| bit.eq_ignore_ascii_case("base64")) {
+            return Err(format!("{name}: only base64 data URLs are accepted"));
+        }
+        if !PICTURE_TYPES.contains(&mime.as_str()) {
+            return Err(format!(
+                "{name}: {mime} is not a picture this build can carry ({}). Convert it.",
+                PICTURE_TYPES.join(", ")
+            ));
+        }
+        // Three bytes per four base64 characters, rounded up: a bound for a message, not a
+        // decoder. The cap is what has to hold, and being a byte out either way does not matter.
+        let bytes = payload.len() / 4 * 3 + 3;
+        if bytes > MAX_PICTURE_BYTES {
+            return Err(format!(
+                "{name}: about {} KB, and a picture may be at most {} KB",
+                bytes / 1024,
+                MAX_PICTURE_BYTES / 1024
+            ));
+        }
+        Ok(Self::new(name, mime, url))
+    }
+
     pub fn new(name: impl Into<String>, mime: impl Into<String>, url: impl Into<String>) -> Self {
         Self {
             name: name.into(),

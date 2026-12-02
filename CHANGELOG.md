@@ -8,6 +8,37 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Fixed
 
+- **Sight: the first turn keeps its description, and a refusal keeps nothing** (`#359`, `#360`,
+  `#361`, `#362`, `#363`). Five ways a picture crossed the seam into a session.
+  `SessionStore::append` returns the sequence it assigned but the loop threw it away, so the turn's
+  own message had no `seq` and `sight` could not write the description back — every fresh attach paid
+  for two describe calls and could read two wordings (`#359`). The picture was stored *before* the
+  vision plan was consulted, so a refused picture left a half-session that refused every later turn
+  on it (`#360`). The capability came from the agent's default provider rather than from the route
+  answering, so `/route` and a fallback chain planned a native request for a model that could not
+  read it — and the refusal named a model that was not even running (`#361`). Only text-form readers
+  saw a picture as `[name (mime)]` and none of them saw its description, so compaction, the
+  transcript, `session_search` and the export forgot it (`#362`). The `auto` fallback matched a 400
+  naming `image` on turns that carried no picture at all — a provider echoing "does this tool support
+  image uploads?" was enough — and then re-sent the identical request, and the refusal was forgotten
+  every turn, so a backend that lied about its manifest paid 2× on every picture forever (`#363`).
+  Witnessed by tests that go through `Agent::from_config_with_env` and `run_with` with a real socket,
+  which is the path the runtime takes; the 0.12.0 tests hand-built the struct and appended the
+  message themselves, which is exactly how the first four shipped broken.
+- **The gateway carries a picture instead of dropping it** (`#364`). `/v1/chat/completions`
+  flattened every `messages` entry with `text_of`, which keeps text parts and discards the rest, so a
+  client that sent `{type: image_url}` got a confident answer about a picture the model never saw —
+  two of the four audit slices found this independently. The last message's `image_url` parts are now
+  parsed, checked by the same rule the dashboard's composer uses (`ImagePart::from_data_url`, moved
+  into core so both surfaces refuse in one sentence), and passed as `RunOptions.images`; a picture on
+  an earlier message is named in the flattened text where it stood, and a part that is not a `data:`
+  picture is a 400 naming the part.
+- **A cassette records a picture's digest, not its bytes** (`#375`). A recorded request stored the
+  full base64 payload, so a committed fixture grew by megabytes per picture and a person's screenshot
+  sat in version control. Each picture is now stored as `stubbed:<mime>;len=<n>;sha256=<hex>`, and
+  replay compares the same digest — which still catches a changed picture at the turn it diverged.
+  Cassette format version 2; a version-1 file is refused with "re-record it" rather than silently
+  compared against stubs.
 - **A context file is read confined, and only so far** (`#358`). `AGENT.md` was selected with
   `is_file()` and read with `read_to_string()`, so a repository that shipped
   `AGENTS.md -> ~/.ssh/id_rsa` had that file's contents put in the system prompt at startup — no
