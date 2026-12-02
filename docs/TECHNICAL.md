@@ -2036,6 +2036,21 @@ to anything by then. `/bg` is refused by `eclipse run`,
 `eclipse cron add`, the gateway's `/v1` and the dashboard's `/api/chat` — all four through
 `tasks::bg_prompt` + `tasks::bg_refusal`, so the sentence cannot drift.
 
+## A job the agent schedules goes through `Draft` (#370)
+
+`cronjob_manage add` built a `Job` by hand, which skipped every check `Draft::to_job` makes for
+`cron add` and the dashboard's form: the schedule was parsed, but a `workdir` typo went into the
+file to be discovered by the tick, and `args[..].as_str()` turned a wrong-typed field into "not
+set" without a word. It builds a `Draft` now, so there is one answer to "is this a job".
+
+Two checks the tool has and the human path does not, because its approval prompt is the last human
+gate before a recurring run in which every `ask` tool is auto-approved: `workdir` and `deliver` are
+confined to the run's workspace (`tools::confine`, the call `write_file` makes — the job's own tools
+are rooted at that directory), and a path beginning `~` is **refused** rather than resolved, because
+the tick expands `~` against its own home and a check here would approve one directory while the
+job ran in another. `describe_call` carries the clipped prompt, `workdir`, `deliver`, `route` and
+the skill count: a gate that shows only `name (schedule)` is not a gate on what will happen.
+
 ## `/retry` is `resume`, not a second run (#224)
 
 `drive` appends the user row only when `!opts.resume`, so a retry built from the store's last user
