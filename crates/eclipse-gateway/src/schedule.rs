@@ -38,6 +38,21 @@ pub fn spawn_model_probe(state: Shared, cfg: Config) {
     });
 }
 
+/// Two unchecked multiplications became this: `#396`.
+///
+/// `hours * 3_600_000` and `hours * 3600` are `u64` arithmetic and the workspace sets no overflow
+/// checks, so a release build wraps instead of refusing. A TTL large enough to wrap can land on
+/// **zero** milliseconds — `2**57` hours does exactly that — which turns "keep forever" into "prune
+/// everything" on the next tick. Saturating keeps a huge value meaning "never", which is what it
+/// says, and needs no cap to be agreed on.
+fn hours_as_secs(hours: u64) -> u64 {
+    hours.saturating_mul(3600)
+}
+
+fn hours_as_ms(hours: u64) -> u64 {
+    hours.saturating_mul(3_600_000)
+}
+
 /// The scheduled upgrade check: ask through the library, log the verdict, change nothing. A
 /// version change is a decision, and the gateway is not the place to make it.
 ///
@@ -50,7 +65,7 @@ pub fn spawn_upgrade_check(cfg: Config, state: std::path::PathBuf) {
     if cfg.gateway.check_interval_hours == 0 {
         return;
     }
-    let every = Duration::from_secs(cfg.gateway.check_interval_hours * 3600);
+    let every = Duration::from_secs(hours_as_secs(cfg.gateway.check_interval_hours));
     tokio::spawn(async move {
         loop {
             log_outcome(eclipse_core::update::refresh(&state, &cfg.update).await);
@@ -100,7 +115,7 @@ pub fn spawn_session_prune(state: Shared, cfg: Config) {
         let mut interval = tokio::time::interval(Duration::from_secs(3600));
         loop {
             interval.tick().await;
-            let cutoff = eclipse_core::session::now_ms().saturating_sub(ttl * 3_600_000);
+            let cutoff = eclipse_core::session::now_ms().saturating_sub(hours_as_ms(ttl));
             match agent.store().prune_api_sessions(cutoff) {
                 Ok(0) => {}
                 Ok(n) => eprintln!("[sessions] pruned {n} API session(s) older than {ttl}h"),
@@ -133,5 +148,28 @@ mod tests {
         assert!(verdict_line(&Outcome::Failed("no route".into()))
             .expect("a failure is worth a line")
             .contains("no route"));
+    }
+
+    /// `#396`: a TTL big enough to overflow must saturate to "never", never wrap to a small number.
+    /// `2**57` hours is the value that wraps to exactly zero: the cutoff then becomes *now* and the
+    /// next tick deletes every API session. In a debug build the unreverted multiplication panics on
+    /// overflow instead of wrapping, so this fails either way round.
+    #[test]
+    fn a_huge_ttl_means_never_and_does_not_wrap_into_pruning_everything() {
+        let never = 1_u64 << 57;
+        assert_eq!(hours_as_ms(never), u64::MAX, "2**57 hours is not zero ms");
+        assert_eq!(hours_as_secs(never), u64::MAX, "2**57 hours is not zero s");
+
+        // …and the cutoff that follows from it is the beginning of the clock: nothing is older.
+        let now = 1_700_000_000_000_u64;
+        assert_eq!(now.saturating_sub(hours_as_ms(never)), 0);
+
+        // The audit's own exemplar is enormous rather than exactly wrapping: still "never".
+        let exemplar = 10_249_152_000_000_u64;
+        assert_eq!(now.saturating_sub(hours_as_ms(exemplar)), 0);
+
+        // Ordinary values are untouched — this fix is not a cap.
+        assert_eq!(hours_as_ms(24), 86_400_000);
+        assert_eq!(hours_as_secs(6), 21_600);
     }
 }

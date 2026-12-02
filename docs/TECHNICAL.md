@@ -160,7 +160,10 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
   point.
 - Per-session locks are in-process only: two runs on the same id in one process are
   serialised; two **processes** (e.g. the CLI and the dashboard) writing the same
-  session are not coordinated.
+  session are not coordinated. The wait for that in-process lock is raced against the
+  run's cancellation (`#400`): a turn queued behind another returns `Cancelled` as soon as
+  Stop, a closed tab or a SIGINT arrives, instead of running only after the turn ahead of
+  it finishes — and it therefore stops holding the surface's chat slot.
 - If a run was interrupted after an assistant tool-call message but before the results
   were stored, the next run appends an "interrupted before the tool finished" result for
   each unanswered call (`repair_dangling_tool_calls`) so the provider does not reject the
@@ -1763,7 +1766,10 @@ line, a closed set is a `<select>` over `choices`), `about` is the sentence, `is
 "needs a dashboard restart". Every write goes through `POST /api/settings` and the row is redrawn
 from the answer — which is the file, re-read — never from what was typed, and a refusal appears
 beside the field it came from rather than in a footer. `reset` sends `{"value": null}`. It is a
-second view of one writer, never a second writer: the same route the composer's `/set` calls.
+second view of one writer, never a second writer: the same route the composer's `/set` calls. That
+writer takes one lock per process (`AppState::config_writes`, `#399`) around the whole read-edit-write:
+a setting is a rewrite of the entire file, so two overlapping writes both read text the other had not
+written yet and the later one silently drops the earlier one's key.
 
 **An attachment is folded into the text, and the server does not read files (`#239`).** `POST
 /api/chat` takes `attachments: [{kind, name, value}]`, and `compose_attachments` turns them into
@@ -2842,7 +2848,7 @@ password under 8 characters, and it prints the path and the two variable names, 
 
 | Method and path | Auth | Behaviour |
 |-----------------|------|-----------|
-| `POST /v1/chat/completions` | bearer | OpenAI-shaped non-streaming completion: flattened conversation, fresh session, `DenyAll` approvals,
+| `POST /v1/chat/completions` | bearer | OpenAI-shaped non-streaming completion: the bearer token is checked before the body is parsed (a malformed body from an unauthenticated caller is a 401 `auth_error`, and a bad body from a caller that does hold the token is a 400 `invalid_request_error`), flattened conversation, fresh session, `DenyAll` approvals,
 the last message's `image_url` parts carried as pictures (a picture on an earlier message is named in the flattened text rather than dropped; a part that is not a `data:` picture is a 400), `stream:true` refused (400), `max_completion_tokens`/`max_tokens`/`model` accepted and ignored (not mis-mapped), bearer = the same `web.auth_token` as the dashboard |
 | `GET /api/update` | cookie | the dashboard's badge, from the same `update.json` and `install.json` the CLI reads: `{installed, latest, behind, checked_at, channel}`, `behind` false when the answer is a week old or `[update] check = "off"`. Read-only — a `POST` to the path is a 405, and a badge is not an upgrade button |
 
@@ -2850,6 +2856,14 @@ the last message's `image_url` parts carried as pictures (a picture on an earlie
 the dashboard routes only; a layer applied before a merge does not reach what is merged after
 it, so the gateway layers `guard_local_origin` onto its own sub-router before merging. Both
 halves therefore refuse a non-loopback `Host` and a foreign `Origin`.
+
+**A failed run** (`#394`) is answered by its class, not by its `to_string()`: a provider failure is a
+502, a refusal the core words (`Error::Vision`, `Error::MaxIterations`) keeps its sentence — 400 and
+502 respectively, because a refusal is not a server error and a caller cannot act on "internal" — and
+anything of this process's own (a store, a config, a file) is a 500. The text that says *where* —
+the endpoint, the model server's body, a path on this machine — goes to the gateway's stderr only.
+Both the live failure and the classification are covered: the mapper has its own test, and a backend
+that does not answer drives the route and asserts the address is not in the reply.
 
 **Background work** (`crates/eclipse-gateway/src/schedule.rs`): a minute probe of the provider
 (`provider::advertised_context_window`, 2 s) cached on `AppState::model_probe` so `/healthz`
@@ -2866,7 +2880,16 @@ column: `--continue` skips it (`newest_session` drops `subagent` **and** `api`),
 tell a headless call from a conversation, and `prune_api_sessions(cutoff_ms)` — run by
 `spawn_session_prune` at startup and hourly, for `[gateway] api_session_ttl_hours` (default 24,
 `0` = keep) — deletes exactly those rows. A script polling the endpoint therefore reaches a steady
-state instead of growing `sessions.db` forever, and a pinned session is never swept.
+state instead of growing `sessions.db` forever, and a pinned session is never swept. Both hour counts
+multiply with `saturating_mul` (`#396`): a value large enough to overflow wraps in a release build, and
+`2**57` hours wraps to exactly zero milliseconds — a "keep forever" that would delete every API
+session on the next tick.
+
+That tag is a precondition, not a courtesy: a call whose `begin_api` fails is answered 500 and does
+not run (`#395`). The alternative is a run whose row is created by the loop's own `append` as an
+ordinary conversation — out of the sweep's reach and indistinguishable from one a person had. Note
+that a *uniformly* broken store fails both statements, so the leak needs the failure to clear between
+them; the guard is what makes the invariant hold in that window.
 
 **Where the CLI fits.** `eclipse gateway install|run|stop|uninstall|status` lives in
 `crates/eclipse-cli/src/gateway_cli.rs`; `run` execs the sibling `eclipse-gateway` binary, and
@@ -3083,8 +3106,10 @@ names four colours of its own; `mark_svg()` in `eclipse-web` replaces each with
 geometry is the committed file's and the brand is the table's. `GET /logo.svg` and
 `GET /favicon.ico` (the embedded `.ico`) are **outside** the login layer — a browser asks for an icon
 before anyone signs in, and a mark is not a secret; everything else still needs the cookie. The page's
-CSP keeps `default-src 'none'` and gains **`img-src 'self'`**: the mark is the only image, and without
-it the header silently falls back to a broken-image box — which is how the omission was found. The
+CSP keeps `default-src 'none'` and carries **`img-src 'self' data:`**: the mark and the tab's icon
+come from this origin, and a message's picture is a `data:` URL (`#365` — with `'self'` alone every
+replayed screenshot was a broken-image box). `data:` cannot execute script and `script-src` is
+untouched, so no remote host is permitted either way. The
 `<h1>` carries the mark `aria-hidden` with `alt=""` and the version from `env!("CARGO_PKG_VERSION")`,
 so the accessible name stays the word.
 
@@ -3161,7 +3186,12 @@ Three boundaries worth keeping:
   `<sibling of this binary> cron run <name>` and answers 202; `ECLIPSE_BIN` overrides the path so a
   test can point at a stand-in, then the sibling (`install.sh` puts the three binaries together),
   then `PATH`. The tick writes `last_started_ms` before it asks the model anything, which is what
-  the pane polls for — this is the #112 defect not recurring rather than a new pattern.
+  the pane polls for — this is the #112 defect not recurring rather than a new pattern. The `Child`
+  is moved onto the blocking pool to be waited on (`#397`): dropping it reaps nothing, so every
+  click used to leave a defunct process in the gateway's table for as long as it ran. The child is
+  started with the dashboard's own `--profile` and `--config` (`#398`): it resolves its cron root
+  itself, and a dashboard started with either as a flag has it nowhere in the environment it hands
+  down, so the tick would look in the default profile for a job this handler just found elsewhere.
 - **`enabled` is its own route**, not a field of the edit: a toggle is one bit, and sending a whole
   form back to flip it would overwrite whatever was typed in another tab since.
 - **A name is the identity**, so `PUT /api/cron/:name` refuses a body that renames; remove-and-add
@@ -3306,8 +3336,8 @@ that emits events over a channel, streamed as SSE. Event names and payloads:
 | `delta` | `{text}` |
 | `reasoning` | `{text}` |
 | `tool_call_delta` | `{index, json}` |
-| `tool_call` | `{name, arguments}` |
-| `tool_result` | `{name, output, is_error}` |
+| `tool_call` | `{call_id, name, arguments}` |
+| `tool_result` | `{call_id, name, output, is_error}` — `call_id` is what pairs the two (`#366`); matching on `name` put the mark on the wrong row as soon as a turn called one tool twice |
 | `stats` | `{prompt_tokens, completion_tokens, total_tokens, cached_tokens, prompt_ms, completion_ms, latency_ms, ttft_ms, tokens_per_sec, context_tokens, budget_tokens, window_tokens, ctx, effort, effort_detail, effort_session}` — once per model call; every usage field is `null` when the server did not report it, `budget_tokens` is `Agent::context_budget()` (0 when no window is known and no rail is in force), and `ttft_ms` is the runtime's own first-delta measurement. `window_tokens` is the *denominator* the bar ends at, and `ctx` is `Reading::text(12)` — the literal string the CLI prints, so the page does no arithmetic; `effort`/`effort_detail`/`effort_session` are the dial's `label`/`in_force`/`session` from `Agent::reasoning_report()`, and the page's row shows the label with the long form in its `title` |
 | `context_trimmed` | `{turns, messages, memory, memory_error, judgement, judgement_bullets, judgement_error}` |
 | `schema_rejected` | `{error, retrying}` |

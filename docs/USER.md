@@ -1721,6 +1721,10 @@ curl -H "Authorization: Bearer <web.auth_token>" \
   polling the endpoint therefore reaches a steady state instead of filling `sessions.db`.
 - `/healthz` reports `configured`, the cached model reachability probe (`model_reachable`,
   refreshed once a minute) and `cron` (failed jobs, last tick) — one line, read, not probed.
+- A run that fails answers by its class: **502** when the model backend did not answer (**500** when
+  the gateway itself could not), and a **400** with the core's own sentence when the turn was refused
+  (for example a picture the answering model cannot see). Where the failure happened — the endpoint,
+  the backend's error body, a path on this machine — is in the gateway's log, not in the reply.
 
 ### The scheduled upgrade check
 
@@ -3857,8 +3861,13 @@ the top of this file).
   the marks are the terminal's — `⏺` running, `✓` worked, `⊘` someone declined it, `✗` it broke.
   That is the whole of a call in the conversation; the exit code and the stdout are one click away,
   where the terminal keeps them in its tool log. On replay the marks are read from the stored
-  result (`eclipse_web::calls::outcome`: an exit code, a "declined", otherwise fine), so a session
-  looks the same after a reload as it did while it ran. Nothing here touches what is stored or
+  result (`eclipse_web::calls::outcome`): a shell call's exit code, the sentence a refused call
+  opens with (`the user declined to run …` — the word alone is not a signal: the output of a `grep`
+  can contain it), and otherwise fine. That last case is a guess, and it is wrong for a tool that
+  failed without an exit code: its stored result is the bare error sentence and the store keeps no
+  error flag, so a replayed `read_file` that broke shows `✓`. Live and replayed rows agree
+  everywhere but there, and closing that gap means persisting the outcome beside the message —
+  a store change, not a rendering one (`#392`). Nothing here touches what is stored or
   sent: the reasoning stays in the session, in compaction and in the handoff, and the request the
   model receives is byte-identical to before.
 - **Find.** The box under the session list searches the *transcripts*, not just the titles:
@@ -3945,7 +3954,11 @@ the top of this file).
   to read it, and nothing about the turn changes for the model.
 - **A message too big for one turn is refused by name.** Over 4 MB of body, and the answer says how
   big it was and how far over — write it to a file and send the path instead, which is what the tool
-  loop is for.
+  loop is for. A refused turn costs nothing: the words, the pastes and the attachments go back into
+  the composer and the bubble the press drew is taken away, because nothing ran and so nothing was
+  said (`#389`). A `/command` that never landed is no longer echoed above the next answer either
+  (`#390`), and an event the page cannot parse is a row rather than the end of the transcript — the
+  connection is closed on the way out, which is what cancels the run (`#391`).
 - **The header is the CLI's header.** The mark (a dark disc in an amber ring, the same one the
   sidebar has always needed), the word `eclipse` in the accent, and the version faint beside it —
   the three things the terminal's own header line carries, so the two surfaces are recognisably one

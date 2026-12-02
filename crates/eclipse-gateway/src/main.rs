@@ -104,10 +104,39 @@ mod tests {
         }
     }
 
+    /// A backend that never answers, with the two things a failure text carries that a caller must
+    /// not be handed: the endpoint and whatever the server said.
+    struct Unreachable;
+
+    #[async_trait]
+    impl ChatProvider for Unreachable {
+        async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> CoreResult<Message> {
+            Err(eclipse_core::Error::provider(
+                "could not reach http://10.1.2.3:9/v1/chat/completions: connection refused",
+            ))
+        }
+    }
+
+    /// Counts how often the model was asked, so a test can assert a run *did not start* rather than
+    /// infer it from a status two failures share.
+    struct Counting(Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait]
+    impl ChatProvider for Counting {
+        async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> CoreResult<Message> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Message::assistant("canned reply"))
+        }
+    }
+
     fn state(dir: &std::path::Path) -> Shared {
+        state_with(dir, Arc::new(Canned))
+    }
+
+    fn state_with(dir: &std::path::Path, provider: Arc<dyn ChatProvider>) -> Shared {
         let store = SessionStore::new(dir.join("sessions"));
         let agent = Arc::new(Agent::new(
-            Arc::new(Canned),
+            provider,
             Arc::new(ToolRegistry::default()),
             store.clone(),
             "sys".into(),
@@ -124,6 +153,10 @@ mod tests {
     }
 
     fn req(body: serde_json::Value, bearer: Option<&str>) -> Request<Body> {
+        req_raw(&body.to_string(), bearer)
+    }
+
+    fn req_raw(body: &str, bearer: Option<&str>) -> Request<Body> {
         let mut b = Request::post("/v1/chat/completions")
             .header("host", "127.0.0.1:8787")
             .header("content-type", "application/json");
@@ -239,6 +272,129 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// `#393`: extractors run before the handler, so a `Json` body was parsed — and answered 422
+    /// with serde's wording — before the bearer check could refuse the caller. An unauthenticated
+    /// request is answered as one, whatever it sent.
+    #[tokio::test]
+    async fn a_body_that_will_not_parse_is_refused_for_its_token_not_its_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let resp = gateway_router(state(dir.path()))
+            .oneshot(req_raw("{\"messages\": [", None))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let said = body_text(resp).await;
+        assert!(said.contains("auth_error"), "{said}");
+
+        // And a caller that does hold the token gets the parse failure, in the OpenAI shape.
+        let resp = gateway_router(state(dir.path()))
+            .oneshot(req_raw("{\"messages\": [", Some(TOKEN)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("body"),
+            "{v}"
+        );
+    }
+
+    /// Valid JSON of the wrong shape is the case the extractor answered 422 about — serde's wording
+    /// in no envelope a client can read. Without the token it is still the token that is wrong.
+    #[tokio::test]
+    async fn a_body_of_the_wrong_shape_is_a_400_in_the_openai_envelope() {
+        let dir = tempfile::tempdir().unwrap();
+        let wrong_shape = "{\"messages\": \"not a list\"}";
+        let resp = gateway_router(state(dir.path()))
+            .oneshot(req_raw(wrong_shape, None))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let resp = gateway_router(state(dir.path()))
+            .oneshot(req_raw(wrong_shape, Some(TOKEN)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("the request body"),
+            "{v}"
+        );
+    }
+
+    /// `#394`: a backend that does not answer is the upstream's failure, and the answer to the caller
+    /// names that much and nothing else — the endpoint and the server's own words stay in the log,
+    /// where the operator can read them and no client can map the machine.
+    #[tokio::test]
+    async fn a_backend_that_does_not_answer_is_a_502_without_its_address() {
+        let dir = tempfile::tempdir().unwrap();
+        let resp = gateway_router(state_with(dir.path(), Arc::new(Unreachable)))
+            .oneshot(req(
+                serde_json::json!({"messages": [{"role": "user", "content": "hello"}]}),
+                Some(TOKEN),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+        let said = body_text(resp).await;
+        let v: serde_json::Value = serde_json::from_str(&said).unwrap();
+        assert_eq!(v["error"]["type"], "server_error", "{said}");
+        assert!(!said.contains("10.1.2.3"), "the endpoint leaked: {said}");
+        assert!(
+            !said.contains("connection refused"),
+            "the backend's words leaked: {said}"
+        );
+    }
+
+    /// `#395`: the `api` tag is written before the run, and a call whose tag cannot be written is
+    /// refused.
+    ///
+    /// **This test is cover, not a witness.** Reverting the guard does not fail it: a store broken
+    /// enough to fail `begin_api` also fails the run's own first `append`, so the model is never
+    /// asked either way and neither answer can be told from the other by a caller. The leak the
+    /// issue describes needs a *transient* failure — a refused open or a locked database that has
+    /// cleared by the time the loop writes — which no deterministic test can place between the two
+    /// statements. What is worth pinning is the invariant: nothing runs that could end up untagged.
+    #[tokio::test]
+    async fn a_call_that_cannot_tag_its_session_is_refused_instead_of_run_untagged() {
+        let dir = tempfile::tempdir().unwrap();
+        // A file where the store's directory should be: opening it is an error, and it is an error
+        // the caller must not be told the path of.
+        std::fs::write(dir.path().join("sessions"), b"not a directory").unwrap();
+        // What matters is that the run does not start: a status alone would not tell this apart
+        // from a run that started and then failed to store what it had already spent the model on.
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let resp = gateway_router(state_with(dir.path(), Arc::new(Counting(asked.clone()))))
+            .oneshot(req(
+                serde_json::json!({"messages": [{"role": "user", "content": "hello"}]}),
+                Some(TOKEN),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            asked.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the model was asked for a call that could not be tagged"
+        );
+        let said = body_text(resp).await;
+        let v: serde_json::Value = serde_json::from_str(&said).unwrap();
+        assert_eq!(v["error"]["type"], "server_error", "{said}");
+        assert!(
+            !said.contains("not a directory") && !said.contains(dir.path().to_str().unwrap()),
+            "the store's complaint leaked: {said}"
+        );
     }
 
     #[tokio::test]

@@ -529,7 +529,7 @@
          back down when they are not, and it says how much is waiting there. It sits in this row
          (already `position:relative`) for the same reason the model menu does. -->
     <button id="jump" type="button" hidden title="the newest line — this pane stops following when you scroll up"></button>
-    <span id="effort" class="{{EFFORT_CLASS}}" title="{{EFFORT_DETAIL}}">effort {{EFFORT}}</span>
+    <span id="effort" class="{{EFFORT_CLASS}}" data-label="{{EFFORT}}" title="{{EFFORT_DETAIL}}">effort {{EFFORT}}</span>
     <!-- The model is the most-changed setting in the app, so it sits in the row that already
          answers "what is this doing", not under the wordmark styled as a footnote (#238). -->
     <button id="model" type="button" aria-expanded="false" aria-haspopup="menu" aria-controls="models"
@@ -605,9 +605,14 @@
   // What the process knows before a turn has run (#264). The context text comes from the same
   // `eclipse_core::contextbar` reading the CLI prints — the page does no arithmetic of its own, so
   // a reload shows the window and the tripwire instead of dropping to `ctx --`.
-  const EFFORT0 = "{{EFFORT}}";
-  const EFFORT_DETAIL0 = "{{EFFORT_DETAIL}}";
+  //
+  // `#401`: the level and its sentence are read from the element that already shows them, never
+  // interpolated into this script. An HTML-escaped value inside a JS string printed `&#39;` in the
+  // fallback tooltip, and one ending in a backslash made the string unterminated — a page that did
+  // not run at all.
   const effortEl = document.getElementById('effort');
+  const EFFORT0 = effortEl.dataset.label;
+  const EFFORT_DETAIL0 = effortEl.title;
   // The level as last reported, so the picker's head row can name it without parsing the row.
   let effortLabel = EFFORT0;
   let sessionId = null;
@@ -789,10 +794,11 @@
   // from the server (`calls::outcome`), never from the page reading the result text.
   const GLYPH = { running: '⏺', ok: '✓', refused: '⊘', failed: '✗' };
 
-  function addCall(name, args, summary, state) {
+  function addCall(name, args, summary, state, callId) {
     const el = document.createElement('details');
     el.className = 'msg tool call';
     el.dataset.name = name;
+    if (callId) el.dataset.call = callId;
     const line = document.createElement('summary');
     const mark = document.createElement('span');
     mark.className = 'mark';
@@ -830,13 +836,18 @@
     out.textContent = text;
   }
 
-  // A result names its tool but not which call, so it belongs to the newest row still running.
-  function runningCall(name) {
-    const rows = Array.from(log.querySelectorAll('details.tool.running'));
-    for (let i = rows.length - 1; i >= 0; i--) {
-      if (rows[i].dataset.name === name) return rows[i];
+  // The result names the call it answers, so it goes on *that* row. Two `read_file` calls in one
+  // turn used to pair by "the newest row with this name still running", which is the wrong row —
+  // and replay pairs by id, so the same transcript changed shape after a reload.
+  function callRow(id, name) {
+    if (id) {
+      const exact = Array.from(log.querySelectorAll('details.tool')).find(el => el.dataset.call === id);
+      if (exact) return exact;
     }
-    return null;
+    // A result whose call this tab never saw (a resumed run) still lands somewhere sensible: the
+    // oldest row with that name that has no output yet.
+    const rows = Array.from(log.querySelectorAll('details.tool'));
+    return rows.find(el => el.dataset.name === name && !el.querySelector('.out')) || null;
   }
 
   // One control for the whole transcript: expanding eleven blocks one at a time to read a run is
@@ -2234,7 +2245,7 @@
         follow();
         break;
       case 'tool_call': {
-        const row = addCall(data.name, data.arguments, data.summary, 'running');
+        const row = addCall(data.name, data.arguments, data.summary, 'running', data.call_id);
         if (composing) { composing.replaceWith(row); composing = null; }
         endBlocks();
         break;
@@ -2263,7 +2274,7 @@
         // The row the call already made gains its mark and its output; nothing is printed here.
         // A result with no row (a call from a turn this tab did not see) is shown, because losing
         // it silently would be worse than one line of text.
-        const row = runningCall(data.name);
+        const row = callRow(data.call_id, data.name);
         if (!row) { add(data.is_error ? 'error' : 'tool', data.output); break; }
         callState(row, data.state);
         attachOutput(row, data.output);
@@ -2557,6 +2568,22 @@
     // something is attached (#239).
     if ((!text && attached.length === 0) || busy) return;
     const carrying = attached.map(a => ({ kind: a.kind, name: a.name || '', value: a.value }));
+    // `#389`: the composer is cleared optimistically, so a refusal has to put it back — a 413, a
+    // refused attachment, a 429 ("too many chats") or a 503 used to cost the words *and* the chips,
+    // and the file had to be picked again. Kept rather than re-derived: `text` is the *expanded*
+    // form, and re-expanding it would unfold every paste a second time.
+    const typed = input.value;
+    const pastesBefore = pastes.slice();
+    const attachedBefore = attached.slice();
+    const restoreComposer = () => {
+      input.value = typed;
+      pastes.length = 0;
+      pastes.push(...pastesBefore);
+      renderPastes();
+      attached.length = 0;
+      attached.push(...attachedBefore);
+      renderAttached();
+    };
     busy = true;
     endBlocks();
     clearStats();
@@ -2573,8 +2600,10 @@
     // A turn carrying only an attachment has no words to echo, and an empty row would read as a
     // message that was lost (#239).
     const said = text || (carrying.length ? '(' + carrying.length + ' attached)' : '');
-    if (text.startsWith('/')) deferredLine = said; else userMessage(said);
+    let echo = null;
+    if (text.startsWith('/')) deferredLine = said; else echo = userMessage(said);
     setGo('starting'); status.textContent = 'thinking…';
+    let reader = null;
     try {
       const resp = await post('/api/chat',
         carrying.length ? { message: text, session_id: sessionId, attachments: carrying }
@@ -2583,10 +2612,14 @@
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({}));
         add('error', err.error || ('HTTP ' + resp.status));
+        // Nothing ran, so the press is undone: the bubble was not a message the store has, and the
+        // words and chips go back into the composer (#389).
+        if (echo) echo.remove();
+        restoreComposer();
         return;
       }
       let finished = false;
-      const reader = resp.body.getReader();
+      reader = resp.body.getReader();
       const dec = new TextDecoder();
       let buf = '';
       for (;;) {
@@ -2602,13 +2635,27 @@
             else if (line.startsWith('data:')) data += line.slice(5).trim();
           }
           if (event === 'done') finished = true;
-          if (data) handle(event, JSON.parse(data));
+          // `#391`: one malformed event must not end the run in the page's head. A throw here used
+          // to land in the outer `catch`, which set `busy = false` and cleared `runId` while the
+          // server kept running the turn — no output, and no Stop because there was no id left.
+          if (data) {
+            try { handle(event, JSON.parse(data)); }
+            catch (e) { add('error', 'a malformed event: ' + e); }
+          }
         }
       }
       if (!finished) add('error', 'Connection closed before the reply finished');
     } catch (e) {
       add('error', String(e));
     } finally {
+      // `#391`: a loop that leaves early leaves the connection open otherwise, and the server's
+      // disconnect guard is what cancels the turn — closing the reader is how the page stops a run it
+      // can no longer show or offer a Stop for.
+      if (reader) { try { await reader.cancel(); } catch (e) { /* the stream is already gone */ } }
+      // `#390`: a `/command` line whose request never landed left this set, and the next successful
+      // turn consumed it — an old command printed above a new answer. Every event that could use it
+      // has been handled by now, so it is spent either way.
+      deferredLine = null;
       busy = false; setGo('idle'); runId = null;
       status.textContent = ''; input.focus();
       // The store now has the reply, and with it the preview or title the row should show. A

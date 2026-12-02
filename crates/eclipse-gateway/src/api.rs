@@ -181,10 +181,56 @@ fn model_ok(asked: Option<&str>, answering: &str) -> Result<(), String> {
     }
 }
 
+/// `#394`: how a failed run is answered.
+///
+/// Every failure used to be a 502 carrying `e.to_string()`, which said three wrong things at once:
+/// that this process's own failure (a store, a config, a file) is the upstream's fault; that a
+/// refusal the core words for a person is a server error; and — in the text — the provider's URL,
+/// whatever the model server answered with, and paths on this machine. The class is what a caller
+/// can act on, the sentence the core wrote for a refusal is what it needs to read, and everything
+/// else is the operator's business in the log.
+fn failure(err: &eclipse_core::Error) -> (axum::http::StatusCode, &'static str, String) {
+    match err {
+        // The model did not answer: the caller's request was fine and nothing else can be said
+        // about it without handing out the endpoint or the server's body.
+        eclipse_core::Error::Provider(_) => (
+            axum::http::StatusCode::BAD_GATEWAY,
+            "server_error",
+            "the model backend failed to answer; the gateway log has the detail".to_string(),
+        ),
+        // Not a failure of the machinery at all: the turn was refused before it ran, and the
+        // sentence exists so every surface prints it word for word (`#346`).
+        eclipse_core::Error::Vision(sentence) => (
+            axum::http::StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            sentence.clone(),
+        ),
+        // The model's own doing, and the number is the only thing that explains it.
+        eclipse_core::Error::MaxIterations(iterations) => (
+            axum::http::StatusCode::BAD_GATEWAY,
+            "server_error",
+            format!("the model did not produce a final answer within {iterations} iterations"),
+        ),
+        _ => (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "the gateway could not run the request; the gateway log has the detail".to_string(),
+        ),
+    }
+}
+
+/// `#393`: the body arrives as bytes, not as a parsed `Json`.
+///
+/// Extractors run before the handler does, in argument order, so `Json<…>` parsed (and answered
+/// 415 without a JSON content-type, 400 on a syntax error, 422 on the wrong shape, each with
+/// serde's own wording and no envelope) before the bearer check could run — an unauthenticated
+/// caller was told its JSON was wrong by an endpoint it had not authenticated to, and no OpenAI
+/// client could read the answer. The token is now the first thing consulted and the parse is the
+/// caller's own business afterwards.
 pub async fn chat_completions(
     State(st): State<Shared>,
     headers: HeaderMap,
-    Json(body): Json<ChatCompletionsRequest>,
+    body: axum::body::Bytes,
 ) -> Response {
     if !bearer_ok(&headers, st.token()) {
         return (
@@ -193,6 +239,16 @@ pub async fn chat_completions(
         )
             .into_response();
     }
+    let body: ChatCompletionsRequest = match serde_json::from_slice(&body) {
+        Ok(body) => body,
+        Err(e) => {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(json!({"error": {"message": format!("the request body is not a chat-completions request: {e}"), "type": "invalid_request_error"}})),
+            )
+                .into_response();
+        }
+    };
     if body.stream == Some(true) {
         return (
             axum::http::StatusCode::BAD_REQUEST,
@@ -274,7 +330,17 @@ pub async fn chat_completions(
     // its own leavings.
     let session_id = agent.store().new_id();
     if let Err(e) = agent.store().begin_api(&session_id) {
+        // `#395`: the tag is the only thing that keeps this call's session out of the user's
+        // conversation list and inside `prune_api_sessions`, and the loop's `append` would create
+        // the row untagged if the run started anyway. A call that cannot be tagged is not worth
+        // running: it would leave a conversation nobody can tell from one a person had.
+        let (status, kind, message) = failure(&e);
         eprintln!("[api] could not tag session {session_id} as api: {e}");
+        return (
+            status,
+            Json(json!({"error": {"message": message, "type": kind}})),
+        )
+            .into_response();
     }
     let opts = eclipse_core::runtime::RunOptions {
         // `max_completion_tokens` is a token budget, not an iteration budget; the agent's own
@@ -315,11 +381,17 @@ pub async fn chat_completions(
             });
             (axum::http::StatusCode::OK, Json(body)).into_response()
         }
-        Err(e) => (
-            axum::http::StatusCode::BAD_GATEWAY,
-            Json(json!({"error": {"message": e.to_string(), "type": "server_error"}})),
-        )
-            .into_response(),
+        Err(e) => {
+            let (status, kind, message) = failure(&e);
+            // The detail a caller must not have: the provider's URL, whatever the model server
+            // answered with, a path on this machine.
+            eprintln!("[api] the run failed: {e}");
+            (
+                status,
+                Json(json!({"error": {"message": message, "type": kind}})),
+            )
+                .into_response()
+        }
     }
 }
 
@@ -424,6 +496,43 @@ mod tests {
         assert!(!bearer_ok(&h, "tok"));
         h.insert("authorization", "Bearer tok".parse().unwrap());
         assert!(bearer_ok(&h, "tok"));
+    }
+
+    /// `#394`: the class of a failed run is the status, and none of the text is something a caller
+    /// can use to map the machine or read a backend's answer.
+    #[test]
+    fn a_failed_run_is_answered_by_its_class_and_not_by_its_payload() {
+        use eclipse_core::Error;
+
+        let (status, kind, message) = failure(&Error::provider(
+            "could not reach http://10.1.2.3:9/v1: refused",
+        ));
+        assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY);
+        assert_eq!(kind, "server_error");
+        assert!(
+            !message.contains("10.1.2.3"),
+            "the endpoint is not the caller's business: {message}"
+        );
+
+        let (status, _, message) = failure(&Error::Session(
+            "no such table: messages at /home/someone/x.db".into(),
+        ));
+        assert_eq!(status, axum::http::StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            !message.contains("messages") && !message.contains("/home/"),
+            "a store failure is this process's own: {message}"
+        );
+
+        // A refusal is not a server error, and its sentence is written to be printed as it is.
+        let (status, kind, message) =
+            failure(&Error::Vision("say why, then what to change".into()));
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(kind, "invalid_request_error");
+        assert_eq!(message, "say why, then what to change");
+
+        let (status, _, message) = failure(&Error::MaxIterations(3));
+        assert_eq!(status, axum::http::StatusCode::BAD_GATEWAY);
+        assert!(message.contains('3'), "{message}");
     }
 
     /// `#364`: a caller's picture is not text and must not go through the text path. This is the

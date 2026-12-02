@@ -17,10 +17,15 @@ use tracing::Instrument;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentEvent {
     ToolCall {
+        /// The model's id for this call (`#366`). The result carries the same one, so a surface
+        /// pairs them by identity instead of by "the newest row with this name" — which is wrong
+        /// the moment a turn calls one tool twice, and moves a ✗ onto the call that worked.
+        call_id: String,
         name: String,
         arguments: String,
     },
     ToolResult {
+        call_id: String,
         name: String,
         output: String,
         is_error: bool,
@@ -31,10 +36,7 @@ pub enum AgentEvent {
     /// A piece of reasoning/thinking text, as generated.
     ReasoningDelta(String),
     /// A fragment of a tool call's JSON arguments, as generated.
-    ToolCallDelta {
-        index: u64,
-        json: String,
-    },
+    ToolCallDelta { index: u64, json: String },
     /// Complete assistant text for this turn (always sent, streamed or not).
     Message(String),
     /// Older turns were left out of the request to respect
@@ -55,10 +57,7 @@ pub enum AgentEvent {
     /// A reply that was not the shape the caller asked for. Sent before the single retry
     /// (`retrying: true`) and again if the retry missed too (`false`), so the readout shows a
     /// schema being argued with rather than a run that mysteriously took two turns.
-    SchemaRejected {
-        error: String,
-        retrying: bool,
-    },
+    SchemaRejected { error: String, retrying: bool },
     TurnStats {
         usage: crate::usage::TurnUsage,
         /// Estimated size of the prompt that was assembled: the conversation, the system
@@ -1795,6 +1794,7 @@ impl Agent {
             let name = approved.tool.clone();
             let arguments = approved.args.clone();
             on_event(AgentEvent::ToolCall {
+                call_id: call.id.clone(),
                 name: name.clone(),
                 arguments: arguments.clone(),
             });
@@ -1832,6 +1832,7 @@ impl Agent {
                 crate::hooks::OutcomeAction::Stop(reason) => return Err(Error::Stopped(reason)),
             };
             on_event(AgentEvent::ToolResult {
+                call_id: call.id.clone(),
                 name,
                 output: output.clone(),
                 is_error: outcome.is_error,
@@ -2271,7 +2272,14 @@ Rules, and an answer that breaks them is thrown away whole:
             }
             None => self.store.new_id(),
         };
-        let _guard = self.lock_session(&session_id).await;
+        // `#400`: this lock is a queue, and a turn waiting in it used to keep its cancellation
+        // unread — Stop, a dropped connection or a SIGINT did nothing until the turn ahead of it
+        // finished, while the waiting turn held whatever slot its surface had given it. A cancelled
+        // turn has nothing to run, so it does not need the lock at all.
+        let _guard = tokio::select! {
+            guard = self.lock_session(&session_id) => guard,
+            _ = cancel.cancelled() => return Err(Error::Cancelled),
+        };
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -2808,6 +2816,7 @@ Rules, and an answer that breaks them is thrown away whole:
                     }
                 }
                 on_event(AgentEvent::ToolCall {
+                    call_id: call.id.clone(),
                     name: call.function.name.clone(),
                     arguments: call.function.arguments.clone(),
                 });
@@ -2948,6 +2957,7 @@ Rules, and an answer that breaks them is thrown away whole:
                     malformed_in_a_row = 0;
                 }
                 on_event(AgentEvent::ToolResult {
+                    call_id: call.id.clone(),
                     name: name.clone(),
                     output: output.clone(),
                     is_error: outcome.is_error,
@@ -4022,6 +4032,70 @@ mod tests {
         );
     }
 
+    /// `#366`: each event names the call it is about. A turn that reads two files used to be two
+    /// rows named `read_file` and two results named `read_file`, with nothing in either saying
+    /// which was which — so a surface could only guess, and the dashboard guessed backwards.
+    #[tokio::test]
+    async fn tool_events_carry_the_models_call_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("one.txt"), "ONE").unwrap();
+        std::fs::write(ws.join("two.txt"), "TWO").unwrap();
+        let mut asking = Message::assistant("reading both");
+        asking.tool_calls = vec![
+            crate::message::ToolCall {
+                id: "call_a".into(),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "read_file".into(),
+                    arguments: r#"{"path":"one.txt"}"#.into(),
+                },
+            },
+            crate::message::ToolCall {
+                id: "call_b".into(),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "read_file".into(),
+                    arguments: r#"{"path":"two.txt"}"#.into(),
+                },
+            },
+        ];
+        let p = Scripted::new(vec![asking, Message::assistant("both read")]);
+        let a = agent(p, dir.path(), 5);
+        let seen = std::sync::Mutex::new(Vec::new());
+        let rec = |e: AgentEvent| seen.lock().unwrap().push(e);
+        a.run(None, "read them", &DenyAll, &rec).await.unwrap();
+        let events = without_stats(seen.into_inner().unwrap());
+
+        let calls: Vec<String> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::ToolCall { call_id, .. } => Some(call_id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls, vec!["call_a", "call_b"], "in the model's order");
+
+        let results: Vec<(String, String)> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::ToolResult {
+                    call_id, output, ..
+                } => Some((call_id.clone(), output.clone())),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            results,
+            vec![
+                ("call_a".to_string(), "ONE".to_string()),
+                ("call_b".to_string(), "TWO".to_string()),
+            ],
+            "each result names its own call, not just its tool"
+        );
+    }
+
     /// The surface is additive: an agent with no hooks does exactly what it did before.
     #[tokio::test]
     async fn an_agent_with_no_hooks_behaves_exactly_as_before() {
@@ -4114,6 +4188,7 @@ mod tests {
         assert_eq!(
             events[1],
             AgentEvent::ToolResult {
+                call_id: "c1".into(),
                 name: "read_file".into(),
                 output: "note".into(),
                 is_error: false
@@ -4481,6 +4556,64 @@ mod tests {
             self.0.fetch_sub(1, SeqCst);
             Ok(Message::assistant("r"))
         }
+    }
+
+    /// `#400`: a turn queued behind another on the same session used to wait for the session lock
+    /// with its cancellation unread: Stop, a closed tab or a SIGINT did nothing until the turn ahead
+    /// of it finished, and the waiting turn kept the slot its surface had handed it meanwhile.
+    #[tokio::test]
+    async fn a_cancelled_turn_does_not_wait_for_the_one_ahead_of_it() {
+        struct Slow;
+        #[async_trait]
+        impl ChatProvider for Slow {
+            async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> Result<Message> {
+                tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                Ok(Message::assistant("slow"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Arc::new(Agent::new(
+            Arc::new(Slow),
+            Arc::new(ToolRegistry::default()),
+            SessionStore::new(dir.path().join("sessions")),
+            "sys".into(),
+            3,
+        ));
+        let first = {
+            let agent = agent.clone();
+            tokio::spawn(async move { agent.run(Some("s"), "a", &DenyAll, &|_| {}).await })
+        };
+        // Let the first turn take the lock before the second asks for it.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let cancel = crate::cancel::Cancel::new();
+        let second = {
+            let agent = agent.clone();
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                agent
+                    .run_cancellable_with(
+                        Some("s"),
+                        "b",
+                        &DenyAll,
+                        &|_| {},
+                        &cancel,
+                        &RunOptions::default(),
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        cancel.cancel();
+        let queued = tokio::time::timeout(std::time::Duration::from_millis(300), second).await;
+        let queued = queued.expect("the queued turn did not notice Stop while the lock was held");
+        assert!(
+            matches!(queued.unwrap(), Err(Error::Cancelled)),
+            "a cancelled turn comes back cancelled"
+        );
+
+        first.await.unwrap().unwrap();
     }
 
     #[tokio::test]

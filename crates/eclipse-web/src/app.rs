@@ -359,6 +359,11 @@ pub struct AppState {
     pub profile: Option<String>,
     /// The install root whose cron state is probed by /healthz. `None` in unit tests.
     pub cron_root: Option<std::path::PathBuf>,
+    /// One writer at a time to `config_path` (`#399`). A setting is a read-edit-write over the
+    /// whole file, so two overlapping writes both read the old text and the later one silently
+    /// drops the earlier one — the value the user saw confirmed is simply gone. Held inside the
+    /// blocking closure, never across an await.
+    pub config_writes: Arc<std::sync::Mutex<()>>,
     /// Last model-reachability probe, cached so /healthz is not a slow request every hit.
     /// `(when, reachable)`; `None` when no probe has run yet.
     pub model_probe: Arc<std::sync::Mutex<Option<(std::time::Instant, bool)>>>,
@@ -400,6 +405,7 @@ impl AppState {
             config_path: None,
             profile: None,
             cron_root: None,
+            config_writes: Arc::new(std::sync::Mutex::new(())),
             model_probe: Arc::new(std::sync::Mutex::default()),
             update: None,
         }
@@ -1027,10 +1033,14 @@ pub async fn guard_local_origin(State(st): State<Shared>, req: Request, next: Ne
     h.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            // `img-src 'self'` is the header's mark and the tab's icon and nothing else: no
-            // data:, no remote host, so a transcript that renders a URL still cannot phone home.
+            // `img-src 'self' data:` is the header's mark, the tab's icon, and the pictures a
+            // message carries — those are `data:` URLs, because the page is the only thing that
+            // read the bytes (`#365`: without `data:` here the browser refused every one of them
+            // and a reopened session showed a broken-image box where its screenshot was). A `data:`
+            // image cannot execute script, and `script-src` is untouched: still no remote host, so
+            // a transcript that renders a URL cannot phone home.
             "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
-             img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; \
+             img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; \
              frame-ancestors 'none'",
         ),
     );
@@ -1543,10 +1553,17 @@ pub(crate) async fn apply_setting(
     // A free function rather than a clone of the state: the closure only needs the two fields
     // `reload_config` reads, and `AppState` is not `Clone` (it holds locks and a semaphore).
     let profile = st.profile.clone();
+    // `#399`: one writer at a time. The whole read-edit-write is a single transaction over the file
+    // — two of them overlapping means the second rewrites text it read before the first landed, and
+    // one of the two settings is gone with no error anywhere.
+    let writes = st.config_writes.clone();
     // Read, rewrite, re-parse: four trips to the same file, and the last one builds a whole config.
     // All of it on the blocking pool, or every other request waits behind this one.
     let written = blocking(
         move || -> Result<eclipse_core::config::Config, (StatusCode, String)> {
+            let _one_writer = writes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let text = std::fs::read_to_string(&path).map_err(|e| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -2365,7 +2382,19 @@ async fn run_cron_now(State(st): State<Shared>, Path(name): Path<String>) -> Res
         Ok(job) => job,
         Err((status, why)) => return error(status, why).into_response(),
     };
-    let spawned = std::process::Command::new(eclipse_bin())
+    // `#398`: the child resolves its own cron root from `--profile`/`--config`, and a dashboard
+    // started with either as a *flag* has it nowhere in the environment it hands down. Without
+    // them the tick looks in the default profile for a job this handler just found in another
+    // one — 202, a pid, and a run the page polls for that never comes. Both are global args on
+    // `eclipse`, so they go before the subcommand.
+    let mut command = std::process::Command::new(eclipse_bin());
+    if let Some(profile) = st.profile.as_deref() {
+        command.arg("--profile").arg(profile);
+    }
+    if let Some(config) = st.config_path.as_deref() {
+        command.arg("--config").arg(config);
+    }
+    let spawned = command
         .arg("cron")
         .arg("run")
         .arg(&name)
@@ -2376,16 +2405,26 @@ async fn run_cron_now(State(st): State<Shared>, Path(name): Path<String>) -> Res
     match spawned {
         // 202: the work exists, its result does not. The page polls the job until
         // `last_started_ms` moves — the tick writes it before the model is asked anything.
-        Ok(child) => (
-            StatusCode::ACCEPTED,
-            Json(json!({
-                "name": name,
-                "started": true,
-                "pid": child.id(),
-                "enabled": job.enabled,
-            })),
-        )
-            .into_response(),
+        Ok(mut child) => {
+            let pid = child.id();
+            // `#397`: a `Child` is not reaped when it is dropped, so every click left a defunct
+            // process in the dashboard's table for as long as the gateway ran — one per press.
+            // Nothing here wants the outcome (the run file is the record), so the wait happens on
+            // the blocking pool and its result is discarded.
+            tokio::task::spawn_blocking(move || {
+                let _ = child.wait();
+            });
+            (
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "name": name,
+                    "started": true,
+                    "pid": pid,
+                    "enabled": job.enabled,
+                })),
+            )
+                .into_response()
+        }
         Err(e) => error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!(
@@ -2868,22 +2907,33 @@ async fn chat(
     let rest = stream::unfold(state, |(mut rx, guard, rail, report)| async move {
         let item = rx.recv().await?;
         let ev = match item {
-            Out::Event(AgentEvent::ToolCall { name, arguments }) => {
+            Out::Event(AgentEvent::ToolCall {
+                call_id,
+                name,
+                arguments,
+            }) => {
                 // The row the page draws is one line, and the line is decided here so it can be
                 // tested; `arguments` still travels whole for the toggle.
                 let summary = calls::statement(&name, &arguments);
                 sse(
                     "tool_call",
-                    json!({"name": name, "arguments": arguments, "summary": summary}),
+                    json!({
+                        "call_id": call_id,
+                        "name": name,
+                        "arguments": arguments,
+                        "summary": summary,
+                    }),
                 )
             }
             Out::Event(AgentEvent::ToolResult {
+                call_id,
                 name,
                 output,
                 is_error,
             }) => sse(
                 "tool_result",
                 json!({
+                    "call_id": call_id,
                     "name": name,
                     // The verdict is the server's, so a live row and the same row replayed from
                     // the store carry the same mark: `⊘` for a refusal, `✗` for a break, `✓` for a
@@ -3694,6 +3744,53 @@ mod tests {
         // The file, not a copy in memory: this is what the next run loads.
         let on_disk = std::fs::read_to_string(&config_path).unwrap();
         assert!(on_disk.contains("qwen3-coder"), "{on_disk}");
+    }
+
+    /// `#399`: a setting is a read-edit-write over the whole file, so two of them at once both read
+    /// the old text and the later write drops the earlier one — a setting the user saw confirmed,
+    /// gone, with no error anywhere. The lock is what serialises them; this holds it and watches the
+    /// write wait, which is deterministic where racing two real writes would not be.
+    #[tokio::test]
+    async fn a_settings_write_waits_for_the_one_already_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"seed\"\n",
+        )
+        .unwrap();
+        let st = state_with(dir.path(), true, Some(config_path.clone()));
+
+        let writes = st.config_writes.clone();
+        let holder = tokio::task::spawn_blocking(move || {
+            let guard = writes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+            drop(guard);
+        });
+        // Give the holder the lock before the write asks for it.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished = done.clone();
+        let writer = tokio::spawn(async move {
+            let written = apply_setting(&st, "provider.model", Some("waited")).await;
+            finished.store(true, std::sync::atomic::Ordering::SeqCst);
+            written
+        });
+        // Uncontended, the whole read-edit-write takes ~75 ms here even cold; 300 ms into a write
+        // whose file another writer is holding means the lock was never consulted.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !done.load(std::sync::atomic::Ordering::SeqCst),
+            "the second write finished while the first one held the file"
+        );
+        holder.await.unwrap();
+        let written = writer.await.unwrap();
+        assert!(written.is_ok(), "the write failed: {written:?}");
+        let on_disk = std::fs::read_to_string(&config_path).unwrap();
+        assert!(on_disk.contains("waited"), "{on_disk}");
     }
 
     #[tokio::test]
@@ -5384,6 +5481,69 @@ mod tests {
         );
     }
 
+    /// `#389`, `#390`, `#391`: the composer's failure paths. There is no JavaScript runtime here, so
+    /// these are assertions about the served page, over the region between two markers. Each one
+    /// fails if the guard it names is removed; each guard was removed once to prove that.
+    #[tokio::test]
+    async fn a_turn_that_never_started_gives_the_composer_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let html = text(
+            router(state(dir.path(), true))
+                .oneshot(get_req("/", "localhost:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+
+        // `#389`: the composer is emptied before the POST, so the refusal branch has to give back
+        // the words, the pastes and the attachments — and take away the bubble it drew, which no
+        // store has.
+        let refused = html
+            .split("if (!resp.ok) {")
+            .nth(1)
+            .and_then(|rest| rest.split("let finished = false;").next())
+            .expect("the refusal branch");
+        assert!(
+            refused.contains("restoreComposer();"),
+            "what the press took goes back: {refused}"
+        );
+        assert!(
+            refused.contains("if (echo) echo.remove();"),
+            "and the bubble the press drew goes with it"
+        );
+        assert!(
+            html.contains("const restoreComposer = () => {"),
+            "the snapshot is taken before anything is cleared"
+        );
+
+        // `#390`: a `/command` line belongs to the run that carried it. Every event that could use
+        // it has been handled by the time `finally` runs, so it is cleared there whatever happened.
+        let end = html
+            .split("} finally {")
+            .nth(1)
+            .and_then(|rest| rest.split("busy = false;").next())
+            .expect("the finally block");
+        assert!(
+            end.contains("deferredLine = null;"),
+            "an unlanded command line is not echoed into the next turn: {end}"
+        );
+
+        // `#391`: a malformed event is a row, not the end of the run, and the stream is closed on
+        // every way out so the server's disconnect guard cancels what the page can no longer show.
+        assert!(
+            html.contains("try { handle(event, JSON.parse(data)); }"),
+            "one bad event is contained where it happens"
+        );
+        assert!(
+            html.contains("await reader.cancel()"),
+            "the connection is closed on the way out"
+        );
+        assert!(
+            html.contains("let reader = null;"),
+            "and `finally` can reach the reader to do it"
+        );
+    }
+
     /// `#238`: the model is a control in the stats row, not a footnote under the wordmark.
     #[tokio::test]
     async fn the_model_picker_lives_in_the_stats_row() {
@@ -5454,6 +5614,23 @@ mod tests {
         assert!(
             !html.contains("{{EFFORT}}"),
             "every placeholder is filled on the way out"
+        );
+        // `#401`: the value is HTML-escaped on the way out, which is right in an attribute and wrong
+        // inside a JS string literal — the fallback tooltip read `&#39;`, and a value ending in a
+        // backslash made the string unterminated and the whole script dead. The script reads the
+        // element that already shows them instead.
+        assert!(
+            html.contains("const EFFORT0 = effortEl.dataset.label;")
+                && html.contains("const EFFORT_DETAIL0 = effortEl.title;"),
+            "the level and its sentence are read from the element, not written into the script"
+        );
+        assert!(
+            !html.contains("const EFFORT0 = \""),
+            "an interpolated literal is escaped for HTML and then parsed as JavaScript"
+        );
+        assert!(
+            html.contains("data-label=\"not sent\""),
+            "the label the script reads rides on the element"
         );
         // `#344`: the context row is not a fact about the page, it is a fact about a turn. The
         // window that used to be rendered here belonged to whichever model was configured when the
@@ -5755,12 +5932,16 @@ mod tests {
             .to_str()
             .unwrap();
         assert!(csp.contains("frame-ancestors 'none'") && csp.contains("default-src 'none'"));
-        // The mark is the page's only image, and it arrives from this origin. Drop this and the
-        // header silently falls back to a broken-image box — which is how it was found.
+        // The mark and the tab's icon arrive from this origin; a message's picture arrives as a
+        // `data:` URL, and `data:` is the half that was missing — every replayed screenshot was a
+        // broken-image box (`#365`). `script-src` is what keeps this from being a hole, so the
+        // assertion names it too: an `img-src` that grew a remote host would be a different bug.
         assert!(
-            csp.contains("img-src 'self'"),
-            "the header's mark and the tab's icon are loadable: {csp}"
+            csp.contains("img-src 'self' data:;"),
+            "the mark, the icon and a message's picture are loadable: {csp}"
         );
+        assert!(!csp.contains("img-src 'self' https:"), "{csp}");
+        assert!(csp.contains("script-src 'unsafe-inline';"), "{csp}");
         assert_eq!(r.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     }
 
@@ -8959,6 +9140,15 @@ mod tests {
         }
     }
 
+    /// `ECLIPSE_BIN` is process-wide while cargo runs these tests as threads of one process, so the
+    /// tests that point it at a stand-in take this first — the same reason the release tests
+    /// serialise their scratch directories. A `tokio` mutex rather than a `std` one because the
+    /// guard is held across awaits, and clippy is right to refuse that with a std lock.
+    fn cron_env() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        &LOCK
+    }
+
     fn cron_req(
         method: &str,
         path: &str,
@@ -9257,6 +9447,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_now_answers_before_the_tick_finishes() {
+        let _env = cron_env().lock().await;
         // A stand-in for `eclipse`, in the tree rather than /tmp, that records its arguments and
         // takes a second — long enough that a handler waiting for it would time the request out.
         let dir = tempfile::tempdir().unwrap();
@@ -9299,7 +9490,9 @@ mod tests {
             .unwrap();
         let took = started.elapsed();
         std::env::remove_var("ECLIPSE_BIN");
-        assert_eq!(r.status(), StatusCode::ACCEPTED);
+        let status = r.status();
+        let answer = body_text(r).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
         assert!(
             took < std::time::Duration::from_millis(1500),
             "the handler waited for the tick ({took:?})"
@@ -9318,6 +9511,89 @@ mod tests {
         assert!(
             seen_text.contains("cron run brief"),
             "the stub saw: {seen_text:?}"
+        );
+
+        // `#397`: the answer names the pid, and a `Child` that is dropped is never reaped — so the
+        // finished tick stayed a zombie for as long as the dashboard ran, one per click. The stub
+        // exits on its own; a process still under /proc well after that is one nobody waited for.
+        let parsed: serde_json::Value = serde_json::from_str(&answer).expect("the answer is json");
+        let pid = parsed["pid"].as_u64().expect("the answer names the pid");
+        let mut reaped = false;
+        for _ in 0..40 {
+            if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                reaped = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        assert!(
+            reaped,
+            "/proc/{pid} is still there: the spawned tick was never reaped"
+        );
+    }
+
+    /// `#398`: the job was found in *this* dashboard's profile, so the tick has to be started in it.
+    /// A child that resolves the default profile instead answers 202 with a pid and runs a job the
+    /// page is not polling — the run never appears where the operator is looking.
+    #[tokio::test]
+    async fn the_started_tick_is_told_the_profile_and_config_this_dashboard_uses() {
+        let _env = cron_env().lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/fixtures")
+            .join(std::process::id().to_string())
+            .join("cron-profile");
+        std::fs::create_dir_all(&fixture).unwrap();
+        let stub = fixture.join("eclipse");
+        let seen = fixture.join("seen.txt");
+        let _ = std::fs::remove_file(&seen);
+        std::fs::write(
+            &stub,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\n", seen.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        seed_job(dir.path(), "brief", "x");
+        let config = dir.path().join("config.toml");
+        let st = Arc::try_unwrap(state(dir.path(), true))
+            .unwrap_or_else(|_| panic!("a state built here is not shared yet"))
+            .with_cron_root(dir.path().to_path_buf())
+            .with_config_path(Some(config.clone()), Some("work".into()));
+        std::env::set_var("ECLIPSE_BIN", &stub);
+        let r = router(Arc::new(st))
+            .oneshot(cron_req(
+                "POST",
+                "/api/cron/brief/run",
+                Some(TEST_CSRF),
+                None,
+            ))
+            .await
+            .unwrap();
+        std::env::remove_var("ECLIPSE_BIN");
+        assert_eq!(r.status(), StatusCode::ACCEPTED);
+
+        let mut said = String::new();
+        for _ in 0..50 {
+            if let Ok(t) = std::fs::read_to_string(&seen) {
+                if t.contains("cron run brief") {
+                    said = t;
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(said.contains("cron run brief"), "the stub saw: {said:?}");
+        assert!(
+            said.contains("--profile work"),
+            "the tick was started without this dashboard's profile: {said:?}"
+        );
+        assert!(
+            said.contains(&format!("--config {}", config.display())),
+            "the tick was started without this dashboard's config: {said:?}"
         );
     }
 }

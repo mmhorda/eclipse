@@ -34,6 +34,9 @@ pub enum Block {
         done: bool,
     },
     Tool {
+        /// The model's id for the call (`#366`): what pairs a result with its row. Two calls of one
+        /// tool in a turn share a name, and matching by name put the mark on the wrong one.
+        call_id: String,
         name: String,
         args: String,
         state: ToolState,
@@ -371,6 +374,7 @@ pub fn blocks_from(records: &[eclipse_core::session::Record]) -> (Vec<Block>, bo
                 for call in &message.tool_calls {
                     waiting.push((call.id.clone(), blocks.len()));
                     blocks.push(Block::Tool {
+                        call_id: call.id.clone(),
                         name: call.function.name.clone(),
                         args: call.function.arguments.clone(),
                         state: ToolState::Running,
@@ -1060,12 +1064,17 @@ impl App {
                 }
                 self.activity = Activity::Requesting;
             }
-            AgentEvent::ToolCall { name, arguments } => {
+            AgentEvent::ToolCall {
+                call_id,
+                name,
+                arguments,
+            } => {
                 if let Some(Block::Reasoning { done, .. }) = self.blocks.last_mut() {
                     *done = true;
                 }
                 self.activity = Activity::Tool(name.clone());
                 self.blocks.push(Block::Tool {
+                    call_id,
                     name,
                     args: arguments,
                     state: ToolState::Running,
@@ -1073,14 +1082,25 @@ impl App {
                 });
             }
             AgentEvent::ToolResult {
+                call_id,
                 name,
                 output,
                 is_error,
             } => {
-                // Match the newest running call of that name: several may share a name.
-                let target = self.blocks.iter().position(|b| {
-                    matches!(b, Block::Tool { name: n, state: ToolState::Running, .. } if *n == name)
-                });
+                // The call this result answers, by id (`#366`). A fallback on the name is kept for
+                // an event with no id, which nothing in this build sends — but a wrong mark is
+                // worse than an unmatched row, so the id is tried first.
+                let target = self
+                    .blocks
+                    .iter()
+                    .position(|b| {
+                        matches!(b, Block::Tool { call_id: c, state: ToolState::Running, .. } if !call_id.is_empty() && *c == call_id)
+                    })
+                    .or_else(|| {
+                        self.blocks.iter().position(|b| {
+                            matches!(b, Block::Tool { name: n, state: ToolState::Running, .. } if *n == name)
+                        })
+                    });
                 let mut logged = None;
                 if let Some(i) = target {
                     if let Block::Tool {
@@ -1547,6 +1567,60 @@ mod tests {
         App::new(Status::new("m", "h:1", 1000, "/w".into()), "m", "/w", None)
     }
 
+    /// `#366`: two calls of one tool in a turn are paired by id, not by name. The old match took
+    /// the newest running row with that name, so the first call's output landed on the second row
+    /// and the ✓/✗ moved with it — and replay, which pairs by id, then drew the transcript
+    /// differently from the screen.
+    #[test]
+    fn two_calls_of_one_tool_pair_by_id_not_by_name() {
+        let mut a = app();
+        for (id, path) in [("a", "one"), ("b", "two")] {
+            a.on_event(AgentEvent::ToolCall {
+                call_id: id.into(),
+                name: "read_file".into(),
+                arguments: format!("{{\"path\":\"{path}\"}}"),
+            });
+        }
+        // Out of order on purpose: the loop emits results in call order today, but keying on the
+        // name is only right *because* of that, and a deferred or parallel dispatch would break it
+        // silently. The id cannot be wrong about which call it answers.
+        a.on_event(AgentEvent::ToolResult {
+            call_id: "b".into(),
+            name: "read_file".into(),
+            output: "TWO".into(),
+            is_error: true,
+        });
+        a.on_event(AgentEvent::ToolResult {
+            call_id: "a".into(),
+            name: "read_file".into(),
+            output: "ONE".into(),
+            is_error: false,
+        });
+
+        let tools: Vec<(String, String, ToolState)> = a
+            .blocks
+            .iter()
+            .filter_map(|b| match b {
+                Block::Tool {
+                    call_id,
+                    output,
+                    state,
+                    ..
+                } => Some((call_id.clone(), output.clone(), *state)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(
+            tools[0],
+            ("a".to_string(), "ONE".to_string(), ToolState::Ok)
+        );
+        assert_eq!(
+            tools[1],
+            ("b".to_string(), "TWO".to_string(), ToolState::Failed)
+        );
+    }
+
     #[test]
     fn a_probed_window_replaces_the_readout_and_zero_leaves_it_alone() {
         let mut a = app();
@@ -1616,11 +1690,13 @@ mod tests {
     fn a_tool_call_opens_a_block_and_its_result_closes_it() {
         let mut a = app();
         a.on_event(AgentEvent::ToolCall {
+            call_id: "c1".into(),
             name: "read_file".into(),
             arguments: "{\"path\":\"x\"}".into(),
         });
         assert_eq!(a.activity, Activity::Tool("read_file".into()));
         a.on_event(AgentEvent::ToolResult {
+            call_id: "c1".into(),
             name: "read_file".into(),
             output: "contents".into(),
             is_error: false,
@@ -1645,16 +1721,19 @@ mod tests {
         let mut a = app();
         for _ in 0..2 {
             a.on_event(AgentEvent::ToolCall {
+                call_id: "c1".into(),
                 name: "shell".into(),
                 arguments: "{}".into(),
             });
         }
         a.on_event(AgentEvent::ToolResult {
+            call_id: "c1".into(),
             name: "shell".into(),
             output: "first".into(),
             is_error: false,
         });
         a.on_event(AgentEvent::ToolResult {
+            call_id: "c1".into(),
             name: "shell".into(),
             output: "second".into(),
             is_error: true,
