@@ -2380,16 +2380,26 @@ async fn run_cron_now(State(st): State<Shared>, Path(name): Path<String>) -> Res
     match spawned {
         // 202: the work exists, its result does not. The page polls the job until
         // `last_started_ms` moves — the tick writes it before the model is asked anything.
-        Ok(child) => (
-            StatusCode::ACCEPTED,
-            Json(json!({
-                "name": name,
-                "started": true,
-                "pid": child.id(),
-                "enabled": job.enabled,
-            })),
-        )
-            .into_response(),
+        Ok(mut child) => {
+            let pid = child.id();
+            // `#397`: a `Child` is not reaped when it is dropped, so every click left a defunct
+            // process in the dashboard's table for as long as the gateway ran — one per press.
+            // Nothing here wants the outcome (the run file is the record), so the wait happens on
+            // the blocking pool and its result is discarded.
+            tokio::task::spawn_blocking(move || {
+                let _ = child.wait();
+            });
+            (
+                StatusCode::ACCEPTED,
+                Json(json!({
+                    "name": name,
+                    "started": true,
+                    "pid": pid,
+                    "enabled": job.enabled,
+                })),
+            )
+                .into_response()
+        }
         Err(e) => error(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!(
@@ -9318,7 +9328,9 @@ mod tests {
             .unwrap();
         let took = started.elapsed();
         std::env::remove_var("ECLIPSE_BIN");
-        assert_eq!(r.status(), StatusCode::ACCEPTED);
+        let status = r.status();
+        let answer = body_text(r).await;
+        assert_eq!(status, StatusCode::ACCEPTED);
         assert!(
             took < std::time::Duration::from_millis(1500),
             "the handler waited for the tick ({took:?})"
@@ -9337,6 +9349,24 @@ mod tests {
         assert!(
             seen_text.contains("cron run brief"),
             "the stub saw: {seen_text:?}"
+        );
+
+        // `#397`: the answer names the pid, and a `Child` that is dropped is never reaped — so the
+        // finished tick stayed a zombie for as long as the dashboard ran, one per click. The stub
+        // exits on its own; a process still under /proc well after that is one nobody waited for.
+        let parsed: serde_json::Value = serde_json::from_str(&answer).expect("the answer is json");
+        let pid = parsed["pid"].as_u64().expect("the answer names the pid");
+        let mut reaped = false;
+        for _ in 0..40 {
+            if !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                reaped = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        assert!(
+            reaped,
+            "/proc/{pid} is still there: the spawned tick was never reaped"
         );
     }
 }
