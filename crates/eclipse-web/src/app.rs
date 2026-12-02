@@ -841,7 +841,21 @@ async fn login(
     } else {
         form.password.as_str()
     };
-    if !st.auth.check(&form.username, secret, &st.auth_token) {
+    // `#425`: the PBKDF2 derivation is the expensive part of signing in and it used to run on an
+    // async worker. One attempt costs milliseconds of CPU; a burst of them occupies every worker
+    // the server has, and the throttle that is meant to slow an attacker down is then waiting on a
+    // thread that the attacker's own previous attempts are holding. Off the runtime, so a wrong
+    // password is slow to answer and cheap to survive.
+    let auth = st.auth.clone();
+    let (user, token, secret) = (
+        form.username.clone(),
+        st.auth_token.clone(),
+        secret.to_string(),
+    );
+    let passed = blocking(move || auth.check(&user, &secret, &token))
+        .await
+        .unwrap_or(false);
+    if !passed {
         st.throttle.fail();
         // An opaque origin on the way in is the same story as an origin-less frame: the token may
         // well be right, and the cookie is what will not survive.
@@ -1228,7 +1242,21 @@ async fn favicon() -> impl IntoResponse {
     )
 }
 
-async fn health(State(st): State<Shared>) -> Json<serde_json::Value> {
+/// `GET /healthz` — up, or a full report to the person who is signed in.
+///
+/// The route is unauthenticated because a health probe has no cookie and a dead dashboard still has
+/// to say it is dead. It used to answer the whole report to anyone: the version, whether a provider
+/// is configured, when the model was last reachable, and the *names of failing cron jobs* — which
+/// are a description of what the machine is doing and, for a job named after the thing it backs up,
+/// of what it holds (`#425`). Now the public answer is the one word a probe needs, and the detail
+/// is behind the cookie the dashboard already has.
+async fn health(
+    State(st): State<Shared>,
+    headers: axum::http::HeaderMap,
+) -> Json<serde_json::Value> {
+    if !is_logged_in(&st, &headers) {
+        return Json(json!({"status": "ok"}));
+    }
     let model_probe = (*st.model_probe.lock().unwrap_or_else(|e| e.into_inner()))
         .map(|(when, ok)| json!({"reachable": ok, "at_secs_ago": when.elapsed().as_secs()}));
     let cron_root = st.cron_root.clone();
@@ -2171,6 +2199,11 @@ async fn delete_session(State(st): State<Shared>, Path(id): Path<String>) -> Res
     }
 }
 
+/// The largest per-run iteration bound the dashboard route takes (`#425`). A conversation is
+/// bounded by the agent's own budget (`[agent] max_iterations`, a dozen or so); this is the ceiling
+/// for a client that wants more headroom, not a budget anyone should reach in a turn.
+const MAX_ITERATIONS_BOUND: usize = 200;
+
 fn error(status: StatusCode, msg: impl Into<String>) -> ApiError {
     (status, Json(json!({"error": msg.into()})))
 }
@@ -2213,7 +2246,20 @@ async fn list_cron(State(st): State<Shared>) -> Response {
         Err((status, why)) => return error(status, why).into_response(),
     };
     let now = eclipse_core::session::now_ms() as i64;
-    match eclipse_core::cron::views(&root, now) {
+    // `#425`: `views` reads the jobs file and every run log behind it — synchronous disk work that
+    // used to happen on an async worker, so a slow disk held a request slot the whole server shares.
+    let reader = {
+        let root = root.clone();
+        move || eclipse_core::cron::views(&root, now)
+    };
+    let Some(listing) = blocking(reader).await else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the blocking pool did not take the read; try again",
+        )
+        .into_response();
+    };
+    match listing {
         Ok(jobs) => Json(json!({
             "now_ms": now,
             "jobs_file": eclipse_core::cron::jobs_path(&root).display().to_string(),
@@ -2809,6 +2855,19 @@ async fn chat(
         return Err(error(
             StatusCode::BAD_REQUEST,
             "max_iterations must be at least 1: a run allowed no request is not a run",
+        ));
+    }
+    // `#425`: the browser chose the loop bound and only 0 was refused, so a page — or anything
+    // driving the same route — could ask for ten thousand round-trips and hold the model for as
+    // long as it liked. Refused rather than clamped: a client that asked for 5000 and silently got
+    // 200 is being lied to, and the number it is told back is the one that runs.
+    if let Some(n) = req.max_iterations.filter(|n| *n > MAX_ITERATIONS_BOUND) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "max_iterations is at most {MAX_ITERATIONS_BOUND} (asked for {n}): a bound that \
+                 large is a request for the model, not a turn"
+            ),
         ));
     }
     let session_id = match req.session_id.filter(|s| !s.is_empty()) {
@@ -4959,6 +5018,62 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    /// `#425`: `/healthz` is unauthenticated, and it used to answer the version, whether a provider
+    /// is configured, when the model was last reachable and the names of failing cron jobs to
+    /// anyone who could reach the port. A probe needs one word; the report is for the signed-in
+    /// person who can already see the dashboard.
+    #[tokio::test]
+    async fn healthz_tells_an_anonymous_caller_only_that_it_is_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("state");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("cron.json"),
+            r#"{"jobs": {"backup-everything": {"runs": 1, "last_outcome": "failed"}}}"#,
+        )
+        .unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let agent = Some(Arc::new(Agent::new(
+            Arc::new(Canned),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            "sys".into(),
+            3,
+        )));
+        let st = Arc::new(
+            authed(agent, store, "test-<model>", None).with_cron_root(dir.path().to_path_buf()),
+        );
+        let app = router(st);
+
+        let public: serde_json::Value = serde_json::from_str(
+            &text(
+                app.clone()
+                    .oneshot(anon("GET", "/healthz").body(Body::empty()).unwrap())
+                    .await
+                    .unwrap(),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(public, json!({"status": "ok"}), "one word and nothing else");
+
+        let signed_in: serde_json::Value = serde_json::from_str(
+            &text(
+                app.oneshot(get_req("/healthz", "127.0.0.1:8787"))
+                    .await
+                    .unwrap(),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(signed_in["status"], "ok");
+        assert!(signed_in.get("version").is_some(), "{signed_in}");
+        assert_eq!(
+            signed_in["cron"]["failed_jobs"][0], "backup-everything",
+            "the detail is still there for the person who is signed in"
+        );
     }
 
     #[tokio::test]
@@ -8823,6 +8938,28 @@ mod tests {
         assert!(
             body.contains("\"max_iterations\":7"),
             "the session event must report the budget that will apply: {body}"
+        );
+    }
+
+    /// `#425`: the browser chose the loop bound and only 0 was refused, so anything driving this
+    /// route could ask for a bound that holds the model for as long as it liked. Refused, not
+    /// clamped: the number in the session event is the number that runs.
+    #[tokio::test]
+    async fn a_chat_asking_for_a_turn_budget_past_the_ceiling_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let resp = router(st)
+            .oneshot(chat_req(json!({
+                "message": "hello",
+                "max_iterations": MAX_ITERATIONS_BOUND + 1
+            })))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = text(resp).await;
+        assert!(
+            body.contains(&MAX_ITERATIONS_BOUND.to_string()),
+            "the refusal names the ceiling: {body}"
         );
     }
 

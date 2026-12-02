@@ -1763,14 +1763,25 @@ curl -H "Authorization: Bearer <web.auth_token>" \
 - `stream` is refused (HTTP 400) — a partial stream wearing an OpenAI shape is worse than a
   flat one. `max_completion_tokens`/`max_tokens` are accepted and ignored rather than
   mis-mapped onto the iteration budget; `model` is accepted and the configured model answers.
+  `n` is refused unless it is 1: this build answers one choice, and a client that reads
+  `choices[0]` after asking for three has no way to notice it got one (`#425`).
+- **The reply carries no `usage`, and `finish_reason` is always `"stop"`.** Both are said
+  plainly because both are places a client could be misled: the call drives a whole agent run
+  — several requests, tool calls, maybe a compaction — so there is no single completion's token
+  count to report, and nothing on this path can tell a reply the provider truncated from one the
+  model finished. Omit a meter rather than invent one; a client that branches on `length` will
+  never see it from here.
 - A fresh session per call, tools that need approval are **declined**, and the conversation is
   flattened into one prompt with roles told to the model (not trusted as real roles).
 - That session is really written — the loop stores every turn, so there is no stateless path
   through it — but it is tagged `api`, which keeps it out of `--continue` and lets the gateway
   sweep it after `[gateway] api_session_ttl_hours` (default 24; `0` keeps them forever). A script
   polling the endpoint therefore reaches a steady state instead of filling `sessions.db`.
-- `/healthz` reports `configured`, the cached model reachability probe (`model_reachable`,
-  refreshed once a minute) and `cron` (failed jobs, last tick) — one line, read, not probed.
+- `/healthz` answers `{"status":"ok"}` to anyone — a probe needs one word and no cookie. Signed
+  in, the same route reports `version`, `configured`, the cached model reachability probe
+  (`model_reachable`, refreshed once a minute) and `cron` (failed jobs, last tick). The job names
+  used to be public: a job is often named after what it backs up, so the detail is now behind the
+  login you already have (`#425`).
 - A run that fails answers by its class: **502** when the model backend did not answer (**500** when
   the gateway itself could not), and a **400** with the core's own sentence when the turn was refused
   (for example a picture the answering model cannot see). Where the failure happened — the endpoint,

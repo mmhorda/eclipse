@@ -423,6 +423,37 @@ mod tests {
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 
+    /// `#425`: `n` was not even parsed, so a caller asking for three choices got one and no way to
+    /// know. Refused in the request's own terms rather than answered with a number it did not ask
+    /// for.
+    #[tokio::test]
+    async fn a_v1_call_asking_for_several_choices_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let resp = gateway_router(state(dir.path()))
+            .oneshot(req(
+                serde_json::json!({"messages": [{"role": "user", "content": "hi"}], "n": 3}),
+                Some(TOKEN),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = axum::body::to_bytes(resp.into_body(), 8192).await.unwrap();
+        assert!(
+            String::from_utf8_lossy(&body).contains("n = 3 is not supported"),
+            "{}",
+            String::from_utf8_lossy(&body)
+        );
+        // `n: 1` is what this build does, so it is not a refusal.
+        let resp = gateway_router(state(dir.path()))
+            .oneshot(req(
+                serde_json::json!({"messages": [{"role": "user", "content": "hi"}], "n": 1}),
+                Some(TOKEN),
+            ))
+            .await
+            .unwrap();
+        assert_ne!(resp.status(), StatusCode::BAD_REQUEST);
+    }
+
     #[tokio::test]
     async fn a_v1_call_with_no_text_is_refused() {
         let dir = tempfile::tempdir().unwrap();
