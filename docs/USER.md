@@ -3202,10 +3202,15 @@ imports *tools*; a plugin is a process, and a process is what stdio gives you.
   `{"tool": "...", "arguments": {...}, "plugin": "...", "workspace": "/abs/path"}`.
   The model's arguments are passed through as it wrote them.
 - **environment**: a fixed minimum (`PATH`, `HOME`, `LANG`, `TZ`), plus the names in the
-  tool's `env`, plus `ECLIPSE_TOOL`, `ECLIPSE_ARGS` (the same JSON as stdin),
-  `ECLIPSE_WORKSPACE`, `ECLIPSE_PLUGIN_DIR` and `ECLIPSE_SCRIPTS_DIR` (where the agent's
+  tool's `env`, plus `ECLIPSE_TOOL`, `ECLIPSE_ARGS` (the same JSON as stdin, up to 64 KiB — see
+  below), `ECLIPSE_WORKSPACE`, `ECLIPSE_PLUGIN_DIR` and `ECLIPSE_SCRIPTS_DIR` (where the agent's
   scripts live; `PATH` is not changed for plugins). **The rest of the agent's environment
   is not passed**, so an API key in your shell is not exposed to plugin code by accident.
+  **stdin is the authoritative copy of the payload** (`#371`): one environment string cannot exceed
+  131072 bytes, and duplicating a larger payload into `ECLIPSE_ARGS` made `spawn` fail with `E2BIG`
+  — which a `before` hook then reported as "could not run", i.e. a refusal with no mention of size.
+  Above 64 KiB `ECLIPSE_ARGS` is not set at all; `ECLIPSE_ARGS_BYTES` carries the size instead, so
+  a plugin can tell "nothing" from "too big to duplicate". Read the payload from stdin.
 - **stdout** becomes the tool result (capped by `tools.max_output_bytes`); a non-zero exit
   is a tool error that carries stdout *and* stderr back to the model.
 

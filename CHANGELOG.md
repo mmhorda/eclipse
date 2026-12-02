@@ -8,6 +8,13 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Fixed
 
+- **A large payload no longer stops a plugin from starting** (`#371`). The whole call payload — and
+  for `after` hooks the output — was copied into `ECLIPSE_ARGS`, and one environment string cannot
+  exceed 131072 bytes: past it `spawn` failed with `E2BIG`, which every `before` hook reported as
+  "could not run", i.e. deny, with a message that never mentioned size. Above 64 KiB the variable is
+  not set and `ECLIPSE_ARGS_BYTES` carries the size instead; stdin was always the authoritative
+  copy. The stdin write also moved inside the run's timeout, so a plugin that never reads its input
+  and never exits can no longer hold the call on a full pipe.
 - **A deferral inside `tool_call` pauses the turn instead of failing quietly** (`#369`). A
   `[tools] deferred` tool is reachable only through `tool_call`, and the nested call collapsed the
   gate's "not answered yet" into an ordinary failure: no row reached `eclipse approve`, the turn

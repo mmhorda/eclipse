@@ -2313,6 +2313,7 @@ pub const ENV_ABOUT: &[(&str, &str)] = &[
     ("ECLIPSE_PROFILE", "The profile to load, the same as `--profile`. Read from the shell, never from this file"),
     ("ECLIPSE_BIN", "The `eclipse` binary a spawned job should use; this tool sets it, and only a test overrides it"),
     ("ECLIPSE_ARGS", "The JSON arguments of the tool call a plugin or MCP server is being asked about; set by this tool"),
+    ("ECLIPSE_ARGS_BYTES", "How big that JSON was, when it was too big to duplicate into `ECLIPSE_ARGS` (over 64 KiB); set by this tool"),
     ("ECLIPSE_TOOL", "The tool name a bridged call is for; set by this tool"),
     ("ECLIPSE_TOOL_SOCKET", "Where a script or plugin calls back into the running agent; set by this tool"),
     ("ECLIPSE_WORKSPACE", "The workspace root, given to a child process; set by this tool from `[tools] workspace_root`"),
@@ -2338,6 +2339,7 @@ pub const ENV_SHELL_ONLY: &[&str] = &["ECLIPSE_HOME", "ECLIPSE_CONFIG", "ECLIPSE
 pub const ENV_INTERNAL: &[&str] = &[
     "ECLIPSE_BIN",
     "ECLIPSE_ARGS",
+    "ECLIPSE_ARGS_BYTES",
     "ECLIPSE_TOOL",
     "ECLIPSE_TOOL_SOCKET",
     "ECLIPSE_WORKSPACE",
