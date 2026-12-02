@@ -8,31 +8,19 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Fixed
 
-- **`config set` refuses a route name that does not exist** (`#385`). `set_in_text` proves an edit
-  with `parse_text`, which does not run the route checks `load` runs, so `config set vision.route
-  <typo>` was written happily and the *next* load failed. The keys that name a route are validated
-  by the command that writes them; other keys are not held hostage by a file that was already broken
-  elsewhere.
-- **`gateway.*` says "restart", not "next run"** (`#403`). `gateway.check_interval_hours` and
-  `gateway.api_session_ttl_hours` are captured when `eclipse-gateway` starts, and both were
-  classified as taking effect on the next run — so `config set` printed no note and the settings
-  page promised something that does not happen.
-- **A restart that cannot run is a warning, not a failed upgrade** (`#404`). `after_the_binaries`
-  was `?`'d, so a gateway unit whose `systemctl` failed reported failure for an upgrade whose
-  binaries were already in place — and skipped the config migration and the cleanup behind it,
-  leaving the file a shape behind while the next run said "up to date".
-- **A fetch pins the host name reqwest will actually look up** (`#422`). `check_url_host` trims a
-  trailing dot, so `example.com.` was vetted under one name and pinned under another, leaving the
-  rebinding window the pin exists to close. Both spellings are pinned, and a vetted fetch does not
-  go through `HTTP_PROXY`.
-- **A release answer over the cap says so** (`#426`). The body was cut mid-JSON and parsed, so a
-  larger answer read as a serde error; and an upgrade's tarball is unpacked with
-  `--no-same-owner --no-same-permissions`, with its single directory chosen through
-  `symlink_metadata` rather than a `is_dir()` that follows a link. `install.sh --upgrade
-  --with-timer` installs the timer now instead of returning before the flag is read.
-- **`bridge_available` is gone** (`#423`). Nothing called it, so the sentence it was written to
-  guarantee — "the tool and the docs cannot disagree about when a script gets a bridge" — guaranteed
-  nothing.
+- **A picture now counts against the context budget** (`#387`). `estimate_message_tokens` counted
+  `content` and `tool_calls` only, so a native picture cost nothing in `plan_windows`: a turn
+  carrying pictures could pass the window with no compaction planned, and the request was refused
+  where a drop should have happened. Each picture costs a flat charge — a data URL's base64 length
+  says nothing about the tokens a model spends on the pixels — plus its name and any stored
+  description.
+- **A picture description is written as one transaction, and says whether it wrote** (`#384`).
+  `set_image_seen` ran a `SELECT`, an `UPDATE` and an FTS `UPDATE` as three autocommit statements,
+  ignored `db.fts` (so a build without FTS5 failed *after* the body had been written), and returned
+  `()` for a message that does not exist — which a caller could not tell from a write.
+- **An empty first message no longer takes the preview** (`#388`). A user row whose content was
+  `""` stored `preview = ""`, and the listing's `COALESCE` fills only a NULL, so the session showed
+  an empty title for the rest of its life even after a real message arrived.
 
 - **A picture is decoded and checked when it arrives** (`#381`, `#380`, `#379`, `#382`).
   `ImagePart::from_data_url` sized the payload as three bytes per four base64 characters and never
@@ -147,6 +135,31 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 - **`session_search`'s truncation notice counts what is left** (`#421`). It printed the size of the
   whole window, so a reader shown four of six messages was told six were left, and a model decides
   whether to read further from exactly that number.
+- **`config set` refuses a route name that does not exist** (`#385`). `set_in_text` proves an edit
+  with `parse_text`, which does not run the route checks `load` runs, so `config set vision.route
+  <typo>` was written happily and the *next* load failed. The keys that name a route are validated
+  by the command that writes them; other keys are not held hostage by a file that was already broken
+  elsewhere.
+- **`gateway.*` says "restart", not "next run"** (`#403`). `gateway.check_interval_hours` and
+  `gateway.api_session_ttl_hours` are captured when `eclipse-gateway` starts, and both were
+  classified as taking effect on the next run — so `config set` printed no note and the settings
+  page promised something that does not happen.
+- **A restart that cannot run is a warning, not a failed upgrade** (`#404`). `after_the_binaries`
+  was `?`'d, so a gateway unit whose `systemctl` failed reported failure for an upgrade whose
+  binaries were already in place — and skipped the config migration and the cleanup behind it,
+  leaving the file a shape behind while the next run said "up to date".
+- **A fetch pins the host name reqwest will actually look up** (`#422`). `check_url_host` trims a
+  trailing dot, so `example.com.` was vetted under one name and pinned under another, leaving the
+  rebinding window the pin exists to close. Both spellings are pinned, and a vetted fetch does not
+  go through `HTTP_PROXY`.
+- **A release answer over the cap says so** (`#426`). The body was cut mid-JSON and parsed, so a
+  larger answer read as a serde error; and an upgrade's tarball is unpacked with
+  `--no-same-owner --no-same-permissions`, with its single directory chosen through
+  `symlink_metadata` rather than a `is_dir()` that follows a link. `install.sh --upgrade
+  --with-timer` installs the timer now instead of returning before the flag is read.
+- **`bridge_available` is gone** (`#423`). Nothing called it, so the sentence it was written to
+  guarantee — "the tool and the docs cannot disagree about when a script gets a bridge" — guaranteed
+  nothing.
 
 ## [0.12.4] — 2026-12-02
 
