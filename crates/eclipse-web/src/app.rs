@@ -359,6 +359,11 @@ pub struct AppState {
     pub profile: Option<String>,
     /// The install root whose cron state is probed by /healthz. `None` in unit tests.
     pub cron_root: Option<std::path::PathBuf>,
+    /// One writer at a time to `config_path` (`#399`). A setting is a read-edit-write over the
+    /// whole file, so two overlapping writes both read the old text and the later one silently
+    /// drops the earlier one — the value the user saw confirmed is simply gone. Held inside the
+    /// blocking closure, never across an await.
+    pub config_writes: Arc<std::sync::Mutex<()>>,
     /// Last model-reachability probe, cached so /healthz is not a slow request every hit.
     /// `(when, reachable)`; `None` when no probe has run yet.
     pub model_probe: Arc<std::sync::Mutex<Option<(std::time::Instant, bool)>>>,
@@ -400,6 +405,7 @@ impl AppState {
             config_path: None,
             profile: None,
             cron_root: None,
+            config_writes: Arc::new(std::sync::Mutex::new(())),
             model_probe: Arc::new(std::sync::Mutex::default()),
             update: None,
         }
@@ -1547,10 +1553,17 @@ pub(crate) async fn apply_setting(
     // A free function rather than a clone of the state: the closure only needs the two fields
     // `reload_config` reads, and `AppState` is not `Clone` (it holds locks and a semaphore).
     let profile = st.profile.clone();
+    // `#399`: one writer at a time. The whole read-edit-write is a single transaction over the file
+    // — two of them overlapping means the second rewrites text it read before the first landed, and
+    // one of the two settings is gone with no error anywhere.
+    let writes = st.config_writes.clone();
     // Read, rewrite, re-parse: four trips to the same file, and the last one builds a whole config.
     // All of it on the blocking pool, or every other request waits behind this one.
     let written = blocking(
         move || -> Result<eclipse_core::config::Config, (StatusCode, String)> {
+            let _one_writer = writes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             let text = std::fs::read_to_string(&path).map_err(|e| {
                 (
                     StatusCode::INTERNAL_SERVER_ERROR,
@@ -3731,6 +3744,53 @@ mod tests {
         // The file, not a copy in memory: this is what the next run loads.
         let on_disk = std::fs::read_to_string(&config_path).unwrap();
         assert!(on_disk.contains("qwen3-coder"), "{on_disk}");
+    }
+
+    /// `#399`: a setting is a read-edit-write over the whole file, so two of them at once both read
+    /// the old text and the later write drops the earlier one — a setting the user saw confirmed,
+    /// gone, with no error anywhere. The lock is what serialises them; this holds it and watches the
+    /// write wait, which is deterministic where racing two real writes would not be.
+    #[tokio::test]
+    async fn a_settings_write_waits_for_the_one_already_in_flight() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"seed\"\n",
+        )
+        .unwrap();
+        let st = state_with(dir.path(), true, Some(config_path.clone()));
+
+        let writes = st.config_writes.clone();
+        let holder = tokio::task::spawn_blocking(move || {
+            let guard = writes
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+            drop(guard);
+        });
+        // Give the holder the lock before the write asks for it.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished = done.clone();
+        let writer = tokio::spawn(async move {
+            let written = apply_setting(&st, "provider.model", Some("waited")).await;
+            finished.store(true, std::sync::atomic::Ordering::SeqCst);
+            written
+        });
+        // Uncontended, the whole read-edit-write takes ~75 ms here even cold; 300 ms into a write
+        // whose file another writer is holding means the lock was never consulted.
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert!(
+            !done.load(std::sync::atomic::Ordering::SeqCst),
+            "the second write finished while the first one held the file"
+        );
+        holder.await.unwrap();
+        let written = writer.await.unwrap();
+        assert!(written.is_ok(), "the write failed: {written:?}");
+        let on_disk = std::fs::read_to_string(&config_path).unwrap();
+        assert!(on_disk.contains("waited"), "{on_disk}");
     }
 
     #[tokio::test]

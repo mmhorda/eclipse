@@ -1763,7 +1763,10 @@ line, a closed set is a `<select>` over `choices`), `about` is the sentence, `is
 "needs a dashboard restart". Every write goes through `POST /api/settings` and the row is redrawn
 from the answer — which is the file, re-read — never from what was typed, and a refusal appears
 beside the field it came from rather than in a footer. `reset` sends `{"value": null}`. It is a
-second view of one writer, never a second writer: the same route the composer's `/set` calls.
+second view of one writer, never a second writer: the same route the composer's `/set` calls. That
+writer takes one lock per process (`AppState::config_writes`, `#399`) around the whole read-edit-write:
+a setting is a rewrite of the entire file, so two overlapping writes both read text the other had not
+written yet and the later one silently drops the earlier one's key.
 
 **An attachment is folded into the text, and the server does not read files (`#239`).** `POST
 /api/chat` takes `attachments: [{kind, name, value}]`, and `compose_attachments` turns them into
