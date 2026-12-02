@@ -3182,7 +3182,10 @@ Three boundaries worth keeping:
   then `PATH`. The tick writes `last_started_ms` before it asks the model anything, which is what
   the pane polls for — this is the #112 defect not recurring rather than a new pattern. The `Child`
   is moved onto the blocking pool to be waited on (`#397`): dropping it reaps nothing, so every
-  click used to leave a defunct process in the gateway's table for as long as it ran.
+  click used to leave a defunct process in the gateway's table for as long as it ran. The child is
+  started with the dashboard's own `--profile` and `--config` (`#398`): it resolves its cron root
+  itself, and a dashboard started with either as a flag has it nowhere in the environment it hands
+  down, so the tick would look in the default profile for a job this handler just found elsewhere.
 - **`enabled` is its own route**, not a field of the edit: a toggle is one bit, and sending a whole
   form back to flip it would overwrite whatever was typed in another tab since.
 - **A name is the identity**, so `PUT /api/cron/:name` refuses a body that renames; remove-and-add
