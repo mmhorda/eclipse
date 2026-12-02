@@ -3589,6 +3589,21 @@ arrive at the same string. The wire shape is built where the wire is built.
   `Router` answers for the route it starts on and `RecordingProvider` for the provider it wraps, so a
   `/route` or a chain cannot leave the plan describing a picture for a model that would take it.
   `doctor` reports `native` with no route declaring vision, and `text` with no route.
+- **`ImagePart::from_data_url` is the one door**, and it decodes: the payload goes through a small
+  hand-rolled base64 decoder (no dependency worth this), so `data:image/png;base64,` is refused for
+  carrying no picture, invalid base64 is refused as such, the size cap is the *decoded* length, and
+  the first bytes have to match the header's type (`looks_like_picture`). Measuring the encoded
+  string instead — three bytes per four characters — passed an empty payload and let a corrupt one
+  be stored and re-sent on every turn (`#381`).
+- **The name is text with a shape** (`picture_name`): control characters to spaces, whitespace
+  collapsed, capped at `MAX_NAME_CHARS`, `picture` when nothing is left. It is interpolated into the
+  `--- attached picture: … ---` block and into `label()`, so a newline in it could forge a delimiter
+  (`#380`), and an unnamed one used to fall back to the item's `value` — the whole data URL in the
+  message text, the store, the preview and the naming call (`#379`).
+- **`CHAT_BODY_LIMIT` is derived from the attachment rules** (`MAX_ATTACHMENTS × 4/3 ×
+  MAX_PICTURE_BYTES + MAX_ATTACHED_CHARS`). At a flat 4 MiB it contradicted them: two honest 2 MB
+  pictures are 5.6 MB of base64 and were refused with advice that does not apply to a picture
+  (`#382`).
 - **`RunOptions.images`** is how a surface hands a picture to a turn, so the web, the gateway, cron
   and the terminal all take the same path.
 - **A picture counts against the budget** (`context::estimate_message_tokens`): a flat
