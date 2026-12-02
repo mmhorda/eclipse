@@ -2842,7 +2842,7 @@ password under 8 characters, and it prints the path and the two variable names, 
 
 | Method and path | Auth | Behaviour |
 |-----------------|------|-----------|
-| `POST /v1/chat/completions` | bearer | OpenAI-shaped non-streaming completion: flattened conversation, fresh session, `DenyAll` approvals,
+| `POST /v1/chat/completions` | bearer | OpenAI-shaped non-streaming completion: the bearer token is checked before the body is parsed (a malformed body from an unauthenticated caller is a 401 `auth_error`, and a bad body from a caller that does hold the token is a 400 `invalid_request_error`), flattened conversation, fresh session, `DenyAll` approvals,
 the last message's `image_url` parts carried as pictures (a picture on an earlier message is named in the flattened text rather than dropped; a part that is not a `data:` picture is a 400), `stream:true` refused (400), `max_completion_tokens`/`max_tokens`/`model` accepted and ignored (not mis-mapped), bearer = the same `web.auth_token` as the dashboard |
 | `GET /api/update` | cookie | the dashboard's badge, from the same `update.json` and `install.json` the CLI reads: `{installed, latest, behind, checked_at, channel}`, `behind` false when the answer is a week old or `[update] check = "off"`. Read-only — a `POST` to the path is a 405, and a badge is not an upgrade button |
 
