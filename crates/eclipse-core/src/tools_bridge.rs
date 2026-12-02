@@ -352,12 +352,6 @@ pub async fn call_over_bridge(name: &str, arguments: &str) -> (String, i32) {
     }
 }
 
-/// Does this registry have a bridge worth offering? Named once so the tool and the docs cannot
-/// disagree about when a script gets one.
-pub fn bridge_available(registry: &ToolRegistry) -> bool {
-    !registry.names().is_empty()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

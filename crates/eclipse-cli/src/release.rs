@@ -170,7 +170,19 @@ pub fn run(
     // The binaries are new; a process that is already running is not. Do the restart here rather
     // than printing a reminder: this is the reason the upgrade was asked for.
     if matches!(done, Ok(Verdict::Upgraded)) {
-        crate::upgrade::after_the_binaries(term, runner, opts)?;
+        // A restart that cannot be run says so and stops nothing: the binaries are in place and
+        // the marker is written, so `?` here reported a failed upgrade for a completed one and
+        // skipped the migration behind it, leaving the config a shape behind while the next run
+        // said "up to date" (`#404`).
+        if let Err(e) = crate::upgrade::after_the_binaries(term, runner, opts) {
+            writeln!(
+                term.out,
+                "{}",
+                term.style.dim(&format!(
+                    "the gateway was not restarted ({e}); `eclipse gateway restart` when you are ready"
+                ))
+            )?;
+        }
         // The binaries just changed, so the file may be a shape behind: the same step the source
         // channel takes after installing, through the binary that was just put in place.
         crate::upgrade::migrate_config(term, &marker.prefix)?;
@@ -374,6 +386,11 @@ fn unpack(runner: &dyn Runner, tarball: &Path, into: &Path) -> Result<PathBuf> {
     let cmd = Cmd {
         program: "tar".into(),
         args: vec![
+            // The archive's own uid/gid and modes are not the installing user's business: a
+            // release tarball built on a runner that ran as root would otherwise try to reproduce
+            // that, and `tar` warns (or, as root, obeys).
+            "--no-same-owner".into(),
+            "--no-same-permissions".into(),
             "-xzf".into(),
             tarball.display().to_string(),
             "-C".into(),
@@ -400,7 +417,13 @@ fn unpack(runner: &dyn Runner, tarball: &Path, into: &Path) -> Result<PathBuf> {
         .with_context(|| format!("reading {}", into.display()))?
         .flatten()
         .map(|e| e.path())
-        .filter(|p| p.is_dir())
+        // `file_type()` rather than `is_dir()`: the latter follows a symlink, and the one
+        // directory this tarball carries must be a directory, not a link to somewhere else.
+        .filter(|p| {
+            std::fs::symlink_metadata(p)
+                .map(|m| m.file_type().is_dir())
+                .unwrap_or(false)
+        })
         .collect();
     match dirs.as_slice() {
         [one] => Ok(one.clone()),
