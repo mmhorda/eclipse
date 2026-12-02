@@ -5552,6 +5552,23 @@ mod tests {
             !html.contains("{{EFFORT}}"),
             "every placeholder is filled on the way out"
         );
+        // `#401`: the value is HTML-escaped on the way out, which is right in an attribute and wrong
+        // inside a JS string literal — the fallback tooltip read `&#39;`, and a value ending in a
+        // backslash made the string unterminated and the whole script dead. The script reads the
+        // element that already shows them instead.
+        assert!(
+            html.contains("const EFFORT0 = effortEl.dataset.label;")
+                && html.contains("const EFFORT_DETAIL0 = effortEl.title;"),
+            "the level and its sentence are read from the element, not written into the script"
+        );
+        assert!(
+            !html.contains("const EFFORT0 = \""),
+            "an interpolated literal is escaped for HTML and then parsed as JavaScript"
+        );
+        assert!(
+            html.contains("data-label=\"not sent\""),
+            "the label the script reads rides on the element"
+        );
         // `#344`: the context row is not a fact about the page, it is a fact about a turn. The
         // window that used to be rendered here belonged to whichever model was configured when the
         // request came in, which is how one session could show 262K while running and 328K the
