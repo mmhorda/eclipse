@@ -415,14 +415,19 @@ fn unpack(runner: &dyn Runner, tarball: &Path, into: &Path) -> Result<PathBuf> {
 /// platform, or a truncated one, is caught here rather than after the swap.
 fn the_binary_says_its_version(runner: &dyn Runner, latest: &Release, dir: &Path) -> Result<()> {
     let binary = dir.join("eclipse");
-    if !binary.is_file()
-        || !dir.join("eclipse-web").is_file()
-        || !dir.join("eclipse-gateway").is_file()
-    {
+    let missing: Vec<&str> = BINARIES
+        .iter()
+        .copied()
+        .filter(|name| !dir.join(name).is_file())
+        .collect();
+    if !missing.is_empty() {
+        // `#412`: this used to name two of the three binaries it checks, so a tarball missing only
+        // `eclipse-gateway` was described as though the other two were wrong — at the one moment
+        // when nothing has been replaced and the message is all the reader has.
         bail!(
-            "the tarball for {} does not hold eclipse and eclipse-web at its top level. Nothing \
-             was replaced",
-            latest.tag
+            "the tarball for {} has no {} at its top level. Nothing was replaced",
+            latest.tag,
+            missing.join(" or ")
         );
     }
     let cmd = Cmd {
@@ -857,6 +862,41 @@ mod tests {
 
     fn refusal(r: Result<Verdict>) -> String {
         format!("{:#}", r.expect_err("expected a refusal"))
+    }
+
+    /// `#412`: the check requires three binaries and the message named two, so a tarball missing
+    /// only `eclipse-gateway` was described as though `eclipse` and `eclipse-web` were wrong — at
+    /// the one moment when nothing has been replaced and the message is all the reader has.
+    #[test]
+    fn a_tarball_missing_one_binary_names_the_one_it_is_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let latest = Release {
+            tag: "v0.12.3".into(),
+            version: Version::parse("v0.12.3").unwrap(),
+            tarball_url: "https://example.invalid/t.tgz".into(),
+            tarball_name: "t.tar.gz".into(),
+            sums_url: "https://example.invalid/t.tgz.sha256".into(),
+            page: None,
+        };
+        for name in BINARIES {
+            if name == "eclipse-gateway" {
+                continue;
+            }
+            std::fs::write(dir.path().join(name), "#!/bin/sh\nexit 0\n").unwrap();
+        }
+        let msg = format!(
+            "{:#}",
+            the_binary_says_its_version(&SystemRunner, &latest, dir.path())
+                .expect_err("a tarball with two of three binaries is refused")
+        );
+        assert!(
+            msg.contains("eclipse-gateway"),
+            "the message names the one that is missing: {msg}"
+        );
+        assert!(
+            !msg.contains("does not hold eclipse and"),
+            "and does not blame the two that are there: {msg}"
+        );
     }
 
     /// A swap is three renames, so it can stop after the first. `eclipse` new and `eclipse-web` old

@@ -2315,15 +2315,17 @@ fn run_upgrade(cli: &Cli, opts: upgrade::Opts) -> Result<upgrade::Verdict> {
     use eclipse_core::update::InstallMarker;
     let marker = InstallMarker::path(&process_env)
         .context("cannot find the install record: HOME is not set")?;
-    let state = config::state_dir(&process_env)
-        .context("cannot find the state directory: HOME is not set")?;
+    // The *root*, not the state directory: a profile's sessions are
+    // `<root>/profiles/<name>/state/sessions`, so the scan starts one level up (`#376`).
+    let root = config::home_root(&process_env)
+        .context("cannot find the home directory: HOME is not set")?;
     let config = load_config(cli).ok();
     let configured = config
         .as_ref()
         .and_then(|c| c.sessions_dir(&process_env).ok());
     let setup = upgrade::Setup {
         marker,
-        session_dirs: upgrade::session_dirs(&state, configured),
+        session_dirs: upgrade::session_dirs(&root, configured),
         update: config.map(|c| c.update).unwrap_or_default(),
     };
     let (mut out, mut err) = (std::io::stdout(), std::io::stderr());

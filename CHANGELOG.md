@@ -6,6 +6,20 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Fixed
+
+- **An upgrade now sees a run held by any profile** (`#376`). The guard that stops the binary being
+  replaced under a live turn built its list as `<state>/profiles/<name>/sessions`, a layout that
+  stopped existing when a profile became `<root>/profiles/<name>` with its own `state/` inside. It
+  saw only the profile the upgrade itself was run from and silently did nothing for every other one
+  — the documented safety property, not held, failing quietly. The test made the old shape by hand,
+  which is why it passed. It scans from the root now, and the test asserts the real layout *and*
+  that the old one is not a place it looks.
+- **A tarball missing one binary names the one it is missing** (`#412`). The check requires three
+  and the refusal named two, so a download missing only `eclipse-gateway` was described as though
+  the other two were wrong — at the one moment when nothing has been replaced and the message is all
+  the reader has.
+
 ## [0.12.3] — 2026-12-02
 
 ### Fixed
