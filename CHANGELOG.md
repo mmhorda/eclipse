@@ -6,6 +6,8 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.12.4] — 2026-12-02
+
 ### Fixed
 
 - **Wide characters no longer misplace the cursor or overflow the pane** (`#409`). `view.rs` counted
