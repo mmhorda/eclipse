@@ -193,7 +193,10 @@ impl EventPrinter {
                 }
                 *state = PrintState::default();
             }
-            AgentEvent::ToolCall { name, arguments } => {
+            // A printer writes the lines in order, so it needs no id (`#366`).
+            AgentEvent::ToolCall {
+                name, arguments, ..
+            } => {
                 state.close_line(out);
                 *state = PrintState::default();
                 let _ = writeln!(
@@ -376,6 +379,7 @@ mod tests {
         let (out, err) = render(&[
             AgentEvent::Delta("let me look".into()),
             AgentEvent::ToolCall {
+                call_id: "c1".into(),
                 name: "read_file".into(),
                 arguments: "{}".into(),
             },
@@ -502,6 +506,7 @@ mod tests {
         let out = render_md(&[
             AgentEvent::Delta("look \x1b[2J**now**".into()),
             AgentEvent::ToolCall {
+                call_id: "c1".into(),
                 name: "t".into(),
                 arguments: "{}".into(),
             },

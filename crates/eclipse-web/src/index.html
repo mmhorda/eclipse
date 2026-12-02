@@ -789,10 +789,11 @@
   // from the server (`calls::outcome`), never from the page reading the result text.
   const GLYPH = { running: '⏺', ok: '✓', refused: '⊘', failed: '✗' };
 
-  function addCall(name, args, summary, state) {
+  function addCall(name, args, summary, state, callId) {
     const el = document.createElement('details');
     el.className = 'msg tool call';
     el.dataset.name = name;
+    if (callId) el.dataset.call = callId;
     const line = document.createElement('summary');
     const mark = document.createElement('span');
     mark.className = 'mark';
@@ -830,13 +831,18 @@
     out.textContent = text;
   }
 
-  // A result names its tool but not which call, so it belongs to the newest row still running.
-  function runningCall(name) {
-    const rows = Array.from(log.querySelectorAll('details.tool.running'));
-    for (let i = rows.length - 1; i >= 0; i--) {
-      if (rows[i].dataset.name === name) return rows[i];
+  // The result names the call it answers, so it goes on *that* row. Two `read_file` calls in one
+  // turn used to pair by "the newest row with this name still running", which is the wrong row —
+  // and replay pairs by id, so the same transcript changed shape after a reload.
+  function callRow(id, name) {
+    if (id) {
+      const exact = Array.from(log.querySelectorAll('details.tool')).find(el => el.dataset.call === id);
+      if (exact) return exact;
     }
-    return null;
+    // A result whose call this tab never saw (a resumed run) still lands somewhere sensible: the
+    // oldest row with that name that has no output yet.
+    const rows = Array.from(log.querySelectorAll('details.tool'));
+    return rows.find(el => el.dataset.name === name && !el.querySelector('.out')) || null;
   }
 
   // One control for the whole transcript: expanding eleven blocks one at a time to read a run is
@@ -2234,7 +2240,7 @@
         follow();
         break;
       case 'tool_call': {
-        const row = addCall(data.name, data.arguments, data.summary, 'running');
+        const row = addCall(data.name, data.arguments, data.summary, 'running', data.call_id);
         if (composing) { composing.replaceWith(row); composing = null; }
         endBlocks();
         break;
@@ -2263,7 +2269,7 @@
         // The row the call already made gains its mark and its output; nothing is printed here.
         // A result with no row (a call from a turn this tab did not see) is shown, because losing
         // it silently would be worse than one line of text.
-        const row = runningCall(data.name);
+        const row = callRow(data.call_id, data.name);
         if (!row) { add(data.is_error ? 'error' : 'tool', data.output); break; }
         callState(row, data.state);
         attachOutput(row, data.output);

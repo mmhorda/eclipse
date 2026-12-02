@@ -3083,8 +3083,10 @@ names four colours of its own; `mark_svg()` in `eclipse-web` replaces each with
 geometry is the committed file's and the brand is the table's. `GET /logo.svg` and
 `GET /favicon.ico` (the embedded `.ico`) are **outside** the login layer — a browser asks for an icon
 before anyone signs in, and a mark is not a secret; everything else still needs the cookie. The page's
-CSP keeps `default-src 'none'` and gains **`img-src 'self'`**: the mark is the only image, and without
-it the header silently falls back to a broken-image box — which is how the omission was found. The
+CSP keeps `default-src 'none'` and carries **`img-src 'self' data:`**: the mark and the tab's icon
+come from this origin, and a message's picture is a `data:` URL (`#365` — with `'self'` alone every
+replayed screenshot was a broken-image box). `data:` cannot execute script and `script-src` is
+untouched, so no remote host is permitted either way. The
 `<h1>` carries the mark `aria-hidden` with `alt=""` and the version from `env!("CARGO_PKG_VERSION")`,
 so the accessible name stays the word.
 
@@ -3306,8 +3308,8 @@ that emits events over a channel, streamed as SSE. Event names and payloads:
 | `delta` | `{text}` |
 | `reasoning` | `{text}` |
 | `tool_call_delta` | `{index, json}` |
-| `tool_call` | `{name, arguments}` |
-| `tool_result` | `{name, output, is_error}` |
+| `tool_call` | `{call_id, name, arguments}` |
+| `tool_result` | `{call_id, name, output, is_error}` — `call_id` is what pairs the two (`#366`); matching on `name` put the mark on the wrong row as soon as a turn called one tool twice |
 | `stats` | `{prompt_tokens, completion_tokens, total_tokens, cached_tokens, prompt_ms, completion_ms, latency_ms, ttft_ms, tokens_per_sec, context_tokens, budget_tokens, window_tokens, ctx, effort, effort_detail, effort_session}` — once per model call; every usage field is `null` when the server did not report it, `budget_tokens` is `Agent::context_budget()` (0 when no window is known and no rail is in force), and `ttft_ms` is the runtime's own first-delta measurement. `window_tokens` is the *denominator* the bar ends at, and `ctx` is `Reading::text(12)` — the literal string the CLI prints, so the page does no arithmetic; `effort`/`effort_detail`/`effort_session` are the dial's `label`/`in_force`/`session` from `Agent::reasoning_report()`, and the page's row shows the label with the long form in its `title` |
 | `context_trimmed` | `{turns, messages, memory, memory_error, judgement, judgement_bullets, judgement_error}` |
 | `schema_rejected` | `{error, retrying}` |

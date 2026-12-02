@@ -6,6 +6,21 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The dashboard can show the pictures it stores** (`#365`). The CSP was `img-src 'self'` from
+  before pictures existed, and `ImagePart.url` is always a `data:` URL, so the browser refused every
+  replayed screenshot: attach one, reload, and it is a broken-image box. `img-src 'self' data:` —
+  a `data:` image cannot execute script and `script-src` is untouched, so nothing can phone home.
+  The assertion in `responses_carry_hardening_headers` had been written to lock the wrong header in.
+- **A tool result lands on the call it answers** (`#366`). The loop emits a turn's calls and then its
+  results in call order, and the event carried the tool's `name` and no id, so the dashboard scanned
+  backwards for the newest row with that name: two `read_file` calls in one turn swapped their
+  output and their ✓/✗ mark, and replay — which pairs by `tool_call_id` — drew the transcript
+  differently after a reload. `AgentEvent::ToolCall`/`ToolResult` now carry `call_id`, the page keys
+  rows by it, and the TUI's `Block::Tool` does the same: its comment claimed "newest running call"
+  while `position()` took the oldest, which was right only because results arrive in call order.
+
 ## [0.12.1] — 2026-12-02
 
 ### Fixed

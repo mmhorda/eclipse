@@ -943,6 +943,7 @@ mod tests {
                     name,
                     output,
                     is_error,
+                    ..
                 } if name == "delegate" => Some((output.clone(), *is_error)),
                 _ => None,
             })
