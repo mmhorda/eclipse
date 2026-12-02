@@ -8,6 +8,15 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Fixed
 
+- **A remote MCP tool name can no longer break every request** (`#373`). A server names its own
+  tools, and those names were registered as published — straight into the `tools` array of every
+  chat request. An OpenAI-compatible endpoint rejects the *whole request* with a 400 on the first
+  name outside `[A-Za-z0-9_-]` or past 64 characters, so one third-party server advertising
+  `a.b` or `get repo` made the agent unusable for the session, with an error that named the model
+  rather than the server. Names are sanitised the way plugin command tools already were, with a
+  `problems` entry naming the server and the name actually used; the wire keeps the published name.
+  A description is capped at 2000 characters and an input schema over 16 KiB becomes a plain
+  object, marked in the description — a tool costs its prompt on every request.
 - **A shell keyword, a quote or a backslash no longer hides the program** (`#372`). The classifier
   takes the first word of each segment, and a loop starts its segment with `do`: `for f in *.o; do
   rm "$f"; done` was read as `for`, `do`, `done`, so nothing was asked — and a loop over `rm` is
