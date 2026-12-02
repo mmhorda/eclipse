@@ -8,7 +8,6 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Fixed
 
-
 - **A malformed `memory` patch no longer deletes the entry** (`#420`). `patch` takes an optional
   `text`, and omitting it is the documented way to delete — but `args["text"].as_str().unwrap_or("")`
   made a `text` that is *not a string* take the same path, so `{"action": "patch", "old": "x",
