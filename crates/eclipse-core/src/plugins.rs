@@ -42,6 +42,11 @@ pub const API: u32 = 1;
 /// Manifest file name inside a plugin directory.
 pub const MANIFEST: &str = "plugin.toml";
 
+/// How much of the call payload may be duplicated into `ECLIPSE_ARGS`. One environment string is
+/// capped at `MAX_ARG_STRLEN` (131072 bytes, name and `=` included) and `spawn` fails with `E2BIG`
+/// past it; half the ceiling leaves room for the name and for the rest of the environment.
+const ARGS_ENV_MAX: usize = 64 * 1024;
+
 /// Default timeout for a plugin tool or hook; a manifest may lower it.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -930,8 +935,19 @@ async fn run_command(
         cmd.env("ECLIPSE_SCRIPTS_DIR", dir);
     }
     cmd.env("ECLIPSE_PLUGIN_DIR", ctx.plugin_dir)
-        .env("ECLIPSE_WORKSPACE", ctx.workspace)
-        .env("ECLIPSE_ARGS", stdin_json.to_string());
+        .env("ECLIPSE_WORKSPACE", ctx.workspace);
+    // `#371`: one environment string is capped at `MAX_ARG_STRLEN` (131072 bytes) and `spawn` fails
+    // with `E2BIG` past it — which a `before` hook reports as "could not run", i.e. deny, so a
+    // large `write_file` was refused by every guard with a message that never mentioned size. Above
+    // the safe half of that ceiling the variable is not set at all: stdin carries the same payload
+    // and is the authoritative copy, and the size is left behind so a plugin can tell "empty" from
+    // "too big to duplicate into the environment".
+    let payload = stdin_json.to_string();
+    if payload.len() <= ARGS_ENV_MAX {
+        cmd.env("ECLIPSE_ARGS", &payload);
+    } else {
+        cmd.env("ECLIPSE_ARGS_BYTES", payload.len().to_string());
+    }
     if let Some(tool) = stdin_json.get("tool").and_then(|t| t.as_str()) {
         cmd.env("ECLIPSE_TOOL", tool);
     }
@@ -940,14 +956,17 @@ async fn run_command(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("failed to start `{bin}`: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        use tokio::io::AsyncWriteExt;
-        // Dropping the handle closes the pipe, which is how a plugin sees end-of-input.
-        let _ = stdin.write_all(stdin_json.to_string().as_bytes()).await;
-    }
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     let cap = ctx.max_bytes;
     let run = async {
+        // `#371`: the write is inside the timeout. A plugin that never reads stdin and never exits
+        // blocks here for ever once the payload passes the pipe buffer (64 KiB), and the clock that
+        // is meant to bound the run used to start *after* this line. Dropping the handle closes the
+        // pipe, which is how a plugin sees end-of-input.
+        if let Some(mut stdin) = child.stdin.take() {
+            use tokio::io::AsyncWriteExt;
+            let _ = stdin.write_all(payload.as_bytes()).await;
+        }
         let (out, err) = tokio::join!(read_capped(stdout, cap), read_capped(stderr, cap));
         (out, err, child.wait().await)
     };
@@ -1249,6 +1268,80 @@ mod tests {
         assert_eq!(tools.len(), 1);
         assert_eq!(tools[0].tool.name(), "greet");
         assert_eq!(tools[0].policy, Policy::Allow);
+    }
+
+    /// `#371`: the whole payload used to be copied into `ECLIPSE_ARGS`, and Linux caps one
+    /// environment string at 131072 bytes — past it `spawn` fails with `E2BIG`, which a `before`
+    /// hook reports as "could not run", i.e. deny. Above 64 KiB the variable is not set at all and
+    /// the size is; stdin still carries the payload.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_payload_too_big_for_the_environment_still_reaches_the_plugin() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins").join("sizer");
+        write(&dir, "size.sh", "#!/bin/sh\nprintf 'args=%s bytes=%s stdin=%s\\n' \"${ECLIPSE_ARGS:+set}\" \"${ECLIPSE_ARGS_BYTES:-none}\" \"$(wc -c)\"\n");
+        write(
+            &dir,
+            "plugin.toml",
+            "name = \"sizer\"\nversion = \"0.1.0\"\ndescription = \"test\"\n\
+             [[tool]]\nname = \"size\"\ndescription = \"Report what it was given\"\n\
+             command = [\"sh\", \"size.sh\"]\ncwd = \"plugin\"\npolicy = \"allow\"\n",
+        );
+        let loaded = load(&[tmp.path().join("plugins")], &["sizer".into()]);
+        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+        let (tools, problems) = loaded.tools(tmp.path(), 64 * 1024, &[]);
+        assert!(problems.is_empty(), "{problems:?}");
+
+        let big = "x".repeat(200 * 1024);
+        let out = tools[0]
+            .tool
+            .call(json!({"body": big}))
+            .await
+            .expect("a large payload must not stop the plugin from starting");
+        assert!(
+            !out.contains("args=set"),
+            "the copy does not go into the environment: {out}"
+        );
+        assert!(
+            !out.contains("bytes=none"),
+            "the size does, so a plugin can tell empty from too big: {out}"
+        );
+        assert!(
+            !out.contains("stdin=0"),
+            "and the payload itself arrives on stdin: {out}"
+        );
+    }
+
+    /// `#371`: the stdin write was awaited *outside* the timeout, so a plugin that never reads its
+    /// input and never exits held the tool call for ever once the payload passed the 64 KiB pipe
+    /// buffer. The clock covers the write now.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_plugin_that_never_reads_its_input_still_times_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins").join("deaf");
+        write(&dir, "deaf.sh", "#!/bin/sh\nsleep 20\n");
+        write(
+            &dir,
+            "plugin.toml",
+            "name = \"deaf\"\nversion = \"0.1.0\"\ndescription = \"test\"\n\
+             [[tool]]\nname = \"deaf\"\ndescription = \"Never reads its input\"\n\
+             command = [\"sh\", \"deaf.sh\"]\ncwd = \"plugin\"\npolicy = \"allow\"\ntimeout_secs = 1\n",
+        );
+        let loaded = load(&[tmp.path().join("plugins")], &["deaf".into()]);
+        assert!(loaded.problems.is_empty(), "{:?}", loaded.problems);
+        let (tools, problems) = loaded.tools(tmp.path(), 64 * 1024, &[]);
+        assert!(problems.is_empty(), "{problems:?}");
+
+        let big = "x".repeat(200 * 1024);
+        let call = tokio::time::timeout(
+            Duration::from_secs(8),
+            tools[0].tool.call(json!({"body": big})),
+        )
+        .await
+        .expect("a full pipe must not hold the call");
+        let err = call.expect_err("it never answered");
+        assert!(err.to_string().contains("timed out"), "{err}");
     }
 
     #[test]

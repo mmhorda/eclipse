@@ -1517,7 +1517,7 @@ they never stop the agent, because a broken plugin must not lock you out of your
 | stdout | the tool result / the hook's new output, capped at `max_output_bytes` (`read_capped`, same as `shell`) |
 | stderr | carried back to the model on failure; the refusal reason for `before_tool` |
 | exit | `0` = success; anything else = failure (or refusal, for `before_tool`) |
-| env | `env_clear()` then `PATH`, `HOME`, `LANG`, `TZ`, the manifest's `env` names, `ECLIPSE_TOOL`, `ECLIPSE_ARGS`, `ECLIPSE_WORKSPACE`, `ECLIPSE_PLUGIN_DIR`, and `ECLIPSE_SCRIPTS_DIR` when a scripts directory is known (`PATH` itself is passed unchanged) — never the agent's whole environment, which can hold the API key |
+| env | `env_clear()` then `PATH`, `HOME`, `LANG`, `TZ`, the manifest's `env` names, `ECLIPSE_TOOL`, `ECLIPSE_ARGS` (the payload, only when it fits in 64 KiB — one env string cannot exceed 131072 bytes and a bigger one made `spawn` fail with `E2BIG`, `#371`; `ECLIPSE_ARGS_BYTES` states the size when it does not), `ECLIPSE_WORKSPACE`, `ECLIPSE_PLUGIN_DIR`, and `ECLIPSE_SCRIPTS_DIR` when a scripts directory is known (`PATH` itself is passed unchanged) — never the agent's whole environment, which can hold the API key |
 | lifetime | `kill_on_drop(true)`, own process group on Unix, timeout default 30 s clamped to 1–600 s |
 
 Hooks: a `before_tool` hook that cannot run (spawn failure, timeout, no such file) yields
