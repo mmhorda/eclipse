@@ -80,10 +80,19 @@ impl Decision {
     }
 
     /// The inverse of [`store`](Self::store), for a row that has a decision column set.
+    ///
+    /// Fails closed (`#427`). This used to read anything without a `deny:` prefix as Allow, so a
+    /// row this build did not write — an older scheme, a higher version's word, a hand-edited
+    /// `state.db` — became an approval for a call nobody approved. An unknown answer is a denial
+    /// that says what it did not understand; the only way to allow is to say `allow`.
     pub fn parse(stored: &str) -> Self {
         match stored.strip_prefix("deny:") {
             Some(reason) => Decision::Deny(reason.to_string()),
-            None => Decision::Allow,
+            None if stored == "allow" => Decision::Allow,
+            None => Decision::Deny(format!(
+                "the stored answer {stored:?} is not one this build understands, so the call was \
+                 not run"
+            )),
         }
     }
 }
@@ -149,7 +158,15 @@ pub fn answer(
     decision: &Decision,
 ) -> Result<()> {
     let waiting = waiting(store, session)?;
-    let Some(row) = waiting.get(index.saturating_sub(1)) else {
+    // `--index 0` used to be `saturating_sub(1)` == 0, so it silently answered the *first* call: an
+    // operator asking for nothing got the one thing they did not ask for (`#427`). The numbers a
+    // person sees in `eclipse approve` start at 1.
+    let Some(position) = index.checked_sub(1) else {
+        return Err(crate::Error::Session(
+            "call numbers start at 1: there is no call 0 to answer".into(),
+        ));
+    };
+    let Some(row) = waiting.get(position) else {
         return Err(crate::Error::Session(format!(
             "there is no waiting call {index} in {session}: {} waiting",
             waiting.len()

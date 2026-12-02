@@ -267,24 +267,30 @@ fn locate(dir: &Path, name: &str) -> Result<(PathBuf, std::fs::Metadata), String
     Ok((canonical, meta))
 }
 
-/// `dir` placed first on the `PATH` this process has, so a script is a command.
+/// `dir` placed on the `PATH` this process has, so a script is a command — *last*.
 ///
 /// `None` when there is no `PATH` to put it on, or the result could not be written down as one
 /// (a `:` inside `dir`). A process with no `PATH` finds commands in a system default that
 /// naming only the scripts directory would replace, so leaving it alone is the safe answer.
+///
+/// **Last, not first** (`#427`). `write_file` is `Allow` and `shell` runs with this `PATH`, so a
+/// script named `git` used to run in place of the real `git` under every later `shell` call —
+/// including a call the person approved *by name*, which is the one case where they thought they
+/// knew what would run. A script now wins only where no command exists; to run one that shares a
+/// name with a real command, name it by path (`scripts/git`) or add a distinct name.
 pub fn path_with(dir: &Path) -> Option<OsString> {
     let current = std::env::var_os("PATH")?;
-    // The scripts directory first — a script calling a script — then the directory holding *this*
-    // `eclipse`, so a program can reach the tool bridge with `eclipse tool <name> '{json}'` even
-    // when it was started from `target/debug` or a path the user's shell does not have. A
-    // program that calls `eclipse` must mean the one running it, not whichever came first on an
-    // inherited PATH.
+    // The directory holding *this* `eclipse` first, so a program can reach the tool bridge with
+    // `eclipse tool <name> '{json}'` even when it was started from `target/debug` or a path the
+    // user's shell does not have; then the inherited `PATH`, so a real command wins over a script;
+    // then the scripts directory.
     let exe = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
-    let paths = std::iter::once(dir.to_path_buf())
-        .chain(exe)
-        .chain(std::env::split_paths(&current));
+    let paths = exe
+        .into_iter()
+        .chain(std::env::split_paths(&current))
+        .chain(std::iter::once(dir.to_path_buf()));
     std::env::join_paths(paths).ok()
 }
 
@@ -594,6 +600,26 @@ mod tests {
     use crate::tools::{AllowAll, Approver, ToolRegistry};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
+
+    /// `#427`: the scripts directory came *first* on `PATH`, and `write_file` is `Allow`, so a
+    /// model-written script named `git` ran in place of the real one under every later `shell` call
+    /// — including a call the person approved by name. It comes last now: a real command wins, and
+    /// a script fills only a name nothing else has.
+    #[test]
+    fn the_scripts_directory_is_last_on_path() {
+        let dir = Path::new("/tmp/eclipse-path-order/scripts");
+        let path = path_with(dir).expect("PATH is set in the test environment");
+        let entries: Vec<PathBuf> = std::env::split_paths(&path).collect();
+        assert_eq!(entries.last(), Some(&dir.to_path_buf()), "{entries:?}");
+        assert!(
+            entries.len() > 2,
+            "the inherited PATH and this binary's directory are still there: {entries:?}"
+        );
+        assert!(
+            !entries.contains(&PathBuf::from("/usr/bin")) || entries[0] != dir,
+            "the scripts directory is not first"
+        );
+    }
 
     fn write_script(dir: &Path, name: &str, body: &str, mode: u32) -> PathBuf {
         std::fs::create_dir_all(dir).unwrap();

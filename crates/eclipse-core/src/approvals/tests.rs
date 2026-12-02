@@ -49,6 +49,60 @@ fn a_deferral_is_stored_as_no_answer_at_all() {
     );
 }
 
+/// `#427`: the reader used to take anything that was not a `deny:` for an approval, so a row this
+/// build did not write became consent for a call nobody consented to. Only the word means allow.
+#[test]
+fn an_answer_this_build_does_not_understand_is_a_denial() {
+    for stored in ["", "Allow", "allow ", "yes", "approve", "1", "ok"] {
+        match Decision::parse(stored) {
+            Decision::Deny(reason) => assert!(
+                reason.contains(stored.trim()) || reason.contains("does not understand"),
+                "{stored:?} denied with a reason that names it: {reason}"
+            ),
+            other => panic!("{stored:?} must not read as {other:?}"),
+        }
+    }
+    // And the two words the CLI writes keep working, including a denial with an empty reason.
+    assert_eq!(Decision::parse("allow"), Decision::Allow);
+    assert_eq!(Decision::parse("deny:"), Decision::Deny(String::new()));
+}
+
+/// `#427`: `--index 0` was `saturating_sub(1)` == 0, so asking for nothing answered the first
+/// call — the one answer the operator did not give.
+#[test]
+fn call_number_zero_is_refused_rather_than_answered_with_the_first_call() {
+    let (store, _dir) = store();
+    store.append("s1", &Message::user("do one thing")).unwrap();
+    let seq = store
+        .append_seq(
+            "s1",
+            &Message::assistant_tool_calls(None, vec![tool_call("c1", "write_file")]),
+        )
+        .unwrap();
+    record(&store, "s1", seq, &[call("c1", "write_file")]).unwrap();
+
+    let err = answer(&store, "s1", 0, &Decision::Allow).expect_err("0 is not a call");
+    assert!(err.to_string().contains("start at 1"), "{err}");
+    assert!(
+        waiting(&store, "s1").unwrap()[0].is_waiting(),
+        "nothing was answered by the refusal"
+    );
+    // 1 is the first call, and it is still answerable by its number.
+    answer(&store, "s1", 1, &Decision::Allow).unwrap();
+    assert!(
+        waiting(&store, "s1").unwrap().is_empty(),
+        "the answer landed and nothing keeps waiting"
+    );
+    assert_eq!(
+        store.pending_calls("s1").unwrap()[0]
+            .decision
+            .as_ref()
+            .map(|d| d.store()),
+        Some(Some("allow".into())),
+        "the row is answered, not deleted"
+    );
+}
+
 #[test]
 fn recorded_calls_wait_in_the_order_the_model_made_them() {
     let (store, _dir) = store();

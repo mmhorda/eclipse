@@ -267,10 +267,24 @@ and `output_mode` picks `content`, `files_only` or `count`. `target: \"files\"` 
     }
 }
 
+/// How much NFA a supplied pattern may compile (`#427`). A megabyte is far past any pattern a
+/// search needs and far short of what a pathological one would build.
+const NFA_SIZE_LIMIT: usize = 1 << 20;
+
 fn run(root: &Path, start: &Path, query: &Query, max_bytes: usize) -> Result<String, ToolError> {
     let matcher = match query.target {
         Target::Content => Some(
-            regex_automata::meta::Regex::new(&query.pattern)
+            // `#427`: a pattern is model-supplied and its NFA is not bounded by anything else, so
+            // compiling `(a|b|c|…){1,1000}` could cost whatever it liked before the first file was
+            // read. One megabyte of NFA refuses the monstrosity and leaves every real pattern
+            // (a grep, a symbol, a line shape) untouched.
+            regex_automata::meta::Regex::builder()
+                .configure(
+                    regex_automata::meta::Config::new()
+                        .nfa_size_limit(Some(NFA_SIZE_LIMIT))
+                        .dfa_size_limit(Some(NFA_SIZE_LIMIT)),
+                )
+                .build(&query.pattern)
                 .map_err(|e| ToolError::InvalidArgs(format!("`pattern` is not a regex: {e}")))?,
         ),
         Target::Files => None,
@@ -598,6 +612,27 @@ mod tests {
             .call(args)
             .await
             .unwrap()
+    }
+
+    /// `#427`: a supplied pattern is compiled before a single file is read, and the size of the
+    /// machine it builds was bounded by nothing. A repetition over a wide union is a few hundred
+    /// bytes of text and tens of megabytes of NFA, which is the shape that costs whatever it likes.
+    #[tokio::test]
+    async fn a_pattern_whose_nfa_is_too_large_is_refused() {
+        let dir = tree(&[("a.txt", "hello\n")]);
+        // A bounded repetition over any-byte, from a 12-character pattern: 2 000 copies of the
+        // state is past a megabyte and under the library's own 10 MB default, so this tests the
+        // cap and not the default. A union of literals was deduplicated away by the compiler.
+        let pattern = "(?s).{1,2000}".to_string();
+        let err = SearchFiles::new(dir.path().to_path_buf(), 60_000)
+            .call(serde_json::json!({"pattern": pattern}))
+            .await
+            .expect_err("the NFA cap refuses it");
+        let message = err.to_string();
+        assert!(
+            message.contains("not a regex"),
+            "it is reported as the bad argument it is: {message}"
+        );
     }
 
     #[tokio::test]

@@ -16,6 +16,26 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   handler before it returns, so the install is synchronous now and only the wait is spawned.
   Measured with a harness that starts a background run and signals the instant its entry appears,
   under CPU saturation: **2 of 30 lost the stop before, 0 of 30 after**.
+- **A script no longer shadows a real command under `shell`** (`#427`). The scripts directory was
+  first on the `PATH` a `shell` call runs with, and `write_file` is `allow` — so a model-written
+  script named `git` ran in place of the real `git` under every later `shell` call, including one
+  you approved by name. The directory is last now: a real command wins, and a script fills only a
+  name nothing else has.
+- **An approval answer this build does not understand is a denial** (`#427`). `Decision::parse`
+  read anything without a `deny:` prefix as `allow`, so a row written by another version — or a
+  hand-edited `state.db` — became consent for a call nobody consented to. Only the word `allow`
+  allows, and anything else is a denial that says what it did not understand.
+- **`eclipse approve --index 0` no longer answers the first call** (`#427`). `saturating_sub(1)`
+  made 0 mean 1, so asking for nothing approved the one call you did not ask about. Numbers start
+  at 1 and 0 is refused.
+- **A skill write is approved on what it will contain** (`#427`). The gate showed `skill_manage
+  write_file greeter scripts/deploy.sh (412 bytes)`, and a file under `scripts/` is a program
+  `shell` runs later without a prompt — the byte count was never the thing being approved. The
+  summary now carries what the file opens with (whitespace collapsed, clipped by character) and,
+  for a script, says plainly that `shell` can run it.
+- **A supplied search pattern may not build an unbounded machine** (`#427`). The pattern is
+  compiled before a single file is read and its NFA was only bounded by the library's 10 MB
+  default; it is capped at 1 MB now, which leaves every real pattern untouched.
 - **A replayed session draws the mark the live one did** (`#447`, `#392`). The dashboard inferred a
   call's verdict from its stored result text, which only works for a tool that prints an exit code
   or declines by name — so a `read_file` or `fetch` that broke stored a bare error sentence and

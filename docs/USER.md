@@ -712,7 +712,7 @@ that wants to look before it decides. Answer them whenever you like, from any pr
 ```
 eclipse approve nightly                # what is waiting, and nothing else
 eclipse approve nightly --all          # approve the lot, then continue the run
-eclipse approve nightly --index 2      # approve just the second one
+eclipse approve nightly --index 2      # approve just the second one (numbers start at 1; 0 is refused)
 eclipse approve nightly --all --deny "not that folder"   # refuse, with the reason it reads
 eclipse approve nightly --all --no-resume                # record the answer, run nothing
 ```
@@ -1408,14 +1408,17 @@ says exactly that when it refuses a file that is not executable.
 
 Set the policy with `[tools] script = "ask"` (the default), `"allow"` or `"deny"`.
 
-**From a shell.** `shell` runs with the scripts directory first on `PATH` and
-`ECLIPSE_SCRIPTS_DIR` set to it, so a script the agent wrote last run is a command: `backup-media.sh
---dry-run`, not `/home/you/.eclipse/scripts/backup-media.sh --dry-run`. Its `cwd` may also
-be the scripts directory. The one exception is `shell_allowlist`: when you have set one, the
-scripts directory is *not* put on `PATH`, because a script named `git` would otherwise run in
-place of the allowlisted `git`. `ECLIPSE_SCRIPTS_DIR` is still set, and the allowlist still
-constrains only `shell`: the `script` tool has its own policy. A plugin's tool processes get
-`ECLIPSE_SCRIPTS_DIR` as well, and nothing else changes in their environment.
+**From a shell.** `shell` runs with `ECLIPSE_SCRIPTS_DIR` set to the scripts directory, and with
+that directory on `PATH` **last**, so a script the agent wrote last run is a command when nothing
+else has the name: `backup-media.sh --dry-run`, not
+`/home/you/.eclipse/scripts/backup-media.sh --dry-run`. Its `cwd` may also be the scripts
+directory. Last, not first: `write_file` is `allow`, so with the directory first a script named
+`git` ran in place of the real `git` under every later `shell` call — including one you approved
+*by name*, which is the case where you thought you knew what would run. A script now fills only a
+name no real command has; to run one that shares a name, give it a distinct one or call it by
+path (`scripts/git`). With `shell_allowlist` set the directory is not put on `PATH` at all — the
+allowlist constrains only `shell`, and the `script` tool has its own policy. A plugin's tool
+processes get `ECLIPSE_SCRIPTS_DIR` as well, and nothing else changes in their environment.
 
 **Writing them.** `write_file` may write inside the workspace and inside the scripts directory,
 and nowhere else; a path outside both is refused with a message naming the two. The scripts
