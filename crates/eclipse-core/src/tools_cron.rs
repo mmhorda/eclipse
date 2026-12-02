@@ -8,19 +8,27 @@
 //! timer's authority instead of yours; that belongs to the tick the systemd timer invokes, where
 //! there is a lock and a log file. `run_now` here means "when the next tick comes", and says so.
 
-use crate::cron::{self, Job, Schedule, State};
+use crate::cron::{self, Job, State};
 use crate::tools::{str_arg, Tool, ToolError};
 use async_trait::async_trait;
 use serde_json::{json, Value};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// How much of a job's prompt the approval prompt shows: long enough to read what it does, short
+/// enough to sit on the same line as the schedule, the directory and the delivery path.
+const PROMPT_CLIP: usize = 160;
 
 pub struct CronTool {
     root: PathBuf,
+    /// Where the job itself will be allowed to work. A job the agent creates runs later, alone,
+    /// with every `ask` tool auto-approved and its tools rooted at a directory the model chose —
+    /// so that directory is confined here, the one moment a person is in the loop.
+    workspace: PathBuf,
 }
 
 impl CronTool {
-    pub fn new(root: PathBuf) -> Self {
-        Self { root }
+    pub fn new(root: PathBuf, workspace: PathBuf) -> Self {
+        Self { root, workspace }
     }
 
     fn describe_job(job: &Job, state: &State, now: i64) -> String {
@@ -48,6 +56,78 @@ impl CronTool {
         }
         line
     }
+}
+
+/// A field sent with the wrong type is an error, not a default: `as_str` used to turn a `route`
+/// of `7` into "no route" and a `deliver` of `true` into "no file", silently.
+fn kind(v: &Value) -> &'static str {
+    match v {
+        Value::Null => "null",
+        Value::Bool(_) => "a boolean",
+        Value::Number(_) => "a number",
+        Value::String(_) => "a string",
+        Value::Array(_) => "a list",
+        Value::Object(_) => "an object",
+    }
+}
+
+fn opt_string(args: &Value, key: &str) -> Result<Option<String>, ToolError> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(other) => Err(ToolError::InvalidArgs(format!(
+            "`{key}` must be a string, but it is {}",
+            kind(other)
+        ))),
+    }
+}
+
+fn skills_arg(args: &Value) -> Result<Vec<String>, ToolError> {
+    match args.get("skills") {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|v| match v {
+                Value::String(s) => Ok(s.clone()),
+                other => Err(ToolError::InvalidArgs(format!(
+                    "`skills` must be a list of names, but it holds {}",
+                    kind(other)
+                ))),
+            })
+            .collect(),
+        Some(other) => Err(ToolError::InvalidArgs(format!(
+            "`skills` must be a list of names, but it is {}",
+            kind(other)
+        ))),
+    }
+}
+
+/// Confine a path the timer will expand later. `~` is refused rather than resolved: the tick
+/// expands it against its own home, so a check here would approve one directory while the job ran
+/// in another.
+fn in_workspace(workspace: &Path, key: &str, requested: &str) -> Result<(), ToolError> {
+    if requested.trim().starts_with('~') {
+        return Err(ToolError::InvalidArgs(format!(
+            "`{key}` is expanded by the timer, so `{requested}` cannot be checked here; give a path \
+             inside the workspace ({})",
+            workspace.display()
+        )));
+    }
+    crate::tools::confine(workspace, requested)
+        .map(|_| ())
+        .map_err(|e| match e {
+            ToolError::Failed(why) => ToolError::InvalidArgs(format!("`{key}` {why}")),
+            other => other,
+        })
+}
+
+fn clip(text: &str, cap: usize) -> String {
+    if text.chars().count() <= cap {
+        return text.to_string();
+    }
+    let mut cut: String = text.chars().take(cap).collect();
+    cut.push('…');
+    cut
 }
 
 #[async_trait]
@@ -88,7 +168,7 @@ just this conversation."
                 },
                 "deliver": {
                     "type": "string",
-                    "description": "For add: also write the reply to this file, e.g. `~/notes/brief.md`. Without it the reply goes only to the run log."
+                    "description": "For add: also write the reply to this file, inside the workspace, e.g. `reports/brief.md`. Without it the reply goes only to the run log. No `~`, because the timer expands it and the path could not be checked."
                 },
                 "route": {
                     "type": "string",
@@ -96,7 +176,7 @@ just this conversation."
                 },
                 "workdir": {
                     "type": "string",
-                    "description": "For add: the directory the job starts in, when it needs to touch files."
+                    "description": "For add: the directory the job starts in, when it needs to touch files. It must exist and be inside the workspace: the job runs there, alone, with every ask auto-approved."
                 },
                 "skills": {
                     "type": "array",
@@ -116,10 +196,39 @@ just this conversation."
         let action = args["action"].as_str().unwrap_or("?");
         let name = args["name"].as_str().unwrap_or("");
         match action {
-            "add" => format!(
-                "cronjob_manage add {name} ({})",
-                args["schedule"].as_str().unwrap_or("?")
-            ),
+            "add" => {
+                // Everything the job will do, because the approval is the only human gate in
+                // this flow: after it, a recurring unattended agent runs where it was told to,
+                // with every `ask` tool auto-approved and its answer written where it chose.
+                let mut line = format!(
+                    "cronjob_manage add {name} ({}) — permanent: every run is unattended and \
+                     every ask is auto-approved",
+                    args["schedule"].as_str().unwrap_or("?")
+                );
+                if let Some(prompt) = args["prompt"].as_str() {
+                    if !prompt.trim().is_empty() {
+                        // `{:?}` keeps a multi-line prompt on this one line and marks the cut.
+                        line.push_str(&format!("; prompt {:?}", clip(prompt, PROMPT_CLIP)));
+                    }
+                }
+                for key in ["workdir", "deliver", "route"] {
+                    if let Some(v) = args[key].as_str() {
+                        if !v.is_empty() {
+                            line.push_str(&format!("; {key} {v}"));
+                        }
+                    }
+                }
+                match args["skills"].as_array() {
+                    Some(skills) if !skills.is_empty() => {
+                        line.push_str(&format!("; {} skill(s)", skills.len()))
+                    }
+                    _ => {}
+                }
+                if args["schema"].is_object() {
+                    line.push_str("; reply shaped by a schema");
+                }
+                line
+            }
             _ => format!("cronjob_manage {action} {name}")
                 .trim_end()
                 .to_string(),
@@ -154,31 +263,45 @@ just this conversation."
                 let name = str_arg(&args, "name")?;
                 let schedule = str_arg(&args, "schedule")?;
                 let prompt = str_arg(&args, "prompt")?;
-                let parsed = Schedule::parse(schedule).map_err(fail)?;
-                let skills = args["skills"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                            .collect::<Vec<_>>()
-                    })
-                    .unwrap_or_default();
-                let job = Job {
+                // A field sent with the wrong type is refused rather than dropped. A job whose
+                // `deliver` was silently ignored writes nowhere, and the person who approved it
+                // was told that it would.
+                let route = opt_string(&args, "route")?;
+                let workdir = opt_string(&args, "workdir")?;
+                let deliver = opt_string(&args, "deliver")?;
+                let skills = skills_arg(&args)?;
+                let schema = match args.get("schema") {
+                    None | Some(Value::Null) => None,
+                    Some(v) if v.is_object() => Some(v.to_string()),
+                    Some(other) => {
+                        return Err(ToolError::InvalidArgs(format!(
+                            "`schema` must be an object, but it is {}",
+                            kind(other)
+                        )))
+                    }
+                };
+                for (key, value) in [("workdir", &workdir), ("deliver", &deliver)] {
+                    if let Some(v) = value {
+                        in_workspace(&self.workspace, key, v)?;
+                    }
+                }
+                // Built through the same `Draft` the CLI's form fills in, so this tool gets the
+                // checks a person's `cron add` gets — the schedule parses, the workdir is a
+                // directory, the name is usable. It used to build a `Job` by hand and skip every
+                // one of them.
+                let job = cron::Draft {
                     name: name.to_string(),
-                    schedule: parsed,
+                    schedule: schedule.to_string(),
                     prompt: prompt.to_string(),
                     enabled: true,
-                    route: args["route"].as_str().map(|s| s.to_string()),
-                    workdir: args["workdir"].as_str().map(|s| s.to_string()),
+                    route,
+                    workdir,
                     skills,
-                    deliver: args["deliver"].as_str().map(|s| s.to_string()),
-                    // The tool takes the schema as an object and keeps its compact JSON: the job
-                    // file is text, and this is the one form both it and `--schema` accept.
-                    schema: args
-                        .get("schema")
-                        .filter(|v| v.is_object())
-                        .map(|v| v.to_string()),
-                };
+                    deliver,
+                    schema,
+                }
+                .to_job()
+                .map_err(fail)?;
                 cron::append_job(&self.root, &job).map_err(fail)?;
                 // Read it back before claiming it: a file this tool wrote is a file `list` must
                 // be able to read.
@@ -188,9 +311,11 @@ just this conversation."
                     ToolError::Failed("the job did not survive being written".into())
                 })?;
                 Ok(format!(
-                    "added {}\nIt runs when the timer ticks (a minute at most of slack). \
-                     `eclipse cron run {}` runs it now, by hand.",
+                    "added {}\nIt is permanent and unattended: when it fires it starts a fresh \
+                     conversation where every `ask` tool is auto-approved. `eclipse cron run {}` \
+                     runs it now, by hand; `eclipse cron remove {}` stops it for good.",
                     Self::describe_job(stored, &state, now),
+                    job.name,
                     job.name
                 ))
             }
@@ -257,7 +382,11 @@ mod tests {
             crate::session::now_ms()
         ));
         std::fs::create_dir_all(&root).unwrap();
-        (CronTool::new(root.clone()), root)
+        // The job's own workspace is a subdirectory, which is what a real profile does: the
+        // directory a job may work in is inside the one the run is confined to.
+        let workspace = root.join("work");
+        std::fs::create_dir_all(&workspace).unwrap();
+        (CronTool::new(root.clone(), workspace), root)
     }
 
     #[tokio::test]
@@ -269,11 +398,12 @@ mod tests {
                 "name": "brief",
                 "schedule": "daily 07:30",
                 "prompt": "Summarise the overnight changes",
-                "deliver": "~/notes/brief.md"
+                "deliver": "work/brief.md"
             }))
             .await
             .unwrap();
         assert!(out.contains("added brief (daily 07:30)"), "{out}");
+        assert!(out.contains("permanent and unattended"), "{out}");
         let listed = t.call(json!({"action": "list"})).await.unwrap();
         assert!(listed.contains("brief (daily 07:30)"), "{listed}");
         assert!(listed.contains("never run"), "{listed}");
@@ -342,6 +472,105 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("no job named `ghost`"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn the_approval_prompt_names_what_the_job_will_actually_do() {
+        let (t, _root) = tool();
+        let line = t.describe_call(&json!({
+            "action": "add",
+            "name": "backup",
+            "schedule": "daily 03:00",
+            "prompt": "Back up /mnt/media to the NAS, then prune anything older than 30 days",
+            "workdir": "work",
+            "deliver": "work/backup.md",
+            "route": "mmnuc/inkling-2-mini",
+            "skills": ["ops"]
+        }));
+        // The approval is the only human gate in this flow, so every field that decides what
+        // runs later has to be in the sentence the gate shows.
+        assert!(line.contains("permanent"), "{line}");
+        assert!(line.contains("auto-approved"), "{line}");
+        assert!(line.contains("Back up /mnt/media"), "{line}");
+        assert!(line.contains("workdir work"), "{line}");
+        assert!(line.contains("deliver work/backup.md"), "{line}");
+        assert!(line.contains("route mmnuc/inkling-2-mini"), "{line}");
+        assert!(line.contains("1 skill(s)"), "{line}");
+        assert!(!line.contains('\n'), "the gate shows one line: {line}");
+        // A long prompt is cut, and the cut is marked rather than silent.
+        let long = t.describe_call(&json!({
+            "action": "add", "name": "x", "schedule": "hourly", "prompt": "a".repeat(400)
+        }));
+        assert!(long.contains('…'), "{long}");
+        assert!(long.chars().count() < 400, "{long}");
+    }
+
+    #[tokio::test]
+    async fn a_job_cannot_be_pointed_outside_the_workspace_it_was_approved_for() {
+        let (t, root) = tool();
+        let err = t
+            .call(json!({
+                "action": "add", "name": "escape", "schedule": "hourly", "prompt": "p",
+                "workdir": "/"
+            }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("outside the workspace"), "{err}");
+        // `~` is expanded by the timer with the tick's own home, so it cannot be checked here and
+        // is refused rather than approved as if it were the path named.
+        let err = t
+            .call(json!({
+                "action": "add", "name": "tilde", "schedule": "hourly", "prompt": "p",
+                "deliver": "~/notes/brief.md"
+            }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("expanded by the timer"), "{err}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_field_of_the_wrong_type_is_refused_not_ignored() {
+        let (t, root) = tool();
+        let err = t
+            .call(json!({
+                "action": "add", "name": "typed", "schedule": "hourly", "prompt": "p",
+                "deliver": true
+            }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("`deliver` must be a string"), "{err}");
+        let err = t
+            .call(json!({
+                "action": "add", "name": "typed", "schedule": "hourly", "prompt": "p",
+                "skills": "ops"
+            }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("`skills` must be a list"), "{err}");
+        // Nothing was written by either refusal.
+        assert!(cron::load(&root).unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn a_workspace_that_is_not_a_directory_is_refused_before_the_job_exists() {
+        let (t, root) = tool();
+        let err = t
+            .call(json!({
+                "action": "add", "name": "typo", "schedule": "hourly", "prompt": "p",
+                "workdir": "work/not-there"
+            }))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("not a directory"), "{err}");
+        assert!(cron::load(&root).unwrap().is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

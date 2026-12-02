@@ -554,7 +554,10 @@ fn base_registry(
     // user's time and the user's model budget, spent later without them there to say no. `ask`.
     if let Some(root) = crate::config::home_root(env) {
         registry.register(
-            Arc::new(crate::tools_cron::CronTool::new(root)),
+            Arc::new(crate::tools_cron::CronTool::new(
+                root,
+                workspace.to_path_buf(),
+            )),
             crate::config::Policy::Ask,
         );
     }

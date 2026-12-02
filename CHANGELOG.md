@@ -8,6 +8,16 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Fixed
 
+- **A job the agent schedules is described in full before it is approved** (`#370`).
+  `cronjob_manage add` showed `cronjob_manage add backup (daily 03:00)` — a name and a schedule —
+  while the prompt, `workdir`, `deliver` path and `route` were stored exactly as the model sent
+  them, and the job then ran alone with every `ask` tool auto-approved. The approval line now
+  carries a clipped prompt and every field that decides what runs later. The tool also builds
+  through `cron::Draft::to_job`, the check a person's `cron add` already got, so a workspace typo is
+  refused at approval instead of discovered at 03:00; a `workdir` or `deliver` outside the
+  workspace is refused, a `~` path is refused rather than resolved by the timer against another
+  home, and a field sent with the wrong type is an error instead of being ignored.
+
 - **A picture now counts against the context budget** (`#387`). `estimate_message_tokens` counted
   `content` and `tool_calls` only, so a native picture cost nothing in `plan_windows`: a turn
   carrying pictures could pass the window with no compaction planned, and the request was refused
