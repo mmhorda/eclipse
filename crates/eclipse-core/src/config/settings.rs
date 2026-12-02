@@ -618,6 +618,10 @@ pub fn choices(path: &str) -> &'static [&'static str] {
         {
             ANY
         }
+        // Three values, so it gets a list like every other enumeration: without this the settings
+        // form and `config set vision.mode <TAB>` offered nothing for a key that only accepts
+        // these three words (`#424`).
+        "vision.mode" => &["native", "text", "auto"],
         "cli.approval" => &["ask", "auto"],
         "cli.clear_on_exit" => &["screen", "all", "off"],
         "tools.fetch_html" => &["text", "raw"],
@@ -1044,5 +1048,24 @@ mod tests {
             ])
         );
         assert_eq!(parse_value(""), toml::Value::String(String::new()));
+    }
+
+    /// `#424`: a three-value enumeration offers its values, like every other one.
+    #[test]
+    fn vision_mode_offers_its_three_words() {
+        assert_eq!(choices("vision.mode"), &["native", "text", "auto"]);
+        // The catalogue and the choices agree: a value the form cannot offer is a value nobody
+        // can pick, and a choice the config refuses is a form that writes a broken file.
+        for word in choices("vision.mode") {
+            assert!(
+                Config::default().setting("vision.mode").is_some(),
+                "the key exists"
+            );
+            assert!(
+                crate::config::Config::from_toml_str(&format!("[vision]\nmode = \"{word}\"\n"))
+                    .is_ok(),
+                "{word} is a value the config accepts"
+            );
+        }
     }
 }

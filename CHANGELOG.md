@@ -8,6 +8,20 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Fixed
 
+- **A picture-only turn asks the describe route a real question** (`#383`). The dashboard composes
+  an empty message into `--- attached picture: shot.png (image/png) ---`, and `sight` used that whole
+  string as the question — so the default question in `describe_request` was unreachable from the
+  web, and the marker was repeated back to the turn's model. Marker lines are structure now
+  (`vision::asked_text`), and a message made only of them has no words.
+- **The describe call can be cancelled, and its answer is capped and redacted** (`#386`). It was the
+  one request in the loop with no `select!` on the run's flag, so Stop during a description waited
+  for that route to answer or time out; and whatever it said was stored on the picture and re-sent in
+  every later prompt. The answer is redacted, then cut at 8 000 characters with the cut marked.
+- **`vision.mode` offers its three values** (`#424`). It was the one enumeration with no `choices()`
+  arm, so the settings form and `config set vision.mode <TAB>` had nothing to offer for a key that
+  accepts exactly `native`, `text` and `auto`; and a redundant `unsupported` arm came out of
+  `refuses_images`, which `support` already matches.
+
 - **A `kill` that arrives the moment `/tasks` shows a run is caught** (`#432`). `follow_signals`
   spawned the `SIGTERM` stream inside a task, so the handler was installed whenever the runtime got
   round to polling it — sometimes after the entry already said `running`. A signal landing in that
