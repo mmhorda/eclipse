@@ -3949,7 +3949,11 @@ the top of this file).
   to read it, and nothing about the turn changes for the model.
 - **A message too big for one turn is refused by name.** Over 4 MB of body, and the answer says how
   big it was and how far over — write it to a file and send the path instead, which is what the tool
-  loop is for.
+  loop is for. A refused turn costs nothing: the words, the pastes and the attachments go back into
+  the composer and the bubble the press drew is taken away, because nothing ran and so nothing was
+  said (`#389`). A `/command` that never landed is no longer echoed above the next answer either
+  (`#390`), and an event the page cannot parse is a row rather than the end of the transcript — the
+  connection is closed on the way out, which is what cancels the run (`#391`).
 - **The header is the CLI's header.** The mark (a dark disc in an amber ring, the same one the
   sidebar has always needed), the word `eclipse` in the accent, and the version faint beside it —
   the three things the terminal's own header line carries, so the two surfaces are recognisably one

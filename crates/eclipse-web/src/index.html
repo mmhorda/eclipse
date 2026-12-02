@@ -2568,6 +2568,22 @@
     // something is attached (#239).
     if ((!text && attached.length === 0) || busy) return;
     const carrying = attached.map(a => ({ kind: a.kind, name: a.name || '', value: a.value }));
+    // `#389`: the composer is cleared optimistically, so a refusal has to put it back — a 413, a
+    // refused attachment, a 429 ("too many chats") or a 503 used to cost the words *and* the chips,
+    // and the file had to be picked again. Kept rather than re-derived: `text` is the *expanded*
+    // form, and re-expanding it would unfold every paste a second time.
+    const typed = input.value;
+    const pastesBefore = pastes.slice();
+    const attachedBefore = attached.slice();
+    const restoreComposer = () => {
+      input.value = typed;
+      pastes.length = 0;
+      pastes.push(...pastesBefore);
+      renderPastes();
+      attached.length = 0;
+      attached.push(...attachedBefore);
+      renderAttached();
+    };
     busy = true;
     endBlocks();
     clearStats();
@@ -2584,8 +2600,10 @@
     // A turn carrying only an attachment has no words to echo, and an empty row would read as a
     // message that was lost (#239).
     const said = text || (carrying.length ? '(' + carrying.length + ' attached)' : '');
-    if (text.startsWith('/')) deferredLine = said; else userMessage(said);
+    let echo = null;
+    if (text.startsWith('/')) deferredLine = said; else echo = userMessage(said);
     setGo('starting'); status.textContent = 'thinking…';
+    let reader = null;
     try {
       const resp = await post('/api/chat',
         carrying.length ? { message: text, session_id: sessionId, attachments: carrying }
@@ -2594,10 +2612,14 @@
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({}));
         add('error', err.error || ('HTTP ' + resp.status));
+        // Nothing ran, so the press is undone: the bubble was not a message the store has, and the
+        // words and chips go back into the composer (#389).
+        if (echo) echo.remove();
+        restoreComposer();
         return;
       }
       let finished = false;
-      const reader = resp.body.getReader();
+      reader = resp.body.getReader();
       const dec = new TextDecoder();
       let buf = '';
       for (;;) {
@@ -2613,13 +2635,27 @@
             else if (line.startsWith('data:')) data += line.slice(5).trim();
           }
           if (event === 'done') finished = true;
-          if (data) handle(event, JSON.parse(data));
+          // `#391`: one malformed event must not end the run in the page's head. A throw here used
+          // to land in the outer `catch`, which set `busy = false` and cleared `runId` while the
+          // server kept running the turn — no output, and no Stop because there was no id left.
+          if (data) {
+            try { handle(event, JSON.parse(data)); }
+            catch (e) { add('error', 'a malformed event: ' + e); }
+          }
         }
       }
       if (!finished) add('error', 'Connection closed before the reply finished');
     } catch (e) {
       add('error', String(e));
     } finally {
+      // `#391`: a loop that leaves early leaves the connection open otherwise, and the server's
+      // disconnect guard is what cancels the turn — closing the reader is how the page stops a run it
+      // can no longer show or offer a Stop for.
+      if (reader) { try { await reader.cancel(); } catch (e) { /* the stream is already gone */ } }
+      // `#390`: a `/command` line whose request never landed left this set, and the next successful
+      // turn consumed it — an old command printed above a new answer. Every event that could use it
+      // has been handled by now, so it is spent either way.
+      deferredLine = null;
       busy = false; setGo('idle'); runId = null;
       status.textContent = ''; input.focus();
       // The store now has the reply, and with it the preview or title the row should show. A
