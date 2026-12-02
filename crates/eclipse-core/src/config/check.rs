@@ -69,6 +69,26 @@ const KNOWN_WHEN_EMPTY: &[(&str, &str)] = &[
     ("update", "releases"),
 ];
 
+/// The one table whose entries carry another table's whole surface.
+///
+/// [`RouteConfig`](crate::config::RouteConfig) is `#[serde(flatten)] ProviderConfig`, so every key
+/// `[provider]` reads is read on a route too — `apply_key_env` resolves `api_key` and
+/// `api_key_env` there with the same function, which is why a working key on a route used to be
+/// reported as a spelling nothing reads (`#496`).
+const ROUTE_TABLE: &str = "provider.route";
+/// What a route entry inherits from.
+const ROUTE_BASE_TABLE: &str = "provider";
+
+/// Whether `key` under `path` is a key that exists and is read but serialises to nothing when it
+/// holds an empty value, so the round trip below cannot see it.
+///
+/// A route entry answers to `[provider]`'s list as well as its own: the flatten is what makes the
+/// route's `api_key = ""` mean "not in use" rather than "a spelling nothing reads".
+fn known_when_empty(path: &str, key: &str) -> bool {
+    KNOWN_WHEN_EMPTY.contains(&(path, key))
+        || (path == ROUTE_TABLE && KNOWN_WHEN_EMPTY.contains(&(ROUTE_BASE_TABLE, key)))
+}
+
 impl Config {
     /// Every key in `value` this build does not read, table by table as the parser hands them
     /// over (sorted, not in the order the file wrote them — `toml::Table` is a map).
@@ -129,7 +149,7 @@ fn walk(
                         };
                         walk(value, known_value, &below, row, out);
                     }
-                    None if KNOWN_WHEN_EMPTY.contains(&(path, key.as_str())) => {}
+                    None if known_when_empty(path, key.as_str()) => {}
                     None => out.push(UnknownKey {
                         table: path.to_string(),
                         row,
@@ -276,6 +296,50 @@ mod tests {
              [[provider.route]]\nname = \"b\"\nmodel = \"m\"\ntempo = 0.2\n",
         );
         assert_eq!(found, ["[[provider.route]] entry 2, `tempo`"]);
+    }
+
+    /// `#496`: a route is `#[serde(flatten)] ProviderConfig`, and `apply_key_env` resolves
+    /// `api_key`/`api_key_env` on every route with the function `[provider]` uses. A key whose
+    /// value is empty drops out of the loaded config, so the round trip cannot see it — the route
+    /// has to inherit the list of keys that still mean something when they hold nothing.
+    #[test]
+    fn a_route_entry_reads_the_keys_provider_reads_even_when_they_hold_nothing() {
+        for line in [
+            "api_key = \"\"",
+            "api_key_env = \"\"",
+            "profile = \"\"",
+            "reasoning_effort = \"\"",
+            "fallback = []",
+        ] {
+            let text = format!(
+                "[[provider.route]]\nname = \"a\"\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n{line}\n"
+            );
+            assert_eq!(keys(&text), [] as [String; 0], "{line}");
+        }
+    }
+
+    /// The half the report was actually about: a route that carries the key it needs. The literal
+    /// is deliberately not shaped like a vendor token, so nothing redacts the fixture.
+    #[test]
+    fn a_route_entry_with_a_key_and_one_with_a_named_variable_report_nothing() {
+        let found = keys(
+            "[[provider.route]]\nname = \"a\"\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n\
+             api_key = \"a-literal-key\"\n\n\
+             [[provider.route]]\nname = \"b\"\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n\
+             api_key_env = \"A_KEY\"\n",
+        );
+        assert_eq!(found, [] as [String; 0]);
+    }
+
+    /// The bug was a false finding, so the fix must not turn the check off: an inherited key
+    /// spelled wrong is still a key nothing reads.
+    #[test]
+    fn a_misspelled_inherited_key_on_a_route_is_still_reported() {
+        let found = keys(
+            "[[provider.route]]\nname = \"a\"\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n\
+             timeout_sec = 60\n",
+        );
+        assert_eq!(found, ["[[provider.route]] entry 1, `timeout_sec`"]);
     }
 
     #[test]

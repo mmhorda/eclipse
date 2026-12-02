@@ -518,7 +518,9 @@ The same rule is applied to `.env` in one place (`Dotenv::load` drops an empty a
 later empty line *removes* an earlier value), which is what lets the shipped `.env` name every
 variable and set none. `KNOWN_WHEN_EMPTY` in `config/check.rs` exists because that rule makes those
 keys disappear from the *loaded* config: without it the shipped file reports seven of its own keys
-as spellings nothing reads.
+as spellings nothing reads. A `[[provider.route]]` entry answers to that list as well as to its own
+table, because the entry *is* a `ProviderConfig` (`#[serde(flatten)]`): without that inheritance a
+route's `api_key` resolved by `apply_key_env` was reported as a spelling nothing reads (`#496`).
 
 The manual (`eclipse-cli/src/docs_cli.rs`) renders `config docs`: `html` beside the config, `json`
 and `text` to stdout, plus `config explain <key>`. The words come from `settings::about` and
@@ -1892,8 +1894,15 @@ apply unasked:
 | --- | --- |
 | `MakeDir` | a state, session or memory directory an install is supposed to have is missing |
 | `Chmod(_, 0o600)` | a file holding a secret or the session database is readable by others |
-| `ClearLock` | a `<session>.lock` whose `flock` is free: its holder died and the kernel released it |
+| `ClearLocks(paths)` | every `<session>.lock` whose `flock` is free: its holder died and the kernel released it |
 | `DisablePlugin(name)` | `[plugins] enabled` names a plugin whose directory is not on disk |
+
+**A lock file with no holder is the normal state of a session that is not running.** Every session
+leaves one behind and nothing removes it, so `#497` turned a per-file warning into one aggregate
+finding: a `note` when every lock names a session the store has, a `warn` when one names a session it
+does not (nothing will ever resume it, and `--fix` clears it), and one `warn` per lock a process is
+**holding** — that is a session in use right now, which is what a lock is for. The sentence still
+names the `flock` probe and never a liveness test (`#327`).
 
 Everything else is a human decision and is only described. The probes are the agent's own code paths
 — `plugins::load`, `skills::discover`, `SessionStore::open`, `Sandbox::status` — because a doctor with
@@ -2079,6 +2088,13 @@ first prompt is the worst possible query, because the user has not said enough y
 So the archive is reached the way every other durable store is: by a tool the model may call, with
 a query the model writes, at the moment it decides the answer needs history. `session_search`
 already exists and already reads the same store, including the compiled handoffs that cite rows.
+
+A search writes its own call row and answer row into the session it is searching, so a store that
+returns every match makes the tool find itself first — and the top hit is then the search that just
+ran (`#498`). `SessionStore::search` drops both shapes (`is_own_tail`: the `assistant` row carrying
+a `session_search` call, and the `tool` row whose `tool_call_id` names it), skips do not count
+against the limit, and a page that held nothing but them widens the read rather than answering "no
+match" about a transcript that matches.
 
 The hook stays implemented because "put the team's last three sessions in front of me" is a real
 want for a standup bot. Naming it in `order` turns it on; `describe()` prints it as

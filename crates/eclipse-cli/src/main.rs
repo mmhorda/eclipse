@@ -2028,9 +2028,23 @@ fn doctor_command(
                         Err("permissions are not a Unix concept here".to_string())
                     }
                 }
-                Repair::ClearLock(ref p) | Repair::ForgetTask(ref p) => std::fs::remove_file(p)
+                Repair::ForgetTask(ref p) => std::fs::remove_file(p)
                     .map(|()| said_now)
                     .map_err(|e| format!("{}: {e}", p.display())),
+                Repair::ClearLocks(ref paths) => {
+                    let mut failure = None;
+                    for p in paths {
+                        // A lock a run took between the probe and here is no longer stale; a
+                        // failure to unlink one of many must not stop the rest.
+                        if let Err(e) = std::fs::remove_file(p) {
+                            failure.get_or_insert(format!("{}: {e}", p.display()));
+                        }
+                    }
+                    match failure {
+                        None => Ok(said_now),
+                        Some(e) => Err(e),
+                    }
+                }
                 Repair::DisablePlugin(ref name) => {
                     let text = read_config_text(&path)?;
                     let cfg = eclipse_core::config::parse_text(&text)?;
