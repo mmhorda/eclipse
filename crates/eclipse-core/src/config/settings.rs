@@ -220,6 +220,7 @@ pub(crate) const ABSENT_BY_DEFAULT: &[(&str, &str, Kind)] = &[
     ("provider", "reasoning_effort", Kind::Str),
     ("provider", "parallel_tool_calls", Kind::Bool),
     ("provider", "tool_choice", Kind::Str),
+    ("provider", "vision", Kind::Bool),
     ("agent", "output_schema", Kind::Str),
     ("tools", "workspace_root", Kind::Str),
     ("sessions", "dir", Kind::Str),
@@ -511,6 +512,7 @@ pub fn about(path: &str) -> &'static str {
         ("provider.timeout_secs", "Ceiling on one request, from connect to last byte"),
         ("provider.tool_choice", "`auto`, `none`, `required`, or one tool's name"),
         ("provider.top_p", "Nucleus sampling: draw from the smallest set of tokens holding this much probability"),
+        ("provider.vision", "Declare whether this route's model can see images (overrides the wire profile)"),
         // [sessions]
         ("sessions.auto_prune", "Apply the retention limits when the CLI starts, before the first prompt"),
         ("sessions.autotitle", "Name sessions: a name derived from the opening message, plus at most one small-model call"),
@@ -784,6 +786,7 @@ mod tests {
         c.provider.stop = Some(vec!["</s>".into()]);
         c.provider.reasoning_effort = Some("low".into());
         c.provider.parallel_tool_calls = Some(true);
+        c.provider.vision = Some(true);
         c.provider.tool_choice = Some(crate::hooks::ToolChoice::Auto);
         c.provider.extra_body = Some(serde_json::json!({"chat_template_kwargs": {"x": 1}}));
         c.agent.output_schema = Some("{}".into());

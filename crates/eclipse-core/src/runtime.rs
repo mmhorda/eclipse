@@ -1107,9 +1107,20 @@ impl Agent {
     /// Everything else — the mode, the route, and whether that route is on this machine — is what
     /// the agent was built with.
     fn sight_plan(&self, model: &str, pictures: usize, turn_sees: bool) -> crate::vision::Plan {
+        let route = self
+            .routes
+            .get(self.selected_index())
+            .map(|r| r.name.as_str())
+            .unwrap_or(crate::config::DEFAULT_ROUTE);
+        let profile = self
+            .effective_cfg()
+            .and_then(|c| c.profile)
+            .unwrap_or_else(|| "openai".into());
         crate::vision::Choice {
             mode: self.vision.mode,
             model,
+            route,
+            profile: &profile,
             pictures,
             turn_sees,
             describe: self.sight_describe.clone(),
