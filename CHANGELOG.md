@@ -19,6 +19,20 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   and the refusal named two, so a download missing only `eclipse-gateway` was described as though
   the other two were wrong — at the one moment when nothing has been replaced and the message is all
   the reader has.
+- **The docs describe the layout the binary actually uses** (`#377`). `USER.md`, `TECHNICAL.md` and
+  `--config`'s help text all still described the pre-0.9 XDG layout — `$XDG_CONFIG_HOME/eclipse` for
+  the config, `$XDG_STATE_HOME/eclipse` for state — which nothing has read since the move to one
+  root. Following the manual meant setting a variable that does nothing and editing a file the
+  binary never opens, with no message either way.
+- **The Rust floor is documented as the 1.95 it is** (`#378`). `README.md`, `USER.md` and
+  `TECHNICAL.md` each called it 1.75 and said CI did not check it, in documents whose own other
+  halves said 1.95 and named the `msrv` job. Someone on a 1.75–1.94 toolchain followed the install
+  line and the build died inside `rustyline`, pointing at the dependency rather than the doc.
+- **`README.md` states the current figures, once each** (`#402`): four crates rather than three, the
+  version and tag from the release rather than from 0.9.0, the real test count, one MSRV, and the
+  duplicated M23/M26 rows gone.
+- **Four flags that existed are documented** (`#411`): `cron add --skill`, `cron logs --limit`,
+  `config docs --out` and `--open`.
 
 ## [0.12.3] — 2026-12-02
 
