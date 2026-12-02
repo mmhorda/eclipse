@@ -15,6 +15,7 @@
 //! Everything here is pure: paths in, labelled text out. Nothing is written by this module
 //! except through [`crate::memory`], which owns `MEMORY.md`'s budget and lock.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Per-file ceiling before truncation, in characters.
@@ -27,6 +28,12 @@ const MIN_CLIP: usize = 120;
 /// Deepest directory walk when looking for a project `AGENT.md`. A guard against a
 /// pathological tree, not a real limit.
 const MAX_WALK: usize = 64;
+/// The most of a context file that is read into memory, in bytes.
+///
+/// A context file is prose, and reading one is an allocation that happens before any budget
+/// applies — the clip only caps what enters the prompt. So the read itself is capped: a
+/// `AGENTS.md` that points at a disk image or a log must not become a startup allocation (`#358`).
+const MAX_LAYER_BYTES: u64 = 1 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Budget {
@@ -133,17 +140,48 @@ pub fn gather(sources: &Sources<'_>, budget: Budget) -> Context {
     if let Some(dir) = sources.config_dir {
         if let Some(path) = context_file_in(dir) {
             let name = layer_name(&path);
-            push_layer(&mut ctx.instructions, &name, path, budget);
+            push_layer(
+                &mut ctx.instructions,
+                &name,
+                path,
+                None,
+                budget,
+                &mut ctx.notes,
+            );
         }
     }
-    for path in project_files(sources.workspace, sources.home) {
+    // A project file is read only from inside the tree the walk covered: the same boundary
+    // `read_file` enforces, so a repository cannot use a symlink to put something else into the
+    // system prompt (`#358`). The profile's own files above and below may still be links — they
+    // are the operator's, not a clone's.
+    let (project, root) = project_walk(sources.workspace, sources.home);
+    for path in project {
         let name = layer_name(&path);
-        push_layer(&mut ctx.instructions, &name, path, budget);
+        push_layer(
+            &mut ctx.instructions,
+            &name,
+            path,
+            Some(&root),
+            budget,
+            &mut ctx.notes,
+        );
     }
     if let Some(dir) = sources.profile_dir {
-        ctx.user = read_layer(sources.user_file, dir.join(sources.user_file), budget);
-        ctx.memory = read_layer(sources.memory_file, dir.join(sources.memory_file), budget)
-            .map(render_memory);
+        ctx.user = read_layer(
+            sources.user_file,
+            dir.join(sources.user_file),
+            None,
+            budget,
+            &mut ctx.notes,
+        );
+        ctx.memory = read_layer(
+            sources.memory_file,
+            dir.join(sources.memory_file),
+            None,
+            budget,
+            &mut ctx.notes,
+        )
+        .map(render_memory);
     }
     apply_total(&mut ctx, budget.total_chars);
     ctx
@@ -156,6 +194,14 @@ pub fn gather(sources: &Sources<'_>, budget: Budget) -> Context {
 /// file belongs to the project. Stops at `$HOME` without going above it. Both
 /// `AGENT.md` and `.eclipse/AGENT.md` count; `AGENT.md` wins when both exist.
 pub fn project_files(workspace: &Path, home: Option<&Path>) -> Vec<PathBuf> {
+    project_walk(workspace, home).0
+}
+
+/// [`project_files`], plus the directory the walk stopped at.
+///
+/// That directory is the boundary for a project layer: a symlink is followed only when its target
+/// stays inside this tree, which is the rule `read_file`'s `confine` already applies (`#358`).
+pub fn project_walk(workspace: &Path, home: Option<&Path>) -> (Vec<PathBuf>, PathBuf) {
     let home = home.and_then(|h| std::fs::canonicalize(h).ok().or(Some(h.to_path_buf())));
     let mut dir = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
     let mut found: Vec<PathBuf> = Vec::new();
@@ -181,7 +227,11 @@ pub fn project_files(workspace: &Path, home: Option<&Path>) -> Vec<PathBuf> {
         dir = parent.to_path_buf();
     }
     found.reverse();
-    found
+    // `dir` is canonical by construction whenever the workspace could be resolved; resolve it
+    // again so a workspace that could not be is compared against a real path rather than a
+    // lexical one that no layer would ever live under.
+    let top = std::fs::canonicalize(&dir).unwrap_or(dir);
+    (found, top)
 }
 
 fn agent_file_in(dir: &Path) -> Option<PathBuf> {
@@ -242,16 +292,67 @@ fn render_memory(layer: Layer) -> Layer {
     }
 }
 
-fn push_layer(into: &mut Vec<Layer>, name: &str, path: PathBuf, budget: Budget) {
-    if let Some(layer) = read_layer(name, path, budget) {
+fn push_layer(
+    into: &mut Vec<Layer>,
+    name: &str,
+    path: PathBuf,
+    boundary: Option<&Path>,
+    budget: Budget,
+    notes: &mut Vec<String>,
+) {
+    if let Some(layer) = read_layer(name, path, boundary, budget, notes) {
         into.push(layer);
     }
 }
 
-fn read_layer(name: &str, path: PathBuf, budget: Budget) -> Option<Layer> {
-    let raw = std::fs::read_to_string(&path).ok()?;
+/// Read one context file, or say in `notes` why it was not read.
+///
+/// `boundary` is the tree a symlink's target has to stay inside. Project layers pass the top of the
+/// walk; the operator's own files (the global `AGENT.md`, `USER.md`, `MEMORY.md`) pass `None` and may
+/// point anywhere, because those are not files a cloned repository gets to write (`#358`).
+///
+/// Three refusals, all of them before anything is allocated:
+///
+/// - a target that is not a regular file — a FIFO would block startup forever, a device or a
+///   directory is not prose;
+/// - a symlink that resolves outside the boundary — `AGENTS.md -> ~/.ssh/id_rsa` in a repository
+///   would otherwise put a key in the system prompt, with no tool call for an approval, hook or
+///   redaction rule to stop;
+/// - anything past [`MAX_LAYER_BYTES`], which is read no further than the cap and said so.
+fn read_layer(
+    name: &str,
+    path: PathBuf,
+    boundary: Option<&Path>,
+    budget: Budget,
+    notes: &mut Vec<String>,
+) -> Option<Layer> {
+    let shown = path.display().to_string();
+    // `metadata` follows a link; `symlink_metadata` would describe the link itself. What is wanted
+    // is "wherever this ends up, is it a file", because the check is about reading, not about links.
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => {
+            notes.push(format!("{name} at {shown} is not a regular file; not read"));
+            return None;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            notes.push(format!("{name} at {shown} could not be read: {e}"));
+            return None;
+        }
+    }
     // `repo/sub/../../home/...` in a prompt label helps nobody: use the real path.
     let path = std::fs::canonicalize(&path).unwrap_or(path);
+    if let Some(root) = boundary {
+        if !path.starts_with(root) {
+            notes.push(format!(
+                "{name} at {shown} points outside the project ({}); not read",
+                path.display()
+            ));
+            return None;
+        }
+    }
+    let raw = read_capped(&path, name, notes)?;
     let original = raw.chars().count();
     if raw.trim().is_empty() {
         return None; // an empty file contributes nothing; do not print an empty section
@@ -265,6 +366,42 @@ fn read_layer(name: &str, path: PathBuf, budget: Budget) -> Option<Layer> {
         chars,
         original_chars: original,
     })
+}
+
+/// The file's text, up to [`MAX_LAYER_BYTES`].
+///
+/// `take` is what bounds the allocation: the clip in [`clip`] runs on the string this returns, so
+/// without a cap the whole file is in memory before a single character is budgeted. A cut in the
+/// middle of a character is this function's own doing and is dropped; a malformed byte anywhere else
+/// means the file is not text, which is how a context file has always been refused.
+fn read_capped(path: &Path, name: &str, notes: &mut Vec<String>) -> Option<String> {
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(MAX_LAYER_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    let cut = bytes.len() as u64 > MAX_LAYER_BYTES;
+    if cut {
+        bytes.truncate(MAX_LAYER_BYTES as usize);
+    }
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(e) => {
+            if !cut || e.utf8_error().error_len().is_some() {
+                return None;
+            }
+            let valid = e.utf8_error().valid_up_to();
+            let bytes = e.into_bytes();
+            String::from_utf8_lossy(&bytes[..valid]).into_owned()
+        }
+    };
+    if cut {
+        notes.push(format!(
+            "{name} is larger than {} KB and was read only to that point",
+            MAX_LAYER_BYTES / 1024
+        ));
+    }
+    Some(text)
 }
 
 /// Head and tail, with a marker in the middle saying how much went. Never silent, never
@@ -1424,6 +1561,165 @@ mod tests {
                 .any(|n| n.contains("left out 1 of 3")),
             "{:?}",
             ctx.skill_notes
+        );
+    }
+
+    // -- what a workspace may hand the prompt (`#358`) --------------------------------------------
+
+    /// `sources` with a `$HOME`, so the walk has the boundary a real run has.
+    fn under_home<'a>(
+        config: &'a Path,
+        profile: &'a Path,
+        workspace: &'a Path,
+        home: &'a Path,
+    ) -> Sources<'a> {
+        Sources {
+            config_dir: Some(config),
+            profile_dir: Some(profile),
+            workspace,
+            home: Some(home),
+            user_file: "USER.md",
+            memory_file: "MEMORY.md",
+        }
+    }
+
+    /// A repository is untrusted input. `AGENTS.md -> ../id_rsa` used to put the target's text into
+    /// the system prompt with no tool call — and so no approval, hook or redaction rule — in the way.
+    #[test]
+    fn a_project_file_that_points_outside_the_tree_is_not_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let workspace = home.join("work");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let config = tmp.path().join("config");
+        let profile = tmp.path().join("profile");
+        // The key lives outside `$HOME`, so it is outside the tree the walk covered.
+        let secret = tmp.path().join("id_rsa");
+        write(&secret, "-----BEGIN OPENSSH PRIVATE KEY-----\n");
+        std::os::unix::fs::symlink(&secret, workspace.join("AGENTS.md")).unwrap();
+
+        let ctx = gather(
+            &under_home(&config, &profile, &workspace, &home),
+            Budget::default(),
+        );
+        assert!(
+            ctx.instructions.is_empty(),
+            "nothing from the link: {:?}",
+            ctx.instructions
+        );
+        assert!(
+            ctx.notes
+                .iter()
+                .any(|n| n.contains("points outside the project")),
+            "{:?}",
+            ctx.notes
+        );
+    }
+
+    /// The rule is the target's location, not "symlinks are refused": a link to a file in the same
+    /// project is the shape a dotfiles checkout has, and it keeps working.
+    #[test]
+    fn a_project_file_that_points_inside_the_tree_is_still_read() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (config, profile, workspace) = three(&tmp);
+        write(
+            &workspace.join("docs/conventions.md"),
+            "run make, never cargo test\n",
+        );
+        std::os::unix::fs::symlink(
+            workspace.join("docs/conventions.md"),
+            workspace.join("AGENTS.md"),
+        )
+        .unwrap();
+
+        let ctx = gather(
+            &under_home(&config, &profile, &workspace, tmp.path()),
+            Budget::default(),
+        );
+        assert_eq!(ctx.instructions.len(), 1, "{:?}", ctx.notes);
+        assert!(ctx.instructions[0].body.contains("run make"));
+        assert_eq!(
+            ctx.instructions[0].path,
+            std::fs::canonicalize(workspace.join("docs/conventions.md")).unwrap(),
+            "the label names the file that was read"
+        );
+    }
+
+    /// The operator's own files are not a clone's: the global `AGENT.md` may be a link wherever the
+    /// person keeps it.
+    #[test]
+    fn the_operators_own_agent_file_may_still_be_a_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (config, profile, workspace) = three(&tmp);
+        let shared = tmp.path().join("dotfiles/AGENT.md");
+        write(&shared, "my rules, kept outside any project\n");
+        std::fs::create_dir_all(&config).unwrap();
+        std::os::unix::fs::symlink(&shared, config.join("AGENT.md")).unwrap();
+
+        let ctx = gather(
+            &under_home(&config, &profile, &workspace, tmp.path()),
+            Budget::default(),
+        );
+        assert_eq!(ctx.instructions.len(), 1, "{:?}", ctx.notes);
+        assert!(ctx.instructions[0].body.contains("my rules"));
+    }
+
+    /// A FIFO would block the read forever: `AGENT.md` selection already rejects one, but `USER.md`
+    /// and `MEMORY.md` are opened by name, so the reader is where that has to be decided.
+    #[test]
+    fn a_context_file_that_is_not_a_regular_file_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (config, profile, workspace) = three(&tmp);
+        std::fs::create_dir_all(&profile).unwrap();
+        let fifo = profile.join("USER.md");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        assert!(
+            matches!(made, Ok(s) if s.success()),
+            "mkfifo is how this test makes the case: {made:?}"
+        );
+
+        let ctx = gather(
+            &under_home(&config, &profile, &workspace, tmp.path()),
+            Budget::default(),
+        );
+        assert!(ctx.user.is_none(), "no section, and no hang");
+        assert!(
+            ctx.notes
+                .iter()
+                .any(|n| n.contains("is not a regular file")),
+            "{:?}",
+            ctx.notes
+        );
+    }
+
+    /// The clip bounds what is injected; it never bounded what was read. A context file that is
+    /// gigabytes is not prose, so the read itself stops at the cap and says so (`#358`).
+    #[test]
+    fn an_enormous_context_file_is_read_only_to_the_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (config, profile, workspace) = three(&tmp);
+        std::fs::create_dir_all(&profile).unwrap();
+        // Two megapixels of 'a', so the cap lands in the middle of the second half.
+        let body = "a".repeat(2 * 1024 * 1024);
+        std::fs::write(profile.join("USER.md"), &body).unwrap();
+
+        let mut ctx = gather(
+            &under_home(&config, &profile, &workspace, tmp.path()),
+            Budget::default(),
+        );
+        let layer = ctx.user.take().expect("the head of it is still read");
+        assert!(layer.truncated(), "the injected body is clipped");
+        assert_eq!(
+            layer.original_chars,
+            (MAX_LAYER_BYTES) as usize,
+            "read exactly to the cap, not to the end of the file"
+        );
+        assert!(
+            ctx.notes
+                .iter()
+                .any(|n| n.contains("read only to that point")),
+            "{:?}",
+            ctx.notes
         );
     }
 }
