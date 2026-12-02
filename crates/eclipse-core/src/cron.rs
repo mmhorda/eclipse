@@ -530,7 +530,9 @@ pub fn append_job(root: &Path, job: &Job) -> Result<()> {
     }
     text.push('\n');
     text.push_str(&block_for(job));
-    std::fs::write(&path, text).map_err(|e| Error::io(&path, e))
+    // `#408`: `jobs.toml` is hand-edited, so a half-written one is somebody's work lost and a job
+    // list that no longer parses. Write beside and rename.
+    crate::atomic::write_file_atomically(&path, &text).map_err(|e| Error::io(&path, e))
 }
 
 /// Remove a job by name, leaving every other block exactly as it was.
@@ -545,7 +547,8 @@ pub fn remove_job(root: &Path, name: &str) -> Result<bool> {
     match kept {
         None => Ok(false),
         Some(new_text) => {
-            std::fs::write(&path, new_text).map_err(|e| Error::io(&path, e))?;
+            crate::atomic::write_file_atomically(&path, &new_text)
+                .map_err(|e| Error::io(&path, e))?;
             Ok(true)
         }
     }
@@ -561,7 +564,7 @@ pub fn replace_job(root: &Path, job: &Job) -> Result<()> {
     let text = std::fs::read_to_string(&path).map_err(|e| Error::io(&path, e))?;
     let updated = with_block_replaced(&text, job)
         .ok_or_else(|| Error::Config(format!("no job named `{}`", job.name)))?;
-    std::fs::write(&path, updated).map_err(|e| Error::io(&path, e))
+    crate::atomic::write_file_atomically(&path, &updated).map_err(|e| Error::io(&path, e))
 }
 
 fn with_block_replaced(text: &str, job: &Job) -> Option<String> {
@@ -711,10 +714,9 @@ pub fn save_state(root: &Path, state: &State) -> Result<()> {
     let text = serde_json::to_string_pretty(state)
         .map_err(|e| Error::Config(format!("cannot encode cron state: {e}")))?;
     // Write beside and rename: a tick that dies mid-write must not leave the record half a
-    // record, because the next tick reads it to decide what is due.
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, text).map_err(|e| Error::io(&tmp, e))?;
-    std::fs::rename(&tmp, &path).map_err(|e| Error::io(&path, e))
+    // record, because the next tick reads it to decide what is due. The scratch name used to be a
+    // fixed `state.json.tmp`, which two ticks share (`#408`).
+    crate::atomic::write_file_atomically(&path, &text).map_err(|e| Error::io(&path, e))
 }
 
 /// The jobs that should run now.

@@ -227,7 +227,8 @@ impl Memory {
     }
 
     fn write_atomically(&self, text: &str, entries: &[String]) -> Result<()> {
-        write_file_atomically(&self.path, text)?;
+        crate::atomic::write_file_atomically(&self.path, text)
+            .map_err(|e| Error::io(&self.path, e))?;
         // A memory tool that wrote nothing would look like a bug in the transcript.
         if entries.is_empty() {
             std::fs::remove_file(&self.path).ok();
@@ -266,35 +267,6 @@ impl Memory {
             }
         }
     }
-}
-
-/// Write `text` to `path` atomically: a temp file in the same directory, closed and fsynced, then
-/// renamed over the target.
-///
-/// One implementation for all three context files, so the dashboard's `USER.md` save has the same
-/// guarantee as the `memory` tool's `MEMORY.md`: a reader never sees half a file, and a crash
-/// cannot leave one. The temp file is created `0600` (before umask), so a file this writes is never
-/// world-readable — including one the page created, which did not exist to have a mode of its own.
-pub fn write_file_atomically(path: &Path, text: &str) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
-    }
-    let tmp = path.with_extension(format!("tmp{}", std::process::id()));
-    {
-        use std::io::Write;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.create(true).write(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-        }
-        let mut file = opts.open(&tmp).map_err(|e| Error::io(&tmp, e))?;
-        file.write_all(text.as_bytes())
-            .map_err(|e| Error::io(&tmp, e))?;
-        file.sync_all().ok();
-    }
-    std::fs::rename(&tmp, path).map_err(|e| Error::io(path, e))
 }
 
 enum Change {

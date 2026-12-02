@@ -8,6 +8,16 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Fixed
 
+- **A settings file is no longer truncated on the way to being replaced** (`#408`). Every writer
+  opened the target with `truncate(true)`, which is two operations on disk: the size goes to zero,
+  then the bytes arrive. Everything in between is a file a reader can open, so a crash, a full disk
+  or a `kill -9` in the gap left a zero-length `config.toml` — and an empty config *loads as
+  defaults*, so every `provider.*` value silently vanished with no message. The same shape sat in
+  the three `jobs.toml` writers, `state.json` and `config migrate`. One helper now writes a sibling
+  and renames over the target, with `0600` set on the temporary file (no window where the secrets
+  are readable) and a `sync_all` before the rename (so the promise survives a power cut, not just
+  a killed process). The scratch name carries the pid **and** an in-process counter — a fixed
+  `<path>.tmp` gives two writers one scratch file to interleave inside.
 - **One bad block in `jobs.toml` no longer stops every job** (`#405`). The file is meant to be
   edited by hand, and a single unparseable schedule, empty prompt or duplicate name was an `Err`
   for the whole file — so a typo in a job nobody was looking at silently stopped all the others,
