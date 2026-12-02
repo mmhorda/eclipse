@@ -171,6 +171,7 @@ pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
     check_sessions(cfg, env, &mut found);
     check_plugins(cfg, env, &mut found);
     check_skills(cfg, env, &mut found);
+    check_tool_schemas(cfg, env, &mut found);
     check_vision(cfg, env, &mut found);
     check_shell(cfg, env, &mut found);
     check_tasks(cfg, env, &mut found);
@@ -626,6 +627,93 @@ fn check_skills(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
     if report.problems.is_empty() && report.broken().next().is_none() {
         found.push(Finding::ok("skills", format!("{active} load(s)")));
     }
+}
+
+/// `[tools]`: what the tool schemas cost, and where they come from (`#351`).
+///
+/// Every tool described in a request is paid for on every turn, whether or not the model calls it.
+/// Fourteen built-ins are a fair price; forty from an MCP server are not, and nothing used to say
+/// so — the deferral existed, defaulted to nothing, and was invisible. This is the number, split by
+/// the loader that contributed it, plus the knob that moves a source behind `tool_search`.
+fn check_tool_schemas(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
+    let loaded = crate::plugins::load(&cfg.plugins_dirs(env), &cfg.plugins.enabled)
+        .with_mcp(crate::plugins::McpSettings::from_config(cfg));
+    let workspace = cfg.workspace_root(env);
+    let mut problems = Vec::new();
+    let registry = crate::runtime::registry_for(cfg, &loaded, &workspace, &env, &mut problems);
+    let described = registry.descriptors();
+    let offered: Vec<&crate::tools::ToolDescriptor> =
+        described.iter().filter(|d| d.advertised).collect();
+    if offered.is_empty() {
+        found.push(Finding::ok("tools", "no tool is offered"));
+        return;
+    }
+    // What one schema costs: the name, the description and the arguments document, which is what
+    // goes into the `tools` array. Close enough to the token cost to compare one source to another.
+    let cost = |d: &crate::tools::ToolDescriptor| {
+        d.name.chars().count()
+            + d.description.chars().count()
+            + d.parameters.to_string().chars().count()
+    };
+    let total: usize = offered.iter().map(|d| cost(d)).sum();
+    // Split by loader, biggest first: the reader wants to know which one to defer, not a table.
+    let mut by_source: std::collections::BTreeMap<String, (usize, usize)> =
+        std::collections::BTreeMap::new();
+    for d in &offered {
+        let entry = by_source.entry(d.source.label()).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 += cost(d);
+    }
+    let mut rows: Vec<(String, usize, usize)> = by_source
+        .into_iter()
+        .map(|(label, (count, chars))| (label, count, chars))
+        .collect();
+    rows.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+    let split = rows
+        .iter()
+        .map(|(label, count, chars)| format!("{label} {count} tool(s) {chars} chars"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let deferred = described.iter().filter(|d| d.deferred).count();
+    let line = format!(
+        "{total} chars of schema in every request from {} tool(s) ({split}){}",
+        offered.len(),
+        if deferred == 0 {
+            String::new()
+        } else {
+            format!("; {deferred} more deferred behind `tool_search`")
+        }
+    );
+    // The built-ins are the baseline this build was designed around, so what is measured is what
+    // everything *else* adds: past twenty tools, or past four thousand characters contributed by a
+    // plugin or an MCP server, the cost is somebody's choice and worth a warning. A stock install
+    // is fourteen built-ins and no warning — that is the price of the tools Eclipse is.
+    let builtin_chars = rows
+        .iter()
+        .find(|(label, _, _)| label == "builtin")
+        .map(|(_, _, chars)| *chars)
+        .unwrap_or(0);
+    let heavy = offered.len() > 20 || total.saturating_sub(builtin_chars) > 4_000;
+    // Name the source that costs the most, so the example is about *this* box rather than about
+    // MCP in general — the reader came here because something specific got expensive.
+    let heaviest = rows
+        .iter()
+        .find(|(label, _, _)| label != "builtin")
+        .map(|(label, _, _)| label.clone())
+        .unwrap_or_else(|| "plugin:mcp:*".to_string());
+    let fix = format!(
+        "defer it with `[tools] deferred = [\"{heaviest}\"]` (now: {:?}); a deferred tool stays \
+         callable through `tool_search` then `tool_call`",
+        cfg.tools.deferred
+    );
+    // Under the ceilings the number is still worth printing — it is the answer to "what do my
+    // tools cost?" — but it is a confirmation, not a finding to fix. A `Note` counts as a problem
+    // in the tally, and a healthy install has none.
+    found.push(if heavy {
+        Finding::new(Level::Warn, "tools", line).fix(fix)
+    } else {
+        Finding::ok("tools", line)
+    });
 }
 
 /// `[vision]`: whether the configured mode and routes can handle a picture (`#346`, `#491`).

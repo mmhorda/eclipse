@@ -519,17 +519,31 @@ impl ToolRegistry {
     /// Called once, after everything is registered, for the same reason as [`Self::disable`]:
     /// a plugin's name is only known once plugins have loaded. Returns the patterns that matched
     /// nothing, so a typo is reported rather than silently doing nothing.
+    ///
+    /// Defer by name or by **source** (`#351`).
+    ///
+    /// A pattern is matched against a tool's name and against its source label — `builtin`,
+    /// `plugin:<name>`, `plugin:mcp:<server>` — because that is the only way to say "every MCP
+    /// tool" without renaming them. MCP tools keep the name the server published (the `#373`
+    /// rule), so `mcp_*` would match nothing; `plugin:mcp:*` is the spelling that says what it
+    /// means, and it is the shipped default.
+    ///
+    /// A wildcard that matches nothing is not a typo: `plugin:mcp:*` on a box with no MCP server
+    /// is a filter with an empty set, not a mistake, so only a literal name is reported.
     pub fn defer(&mut self, patterns: &[String]) -> Vec<String> {
         let mut unknown = Vec::new();
         let mut deferred = Vec::new();
         for pattern in patterns {
             let matched: Vec<String> = self
                 .tools
-                .keys()
-                .filter(|name| matches_pattern(pattern, name))
-                .cloned()
+                .iter()
+                .filter(|(name, entry)| {
+                    matches_pattern(pattern, name)
+                        || matches_pattern(pattern, &entry.source.label())
+                })
+                .map(|(name, _)| name.clone())
                 .collect();
-            if matched.is_empty() {
+            if matched.is_empty() && !pattern.ends_with('*') {
                 unknown.push(pattern.clone());
             }
             deferred.extend(matched);
@@ -2003,6 +2017,42 @@ mod tests {
         async fn call(&self, args: Value) -> Result<String, ToolError> {
             Ok(str_arg(&args, "text")?.to_string())
         }
+    }
+
+    /// `#351`: a pattern is matched against a tool's name *and* its source, because an MCP tool
+    /// keeps the name its server published and so cannot be deferred by name.
+    #[test]
+    fn a_pattern_matches_a_source_as_well_as_a_name() {
+        let mut registry = ToolRegistry::new(4096);
+        registry.register(Arc::new(Echo), Policy::Allow);
+        registry.register_with_source(
+            Arc::new(Other),
+            Policy::Allow,
+            ToolSource::Plugin("mcp:homeassistant".into()),
+        );
+        let unknown = registry.defer(&["plugin:mcp:*".to_string()]);
+        assert!(unknown.is_empty(), "a wildcard that matches is not a typo");
+        let described = registry.descriptors();
+        let deferred: Vec<&str> = described
+            .iter()
+            .filter(|d| d.deferred)
+            .map(|d| d.name.as_str())
+            .collect();
+        assert_eq!(deferred, ["other"], "the MCP tool, not the built-in");
+        // Deferring registers the three that reach it, and only then.
+        let names: Vec<String> = registry.names();
+        assert!(names.iter().any(|n| n == "tool_search"), "{names:?}");
+
+        // A wildcard over a source that has no tools is a filter with an empty set, not a typo.
+        let mut bare = ToolRegistry::new(4096);
+        bare.register(Arc::new(Echo), Policy::Allow);
+        assert!(bare.defer(&["plugin:mcp:*".to_string()]).is_empty());
+        assert!(
+            !bare.names().iter().any(|n| n == "tool_search"),
+            "nothing deferred, nothing registered to reach it"
+        );
+        // A literal name that matches nothing still is a typo, and says so.
+        assert_eq!(bare.defer(&["nosuchtool".to_string()]), ["nosuchtool"]);
     }
 
     struct Other;

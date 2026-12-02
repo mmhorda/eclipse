@@ -2495,6 +2495,18 @@ plugin tool has no name until plugins have loaded — and registers the three to
 deferred ones, **only if something was actually deferred**. A config that defers nothing pays no
 tokens for three tools with nothing to reach.
 
+**A pattern matches a name or a source** (`#351`). MCP tools keep the name the server published
+(the `#373` rule), so they cannot be deferred by name; the only way to say "every MCP tool" is to
+match the source label — `builtin`, `plugin:<name>`, `plugin:mcp:<server>` — which is what
+`plugin:mcp:*` does, and that is the shipped default in `config::default_deferred`. A wildcard that
+matches nothing is a filter with an empty set, not a typo, so `defer` reports only a *literal* name
+that matched nothing; `plugin:mcp:*` on a box with no MCP server must not warn. The cost is visible
+on the other side: `doctor`'s `tools` check builds the same registry through
+`runtime::registry_for`, sums `name + description + parameters` per source, and warns once a source
+other than the built-ins adds more than 4000 chars or the total passes twenty tools — the built-ins
+are the baseline this build is designed around, so a stock install prints the number as an `ok` and
+nothing else.
+
 `tool_call` dispatches through `ToolRegistry::dispatch_scoped`, the same funnel the loop uses:
 `disabled`, `deny`, `before_tool` hooks, the approval prompt on the *inner* tool's
 `describe_call`, `call_scoped`, the output cap, `after_tool`. It gets the registry from
