@@ -6,6 +6,8 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.12.1] — 2026-12-02
+
 ### Fixed
 
 - **Sight: the first turn keeps its description, and a refusal keeps nothing** (`#359`, `#360`,
