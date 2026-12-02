@@ -1489,6 +1489,11 @@ eclipse run --max-iterations 3 "what changed today?"  # this run gets 3 turns, n
   does not match the recording, naming the turn — a changed preamble, a different tool
   surface or a different history is a loud error, not a quiet difference. Cassettes cover
   provider traffic only: the transcript and hooks own tool side effects.
+  **A cassette is the run verbatim — every prompt message it sent, the tool surface, and the
+  replies — so treat the file as a secret.** It is created `0600` for that reason, and it is not
+  redacted: the replay compares each live request with the recorded one, so a redacted cassette
+  would diverge from the run it is meant to reproduce at the first turn that carried a key. Do not
+  commit one, and do not paste one into an issue.
 - Output routing: the assistant's text goes to **stdout**. Everything else (tool calls
   as `→ name({...})`, indented tool results, context-trim notices, approval prompts,
   warnings) goes to **stderr**, so `eclipse run ... > answer.md` captures only the
