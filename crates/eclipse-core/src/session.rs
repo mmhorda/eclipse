@@ -1761,10 +1761,9 @@ fn like_literal(q: &str) -> String {
 /// The text a message contributes to search: its content plus any tool call arguments,
 /// so `git_status`-style calls are findable by what they did.
 fn searchable(message: &Message) -> String {
-    let mut out = String::new();
-    if let Some(c) = &message.content {
-        out.push_str(c);
-    }
+    // The picture's label and any description of it are part of what the session says, so a search
+    // can find the turn by what was in the screenshot (`#362`).
+    let mut out = message.text_with_pictures();
     for call in &message.tool_calls {
         if !out.is_empty() {
             out.push('\n');
@@ -2240,15 +2239,15 @@ fn export_markdown(id: &str, title: Option<&str>, records: &[Record]) -> String 
             }
         };
         let _ = writeln!(out, "\n## {}. {who} ({} UTC)\n", i + 1, format_utc(r.ts));
-        match (m.role, m.content.as_deref()) {
-            (Role::Tool, content) => {
-                out.push_str(&fenced("", content.unwrap_or("")));
+        match m.role {
+            Role::Tool => out.push_str(&fenced("", &m.text_with_pictures())),
+            _ => {
+                let text = m.text_with_pictures();
+                if !text.is_empty() {
+                    out.push_str(&text);
+                    out.push('\n');
+                }
             }
-            (_, Some(text)) if !text.is_empty() => {
-                out.push_str(text);
-                out.push('\n');
-            }
-            _ => {}
         }
         for c in &m.tool_calls {
             let args = &c.function.arguments;

@@ -336,6 +336,22 @@ impl ChatProvider for Router {
     fn take_usage(&self) -> Option<TurnUsage> {
         self.state().usage.take()
     }
+
+    /// What the route the next turn starts on declares (`#361`).
+    ///
+    /// The default says `false`, which would refuse a picture on every chain — the router is the
+    /// provider a chained run holds, so this is the only place the answer can come from. The state
+    /// lock is taken and released before asking, because a provider's `can_see` is its own.
+    fn can_see(&self) -> bool {
+        let next = {
+            let state = self.state();
+            state.next
+        };
+        self.entries
+            .get(next)
+            .map(|entry| entry.provider.can_see())
+            .unwrap_or(false)
+    }
 }
 
 #[cfg(test)]

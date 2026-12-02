@@ -116,6 +116,12 @@ fn temp_home() -> tempfile::TempDir {
     dir
 }
 
+/// The picture the runtime tests attach: one tiny PNG, named so a refusal or a description can be
+/// read back.
+fn picture() -> ImagePart {
+    ImagePart::new("shot.png", "image/png", PNG)
+}
+
 fn env_of(dir: &std::path::Path) -> impl Fn(&str) -> Option<String> {
     let home = dir.display().to_string();
     move |k: &str| (k == "HOME").then(|| home.clone())
@@ -397,6 +403,293 @@ route = "sight"
         sight_bodies.lock().unwrap().len(),
         1,
         "and the picture was described once"
+    );
+}
+
+/// One run over a **fresh** turn: the picture arrives with this turn's prompt, which is the path
+/// every ordinary attach takes. `#359` lived exactly here — `resume: true` (appending the message
+/// first, as the 0.12.0 tests did) is the one shape where the seq is already known.
+async fn fresh_turn(agent: &Agent, id: &str, question: &str, image: Option<ImagePart>) -> String {
+    let images: Vec<ImagePart> = image.into_iter().collect();
+    let result = agent
+        .run_with(
+            Some(id),
+            question,
+            &AllowAll,
+            &|_| {},
+            &eclipse_core::runtime::RunOptions {
+                resume: false,
+                images,
+                ..Default::default()
+            },
+        )
+        .await;
+    match result {
+        Ok(run) => run.reply,
+        Err(e) => format!("error: {e}"),
+    }
+}
+
+/// `#359`: the description is written beside the picture on the turn that carried it. `append`
+/// threw the seq away, so the in-memory message had none and `sight` could not persist what it
+/// learned — every fresh attach paid for two describe calls, and could read two wordings.
+#[tokio::test]
+async fn a_fresh_attach_stores_its_description_and_pays_for_it_once() {
+    let (sight_base, sight_bodies) = spawn(|_, _| {
+        Some((
+            200,
+            r#"{"choices":[{"message":{"role":"assistant","content":"a red square"}}]}"#
+                .to_string(),
+        ))
+    })
+    .await;
+    let (turn_base, _turn_bodies) = spawn(|_, _| None).await;
+    let home = temp_home();
+    seeing_plugin(home.path());
+    let cfg = config(
+        &turn_base,
+        &format!(
+            "{}\n[plugins]\nenabled = [\"seeing\"]\n[vision]\nmode = \"text\"\nroute = \"sight\"\n",
+            sight_route(&sight_base)
+        ),
+    );
+    let agent = Agent::from_config_with_env(&cfg, &env_of(home.path())).unwrap();
+    let id = agent.store().new_id();
+
+    let text = fresh_turn(&agent, &id, "what is this?", Some(picture())).await;
+    assert!(!text.contains("error:"), "{text}");
+    let stored = agent.store().load(&id).unwrap();
+    let seen = stored
+        .iter()
+        .flat_map(|m| m.images.iter())
+        .next()
+        .expect("the picture is stored")
+        .seen
+        .clone();
+    assert_eq!(seen.as_deref(), Some("a red square"), "beside the picture");
+
+    let _ = fresh_turn(&agent, &id, "and now?", None).await;
+    assert_eq!(
+        sight_bodies.lock().unwrap().len(),
+        1,
+        "one describe call across two turns"
+    );
+}
+
+/// `#360`: a refusal leaves no half-session. The picture used to be appended before the plan was
+/// consulted, so every later turn on that session found it and refused again — for a question that
+/// had nothing to do with it.
+#[tokio::test]
+async fn a_refused_attach_is_not_stored_and_the_session_still_works() {
+    let (turn_base, turn_bodies) = spawn(|_, _| None).await;
+    let cfg = config(&turn_base, "[vision]\nmode = \"native\"\n");
+    let home = temp_home();
+    let agent = Agent::from_config_with_env(&cfg, &env_of(home.path())).unwrap();
+    let id = agent.store().new_id();
+
+    let text = fresh_turn(&agent, &id, "what is this?", Some(picture())).await;
+    assert!(text.contains("cannot see images"), "{text}");
+    assert!(!agent.store().exists(&id), "nothing was written");
+    assert!(
+        turn_bodies.lock().unwrap().is_empty(),
+        "and nothing was sent"
+    );
+
+    // The id is still usable for the follow-up the attach was meant to open.
+    let text = fresh_turn(&agent, &id, "never mind — what is in this directory?", None).await;
+    assert!(!text.contains("error:"), "{text}");
+}
+
+/// `#361`: the capability belongs to the provider that answers, not to the agent's default route.
+/// The default declares vision, the run is pinned to a route that does not, and the picture must not
+/// be sent there — and the refusal must name the model actually in use.
+#[tokio::test]
+async fn the_route_in_use_decides_whether_the_picture_is_sent() {
+    let (default_base, default_bodies) = spawn(|_, _| None).await;
+    let (blind_base, blind_bodies) = spawn(|_, _| None).await;
+    let home = temp_home();
+    seeing_plugin(home.path());
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[provider]
+base_url = "{default_base}"
+model = "stub-stream"
+api_key = "none"
+profile = "seeing"
+fallback = ["default", "sighted", "blind"]
+[sessions]
+autotitle = false
+[context]
+judge = false
+[plugins]
+enabled = ["seeing"]
+[[provider.route]]
+name = "sighted"
+base_url = "{default_base}"
+model = "sighted-model"
+api_key = "none"
+profile = "seeing"
+[[provider.route]]
+name = "blind"
+base_url = "{blind_base}"
+model = "blind-model"
+api_key = "none"
+[vision]
+mode = "native"
+"#
+    ))
+    .unwrap();
+    let agent = Agent::from_config_with_env(&cfg, &env_of(home.path())).unwrap();
+    // The chain starts on a route that declares vision; the run is pinned to one that does not.
+    agent.set_route(Some("blind")).unwrap();
+    let id = agent.store().new_id();
+
+    let text = fresh_turn(&agent, &id, "what is this?", Some(picture())).await;
+    assert!(
+        text.contains("blind-model cannot see images"),
+        "the refusal names the model in use: {text}"
+    );
+    assert!(
+        default_bodies.lock().unwrap().is_empty(),
+        "the default route was not the one running"
+    );
+    assert!(
+        blind_bodies.lock().unwrap().is_empty(),
+        "and the blind one was never sent the bytes"
+    );
+}
+
+/// `#363` (first half): a text-only turn is not retried. The matcher reads the error body, and a
+/// provider echoing the user's own words back answers a 400 naming `image` — the fallback then
+/// re-sent the identical request, because there was no picture to describe.
+#[tokio::test]
+async fn a_text_only_turn_is_not_retried_because_its_error_mentions_images() {
+    let (sight_base, sight_bodies) = spawn(|_, _| {
+        Some((
+            200,
+            r#"{"choices":[{"message":{"role":"assistant","content":"unused"}}]}"#.to_string(),
+        ))
+    })
+    .await;
+    let (turn_base, turn_bodies) = spawn(|_, _| {
+        Some((
+            400,
+            r#"{"error":{"message":"unknown field `image_uploads`: does this tool support image uploads?"}}"#
+                .to_string(),
+        ))
+    })
+    .await;
+    let home = temp_home();
+    seeing_plugin(home.path());
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[provider]
+base_url = "{turn_base}"
+model = "stub-stream"
+api_key = "none"
+profile = "seeing"
+max_retries = 0
+[sessions]
+autotitle = false
+[context]
+judge = false
+[plugins]
+enabled = ["seeing"]
+{}
+[vision]
+mode = "auto"
+route = "sight"
+"#,
+        sight_route(&sight_base)
+    ))
+    .unwrap();
+    let agent = Agent::from_config_with_env(&cfg, &env_of(home.path())).unwrap();
+    let id = agent.store().new_id();
+
+    let text = fresh_turn(&agent, &id, "does this tool support image uploads?", None).await;
+    assert!(
+        text.contains("error:"),
+        "the real error reaches the caller: {text}"
+    );
+    assert_eq!(
+        turn_bodies.lock().unwrap().len(),
+        1,
+        "one request, and no retry of the same one"
+    );
+    assert!(
+        sight_bodies.lock().unwrap().is_empty(),
+        "and the describe route was not asked about a picture that is not there"
+    );
+}
+
+/// `#363` (second half): once a backend has refused an image part, the refusal is remembered. The
+/// next picture goes to the describe route directly instead of paying for the same 400 again — this
+/// is the difference between one bad turn and a permanent 2× request tax.
+#[tokio::test]
+async fn a_remembered_refusal_skips_the_native_attempt_next_turn() {
+    let (sight_base, _sight_bodies) = spawn(|_, _| {
+        Some((
+            200,
+            r#"{"choices":[{"message":{"role":"assistant","content":"a red square"}}]}"#
+                .to_string(),
+        ))
+    })
+    .await;
+    let (turn_base, turn_bodies) = spawn(|_, body| {
+        if body.contains("image_url") {
+            Some((
+                400,
+                r#"{"error":{"message":"this model does not support image_url content"}}"#
+                    .to_string(),
+            ))
+        } else {
+            None
+        }
+    })
+    .await;
+    let home = temp_home();
+    seeing_plugin(home.path());
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[provider]
+base_url = "{turn_base}"
+model = "stub-stream"
+api_key = "none"
+profile = "seeing"
+max_retries = 0
+[sessions]
+autotitle = false
+[context]
+judge = false
+[plugins]
+enabled = ["seeing"]
+{}
+[vision]
+mode = "auto"
+route = "sight"
+"#,
+        sight_route(&sight_base)
+    ))
+    .unwrap();
+    let agent = Agent::from_config_with_env(&cfg, &env_of(home.path())).unwrap();
+    let id = agent.store().new_id();
+
+    let first = fresh_turn(&agent, &id, "what is this?", Some(picture())).await;
+    assert!(!first.contains("error:"), "{first}");
+    let second = fresh_turn(&agent, &id, "and this one?", Some(picture())).await;
+    assert!(!second.contains("error:"), "{second}");
+
+    let native = turn_bodies
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|body| body.contains("image_url"))
+        .count();
+    assert_eq!(
+        native,
+        1,
+        "only the first turn tried the native path: {:?}",
+        turn_bodies.lock().unwrap().len()
     );
 }
 

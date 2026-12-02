@@ -65,14 +65,75 @@ fn text_of(content: Option<Value>) -> String {
     }
 }
 
+/// The `image_url` parts of a content, as parts the message can carry (`#364`).
+///
+/// A client sending a picture to an OpenAI-shaped endpoint sends it here, and this endpoint used to
+/// throw the part away — the request succeeded and the model answered about a picture it never saw,
+/// which is the worst shape a bug can take. The rule is the core's, the same one the dashboard's
+/// composer applies, so both surfaces refuse the same thing in the same words.
+fn images_of(content: Option<&Value>) -> Result<Vec<eclipse_core::message::ImagePart>, String> {
+    let Some(Value::Array(parts)) = content else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    for part in parts {
+        if part.get("type").and_then(|ty| ty.as_str()) != Some("image_url") {
+            continue;
+        }
+        let url = part
+            .get("image_url")
+            .and_then(|value| value.get("url"))
+            .and_then(|value| value.as_str())
+            .ok_or_else(|| {
+                "an `image_url` part has no `url`; send {\"type\": \"image_url\", \"image_url\":                  {\"url\": \"data:image/png;base64,...\"}}"
+                    .to_string()
+            })?;
+        out.push(eclipse_core::message::ImagePart::from_data_url("", url)?);
+    }
+    Ok(out)
+}
+
+/// How many `image_url` parts a content declares, without reading them. Used only to say what did
+/// not travel, so a malformed part is reported by `images_of` rather than counted twice.
+fn picture_count(content: Option<&Value>) -> usize {
+    match content {
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter(|part| part.get("type").and_then(|ty| ty.as_str()) == Some("image_url"))
+            .count(),
+        _ => 0,
+    }
+}
+
 /// Flatten an OpenAI conversation into one prompt. System content is kept as its prefix so a
 /// caller's system instruction is not silently dropped; everything else keeps its role label.
 /// This is not a message list — the model sees one instruction, and the roles are told rather
 /// than trusted.
-pub fn flatten(messages: &[ApiMessage]) -> String {
+///
+/// `carried` is the message whose pictures ride this call (`#364`). One flattened prompt cannot
+/// tell a picture attached now from one attached ten minutes ago, so only that message's pictures
+/// travel as pictures; a picture on any other message is named in the text where it stood. Either
+/// way it is not dropped without a word.
+pub fn flatten_carrying(messages: &[ApiMessage], carried: Option<usize>) -> String {
     let mut out = String::new();
-    for m in messages {
-        let text = text_of(m.content.clone());
+    for (index, m) in messages.iter().enumerate() {
+        let mut text = text_of(m.content.clone());
+        let pictures = picture_count(m.content.as_ref());
+        if pictures > 0 {
+            if Some(index) == carried {
+                if text.trim().is_empty() {
+                    text = "(the attached picture)".to_string();
+                }
+            } else {
+                if !text.trim().is_empty() {
+                    text.push('\n');
+                }
+                text.push_str(&format!(
+                    "[{pictures} picture(s) attached to this message did not travel: one flattened \
+                     prompt can only carry the last message's pictures]"
+                ));
+            }
+        }
         if text.trim().is_empty() {
             continue;
         }
@@ -160,12 +221,12 @@ pub async fn chat_completions(
     // A `/bg` line is a composer's verb: it returns to a prompt, and a headless caller has none.
     // Checked against the caller's own question rather than the flattened prompt, which carries
     // a `[user]` label in front of every message.
-    let asked = body
+    let carried = body
         .messages
         .iter()
-        .rev()
-        .find(|m| m.role != "assistant" && m.role != "system")
-        .map(|m| text_of(m.content.clone()))
+        .rposition(|m| m.role != "assistant" && m.role != "system");
+    let asked = carried
+        .map(|index| text_of(body.messages[index].content.clone()))
         .unwrap_or_default();
     if eclipse_core::tasks::bg_prompt(&asked).is_some() {
         return (
@@ -174,7 +235,21 @@ pub async fn chat_completions(
         )
             .into_response();
     }
-    let prompt = flatten(&body.messages);
+    // `#364`: a caller's `image_url` part rides the turn instead of being dropped. Refused with a
+    // sentence naming the part when it is not a picture this build can carry, because a client that
+    // sent a bad attachment and got a confident answer about it has no way to find out.
+    let images = match carried.map(|index| images_of(body.messages[index].content.as_ref())) {
+        Some(Ok(images)) => images,
+        Some(Err(sentence)) => {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(json!({"error": {"message": sentence, "type": "invalid_request_error"}})),
+            )
+                .into_response();
+        }
+        None => Vec::new(),
+    };
+    let prompt = flatten_carrying(&body.messages, carried);
     if prompt.trim().is_empty() {
         return (
             axum::http::StatusCode::BAD_REQUEST,
@@ -210,12 +285,10 @@ pub async fn chat_completions(
         // A headless call: the session is tagged `api` and named from its opening message, and no
         // naming call is spent on a turn nobody is going to read in a list.
         title: false,
-        // `#346` ships sight for the agent's own turns. This endpoint takes OpenAI-shaped
-        // `messages` and flattens them to text, so a client's `image_url` part is not read here
-        // yet — it never was, and the flattening is what would have to change. Nothing is dropped
-        // silently: a body whose `content` is a parts array does not deserialize into a string and
-        // is refused.
-        images: Vec::new(),
+        // `#364`: the last message's `image_url` parts, already checked by the core's rule. From
+        // here on the turn is an ordinary one — the same sight plan, the same describe route, the
+        // same refusal when the answering model cannot see.
+        images,
     };
     let result = agent
         .run_with(Some(&session_id), &prompt, &DenyAll, &|_event| {}, &opts)
@@ -274,7 +347,7 @@ mod tests {
                 content: Some(json!("again")),
             },
         ];
-        let out = flatten(&messages);
+        let out = flatten_carrying(&messages, None);
         assert!(out.starts_with("[system instruction]\nbe brief"));
         assert!(out.contains("[user]\nhi"));
         assert!(out.contains("[assistant]\nhello"));
@@ -293,7 +366,7 @@ mod tests {
                 content: Some(json!("real")),
             },
         ];
-        assert_eq!(flatten(&messages), "[user]\nreal");
+        assert_eq!(flatten_carrying(&messages, None), "[user]\nreal");
     }
 
     #[test]
@@ -306,7 +379,18 @@ mod tests {
                 {"type": "text", "text": "two"},
             ])),
         }];
-        assert_eq!(flatten(&messages), "[user]\none\ntwo");
+        // The text parts are joined in order and the picture part never leaks in as text. Since no
+        // message here is the one carrying pictures (`#364`), the part is named as left behind —
+        // it is not text, and it is not silently nothing either.
+        let out = flatten_carrying(&messages, None);
+        assert!(out.starts_with("[user]\none\ntwo\n"), "{out}");
+        assert!(
+            out.contains("1 picture(s) attached to this message did not travel"),
+            "{out}"
+        );
+        assert!(!out.contains("\"x\""), "the part's url is not text: {out}");
+        // And when this message is the one carrying them, the note is gone.
+        assert_eq!(flatten_carrying(&messages, Some(0)), "[user]\none\ntwo");
     }
 
     #[test]
@@ -340,5 +424,84 @@ mod tests {
         assert!(!bearer_ok(&h, "tok"));
         h.insert("authorization", "Bearer tok".parse().unwrap());
         assert!(bearer_ok(&h, "tok"));
+    }
+
+    /// `#364`: a caller's picture is not text and must not go through the text path. This is the
+    /// shape an OpenAI client sends, and the endpoint used to answer about a picture it never saw.
+    #[test]
+    fn an_image_part_becomes_a_picture_the_turn_carries() {
+        let content = json!([
+            {"type": "text", "text": "what does the sign say?"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+        ]);
+        let images = images_of(Some(&content)).expect("a data URL is a picture");
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].mime, "image/png");
+        assert_eq!(images[0].url, "data:image/png;base64,AAAA");
+        // Named, not invented: the part carries no filename, and the description block needs one.
+        assert_eq!(images[0].name, "picture");
+
+        let messages: Vec<ApiMessage> = vec![ApiMessage {
+            role: "user".to_string(),
+            content: Some(content),
+        }];
+        let prompt = flatten_carrying(&messages, Some(0));
+        assert!(prompt.contains("what does the sign say?"), "{prompt}");
+        assert!(
+            !prompt.contains("data:image/png"),
+            "the bytes are the part's, not the prompt's: {prompt}"
+        );
+    }
+
+    /// A picture the endpoint will not carry is refused in the same words the dashboard uses,
+    /// rather than being answered about as if it had been seen.
+    #[test]
+    fn a_picture_that_is_not_a_data_url_is_refused_not_dropped() {
+        let content =
+            json!([{"type": "image_url", "image_url": {"url": "https://example.com/a.png"}}]);
+        let sentence = images_of(Some(&content)).expect_err("a link is not a picture");
+        assert!(sentence.contains("base64 data: URL"), "{sentence}");
+
+        let content = json!([{"type": "image_url", "image_url": {"url": "data:application/pdf;base64,AAAA"}}]);
+        let sentence = images_of(Some(&content)).expect_err("a PDF is not a picture");
+        assert!(
+            sentence.contains("not a picture this build can carry"),
+            "{sentence}"
+        );
+
+        let content = json!([{"type": "image_url"}]);
+        let sentence = images_of(Some(&content)).expect_err("no url at all");
+        assert!(sentence.contains("has no `url`"), "{sentence}");
+    }
+
+    /// One flattened prompt cannot carry two pictures from two messages without lying about when
+    /// they arrived: the last message's travel, and an earlier one is named where it stood.
+    #[test]
+    fn only_the_last_messages_pictures_travel_and_the_rest_are_named() {
+        let with = |text: &str| ApiMessage {
+            role: "user".to_string(),
+            content: Some(json!([
+                {"type": "text", "text": text},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            ])),
+        };
+        let messages = vec![with("earlier"), with("now")];
+        let prompt = flatten_carrying(&messages, Some(1));
+        assert!(prompt.contains("earlier"), "{prompt}");
+        assert!(prompt.contains("did not travel"), "{prompt}");
+        assert!(
+            prompt.matches("did not travel").count() == 1,
+            "the carried message is not named as left behind: {prompt}"
+        );
+
+        // A picture-only message is not skipped: the prompt says the turn had one.
+        let bare = vec![ApiMessage {
+            role: "user".to_string(),
+            content: Some(json!([
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            ])),
+        }];
+        let prompt = flatten_carrying(&bare, Some(0));
+        assert!(prompt.contains("(the attached picture)"), "{prompt}");
     }
 }

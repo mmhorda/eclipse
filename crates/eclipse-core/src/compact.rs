@@ -1331,7 +1331,8 @@ impl<'a> Walker<'a> {
     }
 
     fn user(&mut self, message: &Message, reference: &str) {
-        let raw = message.content.as_deref().unwrap_or_default();
+        let composed = message.text_with_pictures();
+        let raw = composed.as_str();
         if is_scaffolding(raw) {
             return;
         }
@@ -2375,7 +2376,8 @@ pub fn verbatim_users(messages: &[Message], max_chars: usize) -> String {
         if message.role != Role::User {
             continue;
         }
-        let text = message.content.as_deref().unwrap_or_default().trim();
+        let composed = message.text_with_pictures();
+        let text = composed.trim();
         if text.is_empty() || is_scaffolding(text) {
             continue;
         }
@@ -2450,13 +2452,9 @@ pub fn compile_digest(messages: &[Message], limits: &Limits, max_chars: usize) -
     for message in messages {
         match message.role {
             Role::User => {
-                let text = clean(
-                    message.content.as_deref().unwrap_or_default(),
-                    limits.user_chars,
-                );
-                if !text.is_empty()
-                    && !is_scaffolding(message.content.as_deref().unwrap_or_default())
-                {
+                let composed = message.text_with_pictures();
+                let text = clean(&composed, limits.user_chars);
+                if !text.is_empty() && !is_scaffolding(&composed) {
                     users.push(format!("USER: {text}"));
                 }
             }
