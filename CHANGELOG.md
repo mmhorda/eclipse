@@ -8,6 +8,13 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Fixed
 
+- **A patch keeps the file's mode, and edits through a symlink instead of replacing it** (`#374`).
+  `patch` and `skill_manage` write beside the target and rename over it, and the rename brought the
+  temp file's default mode with it: an executable script came back `0644`, so `./run.sh` — and
+  anything on the scripts `PATH` — stopped working while the edit reported success. A symlinked path
+  was replaced by a regular file, leaving the real file untouched, which is the opposite of what
+  "edit this path" means. Both keep the mode and resolve the link first, so the link stays a link
+  and the file it points at is what changes.
 - **A shell keyword, a quote or a backslash no longer hides the program** (`#372`). The classifier
   takes the first word of each segment, and a loop starts its segment with `do`: `for f in *.o; do
   rm "$f"; done` was read as `for`, `do`, `done`, so nothing was asked — and a loop over `rm` is
