@@ -16,6 +16,17 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   handler before it returns, so the install is synchronous now and only the wait is spawned.
   Measured with a harness that starts a background run and signals the instant its entry appears,
   under CPU saturation: **2 of 30 lost the stop before, 0 of 30 after**.
+- **A cassette is written for its owner only, and says what it is** (`#456`). `Cassette::save`
+  used `fs::write`, so a recording landed at the umask's 0644 — and a cassette is the run verbatim:
+  every message of every request it recorded, the tool surface, the replies. It is created `0600`
+  now. It is deliberately **not** redacted: replay compares each live request with the recorded one,
+  so a redacted cassette diverges from the run it exists to reproduce at the first turn that carried
+  a key. `docs/USER.md` says plainly that the file is a secret, does not belong in a repository and
+  does not belong in an issue.
+- **A poisoned cassette index no longer fails the run with a mutex story** (`#456`). The record and
+  replay providers both took their locks with `.unwrap()` on a counter; a panic while a guard was
+  held poisoned it, and every later call died on `PoisonError` rather than on anything about the
+  recording. The counter is recovered from the poison instead.
 - **The MCP teardown test waits for the tree instead of one second** (`#432`, tests only). The pid
   check is a proxy for "the grandchild holding the pipe is gone", and a reaped-by-its-own-parent
   pid can take longer than a second to disappear on a loaded runner — which failed the whole-suite
