@@ -5481,6 +5481,69 @@ mod tests {
         );
     }
 
+    /// `#389`, `#390`, `#391`: the composer's failure paths. There is no JavaScript runtime here, so
+    /// these are assertions about the served page, over the region between two markers. Each one
+    /// fails if the guard it names is removed; each guard was removed once to prove that.
+    #[tokio::test]
+    async fn a_turn_that_never_started_gives_the_composer_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let html = text(
+            router(state(dir.path(), true))
+                .oneshot(get_req("/", "localhost:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+
+        // `#389`: the composer is emptied before the POST, so the refusal branch has to give back
+        // the words, the pastes and the attachments — and take away the bubble it drew, which no
+        // store has.
+        let refused = html
+            .split("if (!resp.ok) {")
+            .nth(1)
+            .and_then(|rest| rest.split("let finished = false;").next())
+            .expect("the refusal branch");
+        assert!(
+            refused.contains("restoreComposer();"),
+            "what the press took goes back: {refused}"
+        );
+        assert!(
+            refused.contains("if (echo) echo.remove();"),
+            "and the bubble the press drew goes with it"
+        );
+        assert!(
+            html.contains("const restoreComposer = () => {"),
+            "the snapshot is taken before anything is cleared"
+        );
+
+        // `#390`: a `/command` line belongs to the run that carried it. Every event that could use
+        // it has been handled by the time `finally` runs, so it is cleared there whatever happened.
+        let end = html
+            .split("} finally {")
+            .nth(1)
+            .and_then(|rest| rest.split("busy = false;").next())
+            .expect("the finally block");
+        assert!(
+            end.contains("deferredLine = null;"),
+            "an unlanded command line is not echoed into the next turn: {end}"
+        );
+
+        // `#391`: a malformed event is a row, not the end of the run, and the stream is closed on
+        // every way out so the server's disconnect guard cancels what the page can no longer show.
+        assert!(
+            html.contains("try { handle(event, JSON.parse(data)); }"),
+            "one bad event is contained where it happens"
+        );
+        assert!(
+            html.contains("await reader.cancel()"),
+            "the connection is closed on the way out"
+        );
+        assert!(
+            html.contains("let reader = null;"),
+            "and `finally` can reach the reader to do it"
+        );
+    }
+
     /// `#238`: the model is a control in the stats row, not a footnote under the wordmark.
     #[tokio::test]
     async fn the_model_picker_lives_in_the_stats_row() {
