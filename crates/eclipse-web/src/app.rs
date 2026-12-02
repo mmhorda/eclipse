@@ -2369,7 +2369,19 @@ async fn run_cron_now(State(st): State<Shared>, Path(name): Path<String>) -> Res
         Ok(job) => job,
         Err((status, why)) => return error(status, why).into_response(),
     };
-    let spawned = std::process::Command::new(eclipse_bin())
+    // `#398`: the child resolves its own cron root from `--profile`/`--config`, and a dashboard
+    // started with either as a *flag* has it nowhere in the environment it hands down. Without
+    // them the tick looks in the default profile for a job this handler just found in another
+    // one — 202, a pid, and a run the page polls for that never comes. Both are global args on
+    // `eclipse`, so they go before the subcommand.
+    let mut command = std::process::Command::new(eclipse_bin());
+    if let Some(profile) = st.profile.as_deref() {
+        command.arg("--profile").arg(profile);
+    }
+    if let Some(config) = st.config_path.as_deref() {
+        command.arg("--config").arg(config);
+    }
+    let spawned = command
         .arg("cron")
         .arg("run")
         .arg(&name)
@@ -8988,6 +9000,15 @@ mod tests {
         }
     }
 
+    /// `ECLIPSE_BIN` is process-wide while cargo runs these tests as threads of one process, so the
+    /// tests that point it at a stand-in take this first — the same reason the release tests
+    /// serialise their scratch directories. A `tokio` mutex rather than a `std` one because the
+    /// guard is held across awaits, and clippy is right to refuse that with a std lock.
+    fn cron_env() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        &LOCK
+    }
+
     fn cron_req(
         method: &str,
         path: &str,
@@ -9286,6 +9307,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_now_answers_before_the_tick_finishes() {
+        let _env = cron_env().lock().await;
         // A stand-in for `eclipse`, in the tree rather than /tmp, that records its arguments and
         // takes a second — long enough that a handler waiting for it would time the request out.
         let dir = tempfile::tempdir().unwrap();
@@ -9367,6 +9389,71 @@ mod tests {
         assert!(
             reaped,
             "/proc/{pid} is still there: the spawned tick was never reaped"
+        );
+    }
+
+    /// `#398`: the job was found in *this* dashboard's profile, so the tick has to be started in it.
+    /// A child that resolves the default profile instead answers 202 with a pid and runs a job the
+    /// page is not polling — the run never appears where the operator is looking.
+    #[tokio::test]
+    async fn the_started_tick_is_told_the_profile_and_config_this_dashboard_uses() {
+        let _env = cron_env().lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/fixtures")
+            .join(std::process::id().to_string())
+            .join("cron-profile");
+        std::fs::create_dir_all(&fixture).unwrap();
+        let stub = fixture.join("eclipse");
+        let seen = fixture.join("seen.txt");
+        let _ = std::fs::remove_file(&seen);
+        std::fs::write(
+            &stub,
+            format!("#!/bin/sh\nprintf '%s\\n' \"$*\" >> {}\n", seen.display()),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        seed_job(dir.path(), "brief", "x");
+        let config = dir.path().join("config.toml");
+        let st = Arc::try_unwrap(state(dir.path(), true))
+            .unwrap_or_else(|_| panic!("a state built here is not shared yet"))
+            .with_cron_root(dir.path().to_path_buf())
+            .with_config_path(Some(config.clone()), Some("work".into()));
+        std::env::set_var("ECLIPSE_BIN", &stub);
+        let r = router(Arc::new(st))
+            .oneshot(cron_req(
+                "POST",
+                "/api/cron/brief/run",
+                Some(TEST_CSRF),
+                None,
+            ))
+            .await
+            .unwrap();
+        std::env::remove_var("ECLIPSE_BIN");
+        assert_eq!(r.status(), StatusCode::ACCEPTED);
+
+        let mut said = String::new();
+        for _ in 0..50 {
+            if let Ok(t) = std::fs::read_to_string(&seen) {
+                if t.contains("cron run brief") {
+                    said = t;
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(said.contains("cron run brief"), "the stub saw: {said:?}");
+        assert!(
+            said.contains("--profile work"),
+            "the tick was started without this dashboard's profile: {said:?}"
+        );
+        assert!(
+            said.contains(&format!("--config {}", config.display())),
+            "the tick was started without this dashboard's config: {said:?}"
         );
     }
 }
