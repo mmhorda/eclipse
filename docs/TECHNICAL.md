@@ -1556,6 +1556,18 @@ and with it the child, via `Drop for Conn` — is destroyed: one stuck request w
 an answer nobody reads arriving in the middle of the next one. The next call starts a fresh server,
 which is the whole of "crash restarts on next call"; there is no supervisor thread.
 
+**Reading is capped, and the queue is bounded** (`#418`). `BufReader::lines()` grows a `Vec` to
+whatever the writer sends, so a server that never sends a newline could take the machine's memory
+before any limit was consulted; `read_line_capped` keeps at most `MAX_LINE` (8 MiB) of a line,
+counts the rest, and reports the drop as `eclipse_unparsable` rather than leaving the caller to time
+out. The channel between the reader and the request is a `sync_channel(LINE_QUEUE)`: a chatty server
+blocks on its next write instead of queueing without limit.
+
+**A server dies as a process group, not as a pid** (`#418`). `Cmd::process_group(0)` at spawn,
+`pgroup::kill_now` in `Drop for Conn`: a server started through `npx` or `sh -c` is a *grandchild*,
+it inherits the stdout pipe, and killing only the direct child left it running with the reader
+thread blocked on that pipe for the life of the process.
+
 **Blocking on purpose, called from `spawn_blocking`.** Registry construction is synchronous and
 happens before any turn, so `Server::start` blocks; `Tool::call` is async and does not own an `Arc`
 it can hand to a thread, so `McpTool` holds `Arc<Server>` and moves a clone into

@@ -8,12 +8,19 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Fixed
 
-
 - **A malformed `memory` patch no longer deletes the entry** (`#420`). `patch` takes an optional
   `text`, and omitting it is the documented way to delete — but `args["text"].as_str().unwrap_or("")`
   made a `text` that is *not a string* take the same path, so `{"action": "patch", "old": "x",
   "text": 5}` deleted an entry silently, under an `allow` policy with no prompt and no undo. Absent
   (or null) still deletes; anything else is refused with a message saying so.
+- **An MCP server can no longer exhaust memory one line at a time, and dies as a group** (`#418`).
+  `BufReader::lines()` grew a `Vec` to whatever the server sent, so one that never wrote a newline
+  could take the machine's memory before any cap existed; `read_line_capped` keeps at most 8 MiB of
+  a line and reports the drop. The reader-to-request channel is bounded, so a chatty server blocks
+  on its next write instead of queueing. And `Drop for Conn` killed only the direct child: a server
+  started through `npx` or `sh -c` is a grandchild that inherits the stdout pipe, so it outlived the
+  connection and held a reader thread blocked for the life of the process. Servers now run in their
+  own process group and the drop takes the tree.
 - **A plugin that is not enabled cannot expose its skills** (`#419`). A manifest that declares
   nothing but provider profiles is loaded while *not* enabled — its wire settings are needed before
   anyone opts in — and it was pushed into the same list as enabled plugins, which
