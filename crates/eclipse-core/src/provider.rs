@@ -119,6 +119,8 @@ pub struct OpenAiProvider {
     max_tokens: Option<u32>,
     options: RequestOptions,
     profile: ProviderProfile,
+    /// Resolved vision capability: per-route `vision` takes precedence over the wire profile.
+    can_see: bool,
     /// The effort this backend takes, resolved from the profile and its per-model entries.
     reasoning: Reasoning,
     /// Where the effort is read from on every request: the session's `/reasoning` override, else
@@ -511,6 +513,7 @@ impl OpenAiProvider {
             .map_err(|e| Error::provider(format!("could not build an HTTP client: {e}")))?;
         let profile =
             ProviderProfile::resolve(cfg.profile.as_deref().unwrap_or("openai"), from_plugins)?;
+        let can_see = cfg.vision.unwrap_or(profile.vision == Some(true));
         let options = RequestOptions {
             top_p: cfg.top_p,
             seed: cfg.seed,
@@ -550,6 +553,7 @@ impl OpenAiProvider {
                 std::sync::Arc::new(crate::reasoning::Dial::new(cfg.reasoning_effort.clone()))
             }),
             profile,
+            can_see,
             stream: cfg.stream,
             max_retries: cfg.max_retries,
             retry_after_send: cfg.retry_after_send,
@@ -1019,7 +1023,7 @@ impl OpenAiProvider {
 #[async_trait]
 impl ChatProvider for OpenAiProvider {
     fn can_see(&self) -> bool {
-        self.profile.vision == Some(true)
+        self.can_see
     }
 
     async fn chat(&self, messages: &[Message], tools: &[ToolSpec]) -> Result<Message> {
@@ -3264,5 +3268,31 @@ mod tests {
         assert!(!mentions_field("the stop_reason was null", "stop"));
         assert!(!mentions_field("unstoppable", "stop"));
         assert!(mentions_field("bad value for stop", "stop"));
+    }
+
+    #[test]
+    fn per_route_vision_overrides_the_profile() {
+        let mut c = cfg("http://h/v1");
+        c.profile = Some("llamacpp".into());
+        assert!(!OpenAiProvider::new(&c).unwrap().can_see());
+
+        c.vision = Some(true);
+        assert!(OpenAiProvider::new(&c).unwrap().can_see());
+
+        let mut seeing = ProviderProfile::builtin("openai").unwrap();
+        seeing.name = "seeing".into();
+        seeing.vision = Some(true);
+        let profiles = [seeing];
+
+        c.profile = Some("seeing".into());
+        c.vision = None;
+        assert!(OpenAiProvider::with_profiles(&c, &profiles)
+            .unwrap()
+            .can_see());
+
+        c.vision = Some(false);
+        assert!(!OpenAiProvider::with_profiles(&c, &profiles)
+            .unwrap()
+            .can_see());
     }
 }
