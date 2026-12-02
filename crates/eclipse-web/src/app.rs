@@ -30,7 +30,15 @@ const INDEX_HTML: &str = include_str!("index.html");
 
 /// The most one chat message may weigh. A paste over this is refused by name rather than by
 /// axum's own 413, which says nothing a person can act on.
-pub const CHAT_BODY_LIMIT: usize = 4 * 1024 * 1024;
+///
+/// Derived from the attachment rules, because the two used to disagree: the cap was 4 MiB while
+/// `MAX_ATTACHMENTS × MAX_PICTURE_BYTES` promised 8 × 2 MiB, and base64 inflates a picture by 4/3.
+/// **Two** 2 MiB pictures are 5.6 MB of data URL, so they were refused with the advice "write it
+/// to a file and send the path" — advice no one can follow with a picture. The text allowance is
+/// `MAX_ATTACHED_CHARS` on top of the pictures' own room.
+pub const CHAT_BODY_LIMIT: usize = MAX_ATTACHMENTS
+    * (eclipse_core::message::MAX_PICTURE_BYTES / 3 * 4 + 1024)
+    + MAX_ATTACHED_CHARS;
 
 /// The logo's geometry, as committed. Its colours are *not* the ones served: `mark_svg` replaces
 /// them with the palette, so the brand is written down in one place (`eclipse_core::palette`) and
@@ -579,7 +587,8 @@ async fn refuse_oversized(req: Request, next: Next) -> Response {
             if len > CHAT_BODY_LIMIT {
                 let mb = |n: usize| format!("{:.1} MB", n as f64 / (1024.0 * 1024.0));
                 let sentence = format!(
-                    "that message is {} ({} over the {} limit for one turn) — write it to a file and send the path instead",
+                    "that message is {} ({} over the {} limit for one turn) — attach fewer or \
+                     smaller pictures, or write the text to a file and send its path",
                     mb(len),
                     mb(len - CHAT_BODY_LIMIT),
                     mb(CHAT_BODY_LIMIT),
@@ -2639,8 +2648,12 @@ fn compose_attachments(
             "image" => {
                 let parts = image_parts(std::slice::from_ref(item))?;
                 let part = parts.into_iter().next().expect("one item, one part");
+                // The part's own name, not `name`: that fell back to `item.value` for an unnamed
+                // item, which for a picture is the entire data URL — so a 2 MB screenshot landed in
+                // the message text, the store, the preview and the naming call (`#379`).
+                let label = part.name.clone();
                 pictures.push(part.clone());
-                format!("--- attached picture: {} ({}) ---", name, part.mime)
+                format!("--- attached picture: {label} ({}) ---", part.mime)
             }
             other => {
                 return Err(format!(
@@ -6270,12 +6283,15 @@ mod tests {
         assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
         let body = text(r).await;
         assert!(body.contains("that message is"), "{body}");
+        // The limit is quoted from the constant, not typed: it is derived from the picture rules
+        // and moved once already (`#382`).
+        let named = format!("{:.1} MB limit", CHAT_BODY_LIMIT as f64 / (1024.0 * 1024.0));
         assert!(
-            body.contains("4.0 MB"),
+            body.contains(&named),
             "the limit is named in the sentence: {body}"
         );
         assert!(
-            body.contains("write it to a file"),
+            body.contains("smaller pictures") && body.contains("send its path"),
             "and so is what to do instead: {body}"
         );
 
@@ -8547,7 +8563,7 @@ mod tests {
             &[Attachment {
                 kind: "image".into(),
                 name: "shot.svg".into(),
-                value: "data:image/svg+xml;base64,AAAA".into(),
+                value: "data:image/svg+xml;base64,iVBORw0KGgo=".into(),
             }]
         )
         .unwrap_err()
@@ -9793,6 +9809,46 @@ mod tests {
         assert!(
             said.contains(&format!("--config {}", config.display())),
             "the tick was started without this dashboard's config: {said:?}"
+        );
+    }
+
+    /// `#379`: an unnamed picture used to fall back to `item.value` for its name, so a 2 MB
+    /// screenshot's whole data URL landed in the message text — and from there in the store, the
+    /// preview column, the FTS row and the naming call.
+    #[test]
+    fn an_unnamed_picture_does_not_put_its_data_url_in_the_text() {
+        let (said, pictures) = compose_attachments(
+            "what is this?",
+            &[Attachment {
+                kind: "image".into(),
+                name: String::new(),
+                value: "data:image/png;base64,iVBORw0KGgo=".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(pictures.len(), 1);
+        assert_eq!(pictures[0].name, "picture");
+        assert!(
+            said.contains("--- attached picture: picture (image/png) ---"),
+            "{said}"
+        );
+        assert!(!said.contains("base64"), "the data URL is not text: {said}");
+    }
+
+    /// `#382`: the body cap is derived from what the attachment rules allow. It used to be 4 MiB
+    /// while 8 × 2 MiB pictures were promised, so two honest 2 MiB pictures (5.6 MB of base64) were
+    /// refused with advice that does not apply to a picture.
+    #[test]
+    fn the_body_cap_fits_the_pictures_the_rules_allow() {
+        let picture_in_base64 = eclipse_core::message::MAX_PICTURE_BYTES / 3 * 4;
+        assert!(
+            CHAT_BODY_LIMIT > 2 * picture_in_base64,
+            "two 2 MiB pictures are {pictures} of data URL and the cap is {CHAT_BODY_LIMIT}",
+            pictures = 2 * picture_in_base64
+        );
+        assert!(
+            CHAT_BODY_LIMIT > MAX_ATTACHMENTS / 2 * picture_in_base64,
+            "half a turn of pictures must fit: {CHAT_BODY_LIMIT}"
         );
     }
 }
