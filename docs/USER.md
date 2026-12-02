@@ -1171,6 +1171,13 @@ singular always wins, so adding the alias never changes what an existing install
 order is outermost first: a nested project rule overrides the repo's, which overrides the
 global one.
 
+A project file may be a symlink, but only one that resolves to a regular file **inside the tree
+the walk covered**: `AGENTS.md -> ~/.ssh/id_rsa` in a cloned repository is not read, and the
+reason appears in `context show`'s notes. A clone is somebody else's code, and a file that
+reaches into your home directory through it would be in the system prompt with no tool call to
+approve. The global `AGENT.md` in your profile is yours, so it may point anywhere. A context
+file larger than 1 MB is read only up to that point.
+
 **What gets injected.** The configured `[agent] system_prompt` first, then the `AGENT.md`
 files, then any plugin prompt fragments, then `USER.md`, then `MEMORY.md`, then the skills index
 (see [Skills](#skills)). Each file layer is labelled with its own path:

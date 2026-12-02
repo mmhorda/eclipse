@@ -447,6 +447,17 @@ the directory holding `.git` — that directory is the project root and its file
 project — and never above `$HOME`. The list is reversed before injection so the innermost file
 is applied last. `MAX_WALK = 64` bounds a pathological tree.
 
+**A project file is read confined to the tree the walk covered** (`project_walk` returns the
+directory the walk stopped at, and `read_layer` requires the canonical target to be under it).
+The walk covers `read_file`'s boundary here too: a symlink is followed — a dotfiles checkout
+works — but only when it resolves to a regular file inside the project, so `AGENTS.md ->
+~/.ssh/id_rsa` in a cloned repository contributes nothing and lands in `Context::notes` saying
+why. The config-directory `AGENT.md` passes no boundary: it is the operator's own file. Every
+layer, wherever it lives, must be a regular file (`metadata().is_file()`, so the check follows
+the link and rejects a FIFO that would block startup), and the read is capped at
+`MAX_LAYER_BYTES` (1 MB) with `take` before anything is allocated — `clip` bounds what is
+*injected*, never what was read.
+
 **Truncation** is per file: past `agent.context_file_max_chars` (6000) the head and the tail
 are kept with `[… truncated: N chars …]` between them, cut on character boundaries.
 **The total budget** is `agent.context_files_budget_chars` (12000). Past it, whole layers are

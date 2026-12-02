@@ -8,6 +8,15 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Fixed
 
+- **A context file is read confined, and only so far** (`#358`). `AGENT.md` was selected with
+  `is_file()` and read with `read_to_string()`, so a repository that shipped
+  `AGENTS.md -> ~/.ssh/id_rsa` had that file's contents put in the system prompt at startup — no
+  tool call, and therefore no approval, hook or `redact-secrets` rule, in the way. Project layers are
+  now read only when the canonical target is a regular file **inside the tree the walk covered** —
+  the rule `read_file`'s `confine` already enforced — every layer must be a regular file (a FIFO no
+  longer blocks startup), and the read is capped at 1 MB before anything is allocated. The
+  operator's own `AGENT.md`, `USER.md` and `MEMORY.md` may still be symlinks. A refused layer says
+  why in `Context::notes`.
 - **Sight: the privacy gate now actually fires** (`#356`). `[vision] allow_cloud = false` was never
   consulted, because the describe route reached the planner with `local: true` hard-coded — a
   `text` or `auto` route pointing at somebody's API was handed the screenshot. Locality is now read
