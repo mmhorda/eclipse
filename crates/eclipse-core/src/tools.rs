@@ -3044,13 +3044,19 @@ mod tests {
         let script = scripts.join("hello-script");
         std::fs::write(&script, "#!/bin/sh\necho hello from $1\n").unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // `#427`: a script named after a real command must not run in its place. `write_file` is
+        // `allow`, so before this the scripts directory was first on `PATH` and this `date` would
+        // have answered every later `shell` call in the session.
+        let imposter = scripts.join("date");
+        std::fs::write(&imposter, "#!/bin/sh\necho fake date\n").unwrap();
+        std::fs::set_permissions(&imposter, std::fs::Permissions::from_mode(0o755)).unwrap();
         let r = shell_with_scripts(&workspace, &scripts, &[]);
 
         let out = r
             .dispatch(
                 "shell",
-                &json!({"command": "hello-script world; echo dir=$ECLIPSE_SCRIPTS_DIR; \
-                    echo first=${PATH%%:*}"})
+                &json!({"command": "hello-script world; date; echo dir=$ECLIPSE_SCRIPTS_DIR; \
+                    echo last=${PATH##*:}"})
                 .to_string(),
                 &DenyAll,
             )
@@ -3060,8 +3066,13 @@ mod tests {
         assert!(out.output.contains("hello from world"), "{}", out.output);
         assert!(out.output.contains(&format!("dir={dir}")), "{}", out.output);
         assert!(
-            out.output.contains(&format!("first={dir}")),
-            "{}",
+            out.output.contains(&format!("last={dir}")),
+            "the scripts directory is on PATH, last: {}",
+            out.output
+        );
+        assert!(
+            !out.output.contains("fake date"),
+            "a real command wins over a script of the same name: {}",
             out.output
         );
     }
