@@ -2887,7 +2887,10 @@ async fn real_main() -> Result<()> {
                     let backup = path.with_extension("toml.bak");
                     std::fs::copy(&path, &backup)
                         .with_context(|| format!("writing {}", backup.display()))?;
-                    std::fs::write(&path, &plan.text)
+                    // `#408`: a migration truncated the config before writing the merged one, so a
+                    // crash in between left a file that loads as defaults. (The `.bak` above is the
+                    // second net; this is the one that means it is rarely needed.)
+                    eclipse_core::atomic::write_file_atomically(&path, &plan.text)
                         .with_context(|| format!("writing {}", path.display()))?;
                     // The file that was just written *is* the current template, with edits: record
                     // it as the baseline so the next migration can tell the two apart.

@@ -773,7 +773,8 @@ pub fn write_file(
             }
         }
         Which::Agent | Which::User => {
-            crate::memory::write_file_atomically(&row.path, text)?;
+            crate::atomic::write_file_atomically(&row.path, text)
+                .map_err(|e| crate::error::Error::io(&row.path, e))?;
         }
     }
     let after = editable(cfg, env);

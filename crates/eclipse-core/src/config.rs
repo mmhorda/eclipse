@@ -2704,22 +2704,11 @@ pub fn dotenv_var(path: &Path, key: &str) -> Option<String> {
 /// Write a file that only its owner may read: created `0600` on Unix, and replaced in place
 /// rather than appended to.
 pub(crate) fn write_private(path: &Path, text: &str) -> Result<()> {
-    let mut opts = std::fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts.open(path).map_err(|e| Error::io(path, e))?;
-    std::io::Write::write_all(&mut file, text.as_bytes()).map_err(|e| Error::io(path, e))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            .map_err(|e| Error::io(path, e))?;
-    }
-    Ok(())
+    // `#408`: this truncated the file before writing it, so a crash, a full disk or a `kill -9`
+    // between the two left a zero-length `config.toml` — which loads as *defaults*, so every
+    // `provider.*` value silently vanished. Write beside and rename instead; `0600` is set on the
+    // temporary file, so there is no window where the secrets are readable by anyone else.
+    crate::atomic::write_file_atomically(path, text).map_err(|e| Error::io(path, e))
 }
 
 #[test]

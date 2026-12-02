@@ -1,6 +1,7 @@
 //! Core library for eclipse: configuration, sessions, LLM provider, tools and runtime.
 
 pub mod approvals;
+pub mod atomic;
 pub mod auth;
 pub mod cancel;
 pub mod cassette;
