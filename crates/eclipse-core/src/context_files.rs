@@ -89,9 +89,23 @@ pub struct Context {
     /// from `notes` because the CLI warns about these when it starts, and a dropped context
     /// file is not something it has ever warned about.
     pub skill_notes: Vec<String>,
+    /// The standing instructions that go straight after the configured prompt (`#244`), resolved
+    /// for the model in force. Empty when `[agent] prompt_blocks = "off"` or no gate matched —
+    /// which is exactly "send only the prompt and these files", the issue's own wording.
+    pub guidance: String,
 }
 
 impl Context {
+    /// Resolve the standing blocks for the model in force (`#244`).
+    ///
+    /// `[provider] model` is what a request will name, and it is read here rather than passed in
+    /// because every caller of [`for_config`] is asking the same question: what does *this*
+    /// configuration put in front of the model.
+    fn with_guidance(mut self, cfg: &crate::config::Config) -> Self {
+        self.guidance = cfg.agent.prompt_blocks.guidance(&cfg.provider.model);
+        self
+    }
+
     /// Every layer that survived the budget, in injection order.
     pub fn layers(&self) -> impl Iterator<Item = &Layer> {
         self.instructions
@@ -540,6 +554,7 @@ fn gather_for(cfg: &crate::config::Config, env: crate::config::EnvFn) -> Context
             total_chars: cfg.agent.context_files_budget_chars,
         },
     )
+    .with_guidance(cfg)
 }
 
 /// Which of the three files a request means. A fixed set, never a path: the dashboard cannot ask
@@ -794,6 +809,13 @@ pub fn assemble(base: &str, ctx: &Context, fragments: &[String]) -> String {
     if !base.is_empty() {
         parts.push(base.to_string());
     }
+    // The standing blocks (`#244`) come first, right after the configured sentence: they are how to
+    // behave, and the files after them are what to know. `off` leaves this empty and the prompt is
+    // then the sentence plus the files, which is what it was before they existed.
+    let guidance = ctx.guidance.trim();
+    if !guidance.is_empty() {
+        parts.push(guidance.to_string());
+    }
     for layer in &ctx.instructions {
         parts.push(labelled(layer));
     }
@@ -876,6 +898,37 @@ mod tests {
             "HOME" => Some(home.display().to_string()),
             _ => None,
         }
+    }
+
+    /// `#244`: the blocks reach the prompt that is actually assembled — and `off` reaches it as
+    /// nothing at all, which is the issue's "send only system_prompt and these files".
+    #[test]
+    fn the_standing_blocks_reach_the_assembled_prompt_and_off_removes_them() {
+        use crate::prompt_blocks::Choice;
+
+        let plugins = crate::plugins::Plugins::default();
+        let mut cfg = crate::config::Config::default();
+        cfg.provider.model = "gpt-oss:120b".into();
+        // No environment at all: this is about the prompt, not about where the files live.
+        let env: crate::config::EnvFn = &|_: &str| None;
+
+        let on = assemble("you are eclipse", &for_config(&cfg, env, &plugins), &[]);
+        assert!(
+            on.contains("you are eclipse"),
+            "the configured sentence survives: {on}"
+        );
+        assert!(
+            on.contains("## task-completion") && on.contains("## execution-guidance"),
+            "the gated blocks are in the prompt: {on}"
+        );
+
+        cfg.agent.prompt_blocks = Choice::Off;
+        let off = assemble("you are eclipse", &for_config(&cfg, env, &plugins), &[]);
+        assert_eq!(
+            off.trim(),
+            "you are eclipse",
+            "off leaves the sentence and nothing else"
+        );
     }
 
     #[test]
@@ -1457,6 +1510,7 @@ mod tests {
             skills: None,
             notes: Vec::new(),
             skill_notes: Vec::new(),
+            guidance: String::new(),
         };
         let prompt = assemble("base", &ctx, &["frag".into(), "  ".into()]);
         let prompt = prompt.replace("\n", " ");

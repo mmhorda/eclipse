@@ -2225,6 +2225,13 @@ fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool
         for line in report.lines(style) {
             println!("{line}");
         }
+        // `#244`: which standing blocks this model is actually sent, by name. A block that is not
+        // in force is the one thing a reader cannot see anywhere else — the file says `auto`.
+        println!(
+            "{} {}",
+            style.dim("prompt blocks:"),
+            cfg.agent.prompt_blocks.summary(&cfg.provider.model)
+        );
         println!();
     }
     let base = config_target(cli)?;
@@ -3116,6 +3123,12 @@ async fn real_main() -> Result<()> {
                     .with_mcp(plugins::McpSettings::from_config(&cfg));
                 let ctx = context_files::for_config(&cfg, &process_env, &loaded);
                 println!("# profile: {}", cfg.profile_name());
+                // `#244`: the blocks below are not files and have no budget of their own, so the
+                // header says what put them there — otherwise `auto` looks like an accidental prompt.
+                println!(
+                    "# prompt blocks: {}",
+                    cfg.agent.prompt_blocks.summary(&cfg.provider.model)
+                );
                 println!(
                     "# budget: {} chars across files, {} per file",
                     cfg.agent.context_files_budget_chars, cfg.agent.context_file_max_chars
