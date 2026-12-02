@@ -124,6 +124,10 @@ mod tests {
     }
 
     fn req(body: serde_json::Value, bearer: Option<&str>) -> Request<Body> {
+        req_raw(&body.to_string(), bearer)
+    }
+
+    fn req_raw(body: &str, bearer: Option<&str>) -> Request<Body> {
         let mut b = Request::post("/v1/chat/completions")
             .header("host", "127.0.0.1:8787")
             .header("content-type", "application/json");
@@ -239,6 +243,65 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// `#393`: extractors run before the handler, so a `Json` body was parsed — and answered 422
+    /// with serde's wording — before the bearer check could refuse the caller. An unauthenticated
+    /// request is answered as one, whatever it sent.
+    #[tokio::test]
+    async fn a_body_that_will_not_parse_is_refused_for_its_token_not_its_json() {
+        let dir = tempfile::tempdir().unwrap();
+        let resp = gateway_router(state(dir.path()))
+            .oneshot(req_raw("{\"messages\": [", None))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let said = body_text(resp).await;
+        assert!(said.contains("auth_error"), "{said}");
+
+        // And a caller that does hold the token gets the parse failure, in the OpenAI shape.
+        let resp = gateway_router(state(dir.path()))
+            .oneshot(req_raw("{\"messages\": [", Some(TOKEN)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("body"),
+            "{v}"
+        );
+    }
+
+    /// Valid JSON of the wrong shape is the case the extractor answered 422 about — serde's wording
+    /// in no envelope a client can read. Without the token it is still the token that is wrong.
+    #[tokio::test]
+    async fn a_body_of_the_wrong_shape_is_a_400_in_the_openai_envelope() {
+        let dir = tempfile::tempdir().unwrap();
+        let wrong_shape = "{\"messages\": \"not a list\"}";
+        let resp = gateway_router(state(dir.path()))
+            .oneshot(req_raw(wrong_shape, None))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let resp = gateway_router(state(dir.path()))
+            .oneshot(req_raw(wrong_shape, Some(TOKEN)))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let v: serde_json::Value = serde_json::from_str(&body_text(resp).await).unwrap();
+        assert_eq!(v["error"]["type"], "invalid_request_error", "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("the request body"),
+            "{v}"
+        );
     }
 
     #[tokio::test]

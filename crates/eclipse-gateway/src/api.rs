@@ -181,10 +181,18 @@ fn model_ok(asked: Option<&str>, answering: &str) -> Result<(), String> {
     }
 }
 
+/// `#393`: the body arrives as bytes, not as a parsed `Json`.
+///
+/// Extractors run before the handler does, in argument order, so `Json<…>` parsed (and answered
+/// 415 without a JSON content-type, 400 on a syntax error, 422 on the wrong shape, each with
+/// serde's own wording and no envelope) before the bearer check could run — an unauthenticated
+/// caller was told its JSON was wrong by an endpoint it had not authenticated to, and no OpenAI
+/// client could read the answer. The token is now the first thing consulted and the parse is the
+/// caller's own business afterwards.
 pub async fn chat_completions(
     State(st): State<Shared>,
     headers: HeaderMap,
-    Json(body): Json<ChatCompletionsRequest>,
+    body: axum::body::Bytes,
 ) -> Response {
     if !bearer_ok(&headers, st.token()) {
         return (
@@ -193,6 +201,16 @@ pub async fn chat_completions(
         )
             .into_response();
     }
+    let body: ChatCompletionsRequest = match serde_json::from_slice(&body) {
+        Ok(body) => body,
+        Err(e) => {
+            return (
+                axum::http::StatusCode::BAD_REQUEST,
+                Json(json!({"error": {"message": format!("the request body is not a chat-completions request: {e}"), "type": "invalid_request_error"}})),
+            )
+                .into_response();
+        }
+    };
     if body.stream == Some(true) {
         return (
             axum::http::StatusCode::BAD_REQUEST,
