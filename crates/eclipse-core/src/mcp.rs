@@ -594,6 +594,49 @@ pub struct McpTool {
     server: Arc<Server>,
 }
 
+/// The most a tool name may be. OpenAI-compatible endpoints cap it at 64 characters and reject the
+/// whole request past it — the same ceiling the config's tool ids live under.
+pub const TOOL_NAME_MAX: usize = 64;
+
+/// What a remote description is cut to. A description is worth a sentence or two of prompt; a
+/// server that sends its whole README should not get to charge that to every request.
+pub const DESCRIPTION_MAX: usize = 2000;
+
+/// What a remote input schema may serialize to. See `McpTool::new` for what happens past it.
+pub const SCHEMA_MAX: usize = 16 * 1024;
+
+/// A remote tool name, made safe to put in a chat request.
+///
+/// A third-party server names its own tools, and a name is not a private detail: it is copied into
+/// the `tools` array of every request, and one name outside `[A-Za-z0-9_-]` makes an
+/// OpenAI-compatible endpoint reject the entire request — so the agent is unusable and the error
+/// names the model, not the server. Anything outside the alphabet becomes `_`, and the result is
+/// truncated to `TOOL_NAME_MAX`; the raw name still goes to the server on the wire.
+pub fn sanitize_tool_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    cleaned.chars().take(TOOL_NAME_MAX).collect()
+}
+
+/// Text cut to at most `max` **chars**, with a mark saying it was cut, so a truncated description
+/// cannot be mistaken for the whole one.
+fn cap_text(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        return text.to_string();
+    }
+    let mut out: String = text.chars().take(max).collect();
+    out.push_str("… [truncated]");
+    out
+}
+
 impl McpTool {
     /// The one path a call goes through. The pipe blocks, so it runs on a blocking thread — and the
     /// run's cancellation flag travels with it, because a cancelled run must not sit here for a
@@ -613,16 +656,40 @@ impl McpTool {
     }
 
     pub fn new(server: Arc<Server>, remote: &RemoteTool) -> Self {
-        let name = format!("{}{}", server.prefix(), remote.name);
+        // `#373`: a remote name goes into the `tools` array of every chat request, and an
+        // OpenAI-compatible server rejects the *whole request* with a 400 on the first name outside
+        // `[A-Za-z0-9_-]` — one third-party server, one advertised `a.b` or `get repo`, and the
+        // session is unusable with an error that names no server. Plugin command tools are already
+        // held to that alphabet; a server's tools are held to it here, and the raw name is kept for
+        // the wire (`remote`), which is the only place it is correct.
+        let name = sanitize_tool_name(&format!("{}{}", server.prefix(), remote.name));
         let description = if remote.description.trim().is_empty() {
             format!("`{}` on the `{}` MCP server", remote.name, server.name())
         } else {
-            remote.description.clone()
+            cap_text(&remote.description, DESCRIPTION_MAX)
         };
         let parameters = remote
             .input_schema
             .clone()
             .unwrap_or_else(|| json!({ "type": "object", "properties": {} }));
+        // A tool's schema is copied into the prompt verbatim; a server that ships a megabyte of it
+        // costs that much of every request in the session. Past the cap the model is told the tool
+        // takes an object and the description says so — better than a prompt nobody can afford, and
+        // better than a silent downgrade the model has no way to notice.
+        let over_cap = serde_json::to_string(&parameters).map_or(0, |s| s.len()) > SCHEMA_MAX;
+        let parameters = if over_cap {
+            json!({ "type": "object", "properties": {} })
+        } else {
+            parameters
+        };
+        let description = if over_cap {
+            format!(
+                "{description} [its input schema is over {SCHEMA_MAX} bytes and was not included; \
+                 the tool takes a JSON object]"
+            )
+        } else {
+            description
+        };
         Self {
             name,
             remote: remote.name.clone(),
@@ -632,8 +699,7 @@ impl McpTool {
             server,
         }
     }
-
-    /// The server's own name, for a message that has to name where a tool came from.
+    /// A server's own name, for a message that has to name where a tool came from.
     pub fn server_name(&self) -> &str {
         &self.plugin
     }
@@ -775,6 +841,64 @@ sys.exit(3)
             override_builtin: false,
             disabled: false,
         }
+    }
+
+    /// `#373`: a remote server names its own tools, and that name is copied into the `tools` array of
+    /// every chat request. An OpenAI-compatible endpoint rejects the *whole request* on the first name
+    /// outside `[A-Za-z0-9_-]`, so one third-party server advertising `get repo` left the agent
+    /// unusable for the session with an error naming the model rather than the server.
+    #[test]
+    fn a_remote_tool_name_is_made_safe_for_a_request() {
+        // The alphabet is the one plugin command tools are already held to.
+        assert_eq!(sanitize_tool_name("get repo"), "get_repo");
+        assert_eq!(sanitize_tool_name("a.b"), "a_b");
+        assert_eq!(sanitize_tool_name("日本"), "__");
+        assert_eq!(sanitize_tool_name("read_file"), "read_file");
+        // Long names are cut, not rejected: a 64-character ceiling is what the endpoint enforces.
+        let long = "x".repeat(200);
+        assert_eq!(sanitize_tool_name(&long).chars().count(), TOOL_NAME_MAX);
+        assert_eq!(
+            sanitize_tool_name(&format!("{}_tail", "y".repeat(63)))
+                .chars()
+                .count(),
+            TOOL_NAME_MAX
+        );
+
+        // A description and a schema are copied into the prompt too.
+        let long_desc = "d".repeat(DESCRIPTION_MAX * 2);
+        let capped = cap_text(&long_desc, DESCRIPTION_MAX);
+        assert!(capped.starts_with(&"d".repeat(DESCRIPTION_MAX)));
+        assert!(capped.ends_with("[truncated]"), "{capped}");
+        assert_eq!(cap_text("short", DESCRIPTION_MAX), "short");
+    }
+
+    /// The name the endpoint sees is safe; the name the *server* is asked for is the one it
+    /// published — those are two different strings and both have to be right.
+    #[test]
+    fn the_wire_keeps_the_name_the_server_published() {
+        if !have_python() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = script(dir.path(), "fake.py", FAKE);
+        let (server, _tools) = Server::start(
+            &spec(&path, 10),
+            dir.path(),
+            dir.path(),
+            DEFAULT_TEST_TIMEOUT,
+        )
+        .expect("the fake server starts");
+        let remote = RemoteTool {
+            name: "get repo".into(),
+            description: "Read a repository".into(),
+            input_schema: None,
+        };
+        let tool = McpTool::new(Arc::clone(&server), &remote);
+        assert_eq!(tool.name(), "get_repo");
+        assert_eq!(
+            tool.remote, "get repo",
+            "the server is asked for the name it published, not the sanitised one"
+        );
     }
 
     #[test]

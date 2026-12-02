@@ -536,6 +536,21 @@ impl Plugins {
             for remote in tools {
                 let tool = crate::mcp::McpTool::new(Arc::clone(&server), &remote);
                 let name = tool.name().to_string();
+                // `#373`: a name the alphabet or the length ceiling forced to change is said out
+                // loud. The model calls the sanitised name, and it looks nothing like the one the
+                // server published — silence here would send someone reading the server's docs
+                // looking for a tool the agent does not have.
+                let published = format!("{}{}", server.prefix(), remote.name);
+                if name != published {
+                    problems.push(format!(
+                        "plugin `{}`: mcp `{}`: tool {:?} is called as `{}` (a name must be [A-Za-z0-9_-], at most {} characters)",
+                        plugin.name,
+                        spec.name,
+                        remote.name,
+                        name.trim_start_matches(server.prefix()),
+                        crate::mcp::TOOL_NAME_MAX
+                    ));
+                }
                 // The same rule as a command tool: a name that is already taken is refused unless
                 // the manifest says to replace it. A server's `read_file` must not quietly become
                 // the agent's `read_file`.

@@ -8,6 +8,16 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Fixed
 
+
+- **A remote MCP tool name can no longer break every request** (`#373`). A server names its own
+  tools, and those names were registered as published — straight into the `tools` array of every
+  chat request. An OpenAI-compatible endpoint rejects the *whole request* with a 400 on the first
+  name outside `[A-Za-z0-9_-]` or past 64 characters, so one third-party server advertising
+  `a.b` or `get repo` made the agent unusable for the session, with an error that named the model
+  rather than the server. Names are sanitised the way plugin command tools already were, with a
+  `problems` entry naming the server and the name actually used; the wire keeps the published name.
+  A description is capped at 2000 characters and an input schema over 16 KiB becomes a plain
+  object, marked in the description — a tool costs its prompt on every request.
 - **A patch keeps the file's mode, and edits through a symlink instead of replacing it** (`#374`).
   `patch` and `skill_manage` write beside the target and rename over it, and the rename brought the
   temp file's default mode with it: an executable script came back `0644`, so `./run.sh` — and
