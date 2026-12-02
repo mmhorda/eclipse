@@ -1641,9 +1641,16 @@ done nothing. A job is therefore a standing grant to use the tools its prompt re
 write the prompt accordingly, and pin `route` when the work must not leave a particular server.
 
 One tick runs each due job at most once: a machine that was off for a day does not come back to
-twenty-four catch-up runs. Two ticks cannot overlap — the second finds a lock and exits — and a
-lock left behind by a killed run is taken over after thirty minutes rather than wedging the
-schedule forever.
+twenty-four catch-up runs. Two ticks cannot overlap — the second finds a lock and exits — and the
+lock is refreshed between jobs, so a tick that legitimately runs long is not mistaken for a dead
+one and run beside. A lock left behind by a *killed* run is taken over after thirty minutes rather
+than wedging the schedule forever.
+
+**A broken block does not stop the others.** `jobs.toml` is meant to be edited by hand, so one
+`[[job]]` with an unparseable schedule, an empty prompt or a name that is already taken is skipped
+and named — `cron: job \`typo\` was skipped: …` on stderr, which is the journal for a tick and the
+terminal for `cron list` — and every well-formed job still runs. The file itself has to be valid
+TOML: a syntax error is the file's shape, not one job's, and the message names the line.
 
 `install-timer` writes `~/.config/systemd/user/eclipse-cron.{service,timer}` and enables it, as
 your user, with no root. To have jobs run while you are logged out, `loginctl enable-linger
