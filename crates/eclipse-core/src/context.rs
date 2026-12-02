@@ -21,6 +21,16 @@ use crate::message::{Message, Role};
 /// Rough per-message overhead (role, separators) in tokens.
 const MESSAGE_OVERHEAD: usize = 4;
 
+/// What one picture costs, before its description is counted.
+///
+/// A picture is not characters. The wire carries a data URL whose base64 length says nothing about
+/// the tokens a model spends on the pixels — a 2 MB JPEG is 2.7 M characters and roughly a thousand
+/// tokens — so counting the URL would overcharge by three orders of magnitude while counting nothing
+/// (which is what this did) lets a native turn grow the window past the budget with no compaction
+/// planned. A flat charge is coarse on purpose and errs high: the estimate only has to plan a
+/// compaction before a request is refused.
+const PICTURE_TOKENS: usize = 900;
+
 pub fn estimate_text_tokens(text: &str) -> usize {
     text.chars().count().div_ceil(4)
 }
@@ -32,7 +42,17 @@ pub fn estimate_message_tokens(m: &Message) -> usize {
             + call.function.name.chars().count()
             + call.function.arguments.chars().count();
     }
-    chars.div_ceil(4) + MESSAGE_OVERHEAD
+    let mut tokens = chars.div_ceil(4) + MESSAGE_OVERHEAD;
+    for picture in &m.images {
+        tokens += PICTURE_TOKENS;
+        // The name rides in the request beside the picture, and a stored description is re-sent as
+        // text on a turn that reads it (`#346`) — both are charged where they are spent.
+        tokens += estimate_text_tokens(&picture.name);
+        if let Some(seen) = &picture.seen {
+            tokens += estimate_text_tokens(seen);
+        }
+    }
+    tokens
 }
 
 /// What [`trim_to_budget`] did.
@@ -502,5 +522,54 @@ mod tests {
             .filter_map(|m| m.tool_call_id.clone())
             .collect();
         assert_eq!(calls, results);
+    }
+
+    fn picture() -> crate::message::ImagePart {
+        crate::message::ImagePart {
+            name: "shot.png".into(),
+            mime: "image/png".into(),
+            url: "data:image/png;base64,AAAA".into(),
+            seen: None,
+        }
+    }
+
+    #[test]
+    fn a_picture_is_charged_so_a_window_of_them_cannot_overflow_silently() {
+        let mut with_picture = Message::user("q xxxx");
+        let text_only = estimate_message_tokens(&with_picture);
+        with_picture.images.push(picture());
+        let charged = estimate_message_tokens(&with_picture);
+        assert!(
+            charged >= text_only + PICTURE_TOKENS,
+            "a picture costs nothing, so a native turn full of them never plans a compaction: \
+             {text_only} -> {charged}"
+        );
+        // A description that will be re-sent as text is charged on top of the pixels.
+        let mut described = with_picture.clone();
+        described.images[0].seen = Some("a screenshot of a dashboard ".repeat(10));
+        assert!(estimate_message_tokens(&described) > charged);
+    }
+
+    #[test]
+    fn a_history_of_pictures_plans_a_compaction_it_used_to_miss() {
+        let mut h = history(16);
+        for m in h.iter_mut().filter(|m| m.role == Role::User) {
+            m.images.push(picture());
+        }
+        // The budget fits this history with the pictures free, which is what the estimator said
+        // before: the plan was "send it all" and the request was refused instead of compacted.
+        let text_chars: usize = total(&h) - 16 * PICTURE_TOKENS;
+        let budget = text_chars + 200;
+        let w = plan_windows(
+            &Message::system("sys"),
+            &h,
+            budget,
+            0,
+            DEFAULT_PROTECT_LAST_N,
+        );
+        assert!(
+            w.drops_anything(),
+            "16 pictures were counted as free, so nothing was planned to be dropped"
+        );
     }
 }

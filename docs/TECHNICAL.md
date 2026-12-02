@@ -3621,4 +3621,18 @@ arrive at the same string. The wire shape is built where the wire is built.
   (`#382`).
 - **`RunOptions.images`** is how a surface hands a picture to a turn, so the web, the gateway, cron
   and the terminal all take the same path.
+- **A picture counts against the budget** (`context::estimate_message_tokens`): a flat
+  `PICTURE_TOKENS` per picture, plus its name and any stored description. Counting the data URL would
+  overcharge by three orders of magnitude; counting nothing — which is what it did — let a native
+  turn pass the window with no compaction planned, so the request was refused where a drop should
+  have happened.
+- **`set_image_seen` is one transaction and answers whether it wrote.** The body and the
+  `messages_fts` row are one decision (a crash between them left a hit whose content no longer
+  matched the message it names), the FTS write sits behind `db.fts` like every other one in this
+  file, and a missing message or picture returns `false` instead of a `()` no caller could tell
+  from a write.
+- **An empty preview is no preview.** `append_seq` stores a user message's first words as `preview`
+  and the listing fills it with `COALESCE(preview, ?3)`, which fills a NULL and nothing else. A row
+  whose content was `Some("")` — a picture and no text — wrote `""` and left the session with an
+  empty title for the rest of its life.
 
