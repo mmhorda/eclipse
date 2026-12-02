@@ -8,6 +8,23 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Fixed
 
+- **Redaction sees a whole secret, and a cut never publishes half of one** (`#414`, `#415`). The
+  output cap ran before the `redact-secrets` hook, and it cut on a character boundary — so a token
+  that ended at `max_output_bytes` reached the redactor already half-written, and no length-bounded
+  pattern matches half a key: `sk-abcdefgh` reads as prose. Two changes, one for each half of that.
+  The cap belongs to the caller now and is applied *after* the loop hooks, and it backs up to the
+  last separator inside a short window, so a fragment is dropped rather than published. With
+  `[agent] trace_content` on, the 500 characters a span records are redacted first too — they were
+  recorded raw, before the hook ran.
+- **`password=…` is redacted whatever it looks like** (`#415`). The assignment rule scanned the
+  value as a base64url run and required twelve characters, so `password=hunter2` and a password
+  with punctuation in it — the shapes a `cat .env` actually produces — passed through untouched,
+  and so did the same line inside an escaped JSON string, where the backslash in front of each
+  quote made the scan give up. For `password`/`passwd`/`pwd` the value is any run without a
+  separator, six characters is enough when something in it is not a letter, and one escape before
+  a quote is skipped.
+- **`docs/USER.md` says which surfaces redaction covers** (`#414`): tool results and the store, and
+  not tool-call arguments, prompts, memory writes, cassettes or the dashboard's rendering of them.
 - **`/cron run` tells the child which config to read** (`#442`). The composer passed `--profile` and
   never `--config`, so a session started with `eclipse --config somewhere.toml` fired its job against
   whatever the default path resolved to — the job was found and listed from this process's root and

@@ -2833,6 +2833,20 @@ note: redact-secrets replaced 2 secrets in tool output; [hooks] order turns it o
 The file sets API_TOKEN=[redacted:token] and a key [redacted:api-key].
 ```
 
+### What it covers, and what it does not
+
+Covered: every **tool result**, on the way into the prompt and on the way into SQLite — including a
+subagent's results, which is the case that matters because a child's transcript is written by the
+same store. The cap that limits how much of a result the model reads (`[tools]
+max_output_bytes`) is applied *after* the redaction and never at the end of a word, so half a key
+is never what the model is shown: a secret that would end at the cap is dropped with the fragment
+it was in.
+
+Not covered, and this is a list rather than a promise: **tool-call arguments**, your own prompts
+and the model's replies (the transcript stores those as written), `memory` writes, cassette
+recordings, and anything the dashboard or the gateway renders from the store. A secret you paste
+into the composer is in the session; a secret the agent reads out of a file is not.
+
 ### Why it is on by default, and the argument against
 
 A secret in a tool result is the failure worth preventing: it goes to the model's server, into
