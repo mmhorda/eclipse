@@ -1217,6 +1217,11 @@ guess. Writes take a lock and replace the file atomically: the CLI and the dashb
 interleave, and a crash cannot leave half a file. Every change shows up in the transcript as
 `memory: …`, so nothing is remembered behind your back.
 
+`patch` needs `old` (the text that identifies the entry) and takes an optional `text`: **omitting
+it deletes the entry**, which is deliberate — and a `text` that is not a string is refused rather
+than read as "omitted", because the two outcomes are an edit and a deletion and only one of them
+can be undone.
+
 By hand:
 
 ```sh

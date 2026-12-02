@@ -8,6 +8,12 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Fixed
 
+
+- **A malformed `memory` patch no longer deletes the entry** (`#420`). `patch` takes an optional
+  `text`, and omitting it is the documented way to delete — but `args["text"].as_str().unwrap_or("")`
+  made a `text` that is *not a string* take the same path, so `{"action": "patch", "old": "x",
+  "text": 5}` deleted an entry silently, under an `allow` policy with no prompt and no undo. Absent
+  (or null) still deletes; anything else is refused with a message saying so.
 - **A plugin that is not enabled cannot expose its skills** (`#419`). A manifest that declares
   nothing but provider profiles is loaded while *not* enabled — its wire settings are needed before
   anyone opts in — and it was pushed into the same list as enabled plugins, which
