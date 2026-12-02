@@ -1143,7 +1143,7 @@ pub(crate) const SHELL_KILL_GRACE: Duration = Duration::from_secs(2);
 /// The shell runs in its own process group so a timeout can stop background
 /// grandchildren too, not just the direct child.
 #[cfg(unix)]
-mod pgroup {
+pub(crate) mod pgroup {
     use std::time::{Duration, Instant};
 
     fn signal(pgid: u32, sig: libc::c_int) {
@@ -1269,6 +1269,16 @@ mod pgroup {
         // SAFETY: signal 0 only checks that the process exists.
         let rc = unsafe { libc::kill(pid, 0) };
         rc == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+    }
+
+    /// SIGKILL to the group and to every descendant reachable by its parent link, synchronously.
+    ///
+    /// For a `Drop` with no runtime to wait on: an MCP server is driven over plain blocking pipes
+    /// (`#418`), and killing only its direct child left an `npx`/`sh -c` grandchild running — and
+    /// holding the stdout pipe, so the reader thread stayed blocked on a connection nobody owned.
+    pub(crate) fn kill_now(pgid: u32) {
+        let tree = descendants(pgid);
+        stop_tree(pgid, libc::SIGKILL, &tree);
     }
 
     /// Kills the group if the run is cancelled (future dropped) before it finishes.

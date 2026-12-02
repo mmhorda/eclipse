@@ -25,6 +25,8 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -102,9 +104,78 @@ impl Drop for Conn {
     fn drop(&mut self) {
         // Dropping a `Child` leaves it running, so a connection that ends — a timeout, a crash, the
         // agent exiting — has to say so. This is the only place a server process dies.
+        //
+        // `#418`: killing the *direct* child was not enough. A server started through `npx` or
+        // `sh -c` is a grandchild, it inherits the stdout pipe, and it outlives its parent — so the
+        // reader thread stayed blocked on a pipe nobody would ever write to again, for the life of
+        // the process. The server is started in its own process group, so the group and the tree go
+        // together, and the direct child is still killed for the group-less (non-unix) path.
+        #[cfg(unix)]
+        crate::tools::pgroup::kill_now(self.child.id());
         let _ = self.child.kill();
         let _ = self.child.wait();
     }
+}
+
+/// The longest line a server may send. A JSON-RPC message is a line, and a tool result can be
+/// large — but not gigabytes: `BufReader::lines()` allocated whatever arrived with no newline in
+/// sight, so a server that never sent one could exhaust memory before any cap was consulted
+/// (`#418`). Past this the line is discarded and reported, not buffered.
+const MAX_LINE: usize = 8 * 1024 * 1024;
+
+/// How many parsed messages may wait between the reader thread and the request that reads them.
+/// Unbounded was the default, which let a chatty server queue without limit; a full queue now stops
+/// the reader, which stops the server on its next write — back-pressure instead of growth.
+const LINE_QUEUE: usize = 64;
+
+/// One line, or the fact that it was too long to keep.
+enum Line {
+    Text(String),
+    TooLong(usize),
+}
+
+/// Read one `\n`-terminated line without ever holding more than `max` bytes of it.
+///
+/// `read_until` and `lines()` both grow a `Vec` to whatever the writer sent; this consumes the
+/// buffer as it goes and keeps counting after the cap, so a server that writes a gigabyte without a
+/// newline costs a counter rather than the rest of the machine's memory.
+fn read_line_capped<R: BufRead>(reader: &mut R, max: usize) -> std::io::Result<Option<Line>> {
+    let mut kept: Vec<u8> = Vec::new();
+    let mut seen = 0usize;
+    let mut over = false;
+    loop {
+        let avail = reader.fill_buf()?;
+        if avail.is_empty() {
+            if seen == 0 {
+                return Ok(None);
+            }
+            break;
+        }
+        let newline = avail.iter().position(|b| *b == b'\n');
+        let take = newline.unwrap_or(avail.len());
+        seen += take;
+        if !over {
+            if kept.len() + take > max {
+                over = true;
+                kept.clear();
+            } else {
+                kept.extend_from_slice(&avail[..take]);
+            }
+        }
+        match newline {
+            Some(_) => {
+                reader.consume(take + 1);
+                break;
+            }
+            None => reader.consume(take),
+        }
+    }
+    if over {
+        return Ok(Some(Line::TooLong(seen)));
+    }
+    Ok(Some(Line::Text(
+        String::from_utf8_lossy(&kept).into_owned(),
+    )))
 }
 
 /// How long a wait may run before it looks at the cancellation flag again. A tool call is a blocking
@@ -362,6 +433,10 @@ impl Server {
         }
         cmd.env("ECLIPSE_PLUGIN_DIR", &self.plugin_dir)
             .env("ECLIPSE_WORKSPACE", &self.workspace);
+        // `#418`: its own process group, so `Conn::drop` can take the whole tree down. Without it a
+        // server started through `npx` leaves a grandchild holding the pipe.
+        #[cfg(unix)]
+        cmd.process_group(0);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("could not start `{}`: {e}", self.spec.command))?;
@@ -393,11 +468,30 @@ impl Server {
                 }
             });
         }
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(LINE_QUEUE);
         std::thread::spawn(move || {
-            let reader = BufReader::new(stdout);
-            for line in reader.lines() {
-                let Ok(line) = line else { break };
+            let mut reader = BufReader::new(stdout);
+            loop {
+                let line = match read_line_capped(&mut reader, MAX_LINE) {
+                    Ok(Some(Line::Text(line))) => line,
+                    // A line this build cannot keep is a message the caller never sees; saying so is
+                    // better than a request that waits out its timeout for an answer already thrown
+                    // away (`#418`).
+                    Ok(Some(Line::TooLong(bytes))) => {
+                        if tx
+                            .send(json!({
+                                "eclipse_unparsable": format!(
+                                    "a line of {bytes} bytes is over the {MAX_LINE}-byte limit and was dropped"
+                                )
+                            }))
+                            .is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                    Ok(None) | Err(_) => break,
+                };
                 if line.trim().is_empty() {
                     continue;
                 }
@@ -467,7 +561,10 @@ impl Server {
     /// still empty.
     fn stderr_tail_soon(&self) -> String {
         let mut tail = self.stderr_tail();
-        for _ in 0..20 {
+        // 200 ms was not always enough for a thread to be *scheduled* on a loaded machine, and the
+        // test that asserts this text went red about once a full-suite run. Half a second costs
+        // nothing on the happy path — the loop breaks as soon as there is something to say.
+        for _ in 0..50 {
             if !tail.is_empty() {
                 break;
             }
@@ -899,6 +996,97 @@ sys.exit(3)
             tool.remote, "get repo",
             "the server is asked for the name it published, not the sanitised one"
         );
+    }
+
+    /// `#418`: `BufReader::lines()` grew a `Vec` to whatever the writer sent, so a server that wrote
+    /// a gigabyte without a newline cost a gigabyte before any cap was consulted. The reader keeps
+    /// at most `MAX_LINE` bytes and counts the rest.
+    #[test]
+    fn a_line_over_the_cap_is_counted_and_dropped_not_buffered() {
+        // A line that never ends, 4× the cap.
+        let big = vec![b'x'; MAX_LINE * 4];
+        let mut reader = BufReader::new(&big[..]);
+        match read_line_capped(&mut reader, MAX_LINE).unwrap() {
+            Some(Line::TooLong(bytes)) => assert_eq!(bytes, MAX_LINE * 4),
+            Some(Line::Text(t)) => panic!("kept {} bytes of it", t.len()),
+            None => panic!("nothing read at all"),
+        }
+        // And an ordinary line still arrives whole, with the newline consumed.
+        let mut reader = BufReader::new(&b"{\"a\":1}\n{\"b\":2}\n"[..]);
+        match read_line_capped(&mut reader, MAX_LINE).unwrap() {
+            Some(Line::Text(text)) => assert_eq!(text, "{\"a\":1}"),
+            other => panic!("{:?}", other.is_some()),
+        }
+        match read_line_capped(&mut reader, MAX_LINE).unwrap() {
+            Some(Line::Text(text)) => assert_eq!(text, "{\"b\":2}"),
+            _ => panic!("the second line did not survive"),
+        }
+        assert!(read_line_capped(&mut reader, MAX_LINE).unwrap().is_none());
+    }
+
+    /// `#418`: killing only the direct child left the real server running when it was started
+    /// through `npx`/`sh -c` — the grandchild held the stdout pipe, so the reader thread stayed
+    /// blocked on it for the life of the process. The server is in its own process group now and
+    /// the drop takes the tree with it.
+    #[cfg(unix)]
+    #[test]
+    fn dropping_a_connection_kills_the_grandchild_holding_the_pipe() {
+        if !have_python() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let fake = script(dir.path(), "fake.py", FAKE);
+        let pid_file = dir.path().join("grandchild.pid");
+        let wrapper = format!(
+            "#!/bin/sh\nsleep 300 &\necho $! > {}\nexec python3 {}\n",
+            pid_file.display(),
+            fake.display()
+        );
+        let path = script(dir.path(), "wrapper.sh", &wrapper);
+        let mut spec = spec(&fake, 10);
+        spec.command = "sh".into();
+        spec.args = vec![path.to_string_lossy().into_owned()];
+        let (server, tools) = Server::start(&spec, dir.path(), dir.path(), DEFAULT_TEST_TIMEOUT)
+            .expect("the wrapped server still speaks the protocol");
+        assert_eq!(tools.len(), 2);
+        let pid: u32 = std::fs::read_to_string(&pid_file)
+            .expect("the wrapper recorded its child")
+            .trim()
+            .parse()
+            .expect("a pid");
+        assert!(pid_alive(pid), "the grandchild is running");
+
+        drop(server);
+
+        // The group kill is synchronous inside `Drop`, but a pid can linger as a zombie if it was
+        // not reaped by its own parent; `pid_alive` treats a zombie as gone.
+        for _ in 0..50 {
+            if !pid_alive(pid) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!pid_alive(pid), "the grandchild outlived the connection");
+    }
+
+    #[cfg(unix)]
+    fn pid_alive(pid: u32) -> bool {
+        let Ok(pid) = libc::pid_t::try_from(pid) else {
+            return false;
+        };
+        // SAFETY: signal 0 asks the kernel whether the pid exists.
+        let rc = unsafe { libc::kill(pid, 0) };
+        if rc != 0 {
+            return false;
+        }
+        // A zombie still answers signal 0; read its state and call it gone.
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => match stat.rsplit_once(')') {
+                Some((_, rest)) => !rest.trim_start().starts_with('Z'),
+                None => true,
+            },
+            Err(_) => false,
+        }
     }
 
     #[test]
