@@ -8,6 +8,20 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Fixed
 
+- **A `kill` that arrives the moment `/tasks` shows a run is caught** (`#432`). `follow_signals`
+  spawned the `SIGTERM` stream inside a task, so the handler was installed whenever the runtime got
+  round to polling it — sometimes after the entry already said `running`. A signal landing in that
+  window took the default action and ended the process outright, leaving a row that claimed to be
+  alive behind a dead pid, and the transcript with no record of the stop. `signal()` registers the
+  handler before it returns, so the install is synchronous now and only the wait is spawned.
+  Measured with a harness that starts a background run and signals the instant its entry appears,
+  under CPU saturation: **2 of 30 lost the stop before, 0 of 30 after**.
+- **The MCP teardown test waits for the tree instead of one second** (`#432`, tests only). The pid
+  check is a proxy for "the grandchild holding the pipe is gone", and a reaped-by-its-own-parent
+  pid can take longer than a second to disappear on a loaded runner — which failed the whole-suite
+  run about once in ten and never failed alone. The window is ten seconds, and the message names
+  how long it waited.
+
 - **Redaction sees a whole secret, and a cut never publishes half of one** (`#414`, `#415`). The
   output cap ran before the `redact-secrets` hook, and it cut on a character boundary — so a token
   that ended at `max_output_bytes` reached the redactor already half-written, and no length-bounded
