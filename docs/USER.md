@@ -728,6 +728,19 @@ answer unblocks it; the inner tool leaves no row of its own (`#369`). Before tha
 call's "not answered" was collapsed into an ordinary failure: the turn carried on, nothing appeared
 in `eclipse approve`, and the model was told something was waiting when nothing was.
 
+**Where a pause is possible, and where it is not.** A pause needs a turn that can stop and a later
+process that can pick it up:
+
+| the call came from | what happens |
+|---|---|
+| the model's own turn, or a `tool_call` inside it | it pauses: the row is recorded, the turn ends with status 3 |
+| inside a `script` (the tool bridge) | **refused**, and the child is told why: a script is mid-execution, the parent turn is inside the `script` call, so there is no boundary to stop at. Make the call from the model's turn; approving afterwards cannot resume a child that has already exited |
+| a `delegate` child | the child's own turn pauses and the row lands in the **child's** session, whose id the parent is told. Approving it does not resume anything either — re-issue the `delegate` call and the approved answer is waiting for it |
+
+A row is worth having wherever it can be written: it is the record of what was asked. What a pause
+adds is the ability to answer *into* the run that asked — and a call from inside a script has neither,
+because the process that asked is gone by the time anyone reads it.
+
 Three things it will not do:
 
 - **Guess.** A call nobody answered is never treated as approved, and resuming without an answer

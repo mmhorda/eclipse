@@ -136,7 +136,26 @@ impl Bridge {
                     .registry
                     .dispatch_scoped(&req.name, &raw, scope.approver, None, scope.run)
                     .await;
-                let response = if outcome.is_error {
+                // `#453`: a scripted call has nowhere to pause — the parent turn is inside the
+                // `script` call, so there is no boundary to stop at and no later process that can
+                // resume the child. Answering "waiting for an answer" would be a lie the child can
+                // never resolve, so this says what happened: the call was refused, and the route
+                // that can wait is the model's own turn.
+                let refused = outcome.deferred.then(|| {
+                    format!(
+                        "`{}` needs your approval, and a call from inside a script cannot wait for \
+                         one: it was refused. Make the call from the model's turn, where it can \
+                         pause, or run it yourself once you have decided.",
+                        req.name
+                    )
+                });
+                let response = if let Some(reason) = refused.as_deref() {
+                    Response {
+                        ok: false,
+                        output: None,
+                        error: Some(reason),
+                    }
+                } else if outcome.is_error {
                     Response {
                         ok: false,
                         output: None,
@@ -426,6 +445,41 @@ mod tests {
         assert!(
             answer.contains("declined"),
             "the bridge is a transport, not a privilege: {answer}"
+        );
+    }
+
+    /// `#453`: a deferred call reached from inside a script is refused, and it says so. The turn
+    /// cannot pause there, so "waiting for an answer" would name a wait nothing will ever end.
+    #[tokio::test]
+    async fn a_call_that_needs_an_answer_is_refused_because_a_script_cannot_wait() {
+        struct Defering;
+        #[async_trait::async_trait]
+        impl crate::tools::Approver for Defering {
+            async fn decide(
+                &self,
+                _call: &crate::approvals::Pending,
+            ) -> crate::approvals::Decision {
+                crate::approvals::Decision::Defer
+            }
+        }
+        let answer = with_child(
+            Policy::Ask,
+            &Defering,
+            r#"{"name":"echo","arguments":{"msg":"hi"}}"#,
+        )
+        .await;
+        assert!(answer.contains("\"ok\":false"), "{answer}");
+        assert!(
+            answer.contains("cannot wait"),
+            "the refusal names the reason: {answer}"
+        );
+        assert!(
+            !answer.contains("is not approved yet"),
+            "and does not claim something is waiting: {answer}"
+        );
+        assert!(
+            !answer.contains("echo: hi"),
+            "the tool did not run: {answer}"
         );
     }
 
