@@ -197,11 +197,43 @@ pub async fn serve(prepared: Prepared, router: axum::Router, banner: &str) -> Re
         .with_context(|| format!("cannot bind {}", prepared.addr))?;
     println!("{} on http://{}", banner, listener.local_addr()?);
     axum::serve(listener, router)
-        .with_graceful_shutdown(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
+        .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
+}
+
+/// Resolve when the process is asked to stop, so the server drains instead of dying.
+///
+/// `SIGINT` was the only arm (`#425`). `systemctl stop`, `docker stop` and a `kill` all send
+/// `SIGTERM`, and a process with no handler for it is terminated immediately — an in-flight run
+/// loses its `RunScope` cleanup, its tool process groups and its session write, and the operator
+/// sees a clean stop that left the state directory mid-turn.
+async fn shutdown_signal() {
+    // On a platform without unix signals there is nothing to listen for beyond Ctrl-C.
+    let signalled = async {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{signal, SignalKind};
+            match signal(SignalKind::terminate()) {
+                Ok(mut term) => {
+                    term.recv().await;
+                }
+                Err(e) => {
+                    eprintln!("cannot listen for SIGTERM ({e}); Ctrl-C still stops the server");
+                    std::future::pending::<()>().await;
+                }
+            }
+        }
+        #[cfg(not(unix))]
+        std::future::pending::<()>().await;
+    };
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = signalled => {}
+    }
+    // Straight to stderr: the point of the message is that a stop is not a crash, and a log line
+    // through the usual sink is the one thing that may not have been flushed yet.
+    eprintln!("stopping: no new requests, in-flight runs are draining");
 }
 
 #[cfg(test)]

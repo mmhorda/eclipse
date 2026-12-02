@@ -16,6 +16,24 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   handler before it returns, so the install is synchronous now and only the wait is spawned.
   Measured with a harness that starts a background run and signals the instant its entry appears,
   under CPU saturation: **2 of 30 lost the stop before, 0 of 30 after**.
+- **The dashboard drains on `SIGTERM`, not only on Ctrl-C** (`#425`). What `systemctl stop` and a
+  container runtime send was killing the process outright, with in-flight runs, their tool process
+  groups and their session writes still open — a clean stop that left the state directory mid-turn.
+- **`/healthz` tells an anonymous caller only that it is up** (`#425`). The route is unauthenticated
+  by design, and it was answering the version, whether a provider is configured, when the model was
+  last reachable and the *names of failing cron jobs* to anyone who could reach the port. A job is
+  often named after what it backs up. The report is behind the login; a probe gets `{"status":"ok"}`.
+- **`Authorization: bearer …` is accepted** (`#425`). The scheme was matched case-sensitively, so the
+  lowercase form RFC 7235 allows — and that several SDKs and curl examples emit — got a 401.
+- **The browser cannot choose an unbounded turn count** (`#425`). `max_iterations` from the page
+  refused only 0, so anything driving that route could ask for a bound that holds the model for as
+  long as it liked. It is refused above 200, with the ceiling named.
+- **Sign-in no longer runs PBKDF2 on an async worker** (`#425`). One attempt is milliseconds of CPU;
+  a burst occupied every worker, and the throttle meant to slow an attacker was waiting behind the
+  attacker's own attempts. The cron listing reads on the blocking pool for the same reason.
+- **`/v1` refuses `n` other than 1 and says what it does not report** (`#425`). `n` was not parsed,
+  so a client asking for three choices got one silently. The reply's missing `usage` and its always
+  `"stop"` `finish_reason` are now documented rather than implied.
 - **A script no longer shadows a real command under `shell`** (`#427`). The scripts directory was
   first on the `PATH` a `shell` call runs with, and `write_file` is `allow` — so a model-written
   script named `git` ran in place of the real `git` under every later `shell` call, including one
