@@ -8,6 +8,19 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Fixed
 
+- **The interface gives the terminal back when it is killed** (`#410`). Raw mode and bracketed paste
+  are turned on by `ratatui::init_with_options` and turned off by `Drop`, and a `kill` or a
+  `systemctl stop` never runs destructors: the reader was left with echo off and `?2004h` set, in a
+  shell that looked broken until they ran `reset`. `SIGTERM`, `SIGHUP` and `SIGINT` are now caught
+  and recorded in an atomic — all a handler may touch — and the loop leaves the way `q` does, so the
+  guard restores the terminal and one line says what happened. Ctrl-C is unaffected: raw mode turns
+  `ISIG` off, so the keyboard's Ctrl-C arrives as a key event, not a signal; `SIGINT` is caught only
+  for `kill -INT`. Verified in a real pty: with the handler, paste is disabled and the process exits
+  0; without it, `?2004h` stays set and the process dies of signal 15.
+- **The interface cannot outlive its input** (`#413`). `spawn_input` stopped on a crossterm error
+  without telling anyone, and the loop only exits on `Disconnected` — which never arrives, because
+  `run` holds a sender clone for its whole body. The result was an interface redrawing a prompt that
+  could not hear anything, with no way out. The reader sends a `Quit` before it goes.
 - **A settings file is no longer truncated on the way to being replaced** (`#408`). Every writer
   opened the target with `truncate(true)`, which is two operations on disk: the size goes to zero,
   then the bytes arrive. Everything in between is a file a reader can open, so a crash, a full disk

@@ -28,6 +28,7 @@ use ratatui::crossterm::event::{
 use ratatui::crossterm::execute;
 use ratatui::widgets::Widget as _;
 use std::io::Write as _;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,6 +37,9 @@ use std::time::Duration;
 pub enum UiEvent {
     Key(KeyEvent),
     Paste(String),
+    /// The reader thread is finished: no keystroke is ever going to arrive, so the interface must
+    /// not keep drawing a prompt it cannot hear (`#413`).
+    Quit,
     Agent(AgentEvent),
     /// A run ended: the session id, or a message for the transcript.
     Done(Result<String, String>),
@@ -209,6 +213,56 @@ pub struct Setup {
     pub reasoning: Option<ReasoningSetup>,
 }
 
+/// Set by the terminating-signal handler. An atomic because that is the whole of what a signal
+/// handler may touch: no allocation, no lock, no `std::io`.
+#[cfg(unix)]
+static TERMINATING: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn note_termination(_: libc::c_int) {
+    // `SeqCst` on both sides: the store is what the loop's load is waiting for, and the cost of one
+    // atomic per signal is not a cost.
+    TERMINATING.store(true, Ordering::SeqCst);
+}
+
+/// Ask to be told about `SIGTERM`, `SIGHUP` and `SIGINT` instead of dying in the middle of a frame.
+///
+/// `#410`: `ratatui::init_with_options` puts the terminal in raw mode and turns bracketed paste on,
+/// and the only thing that gives it back is `Drop`. A `kill` or a `systemctl stop` terminates the
+/// process without running destructors, so the reader is left with echo off and `?2004h` set, in a
+/// shell that looks broken until they run `reset`.
+///
+/// `SIGINT` is here for `kill -INT` and nothing else: the keyboard's Ctrl-C never becomes a signal,
+/// because raw mode turns `ISIG` off and crossterm delivers it as a key event. Handling it costs
+/// one comparison and closes the hole where a script or a supervisor signals with the wrong number
+/// and gets the dirty terminal anyway.
+#[cfg(unix)]
+fn catch_termination() {
+    // SAFETY: the handler only stores to a static atomic, which is async-signal-safe. The previous
+    // handler is dropped deliberately: the default for both is "die now", and that is the thing
+    // being replaced.
+    unsafe {
+        for signal in [libc::SIGTERM, libc::SIGHUP, libc::SIGINT] {
+            libc::signal(signal, note_termination as *const () as libc::sighandler_t);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn catch_termination() {}
+
+/// Whether a terminating signal has been caught since this process started.
+fn terminating() -> bool {
+    #[cfg(unix)]
+    {
+        TERMINATING.load(Ordering::SeqCst)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
 /// Run the interface until the user quits. Blocking: call it from `block_in_place` (or a
 /// thread of its own) on a multi-threaded runtime.
 pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow::Result<()> {
@@ -231,6 +285,9 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
         spawner,
         reasoning,
     } = setup;
+    // Before the terminal is touched, so there is no window where raw mode is on and the signal
+    // that arrives is still the default one.
+    catch_termination();
     let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
     spawn_input(tx.clone());
 
@@ -310,9 +367,23 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     paint(&mut terminal, &mut app)?;
 
     while !app.quit {
+        // `#410`: a `kill` or a `systemctl stop` does not run `Drop`, so the terminal would keep
+        // raw mode and bracketed paste — echo off and `?2004h` still set — until the reader typed
+        // `reset`. The handler only records that the signal happened; leaving here is the same path
+        // `q` takes: the guard restores the terminal and one line says what happened.
+        if terminating() {
+            break;
+        }
         let event = rx.recv_timeout(Duration::from_millis(90));
+        if terminating() {
+            break;
+        }
         let mut redraw = false;
         match event {
+            // The reader thread died (`#413`). The sender clone this function holds keeps the
+            // channel connected forever, so `Disconnected` never arrives and the old loop spun at
+            // 90 ms a tick with no input and no way out; the thread says so instead.
+            Ok(UiEvent::Quit) => break,
             Ok(UiEvent::Tick) => {
                 app.ticks = app.ticks.wrapping_add(1);
                 // The badge is read once a second rather than every tick: it changes about as
@@ -773,14 +844,23 @@ fn spawn_input(tx: Sender<UiEvent>) {
                 // say — and there is nothing for it to mean here: the pointer is the terminal's.
                 // Resize is handled by the next draw: the layout is recomputed anyway.
                 Ok(_) => {}
-                Err(_) => break,
+                // `#413`: crossterm failed, so this thread is done and no key will ever arrive
+                // again. Tell the loop rather than leaving it to spin: it holds a sender of its
+                // own, so it will never see `Disconnected`.
+                Err(_) => {
+                    let _ = tx.send(UiEvent::Quit);
+                    break;
+                }
             },
             Ok(false) => {
                 if tx.send(UiEvent::Tick).is_err() {
                     break;
                 }
             }
-            Err(_) => break,
+            Err(_) => {
+                let _ = tx.send(UiEvent::Quit);
+                break;
+            }
         }
     });
 }
@@ -1530,6 +1610,31 @@ fn command(app: &mut App, cmd: &str) -> Command {
 
 #[cfg(test)]
 mod tests {
+    /// `#413`'s premise, which is why the fix is a message and not a disconnect: `run` holds a
+    /// sender of its own for the whole loop, so `Disconnected` never arrives. An input thread that
+    /// died silently used to leave the interface spinning at 90 ms a tick, drawing a prompt that
+    /// could not hear anything and offering no way out.
+    #[test]
+    fn a_sender_the_loop_still_holds_keeps_the_channel_connected() {
+        use std::time::Duration as D;
+        let (tx, rx) = std::sync::mpsc::channel::<UiEvent>();
+        let held_by_the_loop = tx.clone();
+        // The reader thread's own sender goes away, exactly as it does when that thread ends.
+        drop(tx);
+        assert!(
+            matches!(
+                rx.recv_timeout(D::from_millis(1)),
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+            ),
+            "with the loop's sender alive there is no Disconnected to break on"
+        );
+        drop(held_by_the_loop);
+        assert!(matches!(
+            rx.recv_timeout(D::from_millis(1)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+
     use super::*;
     use crate::status::Status;
     use eclipse_core::usage::TurnUsage;
