@@ -8,7 +8,15 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Fixed
 
-
+- **`read_file` refuses a FIFO instead of hanging the turn** (`#416`). The "not a regular file" check
+  ran *after* `open(2)`, and opening a FIFO with no writer blocks until somebody writes — so the check
+  was never reached, the tool call and the turn hung, and a blocking-pool thread went with them.
+  `/dev/stdin` is confined, but a FIFO inside the workspace is not, so this was reachable. The stat
+  now comes first and anything that is not a regular file is refused before it is opened. The same
+  tool answered a *binary* file with lossy garbage when it was over `max_output_bytes` and with an
+  error when it was under — one file, two answers depending on size, and the model reasoned about the
+  garbage. Not-UTF-8 is an error at any size now; the only exception is the character the cap cut in
+  half, whose prefix is kept.
 - **A remote MCP tool name can no longer break every request** (`#373`). A server names its own
   tools, and those names were registered as published — straight into the `tools` array of every
   chat request. An OpenAI-compatible endpoint rejects the *whole request* with a 400 on the first
