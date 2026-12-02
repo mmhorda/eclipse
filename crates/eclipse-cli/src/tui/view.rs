@@ -12,6 +12,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block as Box_, BorderType, Clear, Paragraph, Wrap};
 use ratatui::Frame;
+use unicode_width::UnicodeWidthStr;
 
 const ACCENT: Color = rgb(eclipse_core::palette::ACCENT);
 /// The two ends of the wordmark's gradient: warm cream at the top of the letters, amber at the
@@ -1111,11 +1112,14 @@ fn composer(f: &mut Frame, app: &App, area: Rect) {
         None
     };
 
-    // Keep the cursor on screen: show the tail of a long line, not its head.
+    // Keep the cursor on screen: show the tail of a long line, not its head. Everything here is
+    // counted in terminal *cells*, not `char`s — a CJK character or an emoji is one `char` and two
+    // cells, so counting chars put the hardware cursor left of the real insertion point and made
+    // `truncate` clip a wide line short of the edge (`#409`).
     let room = area.width.saturating_sub(2) as usize;
     let chars: Vec<char> = app.input.chars().collect();
     let cursor = app.cursor.min(chars.len());
-    let first = cursor.saturating_sub(room.saturating_sub(1));
+    let (first, before_cursor) = prompt_window(&chars, cursor, room);
     let shown: String = chars[first..].iter().collect();
     let shown = truncate(&shown, room);
 
@@ -1125,7 +1129,7 @@ fn composer(f: &mut Frame, app: &App, area: Rect) {
     }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
     if !app.busy() && app.approval.is_none() {
-        let x = area.x + 2 + (cursor - first) as u16;
+        let x = area.x + 2 + before_cursor as u16;
         let x = x.min(area.x + area.width.saturating_sub(1));
         f.set_cursor_position((x, area.y));
     }
@@ -1319,15 +1323,53 @@ fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Cut to `width` characters with an ellipsis, on a character boundary.
+/// Where to start showing a `room`-cell-wide input line, and how many cells lie between that start
+/// and the cursor: `(first char, cells before the cursor)`.
+///
+/// In cells, because a wide character is one `char` and two columns (`#409`). The tail is kept
+/// rather than the head, so the cursor is always visible; one cell is reserved for the character
+/// under it.
+fn prompt_window(chars: &[char], cursor: usize, room: usize) -> (usize, usize) {
+    let cursor = cursor.min(chars.len());
+    let tail = room.saturating_sub(1);
+    let mut cells = 0;
+    let mut first = cursor;
+    while first > 0 {
+        let w = unicode_width::UnicodeWidthChar::width(chars[first - 1]).unwrap_or(0);
+        if cells + w > tail {
+            break;
+        }
+        cells += w;
+        first -= 1;
+    }
+    (first, cells)
+}
+
+/// The longest prefix of `s` that fits in `width` cells, and the rest.
+fn split_at_cells(s: &str, width: usize) -> (String, String) {
+    let mut head = String::new();
+    let mut used = 0;
+    let mut at = s.len();
+    for (i, ch) in s.char_indices() {
+        let w = unicode_width::UnicodeWidthChar::width(ch).unwrap_or(0);
+        if used + w > width {
+            at = i;
+            break;
+        }
+        head.push(ch);
+        used += w;
+    }
+    (head, s[at..].to_string())
+}
+
+/// Cut to `width` terminal cells with an ellipsis, on a character boundary.
 fn truncate(s: &str, width: usize) -> String {
-    if s.chars().count() <= width {
+    if unicode_width::UnicodeWidthStr::width(s) <= width {
         return s.to_string();
     }
     let keep = width.saturating_sub(1);
-    let mut out: String = s.chars().take(keep).collect();
-    out.push('…');
-    out
+    let (head, _) = split_at_cells(s, keep);
+    head + "…"
 }
 
 /// Word-wrap to `width`, honouring existing newlines and cutting words that are longer
@@ -1342,33 +1384,41 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
         }
         let mut line = String::new();
         for word in para.split(' ') {
-            let w = word.chars().count();
+            // Cells, not chars: a paragraph of CJK wrapped by `chars().count()` came out twice as
+            // wide as the pane and was clipped at the right edge (`#409`).
+            let w = UnicodeWidthStr::width(word);
             if line.is_empty() {
-                if w <= width {
-                    line = word.to_string();
-                } else {
-                    let mut rest: Vec<char> = word.chars().collect();
-                    while rest.len() > width {
-                        out.push(rest[..width].iter().collect());
-                        rest = rest[width..].to_vec();
+                let mut word = word.to_string();
+                while UnicodeWidthStr::width(word.as_str()) > width {
+                    let (head, rest) = split_at_cells(&word, width);
+                    if head.is_empty() {
+                        // A character wider than the whole line (a lone wide char in a 1-cell
+                        // pane): put it on its own line rather than looping forever.
+                        out.push(word.clone());
+                        word = String::new();
+                        break;
                     }
-                    line = rest.into_iter().collect();
+                    out.push(head);
+                    word = rest;
                 }
-            } else if line.chars().count() + 1 + w <= width {
+                line = word;
+            } else if UnicodeWidthStr::width(line.as_str()) + 1 + w <= width {
                 line.push(' ');
                 line.push_str(word);
             } else {
                 out.push(std::mem::take(&mut line));
-                line = word.to_string();
-                if line.chars().count() > width {
-                    let mut rest: Vec<char> = line.chars().collect();
-                    line.clear();
-                    while rest.len() > width {
-                        out.push(rest[..width].iter().collect());
-                        rest = rest[width..].to_vec();
+                let mut word = word.to_string();
+                while UnicodeWidthStr::width(word.as_str()) > width {
+                    let (head, rest) = split_at_cells(&word, width);
+                    if head.is_empty() {
+                        out.push(word.clone());
+                        word = String::new();
+                        break;
                     }
-                    line = rest.into_iter().collect();
+                    out.push(head);
+                    word = rest;
                 }
+                line = word;
             }
         }
         if !line.is_empty() {
@@ -1381,6 +1431,66 @@ pub fn wrap(text: &str, width: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `#409`: a CJK character or an emoji is one `char` and two terminal cells. Counting chars
+    /// made the wrapper produce lines twice as wide as the pane, which were then clipped at the
+    /// right edge — so the reader lost the end of every wide paragraph.
+    #[test]
+    fn a_wrapped_paragraph_fits_the_pane_in_cells_not_chars() {
+        let para = "中文中文中文中文中文中文中文中文中文中文";
+        for width in [4usize, 9, 20, 41] {
+            let lines = wrap(para, width);
+            for line in &lines {
+                assert!(
+                    UnicodeWidthStr::width(line.as_str()) <= width,
+                    "a {}-cell pane got a {}-cell line: {line:?}",
+                    width,
+                    UnicodeWidthStr::width(line.as_str())
+                );
+            }
+            // And nothing was dropped on the way: cells in, cells out.
+            let out: usize = lines
+                .iter()
+                .map(|l| UnicodeWidthStr::width(l.as_str()))
+                .sum();
+            assert_eq!(out, UnicodeWidthStr::width(para), "width {width}");
+        }
+    }
+
+    #[test]
+    fn truncate_counts_cells_so_a_wide_line_stops_at_the_edge() {
+        // Six wide characters are twelve cells; a five-cell field holds two of them and the ellipsis.
+        assert_eq!(truncate("中文中文中文", 5), "中文…");
+        assert_eq!(
+            UnicodeWidthStr::width(truncate("中文中文中文", 5).as_str()),
+            5
+        );
+        // A string that fits is returned untouched, wide or not.
+        assert_eq!(truncate("中文", 4), "中文");
+        assert_eq!(truncate("abc", 3), "abc");
+        // Narrow text keeps the old behaviour.
+        assert_eq!(truncate("abcdef", 4), "abc…");
+        // An emoji is two cells as well.
+        assert_eq!(UnicodeWidthStr::width(truncate("🙂🙂🙂", 3).as_str()), 3);
+    }
+
+    /// The cursor is placed from this, so it is the bug in `#409` in its purest form: with the
+    /// cursor after two wide characters the cell offset is 4, not 2.
+    #[test]
+    fn the_prompt_window_measures_the_cursor_in_cells() {
+        let wide: Vec<char> = "中文中文".chars().collect();
+        // Everything visible: the window starts at 0 and the cursor is 4 cells in.
+        assert_eq!(prompt_window(&wide, 2, 20), (0, 4));
+        // A five-cell field keeps the tail: two wide characters (4 cells) fit in the 4 cells left
+        // after reserving one, so the window starts at char 2 and the cursor is 4 cells from it.
+        assert_eq!(prompt_window(&wide, 4, 5), (2, 4));
+        // Narrow text is unaffected.
+        let narrow: Vec<char> = "abcdef".chars().collect();
+        assert_eq!(prompt_window(&narrow, 6, 20), (0, 6));
+        assert_eq!(prompt_window(&narrow, 6, 4), (3, 3));
+        // A cursor past the end is clamped, not trusted.
+        assert_eq!(prompt_window(&narrow, 99, 20), (0, 6));
+    }
 
     /// The launch hints are the only place `!command` is ever advertised, so they have to name it
     /// — and keep naming it when the terminal is too narrow for the full sentence (#217).

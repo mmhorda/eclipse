@@ -449,6 +449,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing-subscriber",
+ "unicode-width",
 ]
 
 [[package]]
