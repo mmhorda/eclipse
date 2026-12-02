@@ -897,8 +897,11 @@ fn the_fitting_measurements_are_characters() {
 #[test]
 fn a_picture_and_its_description_reach_the_handoff() {
     let photo = |question: &str, seen: Option<&str>| {
-        let mut image =
-            crate::message::ImagePart::new("shot.png", "image/png", "data:image/png;base64,AAAA");
+        let mut image = crate::message::ImagePart::new(
+            "shot.png",
+            "image/png",
+            "data:image/png;base64,iVBORw0KGgo=",
+        );
         image.seen = seen.map(str::to_string);
         Message::user(question).with_image(image)
     };
