@@ -73,7 +73,19 @@ for anything that belongs in this session's conversation."
             }
             "patch" => {
                 let old = str_arg(&args, "old")?;
-                let text = args["text"].as_str().unwrap_or("");
+                // `#420`: an absent `text` is the documented way to delete an entry, but a `text`
+                // that is *not a string* collapsed to `""` down the same path — so `{"action":
+                // "patch", "old": "x", "text": 5}` deleted an entry, silently, under a policy that
+                // never asks. Absent still means delete; present-and-wrong is refused.
+                let text = match args.get("text") {
+                    None | Some(Value::Null) => "",
+                    Some(Value::String(s)) => s.as_str(),
+                    Some(_) => {
+                        return Err(ToolError::InvalidArgs(
+                            "`text` must be a string; omit it to delete the entry".into(),
+                        ))
+                    }
+                };
                 let outcome = self.memory.patch(old, text).map_err(fail)?;
                 Ok(outcome.describe())
             }
@@ -120,6 +132,38 @@ mod tests {
 
     fn tool(dir: &std::path::Path, budget: usize) -> MemoryTool {
         MemoryTool::new(Memory::new(dir.join("MEMORY.md"), budget))
+    }
+
+    /// `#420`: a `text` that is not a string used to reach `patch` as `""` — the same value as
+    /// "omitted", which the schema documents as *delete*. So a malformed call deleted an entry, and
+    /// `memory` is an `allow` tool: no prompt, no undo.
+    #[tokio::test]
+    async fn a_patch_with_a_text_that_is_not_a_string_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = tool(tmp.path(), 1000);
+        t.call(json!({"action": "add", "text": "Max runs two servers"}))
+            .await
+            .unwrap();
+
+        for wrong in [json!(5), json!(true), json!(["a"]), json!({"a": 1})] {
+            let err = t
+                .call(json!({"action": "patch", "old": "two servers", "text": wrong}))
+                .await
+                .expect_err("a non-string text must not be taken as a delete");
+            assert!(err.to_string().contains("must be a string"), "{err}");
+        }
+        let out = t.call(json!({"action": "list"})).await.unwrap();
+        assert!(
+            out.contains("Max runs two servers"),
+            "the entry is untouched: {out}"
+        );
+
+        // Omitting it is the documented delete, and still works.
+        t.call(json!({"action": "patch", "old": "two servers"}))
+            .await
+            .unwrap();
+        let out = t.call(json!({"action": "list"})).await.unwrap();
+        assert!(out.contains("memory is empty"), "{out}");
     }
 
     #[tokio::test]
