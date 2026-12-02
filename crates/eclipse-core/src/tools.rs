@@ -528,8 +528,11 @@ impl ToolRegistry {
     /// rule), so `mcp_*` would match nothing; `plugin:mcp:*` is the spelling that says what it
     /// means, and it is the shipped default.
     ///
-    /// A wildcard that matches nothing is not a typo: `plugin:mcp:*` on a box with no MCP server
-    /// is a filter with an empty set, not a mistake, so only a literal name is reported.
+    /// A **source filter** that matches nothing is not a typo: `plugin:mcp:*` on a box with no MCP
+    /// server is a filter over an empty set, and warning on every run would train the reader to
+    /// ignore the warning. Source labels are the patterns that carry a `:` (`plugin:mcp:*`,
+    /// `plugin:greeter`); a plain name pattern that matches nothing — `note_*`, `shellish` — is
+    /// still a mistake in the file and is still reported.
     pub fn defer(&mut self, patterns: &[String]) -> Vec<String> {
         let mut unknown = Vec::new();
         let mut deferred = Vec::new();
@@ -543,7 +546,7 @@ impl ToolRegistry {
                 })
                 .map(|(name, _)| name.clone())
                 .collect();
-            if matched.is_empty() && !pattern.ends_with('*') {
+            if matched.is_empty() && !pattern.contains(':') {
                 unknown.push(pattern.clone());
             }
             deferred.extend(matched);
@@ -2051,8 +2054,11 @@ mod tests {
             !bare.names().iter().any(|n| n == "tool_search"),
             "nothing deferred, nothing registered to reach it"
         );
-        // A literal name that matches nothing still is a typo, and says so.
+        // A name pattern that matches nothing is still a typo, wildcard or not, and says so.
         assert_eq!(bare.defer(&["nosuchtool".to_string()]), ["nosuchtool"]);
+        assert_eq!(bare.defer(&["note_*".to_string()]), ["note_*"]);
+        // A source filter over nothing is not: that is the shipped default on a box with no MCP.
+        assert!(bare.defer(&["plugin:nowhere:*".to_string()]).is_empty());
     }
 
     struct Other;
