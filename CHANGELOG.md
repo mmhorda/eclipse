@@ -16,6 +16,13 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   handler before it returns, so the install is synchronous now and only the wait is spawned.
   Measured with a harness that starts a background run and signals the instant its entry appears,
   under CPU saturation: **2 of 30 lost the stop before, 0 of 30 after**.
+- **A call that needs an answer, made from inside a script, is refused and told why** (`#453`). The
+  bridge answered a deferral with "not approved yet; the call is waiting for an answer" — but a
+  script is mid-execution and the parent turn is inside the `script` call, so there is no boundary
+  to pause at and nothing would ever answer. It says the call was refused, and that the route which
+  can wait is the model's own turn. `docs/USER.md` now has the three routes side by side: a model's
+  call pauses, a script's is refused, a `delegate` child's pauses in the child's session and is
+  settled there rather than resuming anything on its own.
 - **A cassette is written for its owner only, and says what it is** (`#456`). `Cassette::save`
   used `fs::write`, so a recording landed at the umask's 0644 — and a cassette is the run verbatim:
   every message of every request it recorded, the tool surface, the replies. It is created `0600`
