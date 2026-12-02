@@ -802,12 +802,31 @@ pub(crate) fn str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, ToolErr
 /// Write `content` beside `path` and rename it over, so a reader sees the old file or the new
 /// one and a crash leaves no half-written file. `patch` and `skill_manage` both edit in place;
 /// one implementation, so neither can be the one that truncates on a full disk.
+///
+/// `#374`: a rename does not carry over two things about the file it replaces.
+///
+/// **The mode.** The temp file was written with the umask's default and renamed into place, so
+/// patching an executable script left it `0644` — `./run.sh`, and anything on the scripts `PATH`,
+/// stopped working, silently, while the edit reported success. The mode belongs to the file, not to
+/// the write.
+///
+/// **The link.** `patch` edits the file it was pointed at. Writing through a symlink and leaving the
+/// link in place is what someone editing `link -> real` means; replacing the link with a regular file
+/// leaves `real` untouched, which is the opposite of what they asked for. So the target is resolved
+/// first and the link stays a link.
 pub(crate) fn replace_file(path: &Path, content: &str) -> Result<(), ToolError> {
-    let mut tmp = path.as_os_str().to_owned();
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mode = std::fs::metadata(&target).ok().map(|m| m.permissions());
+    let mut tmp = target.as_os_str().to_owned();
     tmp.push(format!(".tmp{}", std::process::id()));
     let tmp = PathBuf::from(tmp);
-    std::fs::write(&tmp, content)
-        .and_then(|_| std::fs::rename(&tmp, path))
+    let wrote = std::fs::write(&tmp, content);
+    let wrote = match (wrote, mode) {
+        (Ok(()), Some(mode)) => std::fs::set_permissions(&tmp, mode),
+        (wrote, _) => wrote,
+    };
+    wrote
+        .and_then(|_| std::fs::rename(&tmp, &target))
         .map_err(|e| {
             let _ = std::fs::remove_file(&tmp);
             ToolError::Failed(format!("cannot write {}: {e}", path.display()))
@@ -3437,5 +3456,48 @@ mod tests {
         let v = serde_json::to_value(registry(Policy::Allow).specs()).unwrap();
         assert_eq!(v[0]["type"], "function");
         assert_eq!(v[0]["function"]["name"], "echo");
+    }
+
+    /// `#374`: `patch` and `skill_manage` write beside the file and rename over it, and the rename
+    /// brought the temp file's default mode with it — an executable script came back `0644`, so
+    /// `./run.sh` and anything on the scripts `PATH` stopped running while the edit said success.
+    #[cfg(unix)]
+    #[test]
+    fn replacing_a_file_keeps_its_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run.sh");
+        std::fs::write(&path, "#!/bin/sh\necho one\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        replace_file(&path, "#!/bin/sh\necho two\n").expect("the edit lands");
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o755, "an executable stays executable");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "#!/bin/sh\necho two\n"
+        );
+    }
+
+    /// The other half of `#374`: editing through a symlink used to replace the *link* with a regular
+    /// file, leaving the real file untouched — the opposite of what "patch this path" means.
+    #[cfg(unix)]
+    #[test]
+    fn replacing_through_a_symlink_edits_the_target_and_keeps_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.sh");
+        let link = dir.path().join("link.sh");
+        std::fs::write(&real, "old\n").unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        replace_file(&link, "new\n").expect("the edit lands");
+
+        let meta = std::fs::symlink_metadata(&link).unwrap();
+        assert!(
+            meta.file_type().is_symlink(),
+            "the link is still a link, not a copy of the file"
+        );
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "new\n");
     }
 }
