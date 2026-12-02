@@ -779,6 +779,11 @@ pub struct ToolsConfig {
     /// The `patch` tool: a targeted edit of a file that already exists. Same default as
     /// `write_file`, because it is the same side effect, more carefully aimed.
     pub patch: Policy,
+    /// The `memory` tool: write a durable fact to `MEMORY.md`, which is loaded into every later
+    /// system prompt of the session. `ask` by default: clean writes still run silently, and only
+    /// writes carrying a verbatim run from a tool result in the same turn prompt (`#482`).
+    /// `allow` skips the taint check; `deny` disables the tool.
+    pub memory: Policy,
     pub shell: Policy,
     pub fetch: Policy,
     /// The `script` tool, which runs a file from the scripts directory. `ask` by default: a
@@ -878,6 +883,7 @@ impl Default for ToolsConfig {
             write_file: Policy::Allow,
             rewrite_guard_bytes: default_rewrite_guard(),
             patch: Policy::Allow,
+            memory: Policy::Ask,
             shell: Policy::Ask,
             fetch: Policy::Ask,
             script: Policy::Ask,

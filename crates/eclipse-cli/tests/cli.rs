@@ -2766,7 +2766,7 @@ fn tools_list_shows_policy_provenance_and_whether_the_model_is_offered_a_tool() 
         "fetch ask builtin yes",
         "script ask builtin yes",
         "search_files allow builtin yes",
-        "memory allow builtin yes",
+        "memory ask builtin yes",
         "skill_view allow builtin yes",
         "skill_manage ask builtin yes",
         "delegate ask builtin yes",

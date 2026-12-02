@@ -2354,9 +2354,30 @@ dispatch refuses ("disabled by policy"). `ask`: the front-end `Approver` is cons
 with a one-line summary; a negative answer returns "the user declined to run" to the
 model. `allow`: runs directly. Defaults: `read_file`, `search_files`, `write_file` and `patch` are
 `allow` — the workspace boundary, not a prompt, is what keeps them honest — and `shell`, `fetch`,
-`script`, `execute_code` and `delegate` are `ask`. The
-dashboard approver and the CLI approver both decline on anything but an explicit
-approval (see below).
+`script`, `execute_code`, `delegate` and `memory` are `ask` (`memory` only asks when its write
+is tainted; see below). The dashboard approver and the CLI approver both decline on anything but
+an explicit approval (see below).
+
+### Memory taint (`#482`)
+
+Because `MEMORY.md` is loaded into every later system prompt of the session, `memory` is
+registered with `[tools] memory = "ask"` (the default) and `MemoryTool::needs_approval` gates
+mutations (`add`, `patch`, `remove`) on **verbatim overlap** with tool results from the current
+user turn (`TurnResults` in `tools_memory.rs`, cleared once at the start of `Agent::drive`):
+
+- **Normalisation and 40-character rule.** Both the candidate text (`text` and `old`) and each
+  non-`memory` tool output from the current turn are normalised by stripping leading reader
+  line-number prefixes (`^\s*\d+[|:]\s*`) and collapsing whitespace runs to a single space. Any
+  contiguous run of `>= 40` characters (`MEMORY_TAINT_MIN_RUN`) that appears verbatim in a tool
+  result from the turn taints the call; `describe_call` then names the source tool, a 60-character
+  clip of that result, and the overlapping span so the person approving can inspect it. A denied
+  write fails before `MemoryTool::call` runs, leaving `MEMORY.md` byte-identical.
+- **Window.** Only the current user turn's tool outputs count. Once the turn completes,
+  `TurnResults` is cleared for the next turn.
+- **Override and honest limit.** Setting `[tools] memory = "allow"` skips the taint gate
+  entirely (and `"deny"` removes the tool). This is a verbatim copy detector, not an intent
+  classifier: **paraphrase escapes it**, and that trade-off is deliberate so normal model prose
+  never prompts.
 
 ### One root, and why not XDG
 

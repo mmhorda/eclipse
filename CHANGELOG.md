@@ -6,6 +6,19 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`memory` writes that copy tool output from the same turn now ask before landing in `MEMORY.md`** (`#482`).
+  `memory` used to be registered unconditionally as `allow` while its writes are injected into every
+  later system prompt of the session, so text copied verbatim from a fetched page or command output
+  persisted across turns without a prompt. It now defaults to `[tools] memory = "ask"` with a
+  per-turn verbatim-overlap gate (`>= 40` normalised characters after collapsing whitespace and
+  stripping reader `123|` / `123:` line prefixes): the model's own prose still runs without
+  friction, while a tainted `add`, `patch` or `remove` prompts showing the source tool and the
+  overlapping span before `MemoryTool::call` touches `MEMORY.md`. `[tools] memory = "allow"`
+  restores the old un-gated behaviour; paraphrase is not detected and deliberately escapes the
+  check.
+
 ## [0.12.5] — 2026-12-02
 
 ### Fixed
