@@ -2426,7 +2426,10 @@ Three rules, in `tools_patch.rs`:
 
 - **One place or nothing.** More than one match is an error naming the line numbers; `replace_all`
   is the only way to mean several. Zero matches writes nothing at all, so there is never a
-  half-applied edit.
+  half-applied edit. "Several" is counted leftmost-first and non-overlapping, like `str::matches`: a
+  needle of repeated lines that would match again inside the match before it (`x\nx\n` in
+  `x\nx\nx\n`) is one match, not two — and the walk that applies them can never meet a hit that
+  begins before the one it just applied (`#367`).
 - **Exact first, then indentation-blind.** When the verbatim match fails, the text is looked for
   line by line with `trim()` on both sides — a model re-indenting a block it quoted from a read
   is the commonest near miss. The span is cut to the needle's shape, so a needle without a

@@ -108,6 +108,15 @@ fn relaxed_occurrences(hay: &str, needle: &str) -> Vec<Hit> {
             continue;
         }
         let start = starts[i];
+        // `#367`: two candidate offsets can overlap — a needle of repeated lines matches again
+        // *inside* the match before it (`x\nx\n` in `x\nx\nx\n` hits at 0 and at the second line).
+        // `splice` walks the hits with a single cursor, so an overlapping start is a slice with its
+        // ends the wrong way round: `before[8..4]`, a panic out of the tool call and into the turn.
+        // Leftmost-first, the way `str::matches` is: a match that begins inside the previous one is
+        // not a second match.
+        if hits.last().is_some_and(|last: &Hit| start < last.end) {
+            continue;
+        }
         let mut end = starts[i + wanted.len()];
         if !needle.ends_with('\n') && end > start && hay.as_bytes()[end - 1] == b'\n' {
             end -= 1;
@@ -139,6 +148,12 @@ pub(crate) fn splice(before: &str, hits: &[Hit], replacement: &str) -> String {
     let mut out = String::with_capacity(before.len() + replacement.len() * hits.len());
     let mut cursor = 0;
     for hit in hits {
+        debug_assert!(
+            hit.start >= cursor,
+            "an edit at {} begins inside the one before it (cursor {}) — `#367`",
+            hit.start,
+            cursor
+        );
         out.push_str(&before[cursor..hit.start]);
         out.push_str(replacement);
         cursor = hit.end;
@@ -394,6 +409,28 @@ mod tests {
             .unwrap();
         assert!(out.contains("2 edit(s)"), "{out}");
         assert_eq!(contents(dir.path(), "a.txt").await, "x = 9\ny = 2\nx = 9\n");
+    }
+
+    /// `#367`: a needle of repeated lines matches at offsets that overlap each other, and
+    /// `replace_all` spliced them with one cursor — `before[8..4]`, which is a panic out of a tool
+    /// call and into the turn. The scan is leftmost-first now, the way `str::matches` is.
+    #[tokio::test]
+    async fn replace_all_does_not_slice_inside_its_own_last_match() {
+        let dir = tempfile::tempdir().unwrap();
+        write(dir.path(), "a.txt", "  x\n  x\n  x\n").await;
+        let out = tool(dir.path())
+            .call(
+                json!({"path": "a.txt", "old_string": "x\nx\n", "new_string": "y\n",
+                         "replace_all": true}),
+            )
+            .await
+            .expect("a repeated needle is a match, not a panic");
+        assert!(out.contains("1 edit(s)"), "{out}");
+        assert_eq!(
+            contents(dir.path(), "a.txt").await,
+            "y\n  x\n",
+            "the two lines it matched, and the third left alone"
+        );
     }
 
     #[tokio::test]
