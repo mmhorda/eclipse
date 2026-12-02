@@ -50,7 +50,9 @@ Usage: ./install.sh [options]
 
   --prefix DIR     install into DIR (default: $ECLIPSE_PREFIX, $ECLIPSE_HOME or ~/.eclipse)
   --uninstall      remove the installed binaries
-  --purge          with --uninstall: also delete the config and state directories
+  --purge          with --uninstall: also delete the whole prefix — config, .env, memory, skills,
+                   plugins, profiles, sessions and workspace — after refusing a prefix that is a
+                   system directory, contains $HOME, or is not an Eclipse install
   --debug          install the debug build instead of release
   --no-build       do not run cargo; install whatever is already in target/ (so after a
                    `git pull` it installs the OLD build; omit it to rebuild first)
@@ -267,7 +269,31 @@ link_binary() {
     fi
 }
 
+# `--purge` deletes $PREFIX itself, and the prefix is the whole install root — config, `.env`,
+# memory, skills, plugins, profiles, sessions, workspace — not a bin directory. That is what turned
+# the documented `--prefix /usr/local` into a system-wide deletion, so a purge has to recognise the
+# tree it is about to remove and refuse anything that is not an Eclipse install of ours.
+#
+# Checked before anything else happens, and on `--dry-run` too: a refused command that still prints
+# a simulated deletion of /usr/local would read like it worked.
+purge_target_is_ours() {
+    case "$PREFIX" in
+        /usr | /usr/local | /opt | /etc | /var | /home | /root)
+            die "--purge refuses $PREFIX: that is a system directory, not an Eclipse root. Delete it yourself if you mean it." ;;
+    esac
+    # `$HOME/` against `$PREFIX/*` is also true when the two are equal, which is the worst case.
+    case "$HOME/" in
+        "$PREFIX"/*)
+            die "--purge refuses $PREFIX: it contains \$HOME ($HOME). Delete it yourself if you mean it." ;;
+    esac
+    [ -f "$STATE_DIR/install.json" ] || [ -f "$CONFIG_DIR/config.toml" ] || die \
+        "--purge refuses $PREFIX: no state/install.json and no config.toml there, so it does not look like an Eclipse install. Delete it yourself if you mean it."
+}
+
 do_uninstall() {
+    if [ "$PURGE" = 1 ]; then
+        purge_target_is_ours
+    fi
     step "uninstalling from $BIN_DIR"
     local removed=0 p
     while IFS= read -r p; do
@@ -334,7 +360,7 @@ do_uninstall() {
             if [ "$FORCE" = 1 ]; then
                 rm -rf "$d"
             else
-                printf '  delete %s and everything in it? [y/N] ' "$d"
+                printf '  delete the whole prefix %s and everything in it? [y/N] ' "$d"
                 read -r answer || answer=""
                 case "$answer" in
                     y|Y|yes|YES) rm -rf "$d" ;;

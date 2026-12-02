@@ -65,39 +65,49 @@ repository; where something is approximate or missing, it says so.
 `install.sh` builds the release binaries and puts them where your shell will find them,
 without needing root and without touching a config that already exists.
 
+`--prefix` is the whole install root, not a bin directory: the binaries go in `<prefix>/bin`, and
+the config, `.env`, memory, skills, plugins, profiles, sessions and workspace live in that same
+directory beside them. Point it at a directory that is yours and has nothing else in it.
+
 ```sh
-./install.sh                       # into ~/.local/bin (or $ECLIPSE_PREFIX/bin)
-./install.sh --prefix /usr/local   # somewhere else, if you can write there
+./install.sh                       # into ~/.eclipse (or $ECLIPSE_PREFIX, $ECLIPSE_HOME)
+./install.sh --prefix /srv/eclipse # somewhere else, if you can write there
 ./install.sh --dry-run             # print every step, change nothing
 ./install.sh --debug               # install the debug build instead of release
 ./install.sh --no-build            # install whatever is already in target/
 ./install.sh --track develop       # follow develop: check the checkout out onto it and record it
 ```
 
-Then configure it. `install.sh` writes a starter `config.toml` under
-`$XDG_CONFIG_HOME/eclipse` (default `~/.config/eclipse`), and `eclipse setup` fills it in by
-asking (see [First run](#first-run)); `eclipse` with nothing configured offers the same thing.
-`config init` never overwrites an existing file — if you want a fresh starter, move the old
-one aside first.
+Then configure it. `install.sh` writes a starter `<prefix>/config.toml` on a first install, and
+continues to use it on every later one — an existing config is never overwritten. `eclipse setup`
+fills it in by asking (see [First run](#first-run)); `eclipse` with nothing configured offers the
+same thing, and `config init` never overwrites an existing file either — if you want a fresh
+starter, move the old one aside first.
 
 To remove it:
 
 ```sh
-./install.sh --uninstall           # remove the two binaries, keep config and sessions
-./install.sh --uninstall --purge   # also delete the config and state directories, asking first
+./install.sh --uninstall           # remove the three binaries and their symlinks, keep the root
+./install.sh --uninstall --purge   # delete the whole prefix, asking first
 ```
 
-`--purge` prints the size of each directory before it asks; `--force` skips the question, so
-it can be scripted. Paths it manages:
-`<prefix>/bin/eclipse`, `<prefix>/bin/eclipse-web`, `$XDG_CONFIG_HOME/eclipse`,
-`$XDG_STATE_HOME/eclipse`.
+`--purge` deletes `<prefix>` itself and **everything in it** — config, `.env`, memory, skills,
+plugins, profiles, sessions, workspace — after printing how big it is. `--force` skips the question,
+so it can be scripted, and that is exactly why the script checks the target first: it refuses a
+prefix that is `/usr`, `/usr/local`, `/opt`, `/etc` or `/var`, one that contains `$HOME`, or one with
+no `state/install.json` and no `config.toml` and so is not an Eclipse install at all. Which is the
+reason `--prefix /usr/local` is the wrong way to put the binaries somewhere else: it would make the
+whole root a system directory. Use the default `~/.eclipse`, or a directory of its own.
+
+Paths it manages: `<prefix>/bin/eclipse`, `<prefix>/bin/eclipse-web`, `<prefix>/bin/eclipse-gateway`,
+their symlinks in `~/.local/bin`, and everything under `<prefix>` on `--purge`.
 
 ### Upgrading
 
-`install.sh` also records the install in `<state>/install.json` (`$XDG_STATE_HOME/eclipse`,
-default `~/.local/state/eclipse`): the **channel** (`source` or `release`), the prefix, the
-checkout it was built from (`workspace`) and its commit, when it was installed, whether it was a
-release or debug build, and the version. `--uninstall` removes it with the binaries. That file
+`install.sh` also records the install in `<prefix>/state/install.json`: the **channel** (`source` or
+`release`), the prefix, the checkout it was built from (`workspace`) and its commit, when it was
+installed, whether it was a release or debug build, and the version. `--uninstall` removes it with
+the binaries. That file
 is how `eclipse upgrade` knows what it is upgrading; an install made before this existed has
 none, so run `install.sh` once more (with `--prefix` if you used one) and the file is written.
 

@@ -16,6 +16,13 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   substituting a description plan by hand, which skipped both the locality check and the manifest's
   `vision = true` claim. The promise in `docs/USER.md` was already the right one; it now has tests
   behind it that go through `Agent::from_config_with_env` with a route off this machine.
+- **`--purge` refuses a directory that is not an Eclipse install** (`#357`). The prefix is the whole
+  install root — config, `.env`, memory, skills, sessions, workspace — and not a bin directory, so
+  the manual's old `--prefix /usr/local` followed by its documented removal ended in
+  `rm -rf /usr/local`. A purge now refuses a system directory (`/usr`, `/usr/local`, `/opt`, `/etc`,
+  `/var`), a directory that contains `$HOME`, or one with no `state/install.json` and no
+  `config.toml` — before it removes a single binary. The install section of `docs/USER.md` says what
+  the prefix is, that a purge deletes all of it, and where the config and install marker live.
 
 ## [0.12.0] — 2026-12-02
 
