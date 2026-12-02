@@ -3169,6 +3169,14 @@ What to expect:
 - A tool whose name is already taken (`read_file`, `write_file` — the reference filesystem server
   has both) is **refused** with a warning that says which name and how to replace it. Use `prefix`
   or `override = true`.
+- **A name the endpoint cannot take is made safe, and you are told.** A server names its own tools,
+  and that name is copied into the `tools` array of every request; an OpenAI-compatible endpoint
+  rejects the *whole request* on the first name outside `[A-Za-z0-9_-]` or longer than 64 characters,
+  which used to leave the session unusable with an error naming the model rather than the server.
+  So `get repo` becomes `get_repo` and a 200-character name is cut to 64, with a note naming the
+  server — the model calls the safe name, and the server is still asked for the one it published.
+  A description is cut at 2000 characters and an input schema over 16 KiB is replaced by a plain
+  object, with `[truncated]` in the description: a tool's prompt cost is paid on every request.
 - A call that does not answer within `timeout_secs` is a tool error and the server is stopped; the
   next call starts a fresh one. A server that crashes is the same story: one failed call, and the
   next call restarts it. Stderr from the server is kept for the error message, so a server that
