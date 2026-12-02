@@ -1,10 +1,16 @@
-//! MCP: model tools from a server that speaks JSON-RPC over stdio.
+//! MCP: model tools from a server that speaks JSON-RPC, over a pipe or over HTTP.
 //!
-//! The plugin model is "a manifest names a process", and MCP fits it exactly: one long-lived
-//! process per `[[mcp]]` entry, spoken to in newline-delimited JSON-RPC 2.0. Three messages do
-//! all the work — `initialize`, `tools/list`, `tools/call` — and everything else in the protocol
-//! (resources, prompts, sampling, roots) is deliberately not implemented: this build adds tools,
-//! and a half-implemented capability is worse than an absent one.
+//! Three messages do all the work — `initialize`, `tools/list`, `tools/call` — and everything else
+//! in the protocol (resources, prompts, sampling, roots) is deliberately not implemented: this build
+//! adds tools, and a half-implemented capability is worse than an absent one.
+//!
+//! **Two transports, one shape.** `transport = "stdio"` (the default) starts a process per `[[mcp]]`
+//! entry and speaks newline-delimited JSON-RPC to its stdin/stdout. `transport = "http"` posts the
+//! same messages to `url` — Streamable HTTP, a JSON body or an event stream back, `Mcp-Session-Id`
+//! carried once the server hands one out (`#502`). The reason is not symmetry: a server that speaks
+//! only HTTP (Home Assistant's `mcp_server`) cannot be reached at all otherwise, and the alternative
+//! — spawning `uvx mcp-proxy` to fake a pipe over HTTP — is a second runtime dependency for a
+//! transport this build can speak itself.
 //!
 //! Three decisions worth knowing:
 //!
@@ -42,12 +48,37 @@ pub const PROTOCOL: &str = "2024-11-05";
 /// How much of a server's stderr is kept for an error message. Enough to see a stack trace start.
 const STDERR_KEEP: usize = 4_000;
 
+/// How this build reaches a server (`#502`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Transport {
+    /// A process this build starts, spoken to over its stdin/stdout in newline-delimited JSON-RPC.
+    #[default]
+    Stdio,
+    /// Streamable HTTP: one `POST` per message, answered with a JSON body or an event stream.
+    Http,
+}
+
+impl Transport {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Transport::Stdio => "stdio",
+            Transport::Http => "http",
+        }
+    }
+}
+
 /// One `[[mcp]]` entry in a plugin manifest.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Spec {
     /// The server's name in `source = "plugin:mcp:<name>"` and in messages.
     pub name: String,
+    /// How to reach it. The default is what every manifest written before `#502` means.
+    #[serde(default)]
+    pub transport: Transport,
+    /// The program to start, for `transport = "stdio"`. Refused on the HTTP transport.
+    #[serde(default)]
     pub command: String,
     #[serde(default)]
     pub args: Vec<String>,
@@ -58,6 +89,16 @@ pub struct Spec {
     /// Where the server runs. Defaults to the workspace, like a plugin command.
     #[serde(default)]
     pub cwd: crate::plugins::Cwd,
+    /// The endpoint for `transport = "http"`. Required there, refused on stdio.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// The **name of an environment variable** holding a bearer token (`token_env = "HA_TOKEN"`).
+    ///
+    /// Never the token itself: `env` already refuses `KEY=VALUE` so a manifest cannot carry a
+    /// secret, and that property has to survive the HTTP transport or a manifest becomes a place
+    /// where credentials are written down (`#502`).
+    #[serde(default)]
+    pub token_env: Option<String>,
     /// Ceiling for one call, clamped like any plugin timeout.
     #[serde(default)]
     pub timeout_secs: Option<u64>,
@@ -83,6 +124,77 @@ fn default_policy() -> Policy {
     Policy::Ask
 }
 
+impl Spec {
+    /// The one place a `[[mcp]]` entry is checked (`#502`), for the transport it names *and* for
+    /// the fields that belong to the other one. An entry that mixes them is refused with a reason
+    /// naming both, rather than a half-ignored setting that looks configured and is not.
+    ///
+    /// The messages use backticks, not quotes: they are read in a terminal next to the file they
+    /// are about, and a key name is clearer in the same style the rest of the errors use.
+    pub fn validate(&self) -> Result<(), String> {
+        let url = self.url.as_deref().map(str::trim).filter(|u| !u.is_empty());
+        let command = self.command.trim();
+        match self.transport {
+            Transport::Stdio => {
+                if url.is_some() {
+                    return Err(
+                        "`url` belongs to the http transport, and this entry is stdio: a stdio \
+                         server names `command`"
+                            .to_string(),
+                    );
+                }
+                if command.is_empty() {
+                    return Err(
+                        "no `command` given (an endpoint would need `transport = http` and a \
+                         `url`)"
+                            .to_string(),
+                    );
+                }
+                Ok(())
+            }
+            Transport::Http => {
+                if !command.is_empty() || !self.args.is_empty() {
+                    return Err(
+                        "`command`/`args` belong to the stdio transport, and this entry is http: \
+                         an HTTP server names `url`"
+                            .to_string(),
+                    );
+                }
+                let Some(url) = url else {
+                    return Err("`transport = http` with no `url` to post to".to_string());
+                };
+                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                    return Err(format!(
+                        "`url` = {url:?} is not an http:// or https:// endpoint"
+                    ));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The token, read from the variable `token_env` names. `Ok(None)` when the entry asks for no
+    /// token; an entry that names a variable the environment does not set is an error, because the
+    /// alternative is a 401 that reads like a server problem.
+    fn token(&self) -> Result<Option<String>, String> {
+        let Some(key) = self
+            .token_env
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        else {
+            return Ok(None);
+        };
+        match std::env::var(key) {
+            Ok(value) if !value.trim().is_empty() => Ok(Some(value)),
+            _ => Err(format!(
+                "`token_env = {key:?}` names a variable that is not set (or is empty); this build \
+                 never reads a token from the manifest itself"
+            )),
+        }
+    }
+}
+
 /// A tool as the server described it, before this build puts it in the registry.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RemoteTool {
@@ -93,14 +205,34 @@ pub struct RemoteTool {
     pub input_schema: Option<Value>,
 }
 
-struct Conn {
+/// A connection to one server: a pipe into a process, or an HTTP endpoint.
+enum Conn {
+    Pipe(Pipe),
+    Http(Http),
+}
+
+/// A process this build started, spoken to in newline-delimited JSON-RPC.
+struct Pipe {
     child: Child,
     stdin: ChildStdin,
     /// Messages the reader thread has parsed and handed over, in arrival order.
     rx: mpsc::Receiver<Value>,
 }
 
-impl Drop for Conn {
+/// A Streamable HTTP session (`#502`).
+///
+/// There is no process and no pipe: each message is its own `POST`, and the only state the protocol
+/// keeps between them is the session id the server may hand out on `initialize`.
+struct Http {
+    client: reqwest::Client,
+    url: String,
+    /// `Mcp-Session-Id`, once the server has given one out.
+    session: Option<String>,
+    /// The bearer token, already read from the variable `token_env` named.
+    token: Option<String>,
+}
+
+impl Drop for Pipe {
     fn drop(&mut self) {
         // Dropping a `Child` leaves it running, so a connection that ends — a timeout, a crash, the
         // agent exiting — has to say so. This is the only place a server process dies.
@@ -197,7 +329,9 @@ impl std::fmt::Debug for Server {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("mcp::Server")
             .field("name", &self.spec.name)
+            .field("transport", &self.spec.transport.as_str())
             .field("command", &self.spec.command)
+            .field("url", &self.spec.url)
             .finish()
     }
 }
@@ -330,90 +464,281 @@ impl Server {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
         self.ensure(&mut guard)?;
-        let conn = guard.as_mut().expect("ensure left a connection");
         let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
-        if let Err(e) = writeln!(conn.stdin, "{message}").and_then(|_| conn.stdin.flush()) {
-            *guard = None; // dropping the connection kills the server
-            return Err(format!(
-                "could not send `{method}`: {e}{}",
-                self.stderr_tail_soon()
-            ));
+        let (outcome, poison) = match guard.as_mut().expect("ensure left a connection") {
+            Conn::Pipe(pipe) => self.exchange_pipe(pipe, id, method, &message, cancel),
+            // An HTTP session has no pipe to poison: a failed post leaves nothing half-read, so
+            // the next call posts again and finds out for itself (`#502`).
+            Conn::Http(http) => (
+                self.exchange_http(http, id, method, &message, cancel),
+                false,
+            ),
+        };
+        if poison {
+            // Dropping the connection kills the process; the answer to this id may still be on
+            // the pipe and every later request would read it.
+            *guard = None;
+        }
+        outcome
+    }
+
+    /// One exchange on a pipe, and whether it poisoned it.
+    fn exchange_pipe(
+        &self,
+        pipe: &mut Pipe,
+        id: i64,
+        method: &str,
+        message: &Value,
+        cancel: &crate::cancel::Cancel,
+    ) -> (Result<Value, String>, bool) {
+        if let Err(e) = writeln!(pipe.stdin, "{message}").and_then(|_| pipe.stdin.flush()) {
+            return (
+                Err(format!(
+                    "could not send `{method}`: {e}{}",
+                    self.stderr_tail_soon()
+                )),
+                true,
+            );
         }
         let deadline = Instant::now() + self.timeout;
         loop {
             if cancel.is_cancelled() {
-                // Dropping the connection kills the server: an answer that arrives after the run
-                // stopped would be read by nobody, and the next call starts a fresh one anyway.
-                *guard = None;
-                return Err(format!(
-                    "`{method}` was cancelled before the server answered; it has been stopped"
-                ));
+                return (
+                    Err(format!(
+                        "`{method}` was cancelled before the server answered; it has been stopped"
+                    )),
+                    true,
+                );
             }
             let left = deadline
                 .saturating_duration_since(Instant::now())
                 .min(CANCEL_TICK);
-            match conn.rx.recv_timeout(left) {
-                Ok(value) => {
-                    if let Some(why) = value.get("eclipse_unparsable").and_then(Value::as_str) {
-                        *guard = None;
-                        return Err(format!("the server wrote a line that is not JSON: {why}"));
+            match pipe.rx.recv_timeout(left) {
+                Ok(value) => match answer_to(&value, id, method) {
+                    Answer::NotMine => continue,
+                    Answer::Unparsable(why) => {
+                        return (
+                            Err(format!("the server wrote a line that is not JSON: {why}")),
+                            true,
+                        )
                     }
-                    // Notifications (`notifications/tools/list_changed`) and answers to messages
-                    // this build no longer waits for arrive on the same pipe; the id is the only
-                    // thing that says which is which.
-                    if value.get("id").and_then(Value::as_i64) != Some(id) {
-                        continue;
-                    }
-                    if let Some(err) = value.get("error") {
-                        let message = err
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .unwrap_or("no message");
-                        return Err(format!("{method} failed: {message}"));
-                    }
-                    return Ok(value.get("result").cloned().unwrap_or(Value::Null));
-                }
+                    Answer::Value(result) => return (Ok(result), false),
+                    Answer::Failed(why) => return (Err(why), false),
+                },
                 Err(RecvTimeoutError::Timeout) => {
                     // A short tick, so a cancel is noticed while waiting. Only the real deadline is
                     // the server's failure.
                     if Instant::now() < deadline {
                         continue;
                     }
-                    // One stuck request poisons the pipe: the answer to this id may still arrive,
-                    // and every later request would read it. Kill and start over on the next call.
-                    *guard = None;
-                    return Err(format!(
-                        "the server did not answer `{method}` within {}s; it has been stopped and \
-                         will be started again on the next call",
-                        self.timeout.as_secs()
-                    ));
+                    return (
+                        Err(format!(
+                            "the server did not answer `{method}` within {}s; it has been stopped \
+                             and will be started again on the next call",
+                            self.timeout.as_secs()
+                        )),
+                        true,
+                    );
                 }
                 Err(RecvTimeoutError::Disconnected) => {
-                    *guard = None;
-                    return Err(format!(
-                        "the server exited while `{method}` was in flight{}",
-                        self.stderr_tail()
-                    ));
+                    return (
+                        Err(format!(
+                            "the server exited while `{method}` was in flight{}",
+                            self.stderr_tail()
+                        )),
+                        true,
+                    )
                 }
             }
+        }
+    }
+
+    /// One exchange over Streamable HTTP (`#502`).
+    ///
+    /// The message is posted as the whole body; the answer is either a JSON body or an event
+    /// stream, and both are parsed here so `request` does not have to care which arrived.
+    fn exchange_http(
+        &self,
+        http: &mut Http,
+        id: i64,
+        method: &str,
+        message: &Value,
+        cancel: &crate::cancel::Cancel,
+    ) -> Result<Value, String> {
+        let reply = self.post(http, message, Some(id), cancel)?;
+        match answer_to(&reply.value, id, method) {
+            Answer::Value(result) => Ok(result),
+            Answer::Failed(why) => Err(why),
+            Answer::Unparsable(why) => Err(format!("the server answered `{method}` with {why}")),
+            // A server that answers a request with a notification and nothing else has not
+            // answered it. Say that rather than looping for an answer that is not coming.
+            Answer::NotMine => Err(format!(
+                "`{method}` was answered with a message for another id; this build speaks one \
+                 request per post"
+            )),
         }
     }
 
     /// A connection, or a new one: a server that died (crashed, was killed) is replaced here, which
     /// is what makes "crash restarts on next call" true without any supervision thread.
     fn ensure(&self, slot: &mut Option<Conn>) -> Result<(), String> {
-        if let Some(conn) = slot.as_mut() {
-            match conn.child.try_wait() {
-                Ok(None) => return Ok(()),
-                // Gone, one way or another: drop the corpse and start again.
-                _ => *slot = None,
-            }
+        let alive = match slot.as_mut() {
+            // A process that exited — crash, kill, `sh -c` that never started the real server — is
+            // replaced here, which is what makes "a crash costs one call" true without a supervisor.
+            Some(Conn::Pipe(pipe)) => matches!(pipe.child.try_wait(), Ok(None)),
+            // An HTTP session has no process to watch: whether it still works is what the next
+            // post finds out (`#502`).
+            Some(Conn::Http(_)) => true,
+            None => false,
+        };
+        if !alive {
+            *slot = None;
         }
-        *slot = Some(self.spawn()?);
+        if slot.is_none() {
+            *slot = Some(self.connect()?);
+        }
         Ok(())
     }
 
-    fn spawn(&self) -> Result<Conn, String> {
+    /// Open the connection the entry asks for — a process, or an HTTP session — and say hello on
+    /// it. A connection is only published once it has answered `initialize`.
+    fn connect(&self) -> Result<Conn, String> {
+        self.spec.validate()?;
+        match self.spec.transport {
+            Transport::Stdio => Ok(Conn::Pipe(self.start_pipe()?)),
+            Transport::Http => Ok(Conn::Http(self.start_http()?)),
+        }
+    }
+
+    /// The Streamable HTTP handshake (`#502`): `initialize`, keep the session id it hands out, then
+    /// `notifications/initialized` — carried *with* that id, because a server that issued one
+    /// rejects the next post without it.
+    fn start_http(&self) -> Result<Http, String> {
+        let url = self
+            .spec
+            .url
+            .as_deref()
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .ok_or("`transport = \"http\"` with no `url` to post to")?
+            .to_string();
+        let token = self.spec.token()?;
+        let client = reqwest::Client::builder()
+            .user_agent(concat!("eclipse/", env!("CARGO_PKG_VERSION")))
+            .build()
+            .map_err(|e| format!("could not build an HTTP client: {e}"))?;
+        let mut http = Http {
+            client,
+            url,
+            session: None,
+            token,
+        };
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let init = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": PROTOCOL,
+                "capabilities": {},
+                "clientInfo": { "name": "eclipse", "version": env!("CARGO_PKG_VERSION") },
+            }
+        });
+        let reply = self.post(&mut http, &init, Some(id), &crate::cancel::Cancel::new())?;
+        // Before anything else: a server that handed out a session id wants it on every later
+        // post, the notification included.
+        if let Some(session) = reply.session {
+            http.session = Some(session);
+        }
+        if let Some(err) = reply.value.get("error") {
+            return Err(format!(
+                "`initialize` was refused: {}",
+                err.get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("no message")
+            ));
+        }
+        match answer_to(&reply.value, id, "initialize") {
+            Answer::Value(result) => {
+                if result
+                    .get("protocolVersion")
+                    .and_then(Value::as_str)
+                    .is_none()
+                {
+                    return Err("`initialize` answered without a protocolVersion".into());
+                }
+            }
+            Answer::Failed(why) => return Err(why),
+            Answer::Unparsable(why) => {
+                return Err(format!(
+                    "`initialize` was answered with a body this build cannot read: {why}"
+                ))
+            }
+            Answer::NotMine => {
+                return Err("`initialize` was answered with a message for another id".into())
+            }
+        }
+        let ready = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
+        self.post(&mut http, &ready, None, &crate::cancel::Cancel::new())?;
+        Ok(http)
+    }
+
+    /// One `POST` carrying `message`, and whatever came back (`#502`).
+    ///
+    /// The exchange runs on a runtime of its own in a thread of its own. This module is synchronous
+    /// by design — a pipe has no other option — so the async client is confined to the one place
+    /// that needs it instead of leaking a runtime requirement into every caller. The calling thread
+    /// waits on a channel with the same tick the pipe uses, so a cancelled run stops waiting here
+    /// exactly as it stops there.
+    fn post(
+        &self,
+        http: &mut Http,
+        message: &Value,
+        id: Option<i64>,
+        cancel: &crate::cancel::Cancel,
+    ) -> Result<Reply, String> {
+        let client = http.client.clone();
+        let url = http.url.clone();
+        let session = http.session.clone();
+        let token = http.token.clone();
+        let body = message.clone();
+        let timeout = self.timeout;
+        let (tx, rx) = mpsc::channel::<Result<Reply, String>>();
+        std::thread::spawn(move || {
+            let _ = tx.send(over_http(client, url, session, token, body, id, timeout));
+        });
+        // The runtime enforces `timeout` on the request itself; this is the ceiling for a thread
+        // that never gets that far, so a hung connect is still a bounded wait.
+        let deadline = Instant::now() + timeout + Duration::from_secs(2);
+        loop {
+            if cancel.is_cancelled() {
+                return Err("the request was cancelled before the server answered".to_string());
+            }
+            let left = deadline
+                .saturating_duration_since(Instant::now())
+                .min(CANCEL_TICK);
+            match rx.recv_timeout(left) {
+                Ok(outcome) => return outcome,
+                Err(RecvTimeoutError::Timeout) => {
+                    if Instant::now() < deadline {
+                        continue;
+                    }
+                    return Err(format!(
+                        "the server did not answer within {}s",
+                        timeout.as_secs()
+                    ));
+                }
+                Err(RecvTimeoutError::Disconnected) => {
+                    return Err("the HTTP exchange ended without an answer".to_string())
+                }
+            }
+        }
+    }
+
+    /// Start the process and say hello to it. The handshake lives here rather than in `request`
+    /// because `request` holds the state mutex and taking it again from inside `ensure` would
+    /// deadlock (std mutexes are not reentrant).
+    fn start_pipe(&self) -> Result<Pipe, String> {
         let mut cmd = Command::new(&self.spec.command);
         cmd.args(&self.spec.args)
             .current_dir(self.cwd())
@@ -511,10 +836,7 @@ impl Server {
                 }
             }
         });
-        let mut conn = Conn { child, stdin, rx };
-        // The handshake happens here rather than through `request`, because `request` holds the
-        // state mutex and taking it again from inside `ensure` would deadlock (std mutexes are not
-        // reentrant). A connection is therefore only published after it has said hello.
+        let mut pipe = Pipe { child, stdin, rx };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let init = json!({
             "jsonrpc": "2.0",
@@ -526,10 +848,15 @@ impl Server {
                 "clientInfo": { "name": "eclipse", "version": env!("CARGO_PKG_VERSION") },
             }
         });
-        writeln!(conn.stdin, "{init}")
-            .and_then(|_| conn.stdin.flush())
-            .map_err(|e| format!("could not send `initialize`: {e}"))?;
-        let answer = wait_for(&mut conn, id, self.timeout, &self.stderr)?;
+        writeln!(pipe.stdin, "{init}")
+            .and_then(|_| pipe.stdin.flush())
+            .map_err(|e| {
+                format!(
+                    "could not send `initialize`: {e}{}",
+                    self.stderr_tail_soon()
+                )
+            })?;
+        let answer = wait_for(&mut pipe, id, self.timeout, &self.stderr)?;
         if let Some(result) = answer.get("result") {
             if result
                 .get("protocolVersion")
@@ -542,10 +869,10 @@ impl Server {
         // Required by the protocol once the client is satisfied, and servers do wait for it before
         // answering `tools/list`.
         let ready = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-        writeln!(conn.stdin, "{ready}")
-            .and_then(|_| conn.stdin.flush())
+        writeln!(pipe.stdin, "{ready}")
+            .and_then(|_| pipe.stdin.flush())
             .map_err(|e| format!("could not finish the handshake: {e}"))?;
-        Ok(conn)
+        Ok(pipe)
     }
 
     fn cwd(&self) -> PathBuf {
@@ -585,9 +912,164 @@ impl Server {
     }
 }
 
+/// The answer to one POST: the JSON-RPC message, and the session id the server may have issued.
+struct Reply {
+    value: Value,
+    session: Option<String>,
+}
+
+/// The whole HTTP exchange, on a runtime this thread builds and drops (`#502`).
+fn over_http(
+    client: reqwest::Client,
+    url: String,
+    session: Option<String>,
+    token: Option<String>,
+    body: Value,
+    id: Option<i64>,
+    timeout: Duration,
+) -> Result<Reply, String> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("could not start an HTTP runtime: {e}"))?;
+    runtime.block_on(async move {
+        let mut request = client
+            .post(&url)
+            .header(
+                reqwest::header::ACCEPT,
+                "application/json, text/event-stream",
+            )
+            .timeout(timeout)
+            .json(&body);
+        if let Some(session) = session.as_deref() {
+            request = request.header("mcp-session-id", session);
+        }
+        if let Some(token) = token.as_deref() {
+            request = request.bearer_auth(token);
+        }
+        let response = request
+            .send()
+            .await
+            .map_err(|e| format!("could not post to {url}: {e:?}"))?;
+        let status = response.status();
+        let issued = response
+            .headers()
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .filter(|v| !v.is_empty())
+            .map(str::to_string);
+        let streamed = response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.contains("text/event-stream"))
+            .unwrap_or(false);
+        let text = response
+            .text()
+            .await
+            .map_err(|e| format!("could not read the answer from {url}: {e}"))?;
+        let session = issued.or(session);
+        if !status.is_success() {
+            // No child process and no stderr to harvest: the status and the body *are* the report.
+            return Err(format!(
+                "the server answered HTTP {}: {}",
+                status.as_u16(),
+                if text.trim().is_empty() {
+                    "no body".to_string()
+                } else {
+                    clip(text.trim(), 400)
+                }
+            ));
+        }
+        if text.trim().is_empty() {
+            // A notification is answered with `202 Accepted` and no body; that is a success.
+            return Ok(Reply {
+                value: Value::Null,
+                session,
+            });
+        }
+        let value = if streamed {
+            sse_payload(&text, id)
+        } else {
+            serde_json::from_str::<Value>(text.trim()).map_err(|e| {
+                format!(
+                    "the server answered with a body that is not JSON-RPC ({e}): {}",
+                    clip(text.trim(), 200)
+                )
+            })?
+        };
+        Ok(Reply { value, session })
+    })
+}
+
+/// The JSON-RPC message inside an event stream.
+///
+/// Streamable HTTP answers a `POST` with `text/event-stream`: one event per message, its JSON on
+/// `data:` lines. This picks the message whose id is `id`, and for a notification — which carries
+/// no id — the last message in the stream. An event with no `data:` is a keep-alive or a comment.
+fn sse_payload(text: &str, id: Option<i64>) -> Value {
+    let mut last = Value::Null;
+    for event in text.split("\n\n") {
+        let mut data = String::new();
+        for line in event.lines() {
+            let line = line.strip_suffix('\r').unwrap_or(line);
+            if let Some(rest) = line.strip_prefix("data:") {
+                if !data.is_empty() {
+                    data.push('\n');
+                }
+                data.push_str(rest.trim_start());
+            }
+        }
+        if data.trim().is_empty() {
+            continue;
+        }
+        let Ok(value) = serde_json::from_str::<Value>(data.trim()) else {
+            continue;
+        };
+        if let Some(id) = id {
+            if value.get("id").and_then(Value::as_i64) == Some(id) {
+                return value;
+            }
+        }
+        last = value;
+    }
+    last
+}
+
+/// What a message from a server is, with respect to the request being waited for.
+enum Answer {
+    /// Not this request's answer: a notification (`notifications/tools/list_changed`), or the
+    /// answer to a message this build has already given up on. On a pipe both arrive at the same
+    /// place and the id is the only thing that says which is which.
+    NotMine,
+    /// A line that could not be parsed as JSON.
+    Unparsable(String),
+    /// The answer.
+    Value(Value),
+    /// The server's own error for this request.
+    Failed(String),
+}
+
+fn answer_to(value: &Value, id: i64, method: &str) -> Answer {
+    if let Some(why) = value.get("eclipse_unparsable").and_then(Value::as_str) {
+        return Answer::Unparsable(why.to_string());
+    }
+    if value.get("id").and_then(Value::as_i64) != Some(id) {
+        return Answer::NotMine;
+    }
+    if let Some(err) = value.get("error") {
+        let message = err
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("no message");
+        return Answer::Failed(format!("{method} failed: {message}"));
+    }
+    Answer::Value(value.get("result").cloned().unwrap_or(Value::Null))
+}
+
 /// Wait for the answer to `id` on a connection that is not yet in `state` (the handshake).
 fn wait_for(
-    conn: &mut Conn,
+    pipe: &mut Pipe,
     id: i64,
     timeout: Duration,
     stderr: &Arc<Mutex<String>>,
@@ -595,7 +1077,7 @@ fn wait_for(
     let deadline = Instant::now() + timeout;
     loop {
         let left = deadline.saturating_duration_since(Instant::now());
-        match conn.rx.recv_timeout(left) {
+        match pipe.rx.recv_timeout(left) {
             Ok(value) => {
                 if let Some(why) = value.get("eclipse_unparsable").and_then(Value::as_str) {
                     return Err(format!("the server wrote a line that is not JSON: {why}"));
@@ -897,6 +1379,233 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "no such method"}})
 "#;
 
+    /// A Streamable HTTP server, hand-rolled on a socket (`#502`).
+    ///
+    /// The subject here is the *transport*, not MCP: what a real server does with a message is
+    /// already covered by `FAKE`. So this answers from the request line and the body alone, and it
+    /// answers in the two shapes the protocol allows — a JSON body for `tools/call`, an event
+    /// stream for `tools/list` — so both parsers are exercised by one passing run.
+    struct FakeHttp {
+        port: u16,
+        seen: Arc<Mutex<Vec<(String, String)>>>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl Drop for FakeHttp {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            // Unblock the accept: a connection that is never answered is the thread's exit ticket.
+            let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+        }
+    }
+
+    impl FakeHttp {
+        /// `token`: when set, the server answers 401 unless the request carries it.
+        fn start(token: Option<String>, status: Option<u16>) -> Self {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
+            let port = listener.local_addr().unwrap().port();
+            let seen = Arc::new(Mutex::new(Vec::new()));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (log, flag) = (Arc::clone(&seen), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let Ok(mut stream) = stream else { continue };
+                    let (head, body) = read_http(&mut stream);
+                    log.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((head.clone(), body.clone()));
+                    let reply = answer_http(&head, &body, token.as_deref(), status);
+                    let _ = std::io::Write::write_all(&mut stream, reply.as_bytes());
+                    let _ = std::io::Write::flush(&mut stream);
+                }
+            });
+            FakeHttp { port, seen, stop }
+        }
+
+        fn url(&self, path: &str) -> String {
+            format!("http://127.0.0.1:{}{path}", self.port)
+        }
+
+        fn requests(&self) -> Vec<(String, String)> {
+            self.seen.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+    }
+
+    /// Read one request: the head, and `Content-Length` bytes of body.
+    fn read_http(stream: &mut std::net::TcpStream) -> (String, String) {
+        use std::io::Read;
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while head.len() < 64 * 1024 {
+            match stream.read(&mut byte) {
+                Ok(0) | Err(_) => {
+                    return (String::from_utf8_lossy(&head).into_owned(), String::new())
+                }
+                Ok(_) => {
+                    head.push(byte[0]);
+                    if head.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+            }
+        }
+        let head = String::from_utf8_lossy(&head).into_owned();
+        let length = head
+            .lines()
+            .find_map(|line| {
+                let (name, value) = line.split_once(':')?;
+                name.eq_ignore_ascii_case("content-length")
+                    .then(|| value.trim().parse::<usize>().ok())
+                    .flatten()
+            })
+            .unwrap_or(0);
+        let mut body = vec![0u8; length];
+        let mut got = 0;
+        while got < length {
+            match stream.read(&mut body[got..]) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => got += n,
+            }
+        }
+        body.truncate(got);
+        (head, String::from_utf8_lossy(&body).into_owned())
+    }
+
+    fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+        head.lines().find_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            key.eq_ignore_ascii_case(name).then(|| value.trim())
+        })
+    }
+
+    fn answer_http(head: &str, body: &str, token: Option<&str>, status: Option<u16>) -> String {
+        let message: Value = serde_json::from_str(body).unwrap_or(Value::Null);
+        let id = message.get("id").cloned().unwrap_or(Value::Null);
+        let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+        if let Some(token) = token {
+            let sent = header(head, "authorization").unwrap_or("<>");
+            if sent != format!("Bearer {token}") {
+                return http_reply(
+                    401,
+                    "application/json",
+                    &json!({ "error": "unauthorized" }).to_string(),
+                    "",
+                );
+            }
+        }
+        if let Some(status) = status {
+            return http_reply(status, "application/json", "", "");
+        }
+        // The session id is the whole point of the handshake: everything after `initialize` must
+        // carry it back.
+        if method != "initialize" && header(head, "mcp-session-id").is_none() {
+            return http_reply(400, "application/json", "", "");
+        }
+        match method {
+            "initialize" => {
+                let extra = "mcp-session-id: test-session\r\n";
+                http_reply(
+                    200,
+                    "application/json",
+                    &json!({ "jsonrpc": "2.0", "id": id, "result": {
+                        "protocolVersion": "2024-11-05",
+                        "capabilities": { "tools": {} },
+                        "serverInfo": { "name": "fake-http", "version": "0" } } })
+                    .to_string(),
+                    extra,
+                )
+            }
+            // A notification is answered with an accepted-and-empty body.
+            "notifications/initialized" => http_reply(202, "text/plain", "", ""),
+            "tools/list" => {
+                let page = message
+                    .get("params")
+                    .and_then(|p| p.get("cursor"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                let result = match page.as_deref() {
+                    Some("page-2") => json!({ "tools": [
+                        { "name": "fail_tool", "description": "Always fails" }] }),
+                    _ => json!({ "tools": [
+                        { "name": "echo_text", "description": "Echo the text back",
+                          "inputSchema": { "type": "object",
+                            "properties": { "text": { "type": "string" } } } }],
+                        "nextCursor": "page-2" }),
+                };
+                // An event stream, with a keep-alive comment first: a parser that treats every
+                // line as a message would answer with null here.
+                let event = format!(
+                    ": keep-alive\n\ndata: {}\n\n",
+                    json!({ "jsonrpc": "2.0", "id": id, "result": result })
+                );
+                http_reply(200, "text/event-stream", &event, "")
+            }
+            "tools/call" => {
+                let name = message
+                    .get("params")
+                    .and_then(|p| p.get("name"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let text = message
+                    .get("params")
+                    .and_then(|p| p.get("arguments"))
+                    .and_then(|a| a.get("text"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let result = if name == "fail_tool" {
+                    json!({ "content": [{ "type": "text", "text": "the disk is on fire" }],
+                            "isError": true })
+                } else {
+                    json!({ "content": [{ "type": "text", "text": format!("echo: {text}") }] })
+                };
+                http_reply(
+                    200,
+                    "application/json",
+                    &json!({ "jsonrpc": "2.0", "id": id, "result": result }).to_string(),
+                    "",
+                )
+            }
+            _ => http_reply(
+                200,
+                "application/json",
+                &json!({ "jsonrpc": "2.0", "id": id,
+                        "error": { "code": -32601, "message": "no such method" } })
+                .to_string(),
+                "",
+            ),
+        }
+    }
+
+    fn http_reply(status: u16, kind: &str, body: &str, extra: &str) -> String {
+        format!(
+            "HTTP/1.1 {status} OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\n{extra}Connection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// An HTTP entry with the fields the transport needs, and nothing else.
+    fn http_spec(url: &str) -> Spec {
+        Spec {
+            name: "ha".into(),
+            transport: Transport::Http,
+            command: String::new(),
+            args: Vec::new(),
+            env: Vec::new(),
+            cwd: crate::plugins::Cwd::Workspace,
+            url: Some(url.to_string()),
+            token_env: None,
+            timeout_secs: Some(10),
+            policy: Policy::Allow,
+            policies: BTreeMap::new(),
+            prefix: String::new(),
+            override_builtin: false,
+            disabled: false,
+        }
+    }
+
     /// A server that dies before saying anything: the failure has to arrive as an error with the
     /// reason, not as a hang.
     const DIES: &str = r#"#!/usr/bin/env python3
@@ -927,8 +1636,11 @@ sys.exit(3)
     fn spec(script: &Path, timeout_secs: u64) -> Spec {
         Spec {
             name: "fake".into(),
+            transport: Transport::Stdio,
             command: "python3".into(),
             args: vec![script.to_string_lossy().into_owned()],
+            url: None,
+            token_env: None,
             env: Vec::new(),
             cwd: crate::plugins::Cwd::Plugin,
             timeout_secs: Some(timeout_secs),
@@ -1129,6 +1841,171 @@ sys.exit(3)
         // A tool that reports failure is an error the model reads, with the server's own words.
         let err = server.call_tool("fail_tool", &json!({})).unwrap_err();
         assert_eq!(err, "the disk is on fire");
+    }
+
+    /// `#502`: the transport itself — list across two pages over an event stream, call over a JSON
+    /// body, and the session id carried back on every post after `initialize`.
+    #[test]
+    fn an_http_entry_lists_across_pages_calls_a_tool_and_carries_the_session_id() {
+        let fake = FakeHttp::start(None, None);
+        let dir = tempfile::tempdir().unwrap();
+        let (server, tools) = Server::start(
+            &http_spec(&fake.url("/api/mcp")),
+            dir.path(),
+            dir.path(),
+            DEFAULT_TEST_TIMEOUT,
+        )
+        .expect("the HTTP server handshakes");
+        let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
+        assert_eq!(names, ["echo_text", "fail_tool"], "both pages arrived");
+        assert_eq!(
+            tools[0].input_schema.as_ref().unwrap()["type"],
+            "object",
+            "the schema survives the event-stream framing"
+        );
+
+        assert_eq!(
+            server
+                .call_tool("echo_text", &json!({ "text": "ha" }))
+                .unwrap(),
+            "echo: ha"
+        );
+        // A tool that reports failure is an error the model reads, with the server's own words —
+        // the same as on stdio, because that decision is above the transport.
+        assert_eq!(
+            server.call_tool("fail_tool", &json!({})).unwrap_err(),
+            "the disk is on fire"
+        );
+
+        let requests = fake.requests();
+        assert_eq!(requests.len(), 6, "initialize, ready, two pages, two calls");
+        // Every post after the handshake carries the id the server issued, or the fake answers
+        // 400 — which is why the calls above would have failed rather than passed.
+        for (head, _) in requests.iter().skip(1) {
+            assert_eq!(
+                header(head, "mcp-session-id"),
+                Some("test-session"),
+                "{head}"
+            );
+        }
+        assert_eq!(
+            header(&requests[0].0, "accept"),
+            Some("application/json, text/event-stream"),
+            "the client has to say it can read both, or a server may answer neither"
+        );
+        assert!(
+            requests[0].1.contains("\"initialize\""),
+            "{}",
+            requests[0].1
+        );
+        // Page two is a `cursor` in the request: the client has to send back what it was given.
+        assert!(
+            requests[3].1.contains("\"cursor\""),
+            "the second page is asked for by cursor: {}",
+            requests[3].1
+        );
+    }
+
+    /// A server that does not accept us says so with its status, not with a timeout.
+    #[test]
+    fn a_401_is_reported_as_a_status_and_not_as_a_timeout() {
+        let fake = FakeHttp::start(Some("s3cret".into()), None);
+        let dir = tempfile::tempdir().unwrap();
+        // A name built at runtime, so this stays a test detail rather than a variable the build
+        // is documented to read (`every_environment_variable_the_build_reads_is_classified`).
+        let key = format!("ECLIPSE_TEST_MCP_TOKEN{}", "_SET");
+        let mut spec = http_spec(&fake.url("/api/mcp"));
+        spec.token_env = Some(key.clone());
+        std::env::set_var(&key, "wrong");
+        let err = Server::start(&spec, dir.path(), dir.path(), DEFAULT_TEST_TIMEOUT)
+            .expect_err("401 is not a handshake");
+        assert!(err.contains("401"), "the status is the report: {err}");
+        assert!(!err.contains("did not answer"), "{err}");
+
+        // The right token gets through — the same entry, one variable changed.
+        std::env::set_var(&key, "s3cret");
+        Server::start(&spec, dir.path(), dir.path(), DEFAULT_TEST_TIMEOUT)
+            .expect("the right token handshakes");
+        std::env::remove_var(&key);
+    }
+
+    /// A variable the environment does not set is an error naming it: the alternative is a 401
+    /// that reads like the server's fault.
+    #[test]
+    fn a_token_variable_that_is_not_set_is_named_in_the_error() {
+        let fake = FakeHttp::start(Some("s3cret".into()), None);
+        let dir = tempfile::tempdir().unwrap();
+        let key = format!("ECLIPSE_TEST_MCP_TOKEN{}", "_UNSET");
+        let mut spec = http_spec(&fake.url("/api/mcp"));
+        spec.token_env = Some(key.clone());
+        std::env::remove_var(&key);
+        let err = Server::start(&spec, dir.path(), dir.path(), DEFAULT_TEST_TIMEOUT)
+            .expect_err("no token, no connection");
+        assert!(err.contains(&key), "{err}");
+        assert!(
+            err.contains("never reads a token from the manifest"),
+            "{err}"
+        );
+    }
+
+    /// The one place a `[[mcp]]` entry is checked, both ways round.
+    #[test]
+    fn a_manifest_that_mixes_transports_is_refused_naming_both() {
+        // Default is stdio, so every manifest written before `#502` still means what it meant.
+        let old: Spec = toml::from_str(
+            "name = \"fs\"\ncommand = \"mcp-server-filesystem\"\nargs = [\"/tmp\"]\n",
+        )
+        .expect("an entry with no transport is a stdio entry");
+        assert_eq!(old.transport, Transport::Stdio);
+        assert!(old.validate().is_ok());
+
+        let mut both = http_spec("http://127.0.0.1:1/api/mcp");
+        both.command = "mcp-server".into();
+        let why = both.validate().unwrap_err();
+        assert!(why.contains("command"), "{why}");
+        assert!(why.contains("url"), "{why}");
+        assert!(why.contains("stdio") && why.contains("http"), "{why}");
+
+        let mut no_url = http_spec("http://127.0.0.1:1/api/mcp");
+        no_url.url = None;
+        assert!(no_url.validate().unwrap_err().contains("no `url`"));
+
+        let mut no_command = old.clone();
+        no_command.command = String::new();
+        assert!(no_command
+            .validate()
+            .unwrap_err()
+            .contains("no `command` given"));
+
+        // A stdio entry with a url is a mix too, and says which half to drop.
+        let mut stray = old.clone();
+        stray.url = Some("http://127.0.0.1:1/api/mcp".into());
+        let why = stray.validate().unwrap_err();
+        assert!(why.contains("command"), "{why}");
+        assert!(why.contains("http"), "{why}");
+
+        // A scheme this client cannot speak is refused before anything is posted.
+        let mut bad = http_spec("127.0.0.1:1/api/mcp");
+        bad.transport = Transport::Http;
+        assert!(bad.validate().unwrap_err().contains("not an http://"));
+    }
+
+    /// The event-stream parser: a keep-alive, a comment, and a message split over two `data:` lines
+    /// with CRLF endings — the shapes a real server puts on the wire.
+    #[test]
+    fn an_event_stream_is_read_as_json_rpc() {
+        let text = ": keep-alive\r\n\r\n\
+                    data: {\"jsonrpc\":\"2.0\",\"id\":7,\r\n\
+                    data: \"result\":{\"ok\":true}}\r\n\r\n";
+        let value = sse_payload(text, Some(7));
+        assert_eq!(value["id"], 7);
+        assert_eq!(value["result"]["ok"], true);
+
+        // A message for another id is not the answer to this one, and null is not an answer at all.
+        assert_eq!(sse_payload(text, Some(8))["id"], 7);
+        assert_eq!(sse_payload(": nothing\r\n\r\n", Some(1)), Value::Null);
+        // No id asked for — a notification's answer — means the last message wins.
+        assert_eq!(sse_payload(text, None)["id"], 7);
     }
 
     #[test]
