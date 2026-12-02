@@ -405,10 +405,19 @@ fn assignment(b: &[u8], i: usize) -> Option<Hit> {
     }
     let label = secret_name(&b[i..name_end])?;
     let blank = |c: u8| c == b' ' || c == b'\t';
-    let mut j = name_end;
-    if matches!(b.get(j), Some(b'"' | b'\'')) {
-        j += 1;
-    }
+    // `#415`: inside an escaped JSON string the bytes are `\"password\": \"…\"` — the backslash
+    // before each quote is part of the text, so a check that only looks for the quote sees `\` and
+    // gives up. Skip one escape before each quote; in plain text this is a no-op.
+    let quoteless = |b: &[u8], mut k: usize| -> usize {
+        if b.get(k) == Some(&b'\\') {
+            k += 1;
+        }
+        if matches!(b.get(k), Some(b'"' | b'\'')) {
+            k += 1;
+        }
+        k
+    };
+    let mut j = quoteless(b, name_end);
     j = run(b, j, blank);
     if !matches!(b.get(j), Some(b'=' | b':')) {
         return None;
@@ -418,13 +427,53 @@ fn assignment(b: &[u8], i: usize) -> Option<Hit> {
     if matches!(b.get(j), Some(b'=' | b':')) {
         return None;
     }
-    j = run(b, j, blank);
-    if matches!(b.get(j), Some(b'"' | b'\'')) {
-        j += 1;
+    j = quoteless(b, run(b, j, blank));
+    // A password is a password whatever it looks like: `hunter2` and `Sup3r$ecret!` are the shapes
+    // a `cat .env` actually produces, and both were missed because the value was scanned as a
+    // base64url run (the `$` and `!` ended it after five characters) and then held to a twelve
+    // character floor (`#415`). So for those three names the value is any run without a separator.
+    let password = matches!(label, "password" | "passwd" | "pwd");
+    let end = if password {
+        run(b, j, |c| {
+            !matches!(
+                c,
+                b' ' | b'\t'
+                    | b'\n'
+                    | b'\r'
+                    | b'"'
+                    | b'\''
+                    | b'`'
+                    | b','
+                    | b';'
+                    | b')'
+                    | b']'
+                    | b'}'
+                    | b'>'
+                    | b'<'
+                    | b'&'
+                    | b'\\'
+            )
+        })
+    } else {
+        run(b, j, |c| is_b64url(c) || matches!(c, b'/' | b'+' | b'='))
+    };
+    // `${…}`, `$(…)`, `~/…` and `[redacted:…]` never start a value; an absolute path does not
+    // either. The marker matters for idempotence: without `[` here, the second pass reads
+    // `[redacted:password]` as a value that starts with `[` and ends at `]`, redacts it again, and
+    // the pass is no longer a fixed point.
+    if matches!(b.get(j), Some(b'/' | b'$' | b'[' | b'{' | b'(')) {
+        return None;
     }
-    let end = run(b, j, |c| is_b64url(c) || matches!(c, b'/' | b'+' | b'='));
-    // `${…}`, `$(…)` and `~/…` never start a run; an absolute path does, and is not a secret.
-    if end - j < 12 || b[j] == b'/' {
+    let len = end - j;
+    // Six characters is allowed only when something in them is not a letter — `hunter2`, `Sup3r$e!`
+    // — because `password: required` and `password: elevenchars` are a config schema, not a secret,
+    // and a redacted field name degrades every read of a codebase.
+    let acceptable = if password {
+        len >= 12 || (len >= 6 && b[j..end].iter().any(|c| !c.is_ascii_alphabetic()))
+    } else {
+        len >= 12
+    };
+    if !acceptable {
         return None;
     }
     // A type or a variable name where a secret was expected: `token: AccessTokenRequest` is code.
@@ -805,6 +854,17 @@ mod tests {
             "DB_PASSWORD=correcthorsebatterystaple",
             "DB_PASSWORD=[redacted:password]",
         );
+        // `#415`: the two shapes a `cat .env` actually produces — a short value, and a value with
+        // punctuation in it — both used to pass through untouched.
+        fires("password=hunter2", "password=[redacted:password]");
+        // A name whose value carries punctuation: the `!` used to end the value run.
+        fires("DB_PASSWORD=hunter2!", "DB_PASSWORD=[redacted:password]");
+        // …and the same shape inside an escaped JSON string, where every quote has a backslash
+        // in front of it and the old scan gave up on the first one it met.
+        fires(
+            r#"{"json": "{\"password\": \"hunter2\"}"}"#,
+            r#"{"json": "{\"password\": \"[redacted:password]\"}"}"#,
+        );
     }
 
     #[test]
@@ -821,9 +881,11 @@ mod tests {
         passes("token = generate_secret_key_value()");
         passes("tokenizer=abcdefghijklmnop");
         passes("max_tokens=1234567890123");
-        passes("password=abcdefghijkl!zzz"); // not a plain run
-                                             // A type or a variable where a secret was expected. Seen in the agent's own source, so it
-                                             // is the case that matters most: a redacted field name degrades every read of a codebase.
+        // `#415`: this used to pass, deliberately (`!` ended the run after twelve characters of
+        // scanning). It is a password with a punctuation mark in it — the commonest shape there is.
+        fires("password=abcdefghijkl!zzz", "password=[redacted:password]");
+        // A type or a variable where a secret was expected. Seen in the agent's own source, so it
+        // is the case that matters most: a redacted field name degrades every read of a codebase.
         passes("token: AccessTokenRequest");
         passes("api_key: ApiKeyConfig");
         passes("access_key: AuthenticationProvider");

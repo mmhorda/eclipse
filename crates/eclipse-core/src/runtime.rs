@@ -1831,6 +1831,8 @@ impl Agent {
                 crate::hooks::OutcomeAction::ReplaceOutput(text) => text,
                 crate::hooks::OutcomeAction::Stop(reason) => return Err(Error::Stopped(reason)),
             };
+            // `#414`: after the hooks, never before — see `dispatch_scoped`.
+            let output = crate::tools::truncate(output, self.tools.max_output_bytes());
             on_event(AgentEvent::ToolResult {
                 call_id: call.id.clone(),
                 name,
@@ -2864,14 +2866,20 @@ Rules, and an answer that breaks them is thrown away whole:
                             started.elapsed().as_millis() as u64,
                         );
                         if trace_content {
-                            span.record(
-                                "gen_ai.tool.arguments",
-                                args.chars().take(500).collect::<String>(),
-                            );
-                            span.record(
-                                "gen_ai.tool.result",
-                                outcome.output.chars().take(500).collect::<String>(),
-                            );
+                            // `#414`: these recorded the first 500 characters raw, before the
+                            // outcome hook ran, so a span carried whatever the tool was about to
+                            // redact. A span is a diagnostic and the pattern wins: an empty
+                            // allowlist redacts more than the config would, which is the safe
+                            // direction for something written to a log.
+                            let clip = |text: &str| {
+                                crate::redact::redact(
+                                    &text.chars().take(500).collect::<String>(),
+                                    &[],
+                                )
+                                .text
+                            };
+                            span.record("gen_ai.tool.arguments", clip(&args));
+                            span.record("gen_ai.tool.result", clip(&outcome.output));
                         }
                         drop(s);
                         outcome
@@ -2938,6 +2946,10 @@ Rules, and an answer that breaks them is thrown away whole:
                         return Err(Error::Stopped(reason));
                     }
                 };
+                // `#414`: the cap is applied after the hooks, never before — a key that ends at
+                // `max_output_bytes` is a key no length-bounded pattern can match, so capping first
+                // let its prefix through. See `dispatch_scoped`.
+                let output = crate::tools::truncate(output, self.tools.max_output_bytes());
                 // A model that cannot produce a parseable call will keep not producing one
                 // until the iteration cap. Fail at the actual problem instead, once it has
                 // happened enough times in a row to be a pattern rather than a slip.

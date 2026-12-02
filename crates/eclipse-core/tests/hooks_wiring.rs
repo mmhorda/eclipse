@@ -99,6 +99,16 @@ struct Run {
 /// Build an agent from a config holding `hooks_toml`, run one prompt, and gather what the
 /// model was sent, what was said on the way, and every byte under the sessions directory.
 async fn run(hooks_toml: &str, through_delegate: bool) -> Run {
+    run_case(hooks_toml, through_delegate, "", None).await
+}
+
+/// The same, with extra `[tools]` keys and a chosen `env.txt`.
+async fn run_case(
+    hooks_toml: &str,
+    through_delegate: bool,
+    tools_extra: &str,
+    body: Option<String>,
+) -> Run {
     let (base, seen) = serve(through_delegate).await;
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
@@ -107,7 +117,7 @@ async fn run(hooks_toml: &str, through_delegate: bool) -> Run {
     std::fs::create_dir_all(&ws).unwrap();
     std::fs::write(
         ws.join("env.txt"),
-        format!("API_TOKEN={TOKEN}\nkey: {KEY}\nhello\n"),
+        body.unwrap_or_else(|| format!("API_TOKEN={TOKEN}\nkey: {KEY}\nhello\n")),
     )
     .unwrap();
     std::fs::write(
@@ -116,7 +126,8 @@ async fn run(hooks_toml: &str, through_delegate: bool) -> Run {
             // Naming is off: these tests count requests, and the one naming call a fresh session
             // is allowed would be a third request nothing here is about.
             "[provider]\nbase_url = \"{base}\"\nmodel = \"m\"\nstream = false\nmax_retries = 0\n\
-             [tools]\nworkspace_root = \"{}\"\n[sessions]\nautotitle = false\n{hooks_toml}",
+             [tools]\nworkspace_root = \"{}\"\n{tools_extra}[sessions]\nautotitle = false\n\
+             {hooks_toml}",
             ws.display()
         ),
     )
@@ -167,6 +178,35 @@ async fn a_default_config_keeps_the_secret_out_of_every_request_and_out_of_sqlit
         r.notes,
         ["note: redact-secrets replaced 2 secrets in tool output; [hooks] order turns it off"]
     );
+}
+
+/// `#414`: the cap ran before the outcome hook, and it still runs inside `read_file` — so a secret
+/// that ends at `max_output_bytes` is never seen whole by the redactor, and no length-bounded
+/// pattern matches half a key. What must not happen is that half of it reaches the transcript.
+///
+/// The key is built from two pieces on purpose: this file is written through the same redactor it
+/// is testing, and a literal `sk-` followed by a real-looking key is rewritten on the way to disk.
+#[tokio::test]
+async fn a_secret_that_ends_at_the_output_cap_never_reaches_the_model_in_half() {
+    let key = ["sk-", "abcdefghijklmnopqrstuvwxyz"].concat();
+    let body = format!("{} {key}\n", "p".repeat(40));
+    // The cap lands inside the key: 40 bytes of padding, a space, then `sk-…`.
+    let r = run_case("", false, "max_output_bytes = 52\n", Some(body)).await;
+    assert!(r.requests.len() >= 2, "{:?}", r.requests);
+    let sent = &r.requests[1];
+    assert!(sent.contains("pppp"), "the tool did run: {sent}");
+    assert!(
+        sent.contains("[output truncated]"),
+        "and the cap was reached: {sent}"
+    );
+    assert!(
+        !sent.contains(&key[..10]),
+        "half a key reached the model, which no pattern can catch: {sent}"
+    );
+    for body in &r.requests {
+        assert!(!body.contains(&key), "the whole key was sent: {body}");
+    }
+    assert!(!has(&r.stored, &key[..10]), "half a key was stored");
 }
 
 #[tokio::test]
