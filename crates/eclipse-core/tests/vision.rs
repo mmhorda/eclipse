@@ -370,6 +370,7 @@ name = "sight"
 base_url = "{sight_base}"
 model = "sight-model"
 api_key = "none"
+profile = "seeing"
 [vision]
 mode = "auto"
 route = "sight"
@@ -397,4 +398,95 @@ route = "sight"
         1,
         "and the picture was described once"
     );
+}
+
+/// `text` with a describe route off this machine, and the default `allow_cloud = false`: the turn
+/// is refused before anything is sent. This goes through `Agent::from_config_with_env` — the
+/// constructor the runtime uses — because a hand-built `Describe` proves nothing about whether the
+/// call site remembers to ask where the route is (`#356`).
+#[tokio::test]
+async fn a_describe_route_off_this_machine_is_refused_before_the_turn() {
+    let (turn_base, turn_bodies) = spawn(|_, _| None).await;
+    let home = temp_home();
+    seeing_plugin(home.path());
+    let cfg = config(
+        &turn_base,
+        &format!(
+            "{}\n[plugins]\nenabled = [\"seeing\"]\n[vision]\nmode = \"text\"\nroute = \"sight\"\n",
+            // A public host name that never resolves: this test must fail on the privacy gate,
+            // never because a request went out and timed out.
+            sight_route("http://api.openai.invalid/v1")
+        ),
+    );
+    let (_agent, text) = run_with_photo(&cfg, home.path(), "what is this?").await;
+    assert!(text.contains("error:"), "the turn was refused: {text}");
+    assert!(
+        text.contains("allow_cloud = true") && text.contains("\"sight\""),
+        "the privacy gate, naming the route: {text}"
+    );
+    assert!(
+        !text.contains("cannot see images"),
+        "the route declares vision, so the model is not the objection: {text}"
+    );
+    assert!(
+        turn_bodies.lock().unwrap().is_empty(),
+        "nothing left the machine: {:?}",
+        turn_bodies.lock().unwrap()
+    );
+}
+
+/// `auto`, a model whose manifest declares vision and a backend that then refuses the part, with the
+/// describe route off this machine: the retry plans again instead of building a `Describe` by hand,
+/// so the locality check applies to the fallback exactly as it does to a route chosen up front
+/// (`#356`).
+#[tokio::test]
+async fn the_auto_fallback_does_not_route_a_refused_picture_to_a_remote_route() {
+    let (turn_base, turn_bodies) = spawn(|_, body| {
+        if body.contains("image_url") {
+            Some((
+                400,
+                r#"{"error":{"message":"this model does not support image_url content"}}"#
+                    .to_string(),
+            ))
+        } else {
+            None
+        }
+    })
+    .await;
+    let dir = temp_home();
+    seeing_plugin(dir.path());
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[provider]
+base_url = "{turn_base}"
+model = "stub-stream"
+api_key = "none"
+profile = "seeing"
+max_retries = 0
+[sessions]
+autotitle = false
+[context]
+judge = false
+[plugins]
+enabled = ["seeing"]
+{}
+[vision]
+mode = "auto"
+route = "sight"
+"#,
+        sight_route("http://api.openai.invalid/v1")
+    ))
+    .unwrap();
+    let (_agent, text) = run_with_photo(&cfg, dir.path(), "what is this?").await;
+    assert!(
+        text.contains("allow_cloud = true") && text.contains("\"sight\""),
+        "the fallback is gated too: {text}"
+    );
+    let turn = turn_bodies.lock().unwrap();
+    assert_eq!(
+        turn.len(),
+        1,
+        "one attempt, the one that carried the picture: {turn:?}"
+    );
+    assert!(turn[0].contains("image_url"), "and it did carry it");
 }

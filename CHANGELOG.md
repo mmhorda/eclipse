@@ -6,6 +6,17 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Sight: the privacy gate now actually fires** (`#356`). `[vision] allow_cloud = false` was never
+  consulted, because the describe route reached the planner with `local: true` hard-coded — a
+  `text` or `auto` route pointing at somebody's API was handed the screenshot. Locality is now read
+  from the route's own `base_url` by `vision::Describe::of`, the one constructor the runtime builds
+  it with, and `auto`'s retry after a backend refuses the image part plans again instead of
+  substituting a description plan by hand, which skipped both the locality check and the manifest's
+  `vision = true` claim. The promise in `docs/USER.md` was already the right one; it now has tests
+  behind it that go through `Agent::from_config_with_env` with a route off this machine.
+
 ## [0.12.0] — 2026-12-02
 
 ### Added

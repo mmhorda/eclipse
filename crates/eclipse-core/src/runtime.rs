@@ -287,10 +287,10 @@ pub struct Agent {
     /// turn never constructs a provider mid-run and a misconfigured route is a startup error
     /// rather than something found by attaching a screenshot.
     sight: Option<Arc<dyn ChatProvider>>,
-    /// That route's name and whether its manifest claims it can see, for the sentence a refusal
-    /// has to name.
-    sight_route: Option<String>,
-    sight_sees: bool,
+    /// That route as the planner needs it: its name, whether its manifest claims it can see, and
+    /// whether it is on this machine. Resolved once, by [`crate::vision::Describe::of`], so the
+    /// locality check cannot be forgotten at a call site (`#356`).
+    sight_describe: Option<crate::vision::Describe>,
     /// `[provider] delegate`, for the role table; the tool itself holds the routes.
     delegate_name: Option<String>,
     /// Include prompts/arguments/results in spans. Off by default.
@@ -614,8 +614,7 @@ impl Agent {
             aux_name: None,
             vision: crate::config::VisionConfig::default(),
             sight: None,
-            sight_route: None,
-            sight_sees: false,
+            sight_describe: None,
             delegate_name: None,
             provider,
             tools,
@@ -1076,39 +1075,35 @@ impl Agent {
     /// `[vision]`, and the provider that describes a picture when the turn's model cannot see it
     /// (`#346`). Called by [`Agent::from_config_with_env`] from the config; an agent built by hand
     /// keeps `auto` with no route, which refuses an attach rather than sending bytes anywhere.
+    ///
+    /// The route arrives with the [`crate::vision::Describe`] the planner reads, so "is it on this
+    /// machine" is answered by whoever resolved the route and never re-guessed here (`#356`).
     pub fn with_sight(
         mut self,
         vision: crate::config::VisionConfig,
-        sight: Option<AgentRoute>,
-        sight_sees: bool,
+        sight: Option<(AgentRoute, crate::vision::Describe)>,
     ) -> Self {
         self.vision = vision;
-        if let Some(route) = sight {
-            self.sight_route = Some(route.name);
-            self.sight_sees = sight_sees;
+        if let Some((route, describe)) = sight {
             self.sight = Some(route.provider);
+            self.sight_describe = Some(describe);
         }
         self
     }
 
     /// What the harness does with a picture on this agent, before any request is sent.
-    fn sight_plan(&self, model: &str, pictures: usize) -> crate::vision::Plan {
+    ///
+    /// `turn_sees` is the one input a run can change: `auto` starts from the provider's own
+    /// declaration, and a backend that has refused the part has just proved the declaration wrong.
+    /// Everything else — the mode, the route, and whether that route is on this machine — is what
+    /// the agent was built with.
+    fn sight_plan(&self, model: &str, pictures: usize, turn_sees: bool) -> crate::vision::Plan {
         crate::vision::Choice {
             mode: self.vision.mode,
             model,
             pictures,
-            turn_sees: self.provider.can_see(),
-            describe: self
-                .sight_route
-                .as_ref()
-                .map(|route| crate::vision::Describe {
-                    route: route.clone(),
-                    sees: self.sight_sees,
-                    // A route this agent built is described by the sentence when it is refused; the
-                    // locality question was answered where the provider was built, and a provider
-                    // that could not be built is not here at all.
-                    local: true,
-                }),
+            turn_sees,
+            describe: self.sight_describe.clone(),
             allow_cloud: self.vision.allow_cloud,
         }
         .plan()
@@ -1136,16 +1131,8 @@ impl Agent {
             .as_ref()
             .map(|c| c.model.clone())
             .unwrap_or_else(|| "this model".into());
-        let mut plan = self.sight_plan(&model, pictures);
-        if force_describe {
-            // `auto` said native because the model declared vision, and the backend has just
-            // refused the part. The declaration was wrong; describe it here and try once.
-            if let Some(route) = &self.sight_route {
-                plan = crate::vision::Plan::Describe {
-                    route: route.clone(),
-                };
-            }
-        }
+        let turn_sees = self.provider.can_see() && !force_describe;
+        let plan = self.sight_plan(&model, pictures, turn_sees);
         match plan {
             crate::vision::Plan::Native => Ok(()),
             crate::vision::Plan::Refuse { sentence } => Err(Error::Vision(sentence)),
@@ -1585,19 +1572,19 @@ impl Agent {
                     }
                     e => e,
                 })?;
-                Some(AgentRoute {
-                    name: route.name.clone(),
-                    config: route.config.clone(),
-                    provider: Arc::new(provider),
-                })
+                // How the planner sees that route, decided by `Describe` itself: the name, the
+                // manifest's claim, and whether it is on this machine (`#356`).
+                let describe = crate::vision::Describe::of(&route, &loaded.provider_profiles());
+                Some((
+                    AgentRoute {
+                        name: route.name.clone(),
+                        config: route.config.clone(),
+                        provider: Arc::new(provider),
+                    },
+                    describe,
+                ))
             }
         };
-        // The manifest's claim about that route, asked once: the planner needs it to refuse a
-        // route that would be sent a picture it cannot read.
-        let sight_sees = sight
-            .as_ref()
-            .map(|r| crate::vision::route_sees(&r.config, &loaded.provider_profiles()))
-            .unwrap_or(false);
         let agent = Self::new(
             first_provider,
             Arc::new(registry),
@@ -1628,7 +1615,7 @@ impl Agent {
         .with_plugins(loaded)
         .with_reasoning(reasoning)
         .with_trace_content(cfg.agent.trace_content)
-        .with_sight(cfg.vision.clone(), sight, sight_sees);
+        .with_sight(cfg.vision.clone(), sight);
         Ok(match aux {
             Some(aux) => agent.with_aux_route(aux),
             None => agent,
@@ -2585,7 +2572,7 @@ Rules, and an answer that breaks them is thrown away whole:
             .instrument(chat.clone())
                 .await;
                 let refusable = self.vision.mode == crate::config::VisionMode::Auto
-                    && self.sight_route.is_some()
+                    && self.sight_describe.is_some()
                     && reply
                         .as_ref()
                         .err()
