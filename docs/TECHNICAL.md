@@ -2874,7 +2874,10 @@ column: `--continue` skips it (`newest_session` drops `subagent` **and** `api`),
 tell a headless call from a conversation, and `prune_api_sessions(cutoff_ms)` — run by
 `spawn_session_prune` at startup and hourly, for `[gateway] api_session_ttl_hours` (default 24,
 `0` = keep) — deletes exactly those rows. A script polling the endpoint therefore reaches a steady
-state instead of growing `sessions.db` forever, and a pinned session is never swept.
+state instead of growing `sessions.db` forever, and a pinned session is never swept. Both hour counts
+multiply with `saturating_mul` (`#396`): a value large enough to overflow wraps in a release build, and
+`2**57` hours wraps to exactly zero milliseconds — a "keep forever" that would delete every API
+session on the next tick.
 
 That tag is a precondition, not a courtesy: a call whose `begin_api` fails is answered 500 and does
 not run (`#395`). The alternative is a run whose row is created by the loop's own `append` as an
