@@ -3180,7 +3180,9 @@ Three boundaries worth keeping:
   `<sibling of this binary> cron run <name>` and answers 202; `ECLIPSE_BIN` overrides the path so a
   test can point at a stand-in, then the sibling (`install.sh` puts the three binaries together),
   then `PATH`. The tick writes `last_started_ms` before it asks the model anything, which is what
-  the pane polls for — this is the #112 defect not recurring rather than a new pattern.
+  the pane polls for — this is the #112 defect not recurring rather than a new pattern. The `Child`
+  is moved onto the blocking pool to be waited on (`#397`): dropping it reaps nothing, so every
+  click used to leave a defunct process in the gateway's table for as long as it ran.
 - **`enabled` is its own route**, not a field of the edit: a toggle is one bit, and sending a whole
   form back to flip it would overwrite whatever was typed in another tab since.
 - **A name is the identity**, so `PUT /api/cron/:name` refuses a body that renames; remove-and-add
