@@ -1841,6 +1841,8 @@ impl Agent {
             });
             let msg = Message::tool_result(&call.id, output);
             self.store.append(id, &msg)?;
+            self.store
+                .set_tool_outcome(id, &call.id, outcome.is_error)?;
             history.push(msg);
             // The answer has been spent: the transcript carries it now, and a row left behind
             // would let a second resume replay a call that already ran twice.
@@ -2976,6 +2978,11 @@ Rules, and an answer that breaks them is thrown away whole:
                 });
                 let msg = Message::tool_result(&call.id, output);
                 self.store.append(session_id, &msg)?;
+                // `#447`: the verdict goes beside the message. A `tool` message is the model's wire
+                // shape and carries no `is_error`, so a replayed row used to read the mark off the
+                // text — and a `read_file` that failed stores a bare sentence, which read as ✓.
+                self.store
+                    .set_tool_outcome(session_id, &call.id, outcome.is_error)?;
                 history.push(msg);
             }
             // The turn stops here: the calls that ran are in the transcript, the ones nobody

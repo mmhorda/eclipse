@@ -16,6 +16,14 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   handler before it returns, so the install is synchronous now and only the wait is spawned.
   Measured with a harness that starts a background run and signals the instant its entry appears,
   under CPU saturation: **2 of 30 lost the stop before, 0 of 30 after**.
+- **A replayed session draws the mark the live one did** (`#447`, `#392`). The dashboard inferred a
+  call's verdict from its stored result text, which only works for a tool that prints an exit code
+  or declines by name — so a `read_file` or `fetch` that broke stored a bare error sentence and
+  replayed as `✓`. The verdict is now recorded beside the message (`tool_outcomes`, keyed by call
+  id, written when the result is appended), and the live loop and a resumed `eclipse approve` both
+  write it. The message shape is untouched, so the request the model receives is unchanged. A
+  session recorded before the table existed has no verdict and still falls back to the text, which
+  is the old behaviour and is documented as such.
 - **A call that needs an answer, made from inside a script, is refused and told why** (`#453`). The
   bridge answered a deferral with "not approved yet; the call is waiting for an answer" — but a
   script is mid-execution and the parent turn is inside the `script` call, so there is no boundary

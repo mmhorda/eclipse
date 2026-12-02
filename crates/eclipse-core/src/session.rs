@@ -809,6 +809,51 @@ impl SessionStore {
     }
 
     /// Append one message to the session, creating it on first use.
+    /// How one tool call ended, for the marks a replayed session draws (`#447`).
+    ///
+    /// The verdict belongs beside the message, not inside it: a `tool` message is the model's wire
+    /// shape, and a field there would either be sent to the model or skipped and never stored. The
+    /// call id is what a replayed row joins on, so it is the key.
+    pub fn set_tool_outcome(&self, id: &str, call_id: &str, is_error: bool) -> Result<()> {
+        validate_id(id)?;
+        let session = id.to_string();
+        let call = call_id.to_string();
+        self.with_db(|db| {
+            db.conn
+                .execute(
+                    "INSERT INTO tool_outcomes (session_id, call_id, is_error) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (session_id, call_id) DO UPDATE SET is_error = excluded.is_error",
+                    rusqlite::params![session, call, is_error as i64],
+                )
+                .map_err(|e| Error::Session(e.to_string()))?;
+            Ok(())
+        })
+    }
+
+    /// Every recorded verdict for a session, by call id. An empty map is a session recorded before
+    /// this table existed, and the reader falls back to reading the text.
+    pub fn tool_outcomes(&self, id: &str) -> Result<std::collections::HashMap<String, bool>> {
+        validate_id(id)?;
+        let session = id.to_string();
+        self.with_db(|db| {
+            let mut stmt = db
+                .conn
+                .prepare("SELECT call_id, is_error FROM tool_outcomes WHERE session_id = ?1")
+                .map_err(|e| Error::Session(e.to_string()))?;
+            let rows = stmt
+                .query_map(rusqlite::params![session], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
+                })
+                .map_err(|e| Error::Session(e.to_string()))?;
+            let mut out = std::collections::HashMap::new();
+            for row in rows {
+                let (call, is_error) = row.map_err(|e| Error::Session(e.to_string()))?;
+                out.insert(call, is_error);
+            }
+            Ok(out)
+        })
+    }
+
     pub fn append(&self, id: &str, message: &Message) -> Result<()> {
         self.append_seq(id, message).map(|_| ())
     }
@@ -2073,6 +2118,16 @@ CREATE TABLE IF NOT EXISTS approvals (
   PRIMARY KEY (session_id, seq, ord)
 );
 CREATE INDEX IF NOT EXISTS approvals_by_call ON approvals(session_id, call_id);
+-- `#447`: how a tool call ended, kept beside the message rather than inside it. A stored `tool`
+-- message is the model's wire shape and carries no verdict, so a replayed row used to read the
+-- mark off the text and call a failed `read_file` a ✓. The call id is the key the dashboard
+-- already joins on.
+CREATE TABLE IF NOT EXISTS tool_outcomes (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  call_id    TEXT NOT NULL,
+  is_error   INTEGER NOT NULL,
+  PRIMARY KEY (session_id, call_id)
+);
 ";
 
 /// A plain FTS5 table: the message rows themselves stay the source of truth, so a build
@@ -2332,6 +2387,34 @@ mod tests {
             .append(id, &Message::tool_result("c1", "file contents"))
             .unwrap();
         store.append(id, &Message::assistant("done")).unwrap();
+    }
+
+    /// `#447`: the verdict a replayed row draws, kept beside the message rather than inside it. A
+    /// second write of the same call is the same write — the table is keyed by the call id — and a
+    /// call nobody recorded simply has no mark.
+    #[test]
+    fn a_tool_outcome_is_recorded_beside_the_call_and_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+        let id = store.new_id();
+        store.append(&id, &Message::user("read it")).unwrap();
+        assert!(
+            store.tool_outcomes(&id).unwrap().is_empty(),
+            "nothing recorded is an empty map, not an error"
+        );
+
+        store.set_tool_outcome(&id, "c1", true).unwrap();
+        store.set_tool_outcome(&id, "c2", false).unwrap();
+        store.set_tool_outcome(&id, "c1", true).unwrap();
+
+        let marks = store.tool_outcomes(&id).unwrap();
+        assert_eq!(
+            marks.len(),
+            2,
+            "the second write is the same write: {marks:?}"
+        );
+        assert_eq!(marks.get("c1"), Some(&true));
+        assert_eq!(marks.get("c2"), Some(&false));
     }
 
     /// Insert a session directly, so age-based pruning can be tested without waiting.

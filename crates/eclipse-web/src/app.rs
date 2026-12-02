@@ -2013,9 +2013,14 @@ async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Respon
     let store = st.store.clone();
     let Some(loaded) = blocking(move || {
         if !store.exists(&id) {
-            return Err(None);
+            return Err(None::<eclipse_core::Error>);
         }
-        store.load(&id).map_err(Some)
+        let msgs = store.load(&id).map_err(Some)?;
+        // `#447`: how each call ended, recorded beside the message when the result was appended.
+        // A session written before that table existed answers with an empty map, which reads as
+        // "no verdict on record" and falls back to the text.
+        let marks = store.tool_outcomes(&id).map_err(Some)?;
+        Ok((msgs, marks))
     })
     .await
     else {
@@ -2026,7 +2031,7 @@ async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Respon
         .into_response();
     };
     match loaded {
-        Ok(msgs) => {
+        Ok((msgs, marks)) => {
             // The stored messages exactly as the provider would see them, plus `calls`: for each
             // tool call, by index, the one-line statement for its row and how the call ended.
             // Nothing is added inside the message itself — that shape belongs to the model, not to
@@ -2036,11 +2041,15 @@ async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Respon
             // the call it answers; the verdict is read off that text (`calls::outcome`) because the
             // message has no `is_error` field and must not grow one. A call with no result yet is
             // still running, which is also what a session that died mid-call should say.
-            let mut results: std::collections::HashMap<&str, &str> =
+            let mut results: std::collections::HashMap<&str, (&str, Option<bool>)> =
                 std::collections::HashMap::new();
             for m in &msgs {
                 if let (Some(id), Some(text)) = (m.tool_call_id.as_deref(), m.content.as_deref()) {
-                    results.entry(id).or_insert(text);
+                    // The recorded verdict when there is one; `None` on a session recorded before
+                    // it was kept, which is what makes the text inference the fallback rather
+                    // than the rule.
+                    let mark = marks.get(id).copied();
+                    results.entry(id).or_insert((text, mark));
                 }
             }
             let shown: Vec<serde_json::Value> = msgs
@@ -2053,7 +2062,7 @@ async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Respon
                         .map(|c| {
                             let state = results
                                 .get(c.id.as_str())
-                                .map(|text| calls::outcome(text, None))
+                                .map(|(text, mark)| calls::outcome(text, *mark))
                                 .unwrap_or(calls::Outcome::Running);
                             serde_json::json!({
                                 "summary": calls::statement(&c.function.name, &c.function.arguments),
@@ -3526,6 +3535,59 @@ mod tests {
         assert_eq!(
             body[1]["calls"][2]["summary"], "shell date",
             "and every row still has its statement"
+        );
+    }
+
+    /// `#447`: a `read_file` that failed stores a bare sentence — no exit code, no denial — so the
+    /// text says nothing about whether it worked, and the replayed row drew ✓ over a call that
+    /// broke. The verdict is recorded beside the message now, and the text stays the fallback for
+    /// sessions written before that was kept.
+    #[tokio::test]
+    async fn a_replayed_failure_with_no_exit_code_is_marked_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent.as_ref().unwrap().store().clone();
+        let id = store.new_id();
+        let call = |call_id: &str| eclipse_core::message::ToolCall {
+            id: call_id.into(),
+            kind: "function".into(),
+            function: eclipse_core::message::FunctionCall {
+                name: "read_file".into(),
+                arguments: r#"{"path":"gone.txt"}"#.into(),
+            },
+        };
+        store.append(&id, &Message::user("read two files")).unwrap();
+        store
+            .append(
+                &id,
+                &Message::assistant_tool_calls(None, vec![call("a"), call("b")]),
+            )
+            .unwrap();
+        // `a`: the record says it broke. `b`: nothing on record, which is the old shape.
+        store
+            .append(&id, &Message::tool_result("a", "no such file: gone.txt"))
+            .unwrap();
+        store.set_tool_outcome(&id, "a", true).unwrap();
+        store
+            .append(&id, &Message::tool_result("b", "no such file: gone.txt"))
+            .unwrap();
+        let app = router(st);
+
+        let r = app
+            .oneshot(get_req(&format!("/api/sessions/{id}"), "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        let body: Vec<serde_json::Value> = serde_json::from_str(&text(r).await).unwrap();
+        let states: Vec<&str> = body[1]["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["state"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            states,
+            ["failed", "ok"],
+            "the record decides when there is one; without it the text still guesses"
         );
     }
 
