@@ -6,6 +6,8 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.12.3] — 2026-12-02
+
 ### Fixed
 
 - **A malformed `memory` patch no longer deletes the entry** (`#420`). `patch` takes an optional
