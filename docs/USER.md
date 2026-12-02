@@ -2085,6 +2085,12 @@ note: this session only — `--global high` writes config.toml and starts the ne
   the second, so it now says so.
 - **`none` is the off switch** on the backends that have one. So is `minimal` mapped to it where a
   vendor says so.
+- **`omit` sends no reasoning field at all.** `none` turns thinking off; `omit` puts no field on the
+  wire and leaves the endpoint's own default in charge. Since an absent `reasoning_effort` now means
+  the shipped `medium`, `omit` is the only way to say "send nothing" — `/reasoning omit` for this
+  session, `reasoning_effort = "omit"` in the file, or `default = "omit"` in a provider profile. It
+  is not an off switch, and it is never sent as a level: a backend that takes no field at all is
+  told nothing, whatever word you used.
 - **What the level becomes is the backend's answer, not this verb's.** Each provider profile
   declares a vocabulary and a clamp, and the report says `xhigh → sends high` rather than echoing
   the request. A backend that only switches thinking on and off says `no levels`; one that was
