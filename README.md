@@ -75,9 +75,9 @@ or keys. The one request it makes that is not a model call or yours is a daily u
   the session that ran it. Titles, previews and retention are queries, not directory walks, and a
   session can be pinned — first in every list, out of reach of every prune — renamed, filed away
   (out of the list, still in the search) or deleted from the terminal or from the dashboard.
-- **Small and auditable:** three crates (`eclipse-core` library, `eclipse` CLI,
-  `eclipse-web` loopback-only dashboard), few dependencies, no external binaries, no
-  JS build step.
+- **Small and auditable:** four crates (`eclipse-core` library, `eclipse` CLI,
+  `eclipse-web` loopback-only dashboard, `eclipse-gateway` the one long-lived process),
+  few dependencies, no external binaries, no JS build step.
 
 ```
 
@@ -88,7 +88,7 @@ or keys. The one request it makes that is not a model call or yours is a daily u
 █████  ▀███▀  █████  █████  █      ▀███▀  █████
 
 
-version    0.9.0
+version    0.12.3
 model      <the model in use>
 endpoint   <the endpoint it will talk to>
 workspace  <the directory it may touch>
@@ -106,14 +106,18 @@ skills <how many> available
 
 ## Where it stands
 
-**2026-12-01 · `v0.9.0` · 1536 tests green, `./verify.sh` green.** The release where the dashboard
-stopped being a viewer. Its composer speaks the terminal's command table rather than a copy of it,
-with `/` and `+` menus over the box and one attachment riding a turn; the reasoning dial works
-there instead of listing six disabled rows; the settings button opens a window drawn from the
-catalogue, and `AGENT.md`, `USER.md` and `MEMORY.md` are editable in it; a username and a password
-can sign in; and a session can be filed away instead of deleted. Both surfaces now agree about the
-context bar — it ends at the model's window, with the compaction rail as a mark inside it. What is
-left is the
+**2026-12-02 · `v0.12.3` · 1672 tests green, `./verify.sh` green.** Since `v0.9.0` the agent can
+see: a picture rides a turn and the provider is sent either the picture itself or a description of
+it, with the choice made per backend and a refusal that says which one applies. Everything lives
+under one root — `~/.eclipse`, or `$ECLIPSE_HOME` — so a backup, a move or a delete is one
+directory, and `eclipse config migrate` brings an older install forward without touching a value
+you chose. `eclipse-gateway` is the one long-lived process and serves the API and the dashboard on
+one pid; the dashboard's composer speaks the terminal's command table, a tool result lands on the
+call it answers instead of beside it, and `/yolo` works there. Backends are described by manifests
+in `plugins/provider-profile-*` rather than in the binary, with a measured reasoning ladder per
+family. Two skills ship with the install, and `0.12.3` is twelve core fixes from the release audit
+— the ones worth naming are that a quoted or keyword-prefixed `rm` no longer hides from the
+approval prompt, and that a FIFO can no longer hang a `read_file` turn. What is left is the
 `Later` list — requests that need a design pass before they are work, not a queue of features. The line to read if you are tracking progress is this one — it is updated with
 the code, and `docs/TODO.md` is the long form with each milestone's acceptance criteria and its own
 "what it did not deliver" section.
@@ -147,9 +151,7 @@ the code, and `docs/TODO.md` is the long form with each milestone's acceptance c
 | M23 | Pinned sessions, tidy, rename, delete — in the CLI and the dashboard | done |
 | M24 | One catalogue of settings (`config set`, `/set`, dashboard), `eclipse doctor` | done |
 | M25 | The gateway: one process, one unit, the API and the web on one pid | done |
-| M26 | Cross-session recall: the archive injected as memory, on by default | done |
-| M23 | Sessions you can manage: pin, rename, delete, copy the id — terminal and web | done |
-| M26 | Cross-session recall: the archive injected as memory, `session_search` over it | done |
+| M26 | Cross-session recall: the archive injected as memory, out of the default order | done |
 
 **Known work that is not a milestone** (each is written up in the section that names it): the gaps
 in the honest list below, of which sandboxing `shell` is the largest. The rest of the old list —
@@ -158,7 +160,7 @@ dashboard model picker and session search (M5.4), `cron` accepting a schema (M15
 
 ## Install
 
-Needs Rust 1.75 or newer (`curl https://sh.rustup.rs -sSf | sh`).
+Needs Rust 1.95 or newer (`curl https://sh.rustup.rs -sSf | sh`).
 
 ```sh
 git clone https://github.com/mmhorda/eclipse && cd eclipse
@@ -215,7 +217,7 @@ disagree, the code wins; please fix the README.
 `cargo publish` needs a registry, credentials and a decision on crate names, so it has not been run.
 Release **binaries** do exist: `.github/workflows/release.yml` builds `eclipse-v<version>-x86_64-
 unknown-linux-gnu.tar.gz` plus `SHA256SUMS` on a tag, and every tag from `v0.1.0` (2026-11-28)
-through `v0.9.0` carries both. What follows is the *crate packaging* that has been checked to work locally, and the
+through `v0.12.3` carries both. What follows is the *crate packaging* that has been checked to work locally, and the
 reason the binary crates cannot be verified until `eclipse-core` is in a registry:
 
 - The manifests carry `repository = "https://github.com/mmhorda/eclipse"` (workspace-wide) and a
@@ -227,13 +229,13 @@ reason the binary crates cannot be verified until `eclipse-core` is in a registr
   path and bumping `[workspace.package] version` with them.
 - Each crate lists a sensible file set with `cargo package --list -p <crate>`
   (sources, `Cargo.toml`, `Cargo.lock`; `eclipse-cli` also ships `tests/cli.rs`).
-- `cargo package --workspace --allow-dirty` was run offline earlier and succeeded for
-  all three crates, including cargo's verification build of each unpacked tarball
-  (`--no-verify` skips that build). **Re-check (confirmed):** re-running it on the current
-  tree packages all three crates fine and `eclipse-core`'s verification build passes, but
-  the verification build of `eclipse-cli` (and, in the same way, `eclipse-web`) fails. The
-  cause: a packaged binary crate verifies against the `eclipse-core` from a **registry**,
-  not the sibling in the workspace — and no `eclipse-core` is published, so cargo falls
+- `cargo package --workspace --allow-dirty` stops at `eclipse-cli`: `eclipse-core` packages
+  fine (75 files), and then cargo refuses the next manifest with *"all dependencies must have
+  a version requirement specified when packaging — dependency `eclipse-core` does not specify a
+  version"*. That is the path-only dependency above, seen from the other side, and it fails
+  before any verification build. The cause of the verification failure behind it: a packaged
+  binary crate verifies against the `eclipse-core` from a **registry**, not the sibling in the
+  workspace — and no `eclipse-core` is published, so cargo falls
   back to a stale extract of an old `eclipse-core 0.1.0` in the cargo registry cache
   (which predates the per-session memory API). This is inherent to packaging
   unpublished workspace members on a machine with no `eclipse-core` in a registry;
@@ -329,7 +331,7 @@ holding work that is not ready.
 
 `./verify.sh` is the check: format, clippy (warnings are errors), build, then the whole test
 suite — in the order CI runs them, because CI runs this script. `cargo test --workspace` on its
-own runs the unit and integration tests of all three crates; what they cover (and what they do
+own runs the unit and integration tests of all four crates; what they cover (and what they do
 not) is mapped in [docs/TECHNICAL.md](docs/TECHNICAL.md#test-coverage-map). CI clones the tree
 and runs the same script, so a green tick means what a green local run means.
 
@@ -412,7 +414,7 @@ Done (see the documentation above):
 - [x] Release packaging: fabricated repository URL removed, `eclipse-core` version requirement
       added, packaging verified locally where it can be (`eclipse-core` verifies green; the binary
       crates package via `--no-verify` but cannot be verified offline — see
-      [Release packaging](#release-packaging)). `v0.8.0` is the current tag, public, with an
+      [Release packaging](#release-packaging)). `v0.12.3` is the current tag, public, with an
       `x86_64-unknown-linux-gnu` tarball plus `SHA256SUMS`; no crate is published to a registry.
 
 Honest list of what is **not** implemented:
@@ -425,11 +427,11 @@ Honest list of what is **not** implemented:
       signing or registry. MCP servers are the one exception, and only over stdio — the HTTP/SSE
       transport, MCP resources, prompts, sampling and roots are all absent.
 - [ ] Published crates: the three packaging gaps are closed (#241) — the licence text is in every
-      tarball, each crate has its own README, and CI builds on the declared MSRV of 1.89 — and all
+      tarball, each crate has its own README, and CI builds on the declared MSRV of 1.95 — and all
       four names were free on crates.io on 2026-12-01. `cargo publish` itself has still not been
       run: it needs a credential and a clean tree on the release tag. Release **binaries** are a
       different story and are done: `.github/workflows/release.yml` builds a tarball and
-      `SHA256SUMS` on a tag, and the tags from `v0.1.0` through `v0.8.0` are public with both
+      `SHA256SUMS` on a tag, and the tags from `v0.1.0` through `v0.12.3` are public with both
       attached.
 - [ ] Real sandboxing for `shell`: `[tools] shell_isolate` ships with its own namespaces —
       `process` (default) isolates the process view, `fs` adds a read-only root, a hidden-path list

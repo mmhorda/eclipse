@@ -51,7 +51,7 @@ use ui::{clip, format_utc, sanitize, EventPrinter, Style};
 #[derive(Parser)]
 #[command(name = "eclipse", version, about = "Self-hosted personal AI assistant")]
 struct Cli {
-    /// Path to config file (default: $XDG_CONFIG_HOME/eclipse/config.toml)
+    /// Path to config file (default: <home>/config.toml, home = $ECLIPSE_HOME or ~/.eclipse)
     #[arg(long, global = true, env = "ECLIPSE_CONFIG")]
     config: Option<PathBuf>,
     /// Resume this session in the interactive REPL
