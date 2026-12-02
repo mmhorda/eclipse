@@ -8,6 +8,14 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Fixed
 
+- **A shell keyword, a quote or a backslash no longer hides the program** (`#372`). The classifier
+  takes the first word of each segment, and a loop starts its segment with `do`: `for f in *.o; do
+  rm "$f"; done` was read as `for`, `do`, `done`, so nothing was asked — and a loop over `rm` is
+  ordinary model output under a policy whose default word is `Dangerous`. `then`, `else`, `elif`,
+  `if`, `while`, `until`, `{`, `}`, `!` join the skip list; a leading `\` and shell quotes are
+  stripped, so `\rm x` and `'rm' x` are `rm` as the shell runs them. `-delete`/`--delete` is a shape
+  wherever it appears (`find . -delete`, `rsync -a --delete`), and `git push origin +main` — `-f`
+  spelled another way — is caught like `--force`.
 - **A replayed reply in a non-ASCII script no longer panics** (`#417`). The replay provider speaks a
   recorded answer in two chunks, split at `text.len() / 2` — bytes, not characters — so a reply like
   `日本語` (9 bytes) split at byte 4, inside `本`, and `--replay-cassette` died on a slice rather

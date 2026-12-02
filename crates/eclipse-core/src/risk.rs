@@ -56,6 +56,10 @@ pub fn danger(command: &str) -> Option<&'static str> {
         ("rm -rf *", "deletes everything here"),
         ("find / -delete", "deletes whatever it finds"),
         ("find / -exec rm", "deletes whatever it finds"),
+        // `#372`: `-delete` is `find`'s own delete and `rsync`'s `--delete`; only the `find /`
+        // spelling was named, so `find . -delete` and `rsync -a --delete` ran unremarked.
+        (" -delete", "deletes whatever it finds"),
+        (" --delete", "deletes whatever it finds"),
         ("docker rm", "removes containers"),
         ("docker rmi", "removes images"),
         ("docker prune", "removes containers and images"),
@@ -89,6 +93,12 @@ pub fn danger(command: &str) -> Option<&'static str> {
         if lower.contains(shape) {
             return Some(why);
         }
+    }
+
+    // `#372`: `git push origin +main` forces that refspec with a `+`, which is `-f` spelled another
+    // way; the shapes above match flags, so this form slipped through while `--force-with-lease` did not.
+    if let Some(why) = forced_refspec(&lower) {
+        return Some(why);
     }
 
     // Then the programs themselves. A pipeline runs every segment, so `cat x | dd of=y` counts:
@@ -130,7 +140,12 @@ fn programs_into(command: &str, out: &mut Vec<String>, depth: usize) {
         let Some(at) = program_position(&words) else {
             continue;
         };
-        let name = words[at].rsplit('/').next().unwrap_or(words[at]);
+        // `#372`: `\rm` and `'rm'` are the same program to the shell — a leading backslash escapes
+        // an alias, quotes are syntax — but bare, both were reported as words of their own and
+        // matched nothing, so the two spellings ran unremarked.
+        let unquoted = words[at].trim_matches(|c: char| c == '\'' || c == '"');
+        let bare = unquoted.trim_start_matches('\\');
+        let name = bare.rsplit('/').next().unwrap_or(bare);
         out.push(name.to_string());
         if depth < SHELL_DEPTH && SHELLS.contains(&name) {
             if let Some(payload) = shell_payload(&words[at + 1..]) {
@@ -140,13 +155,35 @@ fn programs_into(command: &str, out: &mut Vec<String>, depth: usize) {
     }
 }
 
-/// Where the program starts in a segment: past `VAR=value`, the wrappers and their flags.
+/// Where the program starts in a segment: past `VAR=value`, the shell's own keywords, and the
+/// wrappers with their flags.
+///
+/// `#372`: `do`, `then` and friends were counted as the program. In `for f in *.o; do rm "$f"; done`
+/// the segment after the `;` starts with `do`, so `rm` was never looked at — and a loop over `rm` is
+/// ordinary model output under a policy whose default word is `Dangerous`.
 fn program_position(words: &[&str]) -> Option<usize> {
     words.iter().position(|word| {
         !(word.contains('=') && !word.starts_with('-'))
             && !matches!(
                 *word,
-                "nohup" | "time" | "command" | "exec" | "env" | "nice" | "xargs"
+                "nohup"
+                    | "time"
+                    | "command"
+                    | "exec"
+                    | "env"
+                    | "nice"
+                    | "xargs"
+                    // Shell keywords that end one command and introduce the next.
+                    | "do"
+                    | "then"
+                    | "else"
+                    | "elif"
+                    | "while"
+                    | "until"
+                    | "if"
+                    | "{"
+                    | "}"
+                    | "!"
             )
             && !word.starts_with('-')
     })
@@ -183,6 +220,25 @@ fn shell_payload(rest: &[&str]) -> Option<String> {
         );
     }
     None
+}
+
+/// `git push <remote> +<refspec>`: a leading `+` on a refspec is `--force` for that refspec.
+///
+/// Only `push` counts, and only after a `git` in the same segment, so `echo +main` and a `+` in an
+/// unrelated argument are not a reason to stop.
+fn forced_refspec(lower: &str) -> Option<&'static str> {
+    let words: Vec<&str> = lower
+        .split(|c: char| c.is_whitespace() || ";|&()<>`".contains(c))
+        .filter(|word| !word.is_empty())
+        .collect();
+    let push = words.iter().position(|word| *word == "push")?;
+    if !words[..push].contains(&"git") {
+        return None;
+    }
+    words[push + 1..]
+        .iter()
+        .any(|word| word.starts_with('+') && word.len() > 1)
+        .then_some("rewrites published history")
 }
 
 /// The programs whose mere presence earns a question, and the reason to show.
@@ -281,6 +337,44 @@ mod tests {
             danger("sudo apt install nginx"),
             Some("runs as another user")
         );
+    }
+
+    /// `#372`: a dangerous program is still the program when a shell keyword, a quote or a backslash
+    /// comes first — `for f in *.o; do rm "$f"; done` is ordinary model output, and the policy's
+    /// default word for `shell` is `Dangerous`.
+    #[test]
+    fn a_keyword_or_a_quote_does_not_hide_the_program() {
+        for cmd in [
+            "for f in *.o; do rm \"$f\"; done",
+            "for f in *; do rm -rf $f; done",
+            "if x; then rm y; fi",
+            "if test -f x; then rm x; else echo none; fi",
+            "{ rm x; }",
+            "! rm x",
+            "\\rm x",
+            "'rm' x",
+            "\"rm\" -rf build",
+            "while true; do rm x; break; done",
+            "find . -delete",
+            "find /tmp -name '*.o' -delete",
+            "rsync -a --delete from/ to/",
+            "git push origin +main",
+            "git push --force-with-lease origin +main",
+        ] {
+            assert!(danger(cmd).is_some(), "this must stop and ask: {cmd}");
+        }
+        // A keyword in front of ordinary work is still ordinary work.
+        for cmd in [
+            "for f in *.rs; do echo $f; done",
+            "if true; then echo yes; fi",
+            "while read -r line; do echo \"$line\"; done < file",
+            "git push origin main",
+            "git push -u origin feature/x",
+            "echo +main",
+            "find . -name '*.rs' -print",
+        ] {
+            assert_eq!(danger(cmd), None, "this should just run: {cmd}");
+        }
     }
 
     /// A dangerous program is caught wherever it appears in a pipeline, and a path does not hide it.
