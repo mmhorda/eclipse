@@ -3861,8 +3861,13 @@ the top of this file).
   the marks are the terminal's — `⏺` running, `✓` worked, `⊘` someone declined it, `✗` it broke.
   That is the whole of a call in the conversation; the exit code and the stdout are one click away,
   where the terminal keeps them in its tool log. On replay the marks are read from the stored
-  result (`eclipse_web::calls::outcome`: an exit code, a "declined", otherwise fine), so a session
-  looks the same after a reload as it did while it ran. Nothing here touches what is stored or
+  result (`eclipse_web::calls::outcome`): a shell call's exit code, the sentence a refused call
+  opens with (`the user declined to run …` — the word alone is not a signal: the output of a `grep`
+  can contain it), and otherwise fine. That last case is a guess, and it is wrong for a tool that
+  failed without an exit code: its stored result is the bare error sentence and the store keeps no
+  error flag, so a replayed `read_file` that broke shows `✓`. Live and replayed rows agree
+  everywhere but there, and closing that gap means persisting the outcome beside the message —
+  a store change, not a rendering one (`#392`). Nothing here touches what is stored or
   sent: the reasoning stays in the session, in compaction and in the handoff, and the request the
   model receives is byte-identical to before.
 - **Find.** The box under the session list searches the *transcripts*, not just the titles:
