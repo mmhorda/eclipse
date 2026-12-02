@@ -25,6 +25,17 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   list and ran the jobs the first had not reached yet — in both — and when the first finished its
   `Drop` removed the file that now belonged to the second. The tick now says it is alive between
   jobs, stops if the lock was taken over, and only removes a lock it still holds.
+- **An upgrade now sees a run held by any profile** (`#376`). The guard that stops the binary being
+  replaced under a live turn built its list as `<state>/profiles/<name>/sessions`, a layout that
+  stopped existing when a profile became `<root>/profiles/<name>` with its own `state/` inside. It
+  saw only the profile the upgrade itself was run from and silently did nothing for every other one
+  — the documented safety property, not held, failing quietly. The test made the old shape by hand,
+  which is why it passed. It scans from the root now, and the test asserts the real layout *and*
+  that the old one is not a place it looks.
+- **A tarball missing one binary names the one it is missing** (`#412`). The check requires three
+  and the refusal named two, so a download missing only `eclipse-gateway` was described as though
+  the other two were wrong — at the one moment when nothing has been replaced and the message is all
+  the reader has.
 - **The docs describe the layout the binary actually uses** (`#377`). `USER.md`, `TECHNICAL.md` and
   `--config`'s help text all still described the pre-0.9 XDG layout — `$XDG_CONFIG_HOME/eclipse` for
   the config, `$XDG_STATE_HOME/eclipse` for state — which nothing has read since the move to one
