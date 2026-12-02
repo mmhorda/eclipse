@@ -76,10 +76,16 @@ pub fn outcome(result: &str, live: Option<bool>) -> Outcome {
 
 /// A refusal is the tool declining, not the tool breaking. The sentence a denied call produces is
 /// `the user declined to run \`shell\`: …` — the reason is the user's, so the wording lives in
-/// `tools` and the check here is the same one the full-screen interface makes, `contains`: live and
-/// replayed rows have to agree on the mark, or a session looks different after a reload.
+/// `tools` and the check here is anchored to that opening rather than to the word.
+///
+/// `#392`: it used to be `contains("declined")`, so any result that happened to *use* the word — a
+/// `grep` over this file, a diff, a log line — replayed as ⊘ on a call that succeeded. Live and
+/// replayed rows have to agree on the mark, and a prefix only the denial path writes is a signal
+/// both of them can have.
+const DENIED: &str = "the user declined to run `";
+
 fn refused(result: &str) -> bool {
-    result.contains("declined")
+    result.starts_with(DENIED)
 }
 
 /// `exit code: 3` on the first line, if there is one.
@@ -342,6 +348,31 @@ mod tests {
             outcome(text, None),
             Outcome::Refused,
             "a reload has to agree with the turn it is replaying"
+        );
+    }
+
+    /// `#392`: the word is not the refusal. A call that *succeeded* and whose output happens to
+    /// contain "declined" — a grep over this module, a diff, a log line — replayed as ⊘, and a
+    /// refusal that says it some other way would still have to be one. The check is anchored to the
+    /// sentence the denial path writes.
+    #[test]
+    fn the_word_declined_is_not_a_refusal() {
+        let output =
+            "crates/eclipse-web/src/calls.rs:78: // the user declined to run it, so nothing";
+        assert_eq!(
+            outcome(output, None),
+            Outcome::Ok,
+            "a replay of a call that succeeded"
+        );
+        assert_eq!(
+            outcome(output, Some(false)),
+            Outcome::Ok,
+            "and the live flag agrees with the text"
+        );
+        // The anchored sentence, which is the only thing a refusal starts with.
+        assert_eq!(
+            outcome("the user declined to run `shell`: that is a delete", None),
+            Outcome::Refused
         );
     }
 
