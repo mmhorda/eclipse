@@ -8,6 +8,14 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Fixed
 
+- **Wide characters no longer misplace the cursor or overflow the pane** (`#409`). `view.rs` counted
+  `char`s where the terminal counts cells, and a CJK character or an emoji is one `char` and two
+  cells. Two visible consequences: the hardware cursor sat left of the real insertion point once a
+  line held any wide character, and `truncate`/`wrap` produced lines twice as wide as the pane,
+  which were then clipped at the right edge — the end of every wide paragraph was lost. The cursor
+  offset, the tail-window of the input line, `truncate` and the wrapper now measure with
+  `unicode-width` (already in the tree through `ratatui`). The wrapper also stops instead of
+  looping when a single character is wider than the whole line, which a 1-cell pane can produce.
 - **A settings file is no longer truncated on the way to being replaced** (`#408`). Every writer
   opened the target with `truncate(true)`, which is two operations on disk: the size goes to zero,
   then the bytes arrive. Everything in between is a file a reader can open, so a crash, a full disk
