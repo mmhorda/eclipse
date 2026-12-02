@@ -215,11 +215,16 @@ impl TaskRun {
     #[cfg(unix)]
     pub fn follow_signals(&self) {
         use tokio::signal::unix::{signal, SignalKind};
+        // `#432`: `tokio::spawn` does not promise the handler exists when this returns — the future
+        // is polled later, so a `kill` landing in that window takes the default action and kills the
+        // run outright, leaving the entry at `running` behind a dead pid. `signal()` registers the
+        // handler eagerly (`signal_enable` before it returns), so the install goes here and only the
+        // wait is spawned.
+        let Ok(mut term) = signal(SignalKind::terminate()) else {
+            return;
+        };
         let cancel = self.cancel.clone();
         tokio::spawn(async move {
-            let Ok(mut term) = signal(SignalKind::terminate()) else {
-                return;
-            };
             term.recv().await;
             cancel.cancel();
         });
