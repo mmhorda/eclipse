@@ -717,6 +717,12 @@ hooks, same workspace limits as a live turn — their results join the transcrip
 carries on from there. A denial arrives as the tool result, reason included, which is the whole
 point of giving one.
 
+**One call, one row, however it was routed.** A `[tools] deferred` tool is reachable only through
+`tool_call`, and that is the call the model actually issued — so it is the one recorded, and the
+answer unblocks it; the inner tool leaves no row of its own (`#369`). Before that fix the nested
+call's "not answered" was collapsed into an ordinary failure: the turn carried on, nothing appeared
+in `eclipse approve`, and the model was told something was waiting when nothing was.
+
 Three things it will not do:
 
 - **Guess.** A call nobody answered is never treated as approved, and resuming without an answer

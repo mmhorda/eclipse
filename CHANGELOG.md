@@ -8,6 +8,12 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Fixed
 
+- **A deferral inside `tool_call` pauses the turn instead of failing quietly** (`#369`). A
+  `[tools] deferred` tool is reachable only through `tool_call`, and the nested call collapsed the
+  gate's "not answered yet" into an ordinary failure: no row reached `eclipse approve`, the turn
+  carried on, and the model was told something was waiting when nothing was. The deferral goes up
+  as the same "waiting" outcome a top-level call produces, and the outer call's id travels with it,
+  so the answer recorded against `tool_call` is the one a resumed run matches.
 - **A background child cannot keep the call alive** (`#368`). The output readers end at pipe EOF,
   which is when the *last* holder of the write end closes it — and `sleep 1000 & echo started`
   leaves that holder behind. `wait` returned in a millisecond, the guard was disarmed, and the turn

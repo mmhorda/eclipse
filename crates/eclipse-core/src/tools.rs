@@ -28,6 +28,13 @@ pub enum ToolError {
     InvalidArgs(String),
     #[error("{0}")]
     Failed(String),
+    /// The gate has not answered (`#369`). Not something the model should read: `tool_call` — the
+    /// only route to a deferred tool — re-dispatches inside a tool, and its one channel back is an
+    /// error. [`ToolRegistry::dispatch_scoped`] turns this back into
+    /// [`ToolOutcome::awaiting`](ToolOutcome), so a nested call pauses the turn exactly like a
+    /// top-level one instead of collapsing into "failed" and letting the run carry on.
+    #[error("{0}")]
+    Deferred(String),
 }
 
 #[async_trait]
@@ -97,6 +104,11 @@ pub struct CallScope<'a> {
     pub approver: &'a dyn Approver,
     pub run: &'a RunScope,
     pub registry: &'a ToolRegistry,
+    /// The id of the call this one belongs to, when it belongs to one (`#369`). `tool_call` is a
+    /// funnel: the call it re-dispatches *is* the call the answer is about, so the id travels with
+    /// it — a nested row is then matchable by `approvals::decision_for` on resume, which otherwise
+    /// looks for `""` and finds nothing. A tool that makes a call of its own leaves this `None`.
+    pub call_id: Option<&'a str>,
 }
 
 /// Decides whether a tool with `Policy::Ask` may run.
@@ -753,9 +765,14 @@ impl ToolRegistry {
             approver,
             run,
             registry: self,
+            call_id,
         };
         let outcome = match entry.tool.call_scoped(args.clone(), &scope).await {
             Ok(out) => ToolOutcome::ok(truncate(out, self.max_output_bytes)),
+            // `#369`: a call made through `tool_call` met a deferral and handed it back. The gate
+            // has not answered, so this is not a result for the model to read — it goes up as the
+            // same "waiting" outcome a top-level call produces, and the turn stops on it.
+            Err(ToolError::Deferred(message)) => ToolOutcome::awaiting(message),
             Err(e) => ToolOutcome::err(truncate(e.to_string(), self.max_output_bytes)),
         };
         self.hooks.after(name, &args, outcome, call_id).await

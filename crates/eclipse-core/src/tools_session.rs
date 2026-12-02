@@ -277,6 +277,7 @@ with `around_message_id`."
             approver: &crate::tools::DenyAll,
             run: &run,
             registry: &registry,
+            call_id: None,
         };
         self.call_scoped(args, &scope).await
     }
@@ -414,6 +415,7 @@ mod tests {
             approver: &Allow,
             run: &run,
             registry: &registry,
+            call_id: None,
         };
         tool.call_scoped(args, &scope).await
     }
@@ -527,6 +529,7 @@ mod tests {
             approver: &Allow,
             run: &run,
             registry: &registry,
+            call_id: None,
         };
         let err = tool
             .call_scoped(json!({"limit": 1}), &scope)

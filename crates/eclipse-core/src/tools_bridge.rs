@@ -388,6 +388,7 @@ mod tests {
             approver,
             run: &run,
             registry: &registry,
+            call_id: None,
         };
         let bridge = Bridge::bind().unwrap();
         let mut cmd = tokio::process::Command::new("sh");
