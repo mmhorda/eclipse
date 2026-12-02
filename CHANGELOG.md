@@ -6,6 +6,8 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.12.2] — 2026-12-02
+
 ### Fixed
 
 - **The dashboard can show the pictures it stores** (`#365`). The CSP was `img-src 'self'` from
@@ -20,6 +22,63 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   differently after a reload. `AgentEvent::ToolCall`/`ToolResult` now carry `call_id`, the page keys
   rows by it, and the TUI's `Block::Tool` does the same: its comment claimed "newest running call"
   while `position()` took the oldest, which was right only because results arrive in call order.
+- **The bearer token is checked before the body is read** (`#393`). `chat_completions` took the
+  request body as its last extractor, so axum parsed it before `bearer_ok` ran: an unauthenticated
+  caller learned whether their JSON was well formed — 400, 415 or 422 with the parser's own
+  sentence — instead of a flat 401. The handler takes the bytes, answers 401 first, and parses
+  after; a body that is not JSON is a 400 in the OpenAI envelope, one of the wrong shape a 422, and
+  no path to either reaches the model.
+- **A failed run answers by its class, not by its error text** (`#394`). Every `run_with` failure
+  was a 502 carrying `e.to_string()`: the provider's URL, whatever the model server had answered,
+  a path on this machine. `failure()` classifies instead — a provider failure is 502, a vision
+  refusal 400 with the sentence it wrote, a run that hit its iteration budget 502 naming the
+  number, anything of this process's own 500 — and the whole error goes to stderr, where the
+  operator can read it and the caller cannot.
+- **A call that cannot tag its session is refused before it runs** (`#395`). `begin_api` marks the
+  conversation `api` so the TTL sweep collects it; its failure was printed and the run went ahead,
+  leaving a conversation nothing would ever prune. The refusal happens before the turn starts.
+- **The hour counts saturate instead of wrapping** (`#396`). `api_session_ttl_hours` and
+  `check_interval_hours` were multiplied into milliseconds as plain `u64` arithmetic, so in a
+  release build `2^57` hours wrapped to exactly zero and the sweep pruned every session on the
+  disk. `saturating_mul`: a value that large now means "keep forever" rather than "delete all".
+- **A run-now click is waited on** (`#397`). `run_cron_now` spawned `eclipse cron run` and dropped
+  the `Child`, which is one zombie per click. The wait happens on the blocking pool, so the
+  request still answers 202 at once.
+- **The tick inherits the dashboard's profile and config** (`#398`). The child was given neither
+  `--profile` nor `--config`, and a dashboard started with either as a *flag* has neither in its
+  environment: the job was found in one root and run against another — 202, a pid, and a run the
+  page polls for that never comes.
+- **One writer at a time to the config file** (`#399`). A setting is a read-edit-write over the
+  whole file, so two overlapping writes — two tabs, or `/set` beside the settings window — both
+  read the text they found and the later one silently dropped the earlier one's key, while both
+  answered "here is what the file says". `AppState::config_writes` makes it one transaction.
+- **A cancelled turn leaves the session queue** (`#400`). `run_checked` awaited the per-session
+  lock and read the cancel token only after it had it, so a turn queued behind another kept Stop,
+  a closed tab and a SIGINT unread until the turn ahead of it finished — while holding one of the
+  dashboard's four chat slots. The wait is raced against cancellation; queuing itself is unchanged.
+- **The effort label is read from the page, not written into it** (`#401`). `{{EFFORT}}` was
+  HTML-escaped on the way out and then used inside a JavaScript string literal: a backend whose
+  sentence contains an apostrophe showed `&#39;` in the fallback tooltip, and one ending in a
+  backslash left the string unterminated and the whole inline script dead. The span carries
+  `data-label` and the script reads it — no placeholder is interpolated into JavaScript now.
+- **A turn that never started gives the composer back** (`#389`). The composer was emptied before
+  the POST and a refusal only added an error row, so a 413, a refused attachment, a 429 ("too many
+  chats") or a 503 cost the words *and* the chips, and the file had to be picked again. The words,
+  the pastes and the attachments go back, and the bubble the press drew is taken away.
+- **A command that never landed is not echoed above the next answer** (`#390`). `deferredLine` was
+  cleared only by a `session`/`notice` event, so a failed POST left it set and the next successful
+  turn printed the old `/command` in front of the new reply. It is spent in `finally`.
+- **One bad event does not end the run in the page's head** (`#391`). A throw from `handle` jumped
+  to the outer `catch`, which set `busy = false` and cleared `runId` while the reader stayed open
+  and the server kept running the turn: no output, and no Stop because there was no id left. A
+  malformed event is a row now, and the connection is closed on every exit — which is what tells
+  the server to cancel a run the page can no longer show.
+- **A refusal is the sentence the denial path writes, not the word** (`#392`). Replay decided
+  "refused" with `contains("declined")`, so a call that succeeded and whose output happened to use
+  the word — a `grep` over the module itself — replayed as ⊘. It is anchored to the opening the
+  denial path emits. A *failure* with no exit code still replays as ✓: the stored result is the
+  bare error and nothing records the flag, which needs the outcome persisted beside the message
+  (`#447`).
 
 ## [0.12.1] — 2026-12-02
 
