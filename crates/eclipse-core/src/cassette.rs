@@ -669,7 +669,7 @@ mod tests {
         // A different picture is a divergence, named at the turn — not a silent pass on the
         // strength of "a picture was attached".
         let replay = ReplayProvider::new(cassette);
-        let other = shot("data:image/png;base64,AAAA");
+        let other = shot("data:image/png;base64,iVBORw0KGgo=");
         let err = replay.chat(&[other], &[]).await.unwrap_err();
         assert!(err.to_string().contains("diverged at turn 0"), "{err}");
 
