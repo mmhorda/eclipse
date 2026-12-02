@@ -32,6 +32,10 @@ pub struct ChatCompletionsRequest {
     pub messages: Vec<ApiMessage>,
     pub max_completion_tokens: Option<u32>,
     pub max_tokens: Option<u32>,
+    /// How many choices the caller wants. One is all this build answers, and asking for more used
+    /// to be ignored in silence — a client that reads `choices[0]` and counts three gets one and no
+    /// way to know (`#425`).
+    pub n: Option<u32>,
     pub stream: Option<bool>,
 }
 
@@ -161,9 +165,15 @@ pub fn bearer_ok(headers: &HeaderMap, token: &str) -> bool {
     let Some(value) = headers.get("authorization").and_then(|v| v.to_str().ok()) else {
         return false;
     };
-    let Some(stripped) = value.strip_prefix("Bearer ") else {
+    // `#425`: RFC 7235 makes the scheme case-insensitive, and `bearer <token>` is what curl
+    // examples and several SDKs produce. Matching only the capitalised form answered them 401.
+    let Some((scheme, rest)) = value.split_once(' ') else {
         return false;
     };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return false;
+    }
+    let stripped = rest;
     eclipse_core::token::constant_time_eq(stripped.trim(), token)
 }
 
@@ -253,6 +263,13 @@ pub async fn chat_completions(
         return (
             axum::http::StatusCode::BAD_REQUEST,
             Json(json!({"error": {"message": "streaming is not supported yet; omit stream or set it to false", "type": "invalid_request_error"}})),
+        )
+            .into_response();
+    }
+    if let Some(n) = body.n.filter(|n| *n != 1) {
+        return (
+            axum::http::StatusCode::BAD_REQUEST,
+            Json(json!({"error": {"message": format!("n = {n} is not supported: this build answers one choice, so omit n or set it to 1"), "type": "invalid_request_error"}})),
         )
             .into_response();
     }
@@ -376,8 +393,17 @@ pub async fn chat_completions(
                         "role": "assistant",
                         "content": run.reply,
                     },
+                    // `#425`: always `stop`, because nothing here can tell a truncated reply from a
+                    // finished one — the agent's reply is whatever the model said last, and the
+                    // provider's own `finish_reason` is not carried out of the loop. Documented
+                    // rather than guessed: a client that branches on `length` gets no `length`,
+                    // never a wrong `stop` from a reply this endpoint cut.
                     "finish_reason": "stop",
                 }],
+                // No `usage`: this endpoint drives a whole agent run, so the tokens spent are the
+                // run's (several requests, tool calls, a compaction) and not one completion's. An
+                // estimate here would be a number a client meters against that is not the bill.
+                // Omitted on purpose — `usage` is optional in the shape.
             });
             (axum::http::StatusCode::OK, Json(body)).into_response()
         }
@@ -487,6 +513,24 @@ mod tests {
         assert!(model_ok(Some("   "), "qwen-3.8-27b").is_ok());
     }
 
+    /// `#425`: RFC 7235 makes the scheme case-insensitive, and `bearer` lowercase is what curl
+    /// examples and several SDKs emit. It was a 401.
+    #[test]
+    fn the_bearer_scheme_is_case_insensitive_and_the_token_is_not() {
+        use axum::http::HeaderMap;
+        for scheme in ["Bearer", "bearer", "BEARER", "BeArEr"] {
+            let mut h = HeaderMap::new();
+            h.insert("authorization", format!("{scheme} tok").parse().unwrap());
+            assert!(bearer_ok(&h, "tok"), "{scheme} must authenticate");
+            assert!(!bearer_ok(&h, "TOK"), "the token itself is exact");
+        }
+        for bad in ["Bearer", "BearerX tok", "Basic tok", ""] {
+            let mut h = HeaderMap::new();
+            h.insert("authorization", bad.parse().unwrap());
+            assert!(!bearer_ok(&h, "tok"), "{bad:?} must not authenticate");
+        }
+    }
+
     #[test]
     fn bearer_requires_the_token() {
         use axum::http::HeaderMap;
@@ -541,12 +585,12 @@ mod tests {
     fn an_image_part_becomes_a_picture_the_turn_carries() {
         let content = json!([
             {"type": "text", "text": "what does the sign say?"},
-            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
         ]);
         let images = images_of(Some(&content)).expect("a data URL is a picture");
         assert_eq!(images.len(), 1);
         assert_eq!(images[0].mime, "image/png");
-        assert_eq!(images[0].url, "data:image/png;base64,AAAA");
+        assert_eq!(images[0].url, "data:image/png;base64,iVBORw0KGgo=");
         // Named, not invented: the part carries no filename, and the description block needs one.
         assert_eq!(images[0].name, "picture");
 
@@ -571,7 +615,7 @@ mod tests {
         let sentence = images_of(Some(&content)).expect_err("a link is not a picture");
         assert!(sentence.contains("base64 data: URL"), "{sentence}");
 
-        let content = json!([{"type": "image_url", "image_url": {"url": "data:application/pdf;base64,AAAA"}}]);
+        let content = json!([{"type": "image_url", "image_url": {"url": "data:application/pdf;base64,iVBORw0KGgo="}}]);
         let sentence = images_of(Some(&content)).expect_err("a PDF is not a picture");
         assert!(
             sentence.contains("not a picture this build can carry"),
@@ -591,7 +635,7 @@ mod tests {
             role: "user".to_string(),
             content: Some(json!([
                 {"type": "text", "text": text},
-                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
             ])),
         };
         let messages = vec![with("earlier"), with("now")];
@@ -607,7 +651,7 @@ mod tests {
         let bare = vec![ApiMessage {
             role: "user".to_string(),
             content: Some(json!([
-                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
             ])),
         }];
         let prompt = flatten_carrying(&bare, Some(0));

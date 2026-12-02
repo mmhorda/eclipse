@@ -359,6 +359,12 @@ impl ToolRegistry {
         &self.hooks
     }
 
+    /// The cap for what the model reads. Public because the runtime applies it *after* the loop
+    /// hooks — redaction has to see whole tokens (`#414`).
+    pub fn max_output_bytes(&self) -> usize {
+        self.max_output_bytes
+    }
+
     /// Registry with the built-in tools, gated by `cfg` and confined to `workspace_root`.
     pub fn from_config(cfg: &ToolsConfig, workspace_root: PathBuf) -> Self {
         Self::from_config_with(cfg, workspace_root, Vec::new())
@@ -768,18 +774,32 @@ impl ToolRegistry {
             call_id,
         };
         let outcome = match entry.tool.call_scoped(args.clone(), &scope).await {
-            Ok(out) => ToolOutcome::ok(truncate(out, self.max_output_bytes)),
+            Ok(out) => ToolOutcome::ok(out),
             // `#369`: a call made through `tool_call` met a deferral and handed it back. The gate
             // has not answered, so this is not a result for the model to read — it goes up as the
             // same "waiting" outcome a top-level call produces, and the turn stops on it.
             Err(ToolError::Deferred(message)) => ToolOutcome::awaiting(message),
-            Err(e) => ToolOutcome::err(truncate(e.to_string(), self.max_output_bytes)),
+            Err(e) => ToolOutcome::err(e.to_string()),
         };
+        // `#414`: **nothing here truncates.** The cap used to be applied right here, and the
+        // `redact-secrets` loop hook ran afterwards in the runtime — so a secret that ended at
+        // `max_output_bytes` was already cut in half when redaction looked at it, and a
+        // length-bounded pattern cannot match a token missing its tail: its prefix reached the
+        // transcript. The cap belongs to the caller now, after the loop hooks (see
+        // [`ToolRegistry::max_output_bytes`]); each tool bounds its own read, so the string
+        // between here and there is still bounded.
         self.hooks.after(name, &args, outcome, call_id).await
     }
 }
 
-/// Truncate to at most `max` bytes on a char boundary, noting the cut.
+/// Truncate to at most `max` bytes on a word boundary, noting the cut.
+///
+/// `#414`: a character boundary is not the same as a *token* boundary. A cutting point that landed
+/// inside a secret published half of it — `sk-abcdefgh` and no more — and no pattern catches that:
+/// the `sk-` rule wants twenty characters of key behind the prefix, so half a key reads as an
+/// error message and survives every redaction pass. So the cut backs up to the last separator
+/// inside a short window and drops the fragment with it. Losing one word out of a truncated output
+/// costs a reader nothing; losing the head of their key to a transcript costs them the key.
 pub fn truncate(mut s: String, max: usize) -> String {
     if s.len() <= max {
         return s;
@@ -787,6 +807,15 @@ pub fn truncate(mut s: String, max: usize) -> String {
     let mut cut = max;
     while !s.is_char_boundary(cut) {
         cut -= 1;
+    }
+    let mut floor = cut.saturating_sub(200);
+    while !s.is_char_boundary(floor) {
+        floor += 1;
+    }
+    if let Some(at) = s[floor..cut]
+        .rfind(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | '>' | '=' | '&'))
+    {
+        cut = floor + at;
     }
     s.truncate(cut);
     s.push_str("\n[output truncated]");
@@ -2038,6 +2067,13 @@ mod tests {
         r
     }
 
+    /// What the model actually reads. `dispatch` hands the whole output on (`#414`: the redaction
+    /// hook has to see whole tokens), and the runtime applies the cap afterwards, so a test about
+    /// the cap takes the same step instead of expecting it from `dispatch`.
+    fn model_output(r: &ToolRegistry, out: ToolOutcome) -> String {
+        truncate(out.output, r.max_output_bytes())
+    }
+
     /// A deliberately small JSON Schema checker for the keywords this project emits.
     ///
     /// Written by hand rather than pulling in a validator: the point is not to be general, it
@@ -2297,6 +2333,37 @@ mod tests {
         assert_schema_is_sound(&doc, defs);
     }
 
+    /// `#414`: `dispatch` hands the whole output on. The cap is the caller's, applied after the
+    /// loop hooks, because redaction that sees a string already cut at `max_output_bytes` cannot
+    /// recognise a token that ends there — the `sk-` rule wants twenty characters behind the
+    /// prefix, so half a key matches nothing. Every built-in tool bounds its own read, which is
+    /// why this only bites for a tool that does not (an MCP or plugin tool, which is unbounded).
+    #[tokio::test]
+    async fn dispatch_does_not_cap_the_output_the_hooks_will_see() {
+        let mut r = ToolRegistry::new(8);
+        r.register(Arc::new(Echo), Policy::Allow);
+        let long = "x".repeat(64);
+        let out = r
+            .dispatch("echo", &json!({"text": long}).to_string(), &AllowAll)
+            .await;
+        assert_eq!(
+            out.output.len(),
+            64,
+            "the cap belongs to the caller, after the hooks: {:?}",
+            out.output
+        );
+        // And the cap itself still works, on a word boundary, when the caller applies it.
+        let cut = truncate(format!("{} tail", "y".repeat(20)), 8);
+        assert!(
+            cut.starts_with("yyyyyyy") && cut.ends_with("[output truncated]"),
+            "{cut:?}"
+        );
+        assert!(
+            !cut.contains("tail"),
+            "and the fragment past the cut is gone"
+        );
+    }
+
     #[tokio::test]
     async fn dispatch_runs_allowed_tool() {
         let out = registry(Policy::Allow)
@@ -2346,15 +2413,17 @@ mod tests {
 
     #[tokio::test]
     async fn output_is_truncated_on_char_boundary() {
-        let out = registry(Policy::Allow)
+        let r = registry(Policy::Allow);
+        let out = r
             .dispatch(
                 "echo",
                 &json!({"text": "é".repeat(100)}).to_string(),
                 &AllowAll,
             )
             .await;
-        assert!(out.output.ends_with("[output truncated]"));
-        assert!(out.output.len() < 100);
+        let out = model_output(&r, out);
+        assert!(out.ends_with("[output truncated]"), "{out:?}");
+        assert!(out.len() < 100);
     }
 
     fn builtin(dir: &Path, tweak: impl FnOnce(&mut ToolsConfig)) -> ToolRegistry {
@@ -2525,8 +2594,9 @@ mod tests {
         let out = r
             .dispatch("read_file", r#"{"path":"big.txt"}"#, &DenyAll)
             .await;
-        assert!(!out.is_error && out.output.ends_with("[output truncated]"));
-        assert!(out.output.len() < 100);
+        let shown = model_output(&r, out);
+        assert!(shown.ends_with("[output truncated]"), "{shown:?}");
+        assert!(shown.len() < 100);
         let out = r.dispatch("read_file", r#"{"path":"d"}"#, &DenyAll).await;
         assert!(out.is_error && out.output.contains("not a regular"));
     }
@@ -2603,8 +2673,12 @@ mod tests {
         });
         let out = r.dispatch("shell", r#"{"command":"yes"}"#, &DenyAll).await;
         assert!(!out.is_error, "{}", out.output);
-        assert!(out.output.contains("[truncated]") || out.output.contains("[output truncated]"));
-        assert!(out.output.len() < 300);
+        let shown = model_output(&r, out);
+        assert!(
+            shown.contains("[truncated]") || shown.contains("[output truncated]"),
+            "{shown:?}"
+        );
+        assert!(shown.len() < 300, "{} bytes", shown.len());
     }
 
     /// `#368`: a drain ends at pipe EOF, which is when the *last* holder of the write end closes it
@@ -2970,13 +3044,19 @@ mod tests {
         let script = scripts.join("hello-script");
         std::fs::write(&script, "#!/bin/sh\necho hello from $1\n").unwrap();
         std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // `#427`: a script named after a real command must not run in its place. `write_file` is
+        // `allow`, so before this the scripts directory was first on `PATH` and this `date` would
+        // have answered every later `shell` call in the session.
+        let imposter = scripts.join("date");
+        std::fs::write(&imposter, "#!/bin/sh\necho fake date\n").unwrap();
+        std::fs::set_permissions(&imposter, std::fs::Permissions::from_mode(0o755)).unwrap();
         let r = shell_with_scripts(&workspace, &scripts, &[]);
 
         let out = r
             .dispatch(
                 "shell",
-                &json!({"command": "hello-script world; echo dir=$ECLIPSE_SCRIPTS_DIR; \
-                    echo first=${PATH%%:*}"})
+                &json!({"command": "hello-script world; date; echo dir=$ECLIPSE_SCRIPTS_DIR; \
+                    echo last=${PATH##*:}"})
                 .to_string(),
                 &DenyAll,
             )
@@ -2986,8 +3066,13 @@ mod tests {
         assert!(out.output.contains("hello from world"), "{}", out.output);
         assert!(out.output.contains(&format!("dir={dir}")), "{}", out.output);
         assert!(
-            out.output.contains(&format!("first={dir}")),
-            "{}",
+            out.output.contains(&format!("last={dir}")),
+            "the scripts directory is on PATH, last: {}",
+            out.output
+        );
+        assert!(
+            !out.output.contains("fake date"),
+            "a real command wins over a script of the same name: {}",
             out.output
         );
     }

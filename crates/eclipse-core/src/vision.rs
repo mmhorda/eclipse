@@ -97,6 +97,49 @@ pub fn is_local_url(url: &str) -> bool {
     url.host_str().map(host_is_local).unwrap_or(false)
 }
 
+/// How much of a description is kept. A describe route is asked one question about one picture;
+/// an answer longer than this is not a description, and it is stored on the message and re-sent as
+/// text on every later turn.
+const DESCRIPTION_CAP: usize = 8_000;
+
+/// The person's own words in a message, without the marker lines the composer adds for pictures.
+///
+/// A picture-only turn's content *is* the marker (`--- attached picture: shot.png (image/png) ---`),
+/// and asking a describe route that string — with the useful question in
+/// [`describe_request`] unreachable — is what `#383` was. Marker lines are structure, not a
+/// question, so a message made only of them has no words at all.
+pub fn asked_text(content: Option<&str>) -> String {
+    let Some(text) = content else {
+        return String::new();
+    };
+    text.lines()
+        .filter(|line| !is_marker_line(line))
+        .collect::<Vec<_>>()
+        .join("\n")
+        .trim()
+        .to_string()
+}
+
+fn is_marker_line(line: &str) -> bool {
+    let t = line.trim();
+    (t.starts_with("--- attached picture:") || t.starts_with("--- end of ")) && t.ends_with("---")
+}
+
+/// What is stored, and shown to the turn's model, from a describe route's answer.
+///
+/// Two things happen here and nowhere else: the text is redacted, because a route that echoes a
+/// secret out of the picture would otherwise put it into the session and into every later prompt,
+/// and it is capped — the answer is one description, not a document (`#386`).
+pub fn describe_text(raw: &str) -> String {
+    let redacted = crate::redact::redact(raw.trim(), &[]).text;
+    if redacted.chars().count() <= DESCRIPTION_CAP {
+        return redacted;
+    }
+    let mut cut: String = redacted.chars().take(DESCRIPTION_CAP).collect();
+    cut.push('…');
+    cut
+}
+
 fn host_is_local(host: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     let bare = host.trim_start_matches('[').trim_end_matches(']');
@@ -292,7 +335,8 @@ pub fn refuses_images(failure: &crate::error::ProviderFailure) -> bool {
         || body.contains("image url")
         || body.contains("image content")
         || body.contains("multimodal")
-        || (body.contains("image") && (body.contains("support") || body.contains("unsupported")))
+        // `unsupported` is not listed separately: it contains `support`.
+        || (body.contains("image") && body.contains("support"))
 }
 
 #[cfg(test)]
@@ -459,5 +503,51 @@ mod tests {
         ] {
             assert!(!is_local_url(remote), "{remote} is not local");
         }
+    }
+
+    /// `#383`: the marker lines the composer adds are structure, not a question.
+    #[test]
+    fn a_message_made_only_of_markers_has_no_words() {
+        assert_eq!(
+            asked_text(Some("--- attached picture: shot.png (image/png) ---")),
+            ""
+        );
+        assert_eq!(asked_text(None), "");
+        assert_eq!(asked_text(Some("   \n  ")), "");
+        // The person's words survive, in order, with the marker lines gone.
+        assert_eq!(
+            asked_text(Some(
+                "what is this?\n--- attached picture: a.png (image/png) ---\nand this one"
+            )),
+            "what is this?\nand this one"
+        );
+        // A line that only looks like a marker is still a line if it does not close like one.
+        assert_eq!(
+            asked_text(Some("--- attached picture: a.png (image/png)")),
+            "--- attached picture: a.png (image/png)"
+        );
+    }
+
+    /// `#386`: what a describe route answers is stored and re-sent, so it is capped and redacted
+    /// before either happens.
+    #[test]
+    fn a_description_is_capped_and_redacted() {
+        let long = "x".repeat(DESCRIPTION_CAP + 500);
+        let kept = describe_text(&long);
+        assert_eq!(
+            kept.chars().count(),
+            DESCRIPTION_CAP + 1,
+            "the cut is marked"
+        );
+        assert!(kept.ends_with('…'));
+        // A secret the route echoed out of the picture does not reach the session.
+        let leaked = describe_text(
+            "the screen shows api_key = sk-live-4f9d8e7c6b5a39281706f5e4d3c2b1a0 and a chart",
+        );
+        assert!(
+            !leaked.contains("sk-live-4f9d8e7c6b5a39281706f5e4d3c2b1a0"),
+            "the description was stored unredacted: {leaked}"
+        );
+        assert!(leaked.contains("and a chart"), "{leaked}");
     }
 }

@@ -891,6 +891,15 @@ pub fn run_now(
         bail!("no job named `{name}`; {}", names(root)?);
     }
     let mut command = std::process::Command::new(eclipse_bin());
+    // `#442`: the child resolved the *default* config while this process read one named by
+    // `--config`, so a composer started with `eclipse --config somewhere.toml` fired its job
+    // against a different file — found and listed here, run there. Both flags are global on
+    // `eclipse`, so both go before the subcommand, in the order `--config` then `--profile` (a
+    // profile is an overlay on the base file, and passing them the other way round reads backwards
+    // in the process list even though it resolves the same).
+    if let Some(config) = place.and_then(|p| p.config.as_ref()) {
+        command.arg("--config").arg(config);
+    }
     if let Some(profile) = place.and_then(|p| p.profile.as_deref()) {
         command.arg("--profile").arg(profile);
     }

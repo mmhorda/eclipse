@@ -74,7 +74,24 @@ impl Cassette {
         }
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| Error::Config(format!("cannot serialize cassette: {e}")))?;
-        std::fs::write(path, json)
+        // `#456`: a cassette is the run verbatim — every message of every prompt, the tool specs
+        // and the replies — and it is a debugging artifact people copy around and commit. Left to
+        // the umask it lands 0644, so the whole conversation is readable by anyone on the box. It is
+        // created 0600 instead. Redaction is deliberately *not* applied on the way in: `check`
+        // compares the live request with the recorded one, so a redacted cassette diverges from the
+        // run it is supposed to replay at the first turn that carried a secret. A shareable
+        // cassette, if it is ever wanted, is a separate verb that rewrites a copy.
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(path)
+            .map_err(|e| Error::Config(format!("cannot write cassette {path:?}: {e}")))?;
+        std::io::Write::write_all(&mut file, json.as_bytes())
             .map_err(|e| Error::Config(format!("cannot write cassette {path:?}: {e}")))?;
         Ok(())
     }
@@ -165,12 +182,19 @@ impl RecordingProvider {
 
     /// The recorded effects so far, in the order the requests were sent.
     pub fn effects(&self) -> Vec<RecordedRequest> {
-        self.effect.lock().unwrap().clone()
+        self.effect
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
     }
 
     /// Save the recorded effects to a cassette file.
     pub fn save(&self, path: &std::path::Path, name: &str) -> Result<()> {
-        let effects = self.effect.lock().unwrap().clone();
+        let effects = self
+            .effect
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
         let cassette = Cassette {
             version: CASSETTE_VERSION,
             name: name.to_string(),
@@ -184,14 +208,17 @@ impl RecordingProvider {
 impl ChatProvider for RecordingProvider {
     async fn chat(&self, messages: &[Message], tools: &[ToolSpec]) -> Result<Message> {
         let reply = self.inner.chat(messages, tools).await?;
-        self.effect.lock().unwrap().push(RecordedRequest {
-            messages: stubbed(messages),
-            tools: tools
-                .iter()
-                .map(|t| serde_json::to_value(t).expect("a tool spec serializes"))
-                .collect(),
-            reply: reply.clone(),
-        });
+        self.effect
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(RecordedRequest {
+                messages: stubbed(messages),
+                tools: tools
+                    .iter()
+                    .map(|t| serde_json::to_value(t).expect("a tool spec serializes"))
+                    .collect(),
+                reply: reply.clone(),
+            });
         Ok(reply)
     }
 
@@ -202,14 +229,17 @@ impl ChatProvider for RecordingProvider {
         on_delta: DeltaFn<'_>,
     ) -> Result<Message> {
         let reply = self.inner.chat_stream(messages, tools, on_delta).await?;
-        self.effect.lock().unwrap().push(RecordedRequest {
-            messages: stubbed(messages),
-            tools: tools
-                .iter()
-                .map(|t| serde_json::to_value(t).expect("a tool spec serializes"))
-                .collect(),
-            reply: reply.clone(),
-        });
+        self.effect
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(RecordedRequest {
+                messages: stubbed(messages),
+                tools: tools
+                    .iter()
+                    .map(|t| serde_json::to_value(t).expect("a tool spec serializes"))
+                    .collect(),
+                reply: reply.clone(),
+            });
         Ok(reply)
     }
 
@@ -224,14 +254,17 @@ impl ChatProvider for RecordingProvider {
             .inner
             .chat_stream_patched(messages, tools, on_delta, patch)
             .await?;
-        self.effect.lock().unwrap().push(RecordedRequest {
-            messages: stubbed(messages),
-            tools: tools
-                .iter()
-                .map(|t| serde_json::to_value(t).expect("a tool spec serializes"))
-                .collect(),
-            reply: reply.clone(),
-        });
+        self.effect
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(RecordedRequest {
+                messages: stubbed(messages),
+                tools: tools
+                    .iter()
+                    .map(|t| serde_json::to_value(t).expect("a tool spec serializes"))
+                    .collect(),
+                reply: reply.clone(),
+            });
         Ok(reply)
     }
 
@@ -261,11 +294,11 @@ impl ReplayProvider {
 
     /// How many recorded requests remain.
     pub fn remaining(&self) -> usize {
-        self.cassette.requests.len() - *self.index.lock().unwrap()
+        self.cassette.requests.len() - *self.index.lock().unwrap_or_else(|p| p.into_inner())
     }
 
     fn recorded(&self) -> Result<&RecordedRequest> {
-        let mut index = self.index.lock().unwrap();
+        let mut index = self.index.lock().unwrap_or_else(|p| p.into_inner());
         let turn = *index;
         if turn >= self.cassette.requests.len() {
             return Err(Error::Provider(crate::error::ProviderFailure::Response {
@@ -287,7 +320,7 @@ impl ReplayProvider {
     fn check(&self, messages: &[Message], tools: &[ToolSpec]) -> Result<&RecordedRequest> {
         let recorded = self.recorded()?;
         if !recorded.same_request(messages, tools) {
-            let turn = *self.index.lock().unwrap() - 1;
+            let turn = *self.index.lock().unwrap_or_else(|p| p.into_inner()) - 1;
             return Err(Error::Provider(crate::error::ProviderFailure::Response {
                 message: format!(
                     "cassette `{}` diverged at turn {turn}: the request does not match the recording",
@@ -414,6 +447,54 @@ mod tests {
         let reply = replay.chat(&messages, &[]).await.unwrap();
         assert_eq!(reply.content.as_deref(), Some("hi there"));
         assert_eq!(replay.remaining(), 0);
+    }
+
+    /// `#456`: a cassette holds every message of every request it recorded, so it must not be
+    /// readable by everyone on the box. `fs::write` left it at the umask's 0644.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_cassette_is_readable_by_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secret.cassette.json");
+        let inner = Arc::new(Stub {
+            replies: vec![msg("hi")],
+        });
+        let recorder = RecordingProvider::new(inner);
+        recorder.chat(&[Message::user("hello")], &[]).await.unwrap();
+        recorder.save(&path, "secret").unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "a cassette is a secret: mode {mode:o}");
+    }
+
+    /// `#456`: the index is a counter, not a fact worth failing a run over. A panic while the guard
+    /// was held poisoned it and every later call died on `PoisonError` rather than on anything about
+    /// the recording.
+    #[tokio::test]
+    async fn a_poisoned_index_still_replays() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.cassette.json");
+        let inner = Arc::new(Stub {
+            replies: vec![msg("hi there")],
+        });
+        let recorder = RecordingProvider::new(inner);
+        let messages = vec![Message::user("hello")];
+        recorder.chat(&messages, &[]).await.unwrap();
+        recorder.save(&path, "c").unwrap();
+        let replay = ReplayProvider::new(Cassette::load(&path).unwrap());
+        assert_eq!(replay.remaining(), 1);
+
+        // Poison the index exactly as a panic inside a recording would: take the guard, panic.
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = replay.index.lock().unwrap();
+            panic!("a panic while the index was held");
+        }));
+        assert!(poisoned.is_err(), "the guard was held across a panic");
+        assert!(replay.index.is_poisoned(), "and it is poisoned");
+
+        assert_eq!(replay.remaining(), 1, "the count survived the poisoning");
+        let reply = replay.chat(&messages, &[]).await.unwrap();
+        assert_eq!(reply.content.as_deref(), Some("hi there"));
     }
 
     #[tokio::test]
@@ -588,7 +669,7 @@ mod tests {
         // A different picture is a divergence, named at the turn — not a silent pass on the
         // strength of "a picture was attached".
         let replay = ReplayProvider::new(cassette);
-        let other = shot("data:image/png;base64,AAAA");
+        let other = shot("data:image/png;base64,iVBORw0KGgo=");
         let err = replay.chat(&[other], &[]).await.unwrap_err();
         assert!(err.to_string().contains("diverged at turn 0"), "{err}");
 

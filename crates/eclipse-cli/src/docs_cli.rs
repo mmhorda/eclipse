@@ -99,7 +99,7 @@ pub fn text(cfg: &Config) -> String {
             out.push_str(&format!("  default {} ", row.default));
         }
         if row.restart {
-            out.push_str("  (restart the dashboard)");
+            out.push_str("  (restart the background process)");
         }
         out.push('\n');
         if !row.about.is_empty() {

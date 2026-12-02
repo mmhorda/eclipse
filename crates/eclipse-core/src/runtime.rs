@@ -554,7 +554,10 @@ fn base_registry(
     // user's time and the user's model budget, spent later without them there to say no. `ask`.
     if let Some(root) = crate::config::home_root(env) {
         registry.register(
-            Arc::new(crate::tools_cron::CronTool::new(root)),
+            Arc::new(crate::tools_cron::CronTool::new(
+                root,
+                workspace.to_path_buf(),
+            )),
             crate::config::Policy::Ask,
         );
     }
@@ -1144,6 +1147,7 @@ impl Agent {
         described: &mut std::collections::HashMap<String, String>,
         turn_sees: bool,
         force_describe: bool,
+        cancel: &crate::cancel::Cancel,
     ) -> crate::Result<()> {
         let pictures: usize = messages.iter().map(|m| m.images.len()).sum();
         if pictures == 0 {
@@ -1165,7 +1169,11 @@ impl Agent {
                     if message.images.is_empty() {
                         continue;
                     }
-                    let asked = message.content.clone().unwrap_or_default();
+                    // The marker lines the composer adds are structure, not a question: a
+                    // picture-only turn would otherwise ask the describe route "--- attached
+                    // picture: shot.png (image/png) ---" and never reach the default question
+                    // (`#383`).
+                    let asked = crate::vision::asked_text(message.content.as_deref());
                     let mut lines: Vec<String> = Vec::new();
                     for (index, image) in message.images.iter_mut().enumerate() {
                         // A picture described on an earlier turn is not described again: the
@@ -1179,17 +1187,22 @@ impl Agent {
                         let text = match described.get(&key) {
                             Some(text) => text.clone(),
                             None => {
-                                let description = sight
-                                    .chat(
-                                        &crate::vision::describe_request(
-                                            &asked,
-                                            std::slice::from_ref(image),
-                                        ),
-                                        &[],
-                                    )
-                                    .await?;
-                                let text =
-                                    description.content.unwrap_or_default().trim().to_string();
+                                // Cancellable: pressing Stop used to wait for this route to
+                                // answer or time out, because the describe call was the one
+                                // request in the loop with no way out (`#386`).
+                                // Bound before the `select!`: the request borrows it, and a
+                                // temporary inside the macro is dropped while the future lives.
+                                let request = crate::vision::describe_request(
+                                    &asked,
+                                    std::slice::from_ref(image),
+                                );
+                                let description = tokio::select! {
+                                    reply = sight.chat(&request, &[]) => reply?,
+                                    _ = cancel.cancelled() => return Err(Error::Cancelled),
+                                };
+                                let text = crate::vision::describe_text(
+                                    description.content.as_deref().unwrap_or_default(),
+                                );
                                 if text.is_empty() {
                                     return Err(Error::Vision(format!(
                                         "the route `{route}` was asked what is in the picture and \
@@ -1831,6 +1844,8 @@ impl Agent {
                 crate::hooks::OutcomeAction::ReplaceOutput(text) => text,
                 crate::hooks::OutcomeAction::Stop(reason) => return Err(Error::Stopped(reason)),
             };
+            // `#414`: after the hooks, never before — see `dispatch_scoped`.
+            let output = crate::tools::truncate(output, self.tools.max_output_bytes());
             on_event(AgentEvent::ToolResult {
                 call_id: call.id.clone(),
                 name,
@@ -1839,6 +1854,8 @@ impl Agent {
             });
             let msg = Message::tool_result(&call.id, output);
             self.store.append(id, &msg)?;
+            self.store
+                .set_tool_outcome(id, &call.id, outcome.is_error)?;
             history.push(msg);
             // The answer has been spent: the transcript carries it now, and a row left behind
             // would let a second resume replay a call that already ran twice.
@@ -2551,6 +2568,7 @@ Rules, and an answer that breaks them is thrown away whole:
                     &mut described,
                     self.turn_sees(provider),
                     false,
+                    cancel,
                 )
                 .await
             {
@@ -2657,6 +2675,7 @@ Rules, and an answer that breaks them is thrown away whole:
                         &mut described,
                         self.turn_sees(provider),
                         true,
+                        cancel,
                     )
                     .await?;
                     continue;
@@ -2864,14 +2883,20 @@ Rules, and an answer that breaks them is thrown away whole:
                             started.elapsed().as_millis() as u64,
                         );
                         if trace_content {
-                            span.record(
-                                "gen_ai.tool.arguments",
-                                args.chars().take(500).collect::<String>(),
-                            );
-                            span.record(
-                                "gen_ai.tool.result",
-                                outcome.output.chars().take(500).collect::<String>(),
-                            );
+                            // `#414`: these recorded the first 500 characters raw, before the
+                            // outcome hook ran, so a span carried whatever the tool was about to
+                            // redact. A span is a diagnostic and the pattern wins: an empty
+                            // allowlist redacts more than the config would, which is the safe
+                            // direction for something written to a log.
+                            let clip = |text: &str| {
+                                crate::redact::redact(
+                                    &text.chars().take(500).collect::<String>(),
+                                    &[],
+                                )
+                                .text
+                            };
+                            span.record("gen_ai.tool.arguments", clip(&args));
+                            span.record("gen_ai.tool.result", clip(&outcome.output));
                         }
                         drop(s);
                         outcome
@@ -2938,6 +2963,10 @@ Rules, and an answer that breaks them is thrown away whole:
                         return Err(Error::Stopped(reason));
                     }
                 };
+                // `#414`: the cap is applied after the hooks, never before — a key that ends at
+                // `max_output_bytes` is a key no length-bounded pattern can match, so capping first
+                // let its prefix through. See `dispatch_scoped`.
+                let output = crate::tools::truncate(output, self.tools.max_output_bytes());
                 // A model that cannot produce a parseable call will keep not producing one
                 // until the iteration cap. Fail at the actual problem instead, once it has
                 // happened enough times in a row to be a pattern rather than a slip.
@@ -2964,6 +2993,11 @@ Rules, and an answer that breaks them is thrown away whole:
                 });
                 let msg = Message::tool_result(&call.id, output);
                 self.store.append(session_id, &msg)?;
+                // `#447`: the verdict goes beside the message. A `tool` message is the model's wire
+                // shape and carries no `is_error`, so a replayed row used to read the mark off the
+                // text — and a `read_file` that failed stores a bare sentence, which read as ✓.
+                self.store
+                    .set_tool_outcome(session_id, &call.id, outcome.is_error)?;
                 history.push(msg);
             }
             // The turn stops here: the calls that ran are in the transcript, the ones nobody

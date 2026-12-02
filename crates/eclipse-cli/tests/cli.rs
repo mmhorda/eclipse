@@ -5009,9 +5009,16 @@ fn the_cron_verb_runs_a_job_and_stays_in_the_composer() {
         &[("ECLIPSE_BIN", stub.to_str().unwrap())],
         "/cron run brief\n/id\n/quit\n",
     );
+    // `#442`: the child is pinned to the config this process read. It used to be told the profile
+    // and not the config, so a composer started with `--config somewhere.toml` fired its job
+    // against whatever the default path resolved to — found and listed here, run there.
+    let expected_config = home.path().join("c.toml");
     assert!(
-        said.contains("stand-in ran: cron run brief"),
-        "the job's own child ran, with the job's name: {said}"
+        said.contains(&format!(
+            "stand-in ran: --config {} cron run brief",
+            expected_config.display()
+        )),
+        "the job's child is told which config to read: {said}"
     );
     assert!(
         said.contains("exit code: 3"),

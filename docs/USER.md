@@ -712,7 +712,7 @@ that wants to look before it decides. Answer them whenever you like, from any pr
 ```
 eclipse approve nightly                # what is waiting, and nothing else
 eclipse approve nightly --all          # approve the lot, then continue the run
-eclipse approve nightly --index 2      # approve just the second one
+eclipse approve nightly --index 2      # approve just the second one (numbers start at 1; 0 is refused)
 eclipse approve nightly --all --deny "not that folder"   # refuse, with the reason it reads
 eclipse approve nightly --all --no-resume                # record the answer, run nothing
 ```
@@ -727,6 +727,19 @@ point of giving one.
 answer unblocks it; the inner tool leaves no row of its own (`#369`). Before that fix the nested
 call's "not answered" was collapsed into an ordinary failure: the turn carried on, nothing appeared
 in `eclipse approve`, and the model was told something was waiting when nothing was.
+
+**Where a pause is possible, and where it is not.** A pause needs a turn that can stop and a later
+process that can pick it up:
+
+| the call came from | what happens |
+|---|---|
+| the model's own turn, or a `tool_call` inside it | it pauses: the row is recorded, the turn ends with status 3 |
+| inside a `script` (the tool bridge) | **refused**, and the child is told why: a script is mid-execution, the parent turn is inside the `script` call, so there is no boundary to stop at. Make the call from the model's turn; approving afterwards cannot resume a child that has already exited |
+| a `delegate` child | the child's own turn pauses and the row lands in the **child's** session, whose id the parent is told. Approving it does not resume anything either — re-issue the `delegate` call and the approved answer is waiting for it |
+
+A row is worth having wherever it can be written: it is the record of what was asked. What a pause
+adds is the ability to answer *into* the run that asked — and a call from inside a script has neither,
+because the process that asked is gone by the time anyone reads it.
 
 Three things it will not do:
 
@@ -1395,14 +1408,17 @@ says exactly that when it refuses a file that is not executable.
 
 Set the policy with `[tools] script = "ask"` (the default), `"allow"` or `"deny"`.
 
-**From a shell.** `shell` runs with the scripts directory first on `PATH` and
-`ECLIPSE_SCRIPTS_DIR` set to it, so a script the agent wrote last run is a command: `backup-media.sh
---dry-run`, not `/home/you/.eclipse/scripts/backup-media.sh --dry-run`. Its `cwd` may also
-be the scripts directory. The one exception is `shell_allowlist`: when you have set one, the
-scripts directory is *not* put on `PATH`, because a script named `git` would otherwise run in
-place of the allowlisted `git`. `ECLIPSE_SCRIPTS_DIR` is still set, and the allowlist still
-constrains only `shell`: the `script` tool has its own policy. A plugin's tool processes get
-`ECLIPSE_SCRIPTS_DIR` as well, and nothing else changes in their environment.
+**From a shell.** `shell` runs with `ECLIPSE_SCRIPTS_DIR` set to the scripts directory, and with
+that directory on `PATH` **last**, so a script the agent wrote last run is a command when nothing
+else has the name: `backup-media.sh --dry-run`, not
+`/home/you/.eclipse/scripts/backup-media.sh --dry-run`. Its `cwd` may also be the scripts
+directory. Last, not first: `write_file` is `allow`, so with the directory first a script named
+`git` ran in place of the real `git` under every later `shell` call — including one you approved
+*by name*, which is the case where you thought you knew what would run. A script now fills only a
+name no real command has; to run one that shares a name, give it a distinct one or call it by
+path (`scripts/git`). With `shell_allowlist` set the directory is not put on `PATH` at all — the
+allowlist constrains only `shell`, and the `script` tool has its own policy. A plugin's tool
+processes get `ECLIPSE_SCRIPTS_DIR` as well, and nothing else changes in their environment.
 
 **Writing them.** `write_file` may write inside the workspace and inside the scripts directory,
 and nowhere else; a path outside both is refused with a message naming the two. The scripts
@@ -1489,6 +1505,11 @@ eclipse run --max-iterations 3 "what changed today?"  # this run gets 3 turns, n
   does not match the recording, naming the turn — a changed preamble, a different tool
   surface or a different history is a loud error, not a quiet difference. Cassettes cover
   provider traffic only: the transcript and hooks own tool side effects.
+  **A cassette is the run verbatim — every prompt message it sent, the tool surface, and the
+  replies — so treat the file as a secret.** It is created `0600` for that reason, and it is not
+  redacted: the replay compares each live request with the recorded one, so a redacted cassette
+  would diverge from the run it is meant to reproduce at the first turn that carried a key. Do not
+  commit one, and do not paste one into an issue.
 - Output routing: the assistant's text goes to **stdout**. Everything else (tool calls
   as `→ name({...})`, indented tool results, context-trim notices, approval prompts,
   warnings) goes to **stderr**, so `eclipse run ... > answer.md` captures only the
@@ -1619,6 +1640,17 @@ where you said and not into whatever the config's workspace is. `--workdir` is c
 directory that does not exist is refused there rather than discovered at 07:30 — and `~/` is
 expanded the same way at both ends.
 
+**A job the agent schedules is shown to you in full before it exists.** The approval line for
+`cronjob_manage add` carries the clipped prompt, the `workdir`, the `deliver` path, the `route` and
+the number of skills, because that line is the only human gate in a flow ending in a recurring,
+unattended run where every `ask` tool is auto-approved. The tool is therefore stricter than
+`cron add`: a `workdir` or `deliver` outside the workspace is refused (the job's own tools are
+rooted at that directory, so it is the escalation), a `~` path is refused rather than resolved (the
+timer expands it against the tick's home, so approving it here would not be approving where it
+runs), and a field of the wrong type is an error rather than being dropped — a job whose `deliver`
+was silently ignored writes nowhere while you were told it would. To schedule something outside the
+workspace, add it yourself with `eclipse cron add`.
+
 **A shape, for work something else parses.** `--schema <file|json>` (or `schema =` in the file,
 or the `schema` argument to the `cronjob_manage` tool) puts a JSON Schema into the request as
 `response_format`, and a reply that is not a JSON document fails the run:
@@ -1742,14 +1774,25 @@ curl -H "Authorization: Bearer <web.auth_token>" \
 - `stream` is refused (HTTP 400) — a partial stream wearing an OpenAI shape is worse than a
   flat one. `max_completion_tokens`/`max_tokens` are accepted and ignored rather than
   mis-mapped onto the iteration budget; `model` is accepted and the configured model answers.
+  `n` is refused unless it is 1: this build answers one choice, and a client that reads
+  `choices[0]` after asking for three has no way to notice it got one (`#425`).
+- **The reply carries no `usage`, and `finish_reason` is always `"stop"`.** Both are said
+  plainly because both are places a client could be misled: the call drives a whole agent run
+  — several requests, tool calls, maybe a compaction — so there is no single completion's token
+  count to report, and nothing on this path can tell a reply the provider truncated from one the
+  model finished. Omit a meter rather than invent one; a client that branches on `length` will
+  never see it from here.
 - A fresh session per call, tools that need approval are **declined**, and the conversation is
   flattened into one prompt with roles told to the model (not trusted as real roles).
 - That session is really written — the loop stores every turn, so there is no stateless path
   through it — but it is tagged `api`, which keeps it out of `--continue` and lets the gateway
   sweep it after `[gateway] api_session_ttl_hours` (default 24; `0` keeps them forever). A script
   polling the endpoint therefore reaches a steady state instead of filling `sessions.db`.
-- `/healthz` reports `configured`, the cached model reachability probe (`model_reachable`,
-  refreshed once a minute) and `cron` (failed jobs, last tick) — one line, read, not probed.
+- `/healthz` answers `{"status":"ok"}` to anyone — a probe needs one word and no cookie. Signed
+  in, the same route reports `version`, `configured`, the cached model reachability probe
+  (`model_reachable`, refreshed once a minute) and `cron` (failed jobs, last tick). The job names
+  used to be public: a job is often named after what it backs up, so the detail is now behind the
+  login you already have (`#425`).
 - A run that fails answers by its class: **502** when the model backend did not answer (**500** when
   the gateway itself could not), and a **400** with the core's own sentence when the turn was refused
   (for example a picture the answering model cannot see). Where the failure happened — the endpoint,
@@ -2833,6 +2876,20 @@ note: redact-secrets replaced 2 secrets in tool output; [hooks] order turns it o
 The file sets API_TOKEN=[redacted:token] and a key [redacted:api-key].
 ```
 
+### What it covers, and what it does not
+
+Covered: every **tool result**, on the way into the prompt and on the way into SQLite — including a
+subagent's results, which is the case that matters because a child's transcript is written by the
+same store. The cap that limits how much of a result the model reads (`[tools]
+max_output_bytes`) is applied *after* the redaction and never at the end of a word, so half a key
+is never what the model is shown: a secret that would end at the cap is dropped with the fragment
+it was in.
+
+Not covered, and this is a list rather than a promise: **tool-call arguments**, your own prompts
+and the model's replies (the transcript stores those as written), `memory` writes, cassette
+recordings, and anything the dashboard or the gateway renders from the store. A secret you paste
+into the composer is in the session; a secret the agent reads out of a file is not.
+
 ### Why it is on by default, and the argument against
 
 A secret in a tool result is the failure worth preventing: it goes to the model's server, into
@@ -3638,6 +3695,15 @@ sent, reading it costs nothing, and the prompt for a past turn does not change u
 is capped at 2 MB and four types (png, jpeg, webp, gif); a path is not a picture — that is a
 reference, and `read_file` is the tool that resolves one.
 
+A picture is checked once, when it arrives: the payload is decoded, so an empty or corrupt one is
+refused at the door rather than stored and re-sent on every later turn of the session, its size is
+the decoded size, and the bytes have to begin like the type the data URL claims (a PNG renamed
+`image/jpeg` is refused). Its name is cleaned into one line of at most 100 characters — control
+characters out, whitespace collapsed, `picture` if there is nothing left — because that name is
+interpolated into the block a model reads. The turn's own size cap is derived from these rules
+(8 × 2 MB pictures plus the text allowance), so attaching what the rules promise cannot fail on a
+limit that disagrees with them.
+
 **Privacy.** A description route that is not on this machine is refused unless
 `[vision] allow_cloud = true`. A screenshot is the most private thing this agent touches, and one
 that went to somebody's API cannot be un-sent by reading a log.
@@ -3904,14 +3970,15 @@ the top of this file).
   does what the call printed: the row is one line, `✓→ shell date` / `⊘→ shell rm -rf build`, and
   the marks are the terminal's — `⏺` running, `✓` worked, `⊘` someone declined it, `✗` it broke.
   That is the whole of a call in the conversation; the exit code and the stdout are one click away,
-  where the terminal keeps them in its tool log. On replay the marks are read from the stored
-  result (`eclipse_web::calls::outcome`): a shell call's exit code, the sentence a refused call
-  opens with (`the user declined to run …` — the word alone is not a signal: the output of a `grep`
-  can contain it), and otherwise fine. That last case is a guess, and it is wrong for a tool that
-  failed without an exit code: its stored result is the bare error sentence and the store keeps no
-  error flag, so a replayed `read_file` that broke shows `✓`. Live and replayed rows agree
-  everywhere but there, and closing that gap means persisting the outcome beside the message —
-  a store change, not a rendering one (`#392`). Nothing here touches what is stored or
+  where the terminal keeps them in its tool log. On replay the mark comes from the verdict recorded
+  with the result: `tool_outcomes` holds one row per call the run answered, written when the result
+  was appended, so a replayed row draws exactly what the live one drew (`#447`). Sessions recorded
+  before that table existed have no verdict to read, and the mark is inferred from the text instead
+  — a shell call's exit code, the sentence a refused call opens with (`the user declined to run …`
+  — the word alone is not a signal: the output of a `grep` can contain it) — and there a failure
+  with no exit code still reads as `✓`. Nothing here touches what is stored or sent: the verdict
+  lives in its own table beside the message, so the request the model receives is byte-identical to
+  before. Nothing here touches what is stored or
   sent: the reasoning stays in the session, in compaction and in the handoff, and the request the
   model receives is byte-identical to before.
 - **Find.** The box under the session list searches the *transcripts*, not just the titles:

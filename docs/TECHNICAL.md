@@ -102,7 +102,7 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 
 | Module | Purpose |
 |--------|---------|
-| `main` | Args (`--config`/`ECLIPSE_CONFIG`, `--host`, `--port`), token-length check, `bind_addr` loopback enforcement, graceful Ctrl-C shutdown. |
+| `main` | Args (`--config`/`ECLIPSE_CONFIG`, `--host`, `--port`), token-length check, `bind_addr` loopback enforcement, graceful shutdown on Ctrl-C **and `SIGTERM`** (`#425` — `systemctl stop` used to kill the process with in-flight runs and their cleanup still open). |
 | `app` | Router, middleware (`guard_local_origin`, `require_login`), login store, SSE chat, approvals, concurrency semaphore. |
 | `verb` | The composer's slash commands, executed on the server (`#254`): one `notice` per line, no turn. A verb that changes something calls the same `apply_model` / `apply_reasoning` / `apply_setting` its API route calls, so a line and a click cannot disagree. |
 | `index.html`, `login.html` | The two pages, embedded with `include_str!`; vanilla JS, no external assets. The settings window (`#267`) is a `<dialog>` drawn entirely from `GET /api/settings`: the control from `kind`, a select's options from `choices`, the sentence from `about`, and `reset` from `is_default`. Its second pane (`#268`) is the three context files from `GET /api/context`: a textarea over the file as stored, a meter against the budget it is judged by (`own_budget` for `MEMORY.md`, `max_chars` otherwise), and a save that names an id. |
@@ -2036,6 +2036,21 @@ to anything by then. `/bg` is refused by `eclipse run`,
 `eclipse cron add`, the gateway's `/v1` and the dashboard's `/api/chat` — all four through
 `tasks::bg_prompt` + `tasks::bg_refusal`, so the sentence cannot drift.
 
+## A job the agent schedules goes through `Draft` (#370)
+
+`cronjob_manage add` built a `Job` by hand, which skipped every check `Draft::to_job` makes for
+`cron add` and the dashboard's form: the schedule was parsed, but a `workdir` typo went into the
+file to be discovered by the tick, and `args[..].as_str()` turned a wrong-typed field into "not
+set" without a word. It builds a `Draft` now, so there is one answer to "is this a job".
+
+Two checks the tool has and the human path does not, because its approval prompt is the last human
+gate before a recurring run in which every `ask` tool is auto-approved: `workdir` and `deliver` are
+confined to the run's workspace (`tools::confine`, the call `write_file` makes — the job's own tools
+are rooted at that directory), and a path beginning `~` is **refused** rather than resolved, because
+the tick expands `~` against its own home and a check here would approve one directory while the
+job ran in another. `describe_call` carries the clipped prompt, `workdir`, `deliver`, `route` and
+the skill count: a gate that shows only `name (schedule)` is not a gate on what will happen.
+
 ## `/retry` is `resume`, not a second run (#224)
 
 `drive` appends the user row only when `!opts.resume`, so a retry built from the store's last user
@@ -2882,7 +2897,7 @@ password under 8 characters, and it prints the path and the two variable names, 
 | Method and path | Auth | Behaviour |
 |-----------------|------|-----------|
 | `POST /v1/chat/completions` | bearer | OpenAI-shaped non-streaming completion: the bearer token is checked before the body is parsed (a malformed body from an unauthenticated caller is a 401 `auth_error`, and a bad body from a caller that does hold the token is a 400 `invalid_request_error`), flattened conversation, fresh session, `DenyAll` approvals,
-the last message's `image_url` parts carried as pictures (a picture on an earlier message is named in the flattened text rather than dropped; a part that is not a `data:` picture is a 400), `stream:true` refused (400), `max_completion_tokens`/`max_tokens`/`model` accepted and ignored (not mis-mapped), bearer = the same `web.auth_token` as the dashboard |
+the last message's `image_url` parts carried as pictures (a picture on an earlier message is named in the flattened text rather than dropped; a part that is not a `data:` picture is a 400), `stream:true` refused (400), `n` other than 1 refused (400), `max_completion_tokens`/`max_tokens`/`model` accepted and ignored (not mis-mapped), bearer = the same `web.auth_token` as the dashboard, the scheme matched case-insensitively per RFC 7235 (`#425`); the reply carries **no `usage`** (a whole agent run is not one completion's tokens) and always `finish_reason: "stop"` (nothing here can tell a provider-truncated reply from a finished one, so it never invents `length`) |
 | `GET /api/update` | cookie | the dashboard's badge, from the same `update.json` and `install.json` the CLI reads: `{installed, latest, behind, checked_at, channel}`, `behind` false when the answer is a week old or `[update] check = "off"`. Read-only — a `POST` to the path is a 405, and a badge is not an upgrade button |
 
 **Layering detail.** `eclipse_web::app::routes(state)` applies the login and origin layers to
@@ -3038,7 +3053,8 @@ config does not stop startup: the agent is absent, `/healthz` reports
 | `GET /login` | – | Login form; redirects to `/` if already logged in |
 | `POST /login` | – | Form field `token`, trimmed, constant-time compare; 303 to `/` + cookie, or 401 + form |
 | `POST /logout` | – | Revokes the login, `Max-Age=0`, 303 |
-| `GET /healthz` | **none** | `{"status","version","configured","model_reachable","cron"}` — `model_reachable` is the cached probe (`{reachable, at_secs_ago}`, null until the first probe), `cron` is `{failed_jobs: [name], last_tick_ms}` or null without a root |
+| `GET /healthz` | **none** | `{"status":"ok"}` and nothing else — a probe has no cookie and needs one word (`#425`) |
+| `GET /healthz` | login | the full report: `{"status","version","configured","model_reachable","cron"}` — `model_reachable` is the cached probe (`{reachable, at_secs_ago}`, null until the first probe), `cron` is `{failed_jobs: [name], last_tick_ms}` or null without a root. The detail is behind the cookie because job names describe what the machine is doing and what it holds |
 | `GET /api/sessions` | login | `[{id, messages, updated_ms, preview, title, pinned, archived, subagent}]`, pinned first; the archived rows are absent unless the query says `?archived=1`, which is `list_with_archived()` — the `--archived` flag the command line has (#240) |
 | `POST /api/sessions/:id/rename` | login + CSRF | `{"title": "…"}` → the store's `rename`; 400 on the store's own refusal (empty, over 200 chars, control characters), 404 unknown id |
 | `POST /api/sessions/:id/pin` | login + CSRF | `{"pinned": bool}` → `set_pinned`; 404 unknown id |
@@ -3554,6 +3570,19 @@ dependency), no JS build step.
 
 ## Sight: how a picture reaches a model (`#346`)
 
+**What `sight` asks is the person's words, not the composer's marker.** A picture-only turn's
+content *is* `--- attached picture: shot.png (image/png) ---`, so it used to be handed to the
+describe route as the question and the default one in `describe_request` was unreachable from the
+dashboard (`#383`). `vision::asked_text` drops marker lines; a message made only of them has no
+words at all.
+
+**The describe call is cancellable, and its answer is capped and redacted.** It was the one request
+in the loop with no `select!` on the run's flag, so pressing Stop during a description waited for
+that route to answer or time out; and the text went onto `ImagePart.seen` and into the next prompt
+exactly as the route sent it (`#386`). `vision::describe_text` redacts first, then cuts at
+`DESCRIPTION_CAP` (8 000 chars) with the cut marked — a description is one answer about one picture,
+not a document, and it rides in every later request of the session.
+
 `Message.content` stays `Option<String>` and gains `images: Vec<ImagePart>`. That is the whole
 reason this section exists: 128 places read `.content` for text — compaction, memory, the
 transcript, naming, cassettes, delegate — and an enum there would have rewritten all of them to
@@ -3588,6 +3617,35 @@ arrive at the same string. The wire shape is built where the wire is built.
   `Router` answers for the route it starts on and `RecordingProvider` for the provider it wraps, so a
   `/route` or a chain cannot leave the plan describing a picture for a model that would take it.
   `doctor` reports `native` with no route declaring vision, and `text` with no route.
+- **`ImagePart::from_data_url` is the one door**, and it decodes: the payload goes through a small
+  hand-rolled base64 decoder (no dependency worth this), so `data:image/png;base64,` is refused for
+  carrying no picture, invalid base64 is refused as such, the size cap is the *decoded* length, and
+  the first bytes have to match the header's type (`looks_like_picture`). Measuring the encoded
+  string instead — three bytes per four characters — passed an empty payload and let a corrupt one
+  be stored and re-sent on every turn (`#381`).
+- **The name is text with a shape** (`picture_name`): control characters to spaces, whitespace
+  collapsed, capped at `MAX_NAME_CHARS`, `picture` when nothing is left. It is interpolated into the
+  `--- attached picture: … ---` block and into `label()`, so a newline in it could forge a delimiter
+  (`#380`), and an unnamed one used to fall back to the item's `value` — the whole data URL in the
+  message text, the store, the preview and the naming call (`#379`).
+- **`CHAT_BODY_LIMIT` is derived from the attachment rules** (`MAX_ATTACHMENTS × 4/3 ×
+  MAX_PICTURE_BYTES + MAX_ATTACHED_CHARS`). At a flat 4 MiB it contradicted them: two honest 2 MB
+  pictures are 5.6 MB of base64 and were refused with advice that does not apply to a picture
+  (`#382`).
 - **`RunOptions.images`** is how a surface hands a picture to a turn, so the web, the gateway, cron
   and the terminal all take the same path.
+- **A picture counts against the budget** (`context::estimate_message_tokens`): a flat
+  `PICTURE_TOKENS` per picture, plus its name and any stored description. Counting the data URL would
+  overcharge by three orders of magnitude; counting nothing — which is what it did — let a native
+  turn pass the window with no compaction planned, so the request was refused where a drop should
+  have happened.
+- **`set_image_seen` is one transaction and answers whether it wrote.** The body and the
+  `messages_fts` row are one decision (a crash between them left a hit whose content no longer
+  matched the message it names), the FTS write sits behind `db.fts` like every other one in this
+  file, and a missing message or picture returns `false` instead of a `()` no caller could tell
+  from a write.
+- **An empty preview is no preview.** `append_seq` stores a user message's first words as `preview`
+  and the listing fills it with `COALESCE(preview, ?3)`, which fills a NULL and nothing else. A row
+  whose content was `Some("")` — a picture and no text — wrote `""` and left the session with an
+  empty title for the rest of its life.
 

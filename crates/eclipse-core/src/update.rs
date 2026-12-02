@@ -354,7 +354,14 @@ async fn get_body(
         while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
             body.extend_from_slice(&chunk);
             if body.len() > cap {
-                break;
+                // Truncating silently cut the JSON in half and handed the parser the pieces, so
+                // the person saw a serde error instead of "this answer is not a release list"
+                // (`#426`).
+                return Err(format!(
+                    "{url} answered more than {} KB, which is not a release list or a commit id; \
+                     nothing was read",
+                    cap / 1024
+                ));
             }
         }
         Ok(String::from_utf8_lossy(&body).into_owned())

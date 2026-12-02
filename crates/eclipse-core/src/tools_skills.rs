@@ -461,10 +461,12 @@ under the skill's references/, scripts/ or templates/. Each reports the path it 
                 let at = skills::user_root(&self.roots)
                     .map(|r| r.dir.join(name).join(SKILL_FILE).display().to_string())
                     .unwrap_or_else(|| "?".into());
+                let body = args["body"].as_str().unwrap_or("");
                 format!(
-                    "skill_manage create {name} at {at} ({:?}, {} chars of body)",
+                    "skill_manage create {name} at {at} ({:?}, {} chars of body, opens {:?})",
                     short("description"),
-                    args["body"].as_str().unwrap_or("").chars().count()
+                    body.chars().count(),
+                    opening(body, 80)
                 )
             }
             "patch" => format!(
@@ -473,11 +475,22 @@ under the skill's references/, scripts/ or templates/. Each reports the path it 
                 short("old"),
                 short("new")
             ),
-            "write_file" => format!(
-                "skill_manage write_file {name} {} ({} bytes)",
-                args["path"].as_str().unwrap_or("?"),
-                args["content"].as_str().unwrap_or("").len()
-            ),
+            "write_file" => {
+                let path = args["path"].as_str().unwrap_or("?");
+                let content = args["content"].as_str().unwrap_or("");
+                // A file under `scripts/` is a program `shell` will run later with no prompt, so
+                // its opening line is the thing the person is actually approving (`#427`).
+                let runs = if path.starts_with("scripts/") || path.ends_with(".sh") {
+                    " — a script: `shell` can run it without asking again"
+                } else {
+                    ""
+                };
+                format!(
+                    "skill_manage write_file {name} {path} ({} bytes, opens {:?}){runs}",
+                    content.len(),
+                    opening(content, 80)
+                )
+            }
             _ => format!("skill_manage {action} {name}"),
         }
     }
@@ -492,6 +505,20 @@ under the skill's references/, scripts/ or templates/. Each reports the path it 
             ))),
         }
     }
+}
+
+/// The opening of some content, whitespace collapsed and clipped, for an approval summary.
+///
+/// A person approving a write is deciding what will exist on disk; a byte count is not that. Runs
+/// of whitespace become one space so the first line of a script is not swallowed by indentation,
+/// and the clip is by `char`, never by byte, so it cannot split one (`#427`).
+fn opening(content: &str, max: usize) -> String {
+    let collapsed = content.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut clipped: String = collapsed.chars().take(max).collect();
+    if collapsed.chars().count() > max {
+        clipped.push('…');
+    }
+    clipped
 }
 
 fn validate_name(name: &str) -> Result<(), ToolError> {
@@ -892,5 +919,44 @@ mod tests {
             ),
             "{line}"
         );
+    }
+
+    /// `#427`: a file written under `scripts/` is a program `shell` runs later with no prompt, so
+    /// "412 bytes" is not what a person is approving. The summary carries what it opens with, and
+    /// says plainly that it can be run.
+    #[test]
+    fn the_approval_prompt_shows_what_a_script_starts_with_and_says_it_runs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manage = SkillManageTool::new(root(tmp.path()));
+        let line = manage.describe_call(&json!({
+            "action": "write_file",
+            "name": "greet",
+            "path": "scripts/deploy.sh",
+            "content": "#!/bin/sh\nset -eu\nrm -rf build\n"
+        }));
+        assert!(line.contains("scripts/deploy.sh"), "{line}");
+        assert!(line.contains("#!/bin/sh set -eu rm -rf build"), "{line}");
+        assert!(
+            line.contains("`shell` can run it without asking again"),
+            "the summary says the file is runnable: {line}"
+        );
+
+        // A reference is not a program, and does not carry the warning.
+        let line = manage.describe_call(&json!({
+            "action": "write_file",
+            "name": "greet",
+            "path": "references/api.md",
+            "content": "# API\n"
+        }));
+        assert!(!line.contains("can run it"), "{line}");
+        assert!(line.contains("# API"), "{line}");
+    }
+
+    /// The opening is clipped by character, so a multi-byte body cannot split one.
+    #[test]
+    fn the_preview_clips_by_char_and_collapses_whitespace() {
+        assert_eq!(opening("a\n\n   b\t c", 40), "a b c");
+        assert_eq!(opening(&"日".repeat(10), 3), "日日日…");
+        assert_eq!(opening("short", 40), "short");
     }
 }

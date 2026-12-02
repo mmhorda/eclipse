@@ -1059,14 +1059,20 @@ sys.exit(3)
         drop(server);
 
         // The group kill is synchronous inside `Drop`, but a pid can linger as a zombie if it was
-        // not reaped by its own parent; `pid_alive` treats a zombie as gone.
-        for _ in 0..50 {
-            if !pid_alive(pid) {
-                break;
-            }
+        // not reaped by its own parent; `pid_alive` treats a zombie as gone. What this asserts is
+        // that the tree is gone — not that it went in the same second. The window used to be one
+        // second, which failed about once in ten whole-suite runs on a loaded runner (`#432`) while
+        // never failing alone: a pid is reaped when its own parent dies, and under contention that
+        // bookkeeping is not what the scheduler is spending its time on.
+        let mut waited = Duration::ZERO;
+        while pid_alive(pid) && waited < Duration::from_secs(10) {
             std::thread::sleep(Duration::from_millis(20));
+            waited += Duration::from_millis(20);
         }
-        assert!(!pid_alive(pid), "the grandchild outlived the connection");
+        assert!(
+            !pid_alive(pid),
+            "the grandchild outlived the connection: still alive after {waited:?}"
+        );
     }
 
     #[cfg(unix)]

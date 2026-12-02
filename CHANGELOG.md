@@ -6,6 +6,186 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.12.5] — 2026-12-02
+
+### Fixed
+
+- **A job the agent schedules is described in full before it is approved** (`#370`).
+  `cronjob_manage add` showed `cronjob_manage add backup (daily 03:00)` — a name and a schedule —
+  while the prompt, `workdir`, `deliver` path and `route` were stored exactly as the model sent
+  them, and the job then ran alone with every `ask` tool auto-approved. The approval line now
+  carries a clipped prompt and every field that decides what runs later. The tool also builds
+  through `cron::Draft::to_job`, the check a person's `cron add` already got, so a workspace typo is
+  refused at approval instead of discovered at 03:00; a `workdir` or `deliver` outside the
+  workspace is refused, a `~` path is refused rather than resolved by the timer against another
+  home, and a field sent with the wrong type is an error instead of being ignored.
+
+- **A picture now counts against the context budget** (`#387`). `estimate_message_tokens` counted
+  `content` and `tool_calls` only, so a native picture cost nothing in `plan_windows`: a turn
+  carrying pictures could pass the window with no compaction planned, and the request was refused
+  where a drop should have happened. Each picture costs a flat charge — a data URL's base64 length
+  says nothing about the tokens a model spends on the pixels — plus its name and any stored
+  description.
+- **A picture description is written as one transaction, and says whether it wrote** (`#384`).
+  `set_image_seen` ran a `SELECT`, an `UPDATE` and an FTS `UPDATE` as three autocommit statements,
+  ignored `db.fts` (so a build without FTS5 failed *after* the body had been written), and returned
+  `()` for a message that does not exist — which a caller could not tell from a write.
+- **A picture-only turn asks the describe route a real question** (`#383`). The dashboard composes
+  an empty message into `--- attached picture: shot.png (image/png) ---`, and `sight` used that whole
+  string as the question — so the default question in `describe_request` was unreachable from the
+  web, and the marker was repeated back to the turn's model. Marker lines are structure now
+  (`vision::asked_text`), and a message made only of them has no words.
+- **The describe call can be cancelled, and its answer is capped and redacted** (`#386`). It was the
+  one request in the loop with no `select!` on the run's flag, so Stop during a description waited
+  for that route to answer or time out; and whatever it said was stored on the picture and re-sent in
+  every later prompt. The answer is redacted, then cut at 8 000 characters with the cut marked.
+- **`vision.mode` offers its three values** (`#424`). It was the one enumeration with no `choices()`
+  arm, so the settings form and `config set vision.mode <TAB>` had nothing to offer for a key that
+  accepts exactly `native`, `text` and `auto`; and a redundant `unsupported` arm came out of
+  `refuses_images`, which `support` already matches.
+- **An empty first message no longer takes the preview** (`#388`). A user row whose content was
+  `""` stored `preview = ""`, and the listing's `COALESCE` fills only a NULL, so the session showed
+  an empty title for the rest of its life even after a real message arrived.
+
+- **A picture is decoded and checked when it arrives** (`#381`, `#380`, `#379`, `#382`).
+  `ImagePart::from_data_url` sized the payload as three bytes per four base64 characters and never
+  decoded it, so `data:image/png;base64,` passed (the bound was three bytes) and an invalid or
+  mixed-up payload was stored for good and re-sent on every turn of that session. The payload is
+  decoded once now, the cap is the decoded length, and the bytes have to begin like the type the
+  data URL claims. The name is flattened to one line and capped at 100 characters, because it is
+  interpolated into the block a model reads; an unnamed picture used to fall back to the item's
+  value — the whole data URL in the message text, the store and the naming call. And the turn's
+  body cap is derived from the attachment rules instead of a flat 4 MiB that refused two honest
+  2 MB pictures with advice that does not apply to a picture.
+
+- **A `kill` that arrives the moment `/tasks` shows a run is caught** (`#432`). `follow_signals`
+  spawned the `SIGTERM` stream inside a task, so the handler was installed whenever the runtime got
+  round to polling it — sometimes after the entry already said `running`. A signal landing in that
+  window took the default action and ended the process outright, leaving a row that claimed to be
+  alive behind a dead pid, and the transcript with no record of the stop. `signal()` registers the
+  handler before it returns, so the install is synchronous now and only the wait is spawned.
+  Measured with a harness that starts a background run and signals the instant its entry appears,
+  under CPU saturation: **2 of 30 lost the stop before, 0 of 30 after**.
+- **The dashboard drains on `SIGTERM`, not only on Ctrl-C** (`#425`). What `systemctl stop` and a
+  container runtime send was killing the process outright, with in-flight runs, their tool process
+  groups and their session writes still open — a clean stop that left the state directory mid-turn.
+- **`/healthz` tells an anonymous caller only that it is up** (`#425`). The route is unauthenticated
+  by design, and it was answering the version, whether a provider is configured, when the model was
+  last reachable and the *names of failing cron jobs* to anyone who could reach the port. A job is
+  often named after what it backs up. The report is behind the login; a probe gets `{"status":"ok"}`.
+- **`Authorization: bearer …` is accepted** (`#425`). The scheme was matched case-sensitively, so the
+  lowercase form RFC 7235 allows — and that several SDKs and curl examples emit — got a 401.
+- **The browser cannot choose an unbounded turn count** (`#425`). `max_iterations` from the page
+  refused only 0, so anything driving that route could ask for a bound that holds the model for as
+  long as it liked. It is refused above 200, with the ceiling named.
+- **Sign-in no longer runs PBKDF2 on an async worker** (`#425`). One attempt is milliseconds of CPU;
+  a burst occupied every worker, and the throttle meant to slow an attacker was waiting behind the
+  attacker's own attempts. The cron listing reads on the blocking pool for the same reason.
+- **`/v1` refuses `n` other than 1 and says what it does not report** (`#425`). `n` was not parsed,
+  so a client asking for three choices got one silently. The reply's missing `usage` and its always
+  `"stop"` `finish_reason` are now documented rather than implied.
+- **A script no longer shadows a real command under `shell`** (`#427`). The scripts directory was
+  first on the `PATH` a `shell` call runs with, and `write_file` is `allow` — so a model-written
+  script named `git` ran in place of the real `git` under every later `shell` call, including one
+  you approved by name. The directory is last now: a real command wins, and a script fills only a
+  name nothing else has.
+- **An approval answer this build does not understand is a denial** (`#427`). `Decision::parse`
+  read anything without a `deny:` prefix as `allow`, so a row written by another version — or a
+  hand-edited `state.db` — became consent for a call nobody consented to. Only the word `allow`
+  allows, and anything else is a denial that says what it did not understand.
+- **`eclipse approve --index 0` no longer answers the first call** (`#427`). `saturating_sub(1)`
+  made 0 mean 1, so asking for nothing approved the one call you did not ask about. Numbers start
+  at 1 and 0 is refused.
+- **A skill write is approved on what it will contain** (`#427`). The gate showed `skill_manage
+  write_file greeter scripts/deploy.sh (412 bytes)`, and a file under `scripts/` is a program
+  `shell` runs later without a prompt — the byte count was never the thing being approved. The
+  summary now carries what the file opens with (whitespace collapsed, clipped by character) and,
+  for a script, says plainly that `shell` can run it.
+- **A supplied search pattern may not build an unbounded machine** (`#427`). The pattern is
+  compiled before a single file is read and its NFA was only bounded by the library's 10 MB
+  default; it is capped at 1 MB now, which leaves every real pattern untouched.
+- **A replayed session draws the mark the live one did** (`#447`, `#392`). The dashboard inferred a
+  call's verdict from its stored result text, which only works for a tool that prints an exit code
+  or declines by name — so a `read_file` or `fetch` that broke stored a bare error sentence and
+  replayed as `✓`. The verdict is now recorded beside the message (`tool_outcomes`, keyed by call
+  id, written when the result is appended), and the live loop and a resumed `eclipse approve` both
+  write it. The message shape is untouched, so the request the model receives is unchanged. A
+  session recorded before the table existed has no verdict and still falls back to the text, which
+  is the old behaviour and is documented as such.
+- **A call that needs an answer, made from inside a script, is refused and told why** (`#453`). The
+  bridge answered a deferral with "not approved yet; the call is waiting for an answer" — but a
+  script is mid-execution and the parent turn is inside the `script` call, so there is no boundary
+  to pause at and nothing would ever answer. It says the call was refused, and that the route which
+  can wait is the model's own turn. `docs/USER.md` now has the three routes side by side: a model's
+  call pauses, a script's is refused, a `delegate` child's pauses in the child's session and is
+  settled there rather than resuming anything on its own.
+- **A cassette is written for its owner only, and says what it is** (`#456`). `Cassette::save`
+  used `fs::write`, so a recording landed at the umask's 0644 — and a cassette is the run verbatim:
+  every message of every request it recorded, the tool surface, the replies. It is created `0600`
+  now. It is deliberately **not** redacted: replay compares each live request with the recorded one,
+  so a redacted cassette diverges from the run it exists to reproduce at the first turn that carried
+  a key. `docs/USER.md` says plainly that the file is a secret, does not belong in a repository and
+  does not belong in an issue.
+- **A poisoned cassette index no longer fails the run with a mutex story** (`#456`). The record and
+  replay providers both took their locks with `.unwrap()` on a counter; a panic while a guard was
+  held poisoned it, and every later call died on `PoisonError` rather than on anything about the
+  recording. The counter is recovered from the poison instead.
+- **The MCP teardown test waits for the tree instead of one second** (`#432`, tests only). The pid
+  check is a proxy for "the grandchild holding the pipe is gone", and a reaped-by-its-own-parent
+  pid can take longer than a second to disappear on a loaded runner — which failed the whole-suite
+  run about once in ten and never failed alone. The window is ten seconds, and the message names
+  how long it waited.
+
+- **Redaction sees a whole secret, and a cut never publishes half of one** (`#414`, `#415`). The
+  output cap ran before the `redact-secrets` hook, and it cut on a character boundary — so a token
+  that ended at `max_output_bytes` reached the redactor already half-written, and no length-bounded
+  pattern matches half a key: `sk-abcdefgh` reads as prose. Two changes, one for each half of that.
+  The cap belongs to the caller now and is applied *after* the loop hooks, and it backs up to the
+  last separator inside a short window, so a fragment is dropped rather than published. With
+  `[agent] trace_content` on, the 500 characters a span records are redacted first too — they were
+  recorded raw, before the hook ran.
+- **`password=…` is redacted whatever it looks like** (`#415`). The assignment rule scanned the
+  value as a base64url run and required twelve characters, so `password=hunter2` and a password
+  with punctuation in it — the shapes a `cat .env` actually produces — passed through untouched,
+  and so did the same line inside an escaped JSON string, where the backslash in front of each
+  quote made the scan give up. For `password`/`passwd`/`pwd` the value is any run without a
+  separator, six characters is enough when something in it is not a letter, and one escape before
+  a quote is skipped.
+- **`docs/USER.md` says which surfaces redaction covers** (`#414`): tool results and the store, and
+  not tool-call arguments, prompts, memory writes, cassettes or the dashboard's rendering of them.
+- **`/cron run` tells the child which config to read** (`#442`). The composer passed `--profile` and
+  never `--config`, so a session started with `eclipse --config somewhere.toml` fired its job against
+  whatever the default path resolved to — the job was found and listed from this process's root and
+  run against another. Both flags are global, and both now go before the subcommand.
+- **`session_search`'s truncation notice counts what is left** (`#421`). It printed the size of the
+  whole window, so a reader shown four of six messages was told six were left, and a model decides
+  whether to read further from exactly that number.
+- **`config set` refuses a route name that does not exist** (`#385`). `set_in_text` proves an edit
+  with `parse_text`, which does not run the route checks `load` runs, so `config set vision.route
+  <typo>` was written happily and the *next* load failed. The keys that name a route are validated
+  by the command that writes them; other keys are not held hostage by a file that was already broken
+  elsewhere.
+- **`gateway.*` says "restart", not "next run"** (`#403`). `gateway.check_interval_hours` and
+  `gateway.api_session_ttl_hours` are captured when `eclipse-gateway` starts, and both were
+  classified as taking effect on the next run — so `config set` printed no note and the settings
+  page promised something that does not happen.
+- **A restart that cannot run is a warning, not a failed upgrade** (`#404`). `after_the_binaries`
+  was `?`'d, so a gateway unit whose `systemctl` failed reported failure for an upgrade whose
+  binaries were already in place — and skipped the config migration and the cleanup behind it,
+  leaving the file a shape behind while the next run said "up to date".
+- **A fetch pins the host name reqwest will actually look up** (`#422`). `check_url_host` trims a
+  trailing dot, so `example.com.` was vetted under one name and pinned under another, leaving the
+  rebinding window the pin exists to close. Both spellings are pinned, and a vetted fetch does not
+  go through `HTTP_PROXY`.
+- **A release answer over the cap says so** (`#426`). The body was cut mid-JSON and parsed, so a
+  larger answer read as a serde error; and an upgrade's tarball is unpacked with
+  `--no-same-owner --no-same-permissions`, with its single directory chosen through
+  `symlink_metadata` rather than a `is_dir()` that follows a link. `install.sh --upgrade
+  --with-timer` installs the timer now instead of returning before the flag is read.
+- **`bridge_available` is gone** (`#423`). Nothing called it, so the sentence it was written to
+  guarantee — "the tool and the docs cannot disagree about when a script gets a bridge" — guaranteed
+  nothing.
+
 ## [0.12.4] — 2026-12-02
 
 ### Fixed

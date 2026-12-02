@@ -783,3 +783,127 @@ route = "sight"
     );
     assert!(turn[0].contains("image_url"), "and it did carry it");
 }
+
+/// `#383`: a picture-only turn's content *is* the marker the composer added, so the describe route
+/// was asked "--- attached picture: shot.png (image/png) ---" and the default question was
+/// unreachable from the dashboard.
+#[tokio::test]
+async fn a_picture_only_turn_asks_the_default_question() {
+    let (sight_base, sight_bodies) = spawn(|_, _| {
+        Some((
+            200,
+            r#"{"choices":[{"message":{"role":"assistant","content":"a red square"}}]}"#
+                .to_string(),
+        ))
+    })
+    .await;
+    let (turn_base, turn_bodies) = spawn(|_, _| None).await;
+    let home = temp_home();
+    seeing_plugin(home.path());
+    let cfg = config(
+        &turn_base,
+        &format!(
+            "{}\n[plugins]\nenabled = [\"seeing\"]\n[vision]\nmode = \"text\"\nroute = \"sight\"\n",
+            sight_route(&sight_base)
+        ),
+    );
+    let marker = "--- attached picture: shot.png (image/png) ---";
+    let (_agent, text) = run_with_photo(&cfg, home.path(), marker).await;
+    assert!(!text.contains("error:"), "{text}");
+
+    let sight = sight_bodies.lock().unwrap();
+    assert_eq!(sight.len(), 1, "the describe route was asked once");
+    assert!(
+        sight[0].contains("Describe this picture in enough detail"),
+        "the marker is structure, not a question: {}",
+        sight[0]
+    );
+    assert!(
+        !sight[0].contains("attached picture:"),
+        "the marker was not sent as the question: {}",
+        sight[0]
+    );
+    // And the turn's model is not told the person asked the marker either.
+    let turn = turn_bodies.lock().unwrap();
+    assert!(!turn[0].contains("attached picture:"), "{}", turn[0]);
+}
+
+/// A route that takes the request and never answers — the only honest way to prove a call is
+/// cancellable rather than merely quick.
+async fn spawn_silent() -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut chunk = [0u8; 4096];
+                while socket.read(&mut chunk).await.unwrap_or(0) > 0 {}
+                // Held open and silent until the test ends.
+                std::future::pending::<()>().await;
+            });
+        }
+    });
+    base
+}
+
+/// `#386`: the describe call is cancellable. Without a `select!` on the run's flag, pressing Stop
+/// during a description waits for that route to answer or time out.
+#[tokio::test]
+async fn a_cancelled_run_does_not_wait_for_the_describe_route() {
+    let sight_base = spawn_silent().await;
+    let (turn_base, _turn) = spawn(|_, _| None).await;
+    let home = temp_home();
+    seeing_plugin(home.path());
+    let cfg = config(
+        &turn_base,
+        &format!(
+            "{}\n[plugins]\nenabled = [\"seeing\"]\n[vision]\nmode = \"text\"\nroute = \"sight\"\n",
+            sight_route(&sight_base)
+        ),
+    );
+    let env = env_of(home.path());
+    let agent = Agent::from_config_with_env(&cfg, &env).unwrap();
+    let id = agent.store().new_id();
+    let message = eclipse_core::message::Message::user("look").with_image(ImagePart::new(
+        "shot.png",
+        "image/png",
+        PNG,
+    ));
+    agent.store().append(&id, &message).unwrap();
+
+    let cancel = eclipse_core::cancel::Cancel::new();
+    let flag = cancel.clone();
+    let start = std::time::Instant::now();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        flag.cancel();
+    });
+    let result = agent
+        .run_cancellable_with(
+            Some(&id),
+            "",
+            &AllowAll,
+            &|_| {},
+            &cancel,
+            &eclipse_core::runtime::RunOptions {
+                resume: true,
+                ..Default::default()
+            },
+        )
+        .await;
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_secs(5),
+        "the run waited for the describe route to answer: {elapsed:?}"
+    );
+    match result {
+        Err(e) => assert!(
+            matches!(e, eclipse_core::Error::Cancelled),
+            "it stopped because it was cancelled, not for another reason: {e}"
+        ),
+        Ok(run) => panic!("a cancelled run has no reply: {:?}", run.reply),
+    }
+}

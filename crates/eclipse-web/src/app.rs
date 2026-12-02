@@ -30,7 +30,15 @@ const INDEX_HTML: &str = include_str!("index.html");
 
 /// The most one chat message may weigh. A paste over this is refused by name rather than by
 /// axum's own 413, which says nothing a person can act on.
-pub const CHAT_BODY_LIMIT: usize = 4 * 1024 * 1024;
+///
+/// Derived from the attachment rules, because the two used to disagree: the cap was 4 MiB while
+/// `MAX_ATTACHMENTS × MAX_PICTURE_BYTES` promised 8 × 2 MiB, and base64 inflates a picture by 4/3.
+/// **Two** 2 MiB pictures are 5.6 MB of data URL, so they were refused with the advice "write it
+/// to a file and send the path" — advice no one can follow with a picture. The text allowance is
+/// `MAX_ATTACHED_CHARS` on top of the pictures' own room.
+pub const CHAT_BODY_LIMIT: usize = MAX_ATTACHMENTS
+    * (eclipse_core::message::MAX_PICTURE_BYTES / 3 * 4 + 1024)
+    + MAX_ATTACHED_CHARS;
 
 /// The logo's geometry, as committed. Its colours are *not* the ones served: `mark_svg` replaces
 /// them with the palette, so the brand is written down in one place (`eclipse_core::palette`) and
@@ -579,7 +587,8 @@ async fn refuse_oversized(req: Request, next: Next) -> Response {
             if len > CHAT_BODY_LIMIT {
                 let mb = |n: usize| format!("{:.1} MB", n as f64 / (1024.0 * 1024.0));
                 let sentence = format!(
-                    "that message is {} ({} over the {} limit for one turn) — write it to a file and send the path instead",
+                    "that message is {} ({} over the {} limit for one turn) — attach fewer or \
+                     smaller pictures, or write the text to a file and send its path",
                     mb(len),
                     mb(len - CHAT_BODY_LIMIT),
                     mb(CHAT_BODY_LIMIT),
@@ -841,7 +850,21 @@ async fn login(
     } else {
         form.password.as_str()
     };
-    if !st.auth.check(&form.username, secret, &st.auth_token) {
+    // `#425`: the PBKDF2 derivation is the expensive part of signing in and it used to run on an
+    // async worker. One attempt costs milliseconds of CPU; a burst of them occupies every worker
+    // the server has, and the throttle that is meant to slow an attacker down is then waiting on a
+    // thread that the attacker's own previous attempts are holding. Off the runtime, so a wrong
+    // password is slow to answer and cheap to survive.
+    let auth = st.auth.clone();
+    let (user, token, secret) = (
+        form.username.clone(),
+        st.auth_token.clone(),
+        secret.to_string(),
+    );
+    let passed = blocking(move || auth.check(&user, &secret, &token))
+        .await
+        .unwrap_or(false);
+    if !passed {
         st.throttle.fail();
         // An opaque origin on the way in is the same story as an origin-less frame: the token may
         // well be right, and the cookie is what will not survive.
@@ -1228,7 +1251,21 @@ async fn favicon() -> impl IntoResponse {
     )
 }
 
-async fn health(State(st): State<Shared>) -> Json<serde_json::Value> {
+/// `GET /healthz` — up, or a full report to the person who is signed in.
+///
+/// The route is unauthenticated because a health probe has no cookie and a dead dashboard still has
+/// to say it is dead. It used to answer the whole report to anyone: the version, whether a provider
+/// is configured, when the model was last reachable, and the *names of failing cron jobs* — which
+/// are a description of what the machine is doing and, for a job named after the thing it backs up,
+/// of what it holds (`#425`). Now the public answer is the one word a probe needs, and the detail
+/// is behind the cookie the dashboard already has.
+async fn health(
+    State(st): State<Shared>,
+    headers: axum::http::HeaderMap,
+) -> Json<serde_json::Value> {
+    if !is_logged_in(&st, &headers) {
+        return Json(json!({"status": "ok"}));
+    }
     let model_probe = (*st.model_probe.lock().unwrap_or_else(|e| e.into_inner()))
         .map(|(when, ok)| json!({"reachable": ok, "at_secs_ago": when.elapsed().as_secs()}));
     let cron_root = st.cron_root.clone();
@@ -2013,9 +2050,14 @@ async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Respon
     let store = st.store.clone();
     let Some(loaded) = blocking(move || {
         if !store.exists(&id) {
-            return Err(None);
+            return Err(None::<eclipse_core::Error>);
         }
-        store.load(&id).map_err(Some)
+        let msgs = store.load(&id).map_err(Some)?;
+        // `#447`: how each call ended, recorded beside the message when the result was appended.
+        // A session written before that table existed answers with an empty map, which reads as
+        // "no verdict on record" and falls back to the text.
+        let marks = store.tool_outcomes(&id).map_err(Some)?;
+        Ok((msgs, marks))
     })
     .await
     else {
@@ -2026,7 +2068,7 @@ async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Respon
         .into_response();
     };
     match loaded {
-        Ok(msgs) => {
+        Ok((msgs, marks)) => {
             // The stored messages exactly as the provider would see them, plus `calls`: for each
             // tool call, by index, the one-line statement for its row and how the call ended.
             // Nothing is added inside the message itself — that shape belongs to the model, not to
@@ -2036,11 +2078,15 @@ async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Respon
             // the call it answers; the verdict is read off that text (`calls::outcome`) because the
             // message has no `is_error` field and must not grow one. A call with no result yet is
             // still running, which is also what a session that died mid-call should say.
-            let mut results: std::collections::HashMap<&str, &str> =
+            let mut results: std::collections::HashMap<&str, (&str, Option<bool>)> =
                 std::collections::HashMap::new();
             for m in &msgs {
                 if let (Some(id), Some(text)) = (m.tool_call_id.as_deref(), m.content.as_deref()) {
-                    results.entry(id).or_insert(text);
+                    // The recorded verdict when there is one; `None` on a session recorded before
+                    // it was kept, which is what makes the text inference the fallback rather
+                    // than the rule.
+                    let mark = marks.get(id).copied();
+                    results.entry(id).or_insert((text, mark));
                 }
             }
             let shown: Vec<serde_json::Value> = msgs
@@ -2053,7 +2099,7 @@ async fn get_session(State(st): State<Shared>, Path(id): Path<String>) -> Respon
                         .map(|c| {
                             let state = results
                                 .get(c.id.as_str())
-                                .map(|text| calls::outcome(text, None))
+                                .map(|(text, mark)| calls::outcome(text, *mark))
                                 .unwrap_or(calls::Outcome::Running);
                             serde_json::json!({
                                 "summary": calls::statement(&c.function.name, &c.function.arguments),
@@ -2162,6 +2208,11 @@ async fn delete_session(State(st): State<Shared>, Path(id): Path<String>) -> Res
     }
 }
 
+/// The largest per-run iteration bound the dashboard route takes (`#425`). A conversation is
+/// bounded by the agent's own budget (`[agent] max_iterations`, a dozen or so); this is the ceiling
+/// for a client that wants more headroom, not a budget anyone should reach in a turn.
+const MAX_ITERATIONS_BOUND: usize = 200;
+
 fn error(status: StatusCode, msg: impl Into<String>) -> ApiError {
     (status, Json(json!({"error": msg.into()})))
 }
@@ -2204,7 +2255,20 @@ async fn list_cron(State(st): State<Shared>) -> Response {
         Err((status, why)) => return error(status, why).into_response(),
     };
     let now = eclipse_core::session::now_ms() as i64;
-    match eclipse_core::cron::views(&root, now) {
+    // `#425`: `views` reads the jobs file and every run log behind it — synchronous disk work that
+    // used to happen on an async worker, so a slow disk held a request slot the whole server shares.
+    let reader = {
+        let root = root.clone();
+        move || eclipse_core::cron::views(&root, now)
+    };
+    let Some(listing) = blocking(reader).await else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the blocking pool did not take the read; try again",
+        )
+        .into_response();
+    };
+    match listing {
         Ok(jobs) => Json(json!({
             "now_ms": now,
             "jobs_file": eclipse_core::cron::jobs_path(&root).display().to_string(),
@@ -2584,8 +2648,12 @@ fn compose_attachments(
             "image" => {
                 let parts = image_parts(std::slice::from_ref(item))?;
                 let part = parts.into_iter().next().expect("one item, one part");
+                // The part's own name, not `name`: that fell back to `item.value` for an unnamed
+                // item, which for a picture is the entire data URL — so a 2 MB screenshot landed in
+                // the message text, the store, the preview and the naming call (`#379`).
+                let label = part.name.clone();
                 pictures.push(part.clone());
-                format!("--- attached picture: {} ({}) ---", name, part.mime)
+                format!("--- attached picture: {label} ({}) ---", part.mime)
             }
             other => {
                 return Err(format!(
@@ -2800,6 +2868,19 @@ async fn chat(
         return Err(error(
             StatusCode::BAD_REQUEST,
             "max_iterations must be at least 1: a run allowed no request is not a run",
+        ));
+    }
+    // `#425`: the browser chose the loop bound and only 0 was refused, so a page — or anything
+    // driving the same route — could ask for ten thousand round-trips and hold the model for as
+    // long as it liked. Refused rather than clamped: a client that asked for 5000 and silently got
+    // 200 is being lied to, and the number it is told back is the one that runs.
+    if let Some(n) = req.max_iterations.filter(|n| *n > MAX_ITERATIONS_BOUND) {
+        return Err(error(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "max_iterations is at most {MAX_ITERATIONS_BOUND} (asked for {n}): a bound that \
+                 large is a request for the model, not a turn"
+            ),
         ));
     }
     let session_id = match req.session_id.filter(|s| !s.is_empty()) {
@@ -3526,6 +3607,59 @@ mod tests {
         assert_eq!(
             body[1]["calls"][2]["summary"], "shell date",
             "and every row still has its statement"
+        );
+    }
+
+    /// `#447`: a `read_file` that failed stores a bare sentence — no exit code, no denial — so the
+    /// text says nothing about whether it worked, and the replayed row drew ✓ over a call that
+    /// broke. The verdict is recorded beside the message now, and the text stays the fallback for
+    /// sessions written before that was kept.
+    #[tokio::test]
+    async fn a_replayed_failure_with_no_exit_code_is_marked_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent.as_ref().unwrap().store().clone();
+        let id = store.new_id();
+        let call = |call_id: &str| eclipse_core::message::ToolCall {
+            id: call_id.into(),
+            kind: "function".into(),
+            function: eclipse_core::message::FunctionCall {
+                name: "read_file".into(),
+                arguments: r#"{"path":"gone.txt"}"#.into(),
+            },
+        };
+        store.append(&id, &Message::user("read two files")).unwrap();
+        store
+            .append(
+                &id,
+                &Message::assistant_tool_calls(None, vec![call("a"), call("b")]),
+            )
+            .unwrap();
+        // `a`: the record says it broke. `b`: nothing on record, which is the old shape.
+        store
+            .append(&id, &Message::tool_result("a", "no such file: gone.txt"))
+            .unwrap();
+        store.set_tool_outcome(&id, "a", true).unwrap();
+        store
+            .append(&id, &Message::tool_result("b", "no such file: gone.txt"))
+            .unwrap();
+        let app = router(st);
+
+        let r = app
+            .oneshot(get_req(&format!("/api/sessions/{id}"), "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        let body: Vec<serde_json::Value> = serde_json::from_str(&text(r).await).unwrap();
+        let states: Vec<&str> = body[1]["calls"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["state"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            states,
+            ["failed", "ok"],
+            "the record decides when there is one; without it the text still guesses"
         );
     }
 
@@ -4899,6 +5033,62 @@ mod tests {
         assert_eq!(r.status(), StatusCode::OK);
     }
 
+    /// `#425`: `/healthz` is unauthenticated, and it used to answer the version, whether a provider
+    /// is configured, when the model was last reachable and the names of failing cron jobs to
+    /// anyone who could reach the port. A probe needs one word; the report is for the signed-in
+    /// person who can already see the dashboard.
+    #[tokio::test]
+    async fn healthz_tells_an_anonymous_caller_only_that_it_is_up() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("state");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(
+            root.join("cron.json"),
+            r#"{"jobs": {"backup-everything": {"runs": 1, "last_outcome": "failed"}}}"#,
+        )
+        .unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let agent = Some(Arc::new(Agent::new(
+            Arc::new(Canned),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            "sys".into(),
+            3,
+        )));
+        let st = Arc::new(
+            authed(agent, store, "test-<model>", None).with_cron_root(dir.path().to_path_buf()),
+        );
+        let app = router(st);
+
+        let public: serde_json::Value = serde_json::from_str(
+            &text(
+                app.clone()
+                    .oneshot(anon("GET", "/healthz").body(Body::empty()).unwrap())
+                    .await
+                    .unwrap(),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(public, json!({"status": "ok"}), "one word and nothing else");
+
+        let signed_in: serde_json::Value = serde_json::from_str(
+            &text(
+                app.oneshot(get_req("/healthz", "127.0.0.1:8787"))
+                    .await
+                    .unwrap(),
+            )
+            .await,
+        )
+        .unwrap();
+        assert_eq!(signed_in["status"], "ok");
+        assert!(signed_in.get("version").is_some(), "{signed_in}");
+        assert_eq!(
+            signed_in["cron"]["failed_jobs"][0], "backup-everything",
+            "the detail is still there for the person who is signed in"
+        );
+    }
+
     #[tokio::test]
     async fn unauthenticated_index_is_the_login_form_without_the_app() {
         let dir = tempfile::tempdir().unwrap();
@@ -6093,12 +6283,15 @@ mod tests {
         assert_eq!(r.status(), StatusCode::PAYLOAD_TOO_LARGE);
         let body = text(r).await;
         assert!(body.contains("that message is"), "{body}");
+        // The limit is quoted from the constant, not typed: it is derived from the picture rules
+        // and moved once already (`#382`).
+        let named = format!("{:.1} MB limit", CHAT_BODY_LIMIT as f64 / (1024.0 * 1024.0));
         assert!(
-            body.contains("4.0 MB"),
+            body.contains(&named),
             "the limit is named in the sentence: {body}"
         );
         assert!(
-            body.contains("write it to a file"),
+            body.contains("smaller pictures") && body.contains("send its path"),
             "and so is what to do instead: {body}"
         );
 
@@ -8370,7 +8563,7 @@ mod tests {
             &[Attachment {
                 kind: "image".into(),
                 name: "shot.svg".into(),
-                value: "data:image/svg+xml;base64,AAAA".into(),
+                value: "data:image/svg+xml;base64,iVBORw0KGgo=".into(),
             }]
         )
         .unwrap_err()
@@ -8761,6 +8954,28 @@ mod tests {
         assert!(
             body.contains("\"max_iterations\":7"),
             "the session event must report the budget that will apply: {body}"
+        );
+    }
+
+    /// `#425`: the browser chose the loop bound and only 0 was refused, so anything driving this
+    /// route could ask for a bound that holds the model for as long as it liked. Refused, not
+    /// clamped: the number in the session event is the number that runs.
+    #[tokio::test]
+    async fn a_chat_asking_for_a_turn_budget_past_the_ceiling_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let resp = router(st)
+            .oneshot(chat_req(json!({
+                "message": "hello",
+                "max_iterations": MAX_ITERATIONS_BOUND + 1
+            })))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = text(resp).await;
+        assert!(
+            body.contains(&MAX_ITERATIONS_BOUND.to_string()),
+            "the refusal names the ceiling: {body}"
         );
     }
 
@@ -9594,6 +9809,46 @@ mod tests {
         assert!(
             said.contains(&format!("--config {}", config.display())),
             "the tick was started without this dashboard's config: {said:?}"
+        );
+    }
+
+    /// `#379`: an unnamed picture used to fall back to `item.value` for its name, so a 2 MB
+    /// screenshot's whole data URL landed in the message text — and from there in the store, the
+    /// preview column, the FTS row and the naming call.
+    #[test]
+    fn an_unnamed_picture_does_not_put_its_data_url_in_the_text() {
+        let (said, pictures) = compose_attachments(
+            "what is this?",
+            &[Attachment {
+                kind: "image".into(),
+                name: String::new(),
+                value: "data:image/png;base64,iVBORw0KGgo=".into(),
+            }],
+        )
+        .unwrap();
+        assert_eq!(pictures.len(), 1);
+        assert_eq!(pictures[0].name, "picture");
+        assert!(
+            said.contains("--- attached picture: picture (image/png) ---"),
+            "{said}"
+        );
+        assert!(!said.contains("base64"), "the data URL is not text: {said}");
+    }
+
+    /// `#382`: the body cap is derived from what the attachment rules allow. It used to be 4 MiB
+    /// while 8 × 2 MiB pictures were promised, so two honest 2 MiB pictures (5.6 MB of base64) were
+    /// refused with advice that does not apply to a picture.
+    #[test]
+    fn the_body_cap_fits_the_pictures_the_rules_allow() {
+        let picture_in_base64 = eclipse_core::message::MAX_PICTURE_BYTES / 3 * 4;
+        assert!(
+            CHAT_BODY_LIMIT > 2 * picture_in_base64,
+            "two 2 MiB pictures are {pictures} of data URL and the cap is {CHAT_BODY_LIMIT}",
+            pictures = 2 * picture_in_base64
+        );
+        assert!(
+            CHAT_BODY_LIMIT > MAX_ATTACHMENTS / 2 * picture_in_base64,
+            "half a turn of pictures must fit: {CHAT_BODY_LIMIT}"
         );
     }
 }

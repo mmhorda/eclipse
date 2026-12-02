@@ -809,6 +809,51 @@ impl SessionStore {
     }
 
     /// Append one message to the session, creating it on first use.
+    /// How one tool call ended, for the marks a replayed session draws (`#447`).
+    ///
+    /// The verdict belongs beside the message, not inside it: a `tool` message is the model's wire
+    /// shape, and a field there would either be sent to the model or skipped and never stored. The
+    /// call id is what a replayed row joins on, so it is the key.
+    pub fn set_tool_outcome(&self, id: &str, call_id: &str, is_error: bool) -> Result<()> {
+        validate_id(id)?;
+        let session = id.to_string();
+        let call = call_id.to_string();
+        self.with_db(|db| {
+            db.conn
+                .execute(
+                    "INSERT INTO tool_outcomes (session_id, call_id, is_error) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (session_id, call_id) DO UPDATE SET is_error = excluded.is_error",
+                    rusqlite::params![session, call, is_error as i64],
+                )
+                .map_err(|e| Error::Session(e.to_string()))?;
+            Ok(())
+        })
+    }
+
+    /// Every recorded verdict for a session, by call id. An empty map is a session recorded before
+    /// this table existed, and the reader falls back to reading the text.
+    pub fn tool_outcomes(&self, id: &str) -> Result<std::collections::HashMap<String, bool>> {
+        validate_id(id)?;
+        let session = id.to_string();
+        self.with_db(|db| {
+            let mut stmt = db
+                .conn
+                .prepare("SELECT call_id, is_error FROM tool_outcomes WHERE session_id = ?1")
+                .map_err(|e| Error::Session(e.to_string()))?;
+            let rows = stmt
+                .query_map(rusqlite::params![session], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
+                })
+                .map_err(|e| Error::Session(e.to_string()))?;
+            let mut out = std::collections::HashMap::new();
+            for row in rows {
+                let (call, is_error) = row.map_err(|e| Error::Session(e.to_string()))?;
+                out.insert(call, is_error);
+            }
+            Ok(out)
+        })
+    }
+
     pub fn append(&self, id: &str, message: &Message) -> Result<()> {
         self.append_seq(id, message).map(|_| ())
     }
@@ -831,7 +876,11 @@ impl SessionStore {
                     .map(|t| t.split_whitespace().collect::<Vec<_>>().join(" "))
                     .map(|t| t.chars().take(60).collect::<String>())
             })
-            .flatten();
+            .flatten()
+            // An empty string is not a preview. `COALESCE(preview, ?3)` fills only a NULL, so a
+            // user row that said nothing (a picture and no text) used to freeze the listing at
+            // "untitled" for the rest of the session, even after a real message arrived.
+            .filter(|p| !p.trim().is_empty());
 
         self.with_db(|db| {
             let tx = db.conn.transaction()?;
@@ -1150,13 +1199,18 @@ impl SessionStore {
     /// Without it a session that once attached a screenshot pays for the same description on every
     /// turn afterwards, and the prompt for a past turn changes under the conversation that is still
     /// talking about it — two ways to be wrong, both silent.
-    pub fn set_image_seen(&self, id: &str, seq: u64, index: usize, text: &str) -> Result<()> {
+    /// Returns whether a stored picture was actually changed. `false` is not an error: the message
+    /// or the picture is gone, and the description was for a turn that already happened — but the
+    /// caller can now tell a write from a no-op, which it could not when this returned `()`.
+    pub fn set_image_seen(&self, id: &str, seq: u64, index: usize, text: &str) -> Result<bool> {
         validate_id(id)?;
         let seq = i64::try_from(seq)
             .map_err(|_| Error::Session(format!("sequence {seq} is out of range")))?;
         self.with_db(|db| {
-            let row: Option<String> = db
-                .conn
+            // One transaction, because the body and the index are one decision: a crash between
+            // them left a search hit whose content no longer matched the message it names.
+            let tx = db.conn.unchecked_transaction()?;
+            let row: Option<String> = tx
                 .query_row(
                     "SELECT body FROM messages WHERE session_id = ?1 AND seq = ?2",
                     params![id, seq],
@@ -1164,27 +1218,30 @@ impl SessionStore {
                 )
                 .optional()?;
             let Some(body) = row else {
-                // The message is gone with its session. The description was for a turn that
-                // already happened; losing the note about it is not a reason to fail the run.
-                return Ok(());
+                return Ok(false);
             };
             let mut message: crate::message::Message = serde_json::from_str(&body)
                 .map_err(|e| Error::Session(format!("a stored message did not decode: {e}")))?;
             let Some(image) = message.images.get_mut(index) else {
-                return Ok(());
+                return Ok(false);
             };
             image.seen = Some(text.to_string());
             let encoded = serde_json::to_string(&message)
                 .map_err(|e| Error::Session(format!("a message did not encode: {e}")))?;
-            db.conn.execute(
+            let n = tx.execute(
                 "UPDATE messages SET body = ?3 WHERE session_id = ?1 AND seq = ?2",
                 params![id, seq, encoded],
             )?;
-            db.conn.execute(
-                "UPDATE messages_fts SET content = ?3 WHERE session_id = ?1 AND seq = ?2",
-                params![id, seq, searchable(&message)],
-            )?;
-            Ok(())
+            // Guarded like every other FTS write: on a build without FTS5 the virtual table does
+            // not exist, and this used to fail *after* the body had been written.
+            if db.fts {
+                tx.execute(
+                    "UPDATE messages_fts SET content = ?3 WHERE session_id = ?1 AND seq = ?2",
+                    params![id, seq, searchable(&message)],
+                )?;
+            }
+            tx.commit()?;
+            Ok(n > 0)
         })
     }
 
@@ -2073,6 +2130,16 @@ CREATE TABLE IF NOT EXISTS approvals (
   PRIMARY KEY (session_id, seq, ord)
 );
 CREATE INDEX IF NOT EXISTS approvals_by_call ON approvals(session_id, call_id);
+-- `#447`: how a tool call ended, kept beside the message rather than inside it. A stored `tool`
+-- message is the model's wire shape and carries no verdict, so a replayed row used to read the
+-- mark off the text and call a failed `read_file` a ✓. The call id is the key the dashboard
+-- already joins on.
+CREATE TABLE IF NOT EXISTS tool_outcomes (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  call_id    TEXT NOT NULL,
+  is_error   INTEGER NOT NULL,
+  PRIMARY KEY (session_id, call_id)
+);
 ";
 
 /// A plain FTS5 table: the message rows themselves stay the source of truth, so a build
@@ -2332,6 +2399,34 @@ mod tests {
             .append(id, &Message::tool_result("c1", "file contents"))
             .unwrap();
         store.append(id, &Message::assistant("done")).unwrap();
+    }
+
+    /// `#447`: the verdict a replayed row draws, kept beside the message rather than inside it. A
+    /// second write of the same call is the same write — the table is keyed by the call id — and a
+    /// call nobody recorded simply has no mark.
+    #[test]
+    fn a_tool_outcome_is_recorded_beside_the_call_and_read_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+        let id = store.new_id();
+        store.append(&id, &Message::user("read it")).unwrap();
+        assert!(
+            store.tool_outcomes(&id).unwrap().is_empty(),
+            "nothing recorded is an empty map, not an error"
+        );
+
+        store.set_tool_outcome(&id, "c1", true).unwrap();
+        store.set_tool_outcome(&id, "c2", false).unwrap();
+        store.set_tool_outcome(&id, "c1", true).unwrap();
+
+        let marks = store.tool_outcomes(&id).unwrap();
+        assert_eq!(
+            marks.len(),
+            2,
+            "the second write is the same write: {marks:?}"
+        );
+        assert_eq!(marks.get("c1"), Some(&true));
+        assert_eq!(marks.get("c2"), Some(&false));
     }
 
     /// Insert a session directly, so age-based pruning can be tested without waiting.
@@ -4147,5 +4242,83 @@ mod tests {
         drop(live);
         assert!(held_locks(store.dir()).is_empty());
         assert!(held_locks(&dir.path().join("no-such-dir")).is_empty());
+    }
+
+    fn picture_message(text: Option<&str>, name: &str) -> Message {
+        let mut m = match text {
+            Some(t) => Message::user(t),
+            None => Message {
+                role: Role::User,
+                content: None,
+                reasoning: None,
+                finish_reason: None,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                images: Vec::new(),
+                seq: None,
+            },
+        };
+        m.images.push(crate::message::ImagePart {
+            name: name.into(),
+            mime: "image/png".into(),
+            url: "data:image/png;base64,AAAA".into(),
+            seen: None,
+        });
+        m
+    }
+
+    /// `#384`: a write that changed nothing says so, and the write itself is one transaction — the
+    /// body and the index cannot disagree after a crash between them.
+    #[test]
+    fn describing_a_picture_reports_whether_it_changed_anything() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+        let id = store.new_id();
+        let seq = store
+            .append_seq(&id, &picture_message(Some("look"), "shot.png"))
+            .unwrap();
+        assert!(
+            store
+                .set_image_seen(&id, seq as u64, 0, "a dashboard with a red chart")
+                .unwrap(),
+            "a picture that is there was described"
+        );
+        // The description is part of what the session says, so a search finds it.
+        let hits = store.search("red chart", 5).unwrap();
+        assert_eq!(hits.len(), 1, "the description is searchable: {hits:?}");
+        // A second write of the same description is still a write: the picture exists.
+        assert!(store.set_image_seen(&id, seq as u64, 0, "again").unwrap());
+        // A message that is not there is not a write, and not an error either.
+        assert!(
+            !store.set_image_seen(&id, 999, 0, "nowhere").unwrap(),
+            "a missing row used to answer Ok(()) — a caller could not tell it from a write"
+        );
+        // Nor is a picture index the message does not have.
+        assert!(!store.set_image_seen(&id, seq as u64, 7, "no").unwrap());
+    }
+
+    /// `#388`: a first user row that says nothing must not take the preview slot, because the
+    /// listing only fills a NULL and would show an empty title for the rest of the session.
+    #[test]
+    fn a_first_message_with_no_text_does_not_freeze_the_preview() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().to_path_buf());
+        let id = store.new_id();
+        // `Some("")`, not `None`: empty text is what an embedder sends beside a picture, and it is
+        // the case that stored `""` — a `None` content already left the column NULL.
+        store
+            .append(&id, &picture_message(Some(""), "shot.png"))
+            .unwrap();
+        store
+            .append(&id, &Message::user("actually, summarise yesterday"))
+            .unwrap();
+        let listed = store.list().unwrap();
+        let row = listed.iter().find(|s| s.id == id).expect("listed");
+        assert_eq!(
+            row.preview.as_str(),
+            "actually, summarise yesterday",
+            "the first empty row took the preview: {:?}",
+            row.preview
+        );
     }
 }
