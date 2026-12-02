@@ -6,6 +6,8 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.12.5] — 2026-12-02
+
 ### Fixed
 
 - **A job the agent schedules is described in full before it is approved** (`#370`).
