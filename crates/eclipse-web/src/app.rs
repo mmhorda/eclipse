@@ -2577,64 +2577,18 @@ fn compose_attachments(
 
 /// The picture types a page may attach, and how big one may carry (`#346`).
 ///
-/// Checked here rather than left to the model: a 40 MB phone photo becomes a 54 MB data URL that
-/// rides in the request body and in every later request's history, and the symptom would be
-/// "the dashboard got slow", months later. The cap is on the decoded size.
-const MAX_PICTURE_BYTES: usize = 2 * 1024 * 1024;
-const PICTURE_TYPES: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif"];
-
 /// Turn the composer's `image` rows into parts the message can carry.
 ///
-/// A picture has to arrive as a `data:` URL, because the page is the only thing that has read it:
-/// a path would be a reference the model resolves with `read_file` (a tool call the user sees, and
-/// a confinement question), and a URL would be `fetch`. Neither is a picture.
+/// The rule itself lives in the core (`ImagePart::from_data_url`) and is the same one the gateway
+/// applies to a caller's `image_url` part (`#364`): the page is the only thing that has read these
+/// bytes, so they arrive as a `data:` URL or they are not a picture.
 fn image_parts(items: &[Attachment]) -> Result<Vec<eclipse_core::message::ImagePart>, String> {
-    let mut out = Vec::new();
-    for item in items {
-        let name = if item.name.trim().is_empty() {
-            "picture".to_string()
-        } else {
-            item.name.trim().to_string()
-        };
-        let url = item.value.trim();
-        let Some(rest) = url.strip_prefix("data:") else {
-            return Err(format!(
-                "{name}: a picture has to come from the page's own file picker (a data: URL); \
-                 attach it as a path if the agent should read the file itself"
-            ));
-        };
-        let Some((meta, payload)) = rest.split_once(',') else {
-            return Err(format!("{name}: that data URL has no body"));
-        };
-        let mut bits = meta.split(';');
-        let mime = bits.next().unwrap_or("").to_ascii_lowercase();
-        if !bits.any(|bit| bit.eq_ignore_ascii_case("base64")) {
-            return Err(format!("{name}: only base64 data URLs are accepted"));
-        }
-        if !PICTURE_TYPES.contains(&mime.as_str()) {
-            return Err(format!(
-                "{name}: {mime} is not a picture this build can carry ({}). Convert it, or \
-                 attach it as a path and let the agent decide",
-                PICTURE_TYPES.join(", ")
-            ));
-        }
-        // Three bytes per four base64 characters, rounded up: a bound for the message, not a
-        // decoder. The cap is what has to hold, and being a byte out either way does not matter.
-        let bytes = payload.len() / 4 * 3 + 3;
-        if bytes > MAX_PICTURE_BYTES {
-            return Err(format!(
-                "{name}: about {} KB, and a picture may be at most {} KB",
-                bytes / 1024,
-                MAX_PICTURE_BYTES / 1024
-            ));
-        }
-        out.push(eclipse_core::message::ImagePart::new(
-            name,
-            mime,
-            url.to_string(),
-        ));
-    }
-    Ok(out)
+    items
+        .iter()
+        .map(|item| {
+            eclipse_core::message::ImagePart::from_data_url(item.name.trim(), item.value.trim())
+        })
+        .collect()
 }
 
 enum Out {

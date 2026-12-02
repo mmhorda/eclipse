@@ -447,6 +447,17 @@ the directory holding `.git` — that directory is the project root and its file
 project — and never above `$HOME`. The list is reversed before injection so the innermost file
 is applied last. `MAX_WALK = 64` bounds a pathological tree.
 
+**A project file is read confined to the tree the walk covered** (`project_walk` returns the
+directory the walk stopped at, and `read_layer` requires the canonical target to be under it).
+The walk covers `read_file`'s boundary here too: a symlink is followed — a dotfiles checkout
+works — but only when it resolves to a regular file inside the project, so `AGENTS.md ->
+~/.ssh/id_rsa` in a cloned repository contributes nothing and lands in `Context::notes` saying
+why. The config-directory `AGENT.md` passes no boundary: it is the operator's own file. Every
+layer, wherever it lives, must be a regular file (`metadata().is_file()`, so the check follows
+the link and rejects a FIFO that would block startup), and the read is capped at
+`MAX_LAYER_BYTES` (1 MB) with `take` before anything is allocated — `clip` bounds what is
+*injected*, never what was read.
+
 **Truncation** is per file: past `agent.context_file_max_chars` (6000) the head and the tail
 are kept with `[… truncated: N chars …]` between them, cut on character boundaries.
 **The total budget** is `agent.context_files_budget_chars` (12000). Past it, whole layers are
@@ -2831,7 +2842,8 @@ password under 8 characters, and it prints the path and the two variable names, 
 
 | Method and path | Auth | Behaviour |
 |-----------------|------|-----------|
-| `POST /v1/chat/completions` | bearer | OpenAI-shaped non-streaming completion: flattened conversation, fresh session, `DenyAll` approvals, `stream:true` refused (400), `max_completion_tokens`/`max_tokens`/`model` accepted and ignored (not mis-mapped), bearer = the same `web.auth_token` as the dashboard |
+| `POST /v1/chat/completions` | bearer | OpenAI-shaped non-streaming completion: flattened conversation, fresh session, `DenyAll` approvals,
+the last message's `image_url` parts carried as pictures (a picture on an earlier message is named in the flattened text rather than dropped; a part that is not a `data:` picture is a 400), `stream:true` refused (400), `max_completion_tokens`/`max_tokens`/`model` accepted and ignored (not mis-mapped), bearer = the same `web.auth_token` as the dashboard |
 | `GET /api/update` | cookie | the dashboard's badge, from the same `update.json` and `install.json` the CLI reads: `{installed, latest, behind, checked_at, channel}`, `behind` false when the answer is a week old or `[update] check = "off"`. Read-only — a `POST` to the path is a 405, and a badge is not an upgrade button |
 
 **Layering detail.** `eclipse_web::app::routes(state)` applies the login and origin layers to
@@ -3503,9 +3515,15 @@ arrive at the same string. The wire shape is built where the wire is built.
   with a block that says where the account came from; the stored history keeps the picture.
 - **One fallback.** `auto` + a backend that refuses the part (400/422 naming `image_url`) gets one
   second attempt, described, and no third: a loop over a refusal is a way to spend money failing
-  slowly.
+  slowly. It fires only on a turn that carries a picture — the matcher reads the error body, and a
+  provider echoing the user's words ("does this tool support image uploads?") answers a 400 naming
+  `image` — and the refusal is remembered for the rest of the process (cleared by `/model` and
+  `/route`), so the next picture goes straight to the describe route.
 - **`ChatProvider::can_see()`** defaults to `false`; `OpenAiProvider` answers from its profile's
-  `vision`. `doctor` reports `native` with no route declaring vision, and `text` with no route.
+  `vision`. It is asked of the provider answering the turn, not the one the agent was built with:
+  `Router` answers for the route it starts on and `RecordingProvider` for the provider it wraps, so a
+  `/route` or a chain cannot leave the plan describing a picture for a model that would take it.
+  `doctor` reports `native` with no route declaring vision, and `text` with no route.
 - **`RunOptions.images`** is how a surface hands a picture to a turn, so the web, the gateway, cron
   and the terminal all take the same path.
 

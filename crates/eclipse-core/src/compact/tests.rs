@@ -890,3 +890,39 @@ fn the_fitting_measurements_are_characters() {
         "the prose length is counted in characters"
     );
 }
+
+/// `#362`: compaction is what the next turn reads instead of the turns it replaced. A picture whose
+/// description was already paid for has to arrive in the handoff with that description, or the
+/// compacted session is a session that no longer knows a screenshot was ever part of it.
+#[test]
+fn a_picture_and_its_description_reach_the_handoff() {
+    let photo = |question: &str, seen: Option<&str>| {
+        let mut image =
+            crate::message::ImagePart::new("shot.png", "image/png", "data:image/png;base64,AAAA");
+        image.seen = seen.map(str::to_string);
+        Message::user(question).with_image(image)
+    };
+
+    let described = photo("what does the sign say?", Some("a red square reading STOP"));
+    let messages = vec![described];
+    let limits = Limits::default();
+
+    let digest = compile_digest(&messages, &limits, 4000);
+    assert!(
+        digest.contains("a red square reading STOP"),
+        "the judgement pass reads what the picture said: {digest}"
+    );
+    let verbatim = verbatim_users(&messages, 4000);
+    assert!(
+        verbatim.contains("a red square reading STOP"),
+        "and so does the verbatim block: {verbatim}"
+    );
+
+    // A picture-only turn used to contribute nothing at all to either: `content` was `None`, and
+    // the message was skipped. The label is the minimum an account of the session can say.
+    let bare = vec![photo("", None)];
+    let digest = compile_digest(&bare, &limits, 4000);
+    assert!(digest.contains("[shot.png (image/png)]"), "{digest}");
+    let verbatim = verbatim_users(&bare, 4000);
+    assert!(verbatim.contains("[shot.png (image/png)]"), "{verbatim}");
+}

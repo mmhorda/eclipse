@@ -500,9 +500,9 @@ fn check_result(
 /// are searched too, which is what stops an escaped newline from looking like a fabricated
 /// sentence.
 fn haystack(row: &Message, role: Role) -> Vec<String> {
-    let raw = row.content.as_deref().unwrap_or_default();
+    let raw = row.text_with_pictures();
     let raw = if role == Role::Assistant {
-        strip_think(raw)
+        strip_think(&raw)
     } else {
         raw.to_string()
     };

@@ -188,8 +188,9 @@ fn role_name(message: &crate::message::Message) -> &'static str {
 /// summary, so a call has to show up as the call it was.
 fn render_body(message: &crate::message::Message, cap: usize) -> String {
     let mut parts: Vec<String> = Vec::new();
-    if let Some(content) = message.content.as_deref() {
-        let text = crate::compact::clean(content, cap);
+    let composed = message.text_with_pictures();
+    if !composed.is_empty() {
+        let text = crate::compact::clean(&composed, cap);
         if !text.is_empty() {
             parts.push(text);
         }
