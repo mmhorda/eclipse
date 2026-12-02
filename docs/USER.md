@@ -1306,9 +1306,16 @@ So a profile's `backup-notes` replaces the shared one, and a project can replace
 paragraph on how to load one, as the last layer after `MEMORY.md`. `[skills] index_budget_chars`
 (default 4000, 0 for no cap) limits the whole block. When there are too many skills for it,
 the last entries are dropped — workspace skills are kept first, then the profile's, then
-plugins', then shared ones, alphabetically within each — and `eclipse context show` names every
-one it left out. A dropped skill can still be loaded by name; it is only missing from the list.
-Nothing is ever cut in half to make it fit.
+plugins', then shared ones, alphabetically within each. Nothing is ever cut in half to make it fit.
+
+**A skill that did not fit is not invisible.** The index ends with one line saying how many were
+left out and how to reach them — `(12 more skill(s) exist but did not fit here; call skill_search
+with words from the task to find them, then skill_view the one that fits.)` — so the model knows a
+skill exists that it cannot see (`#350`). `skill_search` is keyword search over every skill's name,
+description and tags, including the ones the index dropped; it answers with the same
+`- name: description` lines the index uses, and a miss says how many skills it looked at rather
+than "nothing found". `eclipse doctor` warns when the index fits fewer skills than exist, naming
+the count and the knob, and `eclipse context show` names every skill it left out.
 
 **A broken skill is reported, not ignored.** A skill with no `name`, a frontmatter fence that
 never closes, an empty body, a file that is not UTF-8, a `SKILL.md` that is a directory, or a

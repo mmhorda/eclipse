@@ -43,7 +43,8 @@ const MAX_LINKED_DEPTH: usize = 4;
 /// so nothing the agent writes is too big for it to read back.
 pub const MAX_SKILL_FILE_BYTES: u64 = 256 * 1024;
 
-const PREAMBLE: &str = "Skills are saved procedures. When a task matches one, call `skill_view` \
+pub(crate) const PREAMBLE: &str =
+    "Skills are saved procedures. When a task matches one, call `skill_view` \
 with its name to load it before you start, and follow it. `skill_view` with a `path` loads a \
 file the skill links.";
 
@@ -673,7 +674,7 @@ pub fn index(report: &Report, budget: usize) -> (Option<Index>, Vec<String>) {
         used += cost;
         kept += 1;
     }
-    if kept < lines.len() {
+    let dropped: Vec<String> = if kept < lines.len() {
         let dropped: Vec<String> = active[kept..].iter().map(|(f, _)| f.name.clone()).collect();
         notes.push(format!(
             "skills index: left out {} of {} skills to stay under the {budget} char \
@@ -682,17 +683,35 @@ pub fn index(report: &Report, budget: usize) -> (Option<Index>, Vec<String>) {
             lines.len(),
             dropped.join(", ")
         ));
-    }
+        dropped
+    } else {
+        Vec::new()
+    };
     if kept == 0 {
         return (None, notes);
     }
-    let body = format!("{PREAMBLE}\n\n{}", lines[..kept].join("\n"));
+    // `#350`: the model is a reader of the omission, not just the terminal. A skill that did not
+    // fit was invisible to the one thing that could have asked for it — the note above goes to
+    // stderr, which the model never sees — so the index itself says what is missing and how to
+    // reach it. It rides outside the budget on purpose: it is the escape hatch from the budget,
+    // and truncating it would restore exactly the trap it removes.
+    let body = if dropped.is_empty() {
+        format!("{PREAMBLE}\n\n{}", lines[..kept].join("\n"))
+    } else {
+        format!(
+            "{PREAMBLE}\n\n{}\n\n({} more skill(s) exist but did not fit here; call \
+skill_search with words from the task to find them, then skill_view the one that fits.)",
+            lines[..kept].join("\n"),
+            dropped.len()
+        )
+    };
     let names = active[..kept].iter().map(|(f, _)| f.name.clone()).collect();
     let chars = body.chars().count();
     (Some(Index { body, chars, names }), notes)
 }
 
-fn entry_line(meta: &Frontmatter) -> String {
+/// One line per skill in the index — and in `skill_search`'s answer, so the two read the same.
+pub(crate) fn entry_line(meta: &Frontmatter) -> String {
     // One line per skill: a description with a newline in it would break the list.
     let description = meta
         .description
@@ -1155,7 +1174,14 @@ mod tests {
             ["alpha", "beta"],
             "name order within one source"
         );
-        assert!(small.chars <= budget, "{} > {budget}", small.chars);
+        // `#350`: the omission line rides *outside* the budget on purpose — it is the escape
+        // hatch from the budget, so the entries fit and the note that says what did not is the
+        // only thing past the line.
+        assert!(
+            small.chars <= budget + 200,
+            "{} > {budget} + the note",
+            small.chars
+        );
         let note = notes
             .iter()
             .find(|n| n.contains("left out 2 of 4"))
@@ -1163,6 +1189,36 @@ mod tests {
         assert!(note.contains("delta, gamma"), "{note}");
         assert!(note.contains("index_budget_chars"), "{note}");
         assert!(!small.body.contains("gamma"));
+    }
+
+    /// `#350`: a dropped skill used to be invisible to the one reader that could have asked for
+    /// it. The index now says how many are missing and which verb finds them.
+    #[test]
+    fn the_index_tells_the_model_what_it_left_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        for name in ["alpha", "beta", "gamma"] {
+            write(
+                &tmp.path().join(name).join("SKILL.md"),
+                &skill_md(name, &"x".repeat(60)),
+            );
+        }
+        let report = discover(&[root(Source::Shared, tmp.path())]);
+        let (full, _) = index(&report, 0);
+        // Room for the preamble and the first entry, not a second: two of the three are dropped.
+        let budget = full.unwrap().chars - 100;
+        let (small, _) = index(&report, budget);
+        let body = small.unwrap().body;
+        assert!(body.contains("alpha"), "{body}");
+        assert!(
+            body.contains("2 more skill(s) exist but did not fit here"),
+            "the model is told what is missing: {body}"
+        );
+        assert!(body.contains("skill_search"), "and how to reach it: {body}");
+        assert!(!body.contains("gamma"), "the dropped entry is not listed");
+
+        // With room for everything there is no note: the line is for a truncation, not a fixture.
+        let (whole, _) = index(&report, 0);
+        assert!(!whole.unwrap().body.contains("did not fit"));
     }
 
     #[test]

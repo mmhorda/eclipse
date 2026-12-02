@@ -626,6 +626,28 @@ fn check_skills(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
     if report.problems.is_empty() && report.broken().next().is_none() {
         found.push(Finding::ok("skills", format!("{active} load(s)")));
     }
+    // `#350`: an index that does not fit used to be a stderr line on the CLI and nothing at all on
+    // the dashboard. The model now reads the omission in its own prompt; this is the operator's
+    // copy of the same fact, and the only one that names the knob.
+    let (index, _) = crate::skills::index(&report, cfg.skills.index_budget_chars);
+    let kept = index.as_ref().map(|i| i.names.len()).unwrap_or(0);
+    if kept < active {
+        found.push(
+            Finding::new(
+                Level::Warn,
+                "skills",
+                format!(
+                    "the index fits {kept} of {active} skill(s); the rest are reachable only by \
+                     name (`skill_search`, then `skill_view`)"
+                ),
+            )
+            .fix(format!(
+                "raise `[skills] index_budget_chars` ({} now) if the dropped ones matter, or leave \
+                 it: the model is told they exist",
+                cfg.skills.index_budget_chars
+            )),
+        );
+    }
 }
 
 /// `[vision]`: whether the configured mode and routes can handle a picture (`#346`, `#491`).
@@ -1258,6 +1280,52 @@ mod tests {
         assert!(
             named.iter().all(|f| f.repair.is_none()),
             "a skill has no disabled list to repair into: {named:#?}"
+        );
+    }
+
+    /// `#350`: an index that cannot fit every skill is a finding, not a stderr line only a
+    /// terminal user ever sees. It names the count and the knob, and it is repairable by
+    /// definition — the fix is the setting.
+    #[test]
+    fn an_index_that_cannot_fit_every_skill_names_the_count_and_the_knob() {
+        let (dir, env) = temp();
+        for name in ["alpha", "beta", "gamma"] {
+            let dir = dir.path().join(format!(".eclipse/skills/{name}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!(
+                    "---\nname: {name}\ndescription: {}\n---\nbody\n",
+                    "x".repeat(120)
+                ),
+            )
+            .unwrap();
+        }
+        let mut cfg = Config::default();
+        cfg.skills.index_budget_chars = 120;
+        let findings = check(&cfg, &env);
+        let warn = areas(&findings, "skills")
+            .into_iter()
+            .find(|f| f.level == Level::Warn && f.detail.contains("index fits"))
+            .unwrap_or_else(|| panic!("{findings:#?}"));
+        assert!(warn.detail.contains("of 3 skill(s)"), "{}", warn.detail);
+        assert!(
+            warn.fix
+                .as_deref()
+                .unwrap_or("")
+                .contains("index_budget_chars"),
+            "{warn:#?}"
+        );
+
+        // With room for all three, no finding: the check is about a truncation, not about skills.
+        let mut roomy = Config::default();
+        roomy.skills.index_budget_chars = 0;
+        let findings = check(&roomy, &env);
+        assert!(
+            !areas(&findings, "skills")
+                .into_iter()
+                .any(|f| f.detail.contains("index fits")),
+            "{findings:#?}"
         );
     }
 

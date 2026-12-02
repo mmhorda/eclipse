@@ -632,6 +632,19 @@ entry in it. There is no usage tracking, so "least recently used" is not an avai
 one is the closest that is honest. A dropped skill still loads by name through `skill_view`.
 Nothing truncates a description or a body to make room.
 
+**The omission rides in the prompt** (`#350`). The note that names the dropped skills went to
+stderr, which only a terminal user reads; on the dashboard the truncation was invisible to the
+operator *and* to the model, and 21 skills was a cliff rather than a degradation. So `index` appends
+one line — the count, and the two verbs that recover a skill — and it deliberately sits **outside**
+the budget: it is the escape hatch from the budget, and truncating it would restore the trap it
+removes. `skill_search` (`tools_skills.rs`) is the verb that line names: keyword search over name,
+description and tags across every skill that loaded, ranked in tiers (whole query in the name, all
+words in the name, all words in the text, a tag, some words) with ties on name, reusing
+`skills::entry_line` so its answer reads exactly like the index. It is `allow` and reads files only.
+No router: a matcher before every turn costs a model round trip per turn and buys back fewer tokens
+than it spends, while a search the model asks for costs nothing until it asks. `doctor` reports
+`the index fits N of M skill(s)` as a `Warn` with `[skills] index_budget_chars` as the fix.
+
 **`resolve_inside(dir, rel)`** is the one rule for "a path inside this skill". It refuses an
 empty path, an absolute path and any `..` by text, then canonicalises the deepest ancestor that
 exists and refuses a result outside the skill's canonical directory — so
