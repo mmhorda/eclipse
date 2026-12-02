@@ -8,6 +8,20 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Fixed
 
+- **A picture now counts against the context budget** (`#387`). `estimate_message_tokens` counted
+  `content` and `tool_calls` only, so a native picture cost nothing in `plan_windows`: a turn
+  carrying pictures could pass the window with no compaction planned, and the request was refused
+  where a drop should have happened. Each picture costs a flat charge — a data URL's base64 length
+  says nothing about the tokens a model spends on the pixels — plus its name and any stored
+  description.
+- **A picture description is written as one transaction, and says whether it wrote** (`#384`).
+  `set_image_seen` ran a `SELECT`, an `UPDATE` and an FTS `UPDATE` as three autocommit statements,
+  ignored `db.fts` (so a build without FTS5 failed *after* the body had been written), and returned
+  `()` for a message that does not exist — which a caller could not tell from a write.
+- **An empty first message no longer takes the preview** (`#388`). A user row whose content was
+  `""` stored `preview = ""`, and the listing's `COALESCE` fills only a NULL, so the session showed
+  an empty title for the rest of its life even after a real message arrived.
+
 - **A picture is decoded and checked when it arrives** (`#381`, `#380`, `#379`, `#382`).
   `ImagePart::from_data_url` sized the payload as three bytes per four base64 characters and never
   decoded it, so `data:image/png;base64,` passed (the bound was three bytes) and an invalid or
