@@ -1027,10 +1027,14 @@ pub async fn guard_local_origin(State(st): State<Shared>, req: Request, next: Ne
     h.insert(
         header::CONTENT_SECURITY_POLICY,
         HeaderValue::from_static(
-            // `img-src 'self'` is the header's mark and the tab's icon and nothing else: no
-            // data:, no remote host, so a transcript that renders a URL still cannot phone home.
+            // `img-src 'self' data:` is the header's mark, the tab's icon, and the pictures a
+            // message carries — those are `data:` URLs, because the page is the only thing that
+            // read the bytes (`#365`: without `data:` here the browser refused every one of them
+            // and a reopened session showed a broken-image box where its screenshot was). A `data:`
+            // image cannot execute script, and `script-src` is untouched: still no remote host, so
+            // a transcript that renders a URL cannot phone home.
             "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; \
-             img-src 'self'; connect-src 'self'; base-uri 'none'; form-action 'self'; \
+             img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; \
              frame-ancestors 'none'",
         ),
     );
@@ -2868,22 +2872,33 @@ async fn chat(
     let rest = stream::unfold(state, |(mut rx, guard, rail, report)| async move {
         let item = rx.recv().await?;
         let ev = match item {
-            Out::Event(AgentEvent::ToolCall { name, arguments }) => {
+            Out::Event(AgentEvent::ToolCall {
+                call_id,
+                name,
+                arguments,
+            }) => {
                 // The row the page draws is one line, and the line is decided here so it can be
                 // tested; `arguments` still travels whole for the toggle.
                 let summary = calls::statement(&name, &arguments);
                 sse(
                     "tool_call",
-                    json!({"name": name, "arguments": arguments, "summary": summary}),
+                    json!({
+                        "call_id": call_id,
+                        "name": name,
+                        "arguments": arguments,
+                        "summary": summary,
+                    }),
                 )
             }
             Out::Event(AgentEvent::ToolResult {
+                call_id,
                 name,
                 output,
                 is_error,
             }) => sse(
                 "tool_result",
                 json!({
+                    "call_id": call_id,
                     "name": name,
                     // The verdict is the server's, so a live row and the same row replayed from
                     // the store carry the same mark: `⊘` for a refusal, `✗` for a break, `✓` for a
@@ -5755,12 +5770,16 @@ mod tests {
             .to_str()
             .unwrap();
         assert!(csp.contains("frame-ancestors 'none'") && csp.contains("default-src 'none'"));
-        // The mark is the page's only image, and it arrives from this origin. Drop this and the
-        // header silently falls back to a broken-image box — which is how it was found.
+        // The mark and the tab's icon arrive from this origin; a message's picture arrives as a
+        // `data:` URL, and `data:` is the half that was missing — every replayed screenshot was a
+        // broken-image box (`#365`). `script-src` is what keeps this from being a hole, so the
+        // assertion names it too: an `img-src` that grew a remote host would be a different bug.
         assert!(
-            csp.contains("img-src 'self'"),
-            "the header's mark and the tab's icon are loadable: {csp}"
+            csp.contains("img-src 'self' data:;"),
+            "the mark, the icon and a message's picture are loadable: {csp}"
         );
+        assert!(!csp.contains("img-src 'self' https:"), "{csp}");
+        assert!(csp.contains("script-src 'unsafe-inline';"), "{csp}");
         assert_eq!(r.headers()[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
     }
 

@@ -416,6 +416,7 @@ fn build_lines_of(blocks: &[Block], app: &App, width: usize, height: usize) -> V
                 args,
                 state,
                 output,
+                ..
             } => {
                 // One line per call. What a call printed belongs in the log, not in the
                 // conversation: three lines of exit code and stdout per call buries the answer the
@@ -1885,6 +1886,7 @@ mod tests {
         ] {
             app.blocks.clear();
             app.blocks.push(Block::Tool {
+                call_id: "c1".into(),
                 name: "shell".into(),
                 args: r#"{"command":"date"}"#.into(),
                 state,
@@ -1927,6 +1929,7 @@ mod tests {
         app.blocks.clear();
         app.blocks.push(Block::User("date".into()));
         app.blocks.push(Block::Tool {
+            call_id: "c1".into(),
             name: "shell".into(),
             args: "{}".into(),
             state: ToolState::Ok,

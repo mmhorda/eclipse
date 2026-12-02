@@ -634,11 +634,13 @@ mod tests {
         let tracker = Tracker::new(registry.clone(), "700-7-0");
 
         tracker.event(&AgentEvent::ToolCall {
+            call_id: "c1".into(),
             name: "shell".into(),
             arguments: "{}".into(),
         });
         assert_eq!(registry.load("700-7-0").unwrap().last, "tool shell");
         tracker.event(&AgentEvent::ToolResult {
+            call_id: "c1".into(),
             name: "shell".into(),
             output: "ok".into(),
             is_error: true,
