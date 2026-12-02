@@ -18,6 +18,23 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   are readable) and a `sync_all` before the rename (so the promise survives a power cut, not just
   a killed process). The scratch name carries the pid **and** an in-process counter — a fixed
   `<path>.tmp` gives two writers one scratch file to interleave inside.
+- **One bad block in `jobs.toml` no longer stops every job** (`#405`). The file is meant to be
+  edited by hand, and a single unparseable schedule, empty prompt or duplicate name was an `Err`
+  for the whole file — so a typo in a job nobody was looking at silently stopped all the others,
+  with a failed systemd unit as the only trace. A bad block is skipped and named on stderr (the
+  journal for a tick, the terminal for `cron list`), and the schedule error carries the job's own
+  name, because `unrecognised schedule "evry 5m"` in a file of twelve blocks is a hunt.
+- **An interval too large to count is refused instead of wrapping** (`#406`). `every <N>d`
+  multiplied in unchecked `u64` and a release build has no overflow checks, so
+  `every 144115188075855873d` wrapped to exactly 86 400 seconds — a schedule somebody wrote as
+  "never" ran daily. A debug build panicked instead; both are the same bug. Checked now, with a
+  ceiling that `next_due` can represent, and the arithmetic saturates rather than wrapping.
+- **A long tick is not taken for a dead one, and a tick that lost the lock does not delete it**
+  (`#407`). Staleness was judged from the lock file's mtime, which was written once: a tick that
+  legitimately ran past thirty minutes was "stale", the next minute's tick started with its own
+  list and ran the jobs the first had not reached yet — in both — and when the first finished its
+  `Drop` removed the file that now belonged to the second. The tick now says it is alive between
+  jobs, stops if the lock was taken over, and only removes a lock it still holds.
 - **An upgrade now sees a run held by any profile** (`#376`). The guard that stops the binary being
   replaced under a live turn built its list as `<state>/profiles/<name>/sessions`, a layout that
   stopped existing when a profile became `<root>/profiles/<name>` with its own `state/` inside. It

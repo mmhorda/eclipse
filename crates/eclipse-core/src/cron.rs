@@ -148,7 +148,10 @@ impl Schedule {
     /// is due next week, not now.
     pub fn next_due(&self, after_ms: i64) -> i64 {
         match *self {
-            Schedule::Every(secs) => after_ms + (secs as i64) * 1000,
+            // Saturating rather than wrapping: the parse above refuses an interval that cannot be
+            // multiplied out, but a `next_due` that reported a negative moment would be worse than
+            // one that reported the end of time (`#406`).
+            Schedule::Every(secs) => after_ms.saturating_add((secs as i64).saturating_mul(1000)),
             Schedule::Daily { hour, minute } => next_matching(after_ms, None, hour, minute),
             Schedule::Weekly {
                 weekday,
@@ -172,13 +175,32 @@ fn parse_every(rest: &str, original: &str) -> Result<Schedule> {
         None => (rest, ""),
     };
     let n: u64 = number.parse().map_err(|_| bad_schedule(original))?;
-    let secs = match unit {
-        "s" => n,
-        "m" => n * 60,
-        "h" => n * 3600,
-        "d" => n * 86_400,
+    // `#406`: unchecked multiplication, and a release build has no overflow checks —
+    // `every 144115188075855873d` wrapped to exactly 86_400 seconds and passed as `every 1d`.
+    // A debug build panicked instead. Both are the same bug seen from two builds.
+    let per_second = match unit {
+        "s" => 1u64,
+        "m" => 60,
+        "h" => 3_600,
+        "d" => 86_400,
         _ => return Err(bad_schedule(original)),
     };
+    let secs = n.checked_mul(per_second).ok_or_else(|| {
+        Error::Config(format!(
+            "`every {rest}` is longer than this machine can count; the longest interval is \
+             `every {}d`",
+            i64::MAX as u64 / 1000 / 86_400
+        ))
+    })?;
+    // `next_due` multiplies seconds by 1000 in an `i64`; past this the schedule could not be
+    // represented, and `cron list` is one of the callers.
+    if secs > i64::MAX as u64 / 1000 {
+        return Err(Error::Config(format!(
+            "`every {rest}` is longer than this machine can count; the longest interval is \
+             `every {}d`",
+            i64::MAX as u64 / 1000 / 86_400
+        )));
+    }
     if secs < MIN_EVERY_SECS {
         return Err(Error::Config(format!(
             "`every {rest}` is finer than a minute, which is a busy loop rather than a schedule; \
@@ -338,49 +360,80 @@ struct RawJob {
 
 /// Read `<root>/cron/jobs.toml`. A missing file is not an error: it is a machine with no jobs.
 pub fn load(root: &Path) -> Result<Vec<Job>> {
+    Ok(load_reporting(root)?.0)
+}
+
+/// Read `<root>/cron/jobs.toml` and say which blocks are unusable.
+///
+/// `#405`: one malformed block used to be an `Err` for the whole file, so a typo in a job nobody
+/// was looking at stopped every other job, and a failed systemd unit was the only trace. The docs
+/// invite hand-editing, so a bad block is skipped and named instead. The *file* still has to parse:
+/// a TOML syntax error is the file's shape, not one job's, and the parse error already names a
+/// line number.
+pub fn load_reporting(root: &Path) -> Result<(Vec<Job>, Vec<String>)> {
     let path = jobs_path(root);
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
         Err(e) => return Err(Error::io(&path, e)),
     };
     let raw: RawFile = toml::from_str(&text).map_err(|e| Error::Parse {
         path: path.clone(),
         message: e.to_string(),
     })?;
-    let mut jobs = Vec::new();
+    let mut jobs: Vec<Job> = Vec::new();
+    let mut problems: Vec<String> = Vec::new();
     for r in raw.jobs {
-        let schedule = Schedule::parse(&r.schedule)?;
-        if r.name.trim().is_empty() {
-            return Err(Error::Config("a job has an empty name".into()));
+        // The name is what a reader needs to find the block again, and it is the one field that is
+        // allowed to be missing — say `job 3` then, rather than a bare `""`.
+        let label = if r.name.trim().is_empty() {
+            format!("job #{}", jobs.len() + problems.len() + 1)
+        } else {
+            format!("job `{}`", r.name)
+        };
+        match build_job(r, &jobs) {
+            Ok(job) => jobs.push(job),
+            Err(e) => problems.push(format!("{label} was skipped: {e}")),
         }
-        validate_job_name(&r.name)?;
-        if r.prompt.trim().is_empty() {
-            return Err(Error::Config(format!(
-                "job `{}` has an empty prompt; a timer with nothing to say is not a job",
-                r.name
-            )));
-        }
-        if jobs.iter().any(|j: &Job| j.name == r.name) {
-            return Err(Error::Config(format!(
-                "two jobs are named `{}`; the name is how a run is recorded and how you refer \
-                 to it",
-                r.name
-            )));
-        }
-        jobs.push(Job {
-            name: r.name,
-            schedule,
-            prompt: r.prompt,
-            enabled: r.enabled.unwrap_or(true),
-            route: r.route,
-            workdir: r.workdir,
-            skills: r.skills,
-            deliver: r.deliver,
-            schema: r.schema,
-        });
     }
-    Ok(jobs)
+    Ok((jobs, problems))
+}
+
+/// One `[[job]]` block, or the reason it cannot be run. Split out so a bad block can be skipped
+/// with its own message instead of failing the file (`#405`).
+fn build_job(r: RawJob, jobs: &[Job]) -> Result<Job> {
+    if r.name.trim().is_empty() {
+        return Err(Error::Config("it has an empty name".into()));
+    }
+    validate_job_name(&r.name)?;
+    if r.prompt.trim().is_empty() {
+        return Err(Error::Config(format!(
+            "`{}` has an empty prompt; a timer with nothing to say is not a job",
+            r.name
+        )));
+    }
+    if jobs.iter().any(|j: &Job| j.name == r.name) {
+        return Err(Error::Config(format!(
+            "another job is already named `{}`; the name is how a run is recorded and how you \
+             refer to it",
+            r.name
+        )));
+    }
+    // The schedule error names the job it came from, because a list of twelve blocks and one
+    // `unrecognised schedule "evry 5m"` is a search (`#405`).
+    let schedule =
+        Schedule::parse(&r.schedule).map_err(|e| Error::Config(format!("`{}`: {e}", r.name)))?;
+    Ok(Job {
+        name: r.name,
+        schedule,
+        prompt: r.prompt,
+        enabled: r.enabled.unwrap_or(true),
+        route: r.route,
+        workdir: r.workdir,
+        skills: r.skills,
+        deliver: r.deliver,
+        schema: r.schema,
+    })
 }
 
 /// Names become directory names, so they are held to the same alphabet as profile names.
@@ -726,17 +779,44 @@ pub struct Lock {
     path: PathBuf,
     /// True when this tick took over an abandoned lock, so it can say so.
     pub took_over_stale: bool,
+    /// What this holder last wrote. The file's mtime is the staleness signal and its content is
+    /// "this holder is still here", so a `Drop` that removes the file has to know whether the file
+    /// is still the one it wrote (`#407`).
+    stamp: String,
 }
 
 impl Lock {
     pub fn path(&self) -> &Path {
         &self.path
     }
+
+    /// Say this tick is still working, between jobs.
+    ///
+    /// `#407`: staleness is judged from the file's mtime, which was set once and never refreshed,
+    /// so a tick that legitimately ran past `STALE_LOCK_MS` was taken for an abandoned one — the
+    /// next minute's tick took the lock and ran the jobs this one had not reached yet, in both.
+    /// Returns false when the file is no longer ours, which means another tick has taken over and
+    /// this one must stop rather than fight over jobs.
+    pub fn touch(&mut self, now_ms: i64) -> bool {
+        if std::fs::read_to_string(&self.path).ok().as_deref() != Some(self.stamp.as_str()) {
+            return false;
+        }
+        let next = format!("{now_ms}\n");
+        if std::fs::write(&self.path, &next).is_err() {
+            return false;
+        }
+        self.stamp = next;
+        true
+    }
 }
 
 impl Drop for Lock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        // Only the lock this tick still holds. A tick whose lock was taken over used to delete the
+        // new holder's file on the way out, which let a third tick start beside it (`#407`).
+        if std::fs::read_to_string(&self.path).ok().as_deref() == Some(self.stamp.as_str()) {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 
@@ -752,10 +832,12 @@ pub fn lock(root: &Path, now_ms: i64) -> Result<Option<Lock>> {
     {
         Ok(mut f) => {
             use std::io::Write;
-            let _ = writeln!(f, "{now_ms}");
+            let stamp = format!("{now_ms}\n");
+            let _ = write!(f, "{stamp}");
             Ok(Some(Lock {
                 path,
                 took_over_stale: false,
+                stamp,
             }))
         }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -772,10 +854,12 @@ pub fn lock(root: &Path, now_ms: i64) -> Result<Option<Lock>> {
             if age < STALE_LOCK_MS {
                 return Ok(None);
             }
-            std::fs::write(&path, format!("{now_ms}\n")).map_err(|e| Error::io(&path, e))?;
+            let stamp = format!("{now_ms}\n");
+            std::fs::write(&path, &stamp).map_err(|e| Error::io(&path, e))?;
             Ok(Some(Lock {
                 path,
                 took_over_stale: true,
+                stamp,
             }))
         }
         Err(e) => Err(Error::io(&path, e)),
@@ -1341,8 +1425,12 @@ mod tests {
             "[[job]]\nname = \"x\"\nschedule = \"every 1m\"\nprompt = \"  \"\n",
         )
         .unwrap();
-        let err = load(&root).unwrap_err().to_string();
-        assert!(err.contains("empty prompt"), "{err}");
+        // A job that cannot run is refused, not invented — and since `#405` one such block is a
+        // skipped job with a report rather than a failure for the whole file.
+        let (jobs, problems) = load_reporting(&root).unwrap();
+        assert!(jobs.is_empty(), "a job with nothing to say is not a job");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("empty prompt"), "{problems:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -1377,6 +1465,98 @@ mod tests {
         let back = load_state(&root).unwrap();
         assert_eq!(back.get("tick").runs, 1);
         assert_eq!(back.get("tick").last_outcome.as_deref(), Some("ok"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `#405`: one malformed block used to be an `Err` for the whole file, so a typo in a job
+    /// nobody was looking at stopped every other job — and the only trace was a failed systemd
+    /// unit. A bad block is skipped, named, and the rest still run. The schedule error has to carry
+    /// the job's own name: `unrecognised schedule "evry 5m"` in a file of twelve blocks is a hunt.
+    #[test]
+    fn a_broken_job_is_skipped_and_named_instead_of_stopping_every_job() {
+        let root = temp_root();
+        std::fs::create_dir_all(root.join("cron")).unwrap();
+        std::fs::write(
+            jobs_path(&root),
+            "[[job]]\nname = \"good\"\nschedule = \"every 1h\"\nprompt = \"say something\"\n\n\
+             [[job]]\nname = \"typo\"\nschedule = \"evry 5m\"\nprompt = \"never mind\"\n",
+        )
+        .unwrap();
+
+        let (jobs, problems) = load_reporting(&root).unwrap();
+        assert_eq!(jobs.len(), 1, "the good job still loads: {problems:?}");
+        assert_eq!(jobs[0].name, "good");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(
+            problems[0].contains("typo"),
+            "the problem names the job, not just the schedule: {problems:?}"
+        );
+        assert!(
+            problems[0].contains("evry 5m"),
+            "and quotes what it could not parse: {problems:?}"
+        );
+        // The plain reader is the same list, without the report.
+        assert_eq!(load(&root).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `#406`: `every <N>d` multiplied without checking, and a release build has no overflow
+    /// checks — `every 144115188075855873d` wrapped to exactly 86 400 seconds and passed as
+    /// `every 1d`, i.e. a schedule somebody wrote as "never" silently ran daily.
+    #[test]
+    fn an_interval_too_large_to_count_is_refused_not_wrapped() {
+        assert!(
+            Schedule::parse("every 144115188075855873d").is_err(),
+            "an interval that wraps is refused"
+        );
+        assert!(Schedule::parse("every 99999999999999999999d").is_err());
+        assert_eq!(
+            Schedule::parse("every 2h").unwrap(),
+            Schedule::Every(7_200),
+            "an ordinary interval still parses"
+        );
+        // And the arithmetic that would have wrapped is saturating, so a `next_due` on an
+        // interval nobody can represent reports the end of time rather than a moment in the past.
+        let unrepresentable = Schedule::Every(i64::MAX as u64 / 1000 + 1);
+        assert_eq!(unrepresentable.next_due(0), i64::MAX);
+        assert_eq!(
+            Schedule::Every(3_600).next_due(0),
+            3_600_000,
+            "and is exact for a real one"
+        );
+    }
+
+    /// `#407`: staleness is the lock file's mtime, which was written once and never refreshed, so
+    /// a tick that legitimately ran past the stale mark was taken for an abandoned one. The next
+    /// minute's tick then started with its own list and ran the jobs the first had not reached —
+    /// and when the first finished, its `Drop` deleted the *second* tick's file.
+    #[test]
+    fn a_long_tick_stays_alive_and_a_tick_that_lost_the_lock_does_not_delete_it() {
+        let root = temp_root();
+        let now = crate::session::now_ms() as i64;
+        let mut tick = lock(&root, now).unwrap().expect("first tick takes it");
+        let path = tick.path().to_path_buf();
+
+        // Proof of life keeps it fresh: the file's mtime moves and the content is still ours.
+        assert!(tick.touch(now + 60_000), "a live tick can say so");
+        let modified = std::fs::metadata(&path).and_then(|m| m.modified()).unwrap();
+        let fresh = std::time::SystemTime::now()
+            .duration_since(modified)
+            .expect("the file is not from the future");
+        assert!(
+            fresh.as_secs() < 60,
+            "touching refreshes the mtime, which is what staleness reads"
+        );
+
+        // Another tick takes the lock over. Ours is now a stale view of a file it does not own:
+        // it cannot touch it, and its `Drop` must leave the new holder's file alone.
+        std::fs::write(&path, "999999999999\n").unwrap();
+        assert!(!tick.touch(now + 120_000), "a taken-over tick stops");
+        drop(tick);
+        assert!(
+            path.exists(),
+            "the new holder's lock survives the old tick's Drop"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
