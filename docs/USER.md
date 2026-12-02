@@ -1640,6 +1640,17 @@ where you said and not into whatever the config's workspace is. `--workdir` is c
 directory that does not exist is refused there rather than discovered at 07:30 — and `~/` is
 expanded the same way at both ends.
 
+**A job the agent schedules is shown to you in full before it exists.** The approval line for
+`cronjob_manage add` carries the clipped prompt, the `workdir`, the `deliver` path, the `route` and
+the number of skills, because that line is the only human gate in a flow ending in a recurring,
+unattended run where every `ask` tool is auto-approved. The tool is therefore stricter than
+`cron add`: a `workdir` or `deliver` outside the workspace is refused (the job's own tools are
+rooted at that directory, so it is the escalation), a `~` path is refused rather than resolved (the
+timer expands it against the tick's home, so approving it here would not be approving where it
+runs), and a field of the wrong type is an error rather than being dropped — a job whose `deliver`
+was silently ignored writes nowhere while you were told it would. To schedule something outside the
+workspace, add it yourself with `eclipse cron add`.
+
 **A shape, for work something else parses.** `--schema <file|json>` (or `schema =` in the file,
 or the `schema` argument to the `cronjob_manage` tool) puts a JSON Schema into the request as
 `response_format`, and a reply that is not a JSON document fails the run:
