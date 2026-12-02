@@ -2516,6 +2516,13 @@ mitigated and not tested.
 - **Output cap**: stdout and stderr are each capped at `max_output_bytes`; when the cap is
   hit the reader pipe is dropped, so a child that keeps writing gets `SIGPIPE`. Result
   format: `exit code: N`, `stdout:`, `stderr:`, with `[truncated]` notes.
+- **The drain cannot outlive the call** (`#368`). Reading ends at pipe EOF, and EOF is when the
+  *last* holder of the write end closes it — so a background process the command started
+  (`sleep 1000 &`) kept a returned child's drain open for as long as it lived, and the turn with
+  it. The output of a finished child is complete the moment it is reaped, so a still-quiet pipe
+  after half a second is abandoned: what was read is returned with a sentence saying so, and the
+  reader is dropped, which closes our end. Under `shell_isolate = "process"` the namespace usually
+  ends the holder first, which is why the stall only showed where bubblewrap was missing.
 - `[tools] shell_isolate` decides what a command can touch: `off` (a plain process), `process`
   (the default — a private PID namespace, filesystem unchanged) or `fs` (the same namespace plus
   `/` read-only, a fresh `/tmp`, the workspace and scripts directory writable, `shell_isolate_hide`

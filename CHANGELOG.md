@@ -8,6 +8,14 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Fixed
 
+- **A background child cannot keep the call alive** (`#368`). The output readers end at pipe EOF,
+  which is when the *last* holder of the write end closes it — and `sleep 1000 & echo started`
+  leaves that holder behind. `wait` returned in a millisecond, the guard was disarmed, and the turn
+  then sat in the drain for as long as the grandchild lived. The result of a finished child is
+  complete the moment it is reaped, so a pipe still quiet after half a second is abandoned: the
+  text read so far is returned with a sentence saying the call did not wait. `shell_isolate =
+  "process"` usually ends the holder with the namespace, which is why this only bit where
+  bubblewrap was missing.
 - **`replace_all` no longer panics on a needle that matches inside itself** (`#367`). A needle of
   repeated lines (`x\nx\n` in a file of `x` lines) produced overlapping hits, and the walk that
   applied them sliced `before[8..4]` — a panic out of a tool call and into the turn. The scan is

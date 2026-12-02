@@ -1251,17 +1251,93 @@ mod pgroup {
 
 /// Read at most `cap` bytes, then drop the pipe so a flooding child gets SIGPIPE
 /// instead of growing our memory.
-pub(crate) async fn read_capped<R: AsyncRead + Unpin>(
+///
+/// The text lands in a buffer the caller also holds, not in the future's return value: `#368` — a
+/// reader only ends at pipe EOF, and a background process the command started inherits the write
+/// end, so the drain can outlive the call by hours. Publishing as it goes lets `finish` take what
+/// has been read and let the reader go, instead of waiting for an EOF that is not coming.
+pub(crate) struct Drain {
+    buf: Arc<std::sync::Mutex<Vec<u8>>>,
+    cap: usize,
+    /// Set when the pipe was abandoned with more behind it, so the text says it is short.
+    cut: Arc<std::sync::atomic::AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drain {
+    pub(crate) fn start<R: AsyncRead + Unpin + Send + 'static>(
+        pipe: Option<R>,
+        cap: usize,
+    ) -> Self {
+        let buf = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let cut = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let task = tokio::spawn(drain_into(pipe, cap, buf.clone(), cut.clone()));
+        Self {
+            buf,
+            cap,
+            cut,
+            task,
+        }
+    }
+
+    /// What has been read so far, and whether that is all of it.
+    pub(crate) fn take(&self) -> (String, bool) {
+        let buf = self
+            .buf
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let short = self.cut.load(std::sync::atomic::Ordering::SeqCst) || buf.len() > self.cap;
+        let text = String::from_utf8_lossy(&buf[..buf.len().min(self.cap)]).into_owned();
+        (text, short)
+    }
+}
+
+impl Drop for Drain {
+    /// A dropped caller is a cancelled run: the reader has nobody to publish to, and holding the
+    /// pipe open would be the one thing `#368` is about.
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+/// [`Drain`] for a caller that wants the finished text and nothing in between — the plugin host,
+/// which already bounds the whole run with its own timeout.
+pub(crate) async fn read_capped<R: AsyncRead + Unpin + Send + 'static>(
     pipe: Option<R>,
     cap: usize,
 ) -> (String, bool) {
-    let mut buf = Vec::new();
-    if let Some(pipe) = pipe {
-        let _ = pipe.take(cap as u64 + 1).read_to_end(&mut buf).await;
+    let mut drain = Drain::start(pipe, cap);
+    let _ = (&mut drain.task).await;
+    drain.take()
+}
+
+async fn drain_into<R: AsyncRead + Unpin>(
+    pipe: Option<R>,
+    cap: usize,
+    buf: Arc<std::sync::Mutex<Vec<u8>>>,
+    cut: Arc<std::sync::atomic::AtomicBool>,
+) {
+    let Some(mut pipe) = pipe else { return };
+    let mut chunk = [0u8; 8192];
+    loop {
+        let room = (cap + 1).saturating_sub(buf.lock().map(|b| b.len()).unwrap_or(0));
+        // Dropping the pipe is the point: a child that floods past the cap gets SIGPIPE rather than
+        // an ever-growing buffer in this process.
+        if room == 0 {
+            cut.store(true, std::sync::atomic::Ordering::SeqCst);
+            return;
+        }
+        let want = room.min(chunk.len());
+        match pipe.read(&mut chunk[..want]).await {
+            Ok(0) => return,
+            Ok(n) => {
+                if let Ok(mut buf) = buf.lock() {
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+            }
+            Err(_) => return,
+        }
     }
-    let cut = buf.len() > cap;
-    buf.truncate(cap);
-    (String::from_utf8_lossy(&buf).into_owned(), cut)
 }
 
 const SHELL_META: &[char] = &[
@@ -1485,8 +1561,9 @@ and named in `ECLIPSE_SCRIPTS_DIR`, so a script there runs as a bare command."
 /// This is what `shell` and `script` have in common, so they keep the same guarantees by
 /// being the same code: the run is bounded by `timeout`, a timeout stops the whole process
 /// group (a background child cannot keep the run alive) and is reported as a timeout, output
-/// is read up to `max_bytes` per stream and a flooding child is cut off, and dropping the
-/// future kills the group.
+/// is read up to `max_bytes` per stream and a flooding child is cut off, dropping the
+/// future kills the group, and a child that exits is not waited on beyond a short grace even
+/// when what it started still holds the output pipe (`DRAIN_GRACE`, `#368`).
 /// Start a child built on demand, trying again when the kernel refuses the file for a moment.
 ///
 /// `ETXTBSY` ("Text file busy") does not mean the file is wrong: it means someone still holds it
@@ -1553,6 +1630,10 @@ pub(crate) async fn run_to_completion(
     Ok(running.finish(status).await)
 }
 
+/// How long a finished child's pipes get to reach EOF before the drain is abandoned. A real drain
+/// has nothing left to read once the child is reaped; only an inherited write end keeps it open.
+const DRAIN_GRACE: Duration = Duration::from_millis(500);
+
 /// A child that has been started, with its output being drained.
 ///
 /// Split out of [`run_to_completion`] so that the one place which decides what a child process
@@ -1566,8 +1647,8 @@ pub(crate) struct Running {
     guard: pgroup::Guard,
     pgid: Option<u32>,
     pub(crate) child: tokio::process::Child,
-    out: tokio::task::JoinHandle<(String, bool)>,
-    err: tokio::task::JoinHandle<(String, bool)>,
+    out: Drain,
+    err: Drain,
 }
 
 pub(crate) fn spawn(cmd: tokio::process::Command, max_bytes: usize) -> Result<Running, ToolError> {
@@ -1592,8 +1673,8 @@ pub(crate) fn start(
     let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
     // Readers are their own tasks so that a child filling one pipe cannot block on the other,
     // and so that a caller which waits some other way still drains both.
-    let out = tokio::spawn(async move { read_capped(stdout, max_bytes).await });
-    let err = tokio::spawn(async move { read_capped(stderr, max_bytes).await });
+    let out = Drain::start(stdout, max_bytes);
+    let err = Drain::start(stderr, max_bytes);
     Ok(Running {
         guard,
         pgid,
@@ -1629,16 +1710,39 @@ impl Running {
     }
 
     /// The result text every process tool returns, in one spelling.
+    ///
+    /// `#368`: the drain ends at pipe EOF, which is when the *last* holder of the write end closes
+    /// it — and a background process the command started inherits that end. `sh -c 'sleep 1000 &
+    /// echo started'` exits in a millisecond, so `wait` returned, the guard was disarmed, and the
+    /// turn then sat in this function for 1000 seconds. After the child is reaped a real drain has
+    /// nothing left to read; whatever is still quiet after the grace is not this call's output, so
+    /// it is taken as it stands and the reader is let go.
     pub(crate) async fn finish(mut self, status: std::process::ExitStatus) -> String {
         self.guard.disarm();
-        let (out, out_cut) = self.out.await.unwrap_or_default();
-        let (err, err_cut) = self.err.await.unwrap_or_default();
+        let stalled = tokio::time::timeout(DRAIN_GRACE, async {
+            let _ = (&mut self.out.task).await;
+            let _ = (&mut self.err.task).await;
+        })
+        .await
+        .is_err();
+        if stalled {
+            self.out.task.abort();
+            self.err.task.abort();
+        }
+        let (out, out_cut) = self.out.take();
+        let (err, err_cut) = self.err.take();
         let note = |cut| if cut { "\n[truncated]" } else { "" };
+        let held = if stalled {
+            "\n[a process the command started still holds its output pipe; this call did not wait \
+             for it]"
+        } else {
+            ""
+        };
         format!(
-            "exit code: {}\nstdout:\n{out}{}\nstderr:\n{err}{}",
+            "exit code: {}\nstdout:\n{out}{}\nstderr:\n{err}{}{held}",
             status.code().map_or("signal".into(), |c| c.to_string()),
             note(out_cut),
-            note(err_cut)
+            note(err_cut),
         )
     }
 }
@@ -2366,6 +2470,42 @@ mod tests {
         assert!(!out.is_error, "{}", out.output);
         assert!(out.output.contains("[truncated]") || out.output.contains("[output truncated]"));
         assert!(out.output.len() < 300);
+    }
+
+    /// `#368`: a drain ends at pipe EOF, which is when the *last* holder of the write end closes it
+    /// — and a background process the command started inherits that end. `sleep 5 & echo started`
+    /// returns in a millisecond and then held the turn for five seconds, because `wait` saw the
+    /// child go and the drain did not.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_background_child_does_not_hold_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = builtin(dir.path(), |c| {
+            c.max_output_bytes = 4096;
+            c.shell_timeout_secs = 30;
+            // `#368` needs the state the issue names: no PID namespace, so a background process
+            // really does inherit the pipe. Under `process` the namespace closes it for us.
+            c.shell_isolate = crate::config::ShellIsolate::Off;
+        });
+        let asked = std::time::Instant::now();
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            r.dispatch("shell", r#"{"command":"sleep 5 & echo started"}"#, &DenyAll),
+        )
+        .await
+        .expect("a background child must not hold the call — `#368`");
+        assert!(!out.is_error, "{}", out.output);
+        assert!(
+            out.output.contains("started"),
+            "what the child itself printed: {}",
+            out.output
+        );
+        assert!(
+            out.output.contains("still holds its output pipe"),
+            "the result says why it stopped reading: {}",
+            out.output
+        );
+        assert!(asked.elapsed() < std::time::Duration::from_secs(3));
     }
 
     #[cfg(unix)]
