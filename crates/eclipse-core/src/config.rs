@@ -419,6 +419,11 @@ pub struct ProviderConfig {
     pub reasoning_effort: Option<String>,
     /// Ask for several tool calls in one reply. Unset = do not send.
     pub parallel_tool_calls: Option<bool>,
+    /// Whether this route's model can see images. Overrides the wire profile's declaration:
+    /// `Some(true)` enables vision on a profile that says nothing (such as `llamacpp`),
+    /// `Some(false)` forces vision off even if a profile says `true`, and `None` inherits
+    /// the profile.
+    pub vision: Option<bool>,
     /// `auto`, `none`, `required`, or a tool name. Overrides the profile's default; unset
     /// leaves the profile's own value (`auto` where the backend understands the field).
     pub tool_choice: Option<crate::hooks::ToolChoice>,
@@ -621,6 +626,7 @@ impl Default for ProviderConfig {
             stop: None,
             reasoning_effort: None,
             parallel_tool_calls: None,
+            vision: None,
             tool_choice: None,
             extra_body: None,
             fallback: None,
@@ -650,6 +656,7 @@ impl fmt::Debug for ProviderConfig {
             .field("retry_after_send", &self.retry_after_send)
             .field("retry_base_delay_ms", &self.retry_base_delay_ms)
             .field("context_budget_tokens", &self.context_budget_tokens)
+            .field("vision", &self.vision)
             .field("fallback", &self.fallback)
             .field("aux", &self.aux)
             .field("delegate", &self.delegate)
@@ -779,6 +786,11 @@ pub struct ToolsConfig {
     /// The `patch` tool: a targeted edit of a file that already exists. Same default as
     /// `write_file`, because it is the same side effect, more carefully aimed.
     pub patch: Policy,
+    /// The `memory` tool: write a durable fact to `MEMORY.md`, which is loaded into every later
+    /// system prompt of the session. `ask` by default: clean writes still run silently, and only
+    /// writes carrying a verbatim run from a tool result in the same turn prompt (`#482`).
+    /// `allow` skips the taint check; `deny` disables the tool.
+    pub memory: Policy,
     pub shell: Policy,
     pub fetch: Policy,
     /// The `script` tool, which runs a file from the scripts directory. `ask` by default: a
@@ -878,6 +890,7 @@ impl Default for ToolsConfig {
             write_file: Policy::Allow,
             rewrite_guard_bytes: default_rewrite_guard(),
             patch: Policy::Allow,
+            memory: Policy::Ask,
             shell: Policy::Ask,
             fetch: Policy::Ask,
             script: Policy::Ask,

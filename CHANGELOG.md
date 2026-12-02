@@ -6,6 +6,33 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.12.6] — 2026-12-02
+
+### Fixed
+
+- **A route can declare that it can see a picture, so a local `llamacpp` install can use pictures**
+  (`#491`). "Can this connection see" was only declarable in a plugin manifest — and per *wire*, not
+  per route — so on an install where the same `llamacpp` profile serves a blind text model and a
+  vision model, every picture was refused: `mode = "native"` correctly said the main model cannot
+  see, `[vision] route` named a route whose profile declared nothing, and the refusal advised
+  setting a key that did not exist. Routes now take `vision = true | false` in `config.toml` (and
+  `provider.vision` through the settings catalogue), an explicit value wins over the wire profile in
+  both the planning path (`route_sees`) and the provider (`can_see`), and `false` overrides a
+  profile that says `true`. The refusal now names the route, its profile and the key to add instead
+  of "set one", and `doctor` reports the state the shipped default starts in: `mode = "auto"` with
+  no route that declares vision says every attach will be refused, and a blind `[vision] route`
+  warns with the key to add.
+- **`memory` writes that copy tool output from the same turn now ask before landing in `MEMORY.md`** (`#482`).
+  `memory` used to be registered unconditionally as `allow` while its writes are injected into every
+  later system prompt of the session, so text copied verbatim from a fetched page or command output
+  persisted across turns without a prompt. It now defaults to `[tools] memory = "ask"` with a
+  per-turn verbatim-overlap gate (`>= 40` normalised characters after collapsing whitespace and
+  stripping reader `123|` / `123:` line prefixes): the model's own prose still runs without
+  friction, while a tainted `add`, `patch` or `remove` prompts showing the source tool and the
+  overlapping span before `MemoryTool::call` touches `MEMORY.md`. `[tools] memory = "allow"`
+  restores the old un-gated behaviour; paraphrase is not detected and deliberately escapes the
+  check.
+
 ## [0.12.5] — 2026-12-02
 
 ### Fixed

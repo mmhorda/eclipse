@@ -29,7 +29,9 @@ use crate::provider::ProviderProfile;
 pub struct Describe {
     /// The route's name, for the sentence that names it.
     pub route: String,
-    /// Whether its manifest claims it can see.
+    /// The wire profile on that route, named in a refusal so the reader knows where to look.
+    pub profile: String,
+    /// Whether its route config or manifest claims it can see.
     pub sees: bool,
     /// Whether it points at this machine or the LAN.
     pub local: bool,
@@ -44,6 +46,12 @@ impl Describe {
     pub fn of(route: &NamedRoute, profiles: &[ProviderProfile]) -> Self {
         Self {
             route: route.name.clone(),
+            profile: route
+                .config
+                .profile
+                .as_deref()
+                .unwrap_or("openai")
+                .to_string(),
             sees: route_sees(&route.config, profiles),
             local: is_local_url(&route.config.base_url),
         }
@@ -73,12 +81,19 @@ fn resolve_route(cfg: &Config, name: &str) -> Option<NamedRoute> {
     cfg.declared_routes().into_iter().find(|r| r.name == name)
 }
 
-/// Whether the manifest that describes this connection claims it can see a picture.
+/// Whether this connection claims it can see a picture.
 ///
-/// A *claim*, not a probe: `vision = true` in a plugin manifest is an assertion by whoever wrote
-/// it, and the alternative — posting a 1×1 PNG at startup to see if it answers 200 — costs a
-/// request per model per start and is answered happily by a backend that ignores images anyway.
+/// A route-level `vision = true | false` in config wins over the wire profile's declaration,
+/// because one profile (`llamacpp`) often serves both blind text models and vision-capable models.
+///
+/// A *claim*, not a probe: `vision = true` in a config or plugin manifest is an assertion by
+/// whoever wrote it, and the alternative — posting a 1×1 PNG at startup to see if it answers
+/// 200 — costs a request per model per start and is answered happily by a backend that ignores
+/// images anyway.
 pub fn route_sees(config: &ProviderConfig, profiles: &[ProviderProfile]) -> bool {
+    if let Some(vision) = config.vision {
+        return vision;
+    }
     ProviderProfile::resolve(config.profile.as_deref().unwrap_or("openai"), profiles)
         .map(|profile| profile.vision == Some(true))
         .unwrap_or(false)
@@ -179,6 +194,10 @@ pub struct Choice<'a> {
     pub mode: VisionMode,
     /// The turn's model, named in a refusal so the reader knows which one cannot see.
     pub model: &'a str,
+    /// The turn's active route, named in a refusal so the reader knows which route to update.
+    pub route: &'a str,
+    /// The active route's wire profile, named in a refusal alongside `route`.
+    pub profile: &'a str,
     /// How many pictures are on the turn. Zero means there is nothing to route.
     pub pictures: usize,
     /// Whether the turn's own provider declares vision.
@@ -208,12 +227,12 @@ impl Choice<'_> {
             VisionMode::Text | VisionMode::Auto => {
                 let Some(describe) = &self.describe else {
                     return Plan::Refuse {
-                        sentence: no_route(self.mode, self.model),
+                        sentence: no_route(self.mode, self.model, self.route, self.profile),
                     };
                 };
                 if !describe.sees {
                     return Plan::Refuse {
-                        sentence: route_blind(self.mode, &describe.route),
+                        sentence: route_blind(self.mode, describe),
                     };
                 }
                 if !describe.local && !self.allow_cloud {
@@ -238,28 +257,33 @@ pub fn no_native(model: &str) -> String {
     )
 }
 
-fn no_route(mode: VisionMode, model: &str) -> String {
+fn no_route(mode: VisionMode, model: &str, route: &str, profile: &str) -> String {
     match mode {
         VisionMode::Auto => format!(
-            "{model} does not declare vision and no `[vision] route` is set to describe the \
-             picture instead — set one, or `[vision] mode = \"native\"` with a model that can see"
+            "{model} (route `{route}`, profile `{profile}`) does not declare vision and no \
+             `[vision] route` is set to describe the picture instead — add `vision = true` under \
+             route `{route}` if it can see, or configure `[vision] route` to a route with \
+             `vision = true`"
         ),
-        _ => "`[vision] mode = \"text\"` needs a route that describes pictures: set \
-              `[vision] route`, or `[vision] mode = \"native\"` with a model that can see"
-            .to_string(),
+        _ => format!(
+            "`[vision] mode = \"text\"` needs a describe route: configure `[vision] route` to a \
+             route that declares `vision = true` (current route `{route}` uses profile \
+             `{profile}`)"
+        ),
     }
 }
 
-fn route_blind(mode: VisionMode, route: &str) -> String {
+fn route_blind(mode: VisionMode, describe: &Describe) -> String {
+    let route = &describe.route;
+    let profile = &describe.profile;
     let why = if mode == VisionMode::Auto {
-        "and `auto` fell back to it because the turn's model does not declare vision"
+        "and `auto` fell back to it because the turn's model does not declare vision "
     } else {
         ""
     };
     format!(
-        "`[vision] route = \"{route}\"` {why}{}— its manifest does not declare `vision = true`, \
-         so it would be sent a picture it cannot read",
-        if why.is_empty() { "" } else { " " }
+        "`[vision] route = \"{route}\"` {why}(profile `{profile}`) does not declare vision — \
+         add `vision = true` under route `{route}` (or in profile `{profile}`) if it can see"
     )
 }
 
@@ -346,6 +370,7 @@ mod tests {
     fn describe(sees: bool, local: bool) -> Option<Describe> {
         Some(Describe {
             route: "sight".into(),
+            profile: "llamacpp".into(),
             sees,
             local,
         })
@@ -355,6 +380,8 @@ mod tests {
         Choice {
             mode,
             model: "stub-stream",
+            route: "default",
+            profile: "llamacpp",
             pictures: 1,
             turn_sees,
             describe,
@@ -549,5 +576,78 @@ mod tests {
             "the description was stored unredacted: {leaked}"
         );
         assert!(leaked.contains("and a chart"), "{leaked}");
+    }
+
+    #[test]
+    fn route_sees_gives_route_vision_precedence_over_the_profile() {
+        let mut seeing_profile = ProviderProfile::builtin("llamacpp").unwrap();
+        seeing_profile.name = "seeing".into();
+        seeing_profile.vision = Some(true);
+
+        let mut blind_profile = ProviderProfile::builtin("llamacpp").unwrap();
+        blind_profile.name = "blind".into();
+        blind_profile.vision = Some(false);
+
+        let profiles = [seeing_profile, blind_profile];
+
+        // Unset `vision` inherits the profile.
+        let mut cfg = ProviderConfig {
+            base_url: "http://127.0.0.1:18011/v1".into(),
+            model: "m".into(),
+            profile: Some("llamacpp".into()),
+            ..Default::default()
+        };
+        assert!(!route_sees(&cfg, &profiles));
+
+        cfg.profile = Some("seeing".into());
+        assert!(route_sees(&cfg, &profiles));
+
+        // Explicit `vision = true` overrides both an undeclared and a `false` profile.
+        cfg.profile = Some("llamacpp".into());
+        cfg.vision = Some(true);
+        assert!(route_sees(&cfg, &profiles));
+
+        cfg.profile = Some("blind".into());
+        assert!(route_sees(&cfg, &profiles));
+
+        // Explicit `vision = false` overrides a profile that claims `vision = true`.
+        cfg.profile = Some("seeing".into());
+        cfg.vision = Some(false);
+        assert!(!route_sees(&cfg, &profiles));
+    }
+
+    #[test]
+    fn refusals_name_the_route_profile_and_key_instead_of_set_one() {
+        let auto_no_route = choice(VisionMode::Auto, false, None)
+            .plan()
+            .refusal()
+            .expect("a refusal")
+            .to_string();
+        assert!(auto_no_route.contains("default"), "{auto_no_route}");
+        assert!(auto_no_route.contains("llamacpp"), "{auto_no_route}");
+        assert!(auto_no_route.contains("vision = true"), "{auto_no_route}");
+        assert!(!auto_no_route.contains("set one"), "{auto_no_route}");
+
+        let text_no_route = choice(VisionMode::Text, false, None)
+            .plan()
+            .refusal()
+            .expect("a refusal")
+            .to_string();
+        assert!(text_no_route.contains("default"), "{text_no_route}");
+        assert!(text_no_route.contains("llamacpp"), "{text_no_route}");
+        assert!(text_no_route.contains("vision = true"), "{text_no_route}");
+        assert!(!text_no_route.contains("set one"), "{text_no_route}");
+
+        for mode in [VisionMode::Auto, VisionMode::Text] {
+            let blind = choice(mode, false, describe(false, true))
+                .plan()
+                .refusal()
+                .expect("a refusal")
+                .to_string();
+            assert!(blind.contains("sight"), "{blind}");
+            assert!(blind.contains("llamacpp"), "{blind}");
+            assert!(blind.contains("vision = true"), "{blind}");
+            assert!(!blind.contains("set one"), "{blind}");
+        }
     }
 }
