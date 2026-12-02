@@ -1147,6 +1147,7 @@ impl Agent {
         described: &mut std::collections::HashMap<String, String>,
         turn_sees: bool,
         force_describe: bool,
+        cancel: &crate::cancel::Cancel,
     ) -> crate::Result<()> {
         let pictures: usize = messages.iter().map(|m| m.images.len()).sum();
         if pictures == 0 {
@@ -1168,7 +1169,11 @@ impl Agent {
                     if message.images.is_empty() {
                         continue;
                     }
-                    let asked = message.content.clone().unwrap_or_default();
+                    // The marker lines the composer adds are structure, not a question: a
+                    // picture-only turn would otherwise ask the describe route "--- attached
+                    // picture: shot.png (image/png) ---" and never reach the default question
+                    // (`#383`).
+                    let asked = crate::vision::asked_text(message.content.as_deref());
                     let mut lines: Vec<String> = Vec::new();
                     for (index, image) in message.images.iter_mut().enumerate() {
                         // A picture described on an earlier turn is not described again: the
@@ -1182,17 +1187,22 @@ impl Agent {
                         let text = match described.get(&key) {
                             Some(text) => text.clone(),
                             None => {
-                                let description = sight
-                                    .chat(
-                                        &crate::vision::describe_request(
-                                            &asked,
-                                            std::slice::from_ref(image),
-                                        ),
-                                        &[],
-                                    )
-                                    .await?;
-                                let text =
-                                    description.content.unwrap_or_default().trim().to_string();
+                                // Cancellable: pressing Stop used to wait for this route to
+                                // answer or time out, because the describe call was the one
+                                // request in the loop with no way out (`#386`).
+                                // Bound before the `select!`: the request borrows it, and a
+                                // temporary inside the macro is dropped while the future lives.
+                                let request = crate::vision::describe_request(
+                                    &asked,
+                                    std::slice::from_ref(image),
+                                );
+                                let description = tokio::select! {
+                                    reply = sight.chat(&request, &[]) => reply?,
+                                    _ = cancel.cancelled() => return Err(Error::Cancelled),
+                                };
+                                let text = crate::vision::describe_text(
+                                    description.content.as_deref().unwrap_or_default(),
+                                );
                                 if text.is_empty() {
                                     return Err(Error::Vision(format!(
                                         "the route `{route}` was asked what is in the picture and \
@@ -2558,6 +2568,7 @@ Rules, and an answer that breaks them is thrown away whole:
                     &mut described,
                     self.turn_sees(provider),
                     false,
+                    cancel,
                 )
                 .await
             {
@@ -2664,6 +2675,7 @@ Rules, and an answer that breaks them is thrown away whole:
                         &mut described,
                         self.turn_sees(provider),
                         true,
+                        cancel,
                     )
                     .await?;
                     continue;

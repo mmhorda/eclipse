@@ -3570,6 +3570,19 @@ dependency), no JS build step.
 
 ## Sight: how a picture reaches a model (`#346`)
 
+**What `sight` asks is the person's words, not the composer's marker.** A picture-only turn's
+content *is* `--- attached picture: shot.png (image/png) ---`, so it used to be handed to the
+describe route as the question and the default one in `describe_request` was unreachable from the
+dashboard (`#383`). `vision::asked_text` drops marker lines; a message made only of them has no
+words at all.
+
+**The describe call is cancellable, and its answer is capped and redacted.** It was the one request
+in the loop with no `select!` on the run's flag, so pressing Stop during a description waited for
+that route to answer or time out; and the text went onto `ImagePart.seen` and into the next prompt
+exactly as the route sent it (`#386`). `vision::describe_text` redacts first, then cuts at
+`DESCRIPTION_CAP` (8 000 chars) with the cut marked — a description is one answer about one picture,
+not a document, and it rides in every later request of the session.
+
 `Message.content` stays `Option<String>` and gains `images: Vec<ImagePart>`. That is the whole
 reason this section exists: 128 places read `.content` for text — compaction, memory, the
 transcript, naming, cassettes, delegate — and an enum there would have rewritten all of them to
