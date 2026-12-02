@@ -186,6 +186,12 @@ impl ChatProvider for RecordingProvider {
         });
         Ok(reply)
     }
+
+    /// Whatever the wrapped provider declares (`#361`). Without this, a recording run refuses a
+    /// picture the model it is recording can read, and the cassette has no turn to replay.
+    fn can_see(&self) -> bool {
+        self.inner.can_see()
+    }
 }
 
 /// A provider that answers from a cassette instead of the network.

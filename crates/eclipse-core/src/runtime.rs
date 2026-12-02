@@ -291,6 +291,12 @@ pub struct Agent {
     /// whether it is on this machine. Resolved once, by [`crate::vision::Describe::of`], so the
     /// locality check cannot be forgotten at a call site (`#356`).
     sight_describe: Option<crate::vision::Describe>,
+    /// Set once a backend has refused an image part while `auto` believed it could see (`#363`).
+    ///
+    /// A capability declaration that lied is not re-tested every turn: without this, a session on
+    /// that backend pays a native request, a 400 and a described retry for the rest of its life.
+    /// Cleared when the model or the route changes, because the flag is a fact about one backend.
+    sight_refused: std::sync::atomic::AtomicBool,
     /// `[provider] delegate`, for the role table; the tool itself holds the routes.
     delegate_name: Option<String>,
     /// Include prompts/arguments/results in spans. Off by default.
@@ -615,6 +621,7 @@ impl Agent {
             vision: crate::config::VisionConfig::default(),
             sight: None,
             sight_describe: None,
+            sight_refused: std::sync::atomic::AtomicBool::new(false),
             delegate_name: None,
             provider,
             tools,
@@ -1109,30 +1116,42 @@ impl Agent {
         .plan()
     }
 
+    /// Whether this turn's model may be offered a picture: what the provider the run is about to
+    /// use declares, minus the case where it has already refused one in this process (`#363`).
+    ///
+    /// Asked of the run's provider and not of the agent's own: `/model` and a route chain mean the
+    /// provider answering this turn is not necessarily the one the agent was built with (`#361`).
+    fn turn_sees(&self, provider: &dyn ChatProvider) -> bool {
+        provider.can_see()
+            && !self
+                .sight_refused
+                .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Rewrite the turn's pictures as text, or refuse the turn (`#346`).
     ///
     /// `described` is the run's cache, keyed by the pictures themselves: the loop rebuilds
     /// `messages` on every iteration from the stored history, so without this a turn that calls
     /// three tools would ask the describe route four times about the same screenshot — and the
     /// transcript would carry four descriptions.
+    ///
+    /// `turn_sees` comes from [`Agent::turn_sees`] over the provider that will answer, and
+    /// `force_describe` is the fallback: the backend refused an image part its manifest claimed it
+    /// could read, so this planning pass must treat the model as one that cannot see.
     async fn sight(
         &self,
         session_id: Option<&str>,
         messages: &mut [crate::message::Message],
         described: &mut std::collections::HashMap<String, String>,
+        turn_sees: bool,
         force_describe: bool,
     ) -> crate::Result<()> {
         let pictures: usize = messages.iter().map(|m| m.images.len()).sum();
         if pictures == 0 {
             return Ok(());
         }
-        let model = self
-            .provider_cfg
-            .as_ref()
-            .map(|c| c.model.clone())
-            .unwrap_or_else(|| "this model".into());
-        let turn_sees = self.provider.can_see() && !force_describe;
-        let plan = self.sight_plan(&model, pictures, turn_sees);
+        let model = self.model().unwrap_or_else(|| "this model".into());
+        let plan = self.sight_plan(&model, pictures, turn_sees && !force_describe);
         match plan {
             crate::vision::Plan::Native => Ok(()),
             crate::vision::Plan::Refuse { sentence } => Err(Error::Vision(sentence)),
@@ -1269,6 +1288,9 @@ impl Agent {
         if let Ok(mut slot) = self.route_override.lock() {
             *slot = name.map(str::to_string);
         }
+        // The refusal `#363` remembers belongs to the route that answered, so moving route forgets it.
+        self.sight_refused
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -1323,6 +1345,10 @@ impl Agent {
         if let Ok(mut slot) = self.model_override.lock() {
             *slot = model;
         }
+        // A different model is a different declaration: `#363`'s "this backend refuses image parts"
+        // is a fact about the one that just did.
+        self.sight_refused
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 
@@ -2345,7 +2371,23 @@ Rules, and an answer that breaks them is thrown away whole:
             if !opts.images.is_empty() {
                 user.images = opts.images.clone();
             }
-            self.store.append(session_id, &user)?;
+            // `#360`: a picture the harness is about to refuse must not reach the store. `sight`
+            // runs after the append — it rewrites the request, so it has to see what was stored —
+            // and a refusal there used to leave a session whose every later turn found the same
+            // picture and refused again, for a question that had nothing to do with it. The plan is
+            // pure (a count, the model's capability, the config), so it can be asked before.
+            let model = self.model().unwrap_or_else(|| "this model".into());
+            if let crate::vision::Plan::Refuse { sentence } =
+                self.sight_plan(&model, user.images.len(), self.turn_sees(provider))
+            {
+                return Err(Error::Vision(sentence));
+            }
+            // `#359`: the store owns sequence numbers, so the copy pushed into the history has to
+            // be stamped with the one it was written under. Without it `sight` cannot persist what
+            // it learned about the picture — its condition is "a row and its seq" — and the next
+            // turn pays to describe the same screenshot again.
+            let seq = self.store.append_seq(session_id, &user)?;
+            user.seq = Some(seq as u64);
             history.push(user);
             if self.autotitle && opts.title {
                 // The opening message, not this turn's: a session resumed from before this
@@ -2353,9 +2395,9 @@ Rules, and an answer that breaks them is thrown away whole:
                 let opening = history
                     .iter()
                     .find(|m| m.role == crate::message::Role::User)
-                    .and_then(|m| m.content.as_deref())
+                    .map(|m| m.text_with_pictures())
                     .unwrap_or_default();
-                self.name_session(session_id, opening);
+                self.name_session(session_id, &opening);
             }
         }
 
@@ -2495,7 +2537,13 @@ Rules, and an answer that breaks them is thrown away whole:
             // may have added a message (a preamble, a hook's history, a document), so the picture
             // check belongs here, where nothing can slip in behind it.
             if let Err(refusal) = self
-                .sight(Some(session_id), &mut messages, &mut described, false)
+                .sight(
+                    Some(session_id),
+                    &mut messages,
+                    &mut described,
+                    self.turn_sees(provider),
+                    false,
+                )
                 .await
             {
                 *turns = turn + 1;
@@ -2571,8 +2619,15 @@ Rules, and an answer that breaks them is thrown away whole:
             }
             .instrument(chat.clone())
                 .await;
+                // `#363`: a text-only turn was eligible here too — the matcher reads the error body,
+                // and a provider echoing the user's own words ("does this tool support image
+                // uploads?") answers a 400 that names `image`, `image_url` or `multimodal`. The
+                // retry then re-sent the identical request, because `sight` finds no picture to
+                // describe, and the user saw the retry's error instead of the real one.
                 let refusable = self.vision.mode == crate::config::VisionMode::Auto
                     && self.sight_describe.is_some()
+                    && self.turn_sees(provider)
+                    && messages.iter().any(|m| !m.images.is_empty())
                     && reply
                         .as_ref()
                         .err()
@@ -2580,11 +2635,22 @@ Rules, and an answer that breaks them is thrown away whole:
                         .map(crate::vision::refuses_images)
                         .unwrap_or(false);
                 if refusable && attempt == 1 {
+                    // The declaration lied. Remember it for the rest of the process (`#363`: the
+                    // flag makes the later turns plan a description straight away instead of paying
+                    // for the same 400 again), clear the guess for this turn, and retry once.
+                    self.sight_refused
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
                     // The description block the turn model reads says where its account of the
                     // picture came from, so the fallback needs no event of its own: the reader
                     // sees the same sentence either way.
-                    self.sight(Some(session_id), &mut messages, &mut described, true)
-                        .await?;
+                    self.sight(
+                        Some(session_id),
+                        &mut messages,
+                        &mut described,
+                        self.turn_sees(provider),
+                        true,
+                    )
+                    .await?;
                     continue;
                 }
                 break reply?;

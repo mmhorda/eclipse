@@ -212,9 +212,13 @@ impl Message {
         Some(serde_json::Value::Array(parts))
     }
 
-    /// What this message says in text, with each picture standing in as `[name (mime)]`. The
-    /// compaction handoff and the transcript use it, so a picture is never silently dropped from
-    /// the account of a session.
+    /// What this message says in text, with each picture standing in as `[name (mime)]` and, when
+    /// one has already been paid for, the description it was given (`#362`).
+    ///
+    /// Every reader that has only text — the compaction handoff, the transcript, `session_search`'s
+    /// index, the Markdown export, the digest a judgement pass reads — goes through this, so a
+    /// picture is never silently dropped from the account of a session, and a compacted turn does
+    /// not forget what the picture showed while the description sits unread on the part.
     pub fn text_with_pictures(&self) -> String {
         let mut out = self.content.clone().unwrap_or_default();
         for image in &self.images {
@@ -222,6 +226,10 @@ impl Message {
                 out.push(' ');
             }
             out.push_str(&image.label());
+            if let Some(seen) = image.seen.as_deref().filter(|text| !text.is_empty()) {
+                out.push_str(" — ");
+                out.push_str(seen);
+            }
         }
         out
     }
@@ -333,5 +341,28 @@ mod picture_tests {
         assert_eq!(m.text_with_pictures(), "look [shot.png (image/png)]");
         // Two messages are the same only when they carry the same pictures.
         assert_ne!(Message::user("look"), m);
+    }
+
+    /// `#362`: the description is part of what the message says, not a private field on the part.
+    /// Every reader that only has text — the handoff, the transcript, the search index — reads
+    /// this, so an already-paid-for description cannot fall out of the account of a session.
+    #[test]
+    fn the_text_form_carries_the_description_the_picture_was_given() {
+        let m = Message::user("what is this?").with_image(
+            ImagePart::new("shot.png", "image/png", "data:image/png;base64,AAAA")
+                .with_seen("a red square with the word STOP"),
+        );
+        let text = m.text_with_pictures();
+        assert!(text.contains("what is this?"), "{text}");
+        assert!(text.contains("[shot.png (image/png)]"), "{text}");
+        assert!(text.contains("a red square with the word STOP"), "{text}");
+
+        // A picture with no words of its own is not nothing: the label is what says a turn had one.
+        let bare = Message::user("").with_image(ImagePart::new(
+            "shot.png",
+            "image/png",
+            "data:image/png;base64,AAAA",
+        ));
+        assert_eq!(bare.text_with_pictures(), "[shot.png (image/png)]");
     }
 }
