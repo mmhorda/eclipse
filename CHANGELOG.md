@@ -8,6 +8,7 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Fixed
 
+
 - **A remote MCP tool name can no longer break every request** (`#373`). A server names its own
   tools, and those names were registered as published — straight into the `tools` array of every
   chat request. An OpenAI-compatible endpoint rejects the *whole request* with a 400 on the first
