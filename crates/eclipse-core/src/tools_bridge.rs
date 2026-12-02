@@ -24,7 +24,7 @@
 //! nothing needs an `Arc` back into the registry. The output readers are their own tasks — a
 //! child that fills its stdout pipe must not stop serving its own requests.
 
-use crate::tools::{CallScope, ToolError, ToolRegistry};
+use crate::tools::{CallScope, ToolError};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -352,17 +352,11 @@ pub async fn call_over_bridge(name: &str, arguments: &str) -> (String, i32) {
     }
 }
 
-/// Does this registry have a bridge worth offering? Named once so the tool and the docs cannot
-/// disagree about when a script gets one.
-pub fn bridge_available(registry: &ToolRegistry) -> bool {
-    !registry.names().is_empty()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::Policy;
-    use crate::tools::{spawn, AllowAll, DenyAll, RunScope, Tool};
+    use crate::tools::{spawn, AllowAll, DenyAll, RunScope, Tool, ToolRegistry};
 
     struct Echo;
 

@@ -45,15 +45,27 @@ pub enum Applies {
     /// context files, the hooks.
     NextRun,
     /// The process that is serving reads it once, at startup: `[web]`, which is the address, the
-    /// token and the session lifetime of an `eclipse-web` that is already running.
+    /// token and the session lifetime of an `eclipse-web` that is already running, and `[gateway]`,
+    /// whose intervals are captured when `eclipse-gateway` starts (`#403`).
     RestartProcess,
+}
+
+/// Which sections a running process has already read.
+///
+/// `[gateway]`'s intervals are captured when `eclipse-gateway` starts, so a change to one is not
+/// "next run" — the separate process has to come up again for it to matter (`#403`).
+fn applies_to(section: &str) -> Applies {
+    match section {
+        "web" | "gateway" => Applies::RestartProcess,
+        _ => Applies::NextRun,
+    }
 }
 
 impl Applies {
     pub fn as_str(&self) -> &'static str {
         match self {
             Applies::NextRun => "next run",
-            Applies::RestartProcess => "restart the dashboard",
+            Applies::RestartProcess => "restart the background process",
         }
     }
 }
@@ -295,11 +307,7 @@ impl Config {
                     default: Some(default.clone()),
                     value,
                     secret: is_secret_key(key),
-                    applies: if section == "web" {
-                        Applies::RestartProcess
-                    } else {
-                        Applies::NextRun
-                    },
+                    applies: applies_to(section),
                     about: "",
                     choices: &[],
                 });
@@ -318,11 +326,7 @@ impl Config {
                 default: absent_default(section, key),
                 value,
                 secret: is_secret_key(key),
-                applies: if *section == "web" {
-                    Applies::RestartProcess
-                } else {
-                    Applies::NextRun
-                },
+                applies: applies_to(section),
                 about: "",
                 choices: &[],
             });
@@ -400,6 +404,18 @@ pub fn set_in_text(
             one_line(&e.to_string())
         )
     })?;
+    // `parse_text` reads the file; it does not run the route checks `load` runs. So a
+    // `vision.route` that names nothing was written happily and the *next* load failed (`#385`).
+    // Only the keys that name a route are checked here: refusing an unrelated edit because the
+    // file was already broken elsewhere would trap the person who is trying to fix it.
+    if names_a_route(&setting) {
+        checked.validate_routes().map_err(|e| {
+            format!(
+                "that would not load, so nothing was saved: {}",
+                one_line(&e.to_string())
+            )
+        })?;
+    }
     match checked.setting(&setting.path()) {
         Some(after) if after.value.as_ref() == Some(value) => Ok(edited),
         // An empty value *is* absence (`empty_is_none`, `Dotenv::load`), so `key = ""` proves itself
@@ -631,6 +647,16 @@ pub fn choices(path: &str) -> &'static [&'static str] {
         "update.track" => &["release", "develop"],
         _ => &[],
     }
+}
+
+/// Whether this key names a provider route, in the shape the checks care about.
+fn names_a_route(setting: &Setting) -> bool {
+    names_a_route_path(&setting.path())
+}
+
+fn names_a_route_path(path: &str) -> bool {
+    path.starts_with("provider.route")
+        || matches!(path, "provider.aux" | "provider.delegate" | "vision.route")
 }
 
 /// Comment `path` out of this config text, so the file falls back to its default.
@@ -865,6 +891,10 @@ mod tests {
         for (section, key, kind) in ABSENT_BY_DEFAULT {
             let path = format!("{section}.{key}");
             let sample = match kind {
+                // The three keys that name a route are validated by the command that writes them
+                // (`#385`), so the probe has to name a route that exists: `default` is the one
+                // `[provider]` itself provides.
+                Kind::Str if names_a_route_path(&path) => toml::Value::String("default".into()),
                 Kind::Str => toml::Value::String("probe".into()),
                 Kind::Integer => toml::Value::Integer(7),
                 Kind::Float => toml::Value::Float(0.5),
@@ -1067,5 +1097,50 @@ mod tests {
                 "{word} is a value the config accepts"
             );
         }
+    }
+
+    /// `#385`: a key that names a route is checked by the command that writes it. It used to be
+    /// written, and the *next* load failed — with the valid routes in the error, which is a fine
+    /// place to read them but not after the file has already been saved.
+    #[test]
+    fn a_route_typo_is_refused_by_the_command_that_writes_it() {
+        let err =
+            set_in_text("", "vision.route", &toml::Value::String("sigth".into())).unwrap_err();
+        assert!(
+            err.contains("names `sigth`") && err.contains("Routes that exist"),
+            "{err}"
+        );
+        // A route that exists is written.
+        assert!(set_in_text("", "vision.route", &toml::Value::String("default".into())).is_ok());
+        // And a key that names no route is not held hostage by an unrelated broken one.
+        let edited = set_in_text("", "agent.max_iterations", &toml::Value::Integer(40)).unwrap();
+        assert!(edited.contains("max_iterations = 40"));
+    }
+
+    /// `#403`: the gateway reads its intervals once, at startup, so a change to one is not "next
+    /// run" — the separate process has to come up again.
+    #[test]
+    fn a_gateway_key_says_restart_instead_of_next_run() {
+        let schema = Config::default();
+        for path in [
+            "gateway.check_interval_hours",
+            "gateway.api_session_ttl_hours",
+            "web.port",
+        ] {
+            let s = schema
+                .setting(path)
+                .unwrap_or_else(|| panic!("{path} exists"));
+            assert_eq!(
+                s.applies,
+                Applies::RestartProcess,
+                "{path} is read once by a process"
+            );
+        }
+        let s = schema.setting("agent.max_iterations").expect("a setting");
+        assert_eq!(s.applies, Applies::NextRun, "the agent is rebuilt per run");
+        assert_eq!(
+            Applies::RestartProcess.as_str(),
+            "restart the background process"
+        );
     }
 }
