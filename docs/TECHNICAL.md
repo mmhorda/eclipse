@@ -2876,6 +2876,12 @@ tell a headless call from a conversation, and `prune_api_sessions(cutoff_ms)` �
 `0` = keep) — deletes exactly those rows. A script polling the endpoint therefore reaches a steady
 state instead of growing `sessions.db` forever, and a pinned session is never swept.
 
+That tag is a precondition, not a courtesy: a call whose `begin_api` fails is answered 500 and does
+not run (`#395`). The alternative is a run whose row is created by the loop's own `append` as an
+ordinary conversation — out of the sweep's reach and indistinguishable from one a person had. Note
+that a *uniformly* broken store fails both statements, so the leak needs the failure to clear between
+them; the guard is what makes the invariant hold in that window.
+
 **Where the CLI fits.** `eclipse gateway install|run|stop|uninstall|status` lives in
 `crates/eclipse-cli/src/gateway_cli.rs`; `run` execs the sibling `eclipse-gateway` binary, and
 `install` points the unit at that sibling. Both go through `service_env`: `--profile` and `--config`

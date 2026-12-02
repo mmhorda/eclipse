@@ -214,7 +214,7 @@ fn failure(err: &eclipse_core::Error) -> (axum::http::StatusCode, &'static str, 
         _ => (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             "server_error",
-            "the gateway could not complete the run; the gateway log has the detail".to_string(),
+            "the gateway could not run the request; the gateway log has the detail".to_string(),
         ),
     }
 }
@@ -330,7 +330,17 @@ pub async fn chat_completions(
     // its own leavings.
     let session_id = agent.store().new_id();
     if let Err(e) = agent.store().begin_api(&session_id) {
+        // `#395`: the tag is the only thing that keeps this call's session out of the user's
+        // conversation list and inside `prune_api_sessions`, and the loop's `append` would create
+        // the row untagged if the run started anyway. A call that cannot be tagged is not worth
+        // running: it would leave a conversation nobody can tell from one a person had.
+        let (status, kind, message) = failure(&e);
         eprintln!("[api] could not tag session {session_id} as api: {e}");
+        return (
+            status,
+            Json(json!({"error": {"message": message, "type": kind}})),
+        )
+            .into_response();
     }
     let opts = eclipse_core::runtime::RunOptions {
         // `max_completion_tokens` is a token budget, not an iteration budget; the agent's own
