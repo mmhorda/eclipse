@@ -8,6 +8,10 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Fixed
 
+- **A replayed reply in a non-ASCII script no longer panics** (`#417`). The replay provider speaks a
+  recorded answer in two chunks, split at `text.len() / 2` — bytes, not characters — so a reply like
+  `日本語` (9 bytes) split at byte 4, inside `本`, and `--replay-cassette` died on a slice rather
+  than replaying. The split moves to the nearest character boundary below.
 - **A large payload no longer stops a plugin from starting** (`#371`). The whole call payload — and
   for `after` hooks the output — was copied into `ECLIPSE_ARGS`, and one environment string cannot
   exceed 131072 bytes: past it `spawn` failed with `E2BIG`, which every `before` hook reported as
