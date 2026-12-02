@@ -6,6 +6,14 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`replace_all` no longer panics on a needle that matches inside itself** (`#367`). A needle of
+  repeated lines (`x\nx\n` in a file of `x` lines) produced overlapping hits, and the walk that
+  applied them sliced `before[8..4]` — a panic out of a tool call and into the turn. The scan is
+  leftmost-first and non-overlapping, like `str::matches`, so a repeated pattern is one match at a
+  time rather than two shared bytes.
+
 ## [0.12.2] — 2026-12-02
 
 ### Fixed
