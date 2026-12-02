@@ -36,6 +36,19 @@ pub struct Describe {
 }
 
 impl Describe {
+    /// The describe route, as the planner needs to know it, from a route this config declares.
+    ///
+    /// This is the only place `local` and `sees` are decided (`#356`): a caller that builds the
+    /// struct field by field can hard-code `local: true` and nothing in [`Choice::plan`] will
+    /// notice, which is exactly how `allow_cloud` came not to fire.
+    pub fn of(route: &NamedRoute, profiles: &[ProviderProfile]) -> Self {
+        Self {
+            route: route.name.clone(),
+            sees: route_sees(&route.config, profiles),
+            local: is_local_url(&route.config.base_url),
+        }
+    }
+
     /// Resolve `[vision] route` against the routes this config declares.
     ///
     /// `None` when the key is empty **or** names nothing: a name that matches no route is a load
@@ -48,11 +61,7 @@ impl Describe {
             return None;
         }
         let route = resolve_route(cfg, name)?;
-        Some(Self {
-            route: route.name.clone(),
-            sees: route_sees(&route.config, profiles),
-            local: is_local_url(&route.config.base_url),
-        })
+        Some(Self::of(&route, profiles))
     }
 }
 
@@ -408,6 +417,23 @@ mod tests {
             c.pictures = 0;
             assert_eq!(c.plan(), Plan::Native, "{mode:?}");
         }
+    }
+
+    /// The one constructor the runtime uses for the describe route. A route off this machine must
+    /// come back remote, or `allow_cloud` can never fire (`#356`).
+    #[test]
+    fn a_describes_locality_is_read_from_its_own_url() {
+        let profiles: Vec<ProviderProfile> = Vec::new();
+        let route = |base: &str| NamedRoute {
+            name: "sight".into(),
+            config: ProviderConfig {
+                base_url: base.into(),
+                model: "m".into(),
+                ..Default::default()
+            },
+        };
+        assert!(Describe::of(&route("http://127.0.0.1:18011/v1"), &profiles).local);
+        assert!(!Describe::of(&route("https://api.openai.com/v1"), &profiles).local);
     }
 
     #[test]
