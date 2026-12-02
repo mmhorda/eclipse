@@ -2092,7 +2092,12 @@ directory. Two rules make it usable:
   `cat x | xargs /bin/rm` is caught, `echo done; rm -rf out` is caught, and a path does not hide a
   name because the last component is what is compared.
 - **Program position only.** A word is a program at the start of a segment and nowhere else, so
-  `grep -rn 'rm -rf' docs/` mentions the pattern without running it.
+  `grep -rn 'rm -rf' docs/` mentions the pattern without running it. What counts as the start is
+  past `VAR=value`, past the wrappers (`nohup`, `time`, `env`, `nice`, `xargs`), and past the
+  shell's own keywords (`do`, `then`, `else`, `elif`, `while`, `until`, `if`, `{`, `}`, `!`) — a
+  loop is where `rm` actually runs, and `for f in *.o; do rm "$f"; done` was read as `for`, `do`,
+  `done`. A leading `\` (`\rm`, which escapes an alias) and shell quotes (`'rm'`, `"rm"`) are
+  stripped before the name is compared, because the shell runs the same program either way.
 - **A shell is followed into its `-c`.** `bash -c "rm -rf ./target"` deletes the directory exactly
   as the bare command does, and it is the spelling a model reaches for as soon as there is a pipe,
   so the words after a `-c`-style flag are read as a command line of their own — up to
@@ -2103,7 +2108,10 @@ directory. Two rules make it usable:
   prompt in front of `bash -c "ls"` and teach the answer that a real `rm` then arrives on.
 
 Whole-command shapes catch what a program name cannot: `git push --force`, `curl … | sh`,
-`of=/dev/sda`, `chmod -R 777 /`. Deliberately absent: `cargo`, `npm`, `git status`, and a plain
+`of=/dev/sda`, `chmod -R 777 /`, `-delete`/`--delete` wherever it appears (`find . -delete` and
+`rsync -a --delete` were unremarked while only `find / -delete` was named), and a forced refspec —
+`git push origin +main` is `-f` spelled another way, and matched none of the flag shapes.
+Deliberately absent: `cargo`, `npm`, `git status`, and a plain
 `>` redirect — building, inspecting and writing inside the workspace are the job, and redirect
 targets are what `shell_isolate = "fs"` is for.
 
