@@ -160,7 +160,10 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
   point.
 - Per-session locks are in-process only: two runs on the same id in one process are
   serialised; two **processes** (e.g. the CLI and the dashboard) writing the same
-  session are not coordinated.
+  session are not coordinated. The wait for that in-process lock is raced against the
+  run's cancellation (`#400`): a turn queued behind another returns `Cancelled` as soon as
+  Stop, a closed tab or a SIGINT arrives, instead of running only after the turn ahead of
+  it finishes — and it therefore stops holding the surface's chat slot.
 - If a run was interrupted after an assistant tool-call message but before the results
   were stored, the next run appends an "interrupted before the tool finished" result for
   each unanswered call (`repair_dangling_tool_calls`) so the provider does not reject the

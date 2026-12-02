@@ -2272,7 +2272,14 @@ Rules, and an answer that breaks them is thrown away whole:
             }
             None => self.store.new_id(),
         };
-        let _guard = self.lock_session(&session_id).await;
+        // `#400`: this lock is a queue, and a turn waiting in it used to keep its cancellation
+        // unread — Stop, a dropped connection or a SIGINT did nothing until the turn ahead of it
+        // finished, while the waiting turn held whatever slot its surface had given it. A cancelled
+        // turn has nothing to run, so it does not need the lock at all.
+        let _guard = tokio::select! {
+            guard = self.lock_session(&session_id) => guard,
+            _ = cancel.cancelled() => return Err(Error::Cancelled),
+        };
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
@@ -4549,6 +4556,64 @@ mod tests {
             self.0.fetch_sub(1, SeqCst);
             Ok(Message::assistant("r"))
         }
+    }
+
+    /// `#400`: a turn queued behind another on the same session used to wait for the session lock
+    /// with its cancellation unread: Stop, a closed tab or a SIGINT did nothing until the turn ahead
+    /// of it finished, and the waiting turn kept the slot its surface had handed it meanwhile.
+    #[tokio::test]
+    async fn a_cancelled_turn_does_not_wait_for_the_one_ahead_of_it() {
+        struct Slow;
+        #[async_trait]
+        impl ChatProvider for Slow {
+            async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> Result<Message> {
+                tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+                Ok(Message::assistant("slow"))
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let agent = Arc::new(Agent::new(
+            Arc::new(Slow),
+            Arc::new(ToolRegistry::default()),
+            SessionStore::new(dir.path().join("sessions")),
+            "sys".into(),
+            3,
+        ));
+        let first = {
+            let agent = agent.clone();
+            tokio::spawn(async move { agent.run(Some("s"), "a", &DenyAll, &|_| {}).await })
+        };
+        // Let the first turn take the lock before the second asks for it.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let cancel = crate::cancel::Cancel::new();
+        let second = {
+            let agent = agent.clone();
+            let cancel = cancel.clone();
+            tokio::spawn(async move {
+                agent
+                    .run_cancellable_with(
+                        Some("s"),
+                        "b",
+                        &DenyAll,
+                        &|_| {},
+                        &cancel,
+                        &RunOptions::default(),
+                    )
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        cancel.cancel();
+        let queued = tokio::time::timeout(std::time::Duration::from_millis(300), second).await;
+        let queued = queued.expect("the queued turn did not notice Stop while the lock was held");
+        assert!(
+            matches!(queued.unwrap(), Err(Error::Cancelled)),
+            "a cancelled turn comes back cancelled"
+        );
+
+        first.await.unwrap().unwrap();
     }
 
     #[tokio::test]
