@@ -17,6 +17,18 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   refused at approval instead of discovered at 03:00; a `workdir` or `deliver` outside the
   workspace is refused, a `~` path is refused rather than resolved by the timer against another
   home, and a field sent with the wrong type is an error instead of being ignored.
+
+- **A picture is decoded and checked when it arrives** (`#381`, `#380`, `#379`, `#382`).
+  `ImagePart::from_data_url` sized the payload as three bytes per four base64 characters and never
+  decoded it, so `data:image/png;base64,` passed (the bound was three bytes) and an invalid or
+  mixed-up payload was stored for good and re-sent on every turn of that session. The payload is
+  decoded once now, the cap is the decoded length, and the bytes have to begin like the type the
+  data URL claims. The name is flattened to one line and capped at 100 characters, because it is
+  interpolated into the block a model reads; an unnamed picture used to fall back to the item's
+  value — the whole data URL in the message text, the store and the naming call. And the turn's
+  body cap is derived from the attachment rules instead of a flat 4 MiB that refused two honest
+  2 MB pictures with advice that does not apply to a picture.
+
 - **A `kill` that arrives the moment `/tasks` shows a run is caught** (`#432`). `follow_signals`
   spawned the `SIGTERM` stream inside a task, so the handler was installed whenever the runtime got
   round to polling it — sometimes after the entry already said `running`. A signal landing in that

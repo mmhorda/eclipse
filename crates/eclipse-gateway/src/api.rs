@@ -585,12 +585,12 @@ mod tests {
     fn an_image_part_becomes_a_picture_the_turn_carries() {
         let content = json!([
             {"type": "text", "text": "what does the sign say?"},
-            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
         ]);
         let images = images_of(Some(&content)).expect("a data URL is a picture");
         assert_eq!(images.len(), 1);
         assert_eq!(images[0].mime, "image/png");
-        assert_eq!(images[0].url, "data:image/png;base64,AAAA");
+        assert_eq!(images[0].url, "data:image/png;base64,iVBORw0KGgo=");
         // Named, not invented: the part carries no filename, and the description block needs one.
         assert_eq!(images[0].name, "picture");
 
@@ -615,7 +615,7 @@ mod tests {
         let sentence = images_of(Some(&content)).expect_err("a link is not a picture");
         assert!(sentence.contains("base64 data: URL"), "{sentence}");
 
-        let content = json!([{"type": "image_url", "image_url": {"url": "data:application/pdf;base64,AAAA"}}]);
+        let content = json!([{"type": "image_url", "image_url": {"url": "data:application/pdf;base64,iVBORw0KGgo="}}]);
         let sentence = images_of(Some(&content)).expect_err("a PDF is not a picture");
         assert!(
             sentence.contains("not a picture this build can carry"),
@@ -635,7 +635,7 @@ mod tests {
             role: "user".to_string(),
             content: Some(json!([
                 {"type": "text", "text": text},
-                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
             ])),
         };
         let messages = vec![with("earlier"), with("now")];
@@ -651,7 +651,7 @@ mod tests {
         let bare = vec![ApiMessage {
             role: "user".to_string(),
             content: Some(json!([
-                {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,iVBORw0KGgo="}},
             ])),
         }];
         let prompt = flatten_carrying(&bare, Some(0));
