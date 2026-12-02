@@ -25,6 +25,13 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   a quote is skipped.
 - **`docs/USER.md` says which surfaces redaction covers** (`#414`): tool results and the store, and
   not tool-call arguments, prompts, memory writes, cassettes or the dashboard's rendering of them.
+- **`/cron run` tells the child which config to read** (`#442`). The composer passed `--profile` and
+  never `--config`, so a session started with `eclipse --config somewhere.toml` fired its job against
+  whatever the default path resolved to — the job was found and listed from this process's root and
+  run against another. Both flags are global, and both now go before the subcommand.
+- **`session_search`'s truncation notice counts what is left** (`#421`). It printed the size of the
+  whole window, so a reader shown four of six messages was told six were left, and a model decides
+  whether to read further from exactly that number.
 
 ## [0.12.4] — 2026-12-02
 

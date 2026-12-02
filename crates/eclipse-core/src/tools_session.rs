@@ -39,7 +39,7 @@ impl SessionSearchTool {
         let mut out = String::new();
         out.push_str(heading);
         let mut used = heading.len();
-        for message in messages {
+        for (index, message) in messages.iter().enumerate() {
             let reference = match message.seq {
                 Some(seq) => format!("[#{seq}]"),
                 None => "[#?]".to_string(),
@@ -47,9 +47,12 @@ impl SessionSearchTool {
             let body = render_body(message, budget / 2);
             let line = format!("\n{reference} {}: {body}", role_name(message));
             if used + line.len() > budget {
+                // `#421`: this said `messages.len()`, the size of the whole window, so a reader
+                // that had already been shown four of six was told six were left and decided
+                // wrongly whether to read on. What is left is what was not rendered.
                 out.push_str(&format!(
                     "\n… {} more message(s) here; narrow the window or read further.",
-                    messages.len()
+                    messages.len() - index
                 ));
                 break;
             }
@@ -418,6 +421,37 @@ mod tests {
             call_id: None,
         };
         tool.call_scoped(args, &scope).await
+    }
+
+    /// `#421`: the notice said `messages.len()`, the size of the whole window, so a reader that had
+    /// already been shown four of six was told six were left — and a model decides whether to read
+    /// further from exactly that number. What is left is what was not rendered.
+    #[test]
+    fn the_truncation_notice_counts_what_is_left_not_the_whole_window() {
+        let tool = SessionSearchTool::new(fixture());
+        let messages: Vec<Message> = (0..6)
+            .map(|i| Message::user(format!("row {i} {}", "x".repeat(24))))
+            .collect();
+        // Small enough that the budget runs out part-way through, which is the only case where the
+        // notice exists at all.
+        let out = tool.render(&messages, "window:", 120);
+        let shown = out.matches("[#").count();
+        let rest = out
+            .split("… ")
+            .nth(1)
+            .and_then(|tail| tail.split(' ').next())
+            .and_then(|n| n.parse::<usize>().ok())
+            .unwrap_or_else(|| panic!("no truncation notice in {out:?}"));
+        assert!(
+            shown > 0 && shown < messages.len(),
+            "the test needs a partial window; shown {shown} of {}",
+            messages.len()
+        );
+        assert_eq!(
+            rest,
+            messages.len() - shown,
+            "the notice counts the remainder, not the window's size: {out:?}"
+        );
     }
 
     /// The whole reason the tool exists: a ref printed by a handoff has to read back.
