@@ -3029,6 +3029,19 @@ policy. `eclipse config keys` reports `medium` as both value and default on a fr
 `Dial::effort()` still returns only what a person asked for, so the request body keeps resolving the
 default through `Policy::resolve_at` rather than through the read-out.
 
+**`omit` is the sentinel that says "no field at all"** (`#278`). It is `ProviderConfig.reasoning_effort`
+holding the word `omit` — not a rung of the ladder and not a fifth `Kind`, because the two places that
+decide this are the file and the manifest's `[provider_profile.reasoning] default`, and both already
+speak the key's vocabulary. `Policy::resolve_at` answers it **before** the ladder and before the off
+switch (`Wire::Omit(Omitted::AskedToOmit)`, "not sent: asked for no field on this route"), so no clamp
+can turn it into a level that is sent; a policy with no dial at all still answers `NoPolicy`, because
+"there is no field" and "you asked for none" are different facts. `reasoning::is_omit` is the one
+predicate: `policy.vocabulary()` never offers the word (an offered word goes on the wire — `#275`),
+`/reasoning` and `POST /api/reasoning` accept it where a level goes, and an undeclared backend
+(`Reasoning::Undeclared`) must **not** be handed the literal string, which is what
+`an_undeclared_backend_is_not_sent_the_word_omit` pins. `none` is unchanged: it is a value the model
+reads, and on a wire without an off switch it is still a refusal.
+
 **The effort is read per request, not per client.** `reasoning::Dial` (an `Arc`) holds the configured
 level and an `Option<Option<String>>` session override; `OpenAiProvider::request_body_with` asks it for
 every body, so `/reasoning high` takes effect without a rebuild. The `Agent` owns the dial and hands a

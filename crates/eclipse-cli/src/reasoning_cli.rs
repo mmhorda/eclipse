@@ -74,9 +74,6 @@ impl Mode {
     }
 }
 
-/// The effort words a person may type, in ladder order, for `/help` and for a refusal.
-pub const EFFORT_WORDS: &[&str] = reasoning::LADDER;
-
 /// Parse the argument of `/reasoning`.
 ///
 /// Accepts one word (`high`), two (`--global high`, `clamp 200`), and the display words. Anything
@@ -115,12 +112,13 @@ pub fn is_display(arg: &str) -> bool {
 
 fn checked_level(word: &str) -> Result<String, String> {
     let level = word.trim().to_lowercase();
-    if reasoning::is_level(&level) {
+    if reasoning::is_level(&level) || reasoning::is_omit(&level) {
         return Ok(level);
     }
     Err(format!(
-        "{word:?} is not a level; the ladder is {}",
-        reasoning::LADDER.join(" · ")
+        "{word:?} is not a level; the ladder is {}, or {} for no field at all",
+        reasoning::LADDER.join(" · "),
+        reasoning::OMIT
     ))
 }
 
@@ -144,8 +142,12 @@ pub fn report(in_force: &InForce, display: Mode) -> String {
     out.push_str(&format!("  display          {}\n", display.word()));
     out.push('\n');
     out.push_str("levels: ");
-    out.push_str(&EFFORT_WORDS.join(" · "));
+    out.push_str(&reasoning::LADDER.join(" · "));
     out.push('\n');
+    out.push_str(&format!(
+        "{}: send no reasoning field at all (not the same as `none`, which turns thinking off)\n",
+        reasoning::OMIT
+    ));
     out.push_str(
         "note: `/reasoning high` is this session; `--global high` writes config.toml; `default` \n\
          drops the session override; `show` · `hide` · `clamp <n>` change what is drawn",
@@ -289,6 +291,30 @@ mod tests {
         }
         assert_eq!(parse("default"), Ok(Change::Reset));
         assert_eq!(parse("--global high"), Ok(Change::Global("high".into())));
+    }
+
+    /// `#278`: `omit` is accepted where a level goes, in both forms, and the report says what it
+    /// separates it from.
+    #[test]
+    fn omit_is_a_word_slash_reasoning_accepts() {
+        assert_eq!(parse("omit"), Ok(Change::Effort("omit".into())));
+        assert_eq!(parse("  OMIT "), Ok(Change::Effort("omit".into())));
+        assert_eq!(parse("--global omit"), Ok(Change::Global("omit".into())));
+        let shown = report(
+            &InForce {
+                label: "not sent".into(),
+                in_force: "not sent (this session; config.toml says medium)".into(),
+                session: true,
+                by_default: false,
+                resolved: "not sent: asked for no field on this route".into(),
+            },
+            Mode::Folded,
+        );
+        assert!(shown.contains("omit"), "{shown}");
+        assert!(
+            shown.contains("not the same as `none`"),
+            "the two words are told apart where a person picks one: {shown}"
+        );
     }
 
     /// A typo that silently does nothing is the worst outcome for a knob, so every refusal names

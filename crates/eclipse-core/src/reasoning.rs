@@ -42,6 +42,20 @@ pub fn is_level(word: &str) -> bool {
     LADDER.contains(&word.trim().to_lowercase().as_str())
 }
 
+/// The word that says "put no reasoning field on the wire at all".
+///
+/// Deliberately *not* a rung of [`LADDER`]: `none` is the off switch — it asks the model to stop
+/// thinking and puts a field on the wire — while `omit` sends nothing and leaves the endpoint's own
+/// default in charge (`#278`). It is a word in the same place, because the two settings that decide
+/// this are the file and the profile, and a second key for one knob would need a precedence rule
+/// every surface has to honour forever.
+pub const OMIT: &str = "omit";
+
+/// Whether this word is the "send no field" sentinel rather than a level.
+pub fn is_omit(word: &str) -> bool {
+    word.trim().to_lowercase() == OMIT
+}
+
 fn rank(level: &str) -> Option<usize> {
     LADDER.iter().position(|l| *l == level)
 }
@@ -151,6 +165,11 @@ pub enum Omitted {
     NotOnThisWire,
     /// Nothing was asked and the policy declares no default.
     NothingAsked,
+    /// Somebody decided, deliberately, that this route carries no reasoning field — the `omit`
+    /// sentinel, in the file, in a profile's default, or from `/reasoning` for one session
+    /// (`#278`). A different sentence from [`Omitted::NothingAsked`]: that one is an absence
+    /// nobody chose.
+    AskedToOmit,
 }
 
 impl Wire {
@@ -302,6 +321,12 @@ impl Policy {
         let Some(asked) = asked.or_else(|| self.default_effort().map(str::to_string)) else {
             return Wire::Omit(Omitted::NothingAsked);
         };
+        // Before the ladder, and before the off switch: the sentinel is not a level any wire is
+        // asked to take, it is the absence of the field, so nothing may clamp it into something
+        // that is sent.
+        if is_omit(&asked) {
+            return Wire::Omit(Omitted::AskedToOmit);
+        }
         if asks_off(&asked, self) {
             return match self.off_wire(base_url) {
                 Some(Wire::Body(fragment)) => Wire::Body(fragment),
@@ -370,6 +395,9 @@ impl Policy {
                 format!("not sent: {asked} is not a level this backend takes")
             }
             Wire::Omit(Omitted::NothingAsked) => "not sent: nothing asked".to_string(),
+            Wire::Omit(Omitted::AskedToOmit) => {
+                "not sent: asked for no field on this route".to_string()
+            }
             Wire::Omit(Omitted::NoPolicy) => "no reasoning control on this backend".to_string(),
         }
     }
@@ -595,20 +623,29 @@ impl Dial {
         let session_level = session.clone();
         drop(session);
         match session_level {
-            // `/reasoning <level>`: the session's own answer, and it says so.
+            // `/reasoning <level>`: the session's own answer, and it says so. `omit` is a word a
+            // session may choose (`#278`), and the report calls the outcome what it is.
             Some(Some(level)) => {
+                let label = (!is_omit(&level)).then(|| level.clone());
+                let word = shown(label.as_deref());
                 let said = match self.configured() {
-                    Some(configured) => {
-                        format!("{level} (this session; config.toml says {configured})")
+                    Some(configured) if is_omit(configured) => {
+                        format!("{word} (this session; config.toml asks for no field)")
                     }
-                    None => format!("{level} (this session; config.toml sets nothing)"),
+                    Some(configured) => {
+                        format!("{word} (this session; config.toml says {configured})")
+                    }
+                    None => format!("{word} (this session; config.toml sets nothing)"),
                 };
-                (Some(level), said)
+                (label, said)
             }
             // `/reasoning default` after an override, or an override that asked for nothing:
             // the session decided, and what it decided is "no field".
             Some(None) => {
                 let said = match self.configured() {
+                    Some(configured) if is_omit(configured) => {
+                        format!("{NOT_SENT} (this session; config.toml asks for no field)")
+                    }
                     Some(configured) => {
                         format!("{NOT_SENT} (this session; config.toml says {configured})")
                     }
@@ -617,10 +654,17 @@ impl Dial {
                 (None, said)
             }
             None => match self.configured() {
+                Some(configured) if is_omit(configured) => {
+                    (None, format!("{NOT_SENT} (config.toml asks for no field)"))
+                }
                 Some(configured) => (Some(configured.to_string()), configured.to_string()),
                 // Nobody set it: the route's declared default is the shipped answer, and the
                 // wording says so rather than pretending the file named it.
                 None => match clean(default) {
+                    Some(level) if is_omit(&level) => (
+                        None,
+                        format!("{NOT_SENT} (this backend's default; config.toml sets nothing)"),
+                    ),
                     Some(level) => (
                         Some(level.clone()),
                         format!("{level} (this backend's default; config.toml sets nothing)"),
@@ -630,6 +674,12 @@ impl Dial {
             },
         }
     }
+}
+
+/// What a report calls a level: the level itself, or `not sent` when there is none — which is what
+/// the `omit` sentinel resolves to (`#278`).
+fn shown(level: Option<&str>) -> String {
+    level.unwrap_or(NOT_SENT).to_string()
 }
 
 /// A level as the dial holds them: trimmed, lowercased, empty means absent.
@@ -738,6 +788,79 @@ pub fn sentence(control: Option<&crate::provider::Reasoning>, level: Option<&str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `#278`: the sentinel answers before the ladder, so no policy can clamp it into a level that
+    /// is sent — and the sentence says it was a decision, not an absence.
+    #[test]
+    fn the_omit_sentinel_is_answered_before_the_ladder_and_says_so() {
+        for policy in [Policy::openai(), Policy::llamacpp()] {
+            assert_eq!(
+                policy.resolve(Some(OMIT)),
+                Wire::Omit(Omitted::AskedToOmit),
+                "resolve({OMIT}) on a policy with a dial"
+            );
+        }
+        // A backend with no dial at all keeps its own answer: there is no field for the operator
+        // to omit, and saying "asked for no field" would hide that the model has no control.
+        assert_eq!(
+            Policy::default().resolve(Some(OMIT)),
+            Wire::Omit(Omitted::NoPolicy)
+        );
+        assert_eq!(
+            Policy::openai().describe(Some(OMIT)),
+            "not sent: asked for no field on this route"
+        );
+        // Not a level: nothing may reach it by clamping, and the menu must not offer it (the
+        // vocabulary test above holds that an offered word goes on the wire).
+        assert!(!is_level(OMIT));
+        assert!(is_omit("  OMIT "));
+        assert!(!is_omit("none"));
+        for policy in [Policy::openai(), Policy::llamacpp()] {
+            assert!(!policy.vocabulary().iter().any(|w| w == OMIT), "{policy:?}");
+        }
+    }
+
+    /// A profile may ship the sentinel as its default: the route then carries no field unless a
+    /// session asks for a level, which is how an operator keeps a config quiet without Rust.
+    #[test]
+    fn a_profile_default_of_omit_carries_no_field() {
+        let mut policy = Policy::openai();
+        policy.default = Some(OMIT.to_string());
+        assert_eq!(policy.resolve(None), Wire::Omit(Omitted::AskedToOmit));
+        assert_eq!(
+            policy.describe(None),
+            "not sent: asked for no field on this route"
+        );
+        // And a session still outranks it, which is the point of a default rather than a switch.
+        assert_eq!(
+            policy.resolve(Some("high")),
+            Wire::Set(serde_json::Value::String("high".into()))
+        );
+    }
+
+    /// The read-out's wording for a session that asked for no field: `not sent`, with the file's
+    /// own answer beside it — never the word `omit`, which is a spelling rather than a state.
+    #[test]
+    fn a_session_that_asked_for_no_field_reports_not_sent() {
+        let dial = Dial::new(Some(SHIPPED_DEFAULT.to_string()));
+        dial.set_session(Some(OMIT.to_string()));
+        let report = dial.in_force_report(Some(SHIPPED_DEFAULT));
+        assert_eq!(report.label, NOT_SENT);
+        assert_eq!(
+            report.in_force,
+            format!("{NOT_SENT} (this session; config.toml says {SHIPPED_DEFAULT})")
+        );
+        assert!(report.session);
+
+        // The same word written into the file, with no session override.
+        let configured = Dial::new(Some(OMIT.to_string()));
+        let report = configured.in_force_report(Some(SHIPPED_DEFAULT));
+        assert_eq!(report.label, NOT_SENT);
+        assert_eq!(
+            report.in_force,
+            format!("{NOT_SENT} (config.toml asks for no field)")
+        );
+    }
 
     /// `#275`: the menu may only offer what the wire takes. `openai` has no off switch —
     /// `reasoning_effort: "none"` is a 400 there — and `llamacpp` has one, whatever shape it takes.
