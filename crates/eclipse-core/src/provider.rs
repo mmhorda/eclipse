@@ -676,8 +676,12 @@ impl OpenAiProvider {
                 }
             }
             Reasoning::Undeclared => {
-                if let Some(level) = &asked {
-                    body["reasoning_effort"] = json!(level);
+                // `omit` is not a value an undeclared backend was asked to take — it is the
+                // absence of the field, and sending the word would be the opposite (`#278`).
+                if let Some(level) = asked.as_deref() {
+                    if !crate::reasoning::is_omit(level) {
+                        body["reasoning_effort"] = json!(level);
+                    }
                 }
             }
         }
@@ -2638,6 +2642,42 @@ mod tests {
             .request_body(&[Message::user("hi")], &[])
             .get("reasoning_effort")
             .is_none());
+    }
+
+    /// `#278`: after `#276` made an absent `reasoning_effort` mean the profile's default, there was
+    /// no way to say "put no field on the wire". `omit` is that word, and every declared profile
+    /// answers it the same way — asserted against the body, which is the only witness.
+    #[test]
+    fn omit_puts_no_reasoning_field_on_the_wire_on_every_declared_profile() {
+        for (profile, model) in [
+            ("provider-profile-llamacpp", "mmnuc/inkling-2-mini"),
+            ("provider-profile-ollama-cloud", "gpt-oss:120b"),
+        ] {
+            assert_eq!(
+                shipped_effort(profile, model, Some("omit")),
+                json!(null),
+                "{profile} was asked for no field"
+            );
+            assert_ne!(
+                shipped_effort(profile, model, Some("omit")),
+                shipped_effort(profile, model, Some("none")),
+                "{profile}: `omit` and `none` are two outcomes, not one"
+            );
+        }
+    }
+
+    /// The other half of the same claim: a backend nobody declared is sent a level verbatim, and
+    /// `omit` is not a level — sending the word would be the opposite of what it asks.
+    #[test]
+    fn an_undeclared_backend_is_not_sent_the_word_omit() {
+        let c = cfg("http://h/v1");
+        let dial = std::sync::Arc::new(crate::reasoning::Dial::new(Some("omit".into())));
+        let p = OpenAiProvider::with_dial(&c, &[], Some(dial)).unwrap();
+        let body = p.request_body(&[Message::user("hi")], &[]);
+        assert!(
+            body.get("reasoning_effort").is_none(),
+            "an undeclared backend carries no field: {body}"
+        );
     }
 
     /// A level the wire does not have is never sent as itself, and a model with no graded dial gets

@@ -1553,6 +1553,26 @@ on itself: `request` holds the state mutex and `ensure` runs inside it, and `std
 not reentrant. Publishing after the handshake is also better behaviour — a server that cannot say
 hello is one problem at startup, not a mystery on the first call.
 
+**Two transports, and `Conn` is where they meet** (`#502`). `Conn` became an enum:
+`Conn::Pipe(Pipe)` keeps the child, its stdin and the reader channel exactly as they were, and
+`Conn::Http(Http)` holds a client, the URL, the token and — once the server issues one — the
+`Mcp-Session-Id`. Everything above `Conn` is unchanged, which is the point: `list_tools`,
+`call_tool` and the policy machinery never learn which transport they are on, and the stdio tests did
+not move. `request` dispatches to `exchange_pipe` (which returns whether the exchange *poisoned* the
+pipe, so the drop that kills the process stays in one place) or `exchange_http` (which has nothing to
+poison — the next post just happens). `Spec::validate` is the single check on a `[[mcp]]` entry: an
+HTTP entry that names `command`, or a stdio entry that names `url`, is refused at load with a message
+naming both, because a half-ignored setting looks configured and is not.
+
+**The async client is confined to one thread.** This module is synchronous because a pipe gives it
+no choice, while `reqwest` is async. `Server::post` therefore hands the exchange to a thread that
+builds a current-thread runtime, runs the request and sends the answer back over a channel; the
+calling thread waits on it with the same `CANCEL_TICK` loop the pipe uses, so cancellation and
+timeouts behave the same on both transports — which is what the issue asked for and what a
+`block_on` inside a borrowed future could not have given without dragging `'static` bounds through
+every call site. A 4xx/5xx is reported as **the status and the body**, not as a dead process: there
+is no stderr to harvest and no pid to reap.
+
 **Timeouts kill, because a read cannot be interrupted.** Std gives no read timeout on a pipe, so a
 reader thread parses each line and forwards it over a channel, and a call is a `recv_timeout`
 filtering on its id (notifications and stale answers share the pipe). On timeout the connection —
@@ -3042,6 +3062,19 @@ knows before it is asked anything — safe here and not in `#245`, where the sub
 after the configured sentence and before the `AGENT.md` layers, so `off` leaves exactly the prompt
 plus the files. The whole library is held under `MAX_CHARS` (4000) by a test because it rides in the
 cached prefix of every request: a prefix that changes between sessions is a prefix no cache helps.
+
+**`omit` is the sentinel that says "no field at all"** (`#278`). It is `ProviderConfig.reasoning_effort`
+holding the word `omit` — not a rung of the ladder and not a fifth `Kind`, because the two places that
+decide this are the file and the manifest's `[provider_profile.reasoning] default`, and both already
+speak the key's vocabulary. `Policy::resolve_at` answers it **before** the ladder and before the off
+switch (`Wire::Omit(Omitted::AskedToOmit)`, "not sent: asked for no field on this route"), so no clamp
+can turn it into a level that is sent; a policy with no dial at all still answers `NoPolicy`, because
+"there is no field" and "you asked for none" are different facts. `reasoning::is_omit` is the one
+predicate: `policy.vocabulary()` never offers the word (an offered word goes on the wire — `#275`),
+`/reasoning` and `POST /api/reasoning` accept it where a level goes, and an undeclared backend
+(`Reasoning::Undeclared`) must **not** be handed the literal string, which is what
+`an_undeclared_backend_is_not_sent_the_word_omit` pins. `none` is unchanged: it is a value the model
+reads, and on a wire without an off switch it is still a refusal.
 
 **The effort is read per request, not per client.** `reasoning::Dial` (an `Arc`) holds the configured
 level and an `Option<Option<String>>` session override; `OpenAiProvider::request_body_with` asks it for

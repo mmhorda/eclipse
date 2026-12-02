@@ -1995,9 +1995,12 @@ pub(crate) async fn apply_reasoning(
             }
             // Refused where the route cannot take it, with the policy's own sentence (`#275`): a
             // click that is clamped or dropped in silence is the thing the menu exists to stop.
+            // `omit` is exempt: it is not a level the wire is asked to take, it is the absence of
+            // the field, so every route can be told it and nothing can refuse it (`#278`).
+            let omit = eclipse_core::reasoning::is_omit(&level);
             match agent.reasoning_control() {
                 Some(Reasoning::Policy(policy)) => {
-                    if matches!(policy.resolve(Some(&level)), Wire::Omit(_)) {
+                    if !omit && matches!(policy.resolve(Some(&level)), Wire::Omit(_)) {
                         return Err((
                             StatusCode::BAD_REQUEST,
                             format!(
@@ -2009,16 +2012,18 @@ pub(crate) async fn apply_reasoning(
                     }
                 }
                 Some(Reasoning::Off) => {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        "no reasoning control on this model: it has no field to carry a level"
-                            .to_string(),
-                    ));
+                    if !omit {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            "no reasoning control on this model: it has no field to carry a level"
+                                .to_string(),
+                        ));
+                    }
                 }
                 // An undeclared backend is sent a level verbatim, so the only thing to check is
                 // that the word is one of ours — the ladder `/reasoning` accepts in the terminal.
                 Some(Reasoning::Undeclared) => {
-                    if !eclipse_core::reasoning::is_level(&level) {
+                    if !omit && !eclipse_core::reasoning::is_level(&level) {
                         return Err((
                             StatusCode::BAD_REQUEST,
                             format!(
@@ -7972,15 +7977,38 @@ mod tests {
         assert_eq!(r.status(), StatusCode::OK);
         let _ = text(r).await;
 
-        let seen = seen.lock().unwrap().clone();
-        assert_eq!(seen.len(), 1, "one request for the turn: {seen:?}");
+        let first = seen.lock().unwrap().clone();
+        assert_eq!(first.len(), 1, "one request for the turn: {first:?}");
         assert_eq!(
-            seen[0]["reasoning_effort"],
+            first[0]["reasoning_effort"],
             json!("none"),
             "the off is the policy's own word on this wire: {:?}",
-            seen[0]
+            first[0]
         );
         assert!(agent.reasoning().overridden(), "still a session dial");
+
+        // `#278`: `omit` is not a level, it is the absence of the field — accepted on every route,
+        // including the ones that would refuse `none`, and the body afterwards has no key at all.
+        let r = app
+            .clone()
+            .oneshot(reasoning_req(json!({ "level": "omit" })))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "omit on the route with a dial");
+        let r = app
+            .clone()
+            .oneshot(chat_req(json!({ "message": "now quiet" })))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let _ = text(r).await;
+        let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2, "one request per turn: {bodies:?}");
+        assert!(
+            bodies[1].get("reasoning_effort").is_none(),
+            "asked for no field, and none is sent: {:?}",
+            bodies[1]
+        );
 
         // A route with no off switch refuses the flip instead of sending a level it would 400 on,
         // and the body afterwards is the one the file named.
@@ -8006,6 +8034,18 @@ mod tests {
         );
         let why = text(r).await;
         assert!(why.contains("not a level this backend takes"), "{why}");
+
+        // ...but `omit` is not that flip: nothing is sent, so there is nothing to refuse.
+        let r = app
+            .clone()
+            .oneshot(reasoning_req(json!({ "level": "omit" })))
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            StatusCode::OK,
+            "a route with no off switch can still be told to send nothing"
+        );
     }
 
     /// `#293`, the page's half. The row is a switch in every state, the levels are drawn from the
