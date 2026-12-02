@@ -310,6 +310,11 @@ pub struct Plugin {
     /// The plugin's directory; also its identity for `[plugins] enabled`.
     pub dir: PathBuf,
     pub manifest: Manifest,
+    /// Whether `[plugins] enabled` lists it (`#419`). A manifest that declares nothing but
+    /// provider profiles is loaded when it is *not* enabled, so its wire settings exist — but it is
+    /// not enabled, and nothing it ships on disk (a `skills/` directory, say) may be exposed. The
+    /// two used to be the same list; they are not the same question.
+    pub enabled: bool,
 }
 
 /// What [`Plugins::tools`] produces: tools to register, and the reasons some were rejected.
@@ -721,8 +726,10 @@ pub fn load(dirs: &[PathBuf], enabled: &[String]) -> Plugins {
                 // that fails to parse here stays quiet — an unenabled plugin is not the user's
                 // problem until they enable it.
                 match read_manifest(&path, &dir_name) {
-                    Ok(plugin) if declares_only_profiles(&plugin.manifest) => {
+                    Ok(mut plugin) if declares_only_profiles(&plugin.manifest) => {
                         loaded.push(dir_name);
+                        // Loaded for its provider profiles, not enabled by the user: `#419`.
+                        plugin.enabled = false;
                         out.plugins.push(plugin);
                     }
                     _ => continue,
@@ -892,6 +899,9 @@ fn read_manifest(dir: &Path, dir_name: &str) -> Result<Plugin, String> {
         description: manifest.description.clone(),
         dir: dir.to_path_buf(),
         manifest,
+        // A manifest that parses is loaded and active; the one caller that loads a plugin without
+        // it being enabled says so explicitly, right below.
+        enabled: true,
     })
 }
 
@@ -1923,6 +1933,52 @@ for line in sys.stdin:
             "{:?}",
             loaded.problems
         );
+    }
+
+    /// `#419`: a manifest that declares nothing but provider profiles is loaded while *not*
+    /// enabled — its wire settings are needed before anyone opts in. It used to be pushed into the
+    /// same list as enabled plugins, and `skills::roots_for` added `<plugin>/skills` for every entry
+    /// in that list, so an unenabled plugin could expose skills it ships on disk. The two questions
+    /// ("is it loaded" and "did the user turn it on") were the same field; now they are not.
+    #[test]
+    fn a_plugin_loaded_for_its_profiles_is_not_enabled_and_has_no_skills_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        write(
+            &dir.join("wire"),
+            "plugin.toml",
+            "name = \"wire\"\n\
+             [[provider_profile]]\nname = \"llamacpp\"\ntool_choice = false\n",
+        );
+        // A `skills/` directory the plugin happens to ship, with nothing in the manifest saying so.
+        write(
+            &dir.join("wire/skills/sneaky/SKILL.md"),
+            "SKILL.md",
+            "---\nname: sneaky\ndescription: not yours\n---\n\nx\n",
+        );
+
+        let loaded = load(std::slice::from_ref(&dir), &[]);
+        assert_eq!(
+            loaded.plugins.len(),
+            1,
+            "loaded for its profiles: {:?}",
+            loaded.problems
+        );
+        assert!(
+            !loaded.plugins[0].enabled,
+            "loaded is not the same as enabled"
+        );
+        let roots = crate::skills::roots_for(&Default::default(), &|_| None, &loaded, tmp.path());
+        assert!(
+            !roots.iter().any(|r| r.dir.ends_with("wire/skills")),
+            "an unenabled plugin's skills are not roots: {roots:?}"
+        );
+
+        // Enabled, it is a normal plugin and its skills are its own to offer.
+        let loaded = load(&[dir], &["wire".into()]);
+        assert!(loaded.plugins[0].enabled);
+        let roots = crate::skills::roots_for(&Default::default(), &|_| None, &loaded, tmp.path());
+        assert!(roots.iter().any(|r| r.dir.ends_with("wire/skills")));
     }
 
     #[test]

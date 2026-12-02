@@ -14,6 +14,13 @@ versioning once it reaches 1.0; before that, minor versions may break things.
   made a `text` that is *not a string* take the same path, so `{"action": "patch", "old": "x",
   "text": 5}` deleted an entry silently, under an `allow` policy with no prompt and no undo. Absent
   (or null) still deletes; anything else is refused with a message saying so.
+- **A plugin that is not enabled cannot expose its skills** (`#419`). A manifest that declares
+  nothing but provider profiles is loaded while *not* enabled — its wire settings are needed before
+  anyone opts in — and it was pushed into the same list as enabled plugins, which
+  `skills::roots_for` walked to add `<plugin>/skills` for every entry. A user-installed plugin with
+  a `skills/` directory on disk therefore had its skills visible without being turned on. `Plugin`
+  now carries `enabled`, set false on the profile-only path, and only an enabled plugin's skills are
+  roots.
 - **`read_file` refuses a FIFO instead of hanging the turn** (`#416`). The "not a regular file" check
   ran *after* `open(2)`, and opening a FIFO with no writer blocks until somebody writes — so the check
   was never reached, the tool call and the turn hung, and a blocking-pool thread went with them.

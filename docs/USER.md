@@ -2101,7 +2101,9 @@ sends: low → low · medium → medium · high → high · minimal → low · x
 with `profile = "llamacpp"` (or `"ollama-cloud"`). A manifest that declares nothing but provider
 profiles is loaded without being listed in `[plugins] enabled`: it cannot run anything, and one that
 is silently not loaded is a `/reasoning` that reports "no control" about a backend somebody already
-described.
+described. "Loaded" is not "enabled" there, and the difference is visible: a plugin loaded for its
+profiles gets no hooks, no tools, no prompt fragments and **no skills** — a `skills/` directory it
+ships stays invisible until you enable it.
 
 The levels in the shipped llama.cpp manifest were measured, not assumed: Inkling 2 Mini and PC1's
 125B answer a graded `reasoning_effort` (`low` thinks visibly less than `high`), gemma-4-12b-it-qat

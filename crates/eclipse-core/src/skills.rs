@@ -114,7 +114,10 @@ pub fn roots_for(cfg: &Config, env: EnvFn, plugins: &Plugins, workspace: &Path) 
         source: Source::Workspace,
         dir: workspace.join(".eclipse").join("skills"),
     });
-    for plugin in &plugins.plugins {
+    // `#419`: only a *enabled* plugin's skills are roots. A plugin loaded for nothing but its
+    // provider profiles is not enabled, and a `skills/` directory it happens to ship must not
+    // become visible just because the manifest was parsed for its wire settings.
+    for plugin in plugins.plugins.iter().filter(|p| p.enabled) {
         roots.push(Root {
             source: Source::Plugin(plugin.name.clone()),
             dir: plugin.dir.join("skills"),
