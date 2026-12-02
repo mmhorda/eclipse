@@ -892,24 +892,51 @@ impl Tool for ReadFile {
     async fn call(&self, args: Value) -> Result<String, ToolError> {
         let path = confine(&self.root, str_arg(&args, "path")?)?;
         let fail = |e: std::io::Error| ToolError::Failed(format!("{}: {e}", path.display()));
-        let file = tokio::fs::File::open(&path).await.map_err(fail)?;
-        if !file.metadata().await.map_err(fail)?.is_file() {
+        // `#416`: `open(2)` on a FIFO with no writer blocks until somebody writes, so the check came
+        // after the one call that could never return — the tool call and the turn hung, and a pool
+        // thread went with them. `/dev/stdin` is only one spelling of that; a FIFO inside the
+        // workspace is confined like any other path. Stat first, refuse what is not a regular file,
+        // and open only what passed. (A file swapped between the two calls is a race this heuristic
+        // does not try to win: the alternative is `O_NONBLOCK` and a read loop that means nothing to
+        // this tool.)
+        let meta = tokio::fs::metadata(&path).await.map_err(fail)?;
+        if !meta.is_file() {
             return Err(ToolError::Failed(format!(
                 "{}: not a regular file",
                 path.display()
             )));
         }
+        let file = tokio::fs::File::open(&path).await.map_err(fail)?;
         // Read one byte past the cap so the registry can tell the output was cut.
         let mut buf = Vec::new();
         file.take(self.max_bytes as u64 + 1)
             .read_to_end(&mut buf)
             .await
             .map_err(fail)?;
-        if buf.len() > self.max_bytes {
-            return Ok(String::from_utf8_lossy(&buf).into_owned());
+        // `#416`: the cap is a byte count, so the cut can land inside a character — and the old
+        // code answered that with lossy text while a *smaller* binary file was an error. Same file,
+        // same content, two answers depending on size: a big binary came back as garbage the model
+        // then reasoned about. Now the rule is the file's, not the cut's: what is not UTF-8 is an
+        // error, and the one exception is the character this tool cut in half, whose text is kept.
+        let cut = buf.len() > self.max_bytes;
+        match String::from_utf8(buf) {
+            Ok(text) => Ok(text),
+            Err(e) if cut && e.utf8_error().error_len().is_none() => {
+                // The cut fell inside a character — `error_len() == None` means "input ended
+                // mid-sequence", which is this tool's doing and not the file's. Keep the text and
+                // leave one replacement character where the cut landed, so the string is still past
+                // the cap and the registry marks it as cut rather than passing a silently shorter
+                // file off as the whole one.
+                let valid = e.utf8_error().valid_up_to();
+                let mut bytes = e.into_bytes();
+                bytes.truncate(valid);
+                Ok(format!("{}\u{FFFD}", String::from_utf8_lossy(&bytes)))
+            }
+            Err(_) => Err(ToolError::Failed(format!(
+                "{}: not valid UTF-8",
+                path.display()
+            ))),
         }
-        String::from_utf8(buf)
-            .map_err(|_| ToolError::Failed(format!("{}: not valid UTF-8", path.display())))
     }
 }
 
@@ -2492,6 +2519,68 @@ mod tests {
         assert!(out.output.len() < 100);
         let out = r.dispatch("read_file", r#"{"path":"d"}"#, &DenyAll).await;
         assert!(out.is_error && out.output.contains("not a regular"));
+    }
+
+    /// `#416`: `open(2)` on a FIFO with no writer blocks until somebody writes — and the "not a
+    /// regular file" check ran *after* the open, so it was never reached. The call hung, so did the
+    /// turn, and a blocking-pool thread went with it. A workspace-local FIFO is confined like any
+    /// other path, which is why this is reachable at all.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_fifo_is_refused_instead_of_hanging_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(std::process::Command::new("mkfifo")
+            .arg(dir.path().join("pipe"))
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false));
+        let r = builtin(dir.path(), |_| {});
+        let out = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            r.dispatch("read_file", r#"{"path":"pipe"}"#, &DenyAll),
+        )
+        .await
+        .expect("a FIFO must not block the read");
+        assert!(out.is_error, "{}", out.output);
+        assert!(out.output.contains("not a regular"), "{}", out.output);
+    }
+
+    /// The other half of `#416`: the cap is a byte count, so a cut can land inside a character —
+    /// and a binary file used to come back as lossy garbage when it was over the cap while the same
+    /// content under the cap was an error.
+    #[tokio::test]
+    async fn a_binary_file_is_not_text_at_any_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut binary = vec![0u8; 200];
+        binary[10] = 0xff;
+        std::fs::write(dir.path().join("small.bin"), &binary[..50]).unwrap();
+        std::fs::write(dir.path().join("big.bin"), &binary).unwrap();
+        // A text file whose cut falls inside the `é` in the middle of it.
+        std::fs::write(dir.path().join("text.txt"), "aaéé".repeat(40)).unwrap();
+        let r = builtin(dir.path(), |c| c.max_output_bytes = 64);
+
+        let out = r
+            .dispatch("read_file", r#"{"path":"small.bin"}"#, &DenyAll)
+            .await;
+        assert!(
+            out.is_error,
+            "an under-cap binary is not text: {}",
+            out.output
+        );
+        let out = r
+            .dispatch("read_file", r#"{"path":"big.bin"}"#, &DenyAll)
+            .await;
+        assert!(
+            out.is_error,
+            "an over-cap binary is not text either: {}",
+            out.output
+        );
+        // The cut landing mid-character is this tool's own doing, and that one is text.
+        let out = r
+            .dispatch("read_file", r#"{"path":"text.txt"}"#, &DenyAll)
+            .await;
+        assert!(!out.is_error, "{}", out.output);
+        assert!(out.output.starts_with("aaé"), "{}", out.output);
     }
 
     #[cfg(unix)]

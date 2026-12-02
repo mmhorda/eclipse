@@ -2219,7 +2219,7 @@ The model can call:
 
 | Tool | Default | What it does |
 |------|---------|--------------|
-| `read_file` | `allow` | Read a UTF-8 regular file inside the workspace (output capped at `max_output_bytes`). |
+| `read_file` | `allow` | Read a UTF-8 regular file inside the workspace (output capped at `max_output_bytes`). Anything that is not a regular file — a directory, a socket, a FIFO — is refused before it is opened, because reading a FIFO with no writer blocks for ever; and a file that is not UTF-8 is an error at any size, not lossy text. A file cut at the cap keeps the text up to the character the cut landed in. |
 | `search_files` | `allow` | Find where something is, without reading files one at a time: a regex over the lines of every file under a path, or a glob over their names (see [Finding things](#finding-things)). |
 | `write_file` | `allow` | Create or overwrite a file inside the workspace, or inside the scripts directory (creates parent directories; no size limit on the content). |
 | `patch` | `allow` | Edit part of a file that already exists: the text to replace and the text to put there instead. The old text must occur exactly once, or `replace_all` says it meant every one. Returns a small diff. Indentation and trailing spaces are forgiven when nothing matches verbatim, and it says so. The file keeps its mode (an executable script stays executable) and, if the path is a symlink, the **link stays a link** — the file it points at is what gets edited. |
