@@ -251,6 +251,7 @@ mod tests {
             approver,
             run,
             registry,
+            call_id: None,
         }
     }
 
