@@ -27,7 +27,7 @@ not be verified are marked **(unverified)** and collected under
 
 ## Workspace and crate layout
 
-Cargo workspace, version `0.9.0`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`.
+Cargo workspace, version `0.12.3`, edition 2021, `rust-version = 1.95`, licence `Apache-2.0`.
 The floor is checked: `ci.yml`'s `msrv` job builds and tests on exactly that toolchain, and 1.95 is
 the number that job found rather than the 1.75 the manifests used to claim (#241).
 
@@ -54,7 +54,7 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 
 | Module | Purpose |
 |--------|---------|
-| `config` | `Config` and its sections (`ProviderConfig`, `AgentConfig`, `ToolsConfig`, `SessionsConfig`, `WebConfig`), `Policy` (`deny`/`ask`/`allow`), `FetchHtml` (`text`/`raw`), XDG path resolution, env overrides, starter-file writer, redacted TOML output. |
+| `config` | `Config` and its sections (`ProviderConfig`, `AgentConfig`, `ToolsConfig`, `SessionsConfig`, `WebConfig`), `Policy` (`deny`/`ask`/`allow`), `FetchHtml` (`text`/`raw`), the single-root path layout, env overrides, starter-file writer, redacted TOML output. |
 | `message` | OpenAI-compatible chat types: `Role`, `Message` (`content` optional, `tool_calls`, `tool_call_id`), `ToolCall`, `FunctionCall` (arguments kept as the model's raw JSON string). |
 | `runtime` | `Agent`: the model ⇄ tool loop, persistence as it goes, the in-process session mutex plus the cross-process `flock`, cancellation check points, events (`AgentEvent`), memory status (`MemoryStatus`), and the auxiliary-provider slot (`aux`, defaulting to the selected route's provider; `[provider] aux` fills it from a route by name) that the judgement pass goes through. |
 | `hooks` | The in-process `LoopHook` surface (six points, action enums, `RequestPatch`, ordered `LoopHooks`) and, since M9b, what makes it reachable: the shipped-hook table (`SHIPPED`, `HookInfo`), `validate` for the `[hooks]` section, `from_config` / `from_config_reporting` (the one place a config becomes hooks), `describe` for `config show`, `Reporting` (where the once-per-run note goes) and the `RedactSecrets` hook. |
@@ -331,7 +331,7 @@ built-in defaults  <  config file  <  shared .env  <  profile .env  <  environme
 1. Defaults (`Config::default`).
 2. `Config::load_with_profile` reads the `.env` chain first — the TOML may refer to it.
 3. The TOML file: path from `--config`/`ECLIPSE_CONFIG` (must exist), else
-   `$XDG_CONFIG_HOME/eclipse/config.toml`, else `$HOME/.config/eclipse/config.toml` (may be
+   `<home>/config.toml`, where `<home>` is `$ECLIPSE_HOME` or `~/.eclipse` (may be
    absent: then defaults). Unknown policy/`fetch_html` values are a parse error.
 4. The profile overlay (`profiles/<p>/config.toml`) deep-merged on top: tables merge key by
    key, arrays and scalars replace.
@@ -373,11 +373,12 @@ their values, and redacts by key name — anything matching `token`, `secret`, `
 `api_token` is covered the day it is added. Keys ending in `_env` are variable *names*, not
 values, and are printed as they are.
 
-Other environment inputs: `ECLIPSE_CONFIG` (path), `HOME`, `XDG_CONFIG_HOME`,
-`XDG_STATE_HOME` (directories), `NO_COLOR` (CLI styling). `process_env` treats empty values
-as unset. CLI flags `--host`/`--port` (web) override `web.host`/`web.port` afterwards.
+Other environment inputs: `ECLIPSE_HOME` (the root), `ECLIPSE_CONFIG` (path), `HOME`,
+`ECLIPSE_PROFILE`, `NO_COLOR` (CLI styling). **XDG variables are not consulted** — the root is
+one directory, so a `~/.config/eclipse` or `~/.local/state/eclipse` is never read. `process_env`
+treats empty values as unset. CLI flags `--host`/`--port` (web) override `web.host`/`web.port` afterwards.
 
-Derived paths: state dir `$XDG_STATE_HOME/eclipse` or `~/.local/state/eclipse`; sessions dir
+Derived paths: state dir `<home>/state` (a profile's is `<home>/profiles/<p>/state`); sessions dir
 = `sessions.dir` (with `~` expanded) or `<state>/sessions`; workspace root =
 `tools.workspace_root` or the current directory. `Config::require_provider` demands a
 non-empty `base_url` and `model` and is called when building an `Agent`; the endpoint is
@@ -1332,8 +1333,9 @@ memory store.
 
 ## Storage layout
 
-State directory `<state>` = `$XDG_STATE_HOME/eclipse` (default
-`~/.local/state/eclipse`).
+Everything lives under one root, `<home>` = `$ECLIPSE_HOME` or `~/.eclipse`. State directory
+`<state>` = `<home>/state`; a profile's is `<home>/profiles/<p>/state`, beside that profile's
+config so the subtree moves or deletes in one piece.
 
 ```
 <state>/
@@ -1347,8 +1349,8 @@ State directory `<state>` = `$XDG_STATE_HOME/eclipse` (default
     <id>.memory.json       unless the session is not in the database
 ```
 
-Config directory `<config>` = `$XDG_CONFIG_HOME/eclipse` (default `~/.config/eclipse`). The
-parts that hold things the agent writes or reads as its own:
+Config directory `<config>` = `<home>` itself. The parts that hold things the agent writes or
+reads as its own:
 
 ```
 <config>/
@@ -2722,9 +2724,10 @@ cron-driven upgrade from silently crossing a breaking change.
 **The lock.** A run holds a per-session advisory `flock` on `<sessions>/<id>.lock` for its
 duration (`Agent::run`). `session::held_locks(dir)` probes each `*.lock` with a non-blocking
 *shared* `flock` (never creating a file, never waiting) and reports the ones that refuse, with
-the holder pid from the file. `upgrade` scans the configured sessions directory, `<state>/sessions`
-and every `<state>/profiles/*/sessions`: "this workspace" is read as "this install's state, any
-profile", since a binary is shared by all of them. A config that fails to parse only narrows
+the holder pid from the file. `upgrade` scans the configured sessions directory, `<home>/state/sessions`
+and every `<home>/profiles/*/state/sessions` — a profile keeps its own `state/` beside its config,
+so the scan starts from the **root**, not from the default profile's state directory (`#376`).
+"this workspace" is read as "this install, any profile", since a binary is shared by all of them. A config that fails to parse only narrows
 that list; it never stops an upgrade. Non-unix builds report none. The probe is a snapshot: a
 run that starts a moment later is not stopped.
 
@@ -3451,7 +3454,8 @@ Other honest limits found while documenting:
 - Whether `fetch` SSRF pinning holds behind `HTTP(S)_PROXY` is **unverified**.
 - Non-Unix behaviour is untested; Unix-only protections (`0600`, process-group kill)
   are compiled out or weaker there.
-- The MSRV (`rust-version = 1.75`) is declared but not checked in CI.
+- ~~The MSRV is declared but not checked in CI.~~ `ci.yml`'s `msrv` job builds and tests on
+  `rust-version = 1.95`, so the floor is enforced (#241).
 - Release packaging: see the README. `cargo package --workspace --allow-dirty --offline`
   was re-run while writing these docs: `eclipse-core` verifies green; `eclipse-cli` and
   `eclipse-web` package but their verification builds fail offline, because a packaged

@@ -289,9 +289,11 @@ asset URLs it downloads, so a mirror has to be reachable when you run it.
 
 ## Prerequisites and building
 
-- A Rust toolchain with `cargo`. The workspace declares `rust-version = 1.75` and
-  edition 2021, but the minimum version is **not** checked in CI; the toolchain used
-  while writing this guide was cargo 1.100.1.
+- A Rust toolchain with `cargo`. The workspace declares `rust-version = 1.95` and
+  edition 2021, and CI's `msrv` job builds and tests the workspace on exactly that
+  toolchain, so the number is enforced rather than hoped for. It is 1.95 because
+  `rustyline` 19 uses `cfg_select!`, which stabilised there — a 1.75-to-1.94 toolchain
+  fails inside that dependency, not in this code.
 - Unix is the supported platform. The code compiles its Unix-only parts (shell
   process-group kill, `0600` file modes) behind `cfg(unix)`; on other platforms those
   protections are weaker or absent (see [TECHNICAL.md](TECHNICAL.md#limitations)), and
@@ -408,6 +410,9 @@ wrote /home/you/.eclipse/docs/configuration.html
 
 $ eclipse config docs --format text         # the same thing for a pipe
 $ eclipse config docs --format json         # the same thing for a model, one object per key
+$ eclipse config docs --out -               # print the page instead of writing it (- is stdout)
+$ eclipse config docs --out ~/manual.html   # write it somewhere else
+$ eclipse config docs --open                # write it, then open it in a browser (html only)
 $ eclipse config explain provider.temperature
 provider.temperature — decimal
   Sampling temperature, unset leaves whatever the server defaults to
@@ -746,8 +751,8 @@ and the CLI keeps using the `default` profile unless you name one.
 `config init` writes two files next to each other, both `0600`:
 
 ```
-~/.config/eclipse/config.toml    settings; safe to paste into a bug report
-~/.config/eclipse/.env           secrets
+~/.eclipse/config.toml    settings; safe to paste into a bug report
+~/.eclipse/.env           secrets
 ```
 
 The config refers to a variable; the value stays in `.env`:
@@ -805,16 +810,17 @@ line. `eclipse config docs` marks each variable with where it belongs.
 
 | What | Default path | Overridden by |
 |------|--------------|---------------|
-| Config file | `$XDG_CONFIG_HOME/eclipse/config.toml`, else `~/.config/eclipse/config.toml` | `--config <path>` or `ECLIPSE_CONFIG` |
+| Home (everything below) | `$ECLIPSE_HOME`, else `~/.eclipse` | `ECLIPSE_HOME` |
+| Config file | `<home>/config.toml` | `--config <path>` or `ECLIPSE_CONFIG` |
 | Secrets | `<config dir>/.env`, and `<config dir>/profiles/<p>/.env` | – |
-| State directory | `$XDG_STATE_HOME/eclipse`, else `~/.local/state/eclipse` | `XDG_STATE_HOME` |
+| State directory | `<home>/state` (a profile: `<home>/profiles/<name>/state`) | `--profile` picks the subtree |
 | Sessions | `<state>/sessions/` | `sessions.dir` in the config (`~` is expanded) |
 | REPL history | `<state>/history` | – |
 | Tool workspace | the current directory | `tools.workspace_root` |
 | Scripts | `<config dir>/scripts/`, or `<config dir>/profiles/<p>/scripts/` when a profile is in effect | – |
 
 `eclipse config path` prints the config path that will be read (explicit
-`--config`/`ECLIPSE_CONFIG` first, else the XDG default). If you pass an explicit
+`--config`/`ECLIPSE_CONFIG` first, else `<home>/config.toml`). If you pass an explicit
 path (`--config` or `ECLIPSE_CONFIG`), the file must exist; if you rely on the
 default path and the file is absent, the built-in defaults are used.
 
@@ -829,7 +835,7 @@ Built-in defaults < config file < environment variables.
 | `ECLIPSE_API_KEY` | the API key; wins over everything else |
 | *(the variable named by `provider.api_key_env`)* | used only if `ECLIPSE_API_KEY` is unset; wins over a literal `provider.api_key` in the file |
 | `ECLIPSE_CONFIG` | config file path (same as `--config`) |
-| `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `HOME` | base directories |
+| `HOME` | what `~` in `<home>` resolves to |
 | `NO_COLOR` | disables colour and markdown rendering in the CLI |
 
 Empty environment variables are treated as unset. Prefer `api_key_env` (or the
@@ -1373,7 +1379,7 @@ says exactly that when it refuses a file that is not executable.
 
 ```
 ? Allow script?
-  run script "backup-media.sh" with arguments ["--dry-run"] from /home/you/.config/eclipse/scripts
+  run script "backup-media.sh" with arguments ["--dry-run"] from /home/you/.eclipse/scripts
 ```
 
 - It has the limits `shell` has: `[tools] shell_timeout_secs`, after which the script and every
@@ -1391,7 +1397,7 @@ Set the policy with `[tools] script = "ask"` (the default), `"allow"` or `"deny"
 
 **From a shell.** `shell` runs with the scripts directory first on `PATH` and
 `ECLIPSE_SCRIPTS_DIR` set to it, so a script the agent wrote last run is a command: `backup-media.sh
---dry-run`, not `/home/you/.config/eclipse/scripts/backup-media.sh --dry-run`. Its `cwd` may also
+--dry-run`, not `/home/you/.eclipse/scripts/backup-media.sh --dry-run`. Its `cwd` may also
 be the scripts directory. The one exception is `shell_allowlist`: when you have set one, the
 scripts directory is *not* put on `PATH`, because a script named `git` would otherwise run in
 place of the allowlisted `git`. `ECLIPSE_SCRIPTS_DIR` is still set, and the allowlist still
@@ -1560,6 +1566,7 @@ eclipse cron add --name brief --schedule "daily 07:30" \
 eclipse cron list          # what is scheduled, when each fires next, what it did last
 eclipse cron run brief     # run it now, whatever the schedule says
 eclipse cron logs brief    # the last five runs, newest first
+eclipse cron logs brief --limit 20   # how many, up to the runs still on disk
 eclipse cron disable brief # stop it firing, keeping the prompt and its history
 eclipse cron enable brief  # let it fire again
 eclipse cron remove brief
@@ -1602,6 +1609,10 @@ schema = '{"type":"object","required":["headline","items"]}'   # optional: a sha
 prompt = "..."
 ```
 
+`skills` has a flag too: `cron add --skill <name>` (repeatable) fills that list, so a job that
+needs a written procedure does not have to be hand-edited into the file afterwards. It is the same
+list `skill_view` reads at the top of the run.
+
 `workdir` is the job's **workspace**, not just a starting directory: the file tools are confined to
 it, `shell` runs in it, and the `AGENT.md` search begins there, so a job that touches files writes
 where you said and not into whatever the config's workspace is. `--workdir` is checked at `add` — a
@@ -1630,9 +1641,16 @@ done nothing. A job is therefore a standing grant to use the tools its prompt re
 write the prompt accordingly, and pin `route` when the work must not leave a particular server.
 
 One tick runs each due job at most once: a machine that was off for a day does not come back to
-twenty-four catch-up runs. Two ticks cannot overlap — the second finds a lock and exits — and a
-lock left behind by a killed run is taken over after thirty minutes rather than wedging the
-schedule forever.
+twenty-four catch-up runs. Two ticks cannot overlap — the second finds a lock and exits — and the
+lock is refreshed between jobs, so a tick that legitimately runs long is not mistaken for a dead
+one and run beside. A lock left behind by a *killed* run is taken over after thirty minutes rather
+than wedging the schedule forever.
+
+**A broken block does not stop the others.** `jobs.toml` is meant to be edited by hand, so one
+`[[job]]` with an unparseable schedule, an empty prompt or a name that is already taken is skipped
+and named — `cron: job \`typo\` was skipped: …` on stderr, which is the journal for a tick and the
+terminal for `cron list` — and every well-formed job still runs. The file itself has to be valid
+TOML: a syntax error is the file's shape, not one job's, and the message names the line.
 
 `install-timer` writes `~/.config/systemd/user/eclipse-cron.{service,timer}` and enables it, as
 your user, with no root. To have jobs run while you are logged out, `loginctl enable-linger
@@ -1802,7 +1820,7 @@ completion.
 
 - **On a terminal** (stdin *and* stdout are TTYs) the REPL uses `rustyline`: line
   editing, and persistent history in `<state>/history` (default
-  `~/.local/state/eclipse/history`, mode `0600`, at most the last 1000 entries,
+  `<home>/state/history`, mode `0600`, at most the last 1000 entries,
   consecutive duplicates collapsed, each line saved as soon as you enter it, slash
   commands included). Ctrl-C clears the current line; Ctrl-D exits. A history file
   that cannot be read or written only produces a warning.

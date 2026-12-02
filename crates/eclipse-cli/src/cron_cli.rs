@@ -28,7 +28,12 @@ pub const DEFAULT_LOGS: usize = 5;
 /// `/cron` (#230). The done-when there is that they are the *same* table, and the test compares
 /// this function's output against the command's rather than against a second copy of the strings.
 pub fn table(root: &Path, style: &Style) -> Result<String> {
-    let jobs = cron::load(root)?;
+    let (jobs, problems) = cron::load_reporting(root)?;
+    for problem in &problems {
+        // On stderr, every tick: a skipped job is a job that is not running, and the journal of the
+        // timer is the only place a scheduled run can say anything (`#405`).
+        eprintln!("cron: {problem}");
+    }
     let state = cron::load_state(root)?;
     let now = now_ms() as i64;
     if jobs.is_empty() {
@@ -74,6 +79,13 @@ pub fn table(root: &Path, style: &Style) -> Result<String> {
 
 /// `eclipse cron list`: the shared table, plus the one note only this command can be given.
 pub fn list(cfg: &Config, root: &Path, json: bool, style: &Style) -> Result<()> {
+    // A skipped block is a job that is not running, and this is where somebody looks for why
+    // (`#405`). On stderr, so a `--json` pipe stays parseable.
+    if let Ok((_, problems)) = cron::load_reporting(root) {
+        for problem in &problems {
+            eprintln!("cron: {problem}");
+        }
+    }
     if json {
         let now = now_ms() as i64;
         let views = cron::views(root, now)?;
@@ -172,7 +184,7 @@ pub async fn run(
         return Ok(0);
     }
 
-    let Some(_lock) = cron::lock(root, now)? else {
+    let Some(mut tick) = cron::lock(root, now)? else {
         // A previous tick is still working. Not an error, and not worth a model call.
         if json {
             println!(
@@ -195,6 +207,16 @@ pub async fn run(
     let mut failures = 0usize;
     let mut records: Vec<serde_json::Value> = Vec::new();
     for job in &selected {
+        // Proof of life between jobs: a tick that legitimately runs longer than the stale mark is
+        // not abandoned, and saying so is what stops the next minute's tick running the jobs this
+        // one has not reached yet (`#407`).
+        if !tick.touch(now_ms() as i64) {
+            eprintln!(
+                "cron: another tick took the lock while this one was working; stopping before `{}`",
+                job.name
+            );
+            break;
+        }
         let started = now_ms() as i64;
         state
             .jobs

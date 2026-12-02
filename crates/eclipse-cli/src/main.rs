@@ -51,7 +51,7 @@ use ui::{clip, format_utc, sanitize, EventPrinter, Style};
 #[derive(Parser)]
 #[command(name = "eclipse", version, about = "Self-hosted personal AI assistant")]
 struct Cli {
-    /// Path to config file (default: $XDG_CONFIG_HOME/eclipse/config.toml)
+    /// Path to config file (default: <home>/config.toml, home = $ECLIPSE_HOME or ~/.eclipse)
     #[arg(long, global = true, env = "ECLIPSE_CONFIG")]
     config: Option<PathBuf>,
     /// Resume this session in the interactive REPL
@@ -2315,15 +2315,17 @@ fn run_upgrade(cli: &Cli, opts: upgrade::Opts) -> Result<upgrade::Verdict> {
     use eclipse_core::update::InstallMarker;
     let marker = InstallMarker::path(&process_env)
         .context("cannot find the install record: HOME is not set")?;
-    let state = config::state_dir(&process_env)
-        .context("cannot find the state directory: HOME is not set")?;
+    // The *root*, not the state directory: a profile's sessions are
+    // `<root>/profiles/<name>/state/sessions`, so the scan starts one level up (`#376`).
+    let root = config::home_root(&process_env)
+        .context("cannot find the home directory: HOME is not set")?;
     let config = load_config(cli).ok();
     let configured = config
         .as_ref()
         .and_then(|c| c.sessions_dir(&process_env).ok());
     let setup = upgrade::Setup {
         marker,
-        session_dirs: upgrade::session_dirs(&state, configured),
+        session_dirs: upgrade::session_dirs(&root, configured),
         update: config.map(|c| c.update).unwrap_or_default(),
     };
     let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
@@ -2885,7 +2887,10 @@ async fn real_main() -> Result<()> {
                     let backup = path.with_extension("toml.bak");
                     std::fs::copy(&path, &backup)
                         .with_context(|| format!("writing {}", backup.display()))?;
-                    std::fs::write(&path, &plan.text)
+                    // `#408`: a migration truncated the config before writing the merged one, so a
+                    // crash in between left a file that loads as defaults. (The `.bak` above is the
+                    // second net; this is the one that means it is rarely needed.)
+                    eclipse_core::atomic::write_file_atomically(&path, &plan.text)
                         .with_context(|| format!("writing {}", path.display()))?;
                     // The file that was just written *is* the current template, with edits: record
                     // it as the baseline so the next migration can tell the two apart.

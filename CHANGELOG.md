@@ -6,6 +6,84 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.12.4] — 2026-12-02
+
+### Fixed
+
+- **Wide characters no longer misplace the cursor or overflow the pane** (`#409`). `view.rs` counted
+  `char`s where the terminal counts cells, and a CJK character or an emoji is one `char` and two
+  cells. Two visible consequences: the hardware cursor sat left of the real insertion point once a
+  line held any wide character, and `truncate`/`wrap` produced lines twice as wide as the pane,
+  which were then clipped at the right edge — the end of every wide paragraph was lost. The cursor
+  offset, the tail-window of the input line, `truncate` and the wrapper now measure with
+  `unicode-width` (already in the tree through `ratatui`). The wrapper also stops instead of
+  looping when a single character is wider than the whole line, which a 1-cell pane can produce.
+- **The interface gives the terminal back when it is killed** (`#410`). Raw mode and bracketed paste
+  are turned on by `ratatui::init_with_options` and turned off by `Drop`, and a `kill` or a
+  `systemctl stop` never runs destructors: the reader was left with echo off and `?2004h` set, in a
+  shell that looked broken until they ran `reset`. `SIGTERM`, `SIGHUP` and `SIGINT` are now caught
+  and recorded in an atomic — all a handler may touch — and the loop leaves the way `q` does, so the
+  guard restores the terminal and one line says what happened. Ctrl-C is unaffected: raw mode turns
+  `ISIG` off, so the keyboard's Ctrl-C arrives as a key event, not a signal; `SIGINT` is caught only
+  for `kill -INT`. Verified in a real pty: with the handler, paste is disabled and the process exits
+  0; without it, `?2004h` stays set and the process dies of signal 15.
+- **The interface cannot outlive its input** (`#413`). `spawn_input` stopped on a crossterm error
+  without telling anyone, and the loop only exits on `Disconnected` — which never arrives, because
+  `run` holds a sender clone for its whole body. The result was an interface redrawing a prompt that
+  could not hear anything, with no way out. The reader sends a `Quit` before it goes.
+- **A settings file is no longer truncated on the way to being replaced** (`#408`). Every writer
+  opened the target with `truncate(true)`, which is two operations on disk: the size goes to zero,
+  then the bytes arrive. Everything in between is a file a reader can open, so a crash, a full disk
+  or a `kill -9` in the gap left a zero-length `config.toml` — and an empty config *loads as
+  defaults*, so every `provider.*` value silently vanished with no message. The same shape sat in
+  the three `jobs.toml` writers, `state.json` and `config migrate`. One helper now writes a sibling
+  and renames over the target, with `0600` set on the temporary file (no window where the secrets
+  are readable) and a `sync_all` before the rename (so the promise survives a power cut, not just
+  a killed process). The scratch name carries the pid **and** an in-process counter — a fixed
+  `<path>.tmp` gives two writers one scratch file to interleave inside.
+- **One bad block in `jobs.toml` no longer stops every job** (`#405`). The file is meant to be
+  edited by hand, and a single unparseable schedule, empty prompt or duplicate name was an `Err`
+  for the whole file — so a typo in a job nobody was looking at silently stopped all the others,
+  with a failed systemd unit as the only trace. A bad block is skipped and named on stderr (the
+  journal for a tick, the terminal for `cron list`), and the schedule error carries the job's own
+  name, because `unrecognised schedule "evry 5m"` in a file of twelve blocks is a hunt.
+- **An interval too large to count is refused instead of wrapping** (`#406`). `every <N>d`
+  multiplied in unchecked `u64` and a release build has no overflow checks, so
+  `every 144115188075855873d` wrapped to exactly 86 400 seconds — a schedule somebody wrote as
+  "never" ran daily. A debug build panicked instead; both are the same bug. Checked now, with a
+  ceiling that `next_due` can represent, and the arithmetic saturates rather than wrapping.
+- **A long tick is not taken for a dead one, and a tick that lost the lock does not delete it**
+  (`#407`). Staleness was judged from the lock file's mtime, which was written once: a tick that
+  legitimately ran past thirty minutes was "stale", the next minute's tick started with its own
+  list and ran the jobs the first had not reached yet — in both — and when the first finished its
+  `Drop` removed the file that now belonged to the second. The tick now says it is alive between
+  jobs, stops if the lock was taken over, and only removes a lock it still holds.
+- **An upgrade now sees a run held by any profile** (`#376`). The guard that stops the binary being
+  replaced under a live turn built its list as `<state>/profiles/<name>/sessions`, a layout that
+  stopped existing when a profile became `<root>/profiles/<name>` with its own `state/` inside. It
+  saw only the profile the upgrade itself was run from and silently did nothing for every other one
+  — the documented safety property, not held, failing quietly. The test made the old shape by hand,
+  which is why it passed. It scans from the root now, and the test asserts the real layout *and*
+  that the old one is not a place it looks.
+- **A tarball missing one binary names the one it is missing** (`#412`). The check requires three
+  and the refusal named two, so a download missing only `eclipse-gateway` was described as though
+  the other two were wrong — at the one moment when nothing has been replaced and the message is all
+  the reader has.
+- **The docs describe the layout the binary actually uses** (`#377`). `USER.md`, `TECHNICAL.md` and
+  `--config`'s help text all still described the pre-0.9 XDG layout — `$XDG_CONFIG_HOME/eclipse` for
+  the config, `$XDG_STATE_HOME/eclipse` for state — which nothing has read since the move to one
+  root. Following the manual meant setting a variable that does nothing and editing a file the
+  binary never opens, with no message either way.
+- **The Rust floor is documented as the 1.95 it is** (`#378`). `README.md`, `USER.md` and
+  `TECHNICAL.md` each called it 1.75 and said CI did not check it, in documents whose own other
+  halves said 1.95 and named the `msrv` job. Someone on a 1.75–1.94 toolchain followed the install
+  line and the build died inside `rustyline`, pointing at the dependency rather than the doc.
+- **`README.md` states the current figures, once each** (`#402`): four crates rather than three, the
+  version and tag from the release rather than from 0.9.0, the real test count, one MSRV, and the
+  duplicated M23/M26 rows gone.
+- **Four flags that existed are documented** (`#411`): `cron add --skill`, `cron logs --limit`,
+  `config docs --out` and `--open`.
+
 ## [0.12.3] — 2026-12-02
 
 ### Fixed
