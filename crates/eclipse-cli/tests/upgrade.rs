@@ -483,9 +483,14 @@ impl Script {
     }
 
     fn install(&self, args: &[&str]) -> Output {
+        self.install_at(&self.prefix, args)
+    }
+
+    /// The same run against another prefix, for the prefixes the installer has to refuse.
+    fn install_at(&self, prefix: &std::path::Path, args: &[&str]) -> Output {
         Command::new("bash")
             .arg(self.ws.join("install.sh"))
-            .args(["--prefix", self.prefix.to_str().unwrap()])
+            .args(["--prefix", prefix.to_str().unwrap()])
             .args(args)
             .current_dir(&self.ws)
             .env_clear()
@@ -632,6 +637,72 @@ fn install_sh_records_the_commit_of_the_checkout_and_uninstall_removes_the_marke
     assert!(out.status.success(), "{out:?}");
     assert!(!s.home.join(".eclipse/state/install.json").exists());
     assert!(!s.prefix.join("bin/eclipse").exists());
+}
+
+/// `--purge` deletes the prefix itself, and the prefix is the whole install root — config, `.env`,
+/// memory, skills, plugins, profiles, sessions, workspace. Following the manual's old
+/// `--prefix /usr/local` and then its removal section ended in `rm -rf /usr/local`, so a purge now
+/// refuses any directory that is not an Eclipse install of ours, before it removes a single binary
+/// (`#357`).
+#[test]
+fn install_sh_purge_refuses_a_directory_that_is_not_an_eclipse_root() {
+    let s = Script::new();
+    std::fs::create_dir_all(&s.prefix).unwrap();
+    std::fs::write(s.prefix.join("something-else.txt"), "not ours\n").unwrap();
+
+    let out = s.install(&["--uninstall", "--purge", "--force"]);
+    assert!(!out.status.success(), "the purge was refused: {out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("does not look like an Eclipse install"),
+        "{err}"
+    );
+    assert!(
+        s.prefix.join("something-else.txt").exists(),
+        "and nothing was deleted"
+    );
+}
+
+/// A prefix that contains `$HOME` is somebody's home directory, not an install: refused by name, and
+/// refused before the binaries are uninstalled, so a refused purge is not half an uninstall.
+#[test]
+fn install_sh_purge_refuses_a_prefix_that_contains_home() {
+    let s = Script::new();
+    let base = s.prefix.parent().unwrap().to_path_buf();
+    let out = s.install_at(&base, &["--uninstall", "--purge", "--force"]);
+    assert!(!out.status.success(), "the purge was refused: {out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("contains $HOME"), "{err}");
+    assert!(s.home.exists(), "the home directory is still there");
+}
+
+/// The path the manual used to recommend, followed by the removal it documented. `--dry-run` keeps
+/// a regression harmless: it would print what it wanted to do instead of doing it.
+#[test]
+fn install_sh_purge_refuses_a_system_directory() {
+    let s = Script::new();
+    let out = s.install_at(
+        std::path::Path::new("/usr/local"),
+        &["--uninstall", "--purge", "--force", "--dry-run"],
+    );
+    assert!(!out.status.success(), "the purge was refused: {out:?}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("system directory"), "{err}");
+}
+
+/// And the guard does not stop a real install from being removed: the whole root goes, because the
+/// whole root is what `--purge` has always meant.
+#[test]
+fn install_sh_purge_deletes_the_root_it_installed() {
+    let s = Script::new();
+    let out = s.install(&["--no-build"]);
+    assert!(out.status.success(), "{out:?}");
+    std::fs::create_dir_all(s.prefix.join("memory")).unwrap();
+    std::fs::write(s.prefix.join("memory/MEMORY.md"), "- something\n").unwrap();
+
+    let out = s.install(&["--uninstall", "--purge", "--force"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(!s.prefix.exists(), "the whole prefix is gone");
 }
 
 // -- the notice ---------------------------------------------------------------------------------
