@@ -301,6 +301,9 @@ pub struct DelegateTool {
     /// The loop hooks every child runs with: the parent's, so a child's tool output is
     /// redacted the same way, and into the child's own stored transcript.
     hooks: LoopHooks,
+    /// The child's per-turn tool-result buffer for `memory` taint detection (`#482`), isolated
+    /// from the parent's turn.
+    turn_results: Arc<crate::tools_memory::TurnResults>,
     description: String,
 }
 
@@ -338,6 +341,7 @@ impl DelegateTool {
             store,
             settings,
             hooks: LoopHooks::default(),
+            turn_results: Arc::default(),
             description,
         }
     }
@@ -346,6 +350,15 @@ impl DelegateTool {
     /// tool result reaches a model unfiltered.
     pub fn with_hooks(mut self, hooks: LoopHooks) -> Self {
         self.hooks = hooks;
+        self
+    }
+
+    /// Share the child registry's per-turn tool-result buffer with the child [`Agent`].
+    pub fn with_turn_results(
+        mut self,
+        turn_results: Arc<crate::tools_memory::TurnResults>,
+    ) -> Self {
+        self.turn_results = turn_results;
         self
     }
 
@@ -563,7 +576,8 @@ impl Tool for DelegateTool {
         .with_max_malformed_calls(self.settings.max_malformed_calls)
         .with_tool_concurrency(self.settings.tool_concurrency)
         .with_lock_wait(self.settings.lock_wait)
-        .with_hooks(self.hooks.clone());
+        .with_hooks(self.hooks.clone())
+        .with_turn_results(Arc::clone(&self.turn_results));
 
         let usage = Mutex::new(Usage::default());
         let approver = ChildApprover {

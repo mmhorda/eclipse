@@ -536,6 +536,7 @@ pub fn about(path: &str) -> &'static str {
         ("tools.fetch_html", "`text` renders HTML responses as plain text; `raw` returns the source"),
         ("tools.fetch_timeout_secs", "Ceiling on one `fetch`"),
         ("tools.max_output_bytes", "Tool output is cut to this many bytes before the model sees it"),
+        ("tools.memory", "The `memory` tool's policy: write a durable fact to MEMORY.md"),
         ("tools.patch", "The `patch` tool's policy: a targeted edit of a file that already exists"),
         ("tools.read_file", "The `read_file` tool"),
         ("tools.rewrite_guard_bytes", "Above this size, `write_file` needs `force` to clobber an existing file"),
@@ -622,6 +623,7 @@ pub fn choices(path: &str) -> &'static [&'static str] {
                     "delegate"
                         | "execute_code"
                         | "fetch"
+                        | "memory"
                         | "patch"
                         | "read_file"
                         | "script"
