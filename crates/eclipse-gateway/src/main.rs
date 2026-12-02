@@ -117,6 +117,18 @@ mod tests {
         }
     }
 
+    /// Counts how often the model was asked, so a test can assert a run *did not start* rather than
+    /// infer it from a status two failures share.
+    struct Counting(Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait]
+    impl ChatProvider for Counting {
+        async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> CoreResult<Message> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Message::assistant("canned reply"))
+        }
+    }
+
     fn state(dir: &std::path::Path) -> Shared {
         state_with(dir, Arc::new(Canned))
     }
@@ -342,6 +354,46 @@ mod tests {
         assert!(
             !said.contains("connection refused"),
             "the backend's words leaked: {said}"
+        );
+    }
+
+    /// `#395`: the `api` tag is written before the run, and a call whose tag cannot be written is
+    /// refused.
+    ///
+    /// **This test is cover, not a witness.** Reverting the guard does not fail it: a store broken
+    /// enough to fail `begin_api` also fails the run's own first `append`, so the model is never
+    /// asked either way and neither answer can be told from the other by a caller. The leak the
+    /// issue describes needs a *transient* failure — a refused open or a locked database that has
+    /// cleared by the time the loop writes — which no deterministic test can place between the two
+    /// statements. What is worth pinning is the invariant: nothing runs that could end up untagged.
+    #[tokio::test]
+    async fn a_call_that_cannot_tag_its_session_is_refused_instead_of_run_untagged() {
+        let dir = tempfile::tempdir().unwrap();
+        // A file where the store's directory should be: opening it is an error, and it is an error
+        // the caller must not be told the path of.
+        std::fs::write(dir.path().join("sessions"), b"not a directory").unwrap();
+        // What matters is that the run does not start: a status alone would not tell this apart
+        // from a run that started and then failed to store what it had already spent the model on.
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let resp = gateway_router(state_with(dir.path(), Arc::new(Counting(asked.clone()))))
+            .oneshot(req(
+                serde_json::json!({"messages": [{"role": "user", "content": "hello"}]}),
+                Some(TOKEN),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            asked.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the model was asked for a call that could not be tagged"
+        );
+        let said = body_text(resp).await;
+        let v: serde_json::Value = serde_json::from_str(&said).unwrap();
+        assert_eq!(v["error"]["type"], "server_error", "{said}");
+        assert!(
+            !said.contains("not a directory") && !said.contains(dir.path().to_str().unwrap()),
+            "the store's complaint leaked: {said}"
         );
     }
 
