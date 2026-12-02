@@ -3220,8 +3220,8 @@ ignored.
 
 ### MCP servers: `[[mcp]]`
 
-An [MCP](https://modelcontextprotocol.io) server speaks JSON-RPC over stdin/stdout and can offer
-dozens of tools, so it is declared **once per server** rather than once per tool:
+An [MCP](https://modelcontextprotocol.io) server speaks JSON-RPC — over stdin/stdout, or over HTTP —
+and can offer dozens of tools, so it is declared **once per server** rather than once per tool:
 
 ```toml
 name = "mcp-files"
@@ -3240,10 +3240,31 @@ override = true                                 # only to replace a built-in of 
 disabled = false
 ```
 
+*A server that speaks HTTP instead* (`#502`) names a URL rather than a process:
+
+```toml
+[[mcp]]
+name = "homeassistant"
+transport = "http"                              # the default is "stdio"
+url = "http://192.168.1.125:8123/api/mcp"
+token_env = "HA_TOKEN"                          # the *name* of a variable, never the token
+policy = "ask"
+```
+
+`transport`, `url` and `token_env` are the three keys the transport adds. `url` is required for
+`http` and refused on stdio; `command`/`args` are the other way round. An entry that mixes them is
+refused at load with a message naming both, rather than half-working. `token_env` holds the name of
+an environment variable: the manifest never carries a secret, and a variable that is not set is an
+error naming it rather than a 401 that looks like the server's fault. Streamable HTTP is what this
+build speaks — one `POST` per message, `Mcp-Session-Id` carried once the server issues one, and an
+answer that may be a JSON body or an event stream. Legacy SSE (`GET /sse`) is not implemented; Home
+Assistant and everything else current speaks Streamable HTTP.
+
 What to expect:
 
-- The server is started once, on the first call, and kept for the life of the process; it is
-  stopped when the agent exits. `eclipse run` therefore pays the server's start-up once.
+- A stdio server is started once, on the first call, and kept for the life of the process; it is
+  stopped when the agent exits. `eclipse run` therefore pays the server's start-up once. An HTTP
+  server has no process: the handshake happens once per run and its session id is reused.
 - Each tool the server lists becomes a normal tool: it appears in `eclipse tools list` and
   `eclipse tools schema`, is offered to the model, and passes through the same policy, approval
   prompt, hooks and `disabled` list as anything else. Its `source` is `plugin:mcp:<name>`, so a
@@ -3283,8 +3304,9 @@ hangs at startup, or when a run must not pay for a process it will not use. It i
 every command that builds a registry, `cron` included — a scheduled job never spawns a server the
 flag excluded.
 
-Deliberately out of scope: MCP resources, prompts, sampling, and the HTTP/SSE transport. This build
-imports *tools*; a plugin is a process, and a process is what stdio gives you.
+Deliberately out of scope: MCP resources, prompts, sampling, OAuth discovery, and the legacy SSE
+transport. This build imports *tools*; Streamable HTTP is in (`transport = "http"`, `#502`) because
+a server that speaks only HTTP is otherwise unreachable, and OAuth waits for a target that needs it.
 
 ### What a tool command receives
 

@@ -511,9 +511,11 @@ impl Plugins {
             if spec.disabled {
                 continue;
             }
-            if spec.command.trim().is_empty() {
+            // `#502`: the entry is checked once, here, for the transport it names *and* for the
+            // fields that belong to the other one. One place, so a manifest cannot be half-checked.
+            if let Err(why) = spec.validate() {
                 problems.push(format!(
-                    "plugin `{}`: mcp `{}`: no `command` given",
+                    "plugin `{}`: mcp `{}`: {why}",
                     plugin.name, spec.name
                 ));
                 continue;

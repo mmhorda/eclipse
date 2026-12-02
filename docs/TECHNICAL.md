@@ -1553,6 +1553,26 @@ on itself: `request` holds the state mutex and `ensure` runs inside it, and `std
 not reentrant. Publishing after the handshake is also better behaviour — a server that cannot say
 hello is one problem at startup, not a mystery on the first call.
 
+**Two transports, and `Conn` is where they meet** (`#502`). `Conn` became an enum:
+`Conn::Pipe(Pipe)` keeps the child, its stdin and the reader channel exactly as they were, and
+`Conn::Http(Http)` holds a client, the URL, the token and — once the server issues one — the
+`Mcp-Session-Id`. Everything above `Conn` is unchanged, which is the point: `list_tools`,
+`call_tool` and the policy machinery never learn which transport they are on, and the stdio tests did
+not move. `request` dispatches to `exchange_pipe` (which returns whether the exchange *poisoned* the
+pipe, so the drop that kills the process stays in one place) or `exchange_http` (which has nothing to
+poison — the next post just happens). `Spec::validate` is the single check on a `[[mcp]]` entry: an
+HTTP entry that names `command`, or a stdio entry that names `url`, is refused at load with a message
+naming both, because a half-ignored setting looks configured and is not.
+
+**The async client is confined to one thread.** This module is synchronous because a pipe gives it
+no choice, while `reqwest` is async. `Server::post` therefore hands the exchange to a thread that
+builds a current-thread runtime, runs the request and sends the answer back over a channel; the
+calling thread waits on it with the same `CANCEL_TICK` loop the pipe uses, so cancellation and
+timeouts behave the same on both transports — which is what the issue asked for and what a
+`block_on` inside a borrowed future could not have given without dragging `'static` bounds through
+every call site. A 4xx/5xx is reported as **the status and the body**, not as a dead process: there
+is no stderr to harvest and no pid to reap.
+
 **Timeouts kill, because a read cannot be interrupted.** Std gives no read timeout on a pipe, so a
 reader thread parses each line and forwards it over a channel, and a call is a `recv_timeout`
 filtering on its id (notifications and stale answers share the pipe). On timeout the connection —
