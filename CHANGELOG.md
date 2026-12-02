@@ -8,6 +8,12 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ### Fixed
 
+
+- **A malformed `memory` patch no longer deletes the entry** (`#420`). `patch` takes an optional
+  `text`, and omitting it is the documented way to delete — but `args["text"].as_str().unwrap_or("")`
+  made a `text` that is *not a string* take the same path, so `{"action": "patch", "old": "x",
+  "text": 5}` deleted an entry silently, under an `allow` policy with no prompt and no undo. Absent
+  (or null) still deletes; anything else is refused with a message saying so.
 - **`read_file` refuses a FIFO instead of hanging the turn** (`#416`). The "not a regular file" check
   ran *after* `open(2)`, and opening a FIFO with no writer blocks until somebody writes — so the check
   was never reached, the tool call and the turn hung, and a blocking-pool thread went with them.
