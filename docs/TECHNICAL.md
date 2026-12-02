@@ -3062,6 +3062,20 @@ policy. `eclipse config keys` reports `medium` as both value and default on a fr
 `Dial::effort()` still returns only what a person asked for, so the request body keeps resolving the
 default through `Policy::resolve_at` rather than through the read-out.
 
+**The standing blocks are a library with gates, not a prompt rewrite** (`#244`).
+`prompt_blocks::BLOCKS` is a fixed table of `{name, body, families}`; `BLOCKS` is compiled in, so a
+name in `[agent] prompt_blocks` that the build does not ship is refused by the deserializer with the
+list of names that do exist — a typo would otherwise delete a block while the file looked like it
+asked for it. `Choice::{Auto, Off, List}` is the whole surface, one key rather than a boolean per
+block: the question worth answering is "what is my model being told", and a list of booleans answers
+it badly. The gate is a case-insensitive substring of the model name because that is all a request
+knows before it is asked anything — safe here and not in `#245`, where the subject was a *host* and
+`contains("ollama")` matched `ollama.com`; a model name is not a URL. Resolution happens once, in
+`context_files::Context::with_guidance`, from `[provider] model`; `assemble` puts the text straight
+after the configured sentence and before the `AGENT.md` layers, so `off` leaves exactly the prompt
+plus the files. The whole library is held under `MAX_CHARS` (4000) by a test because it rides in the
+cached prefix of every request: a prefix that changes between sessions is a prefix no cache helps.
+
 **`omit` is the sentinel that says "no field at all"** (`#278`). It is `ProviderConfig.reasoning_effort`
 holding the word `omit` — not a rung of the ladder and not a fifth `Kind`, because the two places that
 decide this are the file and the manifest's `[provider_profile.reasoning] default`, and both already

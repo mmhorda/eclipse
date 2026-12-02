@@ -697,6 +697,10 @@ pub struct AgentConfig {
     /// Include prompts, arguments and results in tracing spans. Off by default: the
     /// transcript is already readable; the spans exist for timing and routing.
     pub trace_content: bool,
+    /// Which standing prompt blocks ride after `system_prompt` (`#244`): `auto` (the default) takes
+    /// every block whose gate matches the model, a list names them, `off` sends none. The library is
+    /// [`crate::prompt_blocks`]; `config check` prints what this model is actually being told.
+    pub prompt_blocks: crate::prompt_blocks::Choice,
 }
 
 /// No cap. `usize::MAX` rather than an `Option` so every caller that multiplies, counts or
@@ -762,6 +766,7 @@ Use tools only when they are needed, and explain briefly what you did."
             context_file_max_chars: crate::context_files::DEFAULT_MAX_FILE_CHARS,
             context_files_budget_chars: crate::context_files::DEFAULT_BUDGET_CHARS,
             trace_content: false,
+            prompt_blocks: crate::prompt_blocks::Choice::Auto,
         }
     }
 }
