@@ -568,28 +568,89 @@ fn check_skills(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
     }
 }
 
-/// `shell`: the isolation the config asks for, and whether this machine can provide it.
-/// `[vision]`: a mode that names a promise the routes cannot keep (`#346`).
+/// `[vision]`: whether the configured mode and routes can handle a picture (`#346`, `#491`).
 ///
-/// Only the two explicit modes are reported. `auto` on a fleet without a vision model is not a
-/// fault — it refuses an attach with a sentence that says exactly what is missing, at the moment
-/// somebody attaches something — and warning about it on every `doctor` run would be noise on
-/// every install that never attaches a picture.
+/// The shipped default (`mode = "auto"`, no `[vision] route`, no route declaring `vision = true`)
+/// refuses every attach, so `doctor` checks `auto` too instead of leaving the default silent.
 fn check_vision(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
     use crate::config::VisionMode;
     let mode = cfg.vision.mode;
-    if mode == VisionMode::Auto {
-        return;
-    }
-    // Only a manifest can answer "can this backend see", so the manifests have to be read. It is a
-    // file read per plugin, no process is started.
+    // Per-route `vision` in config overrides the manifest, and manifests are read from disk to
+    // answer the fallback case. It is a file read per plugin, no process is started.
     let plugins = crate::plugins::load(&cfg.plugins_dirs(env), &cfg.plugins.enabled);
+    let profiles = plugins.provider_profiles();
     let routes = cfg.declared_routes();
     let seeing: Vec<String> = routes
         .iter()
-        .filter(|r| crate::vision::route_sees(&r.config, &plugins.provider_profiles()))
+        .filter(|r| crate::vision::route_sees(&r.config, &profiles))
         .map(|r| r.name.clone())
         .collect();
+
+    if mode == VisionMode::Auto {
+        let route = cfg.vision.route.trim();
+        if !route.is_empty() {
+            if let Some(named) = routes.iter().find(|r| r.name == route) {
+                if !crate::vision::route_sees(&named.config, &profiles) {
+                    let profile = named.config.profile.as_deref().unwrap_or("openai");
+                    found.push(
+                        Finding::new(
+                            Level::Warn,
+                            "vision",
+                            format!(
+                                "`vision route = \"{route}\"` (profile `{profile}`) does not \
+                                 declare vision, so a picture sent there would be refused"
+                            ),
+                        )
+                        .fix(format!(
+                            "add `vision = true` under route `{route}` (or in profile \
+                             `{profile}`) if it can see"
+                        )),
+                    );
+                }
+            }
+            return;
+        }
+        if seeing.is_empty() {
+            let route_list = routes
+                .iter()
+                .map(|r| r.name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            found.push(
+                Finding::new(
+                    Level::Note,
+                    "vision",
+                    format!(
+                        "`[vision] mode = \"auto\"` with no route that declares vision: every \
+                         attach is refused — add `vision = true` under a route that can see (and \
+                         set `[vision] route` if it is not the default). Routes: {route_list}"
+                    ),
+                )
+                .fix(
+                    "add `vision = true` under a route that can see, and set `[vision] route` \
+                     if it is not the default",
+                ),
+            );
+        } else if !routes
+            .first()
+            .is_some_and(|r| crate::vision::route_sees(&r.config, &profiles))
+        {
+            found.push(
+                Finding::new(
+                    Level::Note,
+                    "vision",
+                    format!(
+                        "`[vision] mode = \"auto\"` with no `[vision] route`: the default route \
+                         does not declare vision, so attaches will be refused unless `[vision] \
+                         route` names a seeing route ({})",
+                        seeing.join(", ")
+                    ),
+                )
+                .fix("set `[vision] route` to one of the routes that declares `vision = true`"),
+            );
+        }
+        return;
+    }
 
     if mode == VisionMode::Native && seeing.is_empty() {
         found.push(
@@ -607,8 +668,8 @@ fn check_vision(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
                 ),
             )
             .fix(
-                "set `vision mode = \"auto\"` and name a route that can see in `vision route`, \
-                 or point a route at a model whose manifest says `vision = true`",
+                "add `vision = true` under a route that can see, or set `vision.mode = \"auto\"` \
+                 and name a seeing route in `vision.route`",
             ),
         );
         return;
@@ -623,23 +684,24 @@ fn check_vision(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
                     "`[vision] mode = \"text\"` with no `vision route`: there is nothing to \
                      describe a picture, so every attach is refused",
                 )
-                .fix("set `vision route` to the route that can see"),
+                .fix("set `vision route` to a route that declares `vision = true`"),
             );
         } else if let Some(named) = routes.iter().find(|r| r.name == route) {
-            if !crate::vision::route_sees(&named.config, &plugins.provider_profiles()) {
+            if !crate::vision::route_sees(&named.config, &profiles) {
+                let profile = named.config.profile.as_deref().unwrap_or("openai");
                 found.push(
                     Finding::new(
                         Level::Warn,
                         "vision",
                         format!(
-                            "`vision route = \"{route}\"` does not declare vision, so a picture \
-                             sent there would be unreadable"
+                            "`vision route = \"{route}\"` (profile `{profile}`) does not declare \
+                             vision, so a picture sent there would be unreadable"
                         ),
                     )
-                    .fix(
-                        "name a route whose manifest says `vision = true`, or describe it in \
-                          that manifest if it is true",
-                    ),
+                    .fix(format!(
+                        "add `vision = true` under route `{route}` (or in profile `{profile}`) \
+                         if it can see"
+                    )),
                 );
             }
         }
@@ -749,11 +811,10 @@ mod tests {
         assert!(found.detail.contains("vision route"), "{}", found.detail);
     }
 
-    /// `auto` is the default and it is not a fault: a fleet with no vision model refuses an attach
-    /// with a sentence at the moment it matters, and a warning on every `doctor` run would be noise
-    /// on every install that never attaches a picture.
+    /// `#491`: the shipped default (`mode = "auto"`, no route, nothing declares vision) refuses
+    /// every attach, so `doctor` must report a vision finding instead of staying silent.
     #[test]
-    fn auto_says_nothing_even_when_nothing_can_see() {
+    fn auto_reports_when_no_route_declares_vision() {
         let (dir, env) = temp();
         std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
         let cfg = Config::from_toml_str(
@@ -761,7 +822,44 @@ mod tests {
         )
         .unwrap();
         let findings = check(&cfg, &env);
-        assert!(areas(&findings, "vision").is_empty(), "{findings:?}");
+        let vision = areas(&findings, "vision");
+        assert_eq!(vision.len(), 1, "{findings:?}");
+        assert!(
+            vision[0].detail.contains("no route that declares vision"),
+            "{}",
+            vision[0].detail
+        );
+        assert!(
+            vision[0].detail.contains("vision = true"),
+            "{}",
+            vision[0].detail
+        );
+
+        // Once a route declares `vision = true` (or `[vision] route` points to one), `auto` is quiet.
+        let seeing_default = Config::from_toml_str(
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\nvision = true\n",
+        )
+        .unwrap();
+        assert!(areas(&check(&seeing_default, &env), "vision").is_empty());
+
+        let blind_route = Config::from_toml_str(
+            "[provider]\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"m\"\n\
+             [[provider.route]]\nname = \"aux\"\nbase_url = \"http://127.0.0.1:2/v1\"\nmodel = \"v\"\nprofile = \"llamacpp\"\n\
+             [vision]\nmode = \"auto\"\nroute = \"aux\"\n",
+        )
+        .unwrap();
+        let findings = check(&blind_route, &env);
+        let found = areas(&findings, "vision")
+            .into_iter()
+            .find(|f| f.level == Level::Warn)
+            .expect("blind describe route warns in auto mode");
+        assert!(found.detail.contains("aux"), "{}", found.detail);
+        assert!(found.detail.contains("llamacpp"), "{}", found.detail);
+        assert!(
+            found.fix.as_deref().unwrap_or("").contains("vision = true"),
+            "{:?}",
+            found.fix
+        );
     }
 
     /// #327: the sentence used to read "is held by pid X, which is not running", which sounds like a

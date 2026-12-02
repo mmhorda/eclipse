@@ -907,3 +907,89 @@ async fn a_cancelled_run_does_not_wait_for_the_describe_route() {
         Ok(run) => panic!("a cancelled run has no reply: {:?}", run.reply),
     }
 }
+
+/// `#491` AC 1: with `vision = true` on a `[[provider.route]]`, `route = "aux"` and `mode = "auto"`,
+/// attaching a picture describes it through `aux` while the blind `llamacpp` main route only sees words.
+#[tokio::test]
+async fn route_vision_true_allows_local_llamacpp_aux_route_to_describe() {
+    let (aux_base, aux_bodies) = spawn(|_, _| {
+        Some((
+            200,
+            r#"{"choices":[{"message":{"role":"assistant","content":"a blue lighthouse"}}]}"#
+                .to_string(),
+        ))
+    })
+    .await;
+    let (turn_base, turn_bodies) = spawn(|_, _| None).await;
+    let home = temp_home();
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[provider]
+base_url = "{turn_base}"
+model = "inkling-2-mini"
+api_key = "none"
+profile = "llamacpp"
+[sessions]
+autotitle = false
+[context]
+judge = false
+[[provider.route]]
+name = "aux"
+base_url = "{aux_base}"
+model = "gemma-4-12b"
+api_key = "none"
+profile = "llamacpp"
+vision = true
+[vision]
+mode = "auto"
+route = "aux"
+"#
+    ))
+    .unwrap();
+
+    let (_agent, text) = run_with_photo(&cfg, home.path(), "what is on this picture?").await;
+    assert!(!text.contains("error:"), "{text}");
+
+    let aux = aux_bodies.lock().unwrap();
+    assert_eq!(aux.len(), 1, "aux described the picture once");
+    assert!(aux[0].contains("image_url"), "aux received the picture");
+
+    let turn = turn_bodies.lock().unwrap();
+    assert_eq!(turn.len(), 1, "main route ran once");
+    assert!(!turn[0].contains("image_url"), "main route got words only");
+    assert!(turn[0].contains("a blue lighthouse"), "{}", turn[0]);
+}
+
+/// `#491` AC 4: explicit `vision = false` on a route overrides a profile that declares `vision = true`.
+#[tokio::test]
+async fn route_vision_false_overrides_a_seeing_profile() {
+    let (turn_base, turn_bodies) = spawn(|_, _| None).await;
+    let home = temp_home();
+    seeing_plugin(home.path());
+    let cfg = Config::from_toml_str(&format!(
+        r#"
+[provider]
+base_url = "{turn_base}"
+model = "blind-model"
+api_key = "none"
+profile = "seeing"
+vision = false
+[sessions]
+autotitle = false
+[context]
+judge = false
+[plugins]
+enabled = ["seeing"]
+[vision]
+mode = "native"
+"#
+    ))
+    .unwrap();
+
+    let (_agent, text) = run_with_photo(&cfg, home.path(), "what is this?").await;
+    assert!(text.contains("blind-model cannot see images"), "{text}");
+    assert!(
+        turn_bodies.lock().unwrap().is_empty(),
+        "no request was sent to a route forced blind"
+    );
+}
