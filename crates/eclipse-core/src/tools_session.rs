@@ -74,10 +74,11 @@ impl SessionSearchTool {
         named: &str,
         current: &str,
         limit: usize,
+        bots: bool,
     ) -> Result<String, ToolError> {
         let hits = self
             .store
-            .search(query, limit.clamp(1, 10))
+            .search_with(query, limit.clamp(1, 10), bots)
             .map_err(store_error)?;
         let clean = crate::compact::clean(query, 120);
         // `#240`: the labels come from every session, archived ones included. A hit in an
@@ -247,6 +248,10 @@ with `around_message_id`."
                 "limit": {
                     "type": "integer",
                     "description": "Maximum rows (default 6; a search returns at most 10 matches)."
+                },
+                "bots": {
+                    "type": "boolean",
+                    "description": "Include a bot's own conversations in a search. Off by default: a bot's transcript is its own, and the human's discovery results do not carry it unless asked."
                 }
             }
         })
@@ -301,7 +306,8 @@ with `around_message_id`."
             if query.is_empty() {
                 return Err(ToolError::Failed("query is empty".into()));
             }
-            return self.search(query, &named, &scope.run.session, limit);
+            let bots = args["bots"].as_bool().unwrap_or(false);
+            return self.search(query, &named, &scope.run.session, limit, bots);
         }
 
         let session = if !named.is_empty() {

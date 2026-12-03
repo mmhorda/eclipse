@@ -28,6 +28,28 @@ use tokio::sync::{mpsc, oneshot, Semaphore};
 
 const INDEX_HTML: &str = include_str!("index.html");
 
+/// `#509`: the Bots pane, written into the page only when `[bots]` declared something.
+///
+/// A config with no bots renders the sidebar and the main column it rendered before there were
+/// bots — the placeholder is replaced with an empty string — so the promise "the Sessions tab is
+/// byte-identical for someone with no bots" is kept by the server, not by a CSS rule that would
+/// have to be remembered.
+const BOTS_PANE: &str = r#"  <section id="botspane" hidden aria-label="bots">
+    <header>
+      <h2>bots</h2>
+      <small id="botsfile"></small>
+      <span class="grow"></span>
+      <button id="botsrefresh" type="button">refresh</button>
+    </header>
+    <div id="botsmsg"></div>
+    <table id="botstable">
+      <thead><tr><th>bot</th><th>lane</th><th>last</th><th>said</th><th></th></tr></thead>
+      <tbody id="botsrows"></tbody>
+    </table>
+    <div id="botsprompt" hidden></div>
+  </section>
+"#;
+
 /// The most one chat message may weigh. A paste over this is refused by name rather than by
 /// axum's own 413, which says nothing a person can act on.
 ///
@@ -383,6 +405,10 @@ pub struct AppState {
     /// `None` in unit tests and in a checkout with no marker: the page then shows nothing rather
     /// than inventing a version. A read, never a check — the gateway's schedule owns the network.
     pub update: Option<eclipse_core::update::Watch>,
+    /// `#509`: the bots this config declared, each with the agent its conversation runs on. Empty
+    /// for every config without `[bots]`, which is what keeps the page identical for someone who
+    /// has none.
+    pub bots: crate::bots::Bots,
 }
 
 impl AppState {
@@ -421,6 +447,40 @@ impl AppState {
             model_probe: Arc::new(std::sync::Mutex::default()),
             ticking: Mutex::default(),
             update: None,
+            bots: crate::bots::Bots::empty(),
+        }
+    }
+
+    /// `#509`: the bots the config declared, with one agent each built from their declaration.
+    ///
+    /// A bot whose agent could not be built keeps the reason rather than failing startup: a broken
+    /// bot must not be able to lock the person out of their own dashboard.
+    pub fn with_bots(
+        mut self,
+        cfg: &eclipse_core::config::Config,
+        env: eclipse_core::config::EnvFn,
+    ) -> Self {
+        self.bots = crate::bots::Bots::build(cfg, env);
+        self
+    }
+
+    /// The agent a session's turn runs on (`#509`).
+    ///
+    /// A session whose `origin` is `bot:<name>` runs on that bot's own agent — its instructions,
+    /// its memory, its skills — and every other session runs on the dashboard's. This is the whole
+    /// of the send path: the row decides, so a transcript opened from the Bots tab is that bot's
+    /// conversation whether it was opened there or by id.
+    fn agent_for(&self, session: &str) -> std::result::Result<Option<Arc<Agent>>, String> {
+        let origin = self.store.origin(session).ok().flatten();
+        let Some(name) = origin.as_deref().and_then(|o| o.strip_prefix("bot:")) else {
+            return Ok(self.agent.clone());
+        };
+        match self.bots.agent(name) {
+            Some(Ok(agent)) => Ok(Some(Arc::clone(agent))),
+            Some(Err(why)) => Err(format!("bot `{name}` cannot run: {why}")),
+            None => Err(format!(
+                "this session belongs to bot `{name}`, which is no longer declared in `[bots]`"
+            )),
         }
     }
 
@@ -547,6 +607,13 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/healthz", get(health))
         .route("/api/update", get(update_state))
         .route("/api/sessions", get(list_sessions))
+        // `#509`: the Bots tab. Reading lists the declarations; the three writes act on a bot's
+        // live conversation, never on its identity — that is `[bots]` and belongs to the file.
+        .route("/api/bots", get(list_bots))
+        .route("/api/bots/:name/open", post(open_bot))
+        .route("/api/bots/:name/rename", post(rename_bot))
+        .route("/api/bots/:name/clear", post(clear_bot))
+        .route("/api/bots/:name/prompt", get(bot_prompt))
         .route("/api/sessions/:id", get(get_session))
         .route("/api/sessions/:id/rename", post(rename_session))
         .route("/api/sessions/:id/pin", post(pin_session))
@@ -1266,7 +1333,26 @@ async fn index(State(st): State<Shared>, headers: HeaderMap) -> Html<String> {
                 &eclipse_core::paste::PASTE_INLINE_LIMIT.to_string(),
             )
             .replace("{{STATUS}}", &escape_html(status))
-            .replace("{{SESSIONS}}", &sessions),
+            .replace("{{SESSIONS}}", &sessions)
+            // `#509`: empty for a config with no bots, which is the whole of "the Sessions tab is
+            // unchanged for someone who has none". The count is the declaration's, not the store's:
+            // a bot that has never spoken is still a bot the sidebar should offer.
+            .replace(
+                "{{BOTS_BUTTON}}",
+                &if st.bots.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "  <button id=\"bots\" type=\"button\" aria-expanded=\"false\" \
+title=\"the bots this config declared — open one and talk to it in its own conversation\">bots ({})</button>",
+                        st.bots.declared().count()
+                    )
+                },
+            )
+            .replace(
+                "{{BOTS_PANE}}",
+                if st.bots.is_empty() { "" } else { BOTS_PANE },
+            ),
     )
 }
 
@@ -1403,6 +1489,232 @@ async fn list_sessions(State(st): State<Shared>, Query(list): Query<ListQuery>) 
 #[derive(Deserialize)]
 struct ListQuery {
     archived: Option<u8>,
+}
+
+/// `GET /api/bots` — the Bots tab (`#509`).
+///
+/// One row per declared identity: where it lives (its lane), when it last spoke, how much it says
+/// it has said. The conversation data comes from the same listing the sidebar reads — `list_bots`
+/// is a grouping over it, not a second query — so the two cannot disagree about which session is
+/// the bot's newest or when it changed.
+async fn list_bots(State(st): State<Shared>) -> Response {
+    let store = st.store.clone();
+    let conversations = match blocking(move || store.list_bots()).await {
+        Some(Ok(list)) => list,
+        Some(Err(e)) => {
+            return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+        }
+        None => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the store did not answer",
+            )
+            .into_response()
+        }
+    };
+    let rows: Vec<serde_json::Value> = st
+        .bots
+        .declared()
+        .map(|(name, bot)| {
+            let live = conversations.iter().find(|c| c.name == name);
+            // A declared bot whose agent did not build is still a row: the declaration is real,
+            // and the reason it cannot answer is the one thing the tab has to say. Silence here
+            // would read as a bot that works and never speaks.
+            let problem = match st.bots.agent(name) {
+                Some(Err(why)) => serde_json::Value::String(why.clone()),
+                _ => serde_json::Value::Null,
+            };
+            json!({
+                "name": name,
+                "lane": bot.adapter.clone().unwrap_or_else(|| "web".to_string()),
+                "sessions": live.map(|c| c.sessions).unwrap_or(0),
+                "messages": live.map(|c| c.messages).unwrap_or(0),
+                "last_session": live.map(|c| c.last_session.clone()),
+                "last_activity_ms": live.map(|c| c.last_activity_ms).unwrap_or(0),
+                "archived": live.map(|c| c.archived).unwrap_or(false),
+                "problem": problem,
+            })
+        })
+        .collect();
+    Json(rows).into_response()
+}
+
+/// `POST /api/bots/<name>/open` — the bot's conversation, created on the first open (`#509`).
+///
+/// The id returned is the session the page then loads and sends into; the send path needs no
+/// second field, because the row's own `origin` is what makes the turn run on that bot's agent.
+async fn open_bot(State(st): State<Shared>, Path(name): Path<String>) -> Response {
+    if !st.bots.declares(&name) {
+        return error(
+            StatusCode::NOT_FOUND,
+            format!("no bot `{name}` is declared"),
+        )
+        .into_response();
+    }
+    if let Some(Err(why)) = st.bots.agent(&name) {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("bot `{name}` cannot run: {why}"),
+        )
+        .into_response();
+    }
+    let store = st.store.clone();
+    let wanted = name.clone();
+    let opened = blocking(move || store.bot_session(&wanted)).await;
+    match opened {
+        Some(Ok(session_id)) => {
+            Json(json!({ "name": name, "session_id": session_id })).into_response()
+        }
+        Some(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        None => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the store did not answer",
+        )
+        .into_response(),
+    }
+}
+
+/// `POST /api/bots/<name>/rename` — name the bot's live conversation.
+///
+/// It is the session's own `rename`, with a `TitleSource::User` that no later naming call may take
+/// back. The bot's *identity* is its key in `[bots]` and is not renamed from a page: a name the
+/// config did not choose is a bot nothing addresses.
+async fn rename_bot(
+    State(st): State<Shared>,
+    Path(name): Path<String>,
+    Json(body): Json<RenameBody>,
+) -> Response {
+    if !st.bots.declares(&name) {
+        return error(
+            StatusCode::NOT_FOUND,
+            format!("no bot `{name}` is declared"),
+        )
+        .into_response();
+    }
+    let title = body.title.trim().to_string();
+    if title.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "title is empty").into_response();
+    }
+    let store = st.store.clone();
+    let wanted = name.clone();
+    let named = title.clone();
+    let renamed = blocking(move || {
+        let id = store.bot_session(&wanted)?;
+        store.set_title(&id, &named, eclipse_core::session::TitleSource::User)
+    })
+    .await;
+    match renamed {
+        Some(Ok(_)) => Json(json!({ "name": name, "title": title })).into_response(),
+        Some(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        None => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the store did not answer",
+        )
+        .into_response(),
+    }
+}
+
+/// `POST /api/bots/<name>/clear` — file the bot's conversation away and open a fresh one.
+///
+/// Archived rather than deleted, the same rule a session's own archive follows (`#240`): the
+/// transcript stays in the archive and in a search that asks for bots, and the tab's count still
+/// says how many conversations there have been. The bot keeps its identity — only the words go.
+async fn clear_bot(State(st): State<Shared>, Path(name): Path<String>) -> Response {
+    if !st.bots.declares(&name) {
+        return error(
+            StatusCode::NOT_FOUND,
+            format!("no bot `{name}` is declared"),
+        )
+        .into_response();
+    }
+    let store = st.store.clone();
+    let wanted = name.clone();
+    let cleared = blocking(move || {
+        let mut filed = 0usize;
+        for id in store.bot_sessions(&wanted)? {
+            store.set_archived(&id, true)?;
+            filed += 1;
+        }
+        let fresh = store.bot_session(&wanted)?;
+        Ok::<_, eclipse_core::Error>((filed, fresh))
+    })
+    .await;
+    match cleared {
+        Some(Ok((filed, session_id))) => {
+            Json(json!({ "name": name, "archived": filed, "session_id": session_id }))
+                .into_response()
+        }
+        Some(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        None => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the store did not answer",
+        )
+        .into_response(),
+    }
+}
+
+/// `GET /api/bots/<name>/prompt` — what makes this bot itself, as the file says it now (`#509`).
+///
+/// The instructions are re-read from disk rather than remembered from startup: a page that shows
+/// the prompt the process was built with would be showing history the moment someone edits the
+/// file, and this pane exists to answer "who is this bot" as it is.
+async fn bot_prompt(State(st): State<Shared>, Path(name): Path<String>) -> Response {
+    let Some((bot, ..)) = st
+        .bots
+        .declared()
+        .find(|(declared, _)| *declared == name)
+        .map(|(n, b)| (b.clone(), n))
+    else {
+        return error(
+            StatusCode::NOT_FOUND,
+            format!("no bot `{name}` is declared"),
+        )
+        .into_response();
+    };
+    let env: eclipse_core::config::EnvFn = &eclipse_core::config::process_env;
+    let read = bot
+        .instructions
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .map(|declared| {
+            let Some(path) = st
+                .reload_config()
+                .ok()
+                .and_then(|cfg| cfg.bot_file(env, declared))
+            else {
+                return (
+                    None,
+                    format!("cannot resolve `instructions = {declared:?}`"),
+                );
+            };
+            match std::fs::read_to_string(&path) {
+                Ok(text) => (Some((path, text)), String::new()),
+                Err(e) => (None, format!("cannot read {}: {e}", path.display())),
+            }
+        });
+    let (instructions, why) = match read {
+        Some((Some((path, text)), _)) => (
+            json!({ "path": path.display().to_string(), "body": text }),
+            String::new(),
+        ),
+        Some((None, why)) => (serde_json::Value::Null, why),
+        None => (serde_json::Value::Null, String::new()),
+    };
+    let memory = st
+        .reload_config()
+        .ok()
+        .and_then(|cfg| cfg.bot_memory(env, &name, &bot))
+        .map(|p| p.display().to_string());
+    Json(json!({
+        "name": name,
+        "instructions": instructions,
+        "skills": bot.skills,
+        "memory": memory,
+        "adapter": bot.adapter,
+        "problem": match st.bots.agent(&name) { Some(Err(why)) => json!(why), _ => serde_json::Value::Null },
+        "why": why,
+    }))
+    .into_response()
 }
 
 /// `GET /api/search?q=term&limit=N` — the sidebar's find box.
@@ -3298,7 +3610,7 @@ async fn chat(
     // could have caught and the person should be told about rather than see a 500.
     let (message, pictures) = compose_attachments(&req.message, &req.attachments)
         .map_err(|e| error(StatusCode::BAD_REQUEST, e))?;
-    let Some(agent) = st.agent.clone() else {
+    let Some(_) = st.agent.clone() else {
         return Err(error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)));
     };
     if req.max_iterations == Some(0) {
@@ -3326,7 +3638,16 @@ async fn chat(
                 .map_err(|e| error(StatusCode::BAD_REQUEST, e.to_string()))?;
             id
         }
-        None => agent.store().new_id(),
+        None => st.store.new_id(),
+    };
+    // `#509`: the row decides which agent answers. A session whose `origin` is `bot:<name>` runs
+    // on that bot's agent — its instructions, its own memory file, the skills it declared — and
+    // every other session runs on the dashboard's own. The page sends no second field: the
+    // transcript opened from the Bots tab is the same transcript opened by id.
+    let agent = match st.agent_for(&session_id) {
+        Ok(Some(agent)) => agent,
+        Ok(None) => return Err(error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st))),
+        Err(why) => return Err(error(StatusCode::SERVICE_UNAVAILABLE, why)),
     };
 
     let Some(permit) = st.try_chat_slot() else {
@@ -4921,13 +5242,14 @@ mod tests {
             "the meta tag the script reads"
         );
         // Every POST in the page goes through the helper that adds the header: model, reasoning,
-        // settings, the context files, approval, chat, cancel, sign-out, and the session writes
-        // (rename, pin, delete).
+        // settings, the context files, approval, chat, cancel, sign-out, the session writes
+        // (rename, pin, delete) and the three bot writes (`#509`) — one helper, so a fourth bot
+        // verb cannot be the one request that forgot the token.
         assert_eq!(
             page.matches("await post(").count(),
-            9,
-            "model, reasoning, settings, context, approval, chat, cancel, logout and the session \
-             writes"
+            10,
+            "model, reasoning, settings, context, approval, chat, cancel, logout, the session \
+             writes and the bot writes"
         );
         assert!(page.contains("'X-Eclipse-CSRF': CSRF"), "{page:.0}");
         assert!(page.contains("id=\"logout\""), "sign-out is a fetch too");
@@ -10659,5 +10981,230 @@ for line in sys.stdin:
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // `#509`: the Bots tab. A bot is a declaration plus one conversation; these hold the three
+    // things the page promises — the tab exists only when a bot does, opening one reuses its
+    // session with `origin = bot:<name>`, and that session is not in the human's own list.
+    // ---------------------------------------------------------------------------------------
+
+    /// A config with one bot, written to `dir/config.toml`, and the state that serves it. The
+    /// instructions are a real file, so the prompt view reads disk rather than a remembered copy.
+    fn bot_state(dir: &std::path::Path) -> (Shared, std::path::PathBuf) {
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(ws.join(".eclipse/skills/one")).unwrap();
+        std::fs::write(
+            ws.join(".eclipse/skills/one/SKILL.md"),
+            "---\nname: one\ndescription: the skill this bot declared\n---\nbody one\n",
+        )
+        .unwrap();
+        let instructions = dir.join("nox.md");
+        std::fs::write(&instructions, "you are nox, and this is your own prompt\n").unwrap();
+        let config = dir.join("config.toml");
+        std::fs::write(
+            &config,
+            format!(
+                r#"
+[provider]
+base_url = "http://127.0.0.1:1/v1"
+model = "test"
+api_key = "k"
+
+[sessions]
+dir = {sessions:?}
+
+[tools]
+workspace_root = {workspace:?}
+
+[bots.nox]
+instructions = {instructions:?}
+skills = ["one"]
+adapter = "telegram"
+"#,
+                sessions = dir.join("sessions").display().to_string(),
+                workspace = ws.display().to_string(),
+                instructions = instructions.display().to_string(),
+            ),
+        )
+        .unwrap();
+        let cfg = eclipse_core::config::Config::from_file(&config).unwrap();
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let env = |key: &str| (key == "HOME").then(|| home.display().to_string());
+        let store = SessionStore::new(cfg.sessions_dir(&env).unwrap());
+        let agent = Arc::new(Agent::new(
+            Arc::new(Canned),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            "sys".into(),
+            3,
+        ));
+        let mut st =
+            authed(Some(agent), store, "test-<model>", None).with_config_path(Some(config), None);
+        st.bots = crate::bots::Bots::build(&cfg, &env);
+        (Arc::new(st), instructions)
+    }
+
+    #[tokio::test]
+    async fn a_page_with_no_bots_carries_no_bots_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(state(dir.path(), true));
+        let page = body_text(app.oneshot(get_req("/", "127.0.0.1:8787")).await.unwrap()).await;
+        assert!(
+            !page.contains("id=\"bots\""),
+            "a config with no bots grew a Bots button: the Sessions tab is not unchanged"
+        );
+        assert!(
+            !page.contains("<section id=\"botspane\""),
+            "the pane is in the page with no bots"
+        );
+        assert!(
+            page.contains("<ul id=\"sessions\">"),
+            "the session list is still there"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_declared_bot_lists_and_opens_one_session_with_its_own_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, _) = bot_state(dir.path());
+        let app = router(st.clone());
+
+        let listed = body_text(
+            app.clone()
+                .oneshot(get_req("/api/bots", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&listed).unwrap();
+        assert_eq!(rows.len(), 1, "{listed}");
+        assert_eq!(rows[0]["name"], "nox");
+        assert_eq!(
+            rows[0]["lane"], "telegram",
+            "the declaration's lane is what the row says"
+        );
+        assert!(rows[0]["last_session"].is_null(), "it has not spoken yet");
+        assert!(rows[0]["problem"].is_null(), "{listed}");
+
+        let open = |app: axum::Router| async move {
+            body_text(
+                app.oneshot(
+                    HttpRequest::post("/api/bots/nox/open")
+                        .header("host", "127.0.0.1:8787")
+                        .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+            )
+            .await
+        };
+        let first = open(app.clone()).await;
+        let second = open(app.clone()).await;
+        let first: serde_json::Value = serde_json::from_str(&first).unwrap();
+        let second: serde_json::Value = serde_json::from_str(&second).unwrap();
+        let id = first["session_id"].as_str().unwrap().to_string();
+        assert_eq!(
+            second["session_id"], first["session_id"],
+            "opening a bot twice made two conversations"
+        );
+        assert_eq!(
+            st.store.origin(&id).unwrap().as_deref(),
+            Some("bot:nox"),
+            "the row the send path reads its identity from"
+        );
+
+        // The human's own list does not carry it — the promise the Sessions tab is built on.
+        let mine = body_text(
+            app.clone()
+                .oneshot(get_req("/api/sessions", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            !mine.contains(&id),
+            "a bot's conversation reached the sidebar: {mine}"
+        );
+
+        // And the bot itself has an agent with its own prompt, which is what makes the turn run
+        // under its instructions rather than the dashboard's.
+        let agent = st.bots.agent("nox").unwrap().as_ref().unwrap();
+        assert!(agent.system_prompt().contains("you are nox"));
+    }
+
+    #[tokio::test]
+    async fn a_bot_conversation_is_cleared_not_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, _) = bot_state(dir.path());
+        let app = router(st.clone());
+        let open = |app: axum::Router, uri: &'static str| async move {
+            let r = app
+                .oneshot(
+                    HttpRequest::post(uri)
+                        .header("host", "127.0.0.1:8787")
+                        .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            (r.status(), body_text(r).await)
+        };
+        let (_, body) = open(app.clone(), "/api/bots/nox/open").await;
+        let first: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let first = first["session_id"].as_str().unwrap().to_string();
+
+        let (status, body) = open(app.clone(), "/api/bots/nox/clear").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let cleared: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(cleared["archived"], 1);
+        let fresh = cleared["session_id"].as_str().unwrap();
+        assert_ne!(
+            fresh, first,
+            "a cleared bot kept the conversation it was told to file away"
+        );
+
+        // Filed away, not deleted: the old row is still there and says it is archived.
+        assert!(st.store.exists(&first), "clearing deleted the transcript");
+        let bots = st.store.list_bots().unwrap();
+        assert_eq!(bots[0].sessions, 2, "both conversations are counted");
+        assert_eq!(bots[0].last_session, fresh);
+    }
+
+    #[tokio::test]
+    async fn the_prompt_view_reads_the_instructions_file_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, instructions) = bot_state(dir.path());
+        // Edited after startup: the pane answers "who is this bot" as it is now, not as it was
+        // when the process was built.
+        std::fs::write(
+            &instructions,
+            "you are nox, rewritten after the process started\n",
+        )
+        .unwrap();
+        let app = router(st);
+        let body = body_text(
+            app.oneshot(get_req("/api/bots/nox/prompt", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let data: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(data["name"], "nox");
+        assert!(
+            data["instructions"]["body"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("rewritten after the process started"),
+            "{body}"
+        );
+        assert_eq!(data["skills"], serde_json::json!(["one"]));
+        assert_eq!(data["adapter"], "telegram");
     }
 }

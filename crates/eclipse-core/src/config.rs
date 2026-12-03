@@ -1300,7 +1300,43 @@ pub struct Config {
     /// able to lock someone out of their own agent.
     #[serde(skip)]
     pub no_mcp: bool,
+    /// `[bots.<name>]`: named agent identities (`#509`). A bot is a declaration plus one session
+    /// whose `origin` is `bot:<name>` — no second runtime and no second store. The gateway reads
+    /// this table at startup, keeps an agent per bot, and the Bots tab lists what it found.
+    #[serde(default)]
+    pub bots: std::collections::BTreeMap<String, BotConfig>,
 }
+
+/// `[bots.<name>]`: one named agent identity (`#509`).
+///
+/// Every key is optional, because a bot with no keys is still a bot: a session of its own, in
+/// the list, with the agent's ordinary prompt. What each key overrides is *only* that bot's run —
+/// the instructions are added to the system prompt rather than replacing it, and nothing here
+/// changes what the human's own sessions see.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BotConfig {
+    /// The file this bot's instructions are read from, relative to this profile's directory
+    /// unless absolute. **Added** to the assembled system prompt, never a replacement: the run is
+    /// still the CLI/web agent with the bot's words in front of it.
+    pub instructions: Option<String>,
+    /// The skills this bot may see, by name. Absent leaves every root in force; an empty list is
+    /// a bot that sees none — the difference exists because "I declared nothing" and "I declared
+    /// nothing for it" are not the same sentence.
+    pub skills: Option<Vec<String>>,
+    /// Where this bot's `MEMORY.md` lives, relative to this profile's directory unless absolute.
+    /// Unset means `<profile>/memory/bots/<name>/MEMORY.md`, so a bot's memory is its own file
+    /// whether or not anyone said where.
+    pub memory: Option<String>,
+    /// The lane that reaches this bot. Unset means web only; `telegram` is slice 3 and is not
+    /// wired yet, so naming it is refused at startup rather than silently ignored.
+    pub adapter: Option<String>,
+}
+
+/// The adapters this build can actually drive (`#509`). Slice 3 adds `telegram`; a name that is
+/// not here is reported by `problems` rather than refused, because the declaration is still
+/// worth writing down today — the bot answers on the web and the lane arrives with slice 3.
+pub const BOT_ADAPTERS: &[&str] = &[];
 
 /// `[context]`: how a request that no longer fits is shortened. The head (first turn) and
 /// the tail (newest turns) stay verbatim; what pays is the middle.
@@ -1552,6 +1588,9 @@ impl Config {
         // run trips over once it has already started talking to a server.
         cfg.validate_routes()?;
         cfg.context.validate()?;
+        // `#509`: a bot name is parsed back out of `origin` and spelled into a URL, so a name
+        // that cannot survive either is a startup error rather than a tab that never lists it.
+        cfg.validate_bots()?;
         crate::hooks::validate(&cfg.hooks).map_err(|message| Error::Parse {
             path: hooks_path.unwrap_or_else(|| PathBuf::from("<defaults>")),
             message,
@@ -1910,6 +1949,52 @@ impl Config {
             return Ok(expand_tilde(d, env));
         }
         Ok(self.state_dir(env)?.join("sessions"))
+    }
+
+    /// `[bots.<name>]`: a bot name is half of a session's `origin` (`bot:<name>`) and a segment of
+    /// a dashboard URL, so it is checked once at load rather than at the first request that
+    /// spells it — a name with a `:` in it would make its own sessions unparseable.
+    ///
+    /// Lowercase letters, digits, `-` and `_`, one to thirty-two of them: the same rule a profile
+    /// name follows, because it is the same kind of thing (a word a person types, and a path).
+    pub fn validate_bots(&self) -> Result<()> {
+        for name in self.bots.keys() {
+            let ok = !name.is_empty()
+                && name.len() <= 32
+                && name
+                    .chars()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_');
+            if !ok {
+                return Err(Error::Config(format!(
+                    "bots.{name}: a bot name is lowercase letters, digits, `-` and `_`, at most \
+                     32 of them — it becomes part of a session's `origin` and a URL"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// A path from a bot's declaration (`instructions`, `memory`): `~` expanded, and a relative
+    /// path taken from this profile's own directory, the same rule `[user] file` follows.
+    pub fn bot_file(&self, env: EnvFn, path: &str) -> Option<PathBuf> {
+        let path = expand_tilde(Path::new(path), env);
+        if path.is_absolute() {
+            Some(path)
+        } else {
+            self.context_dir(env).map(|dir| dir.join(path))
+        }
+    }
+
+    /// Where a bot's `MEMORY.md` lives: its declaration, else `<profile>/memory/bots/<name>/` with
+    /// the human's own file name. Always a file of its own — the one thing a bot must not share
+    /// with the person it answers.
+    pub fn bot_memory(&self, env: EnvFn, name: &str, bot: &BotConfig) -> Option<PathBuf> {
+        match bot.memory.as_deref().filter(|m| !m.trim().is_empty()) {
+            Some(m) => self.bot_file(env, m),
+            None => self
+                .memory_dir(env)
+                .map(|dir| dir.join("bots").join(name).join(&self.user.memory_file)),
+        }
     }
 
     /// Where attached pictures are kept (`#499`): the override, else `<state_dir>/attachments`.

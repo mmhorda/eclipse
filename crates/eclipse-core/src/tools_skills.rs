@@ -48,11 +48,20 @@ fn available(report: &skills::Report) -> String {
 /// `skill_view`: read a skill's body, or one file it links.
 pub struct SkillViewTool {
     roots: Vec<Root>,
+    /// `[bots.<name>].skills` (`#509`): the names this run may see. `None` is every root, which is
+    /// the human's agent; a set list is exactly those names.
+    only: Option<Vec<String>>,
 }
 
 impl SkillViewTool {
     pub fn new(roots: Vec<Root>) -> Self {
-        Self { roots }
+        Self { roots, only: None }
+    }
+
+    /// Narrow this tool to the skills `only` names, or widen it back with `None`.
+    pub fn with_only(mut self, only: Option<Vec<String>>) -> Self {
+        self.only = only;
+        self
     }
 }
 
@@ -95,7 +104,7 @@ are run with the `shell` tool, with `cwd` set to the skill's directory."
 
     async fn call(&self, args: Value) -> Result<String, ToolError> {
         let name = str_arg(&args, "name")?;
-        let report = skills::discover(&self.roots);
+        let report = skills::discover_only(&self.roots, self.only.as_deref());
         let found = report.get(name).ok_or_else(|| {
             failed(format!(
                 "no skill named {name:?}. Available: {}",
@@ -175,11 +184,18 @@ const SEARCH_MAX_LIMIT: usize = 20;
 
 pub struct SkillSearchTool {
     roots: Vec<Root>,
+    /// See [`SkillViewTool::only`].
+    only: Option<Vec<String>>,
 }
 
 impl SkillSearchTool {
     pub fn new(roots: Vec<Root>) -> Self {
-        Self { roots }
+        Self { roots, only: None }
+    }
+
+    pub fn with_only(mut self, only: Option<Vec<String>>) -> Self {
+        self.only = only;
+        self
     }
 
     /// Skills matching `query`, best first: the name contains the whole query, then every word in
@@ -268,7 +284,7 @@ name, description and tags. Use it when the index says skills were left out, the
 
         // Fresh on every call, like `skill_view`: a skill created a moment ago is findable, and
         // the index in the prompt (built once per agent) is the only thing that waits.
-        let report = skills::discover(&self.roots);
+        let report = skills::discover_only(&self.roots, self.only.as_deref());
         let active: Vec<(&Found, &skills::Skill)> = report.active().collect();
         if active.is_empty() {
             return Ok(format!(
@@ -304,11 +320,20 @@ name, description and tags. Use it when the index says skills were left out, the
 /// `scripts/` or `templates/`.
 pub struct SkillManageTool {
     roots: Vec<Root>,
+    /// See [`SkillViewTool::only`]. A skill this tool creates is not in the list, so it is written
+    /// to disk and stays out of the bot's index until its declaration names it — the point of a
+    /// list is that the run cannot grow its own reach.
+    only: Option<Vec<String>>,
 }
 
 impl SkillManageTool {
     pub fn new(roots: Vec<Root>) -> Self {
-        Self { roots }
+        Self { roots, only: None }
+    }
+
+    pub fn with_only(mut self, only: Option<Vec<String>>) -> Self {
+        self.only = only;
+        self
     }
 
     fn create(&self, args: &Value) -> Result<String, ToolError> {
@@ -332,7 +357,7 @@ impl SkillManageTool {
             failed("cannot create a skill: there is no user skills directory (is HOME set?)".into())
         })?;
 
-        let report = skills::discover(&self.roots);
+        let report = skills::discover_only(&self.roots, self.only.as_deref());
         if let Some(existing) = report.found.iter().find(|f| f.name == name) {
             return Err(failed(format!(
                 "a skill named {name:?} already exists at {} ({}); `create` never overwrites. \
@@ -506,7 +531,7 @@ Use `patch` to change it, or choose another name",
     /// exist and not belong to a plugin, and the file must be `SKILL.md` or sit under one of
     /// the supporting directories.
     fn writable(&self, name: &str, rel: &str) -> Result<(Found, PathBuf), ToolError> {
-        let report = skills::discover(&self.roots);
+        let report = skills::discover_only(&self.roots, self.only.as_deref());
         let found = report.get(name).ok_or_else(|| {
             failed(format!(
                 "no skill named {name:?}. Available: {}. Use `create` to make one",

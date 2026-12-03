@@ -545,6 +545,24 @@ pub fn discover(roots: &[Root]) -> Report {
     report
 }
 
+/// [`discover`], narrowed to the names `only` lists (`#509`).
+///
+/// `None` is every root's skill — the human's agent. `Some(names)` is exactly those names, and an
+/// empty list is a bot that sees none: a declaration that says nothing about skills leaves every
+/// root in force, and one that says `skills = []` means it. The filter lives here rather than at
+/// the five readers, so the index in the prompt and the four `skill_*` tools cannot disagree about
+/// what a bot was given.
+///
+/// A broken skill keeps its place when it was declared: dropping it would turn "your skill is
+/// malformed" into "there is no such skill", and the report says which.
+pub fn discover_only(roots: &[Root], only: Option<&[String]>) -> Report {
+    let mut report = discover(roots);
+    if let Some(names) = only {
+        report.found.retain(|found| names.contains(&found.name));
+    }
+    report
+}
+
 /// Directories under `dir` that hold a `SKILL.md`, sorted, searching category folders.
 fn collect_skill_dirs(
     dir: &Path,

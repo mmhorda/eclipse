@@ -96,9 +96,35 @@ pub struct SubagentOrigin<'a> {
     pub route: &'a str,
 }
 
+/// One bot's conversations, as the Bots tab reads them (`#509`).
+///
+/// The tab lists identities, not sessions: a bot answering on a lane opens one conversation and
+/// keeps it, so the row is "this bot, last heard from then, this much said". `sessions` counts
+/// every conversation the bot has had — a cleared one is archived, not deleted, and the count is
+/// what says it happened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotSessions {
+    pub name: String,
+    pub sessions: usize,
+    /// Messages in the newest conversation, which is the one the row's label describes.
+    pub messages: usize,
+    /// The newest conversation: what the row opens.
+    pub last_session: String,
+    pub last_activity_ms: u64,
+    /// Every conversation this bot has is archived: it was cleared, and nothing has been said
+    /// since. The row still lists it — an identity does not stop existing because its transcript
+    /// was filed away.
+    pub archived: bool,
+}
+
 /// The prefix of a subagent session's `origin`. Ids contain no `:`, so the parent ends at the
 /// first one after it; a route name may contain anything and is last.
 const SUBAGENT_ORIGIN: &str = "subagent:";
+
+/// The prefix of a bot's session `origin` (`#509`): `bot:<name>`, one name and no parent. The
+/// same shape as `subagent:` on purpose — the store, compaction, search and the cost ledger read
+/// a session by its `origin`, so a bot adds a prefix and a parser, not a table.
+const BOT_ORIGIN: &str = "bot:";
 
 impl SessionInfo {
     /// Set when the session is a child that a `delegate` call ran, not a conversation.
@@ -108,13 +134,32 @@ impl SessionInfo {
         Some(SubagentOrigin { parent, route })
     }
 
-    /// [`label`](Self::label), with `[subagent · route]` in front of a child's, for the
-    /// places that list sessions beside conversations and have no room for the parent's id.
+    /// The bot whose conversation this is, when it is one (`#509`).
+    ///
+    /// A name with a `:` in it never parses: the name is checked at load for exactly that reason,
+    /// and a row written by something else is not allowed to look like two names.
+    pub fn bot(&self) -> Option<&str> {
+        self.origin
+            .strip_prefix(BOT_ORIGIN)
+            .filter(|name| !name.is_empty() && !name.contains(':'))
+    }
+
+    /// Whether this session belongs to a bot rather than to the person at the keyboard.
+    pub fn is_bot(&self) -> bool {
+        self.bot().is_some()
+    }
+
+    /// [`label`](Self::label), with `[subagent · route]` in front of a child's and `[bot · name]`
+    /// in front of a bot's, for the places that list sessions beside conversations and have no
+    /// room for the parent's id.
     pub fn tagged_label(&self) -> String {
-        match self.subagent() {
-            Some(o) => format!("[subagent \u{b7} {}] {}", o.route, self.label()),
-            None => self.label().to_string(),
+        if let Some(o) = self.subagent() {
+            return format!("[subagent \u{b7} {}] {}", o.route, self.label());
         }
+        if let Some(name) = self.bot() {
+            return format!("[bot \u{b7} {name}] {}", self.label());
+        }
+        self.label().to_string()
     }
 
     /// What to call the session in listings: its title, else the preview, else the id.
@@ -1252,6 +1297,71 @@ impl SessionStore {
         self.begin_row(id, Self::API_ORIGIN)
     }
 
+    /// Where a session came from, or `None` when there is no such row (`#509`).
+    ///
+    /// The send path asks this one question: a turn's agent is decided by the row's own `origin`,
+    /// so a transcript opened by id is the bot's conversation too. One row rather than a listing —
+    /// the dashboard answers a request per keystroke elsewhere and a full list here would be a
+    /// scan to learn one string.
+    pub fn origin(&self, id: &str) -> Result<Option<String>> {
+        validate_id(id)?;
+        self.with_db(|db| {
+            let found = db
+                .conn
+                .query_row(
+                    "SELECT origin FROM sessions WHERE id = ?1",
+                    params![id],
+                    |r| r.get::<_, String>(0),
+                )
+                .map(Some)
+                .or_else(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    other => Err(other),
+                })?;
+            Ok(found)
+        })
+    }
+
+    /// Create the row for a bot's conversation, marked `bot:<name>`, before it has a message
+    /// (`#509`).
+    ///
+    /// The row has to exist first for the same reason an API call's does: `append` creates an
+    /// untagged row when none exists, and a bot's conversation that arrived as `native` would sit
+    /// in the human's list for the rest of its life.
+    pub fn begin_bot(&self, id: &str, name: &str) -> Result<()> {
+        self.begin_row(id, &format!("{BOT_ORIGIN}{name}"))
+    }
+
+    /// The bot's live conversation, creating one when it has none (`#509`).
+    ///
+    /// One conversation is what "an identity" means: the Bots tab's open button and every later
+    /// send land in the same transcript until it is cleared. A cleared one is archived, not
+    /// deleted, so the next open starts a new row beside it and the count the tab shows still says
+    /// it happened.
+    pub fn bot_session(&self, name: &str) -> Result<String> {
+        let origin = format!("{BOT_ORIGIN}{name}");
+        for info in self.list_rows(true, true)? {
+            if info.origin == origin && !info.archived {
+                return Ok(info.id);
+            }
+        }
+        let id = self.new_id();
+        self.begin_bot(&id, name)?;
+        Ok(id)
+    }
+
+    /// Every conversation `name` has that is still open, newest first: what clearing a bot
+    /// archives (`#509`).
+    pub fn bot_sessions(&self, name: &str) -> Result<Vec<String>> {
+        let origin = format!("{BOT_ORIGIN}{name}");
+        Ok(self
+            .list_rows(true, true)?
+            .into_iter()
+            .filter(|info| info.origin == origin && !info.archived)
+            .map(|info| info.id)
+            .collect())
+    }
+
     /// Create a session row carrying `origin`, before it has a message.
     fn begin_row(&self, id: &str, origin: &str) -> Result<()> {
         validate_id(id)?;
@@ -1446,7 +1556,8 @@ impl SessionStore {
             let n = db.conn.execute(
                 "UPDATE sessions SET title_note = 'trying'
                   WHERE id = ?1 AND title_source = 'derived' AND title_note IS NULL
-                    AND origin NOT LIKE 'subagent:%' AND origin <> 'api'",
+                    AND origin NOT LIKE 'subagent:%' AND origin NOT LIKE 'bot:%'
+                    AND origin <> 'api'",
                 params![id],
             )?;
             Ok(n > 0)
@@ -1902,7 +2013,7 @@ impl SessionStore {
     /// [`list_with_archived`](Self::list_with_archived) still names it, so the one query that
     /// has to know about the flag is this one.
     pub fn list(&self) -> Result<Vec<SessionInfo>> {
-        self.list_rows(false)
+        self.list_rows(false, false)
     }
 
     /// Every session, archived ones included and marked, in the same order.
@@ -1912,19 +2023,56 @@ impl SessionStore {
     /// an archived session is still a hit, and a session named by an id with no title beside it
     /// reads as a session that was deleted.
     pub fn list_with_archived(&self) -> Result<Vec<SessionInfo>> {
-        self.list_rows(true)
+        self.list_rows(true, false)
+    }
+
+    /// The bot conversations the Bots tab lists (`#509`), newest activity first.
+    ///
+    /// One query, the same one the human's list reads — a bot's sessions are *in* that list and
+    /// filtered out of it, never a second table and never a second ordering rule. A bot's own
+    /// row is what the tab groups: the newest conversation, when it last spoke, how much is in it.
+    pub fn list_bots(&self) -> Result<Vec<BotSessions>> {
+        let mut out: Vec<BotSessions> = Vec::new();
+        for info in self.list_rows(true, true)? {
+            let Some(name) = info.bot() else { continue };
+            match out.iter_mut().find(|b| b.name == name) {
+                // The listing is newest first, so the first row for a bot is its live one.
+                Some(bot) => {
+                    bot.sessions += 1;
+                    if !info.archived {
+                        bot.archived = false;
+                    }
+                }
+                None => out.push(BotSessions {
+                    name: name.to_string(),
+                    sessions: 1,
+                    messages: info.messages,
+                    last_session: info.id.clone(),
+                    last_activity_ms: info.updated_ms,
+                    archived: info.archived,
+                }),
+            }
+        }
+        Ok(out)
     }
 
     /// One query, one `WHERE`, so the two listings cannot disagree about ordering.
-    fn list_rows(&self, include_archived: bool) -> Result<Vec<SessionInfo>> {
+    ///
+    /// `include_bots = false` is the human's list (`#509`): a bot's conversation is a session, but
+    /// it is not one a person wrote, and a bot answering on a lane would otherwise push every
+    /// conversation of theirs down the sidebar. The Bots tab is where it shows, through
+    /// [`list_bots`](Self::list_bots), and the search that can reach it says so.
+    fn list_rows(&self, include_archived: bool, include_bots: bool) -> Result<Vec<SessionInfo>> {
         self.with_db(|db| {
             let mut stmt = db.conn.prepare(
                 "SELECT id, title, preview, messages, updated_ms, origin, pinned, archived, last_cost
                    FROM sessions
-                  WHERE archived = 0 OR ?1
+                  WHERE (archived = 0 OR ?1) AND (?2 OR origin NOT LIKE 'bot:%')
                   ORDER BY pinned DESC, updated_ms DESC, id DESC",
             )?;
-            let rows = stmt.query_map(params![i64::from(include_archived)], |r| {
+            let rows = stmt.query_map(
+                params![i64::from(include_archived), i64::from(include_bots)],
+                |r| {
                 let updated: i64 = r.get(4)?;
                 let messages: i64 = r.get(3)?;
                 let pinned: i64 = r.get(6)?;
@@ -1957,12 +2105,27 @@ impl SessionStore {
     /// matches on word boundaries, `LIKE` matches substrings; that difference is the price of the
     /// fallback, and it is one a searcher can see, unlike an arbitrary result order.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+        self.search_with(query, limit, false)
+    }
+
+    /// [`search`](Self::search), with a bot's conversations in the answer when `include_bots`.
+    ///
+    /// The human's discovery results leave bots out (`#509`): a bot answering on a lane writes to
+    /// the same archive, and "search my transcripts" that returned someone else's conversation —
+    /// one the searcher never had — would be a search that lies about who said it. The agent's
+    /// `session_search` exposes the flag; nothing else has a reason to.
+    pub fn search_with(
+        &self,
+        query: &str,
+        limit: usize,
+        include_bots: bool,
+    ) -> Result<Vec<SearchHit>> {
         let q = query.trim();
         if q.is_empty() {
             return Ok(Vec::new());
         }
         let limit = limit.clamp(1, 1000) as i64;
-        self.with_db(|db| Self::search_in(db, q, limit, db.fts))
+        self.with_db(|db| Self::search_in(db, q, limit, db.fts, include_bots))
     }
 
     /// Search one backend's way.
@@ -1971,7 +2134,14 @@ impl SessionStore {
     /// a read of `db.fts` so the tests can hold the fallback to the same answers on a build that
     /// has FTS5 — the two must agree, because which one runs depends on how SQLite was compiled
     /// and nobody should get different results from two installs.
-    fn search_in(db: &Db, q: &str, limit: i64, use_fts: bool) -> Result<Vec<SearchHit>> {
+    fn search_in(
+        db: &Db,
+        q: &str,
+        limit: i64,
+        use_fts: bool,
+        include_bots: bool,
+    ) -> Result<Vec<SearchHit>> {
+        let bots = i64::from(include_bots);
         let mut out = Vec::new();
         // The names first, because "the session I called X" is the strongest thing a search box
         // can be told: a session named `gateway restart loop` should answer to those words even
@@ -1981,9 +2151,10 @@ impl SessionStore {
         let mut named = db.conn.prepare(
             "SELECT id, title, updated_ms FROM sessions
               WHERE title LIKE '%' || ?1 || '%' ESCAPE '\\'
+                AND (?3 = 1 OR origin NOT LIKE 'bot:%')
               ORDER BY pinned DESC, archived ASC, updated_ms DESC LIMIT ?2",
         )?;
-        let rows = named.query_map(params![like_literal(q), limit], |r| {
+        let rows = named.query_map(params![like_literal(q), limit, bots], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -2007,7 +2178,7 @@ impl SessionStore {
         // few searches must never be able to hide the archive (`#498`).
         let mut budget = limit.saturating_mul(4).max(limit + 8);
         loop {
-            let (found, read) = Self::message_hits(db, q, limit, budget, use_fts)?;
+            let (found, read) = Self::message_hits(db, q, limit, budget, use_fts, include_bots)?;
             let room_to_widen = read >= budget && budget < OWN_TAIL_BUDGET_CAP;
             if !found.is_empty() || !room_to_widen {
                 out.extend(found);
@@ -2031,7 +2202,9 @@ impl SessionStore {
         limit: i64,
         budget: i64,
         use_fts: bool,
+        include_bots: bool,
     ) -> Result<(Vec<SearchHit>, i64)> {
+        let bots = i64::from(include_bots);
         let mut found = Vec::new();
         let mut read = 0i64;
         if use_fts {
@@ -2044,15 +2217,18 @@ impl SessionStore {
             let mut stmt = db.conn.prepare(
                 // Joined back to `messages` for one reason: the ordering. FTS5 has no clock, and
                 // without an ORDER BY it answers in rowid order, so `LIMIT` would cut an arbitrary
-                // slice rather than the newest one.
+                // slice rather than the newest one. `sessions` rides along for the other reason a
+                // row is joined: a bot's conversation is not the human's discovery (`#509`).
                 "SELECT f.session_id, f.seq, f.content
                  FROM messages_fts f
                  JOIN messages m ON m.session_id = f.session_id AND m.seq = f.seq
+                 JOIN sessions s ON s.id = f.session_id
                  WHERE f.messages_fts MATCH ?1
+                   AND (?3 = 1 OR s.origin NOT LIKE 'bot:%')
                  ORDER BY m.at_ms DESC, m.seq DESC
                  LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![terms.join(" "), budget], |r| {
+            let rows = stmt.query_map(params![terms.join(" "), budget, bots], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, i64>(1)?,
@@ -2076,11 +2252,13 @@ impl SessionStore {
             // `ESCAPE '\'` and an escaped literal: `%` and `_` mean themselves in a search box, so
             // `100%` finds the text `100%` and not everything containing `100`.
             let mut stmt = db.conn.prepare(
-                "SELECT session_id, seq, body FROM messages
-                 WHERE body LIKE '%' || ?1 || '%' ESCAPE '\\'
-                 ORDER BY at_ms DESC, seq DESC LIMIT ?2",
+                "SELECT m.session_id, m.seq, m.body FROM messages m
+                 JOIN sessions s ON s.id = m.session_id
+                 WHERE m.body LIKE '%' || ?1 || '%' ESCAPE '\\'
+                   AND (?3 = 1 OR s.origin NOT LIKE 'bot:%')
+                 ORDER BY m.at_ms DESC, m.seq DESC LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![like_literal(q), budget], |r| {
+            let rows = stmt.query_map(params![like_literal(q), budget, bots], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, i64>(1)?,
@@ -3502,7 +3680,7 @@ mod tests {
             // Both backends, because which one runs depends on how SQLite was compiled and the
             // two must answer the same question the same way.
             let hits = store
-                .with_db(|db| SessionStore::search_in(db, "restart loop", 10, fts))
+                .with_db(|db| SessionStore::search_in(db, "restart loop", 10, fts, false))
                 .unwrap();
             let named: Vec<_> = hits.iter().filter(|h| h.role == "title").collect();
             assert_eq!(named.len(), 1, "fts={fts}: {:?}", hits);
@@ -3554,7 +3732,7 @@ mod tests {
             // A limit of 1 is a budget of 9 rows, and the twenty-four own-tail rows are newer than
             // the match: without the widening this answers "no match" on both backends.
             let hits = store
-                .with_db(|db| SessionStore::search_in(db, "needle", 1, fts))
+                .with_db(|db| SessionStore::search_in(db, "needle", 1, fts, false))
                 .unwrap();
             assert_eq!(hits.len(), 1, "fts={fts}: {hits:?}");
             assert_eq!(hits[0].role, "user", "fts={fts}: {hits:?}");
@@ -4551,7 +4729,7 @@ mod tests {
                     if use_fts && !db.fts {
                         continue;
                     }
-                    let hits = SessionStore::search_in(db, "gadget", 1, use_fts).unwrap();
+                    let hits = SessionStore::search_in(db, "gadget", 1, use_fts, false).unwrap();
                     assert_eq!(hits.len(), 1, "fts={use_fts}");
                     assert_eq!(
                         hits[0].session_id, newer,
@@ -4586,7 +4764,7 @@ mod tests {
         // which is its documented behaviour, not a wildcard.)
         store
             .with_db(|db| {
-                let percent = SessionStore::search_in(db, "100%", 10, false).unwrap();
+                let percent = SessionStore::search_in(db, "100%", 10, false, false).unwrap();
                 assert_eq!(
                     percent.len(),
                     1,
@@ -4594,7 +4772,7 @@ mod tests {
                 );
                 assert!(percent[0].snippet.contains("100% full"));
 
-                let underscore = SessionStore::search_in(db, "a_b.txt", 10, false).unwrap();
+                let underscore = SessionStore::search_in(db, "a_b.txt", 10, false, false).unwrap();
                 assert_eq!(
                     underscore.len(),
                     1,
@@ -4838,5 +5016,191 @@ mod tests {
             "the first empty row took the preview: {:?}",
             row.preview
         );
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // `#509`: a bot's conversation is a session with `origin = bot:<name>` — the store, the
+    // compaction, the cost ledger and this listing are reused, so the tests here hold the two
+    // places the identity changes what the listing answers: whose list it is in, and what a
+    // search returns.
+    // ---------------------------------------------------------------------------------------
+
+    #[test]
+    fn a_bot_conversation_is_not_in_the_humans_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let mine = store.new_id();
+        store
+            .append(&mine, &Message::user("the human asked this"))
+            .unwrap();
+        let theirs = store.bot_session("nox").unwrap();
+        store
+            .append(&theirs, &Message::user("the bot said this"))
+            .unwrap();
+
+        let listed: Vec<String> = store.list().unwrap().into_iter().map(|s| s.id).collect();
+        assert_eq!(
+            listed,
+            vec![mine.clone()],
+            "a bot's conversation left the sidebar alone"
+        );
+
+        // Archived ones are the other filter, and it does not smuggle bots back in.
+        let archived: Vec<String> = store
+            .list_with_archived()
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(archived, vec![mine], "`show archived` is not `show bots`");
+    }
+
+    #[test]
+    fn list_bots_groups_every_conversation_under_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let first = store.bot_session("nox").unwrap();
+        store.append(&first, &Message::user("one")).unwrap();
+        // Cleared, then opened again: two conversations, one identity.
+        for id in store.bot_sessions("nox").unwrap() {
+            store.set_archived(&id, true).unwrap();
+        }
+        let second = store.bot_session("nox").unwrap();
+        assert_ne!(
+            first, second,
+            "a cleared conversation is not the one reopened"
+        );
+        store.append(&second, &Message::user("two")).unwrap();
+
+        // Another bot, and a human, so the grouping has something to leave out.
+        let other = store.bot_session("lux").unwrap();
+        store.append(&other, &Message::user("three")).unwrap();
+        let mine = store.new_id();
+        store.append(&mine, &Message::user("four")).unwrap();
+
+        let bots = store.list_bots().unwrap();
+        assert_eq!(bots.len(), 2, "one row per identity: {bots:?}");
+        assert_eq!(bots[0].name, "lux", "newest activity first");
+        let nox = bots.iter().find(|b| b.name == "nox").unwrap();
+        assert_eq!(nox.sessions, 2, "both conversations counted");
+        assert_eq!(nox.last_session, second, "the row opens the newest");
+        assert_eq!(nox.messages, 1);
+        assert!(
+            !nox.archived,
+            "one archived conversation is not a cleared bot"
+        );
+    }
+
+    #[test]
+    fn a_search_leaves_a_bots_conversation_out_unless_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let mine = store.new_id();
+        store
+            .append(&mine, &Message::user("the vault code is in the drawer"))
+            .unwrap();
+        let bots = store.bot_session("nox").unwrap();
+        store
+            .append(&bots, &Message::user("the vault code is on the lane"))
+            .unwrap();
+
+        let found = store.search("vault", 10).unwrap();
+        assert_eq!(
+            found.len(),
+            1,
+            "the human's search found a bot's row: {found:?}"
+        );
+        assert_eq!(found[0].session_id, mine);
+
+        let asked = store.search_with("vault", 10, true).unwrap();
+        assert_eq!(
+            asked.len(),
+            2,
+            "`bots = true` is how a bot's rows are asked for"
+        );
+        assert!(asked.iter().any(|h| h.session_id == bots));
+
+        // A name search is the other half of the query: it must not leak one either.
+        store
+            .set_title(&bots, "never mention the vault", TitleSource::User)
+            .unwrap();
+        let named = store.search("never", 10).unwrap();
+        assert!(
+            named.is_empty(),
+            "a bot's title answered the human's search: {named:?}"
+        );
+        let named = store.search_with("never", 10, true).unwrap();
+        assert_eq!(named.len(), 1);
+    }
+
+    #[test]
+    fn a_title_is_never_claimed_for_a_bot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let mine = store.new_id();
+        store.append(&mine, &Message::user("hello")).unwrap();
+        store
+            .set_title(&mine, "derived name", TitleSource::Derived)
+            .unwrap();
+        assert!(
+            store.claim_title_upgrade(&mine).unwrap(),
+            "a person's conversation may be named by a model"
+        );
+
+        let bots = store.bot_session("nox").unwrap();
+        store.append(&bots, &Message::user("hello")).unwrap();
+        store
+            .set_title(&bots, "derived name", TitleSource::Derived)
+            .unwrap();
+        assert!(
+            !store.claim_title_upgrade(&bots).unwrap(),
+            "a naming call per turn is the cost this rule exists to avoid"
+        );
+    }
+
+    #[test]
+    fn a_bot_conversation_says_which_bot_it_belongs_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.bot_session("nox").unwrap();
+        store.append(&id, &Message::user("hello")).unwrap();
+        // The row's own `origin` is where the send path reads the identity from, so that is what
+        // is asserted on the store: one string, and a name that survives being spelled back into
+        // a URL and a prompt.
+        assert_eq!(store.origin(&id).unwrap().as_deref(), Some("bot:nox"));
+
+        let info = SessionInfo {
+            id,
+            messages: 1,
+            updated_ms: 0,
+            preview: "hello".into(),
+            title: None,
+            origin: "bot:nox".into(),
+            pinned: false,
+            archived: false,
+            cost: None,
+        };
+        assert_eq!(info.bot(), Some("nox"));
+        assert!(info.is_bot());
+        assert!(info.subagent().is_none());
+        assert!(
+            info.tagged_label().starts_with("[bot \u{b7} nox]"),
+            "{}",
+            info.tagged_label()
+        );
+
+        // A name with a colon in it is not a name: the origin parser refuses it rather than
+        // reading it as two.
+        let odd = SessionInfo {
+            origin: "bot:a:b".to_string(),
+            ..info
+        };
+        assert_eq!(odd.bot(), None);
+        // An empty name is the other mistake: `bot:` with nobody behind it.
+        let empty = SessionInfo {
+            origin: "bot:".to_string(),
+            ..odd
+        };
+        assert_eq!(empty.bot(), None);
     }
 }
