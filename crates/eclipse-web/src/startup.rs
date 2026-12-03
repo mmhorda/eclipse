@@ -53,6 +53,15 @@ pub fn dashboard_config(
     env: eclipse_core::config::EnvFn<'_>,
 ) -> Result<Config> {
     let cfg = Config::load_with_profile(path, profile, env)?;
+    // Asked of the *argument*, not of the loaded config: `default` names the base config, so an
+    // explicit `--profile default` arrives here as `profile: None` — and letting `default_profile`
+    // fill that in made the configured default beat the flag (#544). `ECLIPSE_PROFILE` always won
+    // here too, so it is asked the same way.
+    let named = profile.map(str::trim).is_some_and(|p| !p.is_empty())
+        || env("ECLIPSE_PROFILE").is_some_and(|p| !p.trim().is_empty());
+    if named {
+        return Ok(cfg);
+    }
     match (cfg.profile.as_deref(), cfg.web.default_profile.clone()) {
         (None, Some(wanted)) => Ok(Config::load_with_profile(path, Some(&wanted), env)?),
         _ => Ok(cfg),
@@ -295,7 +304,9 @@ mod tests {
             _ => None,
         };
         let loaded = dashboard_config(Some(&cfg), Some("default"), &env).unwrap();
-        assert_eq!(loaded.profile.as_deref(), Some("default"));
+        // `default` is the base config, so the answer is "no profile" — and the flag still wins:
+        // the configured `work` does not fill the gap (#544).
+        assert_eq!(loaded.profile.as_deref(), None);
         assert_eq!(
             loaded.provider.model, "base-model",
             "no overlay was applied"
