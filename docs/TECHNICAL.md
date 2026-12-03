@@ -1574,6 +1574,14 @@ the block spans (header to the next header), edit only the one they were asked a
 result to the same guard `settings::set_in_text` uses: `parse_text`, then read the entry back and
 refuse if it is not what was asked.
 
+**The dashboard's MCP pane is a second surface on these same writers** (`#352`). `GET /api/mcp`
+lists through `mcp_report` — the very load `eclipse mcp list` performs, so a row on the page is
+never a second implementation of "what is configured" — and every write (the add form, the row's
+enable switch, the remove button) runs `config::mcp_add` / `mcp_set_disabled` / `mcp_remove` inside
+the `#399` config write lock, the same lock every other setting write takes. One writer per edit and
+one lock per file: the pane cannot save what the CLI would refuse, and the two surfaces cannot
+overwrite each other's in-flight edit or drift into two meanings of one row.
+
 Two rules fall out of "a block is not a line", and both were wrong in the first cut, caught by tests
 rather than by reading:
 

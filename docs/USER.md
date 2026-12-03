@@ -3363,6 +3363,14 @@ fields — is refused by the same check the loader runs, before anything is writ
 `disable` writes `disabled = true` into the entry instead of deleting it, and `mcp list` shows `off`:
 a server that is switched off is not started by the agent *or* by the listing.
 
+**The dashboard can do this too.** The *mcp servers* button in the sidebar opens a pane with one row
+per server — name, source, tool count, command, and whether it is off or failed — and a button for
+each thing the verbs do: switch an entry's `disabled` flag, test one server and show what it actually
+answered (the protocol it speaks and the tools it listed, or the reason it did not), add a new entry
+from a form, and remove one. Every button writes `config.toml` through the same writers as the verbs
+above, under the same lock as every other setting, so the page and `eclipse mcp` cannot disagree
+about what the file says.
+
 **A name declared in both places is the config's.** Your `config.toml` is a decision about this
 machine; a manifest is a file a plugin shipped. The manifest entry is ignored rather than started
 beside it, and the warning says which plugin lost:
