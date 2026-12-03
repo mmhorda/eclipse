@@ -2830,6 +2830,94 @@ Bots tab as the declared lane, and nothing speaks Telegram or any other network 
 gateway's work (#509's slice 3). A bot with no lane is a saved prompt with a memory, which is
 exactly what this slice is.
 
+## Flares: N agents on one task
+
+A **flare** is one worker agent: its own session, its own route, a small iteration budget, and a
+registry with the write tools **taken out**. A **flare run** is the set of them on one task, plus
+the merge. It is what `delegate` is, times N, plus a scheduler — the same child agent built by the
+same code, so nothing about a flare is a second runtime.
+
+The model reaches it as the `flares` tool, and it names its jobs — never a count:
+
+```json
+{"jobs": [{"prompt": "read crates/x and list every retry path"},
+          {"prompt": "same for crates/y", "route": "cloud", "max_iterations": 4}],
+ "merge": "concat"}
+```
+
+`merge` is `concat` (default: the answers joined in the order asked for) or `lead` (the same, with
+a note that the lead writes the merge). A job with no `route` goes where `delegate` would send it.
+
+### Read-only, and why
+
+`write_file`, `patch`, `shell`, `script`, `execute_code` and `memory` are **removed** from a
+flare's registry, not merely denied — a `tool_call` bridge cannot reach a tool the registry does
+not hold. Two flares writing one file is the only unrecoverable damage a fan-out can do, and N
+shells is N builds; a read-only flare asks nothing at approval time, which is what makes a fan-out
+quiet. `write_file` is not in a flare's request at all, so a model cannot even be tempted.
+
+Worktree isolation is what write-capable flares would need, and that is a later slice — not a flag
+that switches this rule off.
+
+### The caps
+
+```toml
+[flares]
+count = 3              # default for `flares run -n` (the CLI, next slice)
+max_concurrent = 4     # global ceiling for one run
+max_iterations = 6     # per flare, when the job does not say
+total_iterations = 24  # the run's own budget, and not count x max_iterations
+# total_tokens = 400000
+
+[[provider.route]]
+name = "local"
+base_url = "http://127.0.0.1:8080/v1"
+model = "qwen"
+max_parallel = 1       # how many flares this route holds at once
+group = "gpu0"         # routes that share a server share its bound
+```
+
+Effective concurrency is `min(max_concurrent, the sum of the group bounds)`, where a route's bound
+is its `max_parallel` (unset: **1** for a local server, **4** for an OpenAI-compatible API). A
+`group` takes its **lowest** member's bound, so two routes pointed at one llama-swap are one slot
+rather than two — the server swaps by stopping one model to start another.
+
+**A local run is serial and that is correct.** N flares on one local route are N sequential turns;
+what the run buys is isolation, not speed — each flare reads its own files and the lead's context
+never fills with them. Mixed routes are where the concurrency is real: three local readers and one
+cloud thinker run in two slots, not four.
+
+`total_iterations` is the run's own budget. It is not derived from the other two, and it is what
+stops one wandering flare before it eats the budget of the three beside it. A job that never starts
+because the budget or the token cap ran out is recorded as **dropped**, with the reason.
+
+### Storage
+
+A flare's conversation is a session with `origin = "flare:<run>:<n>"`, so the store, compaction and
+the cost ledger are reused and `eclipse sessions show <id>` opens one. A flare is named by its
+first message and **never** by a model call: a transient worker does not get a paid naming turn.
+
+`sessions list` shows a flare's row marked `[flare · run/n]`, and `--continue` skips it — continuing
+the child of the last run would put you inside a job you never typed. `session_search` leaves flare
+transcripts out unless the call passes `children = true`, the same rule a bot's conversation
+follows.
+
+A **run** has its own small ledger — `flare_runs` and `flare_jobs` in the session database — so
+`flares list` answers after a restart and a cancel can reach a run from another process. The run
+row carries its state (`running`, `done`, `failed`, `cancelled`), its routes, its job count and the
+cost of its children summed; each child row carries its session, its route, its state and what it
+spent. The lead's own usage line never absorbs a child's.
+
+### Cancelling
+
+`cancel` is checked between children, so a queued flare is dropped before it starts rather than
+after it has paid for its first turn. The parent run's own cancellation reaches every flare it
+started: a cancelled run stops its children at their next boundary.
+
+The `eclipse flares` verbs — `run -n`, `--dry-run`, `list`, `show`, `cancel` — and the dashboard's
+Flares tab are the next slices; today the tool is reachable by the agent and the ledger is already
+written by every run it starts.
+
 ## Sessions
 
 A session is a row in a SQLite database, `<state>/sessions/sessions.db`, with one row per

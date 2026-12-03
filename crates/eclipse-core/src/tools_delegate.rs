@@ -437,6 +437,45 @@ fn first_line(prompt: &str) -> (String, usize) {
     (out, lines.count())
 }
 
+/// Where a child's session says it came from (`#171`): `delegate` records a subagent of the
+/// parent, and a flare records the run and its position in it.
+pub(crate) enum ChildOrigin<'a> {
+    Subagent { parent: &'a str, route: &'a str },
+    Flare { run: &'a str, n: usize },
+}
+
+/// One child's job: the words it was given, the route it runs on, and what it may spend.
+pub(crate) struct ChildJob<'a> {
+    pub prompt: &'a str,
+    pub system: Option<&'a str>,
+    pub route: &'a str,
+    pub budget: usize,
+    pub origin: ChildOrigin<'a>,
+    /// Made by the caller, not here: a flare run's ledger names the child's session before the
+    /// child exists, so a run that is cancelled mid-flight can still be listed.
+    pub session_id: &'a str,
+}
+
+/// What a child cost and what it said — the one shape both surfaces report (`#171`).
+///
+/// A failure is a value rather than an `Err`, because `delegate` turns it into a tool result and a
+/// flare run turns it into one line of its table: neither wants to lose the cost of a child that
+/// tried.
+pub struct ChildOutcome {
+    pub route: String,
+    pub session_id: String,
+    pub answer: std::result::Result<String, String>,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub iterations: usize,
+}
+
+impl ChildOutcome {
+    pub fn failed(&self) -> bool {
+        self.answer.is_err()
+    }
+}
+
 #[async_trait]
 impl Tool for DelegateTool {
     fn name(&self) -> &str {
@@ -529,48 +568,130 @@ impl Tool for DelegateTool {
             )));
         }
 
-        let child_id = self.store.new_id();
+        // The same child a flare is (`#171`), on the same code path: what differs is the origin
+        // string, the budget and whether `delegate`'s cap counted it.
+        let session_id = self.store.new_id();
+        let outcome = self
+            .run_child(
+                Arc::clone(&self.tools),
+                ChildJob {
+                    session_id: &session_id,
+                    prompt,
+                    system,
+                    route: &route_name,
+                    budget,
+                    origin: ChildOrigin::Subagent {
+                        parent: &scope.run.session,
+                        route: &route_name,
+                    },
+                },
+                scope.approver,
+                &scope.run.cancel,
+            )
+            .await;
+        scope.run.children.record(ChildRun {
+            route: outcome.route.clone(),
+            session_id: outcome.session_id.clone(),
+            prompt_tokens: outcome.prompt_tokens,
+            completion_tokens: outcome.completion_tokens,
+            iterations: outcome.iterations,
+            failed: outcome.failed(),
+        });
+        let footer = usage_line(
+            outcome.prompt_tokens,
+            outcome.completion_tokens,
+            outcome.iterations,
+        );
+        match outcome.answer {
+            Ok(reply) => {
+                // The answer is cut to leave room for the footer, which must survive.
+                let note = "\n[output truncated]".len();
+                let room = self
+                    .settings
+                    .max_output_bytes
+                    .saturating_sub(footer.len() + 2 + note);
+                Ok(format!("{}\n\n{footer}", truncate(reply, room)))
+            }
+            Err(reason) => Err(ToolError::Failed(format!(
+                "the subagent on route `{}` failed: {reason}\n\n{footer}",
+                outcome.route
+            ))),
+        }
+    }
+}
+
+impl DelegateTool {
+    /// The registry a flare runs with: the child registry with the write tools **removed**
+    /// (`#171`). Here rather than in `flares.rs` because this is the one place that knows what a
+    /// child gets, so it is the one place that should know what a flare does not.
+    pub(crate) fn flare_registry(&self) -> ToolRegistry {
+        self.tools.without(crate::flares::WRITE_TOOLS)
+    }
+
+    /// The route a child goes to when the call names none — a flare run needs the same answer a
+    /// `delegate` call gets, so it asks here rather than resolving it a second way.
+    pub(crate) fn default_route(&self) -> String {
+        self.providers.default_route()
+    }
+
+    /// The next child's session id, for a caller that has to name it before the child starts.
+    pub(crate) fn new_session_id(&self) -> String {
+        self.store.new_id()
+    }
+
+    /// Run one child to its final answer, on `tools` rather than necessarily this tool's own
+    /// registry (`#171`): a flare gets a registry with the write tools taken out.
+    ///
+    /// `delegate` and a flare run are the same engine with two callers — the child is an
+    /// [`Agent`], it gets its own session, its own route, the same hooks and the same turn-results
+    /// buffer, and only what it was told and what it may spend differ. Keeping that in one place
+    /// is the whole reason a flare run is not a second runtime.
+    pub(crate) async fn run_child(
+        &self,
+        tools: Arc<ToolRegistry>,
+        job: ChildJob<'_>,
+        approver: &dyn Approver,
+        cancel: &crate::cancel::Cancel,
+    ) -> ChildOutcome {
+        let session_id = job.session_id.to_string();
+        let mut outcome = ChildOutcome {
+            route: job.route.to_string(),
+            session_id: session_id.clone(),
+            answer: Err("the subagent could not start".to_string()),
+            prompt_tokens: None,
+            completion_tokens: None,
+            iterations: 0,
+        };
+        let route = match self.providers.provider(job.route) {
+            Ok(route) => route,
+            Err(reason) => {
+                outcome.answer = Err(format!("the subagent could not start: {reason}"));
+                return outcome;
+            }
+        };
+        outcome.route = route.name.clone();
+        let begun = match job.origin {
+            ChildOrigin::Subagent { parent, route } => {
+                self.store.begin_subagent(&session_id, parent, route)
+            }
+            ChildOrigin::Flare { run, n } => self.store.begin_flare(&session_id, run, n),
+        };
+        if let Err(e) = begun {
+            outcome.answer = Err(format!("the subagent could not start: {e}"));
+            return outcome;
+        }
+
         let mut preamble = PREAMBLE.to_string();
-        if let Some(extra) = system.filter(|s| !s.trim().is_empty()) {
+        if let Some(extra) = job.system.filter(|s| !s.trim().is_empty()) {
             preamble.push_str("\n\n");
             preamble.push_str(extra.trim());
         }
-
-        let finish = |usage: &Usage, failed: bool| {
-            scope.run.children.record(ChildRun {
-                route: route_name.clone(),
-                session_id: child_id.clone(),
-                prompt_tokens: usage.prompt,
-                completion_tokens: usage.completion,
-                iterations: usage.iterations,
-                failed,
-            });
-        };
-        let route = match self.providers.provider(&route_name) {
-            Ok(route) => route,
-            Err(reason) => {
-                finish(&Usage::default(), true);
-                return Err(ToolError::Failed(format!(
-                    "the subagent could not start: {reason}"
-                )));
-            }
-        };
-        if let Err(e) = self
-            .store
-            .begin_subagent(&child_id, &scope.run.session, &route.name)
-        {
-            finish(&Usage::default(), true);
-            return Err(ToolError::Failed(format!(
-                "the subagent could not start: {e}"
-            )));
-        }
-
         let child = Agent::new(
             route.provider,
-            Arc::clone(&self.tools),
+            tools,
             self.store.clone(),
             preamble,
-            budget,
+            job.budget,
         )
         .with_context_budget(route.context_budget_tokens)
         .with_max_malformed_calls(self.settings.max_malformed_calls)
@@ -580,17 +701,17 @@ impl Tool for DelegateTool {
         .with_turn_results(Arc::clone(&self.turn_results));
 
         let usage = Mutex::new(Usage::default());
-        let approver = ChildApprover {
-            inner: scope.approver,
+        let marked = ChildApprover {
+            inner: approver,
             route: &route.name,
         };
         // The parent's flag, not a fresh one: a cancelled run has to stop the work it started, and
         // a child agent keeps calling the model for minutes if nobody tells it.
-        let outcome = child
+        let run = child
             .run_cancellable(
-                Some(&child_id),
-                prompt,
-                &approver,
+                Some(&session_id),
+                job.prompt,
+                &marked,
                 &|event| {
                     if let AgentEvent::TurnStats { usage: turn, .. } = event {
                         if let Ok(mut total) = usage.lock() {
@@ -598,35 +719,23 @@ impl Tool for DelegateTool {
                         }
                     }
                 },
-                &scope.run.cancel,
+                cancel,
             )
             .await;
         let usage = usage.into_inner().unwrap_or_default();
-        let footer = usage_line(usage.prompt, usage.completion, usage.iterations);
-
-        let reason = match outcome {
-            Ok(run) if !run.reply.trim().is_empty() => {
-                finish(&usage, false);
-                // The answer is cut to leave room for the footer, which must survive.
-                let note = "\n[output truncated]".len();
-                let room = self
-                    .settings
-                    .max_output_bytes
-                    .saturating_sub(footer.len() + 2 + note);
-                return Ok(format!("{}\n\n{footer}", truncate(run.reply, room)));
-            }
-            Ok(_) => "it finished without any text to return".to_string(),
-            Err(Error::MaxIterations(n)) => format!(
+        outcome.prompt_tokens = usage.prompt;
+        outcome.completion_tokens = usage.completion;
+        outcome.iterations = usage.iterations;
+        outcome.answer = match run {
+            Ok(done) if !done.reply.trim().is_empty() => Ok(done.reply),
+            Ok(_) => Err("it finished without any text to return".to_string()),
+            Err(Error::MaxIterations(n)) => Err(format!(
                 "it used all {n} of its iterations without a final answer; raise \
                  `max_iterations` or split the job"
-            ),
-            Err(e) => e.to_string(),
+            )),
+            Err(e) => Err(e.to_string()),
         };
-        finish(&usage, true);
-        Err(ToolError::Failed(format!(
-            "the subagent on route `{}` failed: {reason}\n\n{footer}",
-            route.name
-        )))
+        outcome
     }
 }
 

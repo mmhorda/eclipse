@@ -669,6 +669,49 @@ impl ToolRegistry {
         self.tools.keys().cloned().collect()
     }
 
+    /// A copy of this registry with `names` **removed**, for an agent that must not be able to
+    /// reach them at all (`#171`).
+    ///
+    /// Not [`disable`](Self::disable): a disabled tool is still registered, still dispatchable by
+    /// a `tool_call` that names it, and only withheld from the request. A flare is declared
+    /// read-only, so the write tools are not in its registry — the bridge cannot reach what is
+    /// not there, which is a claim a `duplicated policy` cannot make.
+    ///
+    /// The rest is kept as it is, policies included: what a flare may read is decided by the
+    /// parent's own configuration, not by a second set of rules.
+    pub fn without(&self, names: &[&str]) -> ToolRegistry {
+        let mut out = ToolRegistry {
+            tools: BTreeMap::new(),
+            max_output_bytes: self.max_output_bytes,
+            hooks: self.hooks.clone(),
+            deferral: self.deferral,
+        };
+        for (name, entry) in &self.tools {
+            if names.contains(&name.as_str()) {
+                continue;
+            }
+            out.tools.insert(
+                name.clone(),
+                Entry {
+                    tool: Arc::clone(&entry.tool),
+                    policy: entry.policy,
+                    source: entry.source.clone(),
+                    disabled: entry.disabled,
+                    deferred: entry.deferred,
+                },
+            );
+        }
+        // The three that reach a deferred tool are spending prompt tokens for a set that may now
+        // be empty — and a flare that removed the only deferred tool would be carrying a bridge to
+        // nowhere. Same rule [`Self::defer`] applies in the other direction.
+        if !out.tools.values().any(|e| e.deferred) {
+            for bridge in ["tool_search", "tool_describe", "tool_call"] {
+                out.tools.remove(bridge);
+            }
+        }
+        out
+    }
+
     /// Specs for every tool the model is offered, derived from [`Self::descriptors`].
     pub fn specs(&self) -> Vec<ToolSpec> {
         self.descriptors()
@@ -2064,6 +2107,26 @@ mod tests {
         assert_eq!(bare.defer(&["note_*".to_string()]), ["note_*"]);
         // A source filter over nothing is not: that is the shipped default on a box with no MCP.
         assert!(bare.defer(&["plugin:nowhere:*".to_string()]).is_empty());
+    }
+
+    /// `#171`: a flare's read-only toolset is made by taking tools **out**, so `tool_call` cannot
+    /// reach one that a policy merely marked disabled.
+    #[test]
+    fn without_takes_a_tool_out_of_the_registry_rather_than_hiding_it() {
+        let mut registry = ToolRegistry::new(4096);
+        registry.register(Arc::new(Echo), Policy::Allow);
+        registry.register(Arc::new(Other), Policy::Allow);
+        registry.defer(&["other".to_string()]);
+
+        let read_only = registry.without(&["other"]);
+        assert_eq!(read_only.names(), vec!["echo".to_string()]);
+        // The parent is untouched: this is a copy, not a mutation of what the lead runs with.
+        assert!(
+            registry.names().iter().any(|n| n == "other"),
+            "the lead kept the tool the flare was not given"
+        );
+        // A name that is not there is not an error — the list is a rule, not a lookup.
+        assert_eq!(read_only.without(&["nosuchtool"]).names().len(), 1);
     }
 
     struct Other;

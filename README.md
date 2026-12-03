@@ -396,6 +396,12 @@ Done (see the documentation above):
 - [x] Subagents: the `delegate` tool hands one self-contained job to a child agent on a route you
       name (or the default), returns its final text with its own usage line, and inherits the
       parent's cancellation.
+- [x] Flares: the `flares` tool runs N sibling agents on one task — each one a session
+      (`origin = "flare:<run>:<n>"`) on its own route, **read-only** (the write tools are removed
+      from its registry, not denied), under a per-server cap (`max_parallel`/`group` on a route,
+      `[flares]` for the run), with a run budget, a queue, cancellation that reaches queued
+      children, and a run ledger (`flare_runs`/`flare_jobs`) that outlives the process. The
+      `eclipse flares` verbs and the dashboard tab are the next slices.
 - [x] Bots: `[bots.<name>]` declares an identity — its own instructions, its own skills, its own
       memory file — and one long-lived conversation stored as a session with `origin = "bot:<name>"`.
       The dashboard grows a **Bots** tab that lists, opens, renames, clears and shows each bot's
