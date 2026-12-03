@@ -167,6 +167,15 @@ pub const COMMANDS: &[Command] = &[
         fronts: &[Tui, Repl],
     },
     Command {
+        name: "/goal",
+        aliases: &[],
+        args: Args::Shown("<text>"),
+        help: "a standing goal, worked on turn by turn until the judge says it is done",
+        // All three: a goal is a row in the session store, so whichever process is running the
+        // session can carry it — and the dashboard's gateway carries on with the tab closed.
+        fronts: &[Tui, Repl, Web],
+    },
+    Command {
         name: "/loop",
         aliases: &[],
         args: Args::Shown("<interval> <prompt>"),
@@ -546,6 +555,7 @@ mod tests {
                 "/id",
                 "/profile",
                 "/gateway",
+                "/goal",
                 "/loop",
                 "/cron",
                 "/reasoning",
@@ -579,6 +589,7 @@ mod tests {
                 "/id",
                 "/profile",
                 "/gateway",
+                "/goal",
                 "/loop",
                 "/cron",
                 "/reasoning",
@@ -673,6 +684,7 @@ mod tests {
                 "/id",
                 "/profile",
                 "/gateway",
+                "/goal",
                 "/loop",
                 "/cron",
                 "/reasoning",
@@ -763,6 +775,7 @@ mod tests {
                 "/new",
                 "/model",
                 "/id",
+                "/goal",
                 "/loop",
                 "/cron",
                 "/reasoning",

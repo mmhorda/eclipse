@@ -15,6 +15,7 @@ pub mod cron;
 pub mod doctor;
 pub mod dotenv;
 pub mod error;
+pub mod goals;
 pub mod hooks;
 pub mod html;
 pub mod http;

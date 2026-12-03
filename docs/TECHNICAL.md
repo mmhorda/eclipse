@@ -79,6 +79,7 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 | `skills` | Skills as files: the hand-written `SKILL.md` frontmatter parser, discovery across the four roots with shadowing by name, the prompt index under its budget, linked-file listing and `resolve_inside` (the one path-confinement rule for a skill's directory). Read-only; it knows nothing about tools or the prompt. |
 | `session` | `SessionStore`: one SQLite database per state directory, `title_source`/`title_note` beside each title (`derived < llm < user`, enforced by a `CASE` in the `UPDATE`), the naming claim, the `SessionLock` guard, listing, search (names first, then messages), delete, export, retention/prune/auto-prune, crash repair, the guarded migration that adds each column a later release needed. |
 | `commands` | The one slash-command table (`COMMANDS`) and everything derived from it: `lookup`, `matching`, `complete`, `parse`, `help`. Both terminal interfaces, `/help` and Tab completion read it, and so does the dashboard's parser — which is why it lives in core rather than in a front end, and why each row names its fronts as a list (`&[Tui, Repl, Web]`). See *One command table*. |
+| `goals` | `/goal` (`#172`): the typed line as a `Request`, the `Goal` record, the three-word judgement (`continue` / `done` / `blocked`), its prompt and its strict reader, and `manage` — the verb handling every front shares. Pure: the judgement call is `Agent::goal_after_turn`, the row is in `sessions.db`. See *`/goal`*. |
 | `loops` | `/loop` (`#173`): the typed line as a `Request`, one record per session (`State` in `<root>/state/loops/<session>.json`), and the decisions that need no clock of their own — `due`, `record`, `pause`/`resume`, the `--until` verdict and its prompt, and `manage` (the verb handling every front shares). No agent, no provider: the run belongs to the front, and `loop_tick_begin`/`loop_tick_end` in `runtime` are the two calls it makes back into the record. See *`/loop`*. |
 | `naming` | Two pure functions and one prompt: `derive` (first line, whitespace collapsed, 60 characters, cut at a word) and `clean_reply` (a JSON object, 1–8 words, one line, not the opening handed back). No store, no provider — so what counts as a usable name is testable without a model. |
 | `token` | `random_hex` / `generate` (OS CSPRNG via `getrandom`) and `constant_time_eq`; used for the dashboard token, login ids and approval ids. |
@@ -1793,6 +1794,31 @@ install keeps its sessions when profiles are introduced. `[sessions] dir`, when 
 wins over both, and `sessions.dir` is not profile-aware (an explicit path is explicit).
 `Config::profile` is `#[serde(skip)]`, so it never appears in `config show` output — the CLI
 prints `# profile: <name>` as a comment instead.
+
+## `/goal`: a standing goal, judged after every turn (#172)
+
+A loop re-sends a prompt on a clock; a goal is a sentence about what the work is *for*, and after
+every turn a small model reads the turn and answers one of three words. Nothing else about the
+agent changes, and nothing about it lives in the runtime's loop: **the goal is a row**, and
+`run_checked` reads it at the end of a turn.
+
+- `goals` (one row per session, `PRIMARY KEY session_id` with `ON DELETE CASCADE`) holds the text,
+  the optional gate, the budget and the turns used, the state (`active` / `paused` / `done` /
+  `blocked` / `stopped`), the last note and a `garbage` flag. `goal_turns` holds one row per
+  judgement — turn number, verdict, the judge's own line, when.
+- **The judgement happens in the runtime**, at the end of `run_checked`, so the CLI, the interface
+  and the gateway cannot disagree: one aux call per judged turn, carrying the goal's sentence and
+  the reply (redacted, head and tail of it bounded) — not the transcript.
+- **`done` is checked against the gate**, when the goal has one: the command runs through the same
+  `shell` tool the run has (same policy, same sandbox) and a non-zero exit turns the verdict back
+  into `continue`, with a note saying so. A gate is a command, not an opinion.
+- **Garbage is continue once, then a stop** — never "done". A judge that answers what it likes
+  costs one turn and then `blocked`s the goal, which is the safe direction for an unattended loop.
+- **The budget ends it out loud**: the last allowed turn writes `budget ran out after N turn(s)`.
+- **The continuation is the front's**: `Agent::goal_continuation` answers "does this session owe a
+  turn", and the front submits it through its own run entry — `submit` in the interface, the turn
+  boundary in `--plain`, and the gateway's sweeper in the dashboard, which therefore carries a goal
+  with the tab closed. Pausing or clearing writes a row, so the next read in any process stops.
 
 ## `/loop`: one record, and whoever is driving it (#173)
 

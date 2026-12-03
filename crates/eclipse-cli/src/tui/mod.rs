@@ -485,6 +485,11 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                     });
                 }
                 app.on_done(outcome);
+                // `#172`: a turn that just finished may owe the goal another one. The judge has
+                // already run inside the runtime, so this only reads the row.
+                if !app.running {
+                    continue_goal(&l, &mut app, &mut running_cancel, &yolo);
+                }
                 let said: Vec<String> = hook_notes
                     .lock()
                     .map(|mut n| std::mem::take(&mut *n))
@@ -672,6 +677,32 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                                     Err(why) => app.note(NoteKind::Warn, format!("{why:#}")),
                                 },
                             },
+                            Command::Goal(arg) => {
+                                let id = app
+                                    .session
+                                    .clone()
+                                    .unwrap_or_else(|| l.agent.store().new_id());
+                                let now = eclipse_core::session::now_ms() as i64;
+                                match eclipse_core::goals::manage(
+                                    l.agent.store(),
+                                    &id,
+                                    &arg,
+                                    now,
+                                ) {
+                                    Ok(said) => {
+                                        app.session = Some(id);
+                                        app.status.session = app.session.clone();
+                                        app.note(NoteKind::Info, said);
+                                    }
+                                    Err(why) => app.note(NoteKind::Warn, format!("{why:#}")),
+                                }
+                                // Starting or resuming a goal owes a turn straight away; a
+                                // `status` or `pause` owes none, and `goal_continuation` is the
+                                // one place that decides.
+                                if !app.running {
+                                    continue_goal(&l, &mut app, &mut running_cancel, &yolo);
+                                }
+                            }
                             Command::Loop(arg) => {
                                 match app.place.as_ref().and_then(|p| p.home.clone()) {
                                     None => app.note(
@@ -1471,6 +1502,38 @@ fn submit_as(
     });
 }
 
+/// `#172`: give the session's goal its next turn, when it owes one.
+///
+/// Through the same `submit` a typed prompt takes, so the transcript, the spinner and the approval
+/// modal are unchanged — a goal turn is a turn, not a second kind of run. The budget and the state
+/// are on the row, so a paused, finished or blocked goal stops this immediately.
+fn continue_goal(
+    l: &Loop,
+    app: &mut App,
+    running_cancel: &mut Option<Cancel>,
+    yolo: &crate::yolo::Yolo,
+) {
+    let Some(id) = app.session.clone() else {
+        return;
+    };
+    match l.agent.goal_continuation(&id) {
+        Ok(Some(prompt)) => {
+            let readout = l
+                .agent
+                .store()
+                .goal(&id)
+                .ok()
+                .flatten()
+                .map(|g| g.readout())
+                .unwrap_or_default();
+            app.note(NoteKind::Info, format!("goal: {readout}"));
+            submit(l, app, running_cancel, prompt, yolo);
+        }
+        Ok(None) => {}
+        Err(why) => app.note(NoteKind::Warn, format!("could not read the goal: {why:#}")),
+    }
+}
+
 /// What a slash command asks the loop to do on its behalf. The loop owns the handles; a
 /// command handler that reached for them itself would be a second way to reach the agent.
 #[derive(Debug, PartialEq, Eq)]
@@ -1496,6 +1559,8 @@ enum Command {
     /// `/loop …` (`#173`): the words are answered by `loops_cli`, but the session id, the install
     /// root and the timer all belong to the loop.
     Loop(String),
+    /// `/goal …` (`#172`): a row in the session store, plus the first turn it owes.
+    Goal(String),
     /// Nothing ran: no such command here. The note saying so is already in the transcript.
     Unknown,
 }
@@ -1662,6 +1727,7 @@ fn command(app: &mut App, cmd: &str) -> Command {
         // `#173`: the same parser, the same record and the same sentence as the plain REPL; what
         // this front adds is a timer that keeps ticking while nobody is typing.
         "/loop" => return Command::Loop(arg.to_string()),
+        "/goal" => return Command::Goal(arg.to_string()),
         "/clear" => app.clear_transcript(),
         "/retry" => return Command::Retry,
         // The spawn and the registry read are the loop's: it owns the handles a child inherits,
@@ -2295,6 +2361,7 @@ mod tests {
                 "/id",
                 "/profile",
                 "/gateway",
+                "/goal",
                 "/loop",
                 "/cron",
                 "/reasoning",
@@ -2329,7 +2396,9 @@ mod tests {
         assert_eq!(act(&mut a, key(KeyCode::Char('k'))), Action::None);
         assert_eq!(act(&mut a, key(KeyCode::BackTab)), Action::None);
         assert_eq!(a.menu.as_ref().map(|m| m.cursor), Some(0));
-        for _ in 0..20 {
+        // One more press than there are commands: the cursor stops at the last one rather than
+        // wrapping, so the count only has to be at least the length of the list.
+        for _ in 0..30 {
             act(&mut a, key(KeyCode::Down));
         }
         assert_eq!(
@@ -2393,7 +2462,7 @@ mod tests {
         act(&mut a, key(KeyCode::Backspace));
         // 21 now, not 20: `/loop` joined the table (`#173`), and this asserts the menu shows
         // every command the interface has rather than a number that happens to be right.
-        assert_eq!(menu_names(&a).len(), 21, "back to the bare slash");
+        assert_eq!(menu_names(&a).len(), 22, "back to the bare slash");
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "an empty line has no menu");
     }
@@ -2417,7 +2486,7 @@ mod tests {
         assert_eq!(a.input, "/");
         assert_eq!(
             menu_names(&a).len(),
-            21,
+            22,
             "and all the way back to everything"
         );
 
@@ -2434,7 +2503,7 @@ mod tests {
         }
         assert_eq!(a.input, "/");
         // 21: `/loop` is in the table now (`#173`).
-        assert_eq!(menu_names(&a).len(), 21);
+        assert_eq!(menu_names(&a).len(), 22);
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "deleting the `/` closes it");
     }

@@ -44,7 +44,50 @@ pub fn spawn(st: Shared) {
 
 /// One pass: everything due, fired off. Each tick runs in its own task so a slow turn in one
 /// session does not delay the next tick of another.
+///
+/// Two kinds of work are due here, and they are the same machinery: a `/loop` record whose
+/// `next_due_ms` has passed, and a `/goal` row that is active and under its budget (`#172`). A
+/// goal is "due" the moment the previous turn was judged "continue", which is why it needs no
+/// clock — the row is the schedule.
 async fn sweep(st: &Shared) {
+    sweep_goals(st).await;
+    sweep_loops(st).await;
+}
+
+/// `#172`: every active goal that owes a turn gets one.
+async fn sweep_goals(st: &Shared) {
+    let live = match st.store.live_goals() {
+        Ok(live) => live,
+        Err(_) => return,
+    };
+    for goal in live {
+        if !goal.wants_turn() {
+            continue;
+        }
+        let session = goal.session.clone();
+        if !st.claim_tick(&session) {
+            continue;
+        }
+        let st = st.clone();
+        let prompt = goal.continuation_prompt();
+        tokio::spawn(async move {
+            goal_turn(st.clone(), &session, &prompt).await;
+            st.release_tick(&session);
+        });
+    }
+}
+
+/// One goal turn: the run, and nothing else — the judge happens inside the runtime, at the end of
+/// the run, so a goal's next turn is decided by the same code whichever front started it.
+async fn goal_turn(st: Shared, session: &str, prompt: &str) {
+    let Some(agent) = st.agent.clone() else {
+        return;
+    };
+    let _ = run_turn(&st, &agent, session, prompt).await;
+}
+
+/// `#173`: every loop record whose next tick has passed.
+async fn sweep_loops(st: &Shared) {
     let Some(root) = st.cron_root.clone() else {
         return;
     };

@@ -382,6 +382,19 @@ impl SessionLock {
     }
 }
 
+/// A stored `state` word back into the enum. An unknown word reads as `Stopped`: a goal this
+/// build cannot name is not one it should keep working on.
+fn goal_state(word: String) -> crate::goals::State {
+    use crate::goals::State;
+    match word.as_str() {
+        "active" => State::Active,
+        "paused" => State::Paused,
+        "done" => State::Done,
+        "blocked" => State::Blocked,
+        _ => State::Stopped,
+    }
+}
+
 fn open_lock_file(path: &Path) -> Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).read(true).write(true);
@@ -688,6 +701,175 @@ impl SessionStore {
             Ok(false) => Ok(None),
             Err(e) => Err(Error::io(&path, e)),
         }
+    }
+
+    /// `#172`: write a session's goal, replacing whatever was there.
+    ///
+    /// One goal per session, so this is an upsert rather than an append: `/goal <text>` on a
+    /// session that already has one replaces it, which is what "one standing goal" means.
+    pub fn set_goal(&self, goal: &crate::goals::Goal) -> Result<()> {
+        validate_id(&goal.session)?;
+        self.with_db(|db| {
+            db.conn
+                .execute(
+                    "INSERT INTO sessions (id, created_ms, updated_ms, messages, origin)
+                         VALUES (?1, ?2, ?2, 0, 'native')
+                     ON CONFLICT(id) DO NOTHING",
+                    params![goal.session, goal.created_ms],
+                )
+                .map_err(|e| Error::Session(format!("could not ensure the session row: {e}")))?;
+            db.conn
+                .execute(
+                    "INSERT INTO goals
+                         (session_id, text, gate, budget, turns, state, note, garbage,
+                          created_ms, updated_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                     ON CONFLICT(session_id) DO UPDATE SET
+                         text = excluded.text, gate = excluded.gate, budget = excluded.budget,
+                         turns = excluded.turns, state = excluded.state, note = excluded.note,
+                         garbage = excluded.garbage, updated_ms = excluded.updated_ms",
+                    params![
+                        goal.session,
+                        goal.text,
+                        goal.gate,
+                        goal.budget as i64,
+                        goal.turns as i64,
+                        goal.state.as_str(),
+                        goal.note,
+                        goal.garbage as i64,
+                        goal.created_ms,
+                        goal.updated_ms,
+                    ],
+                )
+                .map_err(|e| Error::Session(format!("could not save the goal: {e}")))?;
+            Ok(())
+        })
+    }
+
+    /// `#172`: a session's goal, if it has one.
+    pub fn goal(&self, id: &str) -> Result<Option<crate::goals::Goal>> {
+        validate_id(id)?;
+        self.with_db(|db| {
+            let found = db
+                .conn
+                .query_row(
+                    "SELECT text, gate, budget, turns, state, note, garbage, created_ms, updated_ms
+                       FROM goals WHERE session_id = ?1",
+                    params![id],
+                    |r| {
+                        Ok(crate::goals::Goal {
+                            session: id.to_string(),
+                            text: r.get(0)?,
+                            gate: r.get(1)?,
+                            budget: r.get::<_, i64>(2)? as u32,
+                            turns: r.get::<_, i64>(3)? as u32,
+                            state: goal_state(r.get::<_, String>(4)?),
+                            note: r.get(5)?,
+                            garbage: r.get::<_, i64>(6)? != 0,
+                            created_ms: r.get(7)?,
+                            updated_ms: r.get(8)?,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(found)
+        })
+    }
+
+    /// Remove a session's goal and its judgements (`/goal clear`).
+    pub fn clear_goal(&self, id: &str) -> Result<()> {
+        validate_id(id)?;
+        self.with_db(|db| {
+            db.conn
+                .execute("DELETE FROM goals WHERE session_id = ?1", params![id])
+                .map_err(|e| Error::Session(format!("could not clear the goal: {e}")))?;
+            db.conn
+                .execute("DELETE FROM goal_turns WHERE session_id = ?1", params![id])
+                .map_err(|e| Error::Session(format!("could not clear the judgements: {e}")))?;
+            Ok(())
+        })
+    }
+
+    /// Record one judgement, keyed by the turn number it judged.
+    pub fn record_goal_turn(&self, id: &str, judgement: &crate::goals::Judgement) -> Result<()> {
+        validate_id(id)?;
+        self.with_db(|db| {
+            db.conn
+                .execute(
+                    "INSERT INTO goal_turns (session_id, turn, verdict, why, at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(session_id, turn) DO UPDATE SET
+                         verdict = excluded.verdict, why = excluded.why, at_ms = excluded.at_ms",
+                    params![
+                        id,
+                        judgement.turn as i64,
+                        judgement.verdict,
+                        judgement.why,
+                        judgement.at_ms,
+                    ],
+                )
+                .map_err(|e| Error::Session(format!("could not record the judgement: {e}")))?;
+            Ok(())
+        })
+    }
+
+    /// Every judgement about a session's goal, oldest first.
+    pub fn goal_turns(&self, id: &str) -> Result<Vec<crate::goals::Judgement>> {
+        validate_id(id)?;
+        self.with_db(|db| {
+            let mut stmt = db
+                .conn
+                .prepare(
+                    "SELECT turn, verdict, why, at_ms FROM goal_turns
+                      WHERE session_id = ?1 ORDER BY turn",
+                )
+                .map_err(|e| Error::Session(format!("could not read the judgements: {e}")))?;
+            let rows = stmt
+                .query_map(params![id], |r| {
+                    Ok(crate::goals::Judgement {
+                        turn: r.get::<_, i64>(0)? as u32,
+                        verdict: r.get(1)?,
+                        why: r.get(2)?,
+                        at_ms: r.get(3)?,
+                    })
+                })
+                .map_err(|e| Error::Session(format!("could not read the judgements: {e}")))?;
+            Ok(rows.flatten().collect())
+        })
+    }
+
+    /// Every goal a process could still work on — `Active` or `Paused`, newest first.
+    ///
+    /// The dashboard's sweeper asks this each pass: a goal is due when its last turn said
+    /// "continue", which is a fact on the row, not a timer in a task.
+    pub fn live_goals(&self) -> Result<Vec<crate::goals::Goal>> {
+        self.with_db(|db| {
+            let mut stmt = db
+                .conn
+                .prepare(
+                    "SELECT session_id, text, gate, budget, turns, state, note, garbage,
+                            created_ms, updated_ms
+                       FROM goals WHERE state IN ('active', 'paused') ORDER BY updated_ms DESC",
+                )
+                .map_err(|e| Error::Session(format!("could not list goals: {e}")))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(crate::goals::Goal {
+                        session: r.get(0)?,
+                        text: r.get(1)?,
+                        gate: r.get(2)?,
+                        budget: r.get::<_, i64>(3)? as u32,
+                        turns: r.get::<_, i64>(4)? as u32,
+                        state: goal_state(r.get::<_, String>(5)?),
+                        note: r.get(6)?,
+                        garbage: r.get::<_, i64>(7)? != 0,
+                        created_ms: r.get(8)?,
+                        updated_ms: r.get(9)?,
+                    })
+                })
+                .map_err(|e| Error::Session(format!("could not list goals: {e}")))?;
+            Ok(rows.flatten().collect())
+        })
     }
 
     /// Whether some process is running this session right now — the busy test `/loop` uses.
@@ -2304,6 +2486,30 @@ CREATE TABLE IF NOT EXISTS tool_outcomes (
   call_id    TEXT NOT NULL,
   is_error   INTEGER NOT NULL,
   PRIMARY KEY (session_id, call_id)
+);
+-- `#172`: one standing goal per session, and every judgement made about it. A new table rather
+-- than a column, so an older `sessions.db` opens without a migration step and a session that has
+-- never had a goal keeps no row at all. The foreign key is the whole of `deleting a session
+-- deletes its goal`.
+CREATE TABLE IF NOT EXISTS goals (
+  session_id  TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  text        TEXT NOT NULL,
+  gate        TEXT,
+  budget      INTEGER NOT NULL,
+  turns       INTEGER NOT NULL DEFAULT 0,
+  state       TEXT NOT NULL,
+  note        TEXT,
+  garbage     INTEGER NOT NULL DEFAULT 0,
+  created_ms  INTEGER NOT NULL,
+  updated_ms  INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS goal_turns (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  turn       INTEGER NOT NULL,
+  verdict    TEXT NOT NULL,
+  why        TEXT,
+  at_ms      INTEGER NOT NULL,
+  PRIMARY KEY (session_id, turn)
 );
 ";
 

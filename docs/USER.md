@@ -1741,6 +1741,35 @@ beside it.
   schedule shows up without a reload. Nothing is written until you press something: the page never
   edits a job behind you.
 
+## A standing goal: `/goal`
+
+A loop re-sends a prompt on a clock. A **goal** is a sentence about what the work is *for*, and
+eclipse works on it turn after turn until a small model — reading each turn's answer — says it is
+done, says it is blocked, or the turn budget runs out.
+
+```
+/goal get the release out
+/goal ship it --budget 8 --gate "make smoke"
+/goal status | pause | resume | clear
+/goal gate "cargo test"          # change the command that must pass before "done" counts
+```
+
+After every turn the judge (on the `aux` route: `[provider] aux`) answers one of three words:
+`continue`, `done`, `blocked`. Each judgement is recorded against the turn it judged, and
+`/goal status` shows the last one. Three rules make it safe to leave alone:
+
+- **A "done" that a gate contradicts is not done.** With `--gate <cmd>`, the command must exit 0;
+  if it does not, the goal stays open and the note says the gate failed.
+- **A judge that answers something other than those three words is not read as success.** One bad
+  answer is tolerated as "continue"; the second stops the goal as `blocked`.
+- **The budget is out loud.** The last turn it allows ends the goal with a note saying the budget
+  ran out — never a silent stop.
+
+Goals are worked on by whichever process is running the session: the full-screen interface and the
+dashboard (with the tab closed — the gateway starts the next turn), and `eclipse --plain` at the
+turn boundary. The goal and every judgement live in the session store (`sessions.db`), not in a
+loop file, so `/goal status` in another front reads the same row.
+
 ## A prompt on a timer, in this session: `/loop`
 
 `/loop` is cron's opposite. A cron job is a **new** conversation on the systemd timer; a loop sends

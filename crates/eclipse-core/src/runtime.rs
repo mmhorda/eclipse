@@ -2158,7 +2158,119 @@ Rules, and an answer that breaks them is thrown away whole:
         Ok(())
     }
 
-    /// `#173`: ask one model one yes/no question about the reply a loop tick just produced.
+    /// `#172`: judge a finished turn against the session's standing goal, and record it.
+    ///
+    /// One aux call per judged turn, made here so every front judges the same way. The rules are
+    /// the ones in [`crate::goals`]: "done" is checked against the goal's gate before it is
+    /// accepted, a gate that fails turns it back into "continue", and a judge that answers
+    /// something else counts as continue once and stops the goal the second time.
+    ///
+    /// The reply is redacted before it leaves, and the goal's own sentence is the only other thing
+    /// the judge sees — no transcript.
+    ///
+    /// Nothing happens when the session has no goal, or the goal is paused or finished: a goal is
+    /// a row, and a session without one costs one read.
+    pub async fn goal_after_turn(
+        &self,
+        session: &str,
+        reply: &str,
+    ) -> Result<Option<crate::goals::Goal>> {
+        let Some(mut goal) = self.store.goal(session)? else {
+            return Ok(None);
+        };
+        if goal.state != crate::goals::State::Active {
+            return Ok(Some(goal));
+        }
+        let cleaned = crate::redact::redact(reply, &[]).text;
+        let request = crate::goals::judge_prompt(&goal, &cleaned);
+        let (mut verdict, mut why) =
+            match tokio::time::timeout(self.judge_timeout, self.aux.chat(&request, &[])).await {
+                Err(_) => (
+                    crate::goals::Verdict::Unreadable,
+                    Some(format!(
+                        "the judge did not answer within {}s",
+                        self.judge_timeout.as_secs()
+                    )),
+                ),
+                Ok(Err(e)) => (
+                    crate::goals::Verdict::Unreadable,
+                    Some(format!("the judge call failed: {e}")),
+                ),
+                Ok(Ok(answer)) => {
+                    crate::goals::split_reply(answer.content.as_deref().unwrap_or_default())
+                }
+            };
+        // A gate is a command, not an opinion: "done" is only done when it passes.
+        if verdict == crate::goals::Verdict::Done {
+            if let Some(gate) = goal.gate.clone() {
+                match self.run_gate(&gate).await {
+                    Ok(true) => {
+                        let said = why.unwrap_or_else(|| "the work is finished".to_string());
+                        why = Some(format!("{said} (and the gate `{gate}` passed)"));
+                    }
+                    Ok(false) => {
+                        verdict = crate::goals::Verdict::Continue;
+                        why = Some(format!(
+                            "the judge called it done, but the gate `{gate}` did not pass, so the \
+                             goal is still open"
+                        ));
+                    }
+                    Err(e) => {
+                        verdict = crate::goals::Verdict::Continue;
+                        why = Some(format!("the gate `{gate}` could not be run: {e}"));
+                    }
+                }
+            }
+        }
+        let now = crate::session::now_ms() as i64;
+        crate::goals::apply(&mut goal, verdict, why.clone(), now);
+        self.store.set_goal(&goal)?;
+        self.store.record_goal_turn(
+            session,
+            &crate::goals::Judgement {
+                turn: goal.turns,
+                verdict: verdict.as_str().to_string(),
+                why,
+                at_ms: now,
+            },
+        )?;
+        Ok(Some(goal))
+    }
+
+    /// `#172`: the prompt the next turn should carry, when the session's goal owes one.
+    ///
+    /// A goal owes a turn when it is active and under its budget. The front that owns the session
+    /// submits it through its own run entry, exactly like a typed prompt — which is why pausing or
+    /// clearing the goal stops further turns immediately: both are a row this call reads.
+    pub fn goal_continuation(&self, session: &str) -> Result<Option<String>> {
+        let Some(goal) = self.store.goal(session)? else {
+            return Ok(None);
+        };
+        Ok(goal.wants_turn().then(|| goal.continuation_prompt()))
+    }
+
+    /// Run a goal's gate command, and say whether it exited 0.
+    ///
+    /// Through the `shell` tool the run already has, so the gate is subject to the same policy and
+    /// the same sandbox as anything else on this machine — a gate is not a way around
+    /// `[tools]`. It is answered automatically: the person wrote the command into `/goal`
+    /// themselves, so it is their command, not the model's.
+    async fn run_gate(&self, command: &str) -> std::result::Result<bool, String> {
+        let args = serde_json::json!({ "command": command }).to_string();
+        let outcome = self
+            .tools
+            .dispatch("shell", &args, &crate::tools::AllowAll)
+            .await;
+        let text = outcome.output;
+        if outcome.is_error {
+            return Err(text.trim().to_string());
+        }
+        // The shell tool's own first line says how the child ended: `exit code: 0` is the pass,
+        // and a killed or signalled child is not.
+        Ok(text.lines().next().map(str::trim) == Some("exit code: 0"))
+    }
+
+    /// `#172`: ask one model one yes/no question about the reply a loop tick just produced.
     ///
     /// It goes to the aux route, on the same provider and the same timeout the judgement pass
     /// uses — a check that spends the main model's context to answer "yes" is not a check. The
@@ -2514,6 +2626,17 @@ Rules, and an answer that breaks them is thrown away whole:
                 ending,
             })
             .await;
+        // `#172`: a finished turn is judged against the session's standing goal, here rather than
+        // in any front, so the CLI, the interface and the gateway cannot disagree about what "the
+        // goal says keep going" means. A goal that is not active costs nothing: one row read.
+        // A failure here is recorded as an unreadable judgement and never fails the run — the
+        // work that was asked for happened, and losing its answer to a bookkeeping error would be
+        // the wrong trade.
+        if let Ok(run) = &result {
+            if let Err(e) = self.goal_after_turn(&session_id, &run.reply).await {
+                tracing::debug!(session = %session_id, "could not judge the goal: {e}");
+            }
+        }
         result.map(|mut run| {
             if let Some(router) = &run_provider.router {
                 run.hops = router.hops();
