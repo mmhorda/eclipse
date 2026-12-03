@@ -51,6 +51,22 @@ tool told a person something untrue, or told a model something that let it past 
 - **`gateway install` never restarted a running gateway** (`#603`), so a rewritten unit kept the
   old process; `start` now enables what is already running instead of reporting it up.
 
+- **`cron run` read the state and picked due jobs before it took the tick lock** (`#598`), so two
+  ticks could both decide the same job was due and run it twice — the second read before the
+  first had recorded its run, then found both run and lock finished when it asked for the lock,
+  and decided from a snapshot that still said *never run*; the loser's save then put its older
+  `cron.json` over the winner's counters. The decision happens under the lock now. A pre-lock
+  read survives only to answer *is this tick worth a lock at all* — nothing is decided from it —
+  and a tick whose only work is anchoring a newly added `daily` job counts as work (`#561`).
+- **`decide_pending`, `clear_goal` and `set_goal` each wrote two tables in autocommit** (`#565`),
+  under a comment claiming they were written in the same transaction as the answer. A `clear_call`
+  landing between the ruling and its log row lost the entry that says who allowed the call, while
+  the tool ran; a crash between `clear_goal`'s two deletes left a dead goal's judgements for the
+  next goal on that session to inherit; a failed `set_goal` insert left the session row it had
+  created behind. Each pair is now one `Immediate` transaction, which takes the write lock at
+  `BEGIN` instead of at the first statement, so two processes settle who writes before either has
+  half-written.
+
 ### Changed
 
 - **the docs stopped describing a tool that no longer exists**: the dashboard serves `/yolo` and
