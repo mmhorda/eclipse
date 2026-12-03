@@ -7,6 +7,7 @@ mod docs_cli;
 mod farewell;
 mod gateway_cli;
 mod gateway_view;
+mod loops_cli;
 mod markdown;
 mod profiles_cli;
 mod provider_report;
@@ -1033,6 +1034,9 @@ enum ReplStep {
     Compress,
     /// `/retry`: run the last question again. Resolved by the loop, which holds the store.
     Retry,
+    /// `/loop …` (`#173`): the words, but the session id and the timer belong to the loop, and in
+    /// this front the timer is a look between turns.
+    Loop(String),
     /// Not run: no such command, or one that only the full-screen interface has.
     Refused(String),
 }
@@ -1174,6 +1178,9 @@ fn repl_command(
                 Err(why) => ReplStep::Refused(why.to_string()),
             },
         },
+        // `#173`: the same parser and the same record as the interface; the difference is the
+        // timer, and the line it answers with says so.
+        "/loop" => ReplStep::Loop(arg.to_string()),
         "/set" => {
             let Some((at, Some(path))) = place.map(|p| (p, p.config.as_deref())) else {
                 return Some(ReplStep::Refused(
@@ -1341,6 +1348,69 @@ async fn repl(
     }
     let plain_prompt = format!("{} ", out.cyan("you>"));
     loop {
+        // `#173`: a due loop tick, taken here rather than on a timer.
+        //
+        // This front reads its keyboard with a blocking line editor, so nothing of this process's
+        // can run *while* a person is typing — a tick that printed over a half-typed line would be
+        // worse than one that waits. So the tick is taken between turns, and the line `/loop`
+        // answers with says exactly that. The full-screen interface and the dashboard own an event
+        // loop and tick while idle; `eclipse --plain` is the front that cannot.
+        if let (Some(id), Some(root)) = (session.clone(), place.home.clone()) {
+            let now = eclipse_core::session::now_ms() as i64;
+            match loops_cli::due(&root, &id, now) {
+                None => {}
+                Some(mut state) => match agent.loop_tick_begin(&root, &mut state, now) {
+                    Ok(false) => {
+                        println!("{}", out.yellow("loop tick skipped: a run is in flight"));
+                    }
+                    Err(why) => println!("{}", out.yellow(&format!("{why:#}"))),
+                    Ok(true) => {
+                        println!(
+                            "{}",
+                            out.dim(&format!(
+                                "loop tick {} · {}",
+                                state.fired + 1,
+                                state.interval
+                            ))
+                        );
+                        let gate = if yolo.on() {
+                            Gate::Everything
+                        } else {
+                            Gate::Terminal(session_allows.clone())
+                        };
+                        // Not a titled turn: a tick is not the session's first message, and the
+                        // name a session gets should come from the person who opened it.
+                        let spec = TurnSpec {
+                            gate,
+                            shape: None,
+                            turn: Turn::Ask { title: false },
+                            task: None,
+                        };
+                        let prompt = state.prompt.clone();
+                        let outcome = run_prompt(&agent, cfg, Some(&id), &prompt, spec).await;
+                        let result = match outcome {
+                            Ok(PromptOutcome::Replied { .. }) => {
+                                Ok(loops_cli::last_reply(&agent, &id))
+                            }
+                            Ok(PromptOutcome::Cancelled) => Err("the tick was cancelled".into()),
+                            Ok(PromptOutcome::Waiting(_)) => {
+                                Err("the tick stopped on an unanswered approval".into())
+                            }
+                            Err(e) => Err(format!("{e:#}")),
+                        };
+                        if let Err(why) = agent.loop_tick_end(&root, &mut state, now, result).await
+                        {
+                            println!(
+                                "{}",
+                                out.yellow(&format!("could not record the loop tick: {why:#}"))
+                            );
+                        } else if let Some(said) = state.tick_note() {
+                            println!("{}", out.dim(&said));
+                        }
+                    }
+                },
+            }
+        }
         // Above the prompt, like a readout: rewritten each turn, never scrolled away mid-reply.
         // The readout is the honest place for it: `/yolo on` is a mode this session is in, and a
         // mode the next turn acts on has to be visible above the prompt that starts it.
@@ -1438,6 +1508,55 @@ async fn repl(
                 }
                 retry::Retry::Ask(text) => again = Some(text),
             },
+            Some(ReplStep::Loop(arg)) => {
+                match place.and_then(|p| p.home.clone()) {
+                    None => println!(
+                        "{}",
+                        out.yellow(
+                            "this session has no state directory, so a loop has nowhere to record \
+                             itself"
+                        )
+                    ),
+                    Some(root) => {
+                        // The session a loop sends its prompt back into. `/loop status` on a
+                        // session that has none yet is not a reason to create one.
+                        let id = match (session.clone(), loops_cli::starts(&arg)) {
+                            (Some(id), _) => Some(id),
+                            (None, true) => Some(agent.store().new_id()),
+                            (None, false) => None,
+                        };
+                        match id {
+                            None => println!(
+                                "{}",
+                                out.dim(
+                                    "no loop in this session — start one with `/loop 2m <prompt>`"
+                                )
+                            ),
+                            Some(id) => {
+                                let now = eclipse_core::session::now_ms() as i64;
+                                match loops_cli::manage(
+                                    &root,
+                                    &id,
+                                    &arg,
+                                    eclipse_core::loops::Owner::Cli,
+                                    now,
+                                ) {
+                                    Ok(said) => {
+                                        println!("{said}");
+                                        // A loop started before the first turn owns the id from
+                                        // now on, so that turn continues the session the loop
+                                        // will tick into rather than creating a second one.
+                                        session = Some(id);
+                                        status.session = session.clone();
+                                    }
+                                    Err(why) => println!("{}", out.yellow(&format!("{why:#}"))),
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             Some(ReplStep::Refused(text)) => {
                 println!("{}", out.yellow(&text));
                 continue;
@@ -4696,6 +4815,7 @@ mod tests {
                                 | ReplStep::Say(_)
                                 | ReplStep::Compress
                                 | ReplStep::Retry
+                                | ReplStep::Loop(_)
                         )
                     ) || matches!(&got, Some(ReplStep::Refused(why))
                         if why.starts_with("usage:")

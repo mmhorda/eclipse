@@ -974,6 +974,15 @@ impl App {
         self.running
     }
 
+    /// The last thing the model said, for a `--until` check after a loop tick (`#173`). `None`
+    /// before the model has said anything, and never the empty placeholder a fold leaves.
+    pub fn last_reply(&self) -> Option<String> {
+        self.blocks.iter().rev().find_map(|b| match b {
+            Block::Reply { text, .. } if !text.trim().is_empty() => Some(text.clone()),
+            _ => None,
+        })
+    }
+
     /// Fold a runtime event into state. Every arm must be quiet: a run emits hundreds of
     /// deltas and the terminal is redrawn on the loop's schedule, not per event.
     /// Where a tool call's full output goes: `<state>/log/<session>.log`, beside the sessions it

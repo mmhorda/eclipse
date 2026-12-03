@@ -79,6 +79,7 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 | `skills` | Skills as files: the hand-written `SKILL.md` frontmatter parser, discovery across the four roots with shadowing by name, the prompt index under its budget, linked-file listing and `resolve_inside` (the one path-confinement rule for a skill's directory). Read-only; it knows nothing about tools or the prompt. |
 | `session` | `SessionStore`: one SQLite database per state directory, `title_source`/`title_note` beside each title (`derived < llm < user`, enforced by a `CASE` in the `UPDATE`), the naming claim, the `SessionLock` guard, listing, search (names first, then messages), delete, export, retention/prune/auto-prune, crash repair, the guarded migration that adds each column a later release needed. |
 | `commands` | The one slash-command table (`COMMANDS`) and everything derived from it: `lookup`, `matching`, `complete`, `parse`, `help`. Both terminal interfaces, `/help` and Tab completion read it, and so does the dashboard's parser — which is why it lives in core rather than in a front end, and why each row names its fronts as a list (`&[Tui, Repl, Web]`). See *One command table*. |
+| `loops` | `/loop` (`#173`): the typed line as a `Request`, one record per session (`State` in `<root>/state/loops/<session>.json`), and the decisions that need no clock of their own — `due`, `record`, `pause`/`resume`, the `--until` verdict and its prompt, and `manage` (the verb handling every front shares). No agent, no provider: the run belongs to the front, and `loop_tick_begin`/`loop_tick_end` in `runtime` are the two calls it makes back into the record. See *`/loop`*. |
 | `naming` | Two pure functions and one prompt: `derive` (first line, whitespace collapsed, 60 characters, cut at a word) and `clean_reply` (a JSON object, 1–8 words, one line, not the opening handed back). No store, no provider — so what counts as a usable name is testable without a model. |
 | `token` | `random_hex` / `generate` (OS CSPRNG via `getrandom`) and `constant_time_eq`; used for the dashboard token, login ids and approval ids. |
 | `auth` | The dashboard's human door: `Stored` (a `pbkdf2-sha256$<iterations>$<salt>$<digest>` hash that carries its own parameters), `hash_password` / `verify_password`, `Credentials::{Password, Token}` with `resolve` / `check` / `mode`, and `write_env_vars` (in-place edit of `.env`, `0600`). `ring::pbkdf2` at 600,000 rounds, `getrandom` salt, hex-encoded. See *The dashboard's sign-in*. |
@@ -92,6 +93,7 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 | `setup` | `eclipse setup` and the first-run question: asks for the server, model, key, wire profile, tool preset and dashboard, then writes only the config lines it asked about (via `config::toml_set_string`) after proving the result parses. Never starts a server, never prints a secret. |
 | `skills_cli` | `eclipse skills list` / `view` / `validate`, printing what `skills::discover` finds from the same roots the prompt index and the skill tools use. `validate` exits non-zero when anything is broken. Also the discovery the opening pane uses. |
 | `scripts_cli` | `eclipse scripts list` / `run` / `cat` over `tools_script`'s own listing, `resolve` and `command`, so the CLI and the tool cannot disagree. `run` inherits stdio, has no timeout and exits with the script's code (`128+n` for a signal, `126` for a refusal); `cat` reads at most 1 MiB. |
+| `loops_cli` | `/loop` in the terminal (`#173`): one `due` look per REPL turn, `last_reply` for the `--until` check, and the re-export of `loops::manage` so the plain REPL and the interface answer a `/loop` line in the same words. The interface's timer is `UiEvent::Tick`, not this module. |
 | `repl` | Line reader: `rustyline` history (`MAX_HISTORY = 1000`, `0600`, duplicate suppression), Tab completion of the command word (`CommandHelper`), plain-stdin fallback. The REPL's slash-command dispatch is `repl_command` in `main`. |
 | `markdown` | Line-based approximate markdown → ANSI renderer (only used when stdout is a colour TTY). |
 | `upgrade` | `eclipse upgrade [--check\|--dry-run]`: `locate` (marker → checkout), the refusals, the git steps through a `Runner` (so tests record the commands) and the exit verdicts. |
@@ -104,6 +106,7 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 |--------|---------|
 | `main` | Args (`--config`/`ECLIPSE_CONFIG`, `--host`, `--port`), token-length check, `bind_addr` loopback enforcement, graceful shutdown on Ctrl-C **and `SIGTERM`** (`#425` — `systemctl stop` used to kill the process with in-flight runs and their cleanup still open). |
 | `app` | Router, middleware (`guard_local_origin`, `require_login`), login store, SSE chat, approvals, concurrency semaphore. |
+| `loops_gateway` | `/loop` in the dashboard (`#173`): a sweeper started with the server that reads the records every five seconds and fires what is due, one task per tick; `Unattended`, the approver a tick runs under (a call that needs a card is refused with a reason, because there is no browser listening to a tick's stream); `manage`, which is `loops::manage` with `Owner::Gateway`. See *`/loop`*. |
 | `verb` | The composer's slash commands, executed on the server (`#254`): one `notice` per line, no turn. A verb that changes something calls the same `apply_model` / `apply_reasoning` / `apply_setting` its API route calls, so a line and a click cannot disagree. |
 | `index.html`, `login.html` | The two pages, embedded with `include_str!`; vanilla JS, no external assets. The settings window (`#267`) is a `<dialog>` drawn entirely from `GET /api/settings`: the control from `kind`, a select's options from `choices`, the sentence from `about`, and `reset` from `is_default`. Its second pane (`#268`) is the three context files from `GET /api/context`: a textarea over the file as stored, a meter against the budget it is judged by (`own_budget` for `MEMORY.md`, `max_chars` otherwise), and a save that names an id. |
 
@@ -1790,6 +1793,50 @@ install keeps its sessions when profiles are introduced. `[sessions] dir`, when 
 wins over both, and `sessions.dir` is not profile-aware (an explicit path is explicit).
 `Config::profile` is `#[serde(skip)]`, so it never appears in `config show` output — the CLI
 prints `# profile: <name>` as a comment instead.
+
+## `/loop`: one record, and whoever is driving it (#173)
+
+Cron and `/loop` are the same parser and opposite ownership. A cron job is its own session on the
+systemd timer; a loop is *this* session, so every tick's request carries what the last one produced
+— same session id, same store, and history costs nothing. `loops::parse` reuses `cron::Schedule`
+for the grammar and adds one form people actually type: a bare interval (`2m`, `90s`, `1h`),
+which is `every 2m` through the same parser, so the one-minute floor and the overflow refusal are
+cron's own sentences.
+
+**The state is a file per session**: `<root>/state/loops/<session>.json`, `State` with the prompt,
+the interval as `Schedule::describe()` words (re-parsed on load, so the file cannot hold an
+interval the parser would refuse), `times`/`until`, `fired`/`skipped`, `next_due_ms` and the owner
+(`Cli` or `Gateway` plus a pid). One loop per session: two timers into one conversation is a race
+with a nicer name, and `manage` refuses the second with the readout of the first.
+
+**Who owns the timer is a fact about the process**, and each front answers it differently:
+
+| Front | Timer | Consequence |
+|---|---|---|
+| full-screen interface | `UiEvent::Tick`, every tenth tick (≈1 s), only when nothing is running | keeps ticking while nobody types |
+| dashboard | `loops_gateway::spawn` — a sweeper with the server, 5 s poll, one task per tick | keeps ticking with the tab closed |
+| plain REPL (`--plain`) | a look at the top of each turn | ticks between turns, never mid-typing: the line editor owns the keyboard, and a tick printed over a half-typed line is worse than one that waits |
+
+A loop whose process exits simply stops. `State::owner_alive` (`kill(pid, 0)`) is what makes the
+readout say so instead of counting down to a tick nobody will send.
+
+**A tick that lands on a busy session is dropped, not queued.** The test is the run's own lock:
+`SessionStore::is_busy` is one `flock` attempt with no wait, and `run_checked` takes the same file
+lock for the length of a turn. So a tick that cannot take it has landed on a running turn — the
+record gets `skipped` and the next tick still fires on schedule, counted from this one rather than
+from the one before, so a long run does not owe a backlog. `--times` counts ticks that ran, not
+ticks that were dropped.
+
+**`--until` is one yes/no call on the aux route** (`Agent::until_reached`), made after the tick's
+record is saved and asked in `loops::until_prompt`'s words. Three answers, not two: `yes`,
+`no`, and *unreadable* — which keeps the loop going and is recorded, because ending a loop on a
+model's rambling is the failure this mode must not have. The reply is redacted before it leaves.
+
+**A tick in the dashboard has nobody listening to its stream**, so it runs with a sink that drops
+its events (the turn lands in the store; the page shows it on the next load) and under
+`Unattended`, which refuses every call that would have needed a card. Allowing would turn a
+scheduled prompt into unattended consent to run anything the model chose; parking would hold the
+run open until the server stopped.
 
 ## One command table
 

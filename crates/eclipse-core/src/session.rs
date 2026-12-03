@@ -667,6 +667,47 @@ impl SessionStore {
         }
     }
 
+    /// One non-blocking attempt at the same lock [`lock`](Self::lock) takes, for a caller that
+    /// has no future to await it in — a UI thread asking "is a run in flight?" before it fires a
+    /// `/loop` tick (`#173`). `Ok(Some)` means the caller now holds it and must drop it.
+    ///
+    /// It is the same primitive, not a second opinion: the lock is `flock`, and a session's lock
+    /// file is a session's lock file whether the take is polled or instantaneous.
+    pub fn try_lock(&self, id: &str) -> Result<Option<SessionLock>> {
+        let path = self.lock_path(id)?;
+        std::fs::create_dir_all(&self.dir).map_err(|e| Error::io(&self.dir, e))?;
+        let mut file = open_lock_file(&path)?;
+        match try_lock_exclusive(&file) {
+            Ok(true) => {
+                write_lock_holder(&mut file);
+                Ok(Some(SessionLock {
+                    id: id.to_string(),
+                    _file: file,
+                }))
+            }
+            Ok(false) => Ok(None),
+            Err(e) => Err(Error::io(&path, e)),
+        }
+    }
+
+    /// Whether some process is running this session right now — the busy test `/loop` uses.
+    ///
+    /// A probe, not a reservation: it takes the lock and releases it, so a run that starts in the
+    /// same instant is not blocked by the question. What it answers is "was it free a moment
+    /// ago", which is what a tick landing on a busy session needs to know.
+    pub fn is_busy(&self, id: &str) -> bool {
+        match self.try_lock(id) {
+            Ok(Some(lock)) => {
+                drop(lock);
+                false
+            }
+            Ok(None) => true,
+            // A lock file that cannot be opened is not evidence of a run in flight; the run
+            // itself will say what went wrong and that is the better place to report it.
+            Err(_) => false,
+        }
+    }
+
     pub fn exists(&self, id: &str) -> bool {
         if validate_id(id).is_err() {
             return false;

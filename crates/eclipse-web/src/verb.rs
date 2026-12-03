@@ -106,6 +106,12 @@ pub async fn serve(st: &AppState, command: &Command, arg: &str, session: Option<
                 Err((_, why)) => Answer::refused(why),
             },
         },
+        // `#173`: the gateway owns this timer, and the row says so — a loop started here keeps
+        // ticking with the tab closed, which is the opposite of the terminal's rule.
+        "/loop" => match crate::loops_gateway::manage(st, session, arg) {
+            Ok(said) => Answer::said(said),
+            Err(why) => Answer::refused(why),
+        },
         "/reasoning" => match arg.is_empty() {
             true => Answer::said(reasoning_readout(st)),
             false => {
