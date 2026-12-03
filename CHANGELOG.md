@@ -6,6 +6,38 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.13.1] — 2026-12-03
+
+A patch release: two bug fixes and an ordering fix, no features.
+
+### Fixed
+
+- **An `[[mcp]]` token kept in `.env` is now read.** `token_env` names a variable, and the value
+  was looked up in the process environment only — but eclipse never loads `.env` into the
+  environment; it parses it into the config, and every other credential (`base_url` keys, the web
+  `auth_token`, the gateway) is resolved environment-first, file-second. So a token stored exactly
+  where eclipse says secrets go was invisible to the one path that needed it, and the server it
+  belongs to could not authenticate. The lookup is the same rule the rest of the build uses, not a
+  second loader: the environment wins, `.env` answers when the environment does not, an empty value
+  still means absent, and the refusal still names the variable without printing the token (`#516`).
+- **The dashboard's MCP pane can edit an entry.** The pane's own comment called it "a viewer and an
+  editor" while its routes were list / add / remove / enable / test: a typo could only be deleted and
+  retyped, and the add form had no `token_env` field at all, so a server added from the page could
+  never be authenticated. There is now `PUT /api/mcp/<name>` and an *edit* button on every row, and
+  the form carries `token_env`. The write is a line-level edit, not a remove and an add: the entry
+  keeps its ordering and any comment written inside its block, unchanged fields keep their exact
+  lines, a field cleared to its default loses its line, and the config is re-parsed and read back
+  before it is saved. A rename is refused by name — an edit does not rename. The listing also gained
+  a `token` column saying `env`, `.env` or `unset` beside each entry, from the same lookup the
+  connection performs, so a server that cannot authenticate says so without pressing *test* —
+  including a disabled one, which is never tried at all. `mcp list` and `mcp test` say the same words
+  (`#517`).
+- **`sessions list` orders two rows written in the same millisecond the right way round.** The
+  ordering was by identifier, compared as text, where `…-9` sorts above `…-10`; two rows in one
+  millisecond are ordinary (a session cleared and rewritten in the same tick), and the wrong one
+  came out on top. A tie now breaks by the order the rows were stored. This was also the one
+  intermittent failure in CI (`#530`).
+
 ## [0.13.0] — 2026-12-03
 
 ### Added
