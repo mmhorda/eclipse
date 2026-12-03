@@ -1676,7 +1676,10 @@ Schedules, in **local** time:
 
 **A job that has never run starts immediately if it is an interval, and at its next named
 moment if it is not.** Installing the timer at noon does not fire a 07:30 briefing on the spot;
-it waits until tomorrow morning, and `cron list` says when.
+it waits until tomorrow morning, and `cron list` says when. The anchor is written the first time a
+tick sees the job, so a block added by hand to `cron/jobs.toml` behaves exactly like one added by
+`cron add` — the first fire is the next named moment after the job appeared, not the one that has
+already passed.
 
 The file is the source of truth: `cron/jobs.toml` holds one `[[job]]` block per job, and you can
 edit it by hand — comments, ordering and formatting included. `add` appends, `remove` cuts that

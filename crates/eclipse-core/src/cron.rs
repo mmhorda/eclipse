@@ -725,7 +725,13 @@ pub fn save_state(root: &Path, state: &State) -> Result<()> {
 /// just installed, and waiting half an hour to prove it works is not useful — and at its next
 /// named moment otherwise, so that installing a timer at noon does not execute a 07:30 briefing
 /// on the spot.
-pub fn due<'a>(jobs: &'a [Job], state: &State, now_ms: i64) -> Vec<&'a Job> {
+///
+/// That second case needs an anchor, and asking every caller to remember [`seed_first_seen`] is how
+/// a `daily` job came to never fire at all (`#561`). So the first sighting is seeded here: a job
+/// this tick has no history for is anchored at this tick, `due` still answers "not yet", and the
+/// next tick has something to measure from. The state is `&mut` for that reason alone.
+pub fn due<'a>(jobs: &'a [Job], state: &mut State, now_ms: i64) -> Vec<&'a Job> {
+    seed_first_seen(jobs, state, now_ms);
     jobs.iter()
         .filter(|j| j.enabled)
         .filter(|j| {
@@ -738,6 +744,36 @@ pub fn due<'a>(jobs: &'a [Job], state: &State, now_ms: i64) -> Vec<&'a Job> {
             }
         })
         .collect()
+}
+
+/// Give every job a state entry the first time a tick sees it (`#561`).
+///
+/// A calendar schedule is due *relative to its last fire*, and a job added a minute ago has none —
+/// so `due` answered "never" for `daily`, `weekly` and cron jobs, `cron add` and the dashboard's
+/// form both produced a job that could not run, and `next_due_for` kept promising a next time that
+/// rolled forward on every tick. The first sighting is the seed: an unrun calendar job is anchored
+/// at the moment it was first seen, so its next named moment is its first fire and a 07:30 briefing
+/// installed at noon runs tomorrow morning rather than never.
+///
+/// An interval job is left with no anchor on purpose: `due` fires it at once, which is the rule for
+/// a schedule that only needs "now" to be meaningful.
+///
+/// Returns the names it seeded — the tick has to *save* the state for this to hold, and saying so
+/// is also how the caller knows whether there is anything to write at all.
+pub fn seed_first_seen(jobs: &[Job], state: &mut State, now_ms: i64) -> Vec<String> {
+    let mut seeded = Vec::new();
+    for job in jobs.iter().filter(|j| j.enabled) {
+        if state.jobs.contains_key(&job.name) {
+            continue;
+        }
+        let mut entry = JobState::default();
+        if !matches!(job.schedule, Schedule::Every(_)) {
+            entry.last_started_ms = Some(now_ms);
+        }
+        state.jobs.insert(job.name.clone(), entry);
+        seeded.push(job.name.clone());
+    }
+    seeded
 }
 
 /// When a job fires next, given what has run. `None` for a disabled job.
@@ -1282,12 +1318,12 @@ mod tests {
 
     #[test]
     fn a_new_interval_job_runs_at_once_and_a_new_named_job_waits_for_its_hour() {
-        let state = State::default();
+        let mut state = State::default();
         let now = 1_700_000_000_000i64;
         let every = job("tick", "every 30m");
         let daily = job("brief", "daily 07:30");
         let jobs = vec![every, daily];
-        let due_now = due(&jobs, &state, now);
+        let due_now = due(&jobs, &mut state, now);
         assert_eq!(due_now.len(), 1, "only the interval job");
         assert_eq!(due_now[0].name, "tick");
     }
@@ -1304,7 +1340,10 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!(due(&jobs, &state, now).is_empty(), "29 minutes is not 30");
+        assert!(
+            due(&jobs, &mut state, now).is_empty(),
+            "29 minutes is not 30"
+        );
         state.jobs.insert(
             "tick".into(),
             JobState {
@@ -1312,7 +1351,57 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(due(&jobs, &state, now).len(), 1);
+        assert_eq!(due(&jobs, &mut state, now).len(), 1);
+    }
+
+    /// `#561`: a `daily` job that had never run was due *never*. `due` wanted a `last_started_ms`,
+    /// nothing wrote one for a job that had not run, and the only writer was the runner — which
+    /// could not run a job that was never due. Every job added by `cron add` or by the dashboard's
+    /// form was dead, while `cron list` promised a next time that rolled forward on each tick.
+    #[test]
+    fn a_new_daily_job_fires_at_its_next_named_moment() {
+        let mut state = State::default();
+        let now = 1_700_000_000_000i64;
+        let jobs = vec![job("brief", "daily 07:30")];
+        let next = jobs[0].schedule.next_due(now);
+        assert!(next > now, "the next 07:30 is ahead of this moment");
+
+        assert!(due(&jobs, &mut state, now).is_empty(), "not on the spot");
+        assert!(
+            due(&jobs, &mut state, next - 1).is_empty(),
+            "not a millisecond early"
+        );
+        let fired = due(&jobs, &mut state, next);
+        assert_eq!(
+            fired.len(),
+            1,
+            "the job fires at the moment `cron list` promised"
+        );
+        assert_eq!(fired[0].name, "brief");
+    }
+
+    /// The anchor is written once. A seed recomputed on every tick would move it forward each time
+    /// and the job would still never fire — the shape this bug actually had.
+    #[test]
+    fn the_anchor_a_new_job_is_given_is_not_moved_by_a_later_tick() {
+        let mut state = State::default();
+        let jobs = vec![job("brief", "daily 07:30")];
+        due(&jobs, &mut state, 1_000_000_000_000);
+        assert_eq!(
+            state.get("brief").last_started_ms,
+            Some(1_000_000_000_000),
+            "the first sighting is the anchor"
+        );
+        due(&jobs, &mut state, 1_500_000_000_000);
+        assert_eq!(
+            state.get("brief").last_started_ms,
+            Some(1_000_000_000_000),
+            "a later tick left it alone"
+        );
+        assert_eq!(
+            next_due_for(&jobs[0], &state, 1_500_000_000_000),
+            Some(jobs[0].schedule.next_due(1_000_000_000_000))
+        );
     }
 
     #[test]
@@ -1328,7 +1417,7 @@ mod tests {
             },
         );
         let jobs = vec![j.clone()];
-        assert!(due(&jobs, &state, 1_700_000_000_000).is_empty());
+        assert!(due(&jobs, &mut state, 1_700_000_000_000).is_empty());
         assert_eq!(next_due_for(&j, &state, 1_700_000_000_000), None);
     }
 
@@ -1805,7 +1894,7 @@ mod tests {
         assert_eq!(on_disk[0].schedule, Schedule::parse("every 30m").unwrap());
         assert!(!on_disk[0].enabled);
         // A disabled job is not due and has no next fire, which is what the pane shows.
-        assert!(due(&on_disk, &State::default(), 1_700_000_000_000).is_empty());
+        assert!(due(&on_disk, &mut State::default(), 1_700_000_000_000).is_empty());
         assert_eq!(
             next_due_for(&on_disk[0], &State::default(), 1_700_000_000_000),
             None
