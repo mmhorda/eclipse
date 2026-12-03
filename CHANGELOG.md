@@ -6,6 +6,76 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.12.7] — 2026-12-03
+
+### Added
+
+- **MCP servers are a first-class part of an install, manageable from both the terminal and the
+  dashboard** (`#352`, three parts). `[[mcp]]` now lives in `config.toml`, so a server no longer has
+  to be published as a plugin: one loader reads both providers, the config wins a name clash and says
+  which manifest entry it shadowed, and a tool reports its origin as `config:mcp:<server>`. On top of
+  that: `eclipse mcp list` (source, command, policy, prefix, timeout, tool count — `failed` carrying
+  the reason rather than a misleading zero) and `eclipse mcp test <name>`, which prints the
+  `initialize` handshake it actually got — protocol version, the server's own name and version, the
+  tools it listed. `eclipse mcp add|remove|enable|disable` edit exactly one `[[mcp]]` block, so a
+  hand-written entry and the comments around it come back byte for byte, and every one re-parses and
+  reads the entry back before it saves. And a pane beside the cron one in the dashboard does the same
+  work with a table, a per-row on/off toggle, a test that reports the real handshake, remove with a
+  confirm, and an add form — built on the same writers under the same config write lock, so the page
+  and the CLI cannot drift apart. `plugins list` counts MCP servers instead of calling a server-only
+  plugin empty, and both commands gained `--json`.
+- **An MCP server with no stdio mode can be reached over Streamable HTTP** (`#502`). `[[mcp]]` gains
+  `transport = "stdio" | "http"`, `url` and `token_env`; the connection becomes an enum of a pipe and
+  a session, and everything above it — `tools/list`, `tools/call`, policy, prefix, the sanitising —
+  never learns which one it is on. The async client is confined to one thread per exchange, so
+  timeout and cancellation behave exactly as they do on a pipe.
+- **The standing prompt is assembled per model family, with an off switch** (`#244`).
+  `[agent] prompt_blocks` = `auto` (the default) | `off` | a list of names. `auto` resolves per model:
+  the universal pair for everyone, the enforcement/execution pair for the families they were written
+  for, `google-operational` instead of `execution-guidance` for Gemini and Gemma. `off` restores the
+  pre-`#244` prompt — the sentence and the context files, nothing more. A name the build does not
+  ship is a parse error, not a silent no-op.
+- **`skill_search` finds a skill the index had to drop** (`#350`). A skill that did not fit the index
+  budget used to be invisible to the model — the note naming it went to stderr, which only a terminal
+  user reads. The index now ends with the count and the two verbs that recover a dropped skill,
+  `skill_search` is that verb (keyword search over name, description and tags across every loaded
+  skill), and `doctor` reports the truncation with the knob to fix it.
+- **`omit` — the word that asks for no reasoning field at all** (`#278`). `#276` made an absent
+  `reasoning_effort` mean the route's declared `medium`, which took away the only way to say "send
+  nothing". The sentinel is that word, in the place a level goes: it is answered before the ladder
+  and before the off switch, the read-out calls the outcome `not sent`, and `none` keeps meaning what
+  it always meant — a field the model reads.
+
+### Changed
+
+- **MCP tools are deferred out of the box** (`#351`). A tool is described in every request whether or
+  not it is called, and an MCP server is where forty of them come from; the deferral existed but
+  defaulted to nothing and was invisible, so the cost was paid silently. A `deferred` pattern now
+  matches a tool's name **or its source** (`builtin`, `plugin:<name>`, `plugin:mcp:<server>`), and
+  `plugin:mcp:*` is the shipped default — MCP tools keep the name the server published, so they
+  cannot be deferred by name. A wildcard that matches nothing is a filter over an empty set, not a
+  typo, so only a literal name is reported. `doctor` builds the real registry and prices name +
+  description + parameters per source, warning past 20 tools or past 4000 characters the built-ins
+  did not contribute, and naming the heaviest source in its `fix:`.
+
+### Fixed
+
+- **A dead MCP server can no longer kill the command meant to report it** (`#352`). A server that
+  exits before the handshake lands signalled the process with `SIGPIPE` — the CLI sets `SIGPIPE` to
+  `SIG_DFL` so `eclipse … | head` exits quietly, and `mcp list` starts every server it lists. Both
+  handshake writes now run with the disposition switched to `SIG_IGN`, because thread-scoped blocking
+  does not help: a signal goes to any thread that has it unblocked. `mcp list` also no longer starts a
+  disabled server at all, and `started` on a disabled row is false in both surfaces.
+- **`config check` stops reporting a working key as a spelling nothing reads** (`#496`). A route
+  inherits `[provider]`'s keys, so it inherits the list of keys that still mean something when they
+  hold nothing.
+- **One finding for the pile of lock files, not one per session ever run** (`#497`). `doctor` warns
+  only for a lock naming a session the store does not have, and prints one line for a lock a run is
+  holding.
+- **`session_search` no longer answers with its own call** (`#498`). Rows that are a `session_search`
+  call, or its answer, are skipped out of the hits, and a page of nothing but them widens the read
+  instead of answering "no match".
+
 ## [0.12.6] — 2026-12-02
 
 ### Fixed
