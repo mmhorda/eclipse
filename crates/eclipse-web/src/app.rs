@@ -1050,7 +1050,11 @@ async fn login(
         // An opaque origin on the way in is the same story as an origin-less frame: the token may
         // well be right, and the cookie is what will not survive.
         let hint = match frame_hint(&headers) {
-            "" if headers.contains_key(header::ORIGIN) => {
+            // `#580`: the *value*, not merely the presence of the header. Every browser sends an
+            // Origin on a form post, so testing for the key alone told a mistyped password in an
+            // ordinary tab that it had sent `Origin: null` — a red herring for the one failure
+            // this sentence describes.
+            "" if headers.get(header::ORIGIN).and_then(|v| v.to_str().ok()) == Some("null") => {
                 "Your browser sent Origin: null, so it will not say which page submitted this \
                  form (a sandboxed frame, an embedded pane, a file:// page, or an extension that \
                  rewrites headers). If the credential is right and you land back here, open the \
@@ -1391,47 +1395,57 @@ async fn index(State(st): State<Shared>, headers: HeaderMap) -> Html<String> {
         blocking(move || probe.flare_runs(1)).await,
         Some(Ok(runs)) if !runs.is_empty()
     );
-    Html(
-        INDEX_HTML
-            .replace("{{PALETTE}}", &palette_css())
-            .replace("{{CSRF}}", &escape_html(&csrf))
-            .replace("{{MODEL}}", &escape_html(model))
-            // `#344`: there is no `{{CTX}}` any more. The row is painted from a session's recorded
-            // turn or from a live one, never from a window frozen into the HTML when the page was
-            // served — that string was a fact about the model at serve time, printed as though it
-            // were the one about to run.
-            .replace("{{EFFORT}}", &escape_html(&effort))
-            .replace("{{EFFORT_DETAIL}}", &escape_html(&effort_detail))
-            .replace(
-                "{{EFFORT_CLASS}}",
-                if effort_session { "session" } else { "" },
-            )
+    // `#579`: one pass, values never read back as template. Sequential `str::replace` calls ran
+    // every later placeholder over text that had already been inserted, so a session title holding
+    // `{{BOTS_PANE}}` spliced a real `<section id="botspane">` into its own `<li>`: duplicate ids,
+    // and the page's `getElementById` bound to the broken copy. `escape_html` cannot help — braces
+    // are not markup.
+    //
+    // `#344`: there is no `{{CTX}}` any more. The row is painted from a session's recorded turn or
+    // from a live one, never from a window frozen into the HTML when the page was served — that
+    // string was a fact about the model at serve time, printed as though it were the one about to
+    // run.
+    let page = fill(
+        INDEX_HTML,
+        &[
+            ("PALETTE", palette_css()),
+            ("CSRF", escape_html(&csrf)),
+            ("MODEL", escape_html(model)),
+            ("EFFORT", escape_html(&effort)),
+            ("EFFORT_DETAIL", escape_html(&effort_detail)),
+            (
+                "EFFORT_CLASS",
+                if effort_session { "session" } else { "" }.to_string(),
+            ),
             // `#285`: the switch is the server's, so a reload shows the truth rather than
             // forgetting a mode that is still in force. `hidden` is the off state.
-            .replace("{{YOLO_ATTR}}", if st.yolo.on() { "" } else { "hidden" })
-            .replace(
-                "{{YOLO_DETAIL}}",
-                &escape_html(&eclipse_core::yolo::announce(st.yolo.on())),
-            )
+            (
+                "YOLO_ATTR",
+                if st.yolo.on() { "" } else { "hidden" }.to_string(),
+            ),
+            (
+                "YOLO_DETAIL",
+                escape_html(&eclipse_core::yolo::announce(st.yolo.on())),
+            ),
             // `#340`: `[cli] approval = "smart"` — a mode in which the aux route settles some
             // calls without a card. Same rule as `/yolo` (#285): a mode that decides without
             // asking is on the row, in the alert colour, before the first call it decides.
-            .replace("{{JUDGE_ATTR}}", if judged { "" } else { "hidden" })
-            .replace("{{VERSION}}", env!("CARGO_PKG_VERSION"))
+            ("JUDGE_ATTR", if judged { "" } else { "hidden" }.to_string()),
+            ("VERSION", env!("CARGO_PKG_VERSION").to_string()),
             // The composer's "is this paste big" threshold is `eclipse_core::paste`'s, not a
             // number typed into the page: the terminal and the dashboard follow one rule (#220).
-            .replace(
-                "{{PASTE_LIMIT}}",
-                &eclipse_core::paste::PASTE_INLINE_LIMIT.to_string(),
-            )
-            .replace("{{STATUS}}", &escape_html(status))
-            .replace("{{SESSIONS}}", &sessions)
+            (
+                "PASTE_LIMIT",
+                eclipse_core::paste::PASTE_INLINE_LIMIT.to_string(),
+            ),
+            ("STATUS", escape_html(status)),
+            ("SESSIONS", sessions),
             // `#509`: empty for a config with no bots, which is the whole of "the Sessions tab is
             // unchanged for someone who has none". The count is the declaration's, not the store's:
             // a bot that has never spoken is still a bot the sidebar should offer.
-            .replace(
-                "{{BOTS_BUTTON}}",
-                &if st.bots.is_empty() {
+            (
+                "BOTS_BUTTON",
+                if st.bots.is_empty() {
                     String::new()
                 } else {
                     format!(
@@ -1440,28 +1454,57 @@ title=\"the bots this config declared — open one and talk to it in its own con
                         st.bots.declared().count()
                     )
                 },
-            )
-            .replace(
-                "{{BOTS_PANE}}",
-                if st.bots.is_empty() { "" } else { BOTS_PANE },
-            )
+            ),
+            (
+                "BOTS_PANE",
+                if st.bots.is_empty() { "" } else { BOTS_PANE }.to_string(),
+            ),
             // `#171`: the same rule, from the store rather than from the config — a run exists or
             // it does not, and a person who has never fanned one out gets no button and no pane.
-            .replace(
-                "{{FLARES_BUTTON}}",
-                &if has_flares {
+            (
+                "FLARES_BUTTON",
+                if has_flares {
                     "  <button id=\"flares\" type=\"button\" aria-expanded=\"false\" \
 title=\"the flare runs this install has started — one task split across N read-only agents\">flares</button>"
                         .to_string()
                 } else {
                     String::new()
                 },
-            )
-            .replace(
-                "{{FLARES_PANE}}",
-                if has_flares { FLARES_PANE } else { "" },
             ),
-    )
+            (
+                "FLARES_PANE",
+                if has_flares { FLARES_PANE } else { "" }.to_string(),
+            ),
+        ],
+    );
+    Html(page)
+}
+
+/// One substitution pass over the page template (#579).
+///
+/// Only the template is scanned: when a `{{NAME}}` is met the matching value is copied out and the
+/// scan resumes after it, so text that a value contains can never be read as a placeholder. A name
+/// with no value is left in place — a page with a visible `{{…}}` is a bug someone can see, and a
+/// blank is a bug nobody finds.
+fn fill(template: &str, values: &[(&str, String)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(open) = rest.find("{{") {
+        out.push_str(&rest[..open]);
+        let after = &rest[open + 2..];
+        let Some(close) = after.find("}}") else {
+            out.push_str(&rest[open..]);
+            return out;
+        };
+        let name = &after[..close];
+        match values.iter().find(|(key, _)| *key == name) {
+            Some((_, value)) => out.push_str(value),
+            None => out.push_str(&rest[open..open + 2 + close + 2]),
+        }
+        rest = &after[close + 2..];
+    }
+    out.push_str(rest);
+    out
 }
 
 /// `GET /logo.svg` — the mark, in the palette's colours.
@@ -1977,7 +2020,9 @@ async fn search_sessions(State(st): State<Shared>, Query(find): Query<Find>) -> 
         // The titles come from one listing rather than a query per hit; inside the same closure,
         // so the two cannot straddle a write and disagree about which sessions exist.
         let named: HashMap<String, (Option<String>, u64)> = store
-            .list()
+            // `#581`: `search` includes archived rows and `list` does not, so every archived hit
+            // was looked up in a listing that had already dropped it and rendered as a raw id.
+            .list_with_archived()
             .map(|list| {
                 list.into_iter()
                     .map(|s| (s.id, (s.title, s.updated_ms)))
@@ -3981,6 +4026,14 @@ async fn chat(
     }
     match parsed {
         Parsed::Run(command, arg) => {
+            // `#572`: the id is checked at this boundary like every other path. Nothing reaches
+            // here with a bad one today — `loops::state_path` and the store validate again — but
+            // the next verb that takes a session would be the one that did not.
+            if let Some(id) = req.session_id.as_deref() {
+                if let Err(e) = eclipse_core::session::validate_id(id) {
+                    return Err(error(StatusCode::BAD_REQUEST, e.to_string()));
+                }
+            }
             let answer = verb::serve(&st, command, arg, req.session_id.as_deref()).await;
             return Ok(notice_stream(answer));
         }
@@ -12090,5 +12143,129 @@ adapter = "telegram"
             .await
             .unwrap();
         assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    /// `#579`: a session title holding a placeholder reaches the page as text, not as template.
+    /// The replacements ran in sequence over an already-substituted document, so a title could
+    /// splice a real pane — a duplicate `id` and a `getElementById` bound to the broken copy.
+    #[tokio::test]
+    async fn a_session_title_holding_a_placeholder_reaches_the_page_as_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent.as_ref().unwrap().store().clone();
+        let id = store.new_id();
+        store.append(&id, &Message::user("a question")).unwrap();
+        store.rename(&id, "{{FLARES_PANE}}").unwrap();
+        let page = text(
+            router(st)
+                .oneshot(
+                    HttpRequest::get("/")
+                        .header("host", "127.0.0.1:8787")
+                        .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            page.contains("{{FLARES_PANE}}"),
+            "the title is text, and `{{FLARES_PANE}}` is empty in this config, so its absence \
+             means the title was read as template"
+        );
+    }
+
+    /// The same rule at its smallest: a value is copied out, never scanned.
+    #[test]
+    fn a_value_that_looks_like_a_placeholder_is_never_expanded() {
+        let page = fill(
+            "{{SESSIONS}}|{{BOTS_PANE}}",
+            &[
+                ("SESSIONS", "<li>{{BOTS_PANE}}</li>".to_string()),
+                ("BOTS_PANE", "<section id=\"botspane\">".to_string()),
+            ],
+        );
+        assert_eq!(
+            page, "<li>{{BOTS_PANE}}</li>|<section id=\"botspane\">",
+            "one pass over the template only"
+        );
+    }
+
+    /// `#580`: every browser sends an `Origin` on a form post, so the presence of the header says
+    /// nothing. Only `null` is the opaque origin the hint describes.
+    #[tokio::test]
+    async fn a_wrong_password_from_an_ordinary_origin_does_not_blame_a_null_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(state(dir.path(), true));
+        let r = app
+            .oneshot(
+                HttpRequest::post("/login")
+                    .header("host", "127.0.0.1:8787")
+                    .header("origin", "http://127.0.0.1:8787")
+                    .header("content-type", "application/x-www-form-urlencoded")
+                    .body(Body::from("token=wrong-token"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+        let page = text(r).await;
+        assert!(
+            !page.contains("Origin: null"),
+            "a red herring for the one failure it describes: {page}"
+        );
+        assert!(page.contains("Wrong token"), "{page}");
+    }
+
+    /// `#581`: search includes archived sessions, so the listing that names the hits has to as
+    /// well — otherwise every archived hit is rendered as a raw id.
+    #[tokio::test]
+    async fn an_archived_session_still_has_a_title_in_the_find_box() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.agent.as_ref().unwrap().store().clone();
+        let id = store.new_id();
+        store
+            .append(&id, &Message::user("the walrus migration"))
+            .unwrap();
+        store.rename(&id, "Harbour notes").unwrap();
+        store.set_archived(&id, true).unwrap();
+        let body = text(
+            router(st)
+                .oneshot(
+                    HttpRequest::get("/api/search?q=walrus")
+                        .header("host", "127.0.0.1:8787")
+                        .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            body.contains("Harbour notes"),
+            "a title, not an id — the query matched the message, so the name comes from the \
+             listing: {body}"
+        );
+    }
+
+    /// `#572`: a slash command carrying a session id is checked at the web boundary like every
+    /// other write. Nothing is reachable with a bad id today — which is why the guard belongs here
+    /// and not in whichever verb happens to validate next.
+    #[tokio::test]
+    async fn a_slash_command_with_a_bad_session_id_is_refused_at_the_web_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let resp = router(state(dir.path(), true))
+            .oneshot(chat_req(json!({
+                "message": "/archive",
+                "session_id": "../../etc/passwd"
+            })))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let said = text(resp).await;
+        assert!(said.contains("invalid session id"), "{said}");
     }
 }
