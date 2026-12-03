@@ -4009,7 +4009,7 @@ While the menu is open:
 
 | Key | Does |
 |---|---|
-| `↑` `↓`, `k` `j`, `⇧Tab` | move the highlight |
+| `↑` `↓`, `⇧Tab` | move the highlight |
 | `Tab` | put the highlighted command in the line, without running it |
 | `Enter` | put it in the line and run it, exactly as typing it and pressing Enter would |
 | `esc` | close the menu and leave what you typed |
@@ -4020,8 +4020,8 @@ While the menu is open:
 commands start that way) it opens the menu on just those. On a line that is not a command word
 — ordinary text, or `/model gem` — Tab does nothing. Any other key (an arrow sideways, `⌃U`)
 closes the menu and does its usual job. A pasted `/` goes into the line and does not open the
-menu; only typing a single `/` does. `j` and `k` move the highlight, so inside the menu they
-are not typed; press `esc` first to type a command word containing them. The menu does not
+menu; only typing a single `/` does. The letters `j` and `k` are typed like any other: this is a
+list, not a mode with motions, and eating them made `/tasks` impossible to type. The menu does not
 open over an approval or the session list.
 
 Commands are the same in the plain REPL except that `/clear`, `/resume` and `/model` are

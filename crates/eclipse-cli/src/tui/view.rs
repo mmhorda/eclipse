@@ -221,21 +221,32 @@ pub fn reasoning_echo(app: &App, index: usize, width: usize) -> Vec<Line<'static
 /// The last block stays back while it is still being written: a line that is still growing
 /// would be printed once and then disagree with the next frame. Everything before it is final.
 ///
+/// It is the **first** unfinished block that is the boundary, not the last one (#608): a turn
+/// emits every `ToolCall` of a batch before running any of them, so a batch of three left the
+/// first two running while a third sat behind them — and those two were printed into the
+/// append-only scrollback as permanent amber `⏺`, with their results updating a block the
+/// printer had already passed.
+///
 /// This is a block count, not a line count, and that is the point: a terminal's scrollback is
 /// append-only, but the *height* of what is already in it is not stable across a `^T` or a
 /// resize. A watermark in lines would then point into a transcript that has been rearranged
 /// around it — printing again what was already printed, and later skipping lines nobody saw.
 /// A block boundary survives both, because the blocks themselves are never reordered.
 pub fn finished_blocks(app: &App) -> usize {
-    match app.blocks.last() {
-        Some(Block::Reply { done: false, .. })
-        | Some(Block::Reasoning { done: false, .. })
-        | Some(Block::Tool {
-            state: ToolState::Running,
-            ..
-        }) => app.blocks.len().saturating_sub(1),
-        _ => app.blocks.len(),
-    }
+    app.blocks
+        .iter()
+        .position(|b| {
+            matches!(
+                b,
+                Block::Reply { done: false, .. }
+                    | Block::Reasoning { done: false, .. }
+                    | Block::Tool {
+                        state: ToolState::Running,
+                        ..
+                    }
+            )
+        })
+        .unwrap_or(app.blocks.len())
 }
 
 /// How many lines the first `blocks` blocks take at this width — where a block boundary falls
@@ -882,9 +893,11 @@ fn picker(f: &mut Frame, area: Rect, picker: &Picker) {
         ]),
         Line::from(""),
     ];
-    // The room left after the frame's own six lines, and whether every row can afford its
-    // detail in it.
-    let room = rect.height.saturating_sub(6) as usize;
+    // The room left after the frame's own seven lines — two borders, the title, the filter, a
+    // blank, a blank and the keys — and whether every row can afford its detail in it. It said
+    // six (#609), which let a full list claim one row more than the frame had and clipped the
+    // key line off the bottom.
+    let room = rect.height.saturating_sub(7) as usize;
     let detail = room >= picker.items.len() * per_row as usize;
     let rows = if detail {
         room / per_row as usize
@@ -1266,7 +1279,7 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
 
 fn approval(f: &mut Frame, area: Rect, tool: &str, summary: &str, choice: Choice) {
     let w = (area.width as f32 * 0.7) as u16;
-    // Header, blank, summary, blank, one row per answer, blank, keys.
+    // Two borders, header, summary, blank, one row per answer, blank, keys.
     let h = (7 + Choice::ALL.len() as u16).min(area.height);
     let x = area.x + (area.width.saturating_sub(w)) / 2;
     let y = area.y + (area.height.saturating_sub(h)) / 2;
@@ -1277,6 +1290,9 @@ fn approval(f: &mut Frame, area: Rect, tool: &str, summary: &str, choice: Choice
         height: h,
     };
     f.render_widget(Clear, rect);
+    // One line each (#609): the summary is collapsed and cut to the inner width because the
+    // frame cannot grow — it is drawn in the ten-row live region — and a command that wrapped
+    // pushed `Deny`, the only safe answer, off the bottom of the box.
     let mut lines = vec![
         Line::from(vec![
             Span::styled("Allow ", Style::default().fg(DIM)),
@@ -1286,8 +1302,10 @@ fn approval(f: &mut Frame, area: Rect, tool: &str, summary: &str, choice: Choice
             ),
             Span::styled("?", Style::default().fg(DIM)),
         ]),
-        Line::from(""),
-        Line::from(Span::styled(summary.to_string(), Style::default())),
+        Line::from(Span::styled(
+            truncate(&one_line(summary), w.saturating_sub(2) as usize),
+            Style::default(),
+        )),
         Line::from(""),
     ];
     for option in Choice::ALL {
@@ -2409,6 +2427,111 @@ mod tests {
             rows[23].contains("inkling-2-mini"),
             "the readout is where it was: {:?}",
             rows[23]
+        );
+    }
+
+    /// `#608`: a turn announces every call of a batch before it runs any of them, so the last
+    /// block is not the only running one. The print boundary is the *first* unfinished block:
+    /// everything before it is final, everything from it on may still change. Reading only the
+    /// last one printed the batch's first two as permanent amber `⏺` and dropped their verdicts.
+    #[test]
+    fn a_batch_of_running_tool_calls_holds_the_boundary_at_the_first_unfinished_one() {
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        fn call(n: u8, state: ToolState) -> Block {
+            Block::Tool {
+                call_id: format!("c{n}"),
+                name: "read".into(),
+                args: "{}".into(),
+                state,
+                output: String::new(),
+            }
+        }
+        app.blocks.push(Block::User("three reads".into()));
+        app.blocks.push(call(1, ToolState::Running));
+        app.blocks.push(call(2, ToolState::Running));
+        app.blocks.push(call(3, ToolState::Running));
+        assert_eq!(
+            finished_blocks(&app),
+            1,
+            "only the question is final while the batch runs"
+        );
+
+        // The first verdict arrives while the second is still running: the boundary stays put.
+        app.blocks[1] = call(1, ToolState::Ok);
+        app.blocks[3] = call(3, ToolState::Running);
+        assert_eq!(
+            finished_blocks(&app),
+            2,
+            "the second call is the boundary now"
+        );
+
+        // The last verdict arrives and the whole batch may be printed.
+        app.blocks[2] = call(2, ToolState::Failed);
+        app.blocks[3] = call(3, ToolState::Ok);
+        assert_eq!(finished_blocks(&app), app.blocks.len());
+    }
+
+    /// `#609`: the approval box is drawn inside the ten-row live region, so its content has to
+    /// fit eight inner lines. A `shell` command that wrapped to two lines pushed `Deny` — the
+    /// only safe answer, and the one the cursor rests on — off the bottom, and the key hint too.
+    #[test]
+    fn a_long_command_in_the_approval_box_still_shows_every_answer_and_the_keys() {
+        use ratatui::backend::TestBackend;
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        app.approval = Some(crate::tui::app::Approval::new(
+            "shell".into(),
+            format!(
+                "git commit {} --message \"a summary nobody would cut\"",
+                "-a".repeat(12)
+            ),
+            tx,
+        ));
+        let mut term =
+            ratatui::Terminal::new(TestBackend::new(60, crate::tui::LIVE_HEIGHT)).expect("term");
+        term.draw(|f| draw(f, &app, 0, usize::MAX)).expect("draw");
+        let screen = rows_of(&term).join("\n");
+        for want in ["Allow shell", "Allow once", "Deny", "enter confirm"] {
+            assert!(
+                screen.contains(want),
+                "{want:?} is clipped out of: {screen}"
+            );
+        }
+    }
+
+    /// `#609`, the picker half: the frame is seven lines, not six, and the row count now spends
+    /// only what is left. A full list used to claim one row more than it had and cut the key line.
+    #[test]
+    fn a_full_model_picker_still_shows_its_key_line() {
+        use ratatui::backend::TestBackend;
+        let mut app = App::new(
+            status::Status::new("m", "h:1", 1000, "/w".into()),
+            "m",
+            "/w",
+            None,
+        );
+        app.open_models_from(None, (0..12).map(|i| format!("model-{i}")).collect());
+        let mut term =
+            ratatui::Terminal::new(TestBackend::new(80, crate::tui::LIVE_HEIGHT)).expect("term");
+        term.draw(|f| draw(f, &app, 0, usize::MAX)).expect("draw");
+        let screen = rows_of(&term).join("\n");
+        assert!(
+            screen.contains("choose"),
+            "the key line is clipped: {screen}"
+        );
+        assert!(
+            screen.contains("model-0"),
+            "and the rows are still there: {screen}"
         );
     }
 }
