@@ -1865,8 +1865,9 @@ Decisions the shape is built around:
 - **Who decided is recorded.** `approvals.by` (`user` / `judge` / `policy`, added by the guarded
   `ALTER TABLE`) names the decider on a waiting row; `approval_log` is append-only and keeps every
   ruling after the waiting row is deleted — the rows are transient by design (`clear_call`), so the
-  log is the only place the question has an answer. A judge's `escalate` is not a decision and is
-  not logged as one.
+  log is the only place the question has an answer, and the answer and its log row are one
+  transaction so a ruling cannot exist in one without the other. A judge's `escalate` is not a
+  decision and is not logged as one.
 
 ## The loaders' report (#505)
 
@@ -1934,7 +1935,10 @@ agent changes, and nothing about it lives in the runtime's loop: **the goal is a
 - `goals` (one row per session, `PRIMARY KEY session_id` with `ON DELETE CASCADE`) holds the text,
   the optional gate, the budget and the turns used, the state (`active` / `paused` / `done` /
   `blocked` / `stopped`), the last note and a `garbage` flag. `goal_turns` holds one row per
-  judgement — turn number, verdict, the judge's own line, when.
+  judgement — turn number, verdict, the judge's own line, when. Setting a goal writes its session
+  row and the goal in one transaction, and clearing it deletes the goal and its judgements in one,
+  so a goal cannot appear with no session behind it and a cleared goal cannot leave its judgements
+  to be inherited by the next one.
 - **The judgement happens in the runtime**, at the end of `run_checked`, so the CLI, the interface
   and the gateway cannot disagree: one aux call per judged turn, carrying the goal's sentence and
   the reply (redacted, head and tail of it bounded) — not the transcript.

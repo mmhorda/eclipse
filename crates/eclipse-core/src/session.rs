@@ -13,7 +13,7 @@
 
 use crate::error::{Error, Result};
 use crate::message::{Message, Role};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -827,38 +827,43 @@ impl SessionStore {
     pub fn set_goal(&self, goal: &crate::goals::Goal) -> Result<()> {
         validate_id(&goal.session)?;
         self.with_db(|db| {
-            db.conn
-                .execute(
-                    "INSERT INTO sessions (id, created_ms, updated_ms, messages, origin)
-                         VALUES (?1, ?2, ?2, 0, 'native')
-                     ON CONFLICT(id) DO NOTHING",
-                    params![goal.session, goal.created_ms],
-                )
-                .map_err(|e| Error::Session(format!("could not ensure the session row: {e}")))?;
-            db.conn
-                .execute(
-                    "INSERT INTO goals
-                         (session_id, text, gate, budget, turns, state, note, garbage,
-                          created_ms, updated_ms)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                     ON CONFLICT(session_id) DO UPDATE SET
-                         text = excluded.text, gate = excluded.gate, budget = excluded.budget,
-                         turns = excluded.turns, state = excluded.state, note = excluded.note,
-                         garbage = excluded.garbage, updated_ms = excluded.updated_ms",
-                    params![
-                        goal.session,
-                        goal.text,
-                        goal.gate,
-                        goal.budget as i64,
-                        goal.turns as i64,
-                        goal.state.as_str(),
-                        goal.note,
-                        goal.garbage as i64,
-                        goal.created_ms,
-                        goal.updated_ms,
-                    ],
-                )
-                .map_err(|e| Error::Session(format!("could not save the goal: {e}")))?;
+            // The session row exists so the goal has something to belong to. Written alone, a goal
+            // insert that then failed left the row behind — an empty session nobody asked for,
+            // listed as if they had opened one (`#565`).
+            let tx = db
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT INTO sessions (id, created_ms, updated_ms, messages, origin)
+                 VALUES (?1, ?2, ?2, 0, 'native')
+                 ON CONFLICT(id) DO NOTHING",
+                params![goal.session, goal.created_ms],
+            )
+            .map_err(|e| Error::Session(format!("could not ensure the session row: {e}")))?;
+            tx.execute(
+                "INSERT INTO goals
+                     (session_id, text, gate, budget, turns, state, note, garbage,
+                      created_ms, updated_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(session_id) DO UPDATE SET
+                     text = excluded.text, gate = excluded.gate, budget = excluded.budget,
+                     turns = excluded.turns, state = excluded.state, note = excluded.note,
+                     garbage = excluded.garbage, updated_ms = excluded.updated_ms",
+                params![
+                    goal.session,
+                    goal.text,
+                    goal.gate,
+                    goal.budget as i64,
+                    goal.turns as i64,
+                    goal.state.as_str(),
+                    goal.note,
+                    goal.garbage as i64,
+                    goal.created_ms,
+                    goal.updated_ms,
+                ],
+            )
+            .map_err(|e| Error::Session(format!("could not save the goal: {e}")))?;
+            tx.commit()?;
             Ok(())
         })
     }
@@ -897,12 +902,17 @@ impl SessionStore {
     pub fn clear_goal(&self, id: &str) -> Result<()> {
         validate_id(id)?;
         self.with_db(|db| {
-            db.conn
-                .execute("DELETE FROM goals WHERE session_id = ?1", params![id])
+            // One act, two tables. Both deletes apart, a crash in between left the judgements of
+            // the goal that was just cleared, and the next goal on this session inherited them —
+            // its first turn was judged against somebody else's work (`#565`).
+            let tx = db
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute("DELETE FROM goals WHERE session_id = ?1", params![id])
                 .map_err(|e| Error::Session(format!("could not clear the goal: {e}")))?;
-            db.conn
-                .execute("DELETE FROM goal_turns WHERE session_id = ?1", params![id])
+            tx.execute("DELETE FROM goal_turns WHERE session_id = ?1", params![id])
                 .map_err(|e| Error::Session(format!("could not clear the judgements: {e}")))?;
+            tx.commit()?;
             Ok(())
         })
     }
@@ -1124,16 +1134,23 @@ impl SessionStore {
         };
         let now = now_ms() as i64;
         let changed = self.with_db(|db| {
-            let changed = db.conn.execute(
+            // One write, two tables, and the issue's point: the log row is only meaningful
+            // *because* the ruling landed, and someone reading the log while the `approvals` row
+            // is cleared must never see the answer without the entry that says who gave it.
+            // `Immediate` takes the write lock at BEGIN rather than at the first statement, so two
+            // processes settle who writes before either has half-written (`#565`).
+            let tx = db
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let changed = tx.execute(
                 "UPDATE approvals SET decision = ?4, decided_ms = ?5, by = ?6
                   WHERE session_id = ?1 AND seq = ?2 AND ord = ?3",
                 params![&id, seq, ord as i64, &stored, now, by],
             )?;
             // The row is deleted once the answer is in the transcript, so the log is what makes
-            // "who let this through" answerable afterwards — written in the same transaction as
-            // the answer, so a ruling cannot exist in one and not the other.
+            // "who let this through" answerable afterwards.
             if changed > 0 {
-                db.conn.execute(
+                tx.execute(
                     "INSERT INTO approval_log
                          (session_id, at_ms, call_id, tool, summary, decision, by)
                      SELECT session_id, ?4, call_id, tool, summary, ?5, ?6 FROM approvals
@@ -1141,6 +1158,7 @@ impl SessionStore {
                     params![&id, seq, ord as i64, now, &stored, by],
                 )?;
             }
+            tx.commit()?;
             Ok(changed)
         })?;
         if changed == 0 {
@@ -5709,6 +5727,123 @@ mod tests {
         assert!(
             !store.claim_title_upgrade(&id).unwrap(),
             "a transient worker does not get a paid naming call"
+        );
+    }
+
+    /// Make the named statement fail, the way a crash or a full disk lands between two writes: a
+    /// trigger on the second half of a pair the code claims is atomic (`#565`).
+    fn refuse(store: &SessionStore, on: &str) {
+        store
+            .with_db(|db| {
+                db.conn.execute_batch(&format!(
+                    "CREATE TRIGGER refused {on} BEGIN SELECT RAISE(ABORT, 'refused by the test'); END"
+                ))?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    /// `#565`: `clear_goal` is two deletes under a comment claiming they were one. The second one
+    /// is refused here, which is where a crash lands: with autocommit the goal had already gone
+    /// and its judgements were left behind, to be inherited by the next goal this session sets.
+    #[test]
+    fn a_goal_clear_that_fails_on_its_last_delete_clears_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.new_id();
+        let goal =
+            crate::goals::Goal::new(&id, "ship the release", None, Some(5), 1_700_000_000_000);
+        store.set_goal(&goal).unwrap();
+        store
+            .record_goal_turn(
+                &id,
+                &crate::goals::Judgement {
+                    turn: 1,
+                    verdict: "continue".into(),
+                    why: None,
+                    at_ms: 1_700_000_000_001,
+                },
+            )
+            .unwrap();
+        refuse(&store, "BEFORE DELETE ON goal_turns");
+
+        assert!(
+            store.clear_goal(&id).is_err(),
+            "the second delete was refused, so the clear cannot report itself as done"
+        );
+        assert!(
+            store.goal(&id).unwrap().is_some(),
+            "the goal went on its own, leaving its judgements for the next goal to inherit"
+        );
+        assert_eq!(
+            store.goal_turns(&id).unwrap().len(),
+            1,
+            "the judgements of a goal that was not cleared"
+        );
+    }
+
+    /// `#565`: `set_goal` writes the session row and then the goal. Written apart, a failure
+    /// between them left a session nobody opened, listed as an empty conversation; the row is
+    /// there for the goal, so it goes with it.
+    #[test]
+    fn a_goal_that_cannot_be_saved_does_not_leave_a_session_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.new_id();
+        refuse(&store, "BEFORE INSERT ON goals");
+
+        let goal = crate::goals::Goal::new(&id, "ship the release", None, None, 1_700_000_000_000);
+        assert!(store.set_goal(&goal).is_err(), "the goal write was refused");
+
+        let rows: i64 = store
+            .with_db(|db| {
+                Ok(db.conn.query_row(
+                    "SELECT COUNT(*) FROM sessions WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(
+            rows, 0,
+            "the session row outlived the goal it was written for"
+        );
+    }
+
+    /// `#565`: the answer on an `approvals` row and its `approval_log` entry are one act — the
+    /// comment there said "written in the same transaction as the answer" and the code used two
+    /// autocommit statements. When the log row cannot be written, the answer must not be left
+    /// behind: the row is deleted once the answer is in the transcript, and "who let this
+    /// through" would then have no answer at all.
+    #[test]
+    fn a_ruling_that_cannot_be_logged_does_not_land() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.new_id();
+        store.append(&id, &Message::user("run it")).unwrap();
+        store
+            .record_pending(
+                &id,
+                1,
+                &[crate::approvals::Pending::new(
+                    "c1",
+                    "shell",
+                    "rm -rf build".into(),
+                    "{}".into(),
+                )],
+            )
+            .unwrap();
+        refuse(&store, "BEFORE INSERT ON approval_log");
+
+        assert!(store
+            .decide_pending(&id, 1, 0, &crate::approvals::Decision::Allow, "user")
+            .is_err());
+
+        let rows = store.pending_calls(&id).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].decision, None,
+            "the answer landed without the log row that says who gave it"
         );
     }
 }
