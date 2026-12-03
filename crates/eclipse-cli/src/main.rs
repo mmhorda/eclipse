@@ -1940,7 +1940,7 @@ fn build_registry(cfg: &Config) -> (eclipse_core::tools::ToolRegistry, Vec<Strin
     let loaded = plugins::load(&cfg.plugins_dirs(&process_env), &cfg.plugins.enabled)
         .with_scripts_dir(cfg.scripts_dir(&process_env))
         .with_mcp(plugins::McpSettings::from_config(cfg))
-        .with_config_mcp(cfg.mcp.clone());
+        .with_config_mcp(cfg);
     let workspace = cfg.workspace_root(&process_env);
     let mut problems = loaded.problems.clone();
     let registry =
@@ -2147,7 +2147,7 @@ fn print_mcp(cfg: &Config, style: &Style, json: bool, only: Option<&str>) {
     let loaded = plugins::load(&cfg.plugins_dirs(&process_env), &cfg.plugins.enabled)
         .with_scripts_dir(cfg.scripts_dir(&process_env))
         .with_mcp(plugins::McpSettings::from_config(cfg))
-        .with_config_mcp(cfg.mcp.clone());
+        .with_config_mcp(cfg);
     let workspace = cfg.workspace_root(&process_env);
     let (servers, problems) = loaded.mcp_report(&workspace);
     if json {
@@ -2163,6 +2163,15 @@ fn print_mcp(cfg: &Config, style: &Style, json: bool, only: Option<&str>) {
                     "prefix": s.prefix,
                     "timeout_secs": s.timeout_secs,
                     "disabled": s.disabled,
+                    // `#517`: the entry as the file declares it, and the one-word answer to
+                    // "does its token resolve" — the same fields the dashboard's row carries, so
+                    // one row read on two surfaces is not two shapes.
+                    "transport": s.transport.as_str(),
+                    "program": s.program,
+                    "args": s.args,
+                    "url": s.url,
+                    "token_env": s.token_env,
+                    "token": s.token.as_str(),
                     "tools": s.tools,
                     "started": s.error.is_none() && !s.disabled,
                     "error": s.error,
@@ -2239,6 +2248,14 @@ fn print_mcp(cfg: &Config, style: &Style, json: bool, only: Option<&str>) {
         );
         if let Some(why) = &s.error {
             println!("{} {why}", style.dim("          "));
+        } else if s.token == eclipse_core::mcp::TokenSource::Unset {
+            // `#517`: a token that does not resolve is said in the listing, not only when somebody
+            // runs `test` — the row may read `off` for a disabled entry and never be tried at all.
+            println!(
+                "{} its `token_env = {:?}` does not resolve — this server cannot authenticate",
+                style.dim("          "),
+                s.token_env.as_deref().unwrap_or("")
+            );
         }
     }
 }
@@ -2254,10 +2271,16 @@ fn print_mcp_test(server: &plugins::McpServerState, style: &Style) {
     println!("{} {}", style.dim("command:"), server.command);
     println!("{} {}", style.dim("declared by:"), server.owner);
     println!(
-        "{} {}",
+        "{} {:<6}",
         style.dim("policy:"),
         format!("{:?}", server.policy).to_lowercase()
     );
+    // `#517`: whether a `token_env` variable resolves is a fact about this machine, so `test` says
+    // it — the variable's name and where it resolves, never a value.
+    match &server.token_env {
+        Some(var) => println!("{} {var} → {}", style.dim("token:"), server.token.as_str()),
+        None => println!("{} — the entry asks for no token", style.dim("token:")),
+    }
     if server.disabled {
         println!(
             "{} disabled in its entry — it contributes nothing until that is cleared",
@@ -3789,7 +3812,7 @@ async fn real_main() -> Result<()> {
                 let cfg = load_config(&cli)?;
                 let loaded = plugins::load(&cfg.plugins_dirs(&process_env), &cfg.plugins.enabled)
                     .with_mcp(plugins::McpSettings::from_config(&cfg))
-                    .with_config_mcp(cfg.mcp.clone());
+                    .with_config_mcp(&cfg);
                 let ctx = context_files::for_config(&cfg, &process_env, &loaded);
                 println!("# profile: {}", cfg.profile_name());
                 // `#244`: the blocks below are not files and have no budget of their own, so the

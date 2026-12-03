@@ -465,6 +465,10 @@
   #mcptable tr.off td.name, #mcptable tr.off td.when { color:var(--dim); text-decoration:line-through; }
   #mcptable td.state.ok { color:var(--ok); }
   #mcptable td.state.failed { color:var(--bad); }
+  #mcptable td.token { color:var(--dim); font-family:ui-monospace, monospace; }
+  #mcptable td.token.unset { color:var(--bad); }
+  #mcpform .editing { color:var(--accent); font-size:12px; margin:0 0 8px; }
+  #mcpform .editing:empty { display:none; }
   #mcpmsg { font-size:12px; min-height:1.2em; margin:0 0 10px; color:var(--dim); }
   #mcpmsg.bad { color:var(--bad); }
   #mcpform { border:1px solid var(--line); border-radius:8px; padding:12px; margin:14px 0; }
@@ -717,10 +721,11 @@
     </header>
     <div id="mcpmsg"></div>
     <table id="mcptable">
-      <thead><tr><th>name</th><th>source</th><th>tools</th><th>command</th><th>state</th><th></th></tr></thead>
+      <thead><tr><th>name</th><th>source</th><th>tools</th><th>command</th><th>token</th><th>state</th><th></th></tr></thead>
       <tbody id="mcprows"></tbody>
     </table>
     <form id="mcpform" hidden>
+      <div class="editing" id="mpediting"></div>
       <label>name
         <input id="mp-name" autocomplete="off" spellcheck="false" placeholder="fs">
       </label>
@@ -741,6 +746,9 @@
       <label>args (stdio, space-separated)
         <input id="mp-args" autocomplete="off" spellcheck="false"
                placeholder="-y @modelcontextprotocol/server-filesystem /srv/data">
+      </label>
+      <label>token_env (http — the <em>name</em> of a variable holding the token, never the token)
+        <input id="mp-token" autocomplete="off" spellcheck="false" placeholder="HA_TOKEN">
       </label>
       <label>prefix (optional)
         <input id="mp-prefix" autocomplete="off" spellcheck="false" placeholder="fs_">
@@ -4068,9 +4076,13 @@
   const mpArgs = document.getElementById('mp-args');
   const mpPrefix = document.getElementById('mp-prefix');
   const mpPolicy = document.getElementById('mp-policy');
+  const mpToken = document.getElementById('mp-token');
+  const mpEditing = document.getElementById('mpediting');
+  const mcpSave = document.getElementById('mcpsave');
   let mcpOpen = false;
   let mcpServers = [];
   let mcpBusy = new Set();   // server names whose test has not come back yet
+  let mcpEditingName = null; // null = the form is creating, a name = it is editing that entry
 
   function mcpSay(text, bad) {
     mcpMsg.textContent = text || '';
@@ -4112,6 +4124,20 @@
       tr.appendChild(mcpCell(document.createElement('td'),
         s.disabled ? 'off' : (s.error ? 'failed' : String(s.tools)), 'when'));
       tr.appendChild(mcpCell(document.createElement('td'), s.command, 'cmd'));
+      // `#517`: whether the token variable resolves is a fact about this machine, so it is in the
+      // row — not only in what `test` answers. A word, never the value.
+      const tokenTd = document.createElement('td');
+      tokenTd.className = 'token' + (s.token === 'unset' ? ' unset' : '');
+      if (s.token_env) {
+        tokenTd.textContent = s.token_env + ': ' + s.token;
+        tokenTd.title = s.token === 'unset'
+          ? s.token_env + ' is set neither in the environment nor in .env, so this server cannot authenticate'
+          : 'the token is read from ' + (s.token === '.env' ? 'the .env file' : 'the environment');
+      } else {
+        tokenTd.textContent = '—';
+        tokenTd.title = 'the entry asks for no token';
+      }
+      tr.appendChild(tokenTd);
       // The state cell answers "does it work": off, failed (with the reason as the title),
       // ok — or, once `test` has run, what the server actually reported.
       let state = s.disabled ? 'off' : (s.error ? 'failed' : 'ok');
@@ -4130,6 +4156,9 @@
         () => testServer(s.name), 'go');
       test.disabled = testing || Boolean(s.disabled);
       acts.appendChild(test);
+      acts.appendChild(rowButton('edit',
+        'change this entry — the form opens with what the file says',
+        () => editServer(s)));
       acts.appendChild(rowButton(s.disabled ? 'on' : 'off',
         s.disabled ? 'clear disabled, so the next run starts it' : 'write disabled = true; the entry stays',
         () => toggleServer(s.name, s.disabled)));
@@ -4192,9 +4221,34 @@
     renderMcp();
   }
 
+  // The form opens with what the file says (`#517`). The name is the entry's identity, so it is
+  // read-only while editing: an edit does not rename — the route refuses one, and the page does not
+  // offer it.
+  function editServer(s) {
+    mcpEditingName = s.name;
+    mpName.value = s.name;
+    mpName.readOnly = true;
+    mpTransport.value = s.transport || '';
+    mpUrl.value = s.url || '';
+    mpCommand.value = s.program || '';
+    mpArgs.value = (s.args || []).join(' ');
+    mpPrefix.value = s.prefix || '';
+    mpPolicy.value = s.policy || '';
+    mpToken.value = s.token_env || '';
+    mpEditing.textContent = 'editing “' + s.name + '”';
+    mcpSave.textContent = 'save';
+    mcpForm.hidden = false;
+    mcpPane.scrollTop = 0;
+    mpUrl.focus();
+  }
+
   function cancelMcpForm() {
+    mcpEditingName = null;
     mcpForm.hidden = true;
     mcpForm.reset();
+    mpName.readOnly = false;
+    mpEditing.textContent = '';
+    mcpSave.textContent = 'save';
   }
 
   mcpForm.addEventListener('submit', async e => {
@@ -4208,13 +4262,16 @@
       args: args ? args.split(/\s+/) : null,
       prefix: mpPrefix.value.trim() || null,
       policy: mpPolicy.value || null,
+      token_env: mpToken.value.trim() || null,
     };
-    const r = await write('POST', '/api/mcp', body);
+    const editing = mcpEditingName;
+    const r = await write(editing ? 'PUT' : 'POST',
+      editing ? '/api/mcp/' + encodeURIComponent(editing) : '/api/mcp', body);
     const data = await r.json().catch(() => ({}));
     if (!r.ok) return mcpSay(data.error || 'could not save it', true);
     cancelMcpForm();
     replaceServer(data);
-    mcpSay('added ' + data.name + ' (' + data.source + ')');
+    mcpSay((editing ? 'updated ' : 'added ') + data.name + ' (' + data.source + ')');
   });
 
   document.getElementById('mcpcancel').addEventListener('click', cancelMcpForm);

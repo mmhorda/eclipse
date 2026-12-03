@@ -352,6 +352,12 @@ pub struct McpServerState {
     pub owner: String,
     /// `command arg arg`, or `http <url>` — the one line a reader needs to recognise the entry.
     pub command: String,
+    /// The entry's own fields, for a surface that *edits* rather than reads it (`#517`): a form
+    /// that opens with what the file says cannot be built from the display line above.
+    pub transport: crate::mcp::Transport,
+    pub program: String,
+    pub args: Vec<String>,
+    pub url: Option<String>,
     pub policy: Policy,
     pub prefix: String,
     pub timeout_secs: u64,
@@ -360,6 +366,12 @@ pub struct McpServerState {
     /// one is a server that started and offers nothing.
     pub tools: usize,
     pub error: Option<String>,
+    /// The variable `token_env` names, when the entry asks for a bearer token. A name, never a
+    /// value; a listing prints it beside the word for whether it resolves (`#517`).
+    pub token_env: Option<String>,
+    /// Whether that variable resolves now — `none`, `env`, `.env` or `unset` — so a server that
+    /// cannot authenticate says so *where it is listed*, not only when somebody presses *test*.
+    pub token: crate::mcp::TokenSource,
     /// What the server answered `initialize` with: the protocol version it speaks, and its own
     /// name and version. `None` when it never got that far.
     pub protocol: Option<String>,
@@ -407,6 +419,10 @@ pub struct Plugins {
     /// Servers `config.toml` declares under `[[mcp]]` (`#352`). A second provider for the same
     /// thing a manifest declares, merged by [`Plugins::servers`]; the config wins a name clash.
     config_mcp: Vec<mcp::Spec>,
+    /// The `.env` values that config loaded, so a `token_env` naming a variable stored there
+    /// resolves (`#516`). Carried beside `config_mcp` because it is only ever a server from
+    /// `config.toml` that can point at that file.
+    secrets: crate::mcp::Secrets,
     /// MCP servers already started, by `plugin/server`. `tools()` is called more than once in a
     /// process (the startup warnings ask, then the registry asks), and starting a second copy of a
     /// server would double its processes and its memory for nothing.
@@ -428,10 +444,15 @@ impl Plugins {
         self
     }
 
-    /// Add the servers `config.toml` declares under `[[mcp]]` (`#352`). Call after [`load`]:
-    /// the manifests are read from disk, the config is already in memory.
-    pub fn with_config_mcp(mut self, specs: Vec<mcp::Spec>) -> Self {
-        self.config_mcp = specs;
+    /// Add the servers `config.toml` declares under `[[mcp]]` (`#352`), and the `.env` values their
+    /// `token_env` variables resolve against (`#516`). Call after [`load`]: the manifests are read
+    /// from disk, the config is already in memory.
+    ///
+    /// One call rather than two, because a server handed its spec without the values is exactly the
+    /// bug `#516` was: the entry says which variable, and only the config says whether it resolves.
+    pub fn with_config_mcp(mut self, cfg: &crate::config::Config) -> Self {
+        self.config_mcp = cfg.mcp.clone();
+        self.secrets = cfg.dotenv.values.clone();
         self
     }
 
@@ -648,6 +669,10 @@ impl Plugins {
                 source: server.source,
                 owner: server.owner,
                 command: describe_command(server.spec),
+                transport: server.spec.transport,
+                program: server.spec.command.clone(),
+                args: server.spec.args.clone(),
+                url: server.spec.url.clone(),
                 policy: server.spec.policy,
                 prefix: server.spec.prefix.clone(),
                 timeout_secs: server
@@ -656,6 +681,8 @@ impl Plugins {
                     .or_else(|| self.mcp.map(|d| d.as_secs()))
                     .unwrap_or(0),
                 disabled: server.spec.disabled,
+                token_env: server.spec.token_env.clone(),
+                token: server.spec.token_source(&self.secrets),
                 tools,
                 error,
                 protocol: field("protocolVersion"),
@@ -755,7 +782,7 @@ impl Plugins {
         cache
             .entry(key)
             .or_insert_with(|| {
-                crate::mcp::Server::start(spec, base, workspace, default_timeout)
+                crate::mcp::Server::start(spec, base, workspace, default_timeout, &self.secrets)
                     .map_err(|e| format!("mcp `{}`: {e}", spec.name))
             })
             .clone()
@@ -1457,6 +1484,43 @@ mod tests {
         );
     }
 
+    /// `#517`: the word a listing prints comes from the same lookup the connection uses — so a
+    /// token kept in `.env` reads `.env`, and one nothing sets reads `unset` beside the entry it
+    /// will doom, without anybody pressing *test*. Both entries are `disabled`, so no process is
+    /// started to learn this.
+    #[test]
+    fn a_listing_says_where_a_token_env_resolves() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Names built at run time, so they stay test details rather than variables the build is
+        // documented to read (`every_environment_variable_the_build_reads_is_classified`).
+        let kept = format!("ECLIPSE_TEST_LIST_{}", "TOKEN");
+        let absent = format!("{kept}_UNSET");
+        std::env::remove_var(&kept);
+        std::env::remove_var(&absent);
+        let mut cfg = crate::config::parse_text(&format!(
+            "[[mcp]]\nname = \"ha\"\ntransport = \"http\"\n\
+             url = \"http://127.0.0.1:9/api/mcp\"\ntoken_env = \"{kept}\"\ndisabled = true\n\n\
+             [[mcp]]\nname = \"dead\"\ntransport = \"http\"\n\
+             url = \"http://127.0.0.1:9/api/mcp\"\ntoken_env = \"{absent}\"\ndisabled = true\n"
+        ))
+        .unwrap();
+        // The config loader's own values, which is where `.env` lands.
+        cfg.dotenv.values.insert(kept.clone(), "kept".to_string());
+
+        let loaded = load(&[], &[]).with_config_mcp(&cfg);
+        let (rows, _) = loaded.mcp_report(tmp.path());
+        let row = |name: &str| {
+            rows.iter()
+                .find(|r| r.name == name)
+                .unwrap_or_else(|| panic!("{name} is not listed: {rows:?}"))
+        };
+        assert_eq!(row("ha").token_env.as_deref(), Some(kept.as_str()));
+        assert_eq!(row("ha").token, crate::mcp::TokenSource::Dotenv);
+        assert_eq!(row("ha").token.as_str(), ".env");
+        assert_eq!(row("dead").token, crate::mcp::TokenSource::Unset);
+        assert_eq!(row("dead").token.as_str(), "unset");
+    }
+
     /// `#352`: the config is a second provider for `[[mcp]]`, and it wins a name clash — a server
     /// declared in both places must not be started twice under one name.
     #[test]
@@ -1475,13 +1539,12 @@ command = "true"
 policy = "allow"
 "#,
         );
-        let from_config: mcp::Spec = toml::from_str(
-            "name = \"notes\"
-command = \"false\"
-",
-        )
-        .unwrap();
-        let loaded = load(&[dir], &["pack".into()]).with_config_mcp(vec![from_config]);
+        // Through the door the product uses: `with_config_mcp` takes the loaded config, not a
+        // `Vec<Spec>`, because a server also needs the `.env` values its `token_env` may name
+        // (`#516`).
+        let cfg =
+            crate::config::parse_text("[[mcp]]\nname = \"notes\"\ncommand = \"false\"\n").unwrap();
+        let loaded = load(&[dir], &["pack".into()]).with_config_mcp(&cfg);
         let (servers, problems) = loaded.servers(tmp.path());
         assert_eq!(servers.len(), 1, "one server, not two");
         assert_eq!(servers[0].source.label(), "config:mcp:notes");

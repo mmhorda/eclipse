@@ -3686,12 +3686,27 @@ fields — is refused by the same check the loader runs, before anything is writ
 a server that is switched off is not started by the agent *or* by the listing.
 
 **The dashboard can do this too.** The *mcp servers* button in the sidebar opens a pane with one row
-per server — name, source, tool count, command, and whether it is off or failed — and a button for
-each thing the verbs do: switch an entry's `disabled` flag, test one server and show what it actually
-answered (the protocol it speaks and the tools it listed, or the reason it did not), add a new entry
-from a form, and remove one. Every button writes `config.toml` through the same writers as the verbs
-above, under the same lock as every other setting, so the page and `eclipse mcp` cannot disagree
-about what the file says.
+per server — name, source, tool count, command, the token's word (below), and whether it is off or
+failed — and a button for each thing the verbs do: *edit* an entry, switch its `disabled` flag, test
+one server and show what it actually answered (the protocol it speaks and the tools it listed, or
+the reason it did not), add a new entry from a form, and remove one. Every button writes
+`config.toml` through the same writers as the verbs above, under the same lock as every other
+setting, so the page and `eclipse mcp` cannot disagree about what the file says.
+
+*Edit* opens the form with what the file says and saves with `PUT /api/mcp/<name>`. It is not a
+remove followed by an add: the entry keeps its own lines, its ordering and any comment written inside
+the block, and only the fields whose value changed are rewritten. The entry's name is the key, so it
+is read-only while editing — a rename is a removal and a new entry, and the route refuses one. A key
+the form has no input for (`disabled`, `env`, `policies`, `override`, `cwd`) is left exactly as it
+was: a form that cleared what it does not show would be an edit nobody asked for.
+
+*Token* is one word, never a value: `—` when the entry asks for no token, `env` or `.env` when the
+variable named by `token_env` resolves from the process environment or from the `.env` the config
+loaded, and `unset` — in the alert colour — when it resolves nowhere, which is a server that cannot
+authenticate. It is in the row, beside the entry, so the problem is visible without pressing *test*
+(and for a disabled entry, which is never tried at all). `eclipse mcp list` says the same under the
+row, `mcp list --json` carries `token_env` and `token`, and `eclipse mcp test` prints the variable
+and where it resolved.
 
 **A name declared in both places is the config's.** Your `config.toml` is a decision about this
 machine; a manifest is a file a plugin shipped. The manifest entry is ignored rather than started
@@ -3716,11 +3731,13 @@ policy = "ask"
 `transport`, `url` and `token_env` are the three keys the transport adds. `url` is required for
 `http` and refused on stdio; `command`/`args` are the other way round. An entry that mixes them is
 refused at load with a message naming both, rather than half-working. `token_env` holds the name of
-an environment variable: the manifest never carries a secret, and a variable that is not set is an
-error naming it rather than a 401 that looks like the server's fault. Streamable HTTP is what this
-build speaks — one `POST` per message, `Mcp-Session-Id` carried once the server issues one, and an
-answer that may be a JSON body or an event stream. Legacy SSE (`GET /sse`) is not implemented; Home
-Assistant and everything else current speaks Streamable HTTP.
+a variable, never the token: the variable is looked up in the process environment first and in
+`.env` second — the order every other credential in this build uses, so a token kept where eclipse
+keeps secrets is found, and one exported for a single run overrides the file. A variable that is
+set neither place is an error naming it rather than a 401 that looks like the server's fault.
+Streamable HTTP is what this build speaks — one `POST` per message, `Mcp-Session-Id` carried once the
+server issues one, and an answer that may be a JSON body or an event stream. Legacy SSE (`GET /sse`)
+is not implemented; Home Assistant and everything else current speaks Streamable HTTP.
 
 What to expect:
 
