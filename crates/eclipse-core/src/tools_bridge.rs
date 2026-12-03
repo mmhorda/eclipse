@@ -71,6 +71,13 @@ impl Bridge {
     /// that holds it, and a predictable path in a shared `/tmp` would let another user connect
     /// and call tools as the agent.
     ///
+    /// The path is short on purpose — a Unix socket path is capped at `SUN_LEN`, and a scripts
+    /// directory under a deep config path can easily be half of that budget already.
+    ///
+    /// A caller that runs the child under `shell_isolate = "fs"` binds [`Self::dir`] into the
+    /// namespace, because the child gets a fresh `/tmp` and would otherwise be told about a path
+    /// that does not exist where it runs (#550).
+    ///
     /// Must be called inside a Tokio runtime: the listener is handed to the reactor here, so that
     /// `accept` in [`Self::wait_serving`] can be one arm of a `select!`.
     pub fn bind() -> Result<Self, ToolError> {
@@ -101,6 +108,11 @@ impl Bridge {
     /// The path the child is told about.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The directory holding the socket: what a caller binds into an `fs` namespace (#550).
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     /// Answer one request from `conn`. Reads exactly one line, so a child that connects and says
@@ -223,6 +235,7 @@ fn nonce() -> u64 {
 /// way; the difference is only in what the parent is doing while it waits.
 pub async fn run_with_bridge(
     cmd: tokio::process::Command,
+    bridge: &Bridge,
     max_bytes: usize,
     timeout: Duration,
     kill_grace: Duration,
@@ -231,6 +244,7 @@ pub async fn run_with_bridge(
     let mut once = Some(cmd);
     run_with_bridge_built(
         || once.take().expect("built once"),
+        bridge,
         max_bytes,
         timeout,
         kill_grace,
@@ -244,6 +258,7 @@ pub async fn run_with_bridge(
 /// retry is the same bridge with a new process.
 pub async fn run_with_bridge_built<F>(
     mut build: F,
+    bridge: &Bridge,
     max_bytes: usize,
     timeout: Duration,
     kill_grace: Duration,
@@ -252,7 +267,6 @@ pub async fn run_with_bridge_built<F>(
 where
     F: FnMut() -> tokio::process::Command,
 {
-    let bridge = Bridge::bind()?;
     let mut running = crate::tools::start_retrying(
         || {
             let mut cmd = build();

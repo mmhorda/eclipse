@@ -417,6 +417,11 @@ impl ToolRegistry {
             ),
             cfg.write_file,
         );
+        // One sandbox value for every tool that starts a process. `shell_isolate` is a promise
+        // about the machine, and a promise that holds for one tool and not its neighbours is the
+        // bug #550 names: `execute_code` and `script` run what the agent wrote just as `shell`
+        // runs what it typed.
+        let sandbox = crate::sandbox::Sandbox::new(cfg, &root, scripts_dir.as_deref());
         // `patch` edits a file `write_file` could have written, so it is built over the same
         // roots rather than its own set of rules that could drift.
         r.register(
@@ -431,7 +436,7 @@ impl ToolRegistry {
                 root: root.clone(),
                 skill_roots,
                 scripts_dir: scripts_dir.clone(),
-                sandbox: crate::sandbox::Sandbox::new(cfg, &root, scripts_dir.as_deref()),
+                sandbox: sandbox.clone(),
                 timeout: Duration::from_secs(cfg.shell_timeout_secs),
                 allowlist: cfg.shell_allowlist.clone(),
                 max_bytes: cfg.max_output_bytes,
@@ -444,21 +449,27 @@ impl ToolRegistry {
             // `script` and `execute_code` share a directory and a runner: one is a program that
             // keeps its name, the other is code that does not.
             r.register(
-                Arc::new(crate::tools_script::ScriptTool::new(
-                    dir.clone(),
-                    Duration::from_secs(cfg.shell_timeout_secs),
-                    cfg.max_output_bytes,
-                )),
+                Arc::new(
+                    crate::tools_script::ScriptTool::new(
+                        dir.clone(),
+                        Duration::from_secs(cfg.shell_timeout_secs),
+                        cfg.max_output_bytes,
+                    )
+                    .with_sandbox(sandbox.clone()),
+                ),
                 cfg.script,
             );
             r.register(
-                Arc::new(crate::tools_exec::ExecuteCode::new(
-                    dir,
-                    root.clone(),
-                    Duration::from_secs(cfg.shell_timeout_secs),
-                    cfg.max_output_bytes,
-                    SHELL_KILL_GRACE,
-                )),
+                Arc::new(
+                    crate::tools_exec::ExecuteCode::new(
+                        dir,
+                        root.clone(),
+                        Duration::from_secs(cfg.shell_timeout_secs),
+                        cfg.max_output_bytes,
+                        SHELL_KILL_GRACE,
+                    )
+                    .with_sandbox(sandbox.clone()),
+                ),
                 cfg.execute_code,
             );
         }

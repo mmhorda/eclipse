@@ -2547,7 +2547,9 @@ crates/eclipse-cli/Cargo.toml
 ### What a shell command may reach
 
 Approvals decide *whether* a command runs. `[tools] shell_isolate` decides what it can touch
-once it does, and the default is `process`:
+once it does, and the default is `process`. It covers **every tool that starts a process** —
+`shell`, `script` and `execute_code` — because a policy that holds for what you typed and not for
+what the agent wrote is not a policy:
 
 | `shell_isolate` | What the command gets | Needs |
 |---|---|---|
