@@ -4280,6 +4280,10 @@ and leaves the file `0600`. The password itself is never printed, never written 
 your shell history. Restart the dashboard; the form now asks for a user and a password, which a
 password manager can fill.
 
+The name is needed on the first run and remembered after: `--stdin` without `--user` and with no
+`ECLIPSE_WEB_USER` in `.env` is refused, because a pipe has nothing to answer a prompt with and the
+first line of it is the password.
+
 **With the token** (what every install has before that): the form asks for one thing, the value of
 `web.auth_token`. Once a password is set the token stops signing in at the form — the password is
 the human door now — but it stays the API's credential: `/v1` takes it in the `Authorization`
