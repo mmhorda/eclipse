@@ -106,6 +106,22 @@ pub async fn serve(st: &AppState, command: &Command, arg: &str, session: Option<
                 Err((_, why)) => Answer::refused(why),
             },
         },
+        // `#172`: a goal is a row the runtime judges at the end of every turn, so the gateway can
+        // carry it with the tab closed — the sweeper starts the next turn when the row says
+        // another one is owed.
+        "/goal" => match session.filter(|s| !s.is_empty()) {
+            Some(id) => {
+                let now = eclipse_core::session::now_ms() as i64;
+                match eclipse_core::goals::manage(&st.store, id, arg, now) {
+                    Ok(said) => Answer::said(said),
+                    Err(why) => Answer::refused(format!("{why:#}")),
+                }
+            }
+            None => Answer::said(
+                "no session yet — send a message first, then `/goal <text>` sets a standing goal \
+                 for it",
+            ),
+        },
         // `#173`: the gateway owns this timer, and the row says so — a loop started here keeps
         // ticking with the tab closed, which is the opposite of the terminal's rule.
         "/loop" => match crate::loops_gateway::manage(st, session, arg) {

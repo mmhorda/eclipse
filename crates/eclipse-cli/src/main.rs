@@ -1037,6 +1037,8 @@ enum ReplStep {
     /// `/loop …` (`#173`): the words, but the session id and the timer belong to the loop, and in
     /// this front the timer is a look between turns.
     Loop(String),
+    /// `/goal …` (`#172`): the words, and the session whose row they change.
+    Goal(String),
     /// Not run: no such command, or one that only the full-screen interface has.
     Refused(String),
 }
@@ -1181,6 +1183,7 @@ fn repl_command(
         // `#173`: the same parser and the same record as the interface; the difference is the
         // timer, and the line it answers with says so.
         "/loop" => ReplStep::Loop(arg.to_string()),
+        "/goal" => ReplStep::Goal(arg.to_string()),
         "/set" => {
             let Some((at, Some(path))) = place.map(|p| (p, p.config.as_deref())) else {
                 return Some(ReplStep::Refused(
@@ -1348,6 +1351,53 @@ async fn repl(
     }
     let plain_prompt = format!("{} ", out.cyan("you>"));
     loop {
+        // `#172`: a standing goal that owes a turn gets it here — before the next prompt, through
+        // the same run entry a typed prompt takes. The judge has already run (inside the runtime),
+        // so this only reads the row; a paused, cleared or finished goal reads as "nothing owed"
+        // and the loop goes straight to the keyboard.
+        if let Some(id) = session.clone() {
+            let owed = match agent.goal_continuation(&id) {
+                Ok(prompt) => prompt,
+                Err(why) => {
+                    eprintln!("{} could not read the goal: {why:#}", out.yellow("goal:"));
+                    None
+                }
+            };
+            if let Some(prompt) = owed {
+                if let Some(goal) = agent.store().goal(&id).ok().flatten() {
+                    println!("{}", out.dim(&format!("goal: {}", goal.readout())));
+                }
+                let gate = if yolo.on() {
+                    Gate::Everything
+                } else {
+                    Gate::Terminal(session_allows.clone())
+                };
+                let spec = TurnSpec {
+                    gate,
+                    shape: None,
+                    turn: Turn::Ask { title: false },
+                    task: None,
+                };
+                match run_prompt(&agent, cfg, Some(&id), &prompt, spec).await {
+                    Ok(PromptOutcome::Replied { samples, hops, .. }) => {
+                        if let Some(line) = describe_hops(&hops) {
+                            eprintln!("{}", out.dim(&line));
+                        }
+                        for s in samples {
+                            status.record_with_context(s.usage, s.context_tokens, s.budget_tokens);
+                        }
+                    }
+                    Ok(PromptOutcome::Cancelled) => {
+                        println!("{}", out.dim("[cancelled] — the goal keeps its turn count"));
+                    }
+                    Ok(PromptOutcome::Waiting(waiting)) => {
+                        println!("{} {}", out.yellow("waiting:"), waiting.hint());
+                    }
+                    Err(e) => eprintln!("{} {e:#}", out.red("error:")),
+                }
+                continue;
+            }
+        }
         // `#173`: a due loop tick, taken here rather than on a timer.
         //
         // This front reads its keyboard with a blocking line editor, so nothing of this process's
@@ -1508,6 +1558,19 @@ async fn repl(
                 }
                 retry::Retry::Ask(text) => again = Some(text),
             },
+            Some(ReplStep::Goal(arg)) => {
+                let id = session.clone().unwrap_or_else(|| agent.store().new_id());
+                let now = eclipse_core::session::now_ms() as i64;
+                match eclipse_core::goals::manage(agent.store(), &id, &arg, now) {
+                    Ok(said) => {
+                        println!("{said}");
+                        session = Some(id);
+                        status.session = session.clone();
+                    }
+                    Err(why) => println!("{}", out.yellow(&format!("{why:#}"))),
+                }
+                continue;
+            }
             Some(ReplStep::Loop(arg)) => {
                 match place.and_then(|p| p.home.clone()) {
                     None => println!(
@@ -4816,6 +4879,7 @@ mod tests {
                                 | ReplStep::Compress
                                 | ReplStep::Retry
                                 | ReplStep::Loop(_)
+                                | ReplStep::Goal(_)
                         )
                     ) || matches!(&got, Some(ReplStep::Refused(why))
                         if why.starts_with("usage:")
