@@ -531,6 +531,57 @@
   #botsprompt h3 { font-size:12px; margin:0 0 6px; color:var(--dim); font-weight:600; }
   #botsprompt pre { white-space:pre-wrap; overflow-wrap:anywhere; font:11px/1.5 ui-monospace, monospace;
     color:var(--fg); background:var(--panel); border:1px solid var(--line); border-radius:4px; padding:10px; }
+  /* `#171`: the Flares tab. The Bots pane's shape again — a header, one message line, a table —
+     because a run row answers the same questions a job row does: what was asked, how far it got,
+     what it cost. A run expands *in place*: its children are a row of this same table, so the run
+     stays in view while you read them. The pane is spliced into the page only when the ledger
+     holds a run, so `main.flares` is never toggled on a page that has no pane. */
+  main.flares #log, main.flares #stats, main.flares #status, main.flares #form,
+  main.flares #thinkbar, main.flares #notice, main.flares #open { display:none; }
+  #flarespane { display:none; flex:1; overflow-y:auto; padding:16px 20px; }
+  main.flares #flarespane { display:block; }
+  #flarespane h2 { font-size:15px; margin:0 0 2px; font-weight:600; }
+  #flarespane header { display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; margin-bottom:12px; }
+  #flarespane header small { color:var(--dim); font:11px ui-monospace, monospace; }
+  #flarespane header .grow { flex:1; }
+  #flarespane button { background:transparent; color:var(--dim); border:1px solid var(--line);
+    border-radius:4px; padding:3px 9px; cursor:pointer; font-size:11px; font-family:inherit; }
+  #flarespane button:hover:not(:disabled) { color:var(--fg); border-color:var(--accent); }
+  #flarespane button:disabled { opacity:.5; cursor:default; }
+  #flarespane button.go { color:var(--accent); }
+  #flarespane button.bad:hover { color:var(--bad); border-color:var(--bad); }
+  #flaresmsg { color:var(--dim); font-size:12px; min-height:16px; margin-bottom:8px; }
+  #flaresmsg.bad { color:var(--bad); }
+  #flaretable { width:100%; border-collapse:collapse; font-size:12px; }
+  #flaretable th { text-align:left; color:var(--dim); font-weight:600; font-size:10px;
+    text-transform:uppercase; letter-spacing:.06em; border-bottom:1px solid var(--rule); padding:4px 8px 4px 0; }
+  #flaretable td { border-bottom:1px solid var(--line); padding:6px 8px 6px 0; vertical-align:top; }
+  #flaretable td.run { color:var(--fg); font-family:ui-monospace, monospace; white-space:nowrap; }
+  #flaretable td.run .task { display:block; color:var(--dim); font-family:inherit; font-weight:normal;
+    font-size:11px; max-width:46ch; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  #flaretable td.state { white-space:nowrap; font-family:ui-monospace, monospace; }
+  #flaretable td.state.done { color:var(--ok); }
+  #flaretable td.state.running { color:var(--accent); }
+  #flaretable td.state.failed, #flaretable td.state.cancelled { color:var(--warn); }
+  #flaretable td.age, #flaretable td.jobs { white-space:nowrap; color:var(--dim); }
+  #flaretable td.routes { color:var(--dim); font-family:ui-monospace, monospace; font-size:11px;
+    overflow-wrap:anywhere; }
+  #flaretable td.cost { color:var(--dim); font-family:ui-monospace, monospace; font-size:11px;
+    white-space:nowrap; }
+  #flaretable td.acts { text-align:right; white-space:nowrap; }
+  #flaretable td.acts button { margin-left:4px; }
+  #flaretable tr.jobs td { background:var(--panel); padding:8px 8px 10px 18px; }
+  #flaretable tr.jobs .job { display:flex; align-items:baseline; gap:8px; flex-wrap:wrap; padding:3px 0; }
+  #flaretable tr.jobs .job .n { width:2.5ch; color:var(--faint); font-family:ui-monospace, monospace; }
+  #flaretable tr.jobs .job .state { font-family:ui-monospace, monospace; }
+  #flaretable tr.jobs .job .state.done { color:var(--ok); }
+  #flaretable tr.jobs .job .state.running { color:var(--accent); }
+  #flaretable tr.jobs .job .state.failed { color:var(--bad); }
+  #flaretable tr.jobs .job .state.dropped { color:var(--warn); }
+  #flaretable tr.jobs .job .route { color:var(--dim); font-family:ui-monospace, monospace; font-size:11px; }
+  #flaretable tr.jobs .job small { color:var(--dim); font:11px ui-monospace, monospace; }
+  #flaretable tr.jobs .job small.why { color:var(--warn); overflow-wrap:anywhere; }
+  #flaretable tr.jobs .empty { color:var(--dim); font-size:12px; }
 </style>
 </head>
 <body>
@@ -555,6 +606,9 @@
   <!-- `#509`: the Bots tab. The server writes this line only when `[bots]` declared something, so
        a config with no bots renders exactly the sidebar it rendered before there were bots. -->
   {{BOTS_BUTTON}}
+  <!-- `#171`: the Flares tab, written the same way — the server puts this line in only when the
+       run ledger holds a run, so somebody who has never fanned one out sees no button. -->
+  {{FLARES_BUTTON}}
   <button id="settings" type="button" aria-expanded="false"
           title="every key this build reads, as the file says it">settings</button>
   <!-- The settings window (#267): a dialog rather than a sidebar box. Every row it draws — the
@@ -603,6 +657,7 @@
   </div>
   <div id="open" hidden><span id="openname"></span><small id="openid"></small></div>
   {{BOTS_PANE}}
+  {{FLARES_PANE}}
   <section id="cronpane" hidden aria-label="scheduled jobs">
     <header>
       <h2>scheduled jobs</h2>
@@ -3442,30 +3497,39 @@
     // `#509`: the Bots tab exists only when a bot was declared, so its button and pane can be
     // absent — the view is still asked for, and a page with no bots simply has no such view.
     const bots = view === 'bots' && Boolean(botsBtn);
+    // `#171`: the same rule for flares, asked of the ledger instead of the config — a page served
+    // before the first run has no button and no pane, and asking for the view is a no-op.
+    const flares = view === 'flares' && Boolean(flaresBtn);
     cronOpen = cron;
     mcpOpen = mcp;
     problemsOpen = problems;
     botsOpen = bots;
+    flaresOpen = flares;
     cronPane.hidden = !cron;
     mcpPane.hidden = !mcp;
     problemsPane.hidden = !problems;
     if (botsPane) botsPane.hidden = !bots;
+    if (flaresPane) flaresPane.hidden = !flares;
     document.querySelector('main').classList.toggle('cron', cron);
     document.querySelector('main').classList.toggle('mcp', mcp);
     document.querySelector('main').classList.toggle('problems', problems);
     document.querySelector('main').classList.toggle('bots', bots);
+    document.querySelector('main').classList.toggle('flares', flares);
     cronBtn.classList.toggle('on', cron);
     mcpBtn.classList.toggle('on', mcp);
     problemsBtn.classList.toggle('on', problems);
     if (botsBtn) botsBtn.classList.toggle('on', bots);
+    if (flaresBtn) flaresBtn.classList.toggle('on', flares);
     cronBtn.setAttribute('aria-expanded', String(cron));
     mcpBtn.setAttribute('aria-expanded', String(mcp));
     problemsBtn.setAttribute('aria-expanded', String(problems));
     if (botsBtn) botsBtn.setAttribute('aria-expanded', String(bots));
+    if (flaresBtn) flaresBtn.setAttribute('aria-expanded', String(flares));
     if (cron) loadCron(); else cancelForm();
     if (mcp) loadMcp(); else cancelMcpForm();
     if (problems) loadProblems();
     if (bots) loadBots();
+    if (flares) loadFlares();
   }
 
   // ---------------------------------------------------------------------------------------
@@ -3751,6 +3815,229 @@
     botsBtn.addEventListener('click', () => setView(botsOpen ? 'session' : 'bots'));
     const botsRefresh = document.getElementById('botsrefresh');
     if (botsRefresh) botsRefresh.addEventListener('click', () => loadBots());
+  }
+
+  // ---------------------------------------------------------------------------------------
+  // `#171`: the Flares tab. A run is one task split across N read-only agents, and this pane is
+  // the ledger `eclipse flares list` prints: newest first, state, age, routes, job count, cost.
+  // Expanding a run lists its children; a child that has a session opens in the ordinary
+  // transcript view, because a flare's session is a session — `loadSession` is the one renderer,
+  // and a second one would be a second way for a transcript to be wrong.
+  //
+  // There is no poll here, unlike the cron pane above: a re-render rebuilds the rows and would
+  // close the children a person just opened. The ledger only moves while a run is in flight, and
+  // the refresh button is one click that does not claim to have read more recently than it did.
+  //
+  // `var` again, for the reason the Bots block gives: `setView` mentions these, and a page served
+  // before the first run has none of the elements. A hoisted undefined is "there is no tab here".
+  // ---------------------------------------------------------------------------------------
+  var flaresBtn = document.getElementById('flares');
+  var flaresPane = document.getElementById('flarespane');
+  var flaresRows = document.getElementById('flarerows');
+  var flaresMsg = document.getElementById('flaresmsg');
+  var flaresFile = document.getElementById('flaresfile');
+  var flaresOpen = false;
+
+  function flaresSay(text, bad) {
+    if (!flaresMsg) return;
+    flaresMsg.textContent = text || '';
+    flaresMsg.className = bad ? 'bad' : '';
+  }
+
+  // `?`, never `0`: a count that never arrived is not a free run. `count_tokens` on the command
+  // line makes the same call, and the two surfaces read the same ledger row.
+  function flareTokens(n) {
+    return (typeof n === 'number' && isFinite(n) && n >= 0) ? tokens(n) : '?';
+  }
+
+  function flareCost(iters, prompt, completion) {
+    return iters + (iters === 1 ? ' iteration' : ' iterations') +
+      ' · ' + flareTokens(prompt) + ' prompt / ' + flareTokens(completion) + ' completion';
+  }
+
+  function flareSpan(text, cls) {
+    const s = document.createElement('span');
+    s.className = cls;
+    s.textContent = text;
+    return s;
+  }
+
+  function renderFlares(runs) {
+    if (!flaresRows) return;
+    flaresRows.textContent = '';
+    if (flaresFile) {
+      // The listing asks for the newest 50. Saying so when exactly 50 came back is true whether
+      // or not there are older ones, which is the only honest way to write it without a count.
+      flaresFile.textContent = runs.length + (runs.length === 1 ? ' run' : ' runs') +
+        (runs.length === 50 ? ' · the newest 50' : '');
+    }
+    if (!runs.length) {
+      const tr = document.createElement('tr');
+      const td = cronCell(document.createElement('td'),
+        'no flare runs on the ledger — `eclipse flares run "…"` starts one', 'when');
+      td.colSpan = 7;
+      tr.appendChild(td);
+      flaresRows.appendChild(tr);
+      return;
+    }
+    for (const run of runs) {
+      const tr = document.createElement('tr');
+      tr.dataset.run = run.id;
+      // The id is the handle a person types into `eclipse flares show`, so it names the row and
+      // the task sits under it: a run is recognised by what it was asked to do.
+      const id = flareCell(run.id, 'run');
+      if (run.task) {
+        const task = flareSpan(run.task, 'task');
+        task.title = run.task;
+        id.appendChild(task);
+      }
+      const age = flareCell(ago(run.started_ms), 'age');
+      age.title = run.finished_ms
+        ? 'started ' + ago(run.started_ms) + ', finished ' + ago(run.finished_ms)
+        : 'started ' + ago(run.started_ms) + ', still going';
+      const routes = flareCell(run.routes.join(', ') || '?', 'routes');
+      if (run.parent) routes.title = 'led from session ' + run.parent;
+      const cost = flareCell(
+        flareCost(run.iterations, run.prompt_tokens, run.completion_tokens), 'cost');
+      if (run.running) {
+        cost.title = 'a run still going has counted only the children that finished';
+      }
+      const acts = document.createElement('td');
+      acts.className = 'acts';
+      const children = rowButton('children',
+        'the flares this run started — each one opens its own transcript',
+        () => toggleFlare(run, tr, children), 'go');
+      children.setAttribute('aria-expanded', 'false');
+      acts.appendChild(children);
+      if (run.running) {
+        acts.appendChild(rowButton('cancel',
+          'drop the queued flares and stop the running ones at their next boundary',
+          () => cancelFlare(run), 'bad'));
+      }
+      tr.appendChild(id);
+      tr.appendChild(flareCell(run.state, 'state ' + run.state));
+      tr.appendChild(age);
+      tr.appendChild(routes);
+      tr.appendChild(flareCell(String(run.jobs), 'jobs'));
+      tr.appendChild(cost);
+      tr.appendChild(acts);
+      flaresRows.appendChild(tr);
+    }
+  }
+
+  function flareCell(text, cls) {
+    return cronCell(document.createElement('td'), text, cls);
+  }
+
+  // The expansion is a row of this table, placed under the run it belongs to, so the run stays in
+  // view while its children are read. It is built once and then shown and hidden: re-fetching on
+  // every toggle would be a request per click to answer the same question.
+  async function toggleFlare(run, tr, btn) {
+    const shown = tr.nextElementSibling;
+    if (shown && shown.classList.contains('jobs')) {
+      shown.hidden = !shown.hidden;
+      btn.textContent = shown.hidden ? 'children' : 'hide';
+      btn.setAttribute('aria-expanded', String(!shown.hidden));
+      return;
+    }
+    btn.disabled = true;
+    let r;
+    try { r = await fetch('/api/flares/' + encodeURIComponent(run.id)); }
+    catch (e) { btn.disabled = false; return flaresSay(String(e), true); }
+    btn.disabled = false;
+    if (r.status === 401) return location.reload();
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      flaresSay(data.error || ('could not read the run (' + r.status + ')'), true);
+      return;
+    }
+    const row = document.createElement('tr');
+    row.className = 'jobs';
+    const cell = document.createElement('td');
+    cell.colSpan = 7;
+    cell.appendChild(flareJobsList(data.jobs || []));
+    row.appendChild(cell);
+    tr.insertAdjacentElement('afterend', row);
+    btn.textContent = 'hide';
+    btn.setAttribute('aria-expanded', 'true');
+  }
+
+  function flareJobsList(jobs) {
+    const box = document.createElement('div');
+    if (!jobs.length) {
+      const empty = flareSpan('this run has no children on the ledger yet — a cancelled run ' +
+        'stops before its queue empties', 'empty');
+      box.appendChild(empty);
+      return box;
+    }
+    for (const job of jobs) {
+      const line = document.createElement('div');
+      line.className = 'job';
+      line.appendChild(flareSpan(job.n + '.', 'n'));
+      line.appendChild(flareSpan(job.state, 'state ' + job.state));
+      line.appendChild(flareSpan(job.route, 'route'));
+      if (job.session_id) {
+        line.appendChild(rowButton('open session',
+          'open this flare\'s transcript — the same view every session opens in',
+          () => loadSession(job.session_id), 'go'));
+        const cost = document.createElement('small');
+        cost.textContent = flareCost(job.iterations, job.prompt_tokens, job.completion_tokens);
+        line.appendChild(cost);
+      } else {
+        // A dropped child never started: no session to open and no cost to show, so the row *is*
+        // its reason. `why` is the line it ended with, and a blank would say nothing at all.
+        const why = document.createElement('small');
+        why.className = 'why';
+        why.textContent = job.why || 'never ran — no session, no cost';
+        line.appendChild(why);
+      }
+      // A failed child has both: a transcript that says what it managed, and the line it died on.
+      if (job.session_id && job.why) {
+        const why = document.createElement('small');
+        why.className = 'why';
+        why.textContent = job.why;
+        line.appendChild(why);
+      }
+      box.appendChild(line);
+    }
+    return box;
+  }
+
+  async function loadFlares(quiet) {
+    if (!flaresRows) return;
+    let r;
+    try { r = await fetch('/api/flares'); } catch (e) {
+      if (!quiet) flaresSay('the dashboard is not answering', true);
+      return;
+    }
+    if (r.status === 401) return location.reload();
+    const data = await r.json().catch(() => ([]));
+    if (!r.ok) {
+      flaresSay(data.error || ('could not read the flare runs (' + r.status + ')'), true);
+      return;
+    }
+    if (!quiet) flaresSay('');
+    renderFlares(data);
+  }
+
+  async function cancelFlare(run) {
+    if (!window.confirm('Ask run ' + run.id + ' to stop? Queued flares are dropped before they ' +
+      'start; a running one ends at its next boundary.')) return;
+    flaresSay('asking ' + run.id + ' to stop…');
+    let r;
+    try { r = await post('/api/flares/' + encodeURIComponent(run.id) + '/cancel'); }
+    catch (e) { return flaresSay(String(e), true); }
+    if (r.status === 401) return location.reload();
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) return flaresSay(data.error || ('HTTP ' + r.status), true);
+    flaresSay(data.note || 'cancel requested');
+    await loadFlares(true);
+  }
+
+  if (flaresBtn) {
+    flaresBtn.addEventListener('click', () => setView(flaresOpen ? 'session' : 'flares'));
+    const flaresRefresh = document.getElementById('flaresrefresh');
+    if (flaresRefresh) flaresRefresh.addEventListener('click', () => loadFlares());
   }
 
   function showCron(open) { setView(open ? 'cron' : 'session'); }

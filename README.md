@@ -401,8 +401,9 @@ Done (see the documentation above):
       from its registry, not denied), under a per-server cap (`max_parallel`/`group` on a route,
       `[flares]` for the run), with a run budget, a queue, cancellation that reaches queued
       children, and a run ledger (`flare_runs`/`flare_jobs`) that outlives the process.
-      `eclipse flares run -n / --dry-run / list / show / cancel` reads and drives it; the
-      dashboard tab is the next slice.
+      `eclipse flares run -n / --dry-run / list / show / cancel` reads and drives it, and the
+      dashboard's **Flares** tab reads the same ledger — the runs, each one expanding to its
+      children, each child opening in the ordinary transcript view.
 - [x] Bots: `[bots.<name>]` declares an identity — its own instructions, its own skills, its own
       memory file — and one long-lived conversation stored as a session with `origin = "bot:<name>"`.
       The dashboard grows a **Bots** tab that lists, opens, renames, clears and shows each bot's

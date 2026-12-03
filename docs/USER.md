@@ -2932,7 +2932,29 @@ answers labelled instead of concatenated, for a lead that writes the merge itsel
 
 `list` reads the ledger, so a run started by a dashboard session or another shell is listed here
 too, and `cancel` reaches it — the run checks between children and drops the ones that have not
-started. The dashboard's Flares tab is the next slice.
+started.
+
+### The Flares tab
+
+The dashboard grew the third surface on that same ledger: a **flares** button appears in the
+sidebar once the store holds a run, and the pane behind it lists the runs newest first — state,
+age, routes, job count, cost. A person who has never fanned a task out gets no button and no pane,
+because the server leaves the markup out of the page rather than hiding it with a rule someone has
+to remember.
+
+A run **expands in place** to its children, and a child with a session opens in the ordinary
+transcript view — the same renderer every session opens in, so a flare's transcript cannot drift
+from a conversation's. The two facts the ledger keeps about a child are both drawn: a child that
+ran shows its route and what it spent, and a child that was **dropped** shows the line it ended
+with, because it never started and has no session to open and no cost to show. A token count the
+run never reported prints `?`, never `0` — the `count_tokens` rule from the command line, kept in
+step in both places.
+
+`GET /api/flares` is the listing `flares list` prints, `GET /api/flares/<run>` is `flares show`,
+and `POST /api/flares/<run>/cancel` sets the same flag `flares cancel` sets. The answer to that
+POST says what the flag does — queued flares are dropped, a running one ends at its next boundary
+— rather than claiming the children have stopped. Nothing on the page starts a run: a fan-out is
+the model calling the `flares` tool, and a tab that could launch one would be a second scheduler.
 
 ## Sessions
 
