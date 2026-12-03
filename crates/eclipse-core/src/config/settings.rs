@@ -419,6 +419,17 @@ pub fn set_in_text(
             )
         })?;
     }
+    // `[context]` is the other block whose keys are checked at load — a share outside 0..=1, a
+    // handoff too small to compile. Unchecked here, `config set context.compact_at 1.5` saved and
+    // every later command died in `load_with_profile` (#540).
+    if setting.section == "context" {
+        checked.context.validate().map_err(|e| {
+            format!(
+                "that would not load, so nothing was saved: {}",
+                one_line(&e.to_string())
+            )
+        })?;
+    }
     match checked.setting(&setting.path()) {
         Some(after) if after.value.as_ref() == Some(value) => Ok(edited),
         // An empty value *is* absence (`empty_is_none`, `Dotenv::load`), so `key = ""` proves itself
@@ -474,7 +485,10 @@ pub fn about(path: &str) -> &'static str {
             "Standing prompt blocks after system_prompt: `auto` (per model family), a list of names, or `off`",
         ),
         // [cli]
-        ("cli.approval", "What an `ask` policy does: `ask` prompts, `auto` never does"),
+        (
+            "cli.approval",
+            "What an `ask` policy does: `ask` prompts, `auto` never does, `smart` asks a cheap model first and escalates when it is unsure",
+        ),
         ("cli.clear_on_exit", "What an interactive exit does to the screen: `screen`, `all` or `off`"),
         ("cli.color", "Colour on a terminal; unset means decide from the stream, and from `NO_COLOR`"),
         ("cli.history_size", "How many commands the REPL remembers for arrow-up"),
@@ -490,7 +504,10 @@ pub fn about(path: &str) -> &'static str {
         ("gateway.api_session_ttl_hours", "How long a session made by `POST /v1/chat/completions` is kept"),
         ("gateway.check_interval_hours", "How often the gateway runs the update check and logs what it found"),
         // [hooks]
-        ("hooks.order", "The order hooks run in, by name; a hook not named runs after the ones that are"),
+        // An unlisted hook does not run at all (`hooks.rs`: it is drawn as "(off)"), which is the
+        // opposite of what this sentence used to say — an operator who wrote
+        // `order = ["recall-sessions"]` from it silently turned `redact-secrets` off (#537).
+        ("hooks.order", "The hooks that run, and in what order, by name; one that is not listed does not run, and `[]` runs none"),
         // [plugins]
         ("plugins.dir", "Root of the shared plugin directory (default `<config_dir>/plugins`)"),
         ("plugins.enabled", "The plugins to load, by directory name; one that is not listed loads only as a wire profile"),
@@ -663,7 +680,9 @@ pub fn choices(path: &str) -> &'static [&'static str] {
         // form and `config set vision.mode <TAB>` offered nothing for a key that only accepts
         // these three words (`#424`).
         "vision.mode" => &["native", "text", "auto"],
-        "cli.approval" => &["ask", "auto"],
+        // `smart` shipped in #340 and was missing here, so the dashboard's select could not offer
+        // the mode the build supports (#546).
+        "cli.approval" => &["ask", "auto", "smart"],
         "cli.clear_on_exit" => &["screen", "all", "off"],
         "tools.fetch_html" => &["text", "raw"],
         "tools.shell_ask" => &["dangerous", "always"],
@@ -680,8 +699,13 @@ fn names_a_route(setting: &Setting) -> bool {
 }
 
 fn names_a_route_path(path: &str) -> bool {
+    // `provider.fallback` names routes as surely as `provider.aux` does, and an unchecked write of
+    // it broke every later load (#540).
     path.starts_with("provider.route")
-        || matches!(path, "provider.aux" | "provider.delegate" | "vision.route")
+        || matches!(
+            path,
+            "provider.aux" | "provider.delegate" | "provider.fallback" | "vision.route"
+        )
 }
 
 /// Comment `path` out of this config text, so the file falls back to its default.
@@ -904,7 +928,15 @@ mod tests {
                 s.path()
             );
         }
-        assert_eq!(choices("cli.approval"), &["ask", "auto"]);
+        // `#537`: the catalogue said a hook that is not named runs *after* the ones that are,
+        // while the loader does not run it at all — so `order = ["recall-sessions"]` written from
+        // that sentence silently turned `redact-secrets` off.
+        assert!(
+            about("hooks.order").contains("does not run"),
+            "{}",
+            about("hooks.order")
+        );
+        assert_eq!(choices("cli.approval"), &["ask", "auto", "smart"]);
         assert_eq!(choices("tools.read_file"), &["deny", "ask", "allow"]);
         assert!(choices("provider.model").is_empty());
     }
@@ -925,6 +957,12 @@ mod tests {
                 Kind::Integer => toml::Value::Integer(7),
                 Kind::Float => toml::Value::Float(0.5),
                 Kind::Bool => toml::Value::Boolean(true),
+                // `provider.fallback` is a list *of route names*, and since `#540` the writer
+                // checks it: a probe that named a route which does not exist would be refused by
+                // the very check the entry is here to prove.
+                Kind::List if names_a_route_path(&path) => {
+                    toml::Value::Array(vec![toml::Value::String("default".into())])
+                }
                 Kind::List => toml::Value::Array(vec![toml::Value::String("probe".into())]),
                 Kind::Datetime => continue,
             };
@@ -1019,6 +1057,30 @@ mod tests {
         let err = set_in_text(text, "provider.modl", &toml::Value::String("m".into())).unwrap_err();
         assert!(err.contains("is not a setting"), "{err}");
         assert!(err.contains("config keys"), "where to look: {err}");
+    }
+
+    /// `#540`: the keys checked at load are the keys that have to be checked after an edit, or
+    /// `config set` writes a file every later command dies on.
+    #[test]
+    fn a_fallback_naming_a_route_that_does_not_exist_is_refused() {
+        let text = "[provider]\nbase_url = \"http://127.0.0.1:8080/v1\"\nmodel = \"m\"\n";
+        let err = set_in_text(
+            text,
+            "provider.fallback",
+            &toml::Value::Array(vec![toml::Value::String("ghost".into())]),
+        )
+        .unwrap_err();
+        assert!(err.contains("ghost"), "{err}");
+        assert!(err.contains("nothing was saved"), "{err}");
+    }
+
+    #[test]
+    fn a_context_share_outside_the_window_is_refused() {
+        let err = set_in_text("", "context.compact_at", &toml::Value::Float(1.5)).unwrap_err();
+        assert!(err.contains("context.compact_at"), "{err}");
+        assert!(err.contains("nothing was saved"), "{err}");
+        let err = set_in_text("", "context.handoff_chars", &toml::Value::Integer(50)).unwrap_err();
+        assert!(err.contains("context.handoff_chars"), "{err}");
     }
 
     #[test]

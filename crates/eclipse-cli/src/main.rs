@@ -844,6 +844,15 @@ enum PromptOutcome {
     Waiting(eclipse_core::approvals::Waiting),
 }
 
+/// Whether this outcome owes the loop another look at a standing goal (#584).
+///
+/// Only a reply does. A cancelled turn, a deferred one and an error all belong back at the prompt,
+/// where the person can type `/goal pause`; re-entering the loop re-asked `goal_continuation`
+/// instead, so Ctrl-C re-fired the goal turn and a provider error spun a tight loop.
+fn owes_another_go_turn(outcome: &Result<PromptOutcome>) -> bool {
+    matches!(outcome, Ok(PromptOutcome::Replied { .. }))
+}
+
 /// Cancel the current run on Ctrl-C; a second Ctrl-C exits immediately (a run whose tool
 /// ignores cancellation must never trap the terminal).
 fn watch_for_interrupt(cancel: Cancel) -> tokio::task::JoinHandle<()> {
@@ -1424,7 +1433,15 @@ async fn repl(
                     turn: Turn::Ask { title: false },
                     task: None,
                 };
-                match run_prompt(&agent, cfg, Some(&id), &prompt, spec).await {
+                // Only a reply owes the loop another look at the goal. Every other outcome used to
+                // `continue` too, which re-entered the loop and re-asked `goal_continuation`: a
+                // cancelled goal turn re-fired the moment it was cancelled, a provider error spun a
+                // tight error loop, and the keyboard was never reached — so `/goal pause` could not
+                // be typed (#584).
+                let outcome = run_prompt(&agent, cfg, Some(&id), &prompt, spec).await;
+                // Read before the match moves it: only a reply owes the goal another turn.
+                let replied = owes_another_go_turn(&outcome);
+                match outcome {
                     Ok(PromptOutcome::Replied { samples, hops, .. }) => {
                         if let Some(line) = describe_hops(&hops) {
                             eprintln!("{}", out.dim(&line));
@@ -1432,16 +1449,24 @@ async fn repl(
                         for s in samples {
                             status.record_with_context(s.usage, s.context_tokens, s.budget_tokens);
                         }
+                        true
                     }
                     Ok(PromptOutcome::Cancelled) => {
                         println!("{}", out.dim("[cancelled] — the goal keeps its turn count"));
+                        false
                     }
                     Ok(PromptOutcome::Waiting(waiting)) => {
                         println!("{} {}", out.yellow("waiting:"), waiting.hint());
+                        false
                     }
-                    Err(e) => eprintln!("{} {e:#}", out.red("error:")),
+                    Err(e) => {
+                        eprintln!("{} {e:#}", out.red("error:"));
+                        false
+                    }
+                };
+                if replied {
+                    continue;
                 }
-                continue;
             }
         }
         // `#173`: a due loop tick, taken here rather than on a timer.
@@ -2681,10 +2706,14 @@ fn doctor_command(
                 Err(why) => eprintln!("{} {why}", style.yellow("could not fix:")),
             }
         }
-        if done > 0 && !json {
-            println!();
-            // Re-read, so what is printed next is the state after the repairs rather than the
-            // state that motivated them.
+        // `#589`: this is a re-read of the state, not a decision about printing. Gating it on
+        // `!json` left a machine consumer reporting the findings that had just been repaired (and
+        // exiting 1), and the re-check is the pass that loads the config the online probe needs, so
+        // a human lost a provider warning by having it.
+        if done > 0 {
+            if !json {
+                println!();
+            }
             if let Ok(cfg) = load_config(cli) {
                 findings = vec![Finding::ok("config", format!("{} loads", path.display()))];
                 findings.extend(eclipse_core::doctor::check(&cfg, &process_env));
@@ -4111,8 +4140,17 @@ async fn real_main() -> Result<()> {
                     }
                     warn_about_plugins(&agent);
                     warn_about_skills(&agent);
-                    startup_auto_prune(&cfg, None);
-                    let gate = if allow_all(cli.yes, &cfg) {
+                    // A dry run prunes nothing: `startup_auto_prune` deletes stored sessions, and
+                    // "dispatch nothing" is what `--dry-run` says it does (#592).
+                    if !*dry_run {
+                        startup_auto_prune(&cfg, None);
+                    }
+                    // "Call no tool" in the prompt is a request, not a rule — a model that decided
+                    // to write a file anyway was fully tooled. A dry run gets a gate that cannot be
+                    // talked past, so such a call waits instead of happening (#592).
+                    let gate = if *dry_run {
+                        Gate::Nobody
+                    } else if allow_all(cli.yes, &cfg) {
                         Gate::Everything
                     } else {
                         Gate::Terminal(SessionAllows::new())
@@ -4545,20 +4583,27 @@ async fn real_main() -> Result<()> {
                 agent.set_model(Some(model))?;
             }
             let err_style = Style::for_stderr().with_color_pref(cfg.cli.color);
-            let printer = EventPrinter::new(err_style)
-                .with_markdown(cfg.cli.markdown.unwrap_or(err_style.color));
+            // Markdown is for a person reading; `eclipse approve … | …` was getting ANSI escapes on
+            // stdout because this printer was built from stderr's style (#591).
+            let printer =
+                EventPrinter::new(out).with_markdown(cfg.cli.markdown.unwrap_or(out.color));
             let sink = |e: AgentEvent| printer.handle(&e);
             let cancel = Cancel::new();
             let watcher = watch_for_interrupt(cancel.clone());
-            // A resumed turn can hit a gate of its own; those are asked as usual, because a person
-            // is running this command.
-            let approver = TtyApprover::new(err_style, SessionAllows::new());
+            // A resumed turn can hit a gate of its own. `--yes` (or `approval = "auto"`) answered
+            // every gate in advance, and this was the one place that still blocked on one; without
+            // it, a person at a terminal is asked as usual (#591).
+            let approver: Box<dyn Approver> = if allow_all(cli.yes, &cfg) {
+                Box::new(AllowAll)
+            } else {
+                Box::new(TtyApprover::new(err_style, SessionAllows::new()))
+            };
             let opts = eclipse_core::runtime::RunOptions {
                 resume: true,
                 ..Default::default()
             };
             let result = agent
-                .run_cancellable_with(Some(session), "", &approver, &sink, &cancel, &opts)
+                .run_cancellable_with(Some(session), "", approver.as_ref(), &sink, &cancel, &opts)
                 .await;
             watcher.abort();
             printer.finish();
@@ -5051,6 +5096,25 @@ mod tests {
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    /// `#584`: every outcome used to fall through to the same `continue`, so the loop re-asked
+    /// `goal_continuation` instead of reaching the keyboard — Ctrl-C re-fired the goal turn, an
+    /// error spun, and `/goal pause` could never be typed.
+    #[test]
+    fn only_a_reply_owes_a_standing_goal_another_turn() {
+        let replied = Ok(PromptOutcome::Replied {
+            session: "s".to_string(),
+            samples: Vec::new(),
+            hops: Vec::new(),
+            children: Vec::new(),
+        });
+        assert!(owes_another_go_turn(&replied));
+        assert!(!owes_another_go_turn(&Ok(PromptOutcome::Cancelled)));
+        assert!(
+            !owes_another_go_turn(&Err(anyhow::anyhow!("the provider is down"))),
+            "an error belongs back at the prompt, not in another attempt"
+        );
     }
 
     #[test]

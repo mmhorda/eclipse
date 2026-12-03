@@ -6,6 +6,58 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.13.4] — 2026-12-03
+
+The same audit, worked in batches instead of one issue per pull request: twenty findings, and
+every one of them a place where the tool said something it did not do. Three of the batches were
+one file family each, so a fix could not quietly contradict its neighbour.
+
+### Fixed
+
+- **`config` wrote the wrong key and reported success** (`#535`, `#540`, `#541`, `#546`). A
+  `[[provider.route]]` header did not end `[provider]`, so `config set provider.timeout_secs 45`
+  edited the route's value and `config get` showed the route's as the section's; `set_in_text`
+  validated the route keys but not `provider.fallback`, and never re-ran `context.validate()`, so
+  an out-of-range `compact_at` or a `fallback` naming a route that does not exist was written and
+  then refused by every later command; an MCP per-tool policy rendered its tool name as a bare TOML
+  key, so `a b` did not parse and `mcp add` rejected its own output; and `cli.approval`'s choices
+  left out `smart`, which has shipped since `#340`, so the dashboard could not offer it.
+- **a path, a variable and a profile were applied where there was no room** (`#542`, `#543`,
+  `#544`, `#537`). `bot_memory` joined `[user] memory_file` onto `bots/<name>` and `Path::join`
+  discards the prefix for an absolute path, so every bot read and wrote the operator's own
+  `MEMORY.md`; an exported `ECLIPSE_BASE_URL`/`ECLIPSE_MODEL` invented a `default` route in a
+  routes-only config and `validate_routes` then refused a file that loads from a clean shell;
+  `--profile default` split one install across `profiles/default/` and the root; and the catalogue
+  said an unlisted hook "runs after the ones that are", while `hooks.rs` does not run it at all.
+- **`shell_isolate_hide` hid the directories and missed the files** (`#552`). `~/.netrc`,
+  `~/.git-credentials` and a `.env` were neither hidden nor reported — the files the setting exists
+  for. A file now gets `/dev/null` bound over it, the overlap test resolves both sides before
+  comparing, and every skipped path is reported with its reason instead of vanishing.
+- **the MCP transport lost working servers** (`#564`, `#567`, `#568`). The stderr reader kept its
+  tail with a byte-range `drain` that panics mid-character, killing the thread that drains the pipe;
+  `sse_payload` split only on `\n\n`, so a CRLF server's notification and reply arrived as one
+  unparsable blob; and an expired `Mcp-Session-Id` was re-sent forever, so a server restart broke
+  every tool until Eclipse restarted. The HTTP body is also capped now, as stdio already was.
+- **a standing goal could not be stopped** (`#584`, `#589`, `#591`, `#592`, `#594`). Every outcome
+  of a goal turn fell through to the same `continue`, so Ctrl-C re-fired it and an error spun;
+  `doctor --fix --json` reported the findings it had just repaired and exited 1;
+  `eclipse approve` ignored `--yes` on the resumed turn and put markdown colour on stdout;
+  `flares run --dry-run` pruned stored sessions and could still call tools; and `eclipse run -`
+  drained stdin, so every gate answered "declined at the prompt" — a refusal nobody made.
+- **a cancelled run left a row nobody could cancel** (`#553`), and a deferred resumed call was
+  recorded as a tool error with its approval row deleted (`#556`), and a `tracing` guard was held
+  across an `.await` inside `join_all` (`#557`), polluting the span stack whenever
+  `tool_concurrency > 1`.
+- **`setup` kept the policies and the profile the file already has** (`#586`), and **every tool
+  that starts a process answers to the same sandbox** (`#550`).
+
+### Added
+
+- **a unified diff is parsed once** (`#656`) and **a plan the session keeps** (`#657`), with the
+  `plan` tool that writes it. Both are public API in `eclipse-core` with no renderer yet: they are
+  groundwork for the panel work, and the version that ships them to a person is 0.14.0.
+
+
 ## [0.13.3] — 2026-12-03
 
 The remediation pass over the `agy` audit: thirteen findings, every one of them a place where the

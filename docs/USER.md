@@ -35,11 +35,13 @@ repository; where something is approximate or missing, it says so.
 - a client for **any OpenAI-compatible `/chat/completions` endpoint that you
   configure**: a local server or a hosted one. Nothing is baked in: there is no default
   endpoint, model or key;
-- an agent loop with thirteen built-in tools, each with a policy you set (`deny`, `ask` or
-  `allow`): `read_file`, `write_file`, `patch`, `shell`, `fetch`, `script`, `execute_code`,
-  `delegate`, `memory`, `skill_view`, `skill_manage`, `session_search`, `cronjob_manage` (the last
-  four appear only when there is something for them to do — `skills` when skills exist, the cron
-  tool when `[cron]` is on);
+- an agent loop with fourteen built-in tools, thirteen of them with a policy you set (`deny`,
+  `ask` or `allow`): `read_file`, `write_file`, `patch`, `shell`, `fetch`, `script`,
+  `execute_code`, `delegate`, `memory`, `skill_view`, `skill_manage`, `session_search`,
+  `cronjob_manage` (the last four appear only when there is something for them to do — `skills`
+  when skills exist, the cron tool when `[cron]` is on) — and `plan`, the steps of the job in
+  hand, kept per session with which one is being done. `plan` writes one row in the session store
+  and nothing else, so there is nothing for a policy to refuse: it is always on;
 - a conversation store: one SQLite database under your state directory
   (`<state>/sessions/sessions.db`, WAL, `0600`), with full-text search over transcripts. Sessions
   written by older builds as `<id>.jsonl` are imported once and left on disk.
@@ -339,7 +341,7 @@ order:
 | API key | written to `.env` as `ECLIPSE_API_KEY`; the config only names the variable. Empty for a local server that wants none |
 | Model | `provider.model`. If the server answers `GET /models` the wizard lists what it serves and a number picks from the list; otherwise type the name |
 | Wire profile | `provider.profile` — `openai` for almost everything, `llamacpp` for llama.cpp's quirks |
-| Tool permissions | `standard` (ask before writes/shell/fetch, the default), `read-only` (only `read_file`), or `trusting` (everything allowed) |
+| Tool permissions | `standard` (ask before writes/shell/fetch, the default), `read-only` (only `read_file`), or `trusting` (everything allowed). Enter keeps the four policies the file already has: the offered default is derived from `tools.shell` alone, so a hand-set `deny` on any other tool survives. Picking a preset writes all four |
 | Dashboard | whether the wizard sets up and tells you about `eclipse-web`. The login token goes to `.env` either way, because the starter config refers to it |
 
 Every answer defaults to what is already there, so running it a second time changes one thing
@@ -2547,13 +2549,15 @@ crates/eclipse-cli/Cargo.toml
 ### What a shell command may reach
 
 Approvals decide *whether* a command runs. `[tools] shell_isolate` decides what it can touch
-once it does, and the default is `process`:
+once it does, and the default is `process`. It covers **every tool that starts a process** —
+`shell`, `script` and `execute_code` — because a policy that holds for what you typed and not for
+what the agent wrote is not a policy:
 
 | `shell_isolate` | What the command gets | Needs |
 |---|---|---|
 | `off` | a plain process: your files, your network, and anything it starts outlives the call | — |
 | `process` *(default)* | a private PID namespace. The filesystem is unchanged, but nothing it starts outlives the call: when the run ends the namespace's init dies and the kernel takes the rest with it | `bwrap`; without it the command runs plainly and the result says so |
-| `fs` | the same namespace, plus `/` read-only, a fresh `/tmp`, the workspace and the scripts directory writable, `shell_isolate_hide` paths emptied, and the network optional | `bwrap`, and it **refuses** to run without it |
+| `fs` | the same namespace, plus `/` read-only, a fresh `/tmp`, the workspace and the scripts directory writable, `shell_isolate_hide` paths emptied — a *file* among them (`~/.netrc`, a `.env`) bound over with `/dev/null`, since a file cannot be emptied — and the network optional | `bwrap`, and it **refuses** to run without it |
 
 bubblewrap is a system package, not something Eclipse ships: `apt install bubblewrap` on
 Debian/Ubuntu, `dnf install bubblewrap` on Fedora, `pacman -S bubblewrap` on Arch. The two modes
@@ -2569,8 +2573,13 @@ Two consequences worth knowing before you switch to `fs`:
 - A build that writes outside the workspace needs that path in `shell_isolate_writable`: cargo
   wants `~/.cargo`, pip wants `~/.cache`. Nothing else under `/` is writable.
 - A hide that would contain the workspace is **dropped and reported**, because emptying the run's
-  own directory would break every command in it. The status line names it, so a path is never
-  believed hidden when it is not.
+  own directory would break every command in it. The status line names it, and `eclipse doctor`
+  raises it as a warning, so a path is never believed hidden when it is not. A hide that names a
+  path this machine does not have is reported the same way — that is usually a typo, and a typo
+  leaves the file it was meant to cover readable — except for the four defaults above, which are
+  only suggestions.
+- Paths are compared **after both sides are resolved**, so a hide that reaches the workspace
+  through a symlinked home is recognised as containing it rather than quietly emptying it.
 
 The default hide list is `~/.ssh`, `~/.gnupg`, `~/.aws` and `~/.hermes` — what an injected
 command would look for first, and none of which a build needs. The state directory is not on it:

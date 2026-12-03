@@ -228,18 +228,22 @@ pub fn answer_all(store: &SessionStore, session: &str, decision: &Decision) -> R
     Ok(waiting.len())
 }
 
-/// The decision recorded for one call, if any. Used by the resumed run, which must run exactly
-/// what was approved and nothing else.
+/// What the store says about one call. Used by the resumed run, which must run exactly what was
+/// approved and nothing else.
+///
+/// Three answers, not two: `None` is no row at all — a call the resumed tool made itself, which is
+/// a new question — and `Some(None)` is a row nobody has answered. Collapsing them made an
+/// unanswered row reach the live gate, which is the opposite of failing closed (`#556`).
 pub fn decision_for(
     store: &SessionStore,
     session: &str,
     call_id: &str,
-) -> Result<Option<Decision>> {
+) -> Result<Option<Option<Decision>>> {
     Ok(store
         .pending_calls(session)?
         .into_iter()
         .find(|row| row.call.call_id == call_id)
-        .and_then(|row| row.decision))
+        .map(|row| row.decision))
 }
 
 /// The store's answers, asked of the gate that replays a paused turn.
@@ -273,7 +277,11 @@ impl<'a> Recorded<'a> {
 impl crate::tools::Approver for Recorded<'_> {
     async fn decide(&self, call: &Pending) -> Decision {
         match decision_for(self.store, self.session, &call.call_id) {
-            Ok(Some(decision)) => decision,
+            Ok(Some(Some(decision))) => decision,
+            // The row exists and has no answer: the transcript says a person was asked, so nothing
+            // else may answer for them (#556).
+            Ok(Some(None)) => Decision::Defer,
+            // No row at all: a call the resumed tool made itself, which is a new question.
             Ok(None) => self.inner.decide(call).await,
             Err(_) => Decision::Defer,
         }

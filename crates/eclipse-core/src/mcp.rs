@@ -35,7 +35,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -293,6 +293,10 @@ struct Http {
     session: Option<String>,
     /// The bearer token, already read from the variable `token_env` named.
     token: Option<String>,
+    /// Set when the server says it does not know this session. The id is sent on every later call, so
+    /// the connection is dropped rather than reused (`#568`); nothing is half-read over HTTP, which is
+    /// why this is a flag and not the pipe's poison.
+    expired: Arc<AtomicBool>,
 }
 
 impl Drop for Pipe {
@@ -558,12 +562,10 @@ impl Server {
         let message = json!({ "jsonrpc": "2.0", "id": id, "method": method, "params": params });
         let (outcome, poison) = match guard.as_mut().expect("ensure left a connection") {
             Conn::Pipe(pipe) => self.exchange_pipe(pipe, id, method, &message, cancel),
-            // An HTTP session has no pipe to poison: a failed post leaves nothing half-read, so
-            // the next call posts again and finds out for itself (`#502`).
-            Conn::Http(http) => (
-                self.exchange_http(http, id, method, &message, cancel),
-                false,
-            ),
+            // An HTTP exchange leaves nothing half-read, so there is no pipe to poison (`#502`) —
+            // but a session the server has forgotten is not reusable either, and that is what the
+            // second half of the answer says (`#568`).
+            Conn::Http(http) => self.exchange_http(http, id, method, &message, cancel),
         };
         if poison {
             // Dropping the connection kills the process; the answer to this id may still be on
@@ -692,9 +694,12 @@ impl Server {
         method: &str,
         message: &Value,
         cancel: &crate::cancel::Cancel,
-    ) -> Result<Value, String> {
-        let reply = self.post(http, message, Some(id), cancel)?;
-        match answer_to(&reply.value, id, method) {
+    ) -> (Result<Value, String>, bool) {
+        let reply = match self.post(http, message, Some(id), cancel) {
+            Ok(reply) => reply,
+            Err(message) => return (Err(message), http.expired.load(Ordering::Relaxed)),
+        };
+        let outcome = match answer_to(&reply.value, id, method) {
             Answer::Value(result) => Ok(result),
             Answer::Failed(why) => Err(why),
             Answer::Unparsable(why) => Err(format!("the server answered `{method}` with {why}")),
@@ -704,7 +709,8 @@ impl Server {
                 "`{method}` was answered with a message for another id; this build speaks one \
                  request per post"
             )),
-        }
+        };
+        (outcome, http.expired.load(Ordering::Relaxed))
     }
 
     /// A connection, or a new one: a server that died (crashed, was killed) is replaced here, which
@@ -760,6 +766,7 @@ impl Server {
             url,
             session: None,
             token,
+            expired: Arc::new(AtomicBool::new(false)),
         };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let init = json!({
@@ -826,15 +833,18 @@ impl Server {
         id: Option<i64>,
         cancel: &crate::cancel::Cancel,
     ) -> Result<Reply, String> {
-        let client = http.client.clone();
-        let url = http.url.clone();
-        let session = http.session.clone();
-        let token = http.token.clone();
+        let exchange = Exchange {
+            client: http.client.clone(),
+            url: http.url.clone(),
+            session: http.session.clone(),
+            token: http.token.clone(),
+            expired: http.expired.clone(),
+        };
         let body = message.clone();
         let timeout = self.timeout;
         let (tx, rx) = mpsc::channel::<Result<Reply, String>>();
         std::thread::spawn(move || {
-            let _ = tx.send(over_http(client, url, session, token, body, id, timeout));
+            let _ = tx.send(over_http(exchange, body, id, timeout));
         });
         // The runtime enforces `timeout` on the request itself; this is the ceiling for a thread
         // that never gets that far, so a hung connect is still a bounded wait.
@@ -913,10 +923,7 @@ impl Server {
                             let text = String::from_utf8_lossy(&buf[..n]).into_owned();
                             let mut slot = keep.lock().unwrap_or_else(|e| e.into_inner());
                             slot.push_str(&text);
-                            if slot.len() > STDERR_KEEP {
-                                let cut = slot.len() - STDERR_KEEP;
-                                slot.drain(..cut);
-                            }
+                            keep_tail(&mut slot, STDERR_KEEP);
                         }
                     }
                 }
@@ -1046,16 +1053,30 @@ struct Reply {
     session: Option<String>,
 }
 
-/// The whole HTTP exchange, on a runtime this thread builds and drops (`#502`).
-fn over_http(
+/// What an HTTP exchange needs from the connection, cloned out so the exchange can own it: the
+/// connection itself is borrowed by the caller and the exchange runs in its own thread.
+struct Exchange {
     client: reqwest::Client,
     url: String,
     session: Option<String>,
     token: Option<String>,
+    expired: Arc<AtomicBool>,
+}
+
+/// The whole HTTP exchange, on a runtime this thread builds and drops (`#502`).
+fn over_http(
+    exchange: Exchange,
     body: Value,
     id: Option<i64>,
     timeout: Duration,
 ) -> Result<Reply, String> {
+    let Exchange {
+        client,
+        url,
+        session,
+        token,
+        expired,
+    } = exchange;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -1092,11 +1113,30 @@ fn over_http(
             .and_then(|v| v.to_str().ok())
             .map(|v| v.contains("text/event-stream"))
             .unwrap_or(false);
-        let text = response
-            .text()
+        // A body with no ceiling is the one thing here that can exhaust memory before the timeout
+        // fires; stdio already refuses a line this long (`#568`). Read it in chunks and stop.
+        let mut response = response;
+        let mut text = String::new();
+        while let Some(bytes) = response
+            .chunk()
             .await
-            .map_err(|e| format!("could not read the answer from {url}: {e}"))?;
+            .map_err(|e| format!("could not read the answer from {url}: {e}"))?
+        {
+            if text.len() + bytes.len() > MAX_LINE {
+                return Err(format!(
+                    "the server answered with more than {} MiB: {url}",
+                    MAX_LINE / (1024 * 1024)
+                ));
+            }
+            text.push_str(&String::from_utf8_lossy(&bytes));
+        }
         let session = issued.or(session);
+        if status == reqwest::StatusCode::NOT_FOUND && session.is_some() {
+            // Streamable HTTP: `404` is how a server says it has never heard of this session id — it
+            // restarted, or the session timed out. Reusing the id fails every call until Eclipse
+            // restarts, so the connection is marked for dropping instead (`#568`).
+            expired.store(true, Ordering::Relaxed);
+        }
         if !status.is_success() {
             // No child process and no stderr to harvest: the status and the body *are* the report.
             return Err(format!(
@@ -1136,11 +1176,15 @@ fn over_http(
 /// `data:` lines. This picks the message whose id is `id`, and for a notification — which carries
 /// no id — the last message in the stream. An event with no `data:` is a keep-alive or a comment.
 fn sse_payload(text: &str, id: Option<i64>) -> Value {
+    // A CRLF stream separates events with `\r\n\r\n`, which contains no `\n\n`: every `data:` line
+    // fell into one buffer, so a notification followed by the reply became one unparsable blob and
+    // the id never matched — "answered with a message for another id" on a perfectly good server
+    // (`#567`). The spec allows either line ending, so they are normalised once, here.
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut last = Value::Null;
     for event in text.split("\n\n") {
         let mut data = String::new();
         for line in event.lines() {
-            let line = line.strip_suffix('\r').unwrap_or(line);
             if let Some(rest) = line.strip_prefix("data:") {
                 if !data.is_empty() {
                     data.push('\n');
@@ -1279,6 +1323,23 @@ fn content_text(result: &Value) -> String {
         }
     }
     parts.join("\n")
+}
+
+/// Keep the last `keep` bytes of a log slot, never splitting a character.
+///
+/// `drain` takes a *byte* range and panics on an index that is not a char boundary. A 1024-byte read
+/// frame lands mid-character routinely for non-ASCII log output, so the cut moves forward to the next
+/// boundary: the reader thread dying here is not a lost log line, it is stderr nobody drains and a
+/// child blocked on a full pipe (`#564`).
+fn keep_tail(slot: &mut String, keep: usize) {
+    if slot.len() <= keep {
+        return;
+    }
+    let mut cut = slot.len() - keep;
+    while !slot.is_char_boundary(cut) {
+        cut += 1;
+    }
+    slot.drain(..cut);
 }
 
 fn clip(text: &str, max: usize) -> String {
@@ -1517,6 +1578,9 @@ for line in sys.stdin:
         port: u16,
         seen: Arc<Mutex<Vec<(String, String)>>>,
         stop: Arc<std::sync::atomic::AtomicBool>,
+        /// Set from the test thread: from then on every request that carries a session id is
+        /// answered `404`, which is how a Streamable HTTP server says it has forgotten it (`#568`).
+        forgetful: Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl Drop for FakeHttp {
@@ -1528,13 +1592,20 @@ for line in sys.stdin:
     }
 
     impl FakeHttp {
+        /// Make the server forget every session it has issued, the way a restart does (`#568`).
+        fn forget_sessions(&self) {
+            self.forgetful.store(true, Ordering::SeqCst);
+        }
+
         /// `token`: when set, the server answers 401 unless the request carries it.
         fn start(token: Option<String>, status: Option<u16>) -> Self {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("a port");
             let port = listener.local_addr().unwrap().port();
             let seen = Arc::new(Mutex::new(Vec::new()));
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let forgetful = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let (log, flag) = (Arc::clone(&seen), Arc::clone(&stop));
+            let forget = Arc::clone(&forgetful);
             std::thread::spawn(move || {
                 for stream in listener.incoming() {
                     if flag.load(Ordering::SeqCst) {
@@ -1545,12 +1616,17 @@ for line in sys.stdin:
                     log.lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .push((head.clone(), body.clone()));
-                    let reply = answer_http(&head, &body, token.as_deref(), status);
+                    let reply = answer_http(&head, &body, token.as_deref(), status, &forget);
                     let _ = std::io::Write::write_all(&mut stream, reply.as_bytes());
                     let _ = std::io::Write::flush(&mut stream);
                 }
             });
-            FakeHttp { port, seen, stop }
+            FakeHttp {
+                port,
+                seen,
+                stop,
+                forgetful,
+            }
         }
 
         fn url(&self, path: &str) -> String {
@@ -1609,7 +1685,13 @@ for line in sys.stdin:
         })
     }
 
-    fn answer_http(head: &str, body: &str, token: Option<&str>, status: Option<u16>) -> String {
+    fn answer_http(
+        head: &str,
+        body: &str,
+        token: Option<&str>,
+        status: Option<u16>,
+        forgetful: &std::sync::atomic::AtomicBool,
+    ) -> String {
         let message: Value = serde_json::from_str(body).unwrap_or(Value::Null);
         let id = message.get("id").cloned().unwrap_or(Value::Null);
         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
@@ -1626,6 +1708,11 @@ for line in sys.stdin:
         }
         if let Some(status) = status {
             return http_reply(status, "application/json", "", "");
+        }
+        // A server that has restarted knows no sessions: everything but a fresh `initialize` is
+        // answered `404` (`#568`).
+        if forgetful.load(Ordering::SeqCst) && method != "initialize" {
+            return http_reply(404, "application/json", "", "");
         }
         // The session id is the whole point of the handshake: everything after `initialize` must
         // carry it back.
@@ -2242,6 +2329,71 @@ sys.exit(3)
         let mut bad = http_spec("127.0.0.1:1/api/mcp");
         bad.transport = Transport::Http;
         assert!(bad.validate().unwrap_err().contains("not an http://"));
+    }
+
+    /// `#564`: `drain` panics on a byte index that is not a char boundary, and a 1024-byte read frame
+    /// lands mid-character as soon as the log is not ASCII. The thread that panics here is the one
+    /// draining stderr: it dies, the pipe fills, and the server blocks forever.
+    #[test]
+    fn a_stderr_tail_is_cut_on_a_character_boundary() {
+        // `len - STDERR_KEEP` lands on the second byte of `ě`, which is exactly the panic.
+        let mut slot = format!("0123456789ě{}", "x".repeat(STDERR_KEEP - 1));
+        let full = slot.len();
+        assert_eq!(full - STDERR_KEEP, 11, "the cut lands mid-character");
+        keep_tail(&mut slot, STDERR_KEEP);
+        assert!(slot.len() <= STDERR_KEEP, "{}", slot.len());
+        assert!(slot.ends_with('x'), "the tail is kept: {}", &slot[..4]);
+    }
+
+    /// `#567`: a CRLF stream separates events with `\r\n\r\n`, which contains no `\n\n`. Every
+    /// `data:` line used to land in one buffer, so a notification ahead of the reply made one
+    /// unparsable blob and a good server was reported as "answered with a message for another id".
+    #[test]
+    fn a_crlf_event_stream_with_a_notification_ahead_of_the_reply_is_split() {
+        let text = "event: message\r\n\
+                    data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"}\r\n\r\n\
+                    event: message\r\n\
+                    data: {\"jsonrpc\":\"2.0\",\"id\":9,\"result\":{\"ok\":true}}\r\n\r\n";
+        let value = sse_payload(text, Some(9));
+        assert_eq!(
+            value["id"], 9,
+            "the reply was found behind the notification"
+        );
+        assert_eq!(value["result"]["ok"], true);
+    }
+
+    /// `#568`: `404` is how a Streamable HTTP server says it does not know the session id it was
+    /// sent — a restart, an expired session. The id went back on every later call, so every tool
+    /// failed until Eclipse restarted. The connection is dropped now, and the next call handshakes.
+    #[test]
+    fn a_404_on_the_session_makes_the_next_call_handshake_again() {
+        let fake = FakeHttp::start(None, None);
+        let dir = tempfile::tempdir().unwrap();
+        let (server, _tools) = Server::start(
+            &http_spec(&fake.url("/api/mcp")),
+            dir.path(),
+            dir.path(),
+            DEFAULT_TEST_TIMEOUT,
+            &Secrets::new(),
+        )
+        .expect("the handshake itself carries no session");
+
+        fake.forget_sessions();
+        let first = server.call_tool("echo_text", &json!({ "text": "ha" }));
+        assert!(first.is_err(), "the server has forgotten the session");
+        assert!(
+            first.unwrap_err().to_string().contains("404"),
+            "the status is the report"
+        );
+
+        let before = fake.seen.lock().unwrap().len();
+        let _ = server.call_tool("echo_text", &json!({ "text": "ha" }));
+        let seen = fake.seen.lock().unwrap();
+        let after: Vec<&String> = seen[before..].iter().map(|(_, body)| body).collect();
+        assert!(
+            after.iter().any(|b| b.contains("\"initialize\"")),
+            "the dead session was reused instead of replaced: {after:?}"
+        );
     }
 
     /// The event-stream parser: a keep-alive, a comment, and a message split over two `data:` lines

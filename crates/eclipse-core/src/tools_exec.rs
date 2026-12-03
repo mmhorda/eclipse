@@ -49,6 +49,9 @@ pub struct ExecuteCode {
     timeout: Duration,
     max_bytes: usize,
     kill_grace: Duration,
+    /// The policy `shell` enforces, so code the agent writes runs under the same containment
+    /// (#550). `off` until a registry hands in the profile's own sandbox.
+    sandbox: crate::sandbox::Sandbox,
 }
 
 impl ExecuteCode {
@@ -65,7 +68,14 @@ impl ExecuteCode {
             timeout,
             max_bytes,
             kill_grace,
+            sandbox: crate::sandbox::Sandbox::off(),
         }
+    }
+
+    /// Run this tool's code under the same sandbox the `shell` tool got (#550).
+    pub fn with_sandbox(mut self, sandbox: crate::sandbox::Sandbox) -> Self {
+        self.sandbox = sandbox;
+        self
     }
 
     /// Where the file goes, and what to call it. A generated name so that two runs cannot
@@ -186,14 +196,36 @@ impl Tool for ExecuteCode {
         let path = self.target();
         write_private(&path, &text)?;
 
-        let mut cmd = tokio::process::Command::from(crate::tools_script::command(
-            &self.dir,
-            &path,
-            &script_args,
-        ));
+        // The same policy `shell` gets, planned against the directory the code will run in
+        // (#550): under `fs` this either wraps the run in bubblewrap or refuses, and under
+        // `process` it scopes the process tree. A retry after `ETXTBSY` rebuilds this plan.
+        let argv: Vec<std::ffi::OsString> =
+            script_args.iter().map(std::ffi::OsString::from).collect();
+        // The bridge is bound before the plan so the run can mount its directory: under
+        // `shell_isolate = "fs"` the child gets a fresh `/tmp` and would not see it (#550).
+        let bridge = crate::tools_bridge::Bridge::bind()?;
+        let plan = self.sandbox.plan_with(
+            path.as_os_str(),
+            &argv,
+            &self.workspace,
+            &[bridge.dir().to_path_buf()],
+        );
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(why) => {
+                // The temp file is removed either way: the next call gets a fresh name, and a
+                // refusal must not leave an executable behind.
+                let _ = std::fs::remove_file(&path);
+                return Err(why);
+            }
+        };
+        let mut cmd = tokio::process::Command::new(&plan.program);
+        cmd.args(&plan.args);
         cmd.current_dir(&self.workspace);
+        crate::tools_script::apply_env(&mut cmd, &self.dir);
         let result = crate::tools_bridge::run_with_bridge(
             cmd,
+            &bridge,
             self.max_bytes,
             self.timeout,
             self.kill_grace,
@@ -305,6 +337,31 @@ mod tests {
             .unwrap();
         let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
         assert!(left.is_empty(), "{:?} left behind", left.len());
+    }
+
+    #[tokio::test]
+    async fn a_read_only_promise_without_bubblewrap_refuses_instead_of_running() {
+        // The same axis as `shell`: `fs` without bubblewrap must refuse, because a read-only
+        // promise kept halfway is a lie about the machine. `execute_code` never saw the sandbox,
+        // so it ran the code anyway (#550).
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("ran");
+        let registry = crate::tools::ToolRegistry::new(4096);
+        let run = crate::tools::RunScope::default();
+        let s = scope(&registry, &run, &crate::tools::AllowAll);
+        let e = tool(dir.path())
+            .with_sandbox(crate::sandbox::Sandbox::without_bwrap(
+                crate::config::ShellIsolate::Fs,
+            ))
+            .call_scoped(json!({"code": format!("touch {}", marker.display())}), &s)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("which is not on PATH"), "{e}");
+        assert!(!marker.exists(), "the code must not have run");
+        // And the refusal leaves no executable behind, because the next call gets a new name.
+        let left: Vec<_> = std::fs::read_dir(dir.path()).unwrap().collect();
+        assert!(left.is_empty(), "{} left behind", left.len());
     }
 
     #[tokio::test]

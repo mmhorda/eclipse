@@ -982,7 +982,12 @@ pub struct ToolsConfig {
 /// The state directory is deliberately absent: it holds the scripts directory, which every run
 /// writes into, so a hide over it would be dropped every time and the status line would carry a
 /// warning that never means anything. A profile that keeps its own state elsewhere can add it.
-fn default_hidden_paths() -> Vec<PathBuf> {
+/// The paths `[tools] shell_isolate_hide` names when the file says nothing.
+///
+/// Public because the sandbox has to tell "this machine does not have `~/.aws`" from "you spelled
+/// your own hide wrong": the first is a suggestion that missed, the second leaves a file the
+/// person believes is withheld (#552).
+pub fn default_hidden_paths() -> Vec<PathBuf> {
     ["~/.ssh", "~/.gnupg", "~/.aws", "~/.hermes"]
         .iter()
         .map(PathBuf::from)
@@ -1685,7 +1690,13 @@ impl Config {
         let profile = profile
             .map(str::to_string)
             .or_else(|| env("ECLIPSE_PROFILE"))
-            .filter(|p| !p.trim().is_empty());
+            .filter(|p| !p.trim().is_empty())
+            // `default` is the base config, not a profile with a directory of its own. `state_dir_for`
+            // and `Where` already read it that way while `context_dir` and this loader did not, so
+            // `--profile default`, `ECLIPSE_PROFILE=default` and `[web] default_profile = "default"`
+            // detached memory and scripts into `profiles/default/` and left state in the root — one
+            // install split across two directories (#544).
+            .filter(|p| p != "default");
         if let Some(name) = &profile {
             validate_profile_name(name)?;
         }
@@ -1814,15 +1825,18 @@ impl Config {
     /// sensibly be the key for every route in a chain. A named route takes its key from its
     /// own `api_key_env`.
     pub fn apply_env(&mut self, env: EnvFn) {
-        if let Some(v) = env("ECLIPSE_BASE_URL") {
-            self.provider.base_url = v;
-        }
-        if let Some(v) = env("ECLIPSE_MODEL") {
-            self.provider.model = v;
-        }
-        // Only when `[provider]` is in use: a config that is all routes must not grow a
-        // phantom `default` route because the shell happened to export a key.
-        if self.provider.declares_connection() {
+        // Only when `[provider]` is in use, or when the file has no routes at all. All three
+        // variables describe the `default` route, so applying one to a routes-only config invented
+        // a `default` route that its `fallback` does not name, and `validate_routes` then refused a
+        // file that loads fine from a clean shell (#543). `ECLIPSE_API_KEY` was already guarded for
+        // exactly this reason; the other two were not.
+        if self.provider.route.is_empty() || self.provider.declares_connection() {
+            if let Some(v) = env("ECLIPSE_BASE_URL") {
+                self.provider.base_url = v;
+            }
+            if let Some(v) = env("ECLIPSE_MODEL") {
+                self.provider.model = v;
+            }
             apply_key_env(&mut self.provider, env, env("ECLIPSE_API_KEY"));
         }
         for route in &mut self.provider.route {
@@ -2152,9 +2166,18 @@ impl Config {
     pub fn bot_memory(&self, env: EnvFn, name: &str, bot: &BotConfig) -> Option<PathBuf> {
         match bot.memory.as_deref().filter(|m| !m.trim().is_empty()) {
             Some(m) => self.bot_file(env, m),
-            None => self
-                .memory_dir(env)
-                .map(|dir| dir.join("bots").join(name).join(&self.user.memory_file)),
+            None => {
+                // The file *name*, never the configured path: `[user] memory_file` may be absolute
+                // and `Path::join` discards the prefix for one, which handed every bot the
+                // operator's own `MEMORY.md` — the one thing this function exists to prevent
+                // (#542).
+                let file = std::path::Path::new(&self.user.memory_file)
+                    .file_name()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("MEMORY.md"));
+                self.memory_dir(env)
+                    .map(|dir| dir.join("bots").join(name).join(file))
+            }
         }
     }
 
@@ -2197,9 +2220,11 @@ impl Config {
     /// The directory this profile's own files live in: `<config>/profiles/<name>` for a named
     /// profile, the config directory itself for the default one.
     pub fn context_dir(&self, env: EnvFn) -> Option<PathBuf> {
-        match &self.profile {
-            Some(name) => profile_dir(env, name),
-            None => config_path(env)
+        match self.profile.as_deref() {
+            // The backstop for a `Config` built without going through the loader: `default` means
+            // the base config here too, which is what [`state_dir_for`] already says (#544).
+            Some(name) if name != "default" => profile_dir(env, name),
+            _ => config_path(env)
                 .and_then(|p| p.parent().map(Path::to_path_buf))
                 .or_else(|| config_dir(env)),
         }
@@ -2788,8 +2813,8 @@ pub fn toml_value(text: &str, section: &str, key: &str) -> Option<String> {
     let mut in_section = false;
     for line in text.lines() {
         let trimmed = line.trim();
-        if let Some(name) = section_header(trimmed) {
-            in_section = name == section;
+        if let Some(state) = header_state(trimmed, section) {
+            in_section = state;
             continue;
         }
         if !in_section || trimmed.starts_with('#') {
@@ -2972,7 +2997,10 @@ fn render_mcp_entry(entry: &crate::mcp::Spec) -> String {
                     Policy::Ask => "ask",
                     Policy::Allow => "allow",
                 };
-                format!("{tool} = \"{policy}\"")
+                // The tool name is the server's word, not a TOML key: unquoted, `a.b` becomes a
+                // nested table and `a b` does not parse at all, so `mcp add` rejected its own
+                // output for such a name (#541).
+                format!("{} = \"{policy}\"", quote(tool))
             })
             .collect();
         out.push_str(&format!("policies = {{ {} }}\n", pairs.join(", ")));
@@ -3293,8 +3321,8 @@ fn place_line(text: &str, section: &str, key: &str, replacement: &str) -> String
     let mut commented_at: Option<usize> = None;
     for (i, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
-        if let Some(name) = section_header(trimmed) {
-            in_section = name == section;
+        if let Some(state) = header_state(trimmed, section) {
+            in_section = state;
             if in_section && header_at.is_none() {
                 header_at = Some(i);
             }
@@ -3358,7 +3386,7 @@ pub fn stamp_version(text: &str, version: u32) -> std::result::Result<String, St
         // so a migrated file and a fresh one cannot be told apart by looking at them.
         let first_table = lines
             .iter()
-            .position(|l| section_header(l.trim()).is_some())
+            .position(|l| !matches!(classify(l.trim()), Header::Other))
             .unwrap_or(lines.len());
         let mut insert_at = 0;
         while insert_at < first_table
@@ -3390,8 +3418,8 @@ pub fn toml_comment_out(text: &str, section: &str, key: &str) -> String {
     let mut in_section = false;
     for line in lines.iter_mut() {
         let trimmed = line.trim();
-        if let Some(name) = section_header(trimmed) {
-            in_section = name == section;
+        if let Some(state) = header_state(trimmed, section) {
+            in_section = state;
             continue;
         }
         if !in_section || trimmed.starts_with('#') {
@@ -3408,18 +3436,51 @@ pub fn toml_comment_out(text: &str, section: &str, key: &str) -> String {
     join_lines(lines)
 }
 
-/// `[section]` → `section`, and nothing else (a `[[table]]` array header is not a section we
-/// edit, and `[a.b]` is its own name, not `a`).
-pub(crate) fn section_header(trimmed: &str) -> Option<&str> {
+/// What a line is, as far as the line editor is concerned.
+///
+/// Three answers rather than `Option<&str>` because `[[provider.route]]` is neither "a section"
+/// nor "not a header": it *ends* the section above it, and none of that section's keys may be
+/// edited inside it. A route flattens a provider config, so it carries the same key names as
+/// `[provider]` — read as part of the section, `config unset provider.timeout_secs` commented out
+/// the route's key, saved, and reported success (#535).
+pub(crate) enum Header<'a> {
+    /// `[section]` — the current section becomes this name.
+    Section(&'a str),
+    /// `[[a.b]]` — one element of an array of tables. It ends the current section.
+    Array,
+    /// Not a header at all.
+    Other,
+}
+
+/// `[section]` → `section`; `[[table]]` → an array header; anything else is not a header. `[a.b]`
+/// is its own name, not `a`.
+pub(crate) fn classify(trimmed: &str) -> Header<'_> {
     if trimmed.starts_with("[[") {
-        return None;
+        return Header::Array;
     }
-    let rest = trimmed.strip_prefix('[')?;
-    let name = rest.strip_suffix(']')?;
+    let Some(rest) = trimmed.strip_prefix('[') else {
+        return Header::Other;
+    };
+    let Some(name) = rest.strip_suffix(']') else {
+        return Header::Other;
+    };
     if name.contains(['[', ']']) || name.trim() != name || name.is_empty() {
-        return None;
+        return Header::Other;
     }
-    Some(name)
+    Header::Section(name)
+}
+
+/// If this line is a table header, whether it starts `section`.
+///
+/// `Some(false)` for `[[a.b]]`: the walkers below are looking for one section's keys, and an array
+/// element is the end of whatever came before it. `None` means the line is not a header, so the
+/// caller should read it as content.
+pub(crate) fn header_state(trimmed: &str, section: &str) -> Option<bool> {
+    match classify(trimmed) {
+        Header::Section(name) => Some(name == section),
+        Header::Array => Some(false),
+        Header::Other => None,
+    }
 }
 
 /// `key = value` → (`key`, unquoted value). Anything without an `=` or with an empty key is
@@ -3701,6 +3762,183 @@ total_iterations = 2
         assert_eq!(cfg.flares.concurrency(), 1);
         assert_eq!(cfg.flares.per_flare(), 1);
         assert_eq!(cfg.flares.budget(), 2);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // `#542`, `#543`, `#544`: three places where a path or a variable from outside the file was
+    // applied without asking whether the file had room for it.
+    // ---------------------------------------------------------------------------------------
+
+    fn home_env(k: &str) -> Option<String> {
+        (k == "HOME").then(|| "/home/op".to_string())
+    }
+
+    /// `#542`: `[user] memory_file` may be absolute, and `Path::join` discards the prefix for one —
+    /// so every bot read and wrote the operator's own `MEMORY.md`, the one thing `bot_memory`'s
+    /// own doc says must not be shared.
+    #[test]
+    fn a_bot_gets_its_own_memory_even_when_the_operator_names_an_absolute_file() {
+        let mut cfg = Config::default();
+        cfg.user.memory_file = "/srv/notes/MEMORY.md".to_string();
+        let path = cfg
+            .bot_memory(&home_env, "triage", &crate::config::BotConfig::default())
+            .expect("a home directory is known");
+        assert!(
+            path.ends_with("bots/triage/MEMORY.md"),
+            "{}",
+            path.display()
+        );
+        assert!(
+            !path.starts_with("/srv/notes"),
+            "the absolute path is not a bot's memory: {}",
+            path.display()
+        );
+    }
+
+    /// `#543`: the three connection variables describe the `default` route. Applied to a config
+    /// that has only named routes, they invent a `default` that `fallback` does not name, and
+    /// `validate_routes` refuses a file that loads fine from a clean shell.
+    #[test]
+    fn an_exported_model_does_not_break_a_routes_only_config() {
+        let text = "\
+[provider]
+fallback = [\"local\"]
+
+[[provider.route]]
+name = \"local\"
+base_url = \"http://127.0.0.1:8080/v1\"
+model = \"m\"
+";
+        let exported = |k: &str| match k {
+            "ECLIPSE_MODEL" => Some("from-the-shell".to_string()),
+            "ECLIPSE_BASE_URL" => Some("http://elsewhere.example/v1".to_string()),
+            _ => None,
+        };
+        let mut cfg = Config::from_toml_str(text).unwrap();
+        cfg.apply_env(&exported);
+        assert_eq!(cfg.route_names(), "local", "no phantom `default` route");
+        cfg.validate_routes()
+            .expect("a routes-only config still validates with variables exported");
+    }
+
+    /// `#544`: `default` is the base config, not a directory of its own. Read the other way,
+    /// `--profile default` split one install in two — memory and scripts under `profiles/default/`,
+    /// state in the root.
+    #[test]
+    fn the_default_profile_is_the_base_config() {
+        let plain = Config::default();
+        let named = Config {
+            profile: Some("default".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(named.context_dir(&home_env), plain.context_dir(&home_env));
+        assert_eq!(named.scripts_dir(&home_env), plain.scripts_dir(&home_env));
+        assert_eq!(
+            named.state_dir(&home_env).unwrap(),
+            plain.state_dir(&home_env).unwrap()
+        );
+        let dir = named.context_dir(&home_env).unwrap();
+        assert!(
+            !dir.ends_with("profiles/default"),
+            "`default` is not a profile directory: {}",
+            dir.display()
+        );
+    }
+
+    // `#535`: the line editor walks text looking for one section's keys, and `[[provider.route]]`
+    // carries the same key names as `[provider]` (a route is a whole provider config). An array
+    // header that did not end the section let `config unset provider.timeout_secs` comment out a
+    // *route's* key, save the file and report success.
+    // ---------------------------------------------------------------------------------------
+
+    /// `[provider]` says nothing about `timeout_secs`; the first route does. That is the shape the
+    /// bug needed: a key the section does not set but a route does, which the walker used to find
+    /// inside `[[provider.route]]` and edit there.
+    const ROUTED: &str = "\
+[provider]
+base_url = \"http://127.0.0.1:8080/v1\"
+
+[[provider.route]]
+name = \"slow\"
+base_url = \"http://gpu-box:8000/v1\"
+model = \"m\"
+timeout_secs = 900
+";
+
+    #[test]
+    fn an_array_header_ends_the_section_above_it() {
+        assert_eq!(
+            toml_value(ROUTED, "provider", "timeout_secs"),
+            None,
+            "the route's key is not `[provider]`'s"
+        );
+
+        // Unsetting what `[provider]` does not set is a no-op, and the route keeps its line.
+        let unset = toml_comment_out(ROUTED, "provider", "timeout_secs");
+        assert_eq!(unset, ROUTED, "nothing in `[provider]` to comment out");
+
+        // Setting it writes under `[provider]` — not over the route's 900, which is what the
+        // walker used to do while reporting success.
+        let set = toml_set_value(ROUTED, "provider", "timeout_secs", "45");
+        let (provider, routes) = set.split_once("[[provider.route]]").unwrap();
+        assert!(
+            provider.contains("timeout_secs = 45"),
+            "written under `[provider]`: {set}"
+        );
+        assert!(
+            routes.contains("timeout_secs = 900"),
+            "the route keeps its own timeout: {set}"
+        );
+    }
+
+    #[test]
+    fn a_key_the_section_does_not_have_yet_is_added_under_its_own_header() {
+        let set = toml_set_string(ROUTED, "provider", "api_key_env", "LOCAL_KEY");
+        let (provider, routes) = set.split_once("[[provider.route]]").unwrap();
+        assert!(
+            provider.contains("api_key_env = \"LOCAL_KEY\""),
+            "added under `[provider]`, not inside a route: {set}"
+        );
+        assert!(
+            !routes.contains("api_key_env"),
+            "the route is untouched: {set}"
+        );
+    }
+
+    #[test]
+    fn a_header_is_classified_by_what_it_names() {
+        assert!(matches!(
+            classify("[provider]"),
+            Header::Section("provider")
+        ));
+        assert!(matches!(classify("[[provider.route]]"), Header::Array));
+        assert!(matches!(classify("[a.b]"), Header::Section("a.b")));
+        assert!(matches!(classify("[ spaced ]"), Header::Other));
+        assert!(matches!(classify("[provider"), Header::Other));
+        assert!(matches!(classify("key = 1"), Header::Other));
+        assert_eq!(header_state("[provider]", "provider"), Some(true));
+        assert_eq!(header_state("[[provider.route]]", "provider"), Some(false));
+        assert_eq!(header_state("key = 1", "provider"), None);
+    }
+
+    /// `#541`: a tool name is the server's word, not a TOML key.
+    #[test]
+    fn an_mcp_tool_name_with_a_dot_or_a_space_is_quoted() {
+        let spec: crate::mcp::Spec = toml::from_str(
+            "name = \"srv\"\ncommand = \"x\"\n\
+             policies = { \"a.b\" = \"allow\", \"read text\" = \"deny\" }\n",
+        )
+        .unwrap();
+        let out = render_mcp_entry(&spec);
+        assert!(out.contains("\"a.b\" = \"allow\""), "{out}");
+        assert!(out.contains("\"read text\" = \"deny\""), "{out}");
+        // The point of quoting is that the file this writes is a file the loader reads again.
+        // `render_mcp_entry` starts with the `[[mcp]]` header, which belongs to the file rather
+        // than to the entry: the loader is handed the block without it.
+        let body = out.lines().skip(1).collect::<Vec<_>>().join("\n");
+        let back: crate::mcp::Spec = toml::from_str(&body).unwrap();
+        assert_eq!(back.policies.get("a.b"), Some(&Policy::Allow));
+        assert_eq!(back.policies.get("read text"), Some(&Policy::Deny));
     }
 
     use super::*;

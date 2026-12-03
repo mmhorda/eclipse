@@ -6,12 +6,12 @@ milestone below carries the design decisions already made so they are not re-lit
 
 - **Name:** Eclipse (repo, binaries, config/state directories, `ECLIPSE_*` env vars).
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
-- **Status:** **0.13.3**, alpha, **public** (cut 2026-12-03). M1–M27 are done — the last five
+- **Status:** **0.13.4**, alpha, **public** (cut 2026-12-03). M1–M27 are done — the last five
   are M23 (sessions you can manage), M24 (settings in both surfaces, and `doctor`), M25 (the
   gateway), M26 (the archive as memory) and M27 (the mouse keeps selection and paste). The tree
-  is **130 004 lines of Rust in four crates** — `eclipse-core` 79 630, `eclipse-cli` 35 450,
-  `eclipse-web` 13 605, `eclipse-gateway` 1 319, over 123 files — plus a hand-written dashboard
-  (`index.html`) and a TOML writer that keeps a file's comments. **1 951 tests**, `fmt` +
+  is **132 630 lines of Rust in four crates** — `eclipse-core` 82 003, `eclipse-cli` 35 689,
+  `eclipse-web` 13 619, `eclipse-gateway` 1 319, over 126 files — plus a hand-written dashboard
+  (`index.html`) and a TOML writer that keeps a file's comments. **2 003 tests**, `fmt` +
   `clippy -D warnings` clean, CI green on both jobs (`verify`, and the same suite on MSRV 1.95)
   for every push.
 - **What it is now:** a whole agent from one binary, and no service needed to start it. The loop
@@ -24,13 +24,13 @@ milestone below carries the design decisions already made so they are not re-lit
   gateway carrying the OpenAI-compatible `/v1/chat/completions` endpoint, the dashboard and the
   scheduled upgrade check on one pid, with both upgrade channels and four crates on crates.io.
 - **Repo:** https://github.com/mmhorda/eclipse (Apache-2.0), **public since 2026-11-28**. Every
-  tag from `v0.1.0` to `v0.13.3` is a GitHub release carrying an x86_64 Linux tarball and
+  tag from `v0.1.0` to `v0.13.4` is a GitHub release carrying an x86_64 Linux tarball and
   `SHA256SUMS`; all four crates are published from **0.13.2** onward (`#241`). The repository is
   the only remote copy, so a push is the backup, and the update notice works because the release
   API answers without a token.
 - **What the work is now:** not milestones. The `agy` audit turned the loop, the surfaces and
-  the docs over line by line and filed **228 issues**; 166 are fixed and closed and **62 are
-  open** — 26 major, 36 minor — alongside 8 enhancements and 3 roadmap items. A batch of related
+  the docs over line by line and filed **228 issues**; 188 are fixed and closed and **40 are
+  open** — 12 major, 28 minor — alongside 8 enhancements and 3 roadmap items. A batch of related
   fixes lands on `develop`, a patch release carries it, the next cluster starts. *The audit
   backlog* below is the queue; the issue is the finding, and it carries the `path:line`, the
   proof and the **Done when** list.
@@ -39,7 +39,7 @@ milestone below carries the design decisions already made so they are not re-lit
   request from `develop` into `main` (the branch policy refuses anything else), squash-merged on
   green, the tag cut on that merge commit, and the four crates published in dependency order
   afterwards. The release workflow refuses a tag that is not an ancestor of `origin/main`, and
-  refuses one whose version disagrees with `Cargo.toml`. 2026-12-03 carried **0.12.7 → 0.13.3**
+  refuses one whose version disagrees with `Cargo.toml`. 2026-12-03 carried **0.12.7 → 0.13.4**
   that way, one release per remediation batch: the audit set that cadence, it is not an accident.
 - **Read next:** [docs/USER.md](USER.md) for how it behaves today,
   [docs/TECHNICAL.md](TECHNICAL.md) for how it is built, [docs/RIG-STUDY.md](RIG-STUDY.md)
@@ -139,33 +139,37 @@ milestone deliberately did not do, and those lists are the real backlog: a miles
 something open still left it open when nothing later claimed it, which is exactly how most of
 the audit's findings survived as long as they did.
 
-## Now — 0.13.3, cut 2026-12-03
+## Now — 0.13.4, cut 2026-12-03
 
-**The release in hand.** 0.13.3 is the first pass of the `agy` audit remediation: thirteen
-findings, every one of them a place where the tool told a person something untrue or told a
-model something that let it past a gate. `config explain` printed a live secret and `config show`
-printed credentials carried inside an `[[mcp]] url`; `judge::parse_reply` read `allowed: false`
-as consent; `approve --list` printed model-controlled text raw, so a newline in a path invented a
-row; a `.env` read error was treated as an empty file and the next save destroyed every other
-secret in it; `settings set` replaced the file before it knew the result loaded; a piped
-`web passwd` read the password as the username. Four release and service paths disagreed with
-what they reported — `upgrade --dry-run` rewrote `config.toml`, a swap could leave a mixed
-install whose marker agreed with neither side, `/cron` always said the timer was disabled, and
-`gateway install` never restarted a running gateway. Two more landed after the version bump and
-ride with it: `cron run` reads state and picks due jobs under the tick lock (`#598`), and the
-two-table session writes go in one immediate transaction (`#565`).
+**The release in hand.** 0.13.4 is the same `agy` audit worked in batches instead of one issue per
+pull request: **twenty findings** across five families, every one of them a place where the tool
+said something it did not do. Two config passes closed the writer — a `[[provider.route]]` header
+did not end `[provider]`, so `config set` edited a route and reported success, and `set_in_text`
+never re-ran `context.validate()`, so it saved files that every later command refused. The
+sandbox learned that a hide is a file too (`#552` was hiding directories and missing `~/.netrc`).
+The MCP transport stopped losing servers — a byte-range `drain` that panicked mid-character, a CRLF
+stream that never split, a session id reused after the server forgot it. The CLI stopped lying:
+a goal loop that re-fired on cancel, `doctor --fix --json` reporting what it had just fixed,
+`approve` ignoring `--yes`, `--dry-run` pruning sessions, `run -` telling the model a person had
+refused something nobody was asked. And a cancelled run now closes its own ledger row.
 
-**Nothing is left unmerged.** Fifty of the fifty-one pull requests opened on 2026-12-03 merged
-the day they were opened — the one still open is this file's own edit, which lands before the
-tag — `develop` holds no commit that is not in this release, and no local branch carries work
-the tree does not already have. That is the rule now: **close the merge queue before cutting a
-version**, because a tag on a tree with pending work is a version that lies about itself.
+**Two core slices landed as groundwork, not as features**: `#656` parses a unified diff once and
+`#657` gives the session a plan it keeps, with the `plan` tool that writes it. Nothing draws them
+yet — they are `pub` in `eclipse-core` with no caller, which is why they ride a patch release. The
+version that ships them to a person is **0.14.0**, when the renderers land.
 
-**The next batch is the majors**, in the cluster order *The audit backlog* gives below: the config
-writer and its validation, then concurrency and cancellation, then isolation and the web
-boundary, then the TUI, then MCP transport, then flares. One branch per issue, one pull request
-into `develop` per issue, one patch release per cluster — and the merge queue is emptied before
-that release is cut, not after.
+**How the work was batched, and why it is the rule now.** One issue per pull request was ~3
+minutes of CI plus an update-branch per issue. Grouping by the file an issue names — five per pull
+request, four families plus one — put twenty findings through five CI cycles. The cost is real and
+was paid twice: two batches touching `config.rs` conflicted when the first merged, and a change to
+the settings catalogue broke a *dashboard* test that `-p eclipse-core` cannot see, so anything
+touching `choices()` or `about()` runs the workspace suite. Every new test was run against the
+unfixed code first; three existing tests turned out to encode the bug they were meant to catch.
+
+**Where the backlog stands now:** 188 closed, **40 open — 12 major, 28 minor.** What is left is
+mostly the two architecture-shaped ones (`#549` a per-run `TurnResults`, `#558` usage returned
+alongside the message) and the TUI/dashboard minors. They get their own pull requests; neither
+belongs in a batch of local fixes.
 
 ## The audit backlog
 
@@ -177,18 +181,19 @@ each issue carries a severity, a `path:line`, the quote that proves it, and a **
 The working file is `/mnt/sandbox/projects/eclipse-audit/findings.md` (55 KB, deliberately
 outside the repository); the issues are the durable copy.
 
-**Where it stands:** 166 closed, **62 open — 26 major, 36 minor.** The clusters, majors named so
+**Where it stands:** 188 closed, **40 open — 12 major, 28 minor.** The clusters, majors named so
 the order is arguable against numbers rather than adjectives:
 
-| Cluster | Majors | Minors | Major issues |
-|---|---|---|---|
-| Config writer, validation, and who a file belongs to | 6 | 5 | #535 #537 #540 #542 #543 #546 |
-| Concurrency, cancellation, goals and flares | 8 | 6 | #549 #555 #556 #573 #583 #584 #592 #607 |
-| Isolation, approvals and the web boundary | 6 | 6 | #550 #552 #574 #575 #586 #587 |
-| The TUI and the dashboard | 4 | 10 | #563 #608 #609 #610 |
-| MCP transport | 2 | 2 | #564 #568 |
-| State, cron persistence, and the regenerated manual | — | 2 | #570 #602 |
-| Docs that disagree with the code | — | 5 | #611 #613 #616 #617 #618 |
+| Cluster | Majors open | Major issues |
+|---|---|---|
+| Config writer, validation, and who a file belongs to | 0 | **done** — #535 #537 #540 #542 #543 #546 |
+| MCP transport | 0 | **done** — #564 #568 |
+| Isolation, approvals and the web boundary | 3 | #574 #575 #587 |
+| Concurrency, cancellation, goals and flares | 5 | #549 #555 #573 #583 #607 |
+| The TUI and the dashboard | 4 | #563 #608 #609 #610 |
+
+The 28 minors sit in the same areas plus state/cron persistence and the docs that disagree with
+the code, and are mostly one- or two-line findings.
 
 Six of the majors are one shape — **a gate that reports success while the thing it guards is
 wrong** (`#535` writes keys into the wrong section, `#540` saves a config that cannot load,
@@ -2818,7 +2823,7 @@ is a request rather than a plan: kept so it is not lost in a chat log.
 ```sh
 cd /mnt/sandbox/projects/rust-agent
 git pull --ff-only                    # repo: github.com/mmhorda/eclipse, branch develop
-CARGO_NET_OFFLINE=1 ./verify.sh      # 1 951 tests, fmt + clippy, must be green
+CARGO_NET_OFFLINE=1 ./verify.sh      # 2 003 tests, fmt + clippy, must be green
 gh issue list --label audit --state open   # the queue, not a milestone list
 ```
 

@@ -17,7 +17,9 @@
 //!   double-forks and is reparented to init) without a cgroup, and it costs one `clone`.
 //! - `fs` — the same namespace plus a read-only filesystem: `/` read-only, a fresh `/tmp`, the
 //!   workspace and the scripts directory writable, `shell_isolate_hide` paths replaced by an
-//!   empty directory, and the network optional. A build that writes outside the workspace
+//!   empty directory (a file — `.netrc`, `.git-credentials`, a `.env` — bound over with
+//!   `/dev/null`, because a file cannot be emptied), and the network optional. A build that
+//!   writes outside the workspace
 //!   (cargo into `~/.cargo`, pip into `~/.cache`) needs that path in `shell_isolate_writable`;
 //!   that is a real cost, and the reason this mode is not the default.
 //!
@@ -49,6 +51,10 @@ pub struct Sandbox {
     writable: Vec<PathBuf>,
     /// Paths replaced by an empty directory in `fs` mode, with `~` already expanded.
     hide: Vec<PathBuf>,
+    /// The hides the build suggests (`default_hidden_paths`), expanded the same way, so a
+    /// suggestion this machine does not have can be told from a path a person wrote and misspelled
+    /// (#552).
+    suggested_hides: Vec<PathBuf>,
     network: bool,
     /// Where `bwrap` was found, if it was. `None` in a mode that needs it is a refusal, not a
     /// fallback.
@@ -68,6 +74,10 @@ impl Sandbox {
                 .map(|p| expand(p))
                 .collect(),
             hide: cfg.shell_isolate_hide.iter().map(|p| expand(p)).collect(),
+            suggested_hides: crate::config::default_hidden_paths()
+                .iter()
+                .map(|p| expand(p))
+                .collect(),
             network: cfg.shell_isolate_network,
             bwrap: need_bwrap(mode).then(find_bwrap).flatten(),
         }
@@ -82,6 +92,7 @@ impl Sandbox {
             scripts_dir: None,
             writable: Vec::new(),
             hide: Vec::new(),
+            suggested_hides: Vec::new(),
             network: true,
             bwrap: None,
         }
@@ -108,7 +119,24 @@ impl Sandbox {
     /// Whether a mode that promised containment will refuse instead of running at all. True only
     /// for `fs` without bubblewrap; `process` degrades instead.
     pub fn refuses(&self) -> bool {
-        self.mode == ShellIsolate::Fs && self.bwrap.is_none()
+        self.refusal().is_some()
+    }
+
+    /// The refusal a mode owes when it cannot be honoured, as the error the tool returns, or
+    /// `None` when a command may run. One place, because three tools now ask it: `shell`,
+    /// `script` and `execute_code` all start a process and all answer to the same policy (#550).
+    pub fn refusal(&self) -> Option<ToolError> {
+        (self.mode == ShellIsolate::Fs && self.bwrap.is_none()).then(|| {
+            ToolError::Failed(
+                "[tools] shell_isolate = \"fs\" makes the filesystem read-only, and that needs \
+                 bubblewrap, which is not on PATH, so the command was not run. Install it \
+                 (Debian/Ubuntu: `sudo apt install bubblewrap`, Fedora: `sudo dnf install \
+                 bubblewrap`, Arch: `sudo pacman -S bubblewrap`), or use shell_isolate = \
+                 \"process\" for a namespace without the filesystem scoping. Running uncontained \
+                 instead is not something this profile asked for."
+                    .to_string(),
+            )
+        })
     }
 
     /// Whether isolation was asked for and could not be given: the run happens anyway, and the
@@ -124,7 +152,15 @@ impl Sandbox {
             return "off — a command runs as you, with your files, your network and your daemons"
                 .to_string();
         }
-        let skipped = self.skipped_hides();
+        // Only the hide that lost to the workspace is worth a sentence here: it is the one where
+        // the entry is right and the run still sees the file. A path that is not there is a typo,
+        // and `config check` names it as the warning it is rather than padding out a status line.
+        let skipped = self
+            .skipped_hides()
+            .into_iter()
+            .filter(|(_, why)| *why == HideSkip::ContainsWritable)
+            .map(|(path, _)| path)
+            .collect::<Vec<_>>();
         let note = if skipped.is_empty() {
             String::new()
         } else {
@@ -156,6 +192,21 @@ impl Sandbox {
     /// `cwd` is passed to bubblewrap rather than left to the caller so the directory is resolved
     /// inside the namespace, which is the only place it is guaranteed to mean the same thing.
     pub fn plan(&self, program: &OsStr, args: &[OsString], cwd: &Path) -> Result<Plan, ToolError> {
+        self.plan_with(program, args, cwd, &[])
+    }
+
+    /// [`Sandbox::plan`] with extra directories bound read-write at their own path under `fs`.
+    ///
+    /// The tool bridge is why this exists: its socket is created after the sandbox is built, so a
+    /// contained child can only reach it if the run binds the socket's directory (#550). Under
+    /// `process` the whole filesystem is already there, and under `off` nothing is wrapped.
+    pub fn plan_with(
+        &self,
+        program: &OsStr,
+        args: &[OsString],
+        cwd: &Path,
+        extra_rw: &[PathBuf],
+    ) -> Result<Plan, ToolError> {
         if !self.is_on() {
             return Ok(Plan {
                 program: program.to_owned(),
@@ -166,16 +217,8 @@ impl Sandbox {
         // refusal: running the command anyway would be the one outcome the mode exists to
         // prevent. `process` promises only what it can — the run still happens, and
         // `degraded()` makes the caller say so in the result rather than in a comment.
-        if self.mode == ShellIsolate::Fs && self.bwrap.is_none() {
-            return Err(ToolError::Failed(
-                "[tools] shell_isolate = \"fs\" makes the filesystem read-only, and that needs \
-                 bubblewrap, which is not on PATH, so the command was not run. Install it \
-                 (Debian/Ubuntu: `sudo apt install bubblewrap`, Fedora: `sudo dnf install \
-                 bubblewrap`, Arch: `sudo pacman -S bubblewrap`), or use shell_isolate = \
-                 \"process\" for a namespace without the filesystem scoping. Running uncontained \
-                 instead is not something this profile asked for."
-                    .to_string(),
-            ));
+        if let Some(why) = self.refusal() {
+            return Err(why);
         }
         let Some(bwrap) = &self.bwrap else {
             // `process` without the package: run it plainly. The caller appends the note.
@@ -217,12 +260,30 @@ impl Sandbox {
                         a.push(dir.as_os_str().to_owned());
                     }
                 }
+                // Paths the caller created after the sandbox was built — the tool bridge's socket
+                // directory, in practice. The child is told the path by environment variable, so
+                // the mount has to be at the same path it was told (#550).
+                for dir in extra_rw.iter().filter(|d| d.is_dir()) {
+                    a.push("--bind".into());
+                    a.push(dir.as_os_str().to_owned());
+                    a.push(dir.as_os_str().to_owned());
+                }
                 // Bound first, emptied after: mounts stack, so a bind of a parent would cover a
                 // tmpfs put over its child. The hide list wins even inside the workspace, which
                 // is exactly the case a careless `shell_isolate_hide` produces.
-                for dir in self.hides_in_effect() {
-                    a.push("--tmpfs".into());
-                    a.push(dir.as_os_str().to_owned());
+                //
+                // A directory is emptied; a file cannot be, so the device that reads as nothing
+                // is bound over it. `~/.netrc`, `~/.git-credentials`, `~/.npmrc` and a `.env` are
+                // files — they are precisely what this key exists for, and the `--tmpfs`-only
+                // version hid none of them and said nothing (#552).
+                for (_, resolved) in self.applied_hides() {
+                    if resolved.is_dir() {
+                        a.push("--tmpfs".into());
+                    } else {
+                        a.push("--ro-bind".into());
+                        a.push("/dev/null".into());
+                    }
+                    a.push(resolved.into_os_string());
                 }
             }
             ShellIsolate::Off => unreachable!("handled above"),
@@ -238,23 +299,58 @@ impl Sandbox {
         })
     }
 
-    /// The hides that are actually applied: a hide containing something the run is allowed to
-    /// write is dropped, because emptying it would delete the workspace the command was given —
-    /// a setting that silently broke every run would be worse than the gap it closes.
-    fn hides_in_effect(&self) -> Vec<&PathBuf> {
-        let writes = self.writable_paths();
+    /// The hides that will be mounted, each with where it resolved to.
+    ///
+    /// Resolved, because the comparison is between paths that come from three places — a profile
+    /// (`~/.netrc`), a canonicalised workspace, and the filesystem — and a lexical `starts_with`
+    /// between those answers the wrong question the moment `/home/me` is a symlink: hiding
+    /// `/home/me` "would" leave a canonical `/data/me/work` untouched, so the tmpfs went over the
+    /// workspace itself and every run lost it (#552).
+    ///
+    /// A path that is not there resolves to nothing and is reported by [`Self::skipped_hides`]:
+    /// there is nothing to hide, and silence is how someone ends up believing their `.env` was
+    /// withheld when in fact it was a typo.
+    fn applied_hides(&self) -> Vec<(PathBuf, PathBuf)> {
+        let writes: Vec<PathBuf> = self
+            .writable_paths()
+            .iter()
+            .map(|w| std::fs::canonicalize(w).unwrap_or_else(|_| w.clone()))
+            .collect();
         self.hide
             .iter()
-            .filter(|h| h.is_dir() && !writes.iter().any(|w| w.starts_with(h)))
+            .filter_map(|declared| {
+                let resolved = std::fs::canonicalize(declared).ok()?;
+                // A hide containing something the run may write is dropped: emptying it would
+                // delete the workspace the command was given, and a setting that silently broke
+                // every run would be worse than the gap it closes.
+                if writes.iter().any(|w| w.starts_with(&resolved)) {
+                    return None;
+                }
+                Some((declared.clone(), resolved))
+            })
             .collect()
     }
 
-    /// The hides a profile asked for that cannot be applied, for `config check` and the docs to
-    /// name rather than leave someone believing a path is hidden when it is not.
-    pub fn skipped_hides(&self) -> Vec<&PathBuf> {
+    /// Whether `path` is one of the hides the build suggests rather than one a person wrote.
+    pub fn is_suggested_hide(&self, path: &Path) -> bool {
+        self.suggested_hides.iter().any(|s| s == path)
+    }
+
+    /// The hides a profile asked for that will not be applied, and why — for `config check` and
+    /// the docs to name, rather than leave someone believing a path is hidden when it is not.
+    pub fn skipped_hides(&self) -> Vec<(&PathBuf, HideSkip)> {
+        let applied: Vec<PathBuf> = self
+            .applied_hides()
+            .into_iter()
+            .map(|(declared, _)| declared)
+            .collect();
         self.hide
             .iter()
-            .filter(|h| h.is_dir() && !self.hides_in_effect().contains(h))
+            .filter(|h| !applied.contains(h))
+            .map(|h| match std::fs::canonicalize(h) {
+                Err(_) => (h, HideSkip::Missing),
+                Ok(_) => (h, HideSkip::ContainsWritable),
+            })
             .collect()
     }
 
@@ -268,6 +364,29 @@ impl Sandbox {
             }
         }
         out
+    }
+}
+
+/// Why a `shell_isolate_hide` entry is not hiding anything.
+///
+/// Two reasons, because they are fixed differently: a path that does not exist is a typo to
+/// correct, and a path that contains something writable is a choice to make — the run keeps its
+/// workspace, and the file the entry names stays visible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HideSkip {
+    /// Nothing is at that path.
+    Missing,
+    /// The path contains something the run is allowed to write, so emptying it would take the
+    /// workspace with it.
+    ContainsWritable,
+}
+
+impl HideSkip {
+    pub fn why(self) -> &'static str {
+        match self {
+            Self::Missing => "no such path",
+            Self::ContainsWritable => "contains something the run may write",
+        }
     }
 }
 
@@ -427,6 +546,35 @@ mod tests {
     }
 
     #[test]
+    fn a_path_the_caller_added_is_bound_read_write_in_fs_mode() {
+        // The tool bridge creates its socket after the sandbox does, so the run has to be able to
+        // bind that directory: without it the child is told a path that does not exist where it
+        // runs, and `eclipse tool` inside a script has no bridge to call (#550).
+        let extra = tempfile::tempdir().unwrap();
+        let sb = Sandbox::new(&cfg(ShellIsolate::Fs), Path::new("/w"), None);
+        if sb.bwrap.is_none() {
+            return;
+        }
+        let plan = sb
+            .plan_with(
+                OsStr::new("sh"),
+                &[],
+                extra.path(),
+                &[extra.path().to_path_buf()],
+            )
+            .unwrap();
+        let a = strings(&plan.args);
+        assert!(
+            a.windows(3).any(|w| {
+                w[0] == "--bind"
+                    && Path::new(&w[1]) == extra.path()
+                    && Path::new(&w[2]) == extra.path()
+            }),
+            "the extra directory is bound at its own path: {a:?}"
+        );
+    }
+
+    #[test]
     fn fs_mode_can_drop_the_network() {
         let mut c = cfg(ShellIsolate::Fs);
         c.shell_isolate_network = false;
@@ -438,29 +586,116 @@ mod tests {
         assert!(strings(&plan.args).contains(&"--unshare-net".to_string()));
     }
 
+    fn hidden(mode: ShellIsolate, workspace: &Path, hide: Vec<PathBuf>) -> Sandbox {
+        let mut c = cfg(mode);
+        c.shell_isolate_hide = hide;
+        Sandbox::new(&c, workspace, None)
+    }
+
     #[test]
-    fn hide_list_is_expanded_and_only_applied_to_existing_directories() {
-        let mut c = cfg(ShellIsolate::Fs);
-        c.shell_isolate_hide = vec![
-            PathBuf::from("~/.eclipse-never-exists"),
-            PathBuf::from("/tmp"),
-        ];
-        let sb = Sandbox::new(&c, Path::new("/w"), None);
-        if let Some(home) = std::env::var_os("HOME") {
-            assert_eq!(
-                sb.hide[0],
-                PathBuf::from(home).join(".eclipse-never-exists")
-            );
-        }
+    fn a_hide_is_expanded_and_applied_whether_it_is_a_file_or_a_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = home.path().join("work");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let netrc = home.path().join(".netrc");
+        std::fs::write(&netrc, "machine example login me password hunter2\n").unwrap();
+        let ssh = home.path().join(".ssh");
+        std::fs::create_dir(&ssh).unwrap();
+
+        let sb = hidden(
+            ShellIsolate::Fs,
+            &workspace,
+            vec![
+                netrc.clone(),
+                ssh.clone(),
+                PathBuf::from("~/.eclipse-never-exists"),
+            ],
+        );
+        assert_eq!(
+            sb.hide[2],
+            PathBuf::from(std::env::var_os("HOME").unwrap_or_default())
+                .join(".eclipse-never-exists"),
+            "`~` is home"
+        );
+        let applied = sb.applied_hides();
+        let resolved: Vec<PathBuf> = applied.iter().map(|(_, r)| r.clone()).collect();
+        assert_eq!(
+            resolved,
+            vec![
+                std::fs::canonicalize(&netrc).unwrap(),
+                std::fs::canonicalize(&ssh).unwrap()
+            ],
+            "a file is not dropped for not being a directory (#552)"
+        );
+
         if sb.bwrap.is_none() {
             return;
         }
-        let plan = sb.plan(OsStr::new("sh"), &[], Path::new("/w")).unwrap();
+        let plan = sb.plan(OsStr::new("sh"), &[], &workspace).unwrap();
         let a = strings(&plan.args);
-        // `/tmp` exists and is hidden; the imaginary home path is not bound at all, because a
-        // `--tmpfs` over a path that does not exist would fail the whole run.
-        assert!(a.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == "/tmp"));
-        assert!(!a.iter().any(|w| w.contains(".eclipse-never-exists")));
+        let netrc_at = std::fs::canonicalize(&netrc).unwrap().display().to_string();
+        let ssh_at = std::fs::canonicalize(&ssh).unwrap().display().to_string();
+        // A directory is emptied; a file cannot be, so the device that reads as nothing goes over
+        // it — which is what `~/.netrc`, `~/.git-credentials` and a `.env` need.
+        assert!(
+            a.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == ssh_at),
+            "{a:?}"
+        );
+        assert!(
+            a.windows(3)
+                .any(|w| w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2] == netrc_at),
+            "{a:?}"
+        );
+        assert!(
+            !a.windows(2).any(|w| w[0] == "--tmpfs" && w[1] == netrc_at),
+            "a file cannot be tmpfs'd: {a:?}"
+        );
+        // A path that is not there is not bound at all: a mount over nothing fails the whole run.
+        assert!(
+            !a.iter().any(|w| w.contains(".eclipse-never-exists")),
+            "{a:?}"
+        );
+    }
+
+    #[test]
+    fn a_hide_that_does_not_exist_is_reported_rather_than_dropped_silently() {
+        let home = tempfile::tempdir().unwrap();
+        let workspace = home.path().join("work");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let typo = home.path().join(".netrcc");
+        let sb = hidden(ShellIsolate::Fs, &workspace, vec![typo.clone()]);
+        assert!(sb.applied_hides().is_empty());
+        let skipped = sb.skipped_hides();
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].0, &typo);
+        assert_eq!(skipped[0].1, HideSkip::Missing);
+        assert!(
+            !sb.status().contains(".netrcc"),
+            "a typo is `config check`'s finding, not a sentence in the status line: {}",
+            sb.status()
+        );
+    }
+
+    #[test]
+    fn a_hide_that_reaches_the_workspace_through_a_symlink_is_skipped() {
+        // The profile names a parent by a symlink; the workspace the run is given is canonical.
+        // Lexically the two do not overlap, so the `--tmpfs` used to land on the workspace itself
+        // and every run lost it (#552).
+        let real = tempfile::tempdir().unwrap();
+        let workspace = real.path().join("work");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(workspace.join("keep.txt"), "keep me\n").unwrap();
+        let link = real.path().join("home-by-another-name");
+        std::os::unix::fs::symlink(real.path(), &link).unwrap();
+
+        let sb = hidden(ShellIsolate::Fs, &workspace, vec![link]);
+        assert!(
+            sb.applied_hides().is_empty(),
+            "the workspace is inside it once both are resolved"
+        );
+        let skipped = sb.skipped_hides();
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].1, HideSkip::ContainsWritable);
     }
 
     #[test]

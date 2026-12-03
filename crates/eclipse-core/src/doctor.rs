@@ -710,7 +710,7 @@ fn check_tool_schemas(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
     // The built-ins are the baseline this build was designed around, so what is measured is what
     // everything *else* adds: past twenty tools, or past four thousand characters contributed by a
     // plugin or an MCP server, the cost is somebody's choice and worth a warning. A stock install
-    // is fourteen built-ins and no warning — that is the price of the tools Eclipse is.
+    // is all built-ins and no warning — that is the price of the tools Eclipse is.
     let builtin_chars = rows
         .iter()
         .find(|(label, _, _)| label == "builtin")
@@ -920,6 +920,37 @@ fn check_shell(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
                     .fix("install bubblewrap (apt install bubblewrap), or set [tools] shell_isolate = \"process\""),
                 );
             }
+        }
+    }
+
+    // `#552`: a hide the run cannot apply is the difference between a file withheld and a file
+    // readable inside the sandbox, and nothing used to say which. Only `fs` hides anything, so
+    // only `fs` is asked — in the other modes the list is inert by design, not by mistake.
+    //
+    // A path the build *suggests* and this machine happens not to have is not a finding: `~/.aws`
+    // is absent on a great many hosts, and a warning nobody can act on is how a check stops being
+    // read.
+    if cfg.tools.shell_isolate == ShellIsolate::Fs {
+        let unapplied: Vec<String> = sandbox
+            .skipped_hides()
+            .into_iter()
+            .filter(|(path, why)| {
+                !(*why == crate::sandbox::HideSkip::Missing && sandbox.is_suggested_hide(path))
+            })
+            .map(|(path, why)| format!("{} ({})", path.display(), why.why()))
+            .collect();
+        if !unapplied.is_empty() {
+            found.push(
+                Finding::new(
+                    Level::Warn,
+                    "shell",
+                    format!("shell_isolate_hide is not hiding {}", unapplied.join(", ")),
+                )
+                .fix(
+                    "correct the path, or drop the entry: a hide that is not applied leaves that \
+                     file readable inside the sandbox",
+                ),
+            );
         }
     }
 }
@@ -1219,6 +1250,51 @@ mod tests {
         if tally.warnings == 0 {
             assert!(tally.summary().contains("nothing to fix"));
         }
+    }
+
+    /// `#552`: a hide the mode cannot apply is the difference between a file withheld and a file
+    /// readable inside the sandbox. The shell line mentions it in passing; the check names it,
+    /// because that is the question `config check` was opened to answer.
+    #[test]
+    fn a_hide_that_cannot_be_applied_is_named_with_its_reason() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".eclipse/state/sessions")).unwrap();
+        let mut cfg = Config::default();
+        cfg.tools.shell_isolate = crate::config::ShellIsolate::Fs;
+        cfg.tools.shell_isolate_hide = vec![dir.path().join(".netrcc")];
+        let findings = check(&cfg, &env);
+        let warned = areas(&findings, "shell")
+            .into_iter()
+            .find(|f| f.detail.contains("shell_isolate_hide"))
+            .unwrap_or_else(|| panic!("{findings:#?}"));
+        assert_eq!(warned.level, Level::Warn);
+        assert!(warned.detail.contains(".netrcc"), "{:?}", warned.detail);
+        assert!(
+            warned.detail.contains("no such path"),
+            "{:?}",
+            warned.detail
+        );
+    }
+
+    /// The suggestion the build makes and a machine without `~/.aws` is not a finding: a warning
+    /// nobody can act on is how a check stops being read.
+    #[test]
+    fn a_suggested_hide_that_this_machine_does_not_have_is_not_a_finding() {
+        let (dir, env) = temp();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        std::fs::create_dir_all(dir.path().join(".eclipse/state/sessions")).unwrap();
+        let mut cfg = Config::default();
+        cfg.tools.shell_isolate = crate::config::ShellIsolate::Fs;
+        // Every default, none of them created in the fake home.
+        cfg.tools.shell_isolate_hide = crate::config::default_hidden_paths();
+        let findings = check(&cfg, &env);
+        assert!(
+            !areas(&findings, "shell")
+                .iter()
+                .any(|f| f.detail.contains("shell_isolate_hide")),
+            "{findings:#?}"
+        );
     }
 
     /// `#266`: the three states of the dashboard's sign-in, and the one that must not be silent.

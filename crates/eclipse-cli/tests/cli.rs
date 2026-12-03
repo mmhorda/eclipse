@@ -2139,6 +2139,56 @@ fn setup_keeps_the_token_and_everything_it_was_not_asked_about() {
 }
 
 #[test]
+fn setup_keeps_a_deny_policy_and_a_profile_it_cannot_name() {
+    let home = tempfile::tempdir().unwrap();
+    let (base, server) = serve_models_and_replies(&["small"], "ok", 1);
+    let answers = format!("{base}\n\n1\n1\n1\ny\n");
+    assert!(run_with_stdin(home.path(), &["setup"], &answers)
+        .status
+        .success());
+    server.join().unwrap();
+
+    // Two things the wizard's own questions cannot express, written by hand: a tool it will not
+    // offer (`write_file`/`fetch` denied) and a wire profile a plugin declares, which this build
+    // cannot name and so used to overwrite with `openai` (#586).
+    let cfg = home.path().join(".eclipse/config.toml");
+    let hand_set = std::fs::read_to_string(&cfg)
+        .unwrap()
+        .replace("write_file = \"ask\"", "write_file = \"deny\"")
+        .replace("fetch = \"ask\"", "fetch = \"deny\"")
+        .replace("profile = \"openai\"", "profile = \"acme\"");
+    assert!(hand_set.contains("write_file = \"deny\""), "{hand_set}");
+    assert!(hand_set.contains("profile = \"acme\""), "{hand_set}");
+    std::fs::write(&cfg, &hand_set).unwrap();
+
+    // Second run, and every answer is Enter: nothing was decided, so nothing may be rewritten.
+    let (base2, _server2) = serve_models_and_replies(&["small"], "ok", 1);
+    let _ = base2;
+    let out = run_with_stdin(home.path(), &["setup"], "\n\n\n\n\n\n");
+    assert!(out.status.success(), "{out:?}");
+
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    assert!(
+        text.contains("write_file = \"deny\""),
+        "a hand-set deny survives Enter: {text}"
+    );
+    assert!(
+        text.contains("fetch = \"deny\""),
+        "a hand-set deny survives Enter: {text}"
+    );
+    assert!(
+        text.contains("profile = \"acme\""),
+        "the profile a plugin declares survives Enter: {text}"
+    );
+    // And the summary does not claim a preset it did not apply.
+    let out_text = stdout(&out);
+    assert!(
+        out_text.contains("tools     kept ("),
+        "the summary says what is in force: {out_text}"
+    );
+}
+
+#[test]
 fn bare_eclipse_with_nothing_configured_says_what_to_do_and_does_not_hang() {
     let home = tempfile::tempdir().unwrap();
     // No stdin at all: this is the cron/pipe case, and it must fail fast rather than block.
@@ -2772,6 +2822,9 @@ fn tools_list_shows_policy_provenance_and_whether_the_model_is_offered_a_tool() 
         "delegate ask builtin yes",
         "cronjob_manage ask builtin yes",
         "session_search allow builtin yes",
+        // `#657`: the one built-in with no policy key in the file — it writes one row in the
+        // session store and nothing else, so it is registered `allow` and always offered.
+        "plan allow builtin yes",
     ] {
         assert!(flat(&listed).contains(row), "{row} missing from:\n{listed}");
     }
@@ -2782,9 +2835,10 @@ fn tools_list_shows_policy_provenance_and_whether_the_model_is_offered_a_tool() 
     );
     // Disabled is not the same as denied, and the listing says which.
     assert!(listed.contains("no (disabled)"), "{listed}");
-    // `#350` added `skill_search` and `#171` added `flares`, so every count here moved by one
-    // each time. `shell` is disabled in this config and so is not in the offered set.
-    assert!(listed.contains("16 offered to the model"), "{listed}");
+    // `#350` added `skill_search`, `#171` added `flares` and `#657` added `plan`, so every count
+    // here moved by one each time. `shell` is disabled in this config and so is not in the offered
+    // set.
+    assert!(listed.contains("17 offered to the model"), "{listed}");
 
     // --json is the same facts, machine-readable.
     let out = run(home.path(), &["tools", "list", "--json"]);
@@ -2842,9 +2896,9 @@ fn a_deferred_tool_is_listed_as_deferred_and_adds_exactly_three_offered_tools() 
         flat(&listed).contains("shell ask builtin deferred Run a command"),
         "{listed}"
     );
-    // Sixteen built-ins, of which one is deferred, plus the three that reach it.
+    // Seventeen built-ins, of which one is deferred, plus the three that reach it.
     assert!(
-        listed.contains("19 tools, 18 offered to the model"),
+        listed.contains("20 tools, 19 offered to the model"),
         "{listed}"
     );
     assert!(listed.contains("tool_search"), "{listed}");
@@ -2859,9 +2913,9 @@ fn a_deferred_tool_is_listed_as_deferred_and_adds_exactly_three_offered_tools() 
     );
     let listed = stdout(&run(plain.path(), &["tools", "list"]));
     assert!(!listed.contains("tool_search"), "{listed}");
-    // `#350` added `skill_search` and `#171` added `flares`; every count here moved by one each
-    // time, and with nothing deferred there is no bridge to add three more.
-    assert!(listed.contains("16 offered to the model"), "{listed}");
+    // `#350` added `skill_search`, `#171` added `flares` and `#657` added `plan`; every count here
+    // moved by one each time, and with nothing deferred there is no bridge to add three more.
+    assert!(listed.contains("17 offered to the model"), "{listed}");
 
     // A deferred tool is in the schema's `$defs` and not in its `oneOf`, like a disabled one:
     // the document says what may be called and still describes what may not.
@@ -7902,6 +7956,73 @@ fn a_server_that_exits_instantly_is_a_failed_row_not_a_dead_process() {
 /// `#171`: the run ledger has a surface, and it is honest about an empty one. The engine is
 /// covered in `eclipse-core`; here is the verb a person types.
 #[cfg(unix)]
+/// `#589`: a `--json` run that repaired something must report the state *after* its own repairs.
+/// The re-check was gated on `!json`, so a machine consumer was told about the findings that had
+/// just been fixed — and exited 1 for a machine that was fine.
+#[test]
+fn a_json_run_reports_the_state_after_its_own_repairs() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(run(home.path(), &["config", "init"]).status.success());
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"\"\n[plugins]\nenabled = [\"gone\"]\n",
+    );
+
+    let out = run(home.path(), &["doctor", "--offline", "--fix", "--json"]);
+    let said = stdout(&out);
+    let parsed: serde_json::Value = serde_json::from_str(&said).expect("valid json");
+    assert_eq!(
+        parsed["problems"], 0,
+        "the report is the state after the repair: {said}"
+    );
+    assert!(
+        !said.contains("gon"),
+        "a finding that was just fixed is still reported: {said}"
+    );
+    assert!(out.status.success(), "{out:?}");
+}
+
+/// `#592`: `--dry-run` promises to dispatch nothing, and it used to prune stored sessions before
+/// the turn even started — a dry run that deletes is worse than no dry run.
+#[test]
+fn a_flare_dry_run_prunes_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = sessions_dir(home.path());
+    let now = now_ms();
+    for i in 0..3 {
+        seed_aged_session(&dir, &format!("s{i:02}"), now - 10_000 + i);
+    }
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"\"\nmodel = \"m\"\n\
+         [sessions]\nauto_prune = true\nretention_keep_count = 1\n",
+    );
+    // The stub from `run_with_config`, but with this command's own words: that helper wraps
+    // everything in `run`, so `flares` would have arrived as prompt text and the test would have
+    // proved nothing about a dry run.
+    let (base, server) = serve_one_reply("1. one\n2. two");
+    let out = Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .args(["flares", "run", "--dry-run", "split this task"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .env("ECLIPSE_BASE_URL", &base)
+        .env("ECLIPSE_MODEL", "m")
+        .output()
+        .unwrap();
+    server.join().unwrap();
+
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !err.contains("auto-prune"),
+        "a dry run pruned stored sessions: {err}"
+    );
+    let listed = stdout(&run(home.path(), &["sessions", "list"]));
+    for id in ["s00", "s01", "s02"] {
+        assert!(listed.contains(id), "a dry run pruned {id}: {listed}");
+    }
+}
+
 #[test]
 fn flares_list_and_cancel_say_what_they_found() {
     let home = tempfile::tempdir().unwrap();

@@ -635,6 +635,17 @@ fn base_registry(
         );
     }
 
+    // `plan` keeps the steps of the job in hand — the list that used to survive a compaction only
+    // as whichever sentences happened to contain "todo" (`#657`). It writes one row in the store
+    // the session already owns: no file, no network, no process, so there is nothing to gate and
+    // no `Policy` key to get wrong. `allow`.
+    if let Ok(dir) = cfg.sessions_dir(env) {
+        registry.register(
+            Arc::new(crate::tools_plan::PlanTool::new(SessionStore::new(dir))),
+            crate::config::Policy::Allow,
+        );
+    }
+
     // `cronjob_manage` writes `cron/jobs.toml`, the same file `eclipse cron` reads and the timer
     // executes. Scheduling work is not the agent's own file the way MEMORY.md is: it is the
     // user's time and the user's model budget, spent later without them there to say no. `ask`.
@@ -2064,6 +2075,12 @@ impl Agent {
                     scope,
                 )
                 .await;
+            // A call that deferred again has no result and no answer: appending an error and
+            // clearing its row turned a waiting call into a tool failure and destroyed the only
+            // thing that could answer it (#556). Its row stays, and the run stops here.
+            if outcome.deferred {
+                return Ok(());
+            }
             // A resumed call is the same call: the hooks run here for the same reason the live
             // loop runs them, and redaction is one of them — `RedactSecrets` is a loop hook, not
             // a plugin, so a result that skipped this match reached the store and the event
@@ -3440,10 +3457,16 @@ Rules, and an answer that breaks them is thrown away whole:
                     );
                     let started = std::time::Instant::now();
                     let outcome = {
-                        let s = span.enter();
+                        // `.instrument`, never `span.enter()` held across an `.await`: the thread
+                        // that resumes a future is not the thread that entered the span, so under
+                        // `tool_concurrency > 1` the thread-local span stack was polluted and span
+                        // nesting went wrong in traces (#557). The rest of this module does it this
+                        // way; this was the one place that did not.
+                        use tracing::Instrument as _;
                         let outcome = self
                             .tools
                             .dispatch_scoped(&name, &args, serial, Some(&id), scope)
+                            .instrument(span.clone())
                             .await;
                         span.record(
                             "gen_ai.tool.outcome",
@@ -3469,7 +3492,6 @@ Rules, and an answer that breaks them is thrown away whole:
                             span.record("gen_ai.tool.arguments", clip(&args));
                             span.record("gen_ai.tool.result", clip(&outcome.output));
                         }
-                        drop(s);
                         outcome
                     };
                     outcome
