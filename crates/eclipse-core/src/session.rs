@@ -2343,7 +2343,7 @@ impl SessionStore {
             // `rowid DESC` is the tiebreak, not `id DESC`: two rows written in the same
             // millisecond tie on `updated_ms`, and an id is text — `…-9` sorts above `…-10`
             // lexically, which named a cleared bot conversation newer than the one opened after
-            // it (`#530`). `rowid` is the order the rows were stored in, so a tie is broken by
+            // it (`#531`). `rowid` is the order the rows were stored in, so a tie is broken by
             // which conversation is actually the later one.
             let mut stmt = db.conn.prepare(
                 "SELECT id, title, preview, messages, updated_ms, origin, pinned, archived, last_cost
