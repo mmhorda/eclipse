@@ -161,10 +161,42 @@ fn an_answer_lands_on_the_call_it_was_meant_for_and_the_others_keep_waiting() {
     assert_eq!(waiting[0].call.call_id, "c1");
     assert_eq!(
         decision_for(&store, "s1", "c2").unwrap(),
-        Some(Decision::Allow),
+        Some(Some(Decision::Allow)),
         "the answer has to be findable by the call it belongs to"
     );
-    assert_eq!(decision_for(&store, "s1", "c1").unwrap(), None);
+    // `c1` is still waiting: a row with no answer, which is not the same thing as no row at all
+    // — the distinction the resumed gate needs to fail closed (`#556`). This assertion used to say
+    // `None`, which is what made the two cases indistinguishable.
+    assert_eq!(decision_for(&store, "s1", "c1").unwrap(), Some(None));
+}
+
+/// `#556`: a row that exists and has no answer must fail closed.
+///
+/// It used to fall through to the live approver, so a fresh decision stood in for the one a person
+/// was asked to make — the opposite of what this module's own doc says a missing answer means.
+#[tokio::test]
+async fn a_row_nobody_answered_defers_instead_of_asking_the_live_gate() {
+    let (store, _dir) = store();
+    store.append("s1", &Message::user("touch it")).unwrap();
+    let seq = store
+        .append_seq(
+            "s1",
+            &Message::assistant_tool_calls(None, vec![tool_call("c1", "shell")]),
+        )
+        .unwrap();
+    record(&store, "s1", seq, &[call("c1", "shell")]).unwrap();
+
+    let waiting = waiting(&store, "s1").unwrap();
+    let gate = Recorded::new(&store, "s1", &crate::tools::AllowAll);
+    assert_eq!(
+        gate.decide(&waiting[0].call).await,
+        Decision::Defer,
+        "an unanswered row is not an invitation to ask again"
+    );
+
+    // The same gate with no row at all is a new question, and the live gate may answer it.
+    let fresh = call("c9", "read_file");
+    assert_eq!(gate.decide(&fresh).await, Decision::Allow);
 }
 
 #[test]
@@ -208,7 +240,7 @@ fn recording_the_same_calls_again_does_not_erase_a_decision_that_arrived() {
 
     assert_eq!(
         decision_for(&store, "s1", "c1").unwrap(),
-        Some(Decision::Deny("not that program".into()))
+        Some(Some(Decision::Deny("not that program".into())))
     );
     assert!(waiting(&store, "s1").unwrap().is_empty());
 }

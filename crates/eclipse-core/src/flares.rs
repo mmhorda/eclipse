@@ -409,6 +409,15 @@ impl Tool for FlareTool {
             .begin_flare_run(&run, &task, &routes, jobs.len(), &scope.run.session)
             .map_err(store_error)?;
 
+        // The runtime cancels a run by dropping its future (`tokio::select!`), and then nothing
+        // after the `.await` below ever runs — so the row stayed `running`, which this file calls
+        // "a run nothing can ever cancel" (`#553`). A guard is the one piece of this that a dropped
+        // future cannot skip.
+        let mut close = CloseOnDrop {
+            store: &self.store,
+            run: &run,
+            armed: true,
+        };
         let result = self
             .execute(&run, &jobs, merge, scope.approver, &scope.run.cancel)
             .await;
@@ -430,8 +439,29 @@ impl Tool for FlareTool {
             result.completion_tokens(),
             result.iterations(),
         );
+        close.armed = false;
 
         Ok(result.readout(&run, merge, &merged))
+    }
+}
+
+/// Closes a flare run's ledger row as `cancelled` if the call is dropped before it can close it.
+///
+/// The counts are `None` rather than zero: a cancelled run does not know them, and a zero would read
+/// as "this ran and cost nothing" (`#553`).
+struct CloseOnDrop<'a> {
+    store: &'a SessionStore,
+    run: &'a str,
+    armed: bool,
+}
+
+impl Drop for CloseOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self
+                .store
+                .finish_flare_run(self.run, "cancelled", None, None, 0);
+        }
     }
 }
 
@@ -745,6 +775,8 @@ mod tests {
         replies: Mutex<Vec<String>>,
         offered: Mutex<Vec<Vec<String>>>,
         usage: Mutex<Option<TurnUsage>>,
+        /// When set, `chat` never answers: the shape a cancelled run leaves behind (`#553`).
+        hang: bool,
     }
 
     impl Scripted {
@@ -757,13 +789,25 @@ mod tests {
                     completion_tokens: Some(2),
                     ..TurnUsage::default()
                 })),
+                hang: false,
             })
+        }
+
+        /// A provider that never answers, so a run can be cancelled while it is really in flight.
+        fn hanging() -> Arc<Self> {
+            let mut me = Self::new(&[]);
+            // `new` returns an `Arc`; nothing else holds it yet.
+            Arc::get_mut(&mut me).expect("a fresh Arc").hang = true;
+            me
         }
     }
 
     #[async_trait]
     impl ChatProvider for Scripted {
         async fn chat(&self, _: &[Message], tools: &[ToolSpec]) -> crate::Result<Message> {
+            if self.hang {
+                std::future::pending::<()>().await;
+            }
             self.offered
                 .lock()
                 .unwrap()
@@ -1056,6 +1100,36 @@ mod tests {
         assert!(offered
             .iter()
             .all(|tools| tools.iter().any(|t| t == "read_file")));
+    }
+
+    /// `#553`: the runtime cancels by dropping the future, so `call_scoped` never reached the code
+    /// that closes the ledger and the row stayed `running` — a run nothing could ever cancel.
+    #[tokio::test]
+    async fn a_dropped_flare_call_closes_its_run_as_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::hanging();
+        let (tool, store) = harness(dir.path(), Arc::clone(&provider), FlaresConfig::default());
+        let scope = crate::tools::RunScope::new("lead");
+        let call = CallScope {
+            approver: &DenyAll,
+            run: &scope,
+            registry: &ToolRegistry::new(4096),
+            call_id: None,
+        };
+        let mut fut = Box::pin(tool.call_scoped(json!({"jobs": [{"prompt": "one"}]}), &call));
+        // One poll writes the ledger row and gets the job in flight; then the future is dropped,
+        // which is exactly what `select!` does when the run is cancelled.
+        assert!(
+            futures_util::poll!(fut.as_mut()).is_pending(),
+            "the job must still be running for this to be a cancellation"
+        );
+        drop(fut);
+
+        let run = &store.flare_runs(10).unwrap()[0];
+        assert_eq!(
+            run.state, "cancelled",
+            "a dropped run is not left `running` for ever"
+        );
     }
 
     #[tokio::test]
