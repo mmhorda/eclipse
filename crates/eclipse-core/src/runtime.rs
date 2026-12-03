@@ -3487,7 +3487,7 @@ Rules, and an answer that breaks them is thrown away whole:
                 outcomes = pending => outcomes,
             };
             let mut deferred: Vec<crate::approvals::Pending> = Vec::new();
-            for (call, outcome) in calls.iter().zip(outcomes) {
+            for (ord, (call, outcome)) in calls.iter().zip(outcomes).enumerate() {
                 let name = &call.function.name;
                 // Nobody answered the gate for this call: it did not run and it has no result to
                 // show. What the other calls of the turn did is still committed — they really ran —
@@ -3502,12 +3502,14 @@ Rules, and an answer that breaks them is thrown away whole:
                     // Written now, not after the batch: a later call in this turn can end the run
                     // through a hook's `Stop`, the malformed-call guard or a store error, and a
                     // vector that is only recorded at the end loses the one intent this table
-                    // exists to keep. The rows are `ON CONFLICT DO NOTHING`, so a second write is
-                    // the same write.
-                    crate::approvals::record(
+                    // exists to keep. Each call carries its own position in the message — written
+                    // at 0, a second deferred call of the same turn collides with the first and
+                    // `ON CONFLICT DO NOTHING` swallows it (#547).
+                    crate::approvals::record_at(
                         &self.store,
                         session_id,
                         reply_seq,
+                        ord,
                         std::slice::from_ref(&pending),
                     )?;
                     deferred.push(pending);
@@ -6028,6 +6030,45 @@ mod tests {
         );
         assert_eq!(rows[0].call.call_id, "c1");
         assert!(rows[0].is_waiting());
+    }
+
+    /// Two calls of one assistant message that both stop at the gate are two rows, not one. Each
+    /// is written on its own so a later call cannot end the turn and lose an earlier intent, and
+    /// the position each is written at has to be its own — a second write at 0 collides with the
+    /// first and `ON CONFLICT DO NOTHING` swallows it (#547).
+    #[tokio::test]
+    async fn a_second_deferred_call_in_one_turn_is_recorded_beside_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reply = write_call("c1", "one.txt");
+        reply.tool_calls.push(crate::message::ToolCall {
+            id: "c2".into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "write_file".into(),
+                arguments: r#"{"path":"two.txt","content":"also deferred"}"#.into(),
+            },
+        });
+        let a = agent(Scripted::new(vec![reply]), dir.path(), 4);
+
+        let err = a
+            .run(Some("s1"), "write two files", &Defer, &|_| {})
+            .await
+            .expect_err("nobody answered the gate");
+        match err {
+            Error::AwaitingApproval(w) => assert_eq!(w.calls, 2, "{}", w.hint()),
+            other => panic!("expected two cards, got {other}"),
+        }
+
+        let rows = a.store().pending_calls("s1").unwrap();
+        let ids: Vec<&str> = rows.iter().map(|r| r.call.call_id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["c1", "c2"],
+            "both calls of the turn are on record: {rows:?}"
+        );
+        let ords: Vec<usize> = rows.iter().map(|r| r.ord).collect();
+        assert_eq!(ords, [0, 1], "each call keeps its own position");
+        assert!(rows.iter().all(|r| r.is_waiting()));
     }
 
     #[tokio::test]

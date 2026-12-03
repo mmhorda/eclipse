@@ -169,6 +169,22 @@ pub fn record(store: &SessionStore, session: &str, seq: i64, calls: &[Pending]) 
     store.record_pending(session, seq, calls)
 }
 
+/// Record `calls` as pending, starting at `ord` — the position `calls[0]` holds in the assistant
+/// message that carried it.
+///
+/// A caller that records a turn's deferred calls one at a time must pass each call's own position.
+/// `ord` is half the row's key, so writing them all at 0 makes the second one collide with the
+/// first and `ON CONFLICT DO NOTHING` drops it (#547).
+pub fn record_at(
+    store: &SessionStore,
+    session: &str,
+    seq: i64,
+    ord: usize,
+    calls: &[Pending],
+) -> Result<()> {
+    store.record_pending_at(session, seq, ord, calls)
+}
+
 /// The calls waiting for an answer, oldest first.
 pub fn waiting(store: &SessionStore, session: &str) -> Result<Vec<PendingCall>> {
     Ok(store
