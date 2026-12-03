@@ -3689,13 +3689,14 @@ struct ChatRequest {
 /// the model's own `read_file` is what confines a path to the workspace; `url` is a link, spelled
 /// out the same way, because `fetch` is the tool that knows what to do with one.
 ///
-/// `image` and `audio` are refused rather than accepted and quietly dropped: the wire has no part
-/// for either yet (`docs/TODO.md`, "the auxiliaries"), so a picture would arrive as a filename and
-/// the model would answer as if it had seen something.
+/// `image` travels as the message's own part (`#346`); `audio` and anything else are refused rather
+/// than accepted and quietly dropped, because the wire has no part for them yet (`docs/TODO.md`,
+/// "the auxiliaries") — a sound file would arrive as a filename and the model would answer as if it
+/// had heard something.
 #[derive(Debug, Deserialize)]
 struct Attachment {
-    /// `text`, `path` or `url`. A row the page disables sends nothing, so a fourth kind is a bug
-    /// on the page's side and is refused by name.
+    /// `text`, `path`, `url` or `image`. A row the page disables sends nothing, so a kind outside
+    /// that list is a bug on the page's side and is refused by name.
     kind: String,
     /// What the chip is labelled with, and what the composed line quotes. Optional for `path` and
     /// `url`, where the value is its own name.

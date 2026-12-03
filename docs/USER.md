@@ -4384,7 +4384,7 @@ the top of this file).
   terminal uses, so a verb cannot mean one thing here and another there. A command is a row in the
   transcript, not a turn: no request goes to the model, no tokens are spent, and nothing is written
   to a session — `/archive` writes the one column it is named for and says so.
-  A verb the terminal has and this page does not — `/resume`, `/bg`, `/yolo` — says so in the table's
+  A verb the terminal has and this page does not — `/resume`, `/bg` — says so in the table's
   own words instead of becoming a question about resumes. `!command` is the one terminal *keystroke*
   this page refuses outright, and the refusal is deliberate: read the reasons in [the bang section](#command-a-shell-command-that-is-not-a-turn). A `/` word the table does not know is
   refused with `unknown command; try /help`, exactly as the REPL refuses it, so the two surfaces
@@ -4443,9 +4443,10 @@ the top of this file).
   allowed and sometimes exactly right, but it is a different act from writing `USER.md`: the agent
   deduplicates what it later learns against what is in there, so a stale line you leave behind gets
   refused as a duplicate when it tries to write the same thing again.
-- **`/yolo` is not here yet.** Turning the approval cards off is a promise that has to be *visible*
-  — the terminal paints an amber word on the bar — and this page has nowhere to show it, so the
-  verb stays in the terminal until the page can say so (#285).
+- **`/yolo` is here, and it says so.** The switch is server-side — one `eclipse-web` serves every
+  open tab — so the stats row carries a `YOLO` chip in the alert colour while it is on, and a reload
+  shows what is actually in force rather than forgetting a mode that still is. The chip is the
+  promise the terminal keeps with its amber word: approvals off *visibly*, or not at all (#285).
 - **One palette, two surfaces.** The dashboard is the terminal's amber, not a blue of its own:
   `crates/eclipse-core/src/palette.rs` is the only place a brand or semantic colour is written
   down. The full-screen interface converts those triples to terminal colours and the page is handed
