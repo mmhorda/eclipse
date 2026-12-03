@@ -108,7 +108,24 @@ impl Sandbox {
     /// Whether a mode that promised containment will refuse instead of running at all. True only
     /// for `fs` without bubblewrap; `process` degrades instead.
     pub fn refuses(&self) -> bool {
-        self.mode == ShellIsolate::Fs && self.bwrap.is_none()
+        self.refusal().is_some()
+    }
+
+    /// The refusal a mode owes when it cannot be honoured, as the error the tool returns, or
+    /// `None` when a command may run. One place, because three tools now ask it: `shell`,
+    /// `script` and `execute_code` all start a process and all answer to the same policy (#550).
+    pub fn refusal(&self) -> Option<ToolError> {
+        (self.mode == ShellIsolate::Fs && self.bwrap.is_none()).then(|| {
+            ToolError::Failed(
+                "[tools] shell_isolate = \"fs\" makes the filesystem read-only, and that needs \
+                 bubblewrap, which is not on PATH, so the command was not run. Install it \
+                 (Debian/Ubuntu: `sudo apt install bubblewrap`, Fedora: `sudo dnf install \
+                 bubblewrap`, Arch: `sudo pacman -S bubblewrap`), or use shell_isolate = \
+                 \"process\" for a namespace without the filesystem scoping. Running uncontained \
+                 instead is not something this profile asked for."
+                    .to_string(),
+            )
+        })
     }
 
     /// Whether isolation was asked for and could not be given: the run happens anyway, and the
@@ -156,6 +173,21 @@ impl Sandbox {
     /// `cwd` is passed to bubblewrap rather than left to the caller so the directory is resolved
     /// inside the namespace, which is the only place it is guaranteed to mean the same thing.
     pub fn plan(&self, program: &OsStr, args: &[OsString], cwd: &Path) -> Result<Plan, ToolError> {
+        self.plan_with(program, args, cwd, &[])
+    }
+
+    /// [`Sandbox::plan`] with extra directories bound read-write at their own path under `fs`.
+    ///
+    /// The tool bridge is why this exists: its socket is created after the sandbox is built, so a
+    /// contained child can only reach it if the run binds the socket's directory (#550). Under
+    /// `process` the whole filesystem is already there, and under `off` nothing is wrapped.
+    pub fn plan_with(
+        &self,
+        program: &OsStr,
+        args: &[OsString],
+        cwd: &Path,
+        extra_rw: &[PathBuf],
+    ) -> Result<Plan, ToolError> {
         if !self.is_on() {
             return Ok(Plan {
                 program: program.to_owned(),
@@ -166,16 +198,8 @@ impl Sandbox {
         // refusal: running the command anyway would be the one outcome the mode exists to
         // prevent. `process` promises only what it can — the run still happens, and
         // `degraded()` makes the caller say so in the result rather than in a comment.
-        if self.mode == ShellIsolate::Fs && self.bwrap.is_none() {
-            return Err(ToolError::Failed(
-                "[tools] shell_isolate = \"fs\" makes the filesystem read-only, and that needs \
-                 bubblewrap, which is not on PATH, so the command was not run. Install it \
-                 (Debian/Ubuntu: `sudo apt install bubblewrap`, Fedora: `sudo dnf install \
-                 bubblewrap`, Arch: `sudo pacman -S bubblewrap`), or use shell_isolate = \
-                 \"process\" for a namespace without the filesystem scoping. Running uncontained \
-                 instead is not something this profile asked for."
-                    .to_string(),
-            ));
+        if let Some(why) = self.refusal() {
+            return Err(why);
         }
         let Some(bwrap) = &self.bwrap else {
             // `process` without the package: run it plainly. The caller appends the note.
@@ -216,6 +240,14 @@ impl Sandbox {
                         a.push(dir.as_os_str().to_owned());
                         a.push(dir.as_os_str().to_owned());
                     }
+                }
+                // Paths the caller created after the sandbox was built — the tool bridge's socket
+                // directory, in practice. The child is told the path by environment variable, so
+                // the mount has to be at the same path it was told (#550).
+                for dir in extra_rw.iter().filter(|d| d.is_dir()) {
+                    a.push("--bind".into());
+                    a.push(dir.as_os_str().to_owned());
+                    a.push(dir.as_os_str().to_owned());
                 }
                 // Bound first, emptied after: mounts stack, so a bind of a parent would cover a
                 // tmpfs put over its child. The hide list wins even inside the workspace, which
@@ -424,6 +456,35 @@ mod tests {
             .collect();
         assert!(binds.iter().any(|p| *p == "/w") || !Path::new("/w").is_dir());
         assert!(a.contains(&"--unshare-pid".to_string()));
+    }
+
+    #[test]
+    fn a_path_the_caller_added_is_bound_read_write_in_fs_mode() {
+        // The tool bridge creates its socket after the sandbox does, so the run has to be able to
+        // bind that directory: without it the child is told a path that does not exist where it
+        // runs, and `eclipse tool` inside a script has no bridge to call (#550).
+        let extra = tempfile::tempdir().unwrap();
+        let sb = Sandbox::new(&cfg(ShellIsolate::Fs), Path::new("/w"), None);
+        if sb.bwrap.is_none() {
+            return;
+        }
+        let plan = sb
+            .plan_with(
+                OsStr::new("sh"),
+                &[],
+                extra.path(),
+                &[extra.path().to_path_buf()],
+            )
+            .unwrap();
+        let a = strings(&plan.args);
+        assert!(
+            a.windows(3).any(|w| {
+                w[0] == "--bind"
+                    && Path::new(&w[1]) == extra.path()
+                    && Path::new(&w[2]) == extra.path()
+            }),
+            "the extra directory is bound at its own path: {a:?}"
+        );
     }
 
     #[test]
