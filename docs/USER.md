@@ -35,11 +35,13 @@ repository; where something is approximate or missing, it says so.
 - a client for **any OpenAI-compatible `/chat/completions` endpoint that you
   configure**: a local server or a hosted one. Nothing is baked in: there is no default
   endpoint, model or key;
-- an agent loop with thirteen built-in tools, each with a policy you set (`deny`, `ask` or
-  `allow`): `read_file`, `write_file`, `patch`, `shell`, `fetch`, `script`, `execute_code`,
-  `delegate`, `memory`, `skill_view`, `skill_manage`, `session_search`, `cronjob_manage` (the last
-  four appear only when there is something for them to do — `skills` when skills exist, the cron
-  tool when `[cron]` is on);
+- an agent loop with fourteen built-in tools, thirteen of them with a policy you set (`deny`,
+  `ask` or `allow`): `read_file`, `write_file`, `patch`, `shell`, `fetch`, `script`,
+  `execute_code`, `delegate`, `memory`, `skill_view`, `skill_manage`, `session_search`,
+  `cronjob_manage` (the last four appear only when there is something for them to do — `skills`
+  when skills exist, the cron tool when `[cron]` is on) — and `plan`, the steps of the job in
+  hand, kept per session with which one is being done. `plan` writes one row in the session store
+  and nothing else, so there is nothing for a policy to refuse: it is always on;
 - a conversation store: one SQLite database under your state directory
   (`<state>/sessions/sessions.db`, WAL, `0600`), with full-text search over transcripts. Sessions
   written by older builds as `<id>.jsonl` are imported once and left on disk.
