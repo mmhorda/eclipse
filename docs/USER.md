@@ -524,9 +524,11 @@ $ eclipse config unset provider.model      # comments the line out; the default 
 
 Three things to know about a write:
 
-- **It is proved before it lands.** The edited document is parsed again, and if the loader would
-  reject the result the file is left exactly as it was and the command says why. A value that
-  cannot be loaded cannot be saved.
+- **It is proved before it lands.** The edited document is *loaded* — not merely parsed — from a
+  copy beside the file before it replaces the one that works, so every check a start makes runs
+  first (route names, context bounds, bot names, hooks), not just the ones a bare parse sees. If the
+  loader would reject the result the file is left exactly as it was and the command says why. A
+  value that cannot be loaded cannot be saved.
 - **A key nothing reads is refused by name**, with the closest keys this build does read. That is
   the same catalogue `config check` compares the file against, so the two cannot disagree.
 - **Comments survive.** The write edits the text rather than re-serialising the document, so the

@@ -4423,6 +4423,39 @@ fn config_set_changes_one_key_and_leaves_the_rest_of_the_file_alone() {
     );
 }
 
+/// `#596` on the command line: `config set` saved the file and only then loaded it, so an edit the
+/// *loader* refuses — `provider.fallback` naming a route that does not exist, which `parse_text`
+/// does not check — left a config the next command could not read at all.
+#[test]
+fn config_set_refuses_a_value_the_loader_would_reject_and_writes_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(run(home.path(), &["config", "init"]).status.success());
+    let path = home.path().join(".eclipse/config.toml");
+    assert!(
+        run(home.path(), &["config", "set", "provider.model", "kept"])
+            .status
+            .success()
+    );
+    let before = std::fs::read_to_string(&path).unwrap();
+
+    let out = run(
+        home.path(),
+        &["config", "set", "provider.fallback", "[\"nope\"]"],
+    );
+    assert!(!out.status.success(), "an unloadable value was accepted");
+    let said = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(said.contains("nothing was saved"), "{said}");
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        before,
+        "the file is untouched"
+    );
+    assert!(
+        stdout(&run(home.path(), &["config", "keys"])).contains("provider.model = \"kept\""),
+        "and the config still loads"
+    );
+}
+
 #[test]
 fn config_show_says_which_hooks_run_and_where_they_are_wired() {
     let home = tempfile::tempdir().unwrap();
