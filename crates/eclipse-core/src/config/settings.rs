@@ -490,7 +490,10 @@ pub fn about(path: &str) -> &'static str {
         ("gateway.api_session_ttl_hours", "How long a session made by `POST /v1/chat/completions` is kept"),
         ("gateway.check_interval_hours", "How often the gateway runs the update check and logs what it found"),
         // [hooks]
-        ("hooks.order", "The order hooks run in, by name; a hook not named runs after the ones that are"),
+        // An unlisted hook does not run at all (`hooks.rs`: it is drawn as "(off)"), which is the
+        // opposite of what this sentence used to say — an operator who wrote
+        // `order = ["recall-sessions"]` from it silently turned `redact-secrets` off (#537).
+        ("hooks.order", "The hooks that run, and in what order, by name; one that is not listed does not run, and `[]` runs none"),
         // [plugins]
         ("plugins.dir", "Root of the shared plugin directory (default `<config_dir>/plugins`)"),
         ("plugins.enabled", "The plugins to load, by directory name; one that is not listed loads only as a wire profile"),
@@ -904,6 +907,14 @@ mod tests {
                 s.path()
             );
         }
+        // `#537`: the catalogue said a hook that is not named runs *after* the ones that are,
+        // while the loader does not run it at all — so `order = ["recall-sessions"]` written from
+        // that sentence silently turned `redact-secrets` off.
+        assert!(
+            about("hooks.order").contains("does not run"),
+            "{}",
+            about("hooks.order")
+        );
         assert_eq!(choices("cli.approval"), &["ask", "auto"]);
         assert_eq!(choices("tools.read_file"), &["deny", "ask", "allow"]);
         assert!(choices("provider.model").is_empty());

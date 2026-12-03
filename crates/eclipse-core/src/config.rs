@@ -1685,7 +1685,13 @@ impl Config {
         let profile = profile
             .map(str::to_string)
             .or_else(|| env("ECLIPSE_PROFILE"))
-            .filter(|p| !p.trim().is_empty());
+            .filter(|p| !p.trim().is_empty())
+            // `default` is the base config, not a profile with a directory of its own. `state_dir_for`
+            // and `Where` already read it that way while `context_dir` and this loader did not, so
+            // `--profile default`, `ECLIPSE_PROFILE=default` and `[web] default_profile = "default"`
+            // detached memory and scripts into `profiles/default/` and left state in the root — one
+            // install split across two directories (#544).
+            .filter(|p| p != "default");
         if let Some(name) = &profile {
             validate_profile_name(name)?;
         }
@@ -1814,15 +1820,18 @@ impl Config {
     /// sensibly be the key for every route in a chain. A named route takes its key from its
     /// own `api_key_env`.
     pub fn apply_env(&mut self, env: EnvFn) {
-        if let Some(v) = env("ECLIPSE_BASE_URL") {
-            self.provider.base_url = v;
-        }
-        if let Some(v) = env("ECLIPSE_MODEL") {
-            self.provider.model = v;
-        }
-        // Only when `[provider]` is in use: a config that is all routes must not grow a
-        // phantom `default` route because the shell happened to export a key.
-        if self.provider.declares_connection() {
+        // Only when `[provider]` is in use, or when the file has no routes at all. All three
+        // variables describe the `default` route, so applying one to a routes-only config invented
+        // a `default` route that its `fallback` does not name, and `validate_routes` then refused a
+        // file that loads fine from a clean shell (#543). `ECLIPSE_API_KEY` was already guarded for
+        // exactly this reason; the other two were not.
+        if self.provider.route.is_empty() || self.provider.declares_connection() {
+            if let Some(v) = env("ECLIPSE_BASE_URL") {
+                self.provider.base_url = v;
+            }
+            if let Some(v) = env("ECLIPSE_MODEL") {
+                self.provider.model = v;
+            }
             apply_key_env(&mut self.provider, env, env("ECLIPSE_API_KEY"));
         }
         for route in &mut self.provider.route {
@@ -2152,9 +2161,18 @@ impl Config {
     pub fn bot_memory(&self, env: EnvFn, name: &str, bot: &BotConfig) -> Option<PathBuf> {
         match bot.memory.as_deref().filter(|m| !m.trim().is_empty()) {
             Some(m) => self.bot_file(env, m),
-            None => self
-                .memory_dir(env)
-                .map(|dir| dir.join("bots").join(name).join(&self.user.memory_file)),
+            None => {
+                // The file *name*, never the configured path: `[user] memory_file` may be absolute
+                // and `Path::join` discards the prefix for one, which handed every bot the
+                // operator's own `MEMORY.md` — the one thing this function exists to prevent
+                // (#542).
+                let file = std::path::Path::new(&self.user.memory_file)
+                    .file_name()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| PathBuf::from("MEMORY.md"));
+                self.memory_dir(env)
+                    .map(|dir| dir.join("bots").join(name).join(file))
+            }
         }
     }
 
@@ -2197,9 +2215,11 @@ impl Config {
     /// The directory this profile's own files live in: `<config>/profiles/<name>` for a named
     /// profile, the config directory itself for the default one.
     pub fn context_dir(&self, env: EnvFn) -> Option<PathBuf> {
-        match &self.profile {
-            Some(name) => profile_dir(env, name),
-            None => config_path(env)
+        match self.profile.as_deref() {
+            // The backstop for a `Config` built without going through the loader: `default` means
+            // the base config here too, which is what [`state_dir_for`] already says (#544).
+            Some(name) if name != "default" => profile_dir(env, name),
+            _ => config_path(env)
                 .and_then(|p| p.parent().map(Path::to_path_buf))
                 .or_else(|| config_dir(env)),
         }
@@ -3701,6 +3721,87 @@ total_iterations = 2
         assert_eq!(cfg.flares.concurrency(), 1);
         assert_eq!(cfg.flares.per_flare(), 1);
         assert_eq!(cfg.flares.budget(), 2);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // `#542`, `#543`, `#544`: three places where a path or a variable from outside the file was
+    // applied without asking whether the file had room for it.
+    // ---------------------------------------------------------------------------------------
+
+    fn home_env(k: &str) -> Option<String> {
+        (k == "HOME").then(|| "/home/op".to_string())
+    }
+
+    /// `#542`: `[user] memory_file` may be absolute, and `Path::join` discards the prefix for one —
+    /// so every bot read and wrote the operator's own `MEMORY.md`, the one thing `bot_memory`'s
+    /// own doc says must not be shared.
+    #[test]
+    fn a_bot_gets_its_own_memory_even_when_the_operator_names_an_absolute_file() {
+        let mut cfg = Config::default();
+        cfg.user.memory_file = "/srv/notes/MEMORY.md".to_string();
+        let path = cfg
+            .bot_memory(&home_env, "triage", &crate::config::BotConfig::default())
+            .expect("a home directory is known");
+        assert!(
+            path.ends_with("bots/triage/MEMORY.md"),
+            "{}",
+            path.display()
+        );
+        assert!(
+            !path.starts_with("/srv/notes"),
+            "the absolute path is not a bot's memory: {}",
+            path.display()
+        );
+    }
+
+    /// `#543`: the three connection variables describe the `default` route. Applied to a config
+    /// that has only named routes, they invent a `default` that `fallback` does not name, and
+    /// `validate_routes` refuses a file that loads fine from a clean shell.
+    #[test]
+    fn an_exported_model_does_not_break_a_routes_only_config() {
+        let text = "\
+[provider]
+fallback = [\"local\"]
+
+[[provider.route]]
+name = \"local\"
+base_url = \"http://127.0.0.1:8080/v1\"
+model = \"m\"
+";
+        let exported = |k: &str| match k {
+            "ECLIPSE_MODEL" => Some("from-the-shell".to_string()),
+            "ECLIPSE_BASE_URL" => Some("http://elsewhere.example/v1".to_string()),
+            _ => None,
+        };
+        let mut cfg = Config::from_toml_str(text).unwrap();
+        cfg.apply_env(&exported);
+        assert_eq!(cfg.route_names(), "local", "no phantom `default` route");
+        cfg.validate_routes()
+            .expect("a routes-only config still validates with variables exported");
+    }
+
+    /// `#544`: `default` is the base config, not a directory of its own. Read the other way,
+    /// `--profile default` split one install in two — memory and scripts under `profiles/default/`,
+    /// state in the root.
+    #[test]
+    fn the_default_profile_is_the_base_config() {
+        let plain = Config::default();
+        let named = Config {
+            profile: Some("default".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(named.context_dir(&home_env), plain.context_dir(&home_env));
+        assert_eq!(named.scripts_dir(&home_env), plain.scripts_dir(&home_env));
+        assert_eq!(
+            named.state_dir(&home_env).unwrap(),
+            plain.state_dir(&home_env).unwrap()
+        );
+        let dir = named.context_dir(&home_env).unwrap();
+        assert!(
+            !dir.ends_with("profiles/default"),
+            "`default` is not a profile directory: {}",
+            dir.display()
+        );
     }
 
     use super::*;
