@@ -375,6 +375,10 @@ pub struct AppState {
     /// Last model-reachability probe, cached so /healthz is not a slow request every hit.
     /// `(when, reachable)`; `None` when no probe has run yet.
     pub model_probe: Arc<std::sync::Mutex<Option<(std::time::Instant, bool)>>>,
+    /// Sessions with a `/loop` tick in flight in this process (`#173`). The file says a loop is
+    /// due; this says one of this gateway's own ticks has already picked it up, so a second sweep
+    /// does not start the same turn twice.
+    ticking: Mutex<std::collections::HashSet<String>>,
     /// Where the update badge is read from, when this process has an install to report on.
     /// `None` in unit tests and in a checkout with no marker: the page then shows nothing rather
     /// than inventing a version. A read, never a check — the gateway's schedule owns the network.
@@ -415,8 +419,25 @@ impl AppState {
             cron_root: None,
             config_writes: Arc::new(std::sync::Mutex::new(())),
             model_probe: Arc::new(std::sync::Mutex::default()),
+            ticking: Mutex::default(),
             update: None,
         }
+    }
+
+    /// Claim a session's loop tick for this process. `false` when another sweep already has it.
+    pub fn claim_tick(&self, session: &str) -> bool {
+        self.ticking
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session.to_string())
+    }
+
+    /// Release the claim. Called from the tick's own task, however it ended.
+    pub fn release_tick(&self, session: &str) {
+        self.ticking
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session);
     }
 
     /// Take one of the [`MAX_CONCURRENT_CHATS`] slots, or `None` when the cap is reached. The

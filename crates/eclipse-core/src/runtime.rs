@@ -2082,6 +2082,114 @@ Rules, and an answer that breaks them is thrown away whole:
         crate::compact::clean_judgement(reply.content.as_deref().unwrap_or_default(), &digest)
     }
 
+    /// `#173`: take a loop tick — or record that it was dropped because the session is busy.
+    ///
+    /// The busy test comes *before* the run: `flock` on the session, taken and released at once,
+    /// which is what `Duration::ZERO` means. `Ok(true)` means the caller may run, and the record
+    /// has not been touched; `Ok(false)` means the tick was recorded as skipped and saved, so a
+    /// busy session loses that tick and the next one still fires on schedule.
+    ///
+    /// It lives here, beside the run it guards, because all three fronts tick the same way: the
+    /// terminal's interface, the plain REPL and the dashboard's gateway differ in *when* they look,
+    /// never in what a tick is.
+    pub fn loop_tick_begin(
+        &self,
+        root: &std::path::Path,
+        state: &mut crate::loops::State,
+        now_ms: i64,
+    ) -> crate::Result<bool> {
+        if !self.store.is_busy(&state.session) {
+            return Ok(true);
+        }
+        state.record(
+            now_ms,
+            crate::loops::Outcome::Skipped("a run is in flight".into()),
+        );
+        crate::loops::save(root, state)?;
+        Ok(false)
+    }
+
+    /// `#173`: record what a tick's run did, and ask the `--until` question when there is one.
+    ///
+    /// The record is saved before the check, so a process that dies inside the check still has a
+    /// truthful `fired` count on disk. `result` carries the turn's last text on success (what the
+    /// check reads) and the reason on failure.
+    pub async fn loop_tick_end(
+        &self,
+        root: &std::path::Path,
+        state: &mut crate::loops::State,
+        now_ms: i64,
+        result: std::result::Result<Option<String>, String>,
+    ) -> crate::Result<()> {
+        let reply = match result {
+            Ok(reply) => {
+                state.record(now_ms, crate::loops::Outcome::Ran);
+                reply
+            }
+            Err(why) => {
+                state.record(now_ms, crate::loops::Outcome::Failed(why));
+                None
+            }
+        };
+        crate::loops::save(root, state)?;
+        if let Some(condition) = state.until.clone() {
+            if state.status == crate::loops::Status::Running {
+                match self.until_reached(&condition, reply.as_deref()).await {
+                    Ok(crate::loops::Verdict::Reached) => {
+                        state.end(crate::loops::Ended::Until);
+                    }
+                    Ok(crate::loops::Verdict::KeepGoing) => {}
+                    Ok(crate::loops::Verdict::Unreadable) => {
+                        state.note = Some(
+                            "the `--until` check answered with something that was not yes or no, \
+                             so the loop kept going"
+                                .into(),
+                        );
+                    }
+                    Err(why) => {
+                        state.note = Some(format!(
+                            "the `--until` check failed ({why}), so the loop kept going"
+                        ));
+                    }
+                }
+                crate::loops::save(root, state)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `#173`: ask one model one yes/no question about the reply a loop tick just produced.
+    ///
+    /// It goes to the aux route, on the same provider and the same timeout the judgement pass
+    /// uses — a check that spends the main model's context to answer "yes" is not a check. The
+    /// reply is redacted first, on the same rule as the digest: a tool result that happened to
+    /// contain a key does not leave this machine because a loop asked a question.
+    ///
+    /// Three answers, not two: [`crate::loops::Verdict::Unreadable`] is what a model that explains
+    /// itself gets, and the caller keeps looping rather than treating it as a no.
+    pub async fn until_reached(
+        &self,
+        condition: &str,
+        last_reply: Option<&str>,
+    ) -> std::result::Result<crate::loops::Verdict, String> {
+        let reply = last_reply.map(|text| crate::redact::redact(text, &[]).text);
+        let request = crate::loops::until_prompt(condition, reply.as_deref());
+        let answer =
+            match tokio::time::timeout(self.judge_timeout, self.aux.chat(&request, &[])).await {
+                Err(_) => {
+                    return Err(format!(
+                        "the `--until` call did not answer within {}s",
+                        self.judge_timeout.as_secs()
+                    ))
+                }
+                Ok(Err(e)) => return Err(format!("the `--until` call failed: {e}")),
+                Ok(Ok(answer)) => answer,
+            };
+        Ok(crate::loops::verdict(
+            answer.content.as_deref().unwrap_or_default(),
+        ))
+    }
+
     /// Deterministic and local: the same dropped turns produce the same bytes, so this can run
     /// on every request without costing a token or a round trip. `handoff_chars` bounds it, and
     /// the trim note stays underneath so the count of turns left out is still stated in the same

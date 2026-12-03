@@ -1741,6 +1741,47 @@ beside it.
   schedule shows up without a reload. Nothing is written until you press something: the page never
   edits a job behind you.
 
+## A prompt on a timer, in this session: `/loop`
+
+`/loop` is cron's opposite. A cron job is a **new** conversation on the systemd timer; a loop sends
+your prompt back into **this** conversation, so every tick carries what the last one produced —
+same session, same history, and the cost of that history is already paid.
+
+```
+/loop 2m check whether the build is green; only report if it changed
+/loop 5m summarise new mail --times 12
+/loop 10m is the deploy finished? --until the deploy is green
+/loop status            # what it is doing, how many ticks, when the next one is
+/loop pause | resume | stop
+```
+
+The interval is cron's grammar — `every 30m`, `hourly`, `daily 07:30` — plus the bare form
+everyone actually types: `2m`, `90s`, `1h`. `--times N` stops it after N ticks that ran. `--until
+<condition>` asks a small model (the `aux` route) one yes/no question after each tick and stops
+when the answer is yes. An answer that is not yes or no keeps it going and is recorded in
+`/loop status` — a loop does not end because a model rambled.
+
+**A tick that lands while a turn is already running is skipped, not queued.** `/loop status` counts
+the skips. A backlog of ticks arriving at once is a busy loop with a schedule's name on it.
+
+**Who keeps the clock depends on where you started it**, and that is the one thing worth knowing:
+
+| Where | Keeps ticking | Ends when |
+|---|---|---|
+| the full-screen interface (`eclipse`) | while you type, and while it sits idle | you quit the interface |
+| the dashboard (`/loop` in the composer) | with the tab closed — the gateway owns it | the gateway stops, `/loop stop`, or `--times`/`--until` |
+| `eclipse --plain` | between turns only | the REPL exits |
+
+That last row is not a bug. The plain REPL owns the keyboard with a blocking line editor, so a
+tick cannot print without landing on what you are typing; it waits for the turn boundary instead.
+For a loop that survives a closed terminal, run it in the full-screen interface or the dashboard —
+or ask for what cron does: a job in its own session on the systemd timer.
+
+A loop is one record per session, in `~/.eclipse/state/loops/<session-id>.json`. `eclipse sessions
+list` does not show it; `/loop status` in that session — or in the dashboard — reads the same file.
+A record left behind by a CLI that exited says so rather than counting down to a tick nobody is
+going to send.
+
 ## The gateway (`eclipse gateway`)
 
 The gateway is its own binary, `eclipse-gateway`: the dashboard's routes (from `eclipse-web`,

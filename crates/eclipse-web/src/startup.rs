@@ -192,6 +192,10 @@ pub async fn prepare(opts: &Options) -> Result<Prepared> {
 /// Bind and serve until Ctrl-C. The router is the caller's: the dashboard passes the
 /// dashboard router, the gateway passes the dashboard router with the API merged on.
 pub async fn serve(prepared: Prepared, router: axum::Router, banner: &str) -> Result<()> {
+    // `#173`: a loop started from the browser belongs to this process, not to the tab. The
+    // sweeper is started with the server and lives as long as it does, which is what makes
+    // `/loop` here a timer rather than a promise the window has to keep open.
+    crate::loops_gateway::spawn(prepared.state.clone());
     let listener = tokio::net::TcpListener::bind(prepared.addr)
         .await
         .with_context(|| format!("cannot bind {}", prepared.addr))?;

@@ -7,5 +7,6 @@
 
 pub mod app;
 pub mod calls;
+pub mod loops_gateway;
 pub mod startup;
 pub mod verb;

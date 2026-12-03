@@ -167,6 +167,16 @@ pub const COMMANDS: &[Command] = &[
         fronts: &[Tui, Repl],
     },
     Command {
+        name: "/loop",
+        aliases: &[],
+        args: Args::Shown("<interval> <prompt>"),
+        help: "send this prompt back into this session every interval (`status|pause|resume|stop`)",
+        // All three, and `Web` because the dashboard's gateway owns the timer there: a loop is the
+        // one command whose meaning depends on which process is holding it, and every front has a
+        // process. The line `/loop` answers with says which one.
+        fronts: &[Tui, Repl, Web],
+    },
+    Command {
         name: "/cron",
         aliases: &[],
         args: Args::Unshown,
@@ -536,6 +546,7 @@ mod tests {
                 "/id",
                 "/profile",
                 "/gateway",
+                "/loop",
                 "/cron",
                 "/reasoning",
                 "/settings",
@@ -568,6 +579,7 @@ mod tests {
                 "/id",
                 "/profile",
                 "/gateway",
+                "/loop",
                 "/cron",
                 "/reasoning",
                 "/settings",
@@ -661,6 +673,7 @@ mod tests {
                 "/id",
                 "/profile",
                 "/gateway",
+                "/loop",
                 "/cron",
                 "/reasoning",
                 "/settings",
@@ -750,6 +763,7 @@ mod tests {
                 "/new",
                 "/model",
                 "/id",
+                "/loop",
                 "/cron",
                 "/reasoning",
                 "/settings",

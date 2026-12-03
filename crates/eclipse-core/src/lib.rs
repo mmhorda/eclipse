@@ -19,6 +19,7 @@ pub mod hooks;
 pub mod html;
 pub mod http;
 pub mod interpolate;
+pub mod loops;
 pub mod mcp;
 pub mod memory;
 pub mod message;
