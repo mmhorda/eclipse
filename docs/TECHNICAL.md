@@ -3483,10 +3483,13 @@ agree today.
   lines plus the newest run file's first line — the summary is the run's, not a re-render of it.
 - **The scheduler line is not the gateway's state.** `eclipse-gateway` does not tick cron
   (`schedule.rs`), so gateway-down and nothing-firing are different facts. `cron_cli::scheduler`
-  reads the timer unit and its `default.target.wants` symlink (installed is not enabled) and the
+  reads the timer unit and its enable symlink (installed is not enabled) and the
   newest `last_started_ms` (evidence of a tick, not an intent), all from disk — no subprocess, so it
-  still answers when systemd is not the thing that is broken. `scheduler_note` is pure over those
-  three states.
+  still answers when systemd is not the thing that is broken. The symlink is looked for in the
+  `.wants` directory the unit's own `WantedBy=` names — `timers.target` for the unit
+  `install-timer` writes, `default.target` for one an older build installed — because either one is
+  a symlink systemd follows, and reading only the second reported every healthy install as dead
+  (`#600`). `scheduler_note` is pure over those three states.
 - **`cron logs`'s existence check moved into `log_text`**, so `/cron logs` cannot print "no runs yet"
   for a job that does not exist.
 - A new command moves the same six assertions as every other one: `COMMANDS` plus its three order
