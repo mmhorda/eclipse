@@ -79,6 +79,7 @@ alone) and `eclipse-gateway` (the dashboard and the `/v1` API in one process).
 | `skills` | Skills as files: the hand-written `SKILL.md` frontmatter parser, discovery across the four roots with shadowing by name, the prompt index under its budget, linked-file listing and `resolve_inside` (the one path-confinement rule for a skill's directory). Read-only; it knows nothing about tools or the prompt. |
 | `session` | `SessionStore`: one SQLite database per state directory, `title_source`/`title_note` beside each title (`derived < llm < user`, enforced by a `CASE` in the `UPDATE`), the naming claim, the `SessionLock` guard, listing, search (names first, then messages), delete, export, retention/prune/auto-prune, crash repair, the guarded migration that adds each column a later release needed. |
 | `commands` | The one slash-command table (`COMMANDS`) and everything derived from it: `lookup`, `matching`, `complete`, `parse`, `help`. Both terminal interfaces, `/help` and Tab completion read it, and so does the dashboard's parser — which is why it lives in core rather than in a front end, and why each row names its fronts as a list (`&[Tui, Repl, Web]`). See *One command table*. |
+| `attachments` | `#499`: pictures on disk — the original at full size under `<state_dir>/attachments/<session>/<sha256[:16]>-<name>.<ext>` and a working copy at or under 1.5 MiB for the wire, the header-only size reader for PNG/JPEG/WebP/GIF, the ImageMagick/Pillow/ffmpeg probe and its three command lines, and the least-recently-used byte budget. See *A picture keeps both its facts*. |
 | `goals` | `/goal` (`#172`): the typed line as a `Request`, the `Goal` record, the three-word judgement (`continue` / `done` / `blocked`), its prompt and its strict reader, and `manage` — the verb handling every front shares. Pure: the judgement call is `Agent::goal_after_turn`, the row is in `sessions.db`. See *`/goal`*. |
 | `loops` | `/loop` (`#173`): the typed line as a `Request`, one record per session (`State` in `<root>/state/loops/<session>.json`), and the decisions that need no clock of their own — `due`, `record`, `pause`/`resume`, the `--until` verdict and its prompt, and `manage` (the verb handling every front shares). No agent, no provider: the run belongs to the front, and `loop_tick_begin`/`loop_tick_end` in `runtime` are the two calls it makes back into the record. See *`/loop`*. |
 | `naming` | Two pure functions and one prompt: `derive` (first line, whitespace collapsed, 60 characters, cut at a word) and `clean_reply` (a JSON object, 1–8 words, one line, not the opening handed back). No store, no provider — so what counts as a usable name is testable without a model. |
@@ -1794,6 +1795,37 @@ install keeps its sessions when profiles are introduced. `[sessions] dir`, when 
 wins over both, and `sessions.dir` is not profile-aware (an explicit path is explicit).
 `Config::profile` is `#[serde(skip)]`, so it never appears in `config show` output — the CLI
 prints `# profile: <name>` as a comment instead.
+
+## A picture keeps both its facts (#499)
+
+A picture rides in every later request of the session, so a 2 MiB ceiling on what goes on the wire
+([`message::MAX_PICTURE_BYTES`]) is right. Applying that ceiling to the *file someone attached* was
+not: an 18 MB photo could not enter the conversation at all. The two facts — a small payload and
+the original file — do not conflict, so both are kept.
+
+- **Attach** accepts up to 32 MiB ([`message::MAX_UPLOAD_BYTES`]); the wire limit is applied to what
+  is *sent*, not to what is *accepted*.
+- **The store** (`attachments::Store`) writes the upload byte-for-byte under
+  `<state_dir>/attachments/<session>/<sha256[:16]>-<name>.<ext>`: mode 0600 in a 0700 directory, the
+  hash in the name so a re-sent picture costs a touch and two sessions' copies stay distinct. The
+  original is never modified — the test compares the stored bytes with the upload.
+- **The working copy** is derived beside it (`…-2048.png`) when the upload is over
+  [`attachments::COPY_TARGET_BYTES`] (1.5 MiB, so the base64 has headroom). Shrunk to a 2048 px
+  longest edge and then by quality, because resolution is what a model reads; PNG stays PNG
+  (re-encoding a screenshot as JPEG rings around text, which is what the model was asked about) and
+  JPEG stays JPEG at q88. Under the target there is no second file at all: the original *is* the
+  working copy (`Stored::resized == false`), which is the screenshot case.
+- **Where the shrink comes from**: `magick`/`convert`, else `python3` with Pillow, else `ffmpeg`,
+  probed once per `Store` and named in the refusal when none is installed. A missing helper never
+  loses the original — the file is already on disk by the time the copy is attempted.
+- **Settling happens in `run_checked`**, before the user message is stored, so the stored turn
+  carries the copy and the *history* is small too — this is the point of doing it there rather than
+  at request time.
+- **The message says both facts**: one line naming the copy as a copy, the original's path, its
+  size in bytes and its pixel dimensions, so `read_file` or `shell` can reach the real thing.
+- **The budget** (`[attachments] max_total_bytes`, 2 GiB) is least-recently-used across sessions:
+  prune the oldest files first, and only refuse the attach when pruning cannot free enough — with a
+  sentence that names the budget. `sessions delete` removes the session's directory.
 
 ## `/goal`: a standing goal, judged after every turn (#172)
 

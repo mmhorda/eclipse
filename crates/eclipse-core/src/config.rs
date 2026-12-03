@@ -1218,6 +1218,33 @@ impl fmt::Debug for WebConfig {
     }
 }
 
+/// `[attachments]`: where the pictures someone attaches are kept (`#499`).
+///
+/// A picture has two facts that used to conflict — the original file, and a small payload the wire
+/// will carry — and keeping both means keeping files. These are the two decisions that follow: where
+/// they go, and how much room they may take.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AttachmentsConfig {
+    /// Where pictures are stored. `None` means `<state_dir>/attachments` — not the workspace,
+    /// which the agent writes to (a `write_file` could clobber a photo, and `git status` in a
+    /// project should not list someone's holiday snap), and not a temp directory, which is pruned.
+    pub dir: Option<PathBuf>,
+    /// Ceiling for everything kept, in bytes. The oldest files are pruned when an attach would
+    /// exceed it; only if pruning cannot free enough is the attach refused. 0 = no ceiling, which
+    /// is the one setting here worth being deliberate about.
+    pub max_total_bytes: u64,
+}
+
+impl Default for AttachmentsConfig {
+    fn default() -> Self {
+        Self {
+            dir: None,
+            max_total_bytes: 2 * 1024 * 1024 * 1024,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -1232,6 +1259,7 @@ pub struct Config {
     pub agent: AgentConfig,
     pub tools: ToolsConfig,
     pub sessions: SessionsConfig,
+    pub attachments: AttachmentsConfig,
     pub plugins: PluginsConfig,
     pub web: WebConfig,
     pub gateway: GatewayConfig,
@@ -1877,6 +1905,17 @@ impl Config {
         Ok(self.state_dir(env)?.join("sessions"))
     }
 
+    /// Where attached pictures are kept (`#499`): the override, else `<state_dir>/attachments`.
+    ///
+    /// `None` when neither can be worked out — no `HOME`, no `ECLIPSE_HOME` and no override — which
+    /// the caller reports rather than guessing a directory the agent would write to.
+    pub fn attachments_dir(&self, env: EnvFn) -> Option<PathBuf> {
+        if let Some(dir) = &self.attachments.dir {
+            return Some(expand_tilde(dir, env));
+        }
+        self.state_dir(env).ok().map(|d| d.join("attachments"))
+    }
+
     /// The four answers a person needs when a profile surprises them: which profile, from which
     /// file, under which home, writing sessions where.
     ///
@@ -2197,8 +2236,21 @@ fn shipped_text(spelling: &str) -> String {
 
 /// The order sections appear in the file: the ones a new install edits first, first.
 const SECTION_ORDER: &[&str] = &[
-    "provider", "agent", "tools", "sessions", "context", "plugins", "cli", "web", "gateway",
-    "update", "hooks", "user", "skills", "vision",
+    "provider",
+    "agent",
+    "tools",
+    "sessions",
+    "attachments",
+    "context",
+    "plugins",
+    "cli",
+    "web",
+    "gateway",
+    "update",
+    "hooks",
+    "user",
+    "skills",
+    "vision",
 ];
 
 /// The shipped `config.toml`: every setting this build reads, and no prose.

@@ -2,6 +2,7 @@
 
 pub mod approvals;
 pub mod atomic;
+pub mod attachments;
 pub mod auth;
 pub mod cancel;
 pub mod cassette;

@@ -224,6 +224,7 @@ pub(crate) const ABSENT_BY_DEFAULT: &[(&str, &str, Kind)] = &[
     ("agent", "output_schema", Kind::Str),
     ("tools", "workspace_root", Kind::Str),
     ("sessions", "dir", Kind::Str),
+    ("attachments", "dir", Kind::Str),
     ("plugins", "dir", Kind::Str),
     ("plugins", "mcp_timeout_secs", Kind::Integer),
     ("web", "auth_token", Kind::Str),
@@ -517,6 +518,15 @@ pub fn about(path: &str) -> &'static str {
         ("provider.tool_choice", "`auto`, `none`, `required`, or one tool's name"),
         ("provider.top_p", "Nucleus sampling: draw from the smallest set of tokens holding this much probability"),
         ("provider.vision", "Declare whether this route's model can see images (overrides the wire profile)"),
+        // [attachments]
+        (
+            "attachments.dir",
+            "Where attached pictures are stored; defaults to `<state_dir>/attachments`"
+        ),
+        (
+            "attachments.max_total_bytes",
+            "Ceiling for every picture kept on disk, in bytes; the oldest are pruned when an attach would exceed it, and only then is an attach refused (0 = no ceiling)"
+        ),
         // [sessions]
         ("sessions.auto_prune", "Apply the retention limits when the CLI starts, before the first prompt"),
         ("sessions.autotitle", "Name sessions: a name derived from the opening message, plus at most one small-model call"),

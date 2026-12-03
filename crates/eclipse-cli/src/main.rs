@@ -3995,6 +3995,15 @@ async fn real_main() -> Result<()> {
                 }
                 SessionsCmd::Delete { id } => {
                     store.delete(id)?;
+                    // `#499`: the pictures kept for it go too — an original nobody can reach from a
+                    // session that no longer exists is just disk.
+                    if let Some(dir) = cfg.attachments_dir(&process_env) {
+                        let _ = eclipse_core::attachments::Store::new(
+                            dir,
+                            cfg.attachments.max_total_bytes,
+                        )
+                        .forget(id);
+                    }
                     println!("{} session {id}", style.green("deleted"));
                 }
                 SessionsCmd::Prune {
