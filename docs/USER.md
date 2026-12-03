@@ -339,7 +339,7 @@ order:
 | API key | written to `.env` as `ECLIPSE_API_KEY`; the config only names the variable. Empty for a local server that wants none |
 | Model | `provider.model`. If the server answers `GET /models` the wizard lists what it serves and a number picks from the list; otherwise type the name |
 | Wire profile | `provider.profile` — `openai` for almost everything, `llamacpp` for llama.cpp's quirks |
-| Tool permissions | `standard` (ask before writes/shell/fetch, the default), `read-only` (only `read_file`), or `trusting` (everything allowed) |
+| Tool permissions | `standard` (ask before writes/shell/fetch, the default), `read-only` (only `read_file`), or `trusting` (everything allowed). Enter keeps the four policies the file already has: the offered default is derived from `tools.shell` alone, so a hand-set `deny` on any other tool survives. Picking a preset writes all four |
 | Dashboard | whether the wizard sets up and tells you about `eclipse-web`. The login token goes to `.env` either way, because the starter config refers to it |
 
 Every answer defaults to what is already there, so running it a second time changes one thing
