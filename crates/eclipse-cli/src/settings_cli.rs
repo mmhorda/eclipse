@@ -57,6 +57,13 @@ pub(crate) fn shown(s: &config::Setting) -> String {
 ///
 /// `value` is what a person typed: read as TOML when it parses and as a string when it does not,
 /// which is the rule `config set` follows because the two share `parse_value`.
+///
+/// Nothing is written until a copy of the edited file has *loaded*. `set_in_text` already parses the
+/// text it produces, but `parse_text` runs none of the checks the loader runs — `validate_routes`,
+/// `context.validate`, `validate_bots` — so an edit the next start would refuse was saved over the
+/// file that worked, and the refusal arrived as "written, but the file no longer loads" with the
+/// working config already gone (`#596`, `#540`). The guard that cannot go stale is the loader
+/// itself, so the text is loaded from a copy.
 pub fn set_one(
     path: &Path,
     profile: Option<&str>,
@@ -66,9 +73,14 @@ pub fn set_one(
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let typed = config::parse_value(value);
     let edited = config::set_in_text(&text, key, &typed)?;
+    let cfg = load_before_saving(path, &edited, |p| {
+        Ok(Config::load_with_profile(
+            Some(p),
+            profile,
+            &config::process_env,
+        )?)
+    })?;
     config::save_config_text(path, &edited).map_err(|e| e.to_string())?;
-    let cfg = Config::load_with_profile(Some(path), profile, &config::process_env)
-        .map_err(|e| format!("written, but the file no longer loads: {e}"))?;
     let setting = cfg
         .setting(key)
         .ok_or_else(|| format!("`{key}` was written but nothing in this build reads it"))?;
@@ -78,4 +90,75 @@ pub fn set_one(
         shown(&setting),
         setting.applies.as_str()
     ))
+}
+
+/// Load `edited` as the next run would, from a copy beside the file, and take the copy away again.
+///
+/// The caller supplies the load, because "as the next run would" differs by entry point: `config set`
+/// also pins `--route`/`ECLIPSE_ROUTE` (`load_config`), and a guard that skipped that would pass a
+/// file the command itself then refuses.
+///
+/// The copy is written `0600` like the file itself because it holds the same secrets, and its name
+/// carries a counter as well as the pid: the dashboard answers several `/set` calls from one
+/// process, and two writers sharing a scratch name would delete each other's mid-load (`#337`).
+pub(crate) fn load_before_saving(
+    path: &Path,
+    edited: &str,
+    load: impl FnOnce(&Path) -> anyhow::Result<Config>,
+) -> Result<Config, String> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let staged = path.with_extension(format!("toml.check-{}-{n}", std::process::id()));
+    config::save_config_text(&staged, edited).map_err(|e| format!("{}: {e}", staged.display()))?;
+    let loaded = load(&staged);
+    let _ = std::fs::remove_file(&staged);
+    loaded.map_err(|e| format!("that would not load, so nothing was saved: {e:#}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn written(text: &str) -> (tempfile::TempDir, std::path::PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, text).unwrap();
+        (dir, path)
+    }
+
+    /// `#596`: the file was saved before anything proved it loads. `set_in_text` parses the text it
+    /// produces, but `parse_text` does not run the checks the *loader* runs — `validate_routes`
+    /// among them — so `provider.fallback = ["nope"]` was accepted, written, and only refused by the
+    /// next start, with the working file already gone (`#540`). Nothing is written until a copy of
+    /// it has loaded the way the next run will load it.
+    #[test]
+    fn an_edit_the_loader_refuses_is_not_saved() {
+        let before = "[provider]\nmodel = \"m\"\n";
+        let (_dir, path) = written(before);
+        let err = set_one(&path, None, "provider.fallback", "[\"nope\"]").unwrap_err();
+        assert!(
+            err.contains("nothing was saved"),
+            "the refusal says the file is untouched: {err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            before,
+            "and it is: the config still holds what it held"
+        );
+    }
+
+    /// ...and an edit that does load is written and read back, so the check above is not a writer
+    /// that refuses everything.
+    #[test]
+    fn an_edit_that_loads_is_written_and_read_back() {
+        let (_dir, path) = written("[provider]\nmodel = \"m\"\n");
+        let said = set_one(&path, None, "provider.model", "other-model").unwrap();
+        assert!(said.contains("other-model"), "{said}");
+        assert!(
+            std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("model = \"other-model\""),
+            "the file holds it"
+        );
+    }
 }
