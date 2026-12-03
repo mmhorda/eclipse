@@ -146,6 +146,11 @@ pub async fn run(
     }
     let mut state: State = cron::load_state(root)?;
     let now = now_ms() as i64;
+    // A job that has appeared since the last tick gets its anchor here, or a `daily`/`weekly` job
+    // would wait for history nothing writes and never fire (`#561`). Seeded in memory only: the
+    // write happens under the lock below, so a tick cannot overwrite a neighbour's run record with
+    // a seed it took before the lock.
+    let seeded = cron::seed_first_seen(&jobs, &mut state, now);
 
     let selected: Vec<Job> = match only {
         Some(name) => {
@@ -159,14 +164,17 @@ pub async fn run(
             vec![job]
         }
         None => {
-            let mut due: Vec<Job> = cron::due(&jobs, &state, now).into_iter().cloned().collect();
+            let mut due: Vec<Job> = cron::due(&jobs, &mut state, now)
+                .into_iter()
+                .cloned()
+                .collect();
             if force {
                 due = jobs.iter().filter(|j| j.enabled).cloned().collect();
             }
             due
         }
     };
-    if selected.is_empty() {
+    if selected.is_empty() && seeded.is_empty() {
         // Silence is the normal case: the timer ticks every minute and most ticks have nothing
         // to do. Only a person asking for output gets a line.
         if json {
@@ -203,6 +211,27 @@ pub async fn run(
         }
         return Ok(0);
     };
+
+    // The seed is state, not a note: unsaved, the next tick would anchor the same job later and a
+    // daily one would slide forward for ever. Written under the lock, before anything runs.
+    if !seeded.is_empty() {
+        cron::save_state(root, &state)?;
+    }
+    if selected.is_empty() {
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ran": 0,
+                    "jobs": [],
+                    "note": "nothing to run; anchored the jobs added since the last tick",
+                }))?
+            );
+        } else if force || only.is_some() {
+            println!("{}", style.dim("nothing to run"));
+        }
+        return Ok(0);
+    }
 
     let mut failures = 0usize;
     let mut records: Vec<serde_json::Value> = Vec::new();
