@@ -377,7 +377,12 @@ config is not consent to lose them. `config show` prints which `.env` files were
 their values, and redacts by key name — anything matching `token`, `secret`, `password`,
 `api_key` or `*_key` — rather than by a list of known fields, so a new setting called
 `api_token` is covered the day it is added. Keys ending in `_env` are variable *names*, not
-values, and are printed as they are.
+values, and are printed as they are. A value whose key is a URL (`*_url`, `remote`, `releases`,
+and the bare `url` an `[[mcp]]` entry keeps its endpoint in) is printed as written — that is how
+you check what you configured — with its basic-auth userinfo and its secret-named query
+parameters scrubbed first, so `https://user:pw@host/mcp?token=…` reads
+`https://<redacted>@host/mcp?token=<redacted>`. The same scrubbing covers the `http <url>` line
+`mcp list` shows, because it is the same endpoint on another screen (`#539`).
 
 Other environment inputs: `ECLIPSE_HOME` (the root), `ECLIPSE_CONFIG` (path), `HOME`,
 `ECLIPSE_PROFILE`, `NO_COLOR` (CLI styling). **XDG variables are not consulted** — the root is

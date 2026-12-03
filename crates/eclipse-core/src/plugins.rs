@@ -391,10 +391,16 @@ fn describe_command(spec: &mcp::Spec) -> String {
             }
             out
         }
-        crate::mcp::Transport::Http => format!(
-            "http {}",
-            spec.url.as_deref().unwrap_or("(no url declared)")
-        ),
+        crate::mcp::Transport::Http => {
+            // The same scrubbing `config show` gives an endpoint (`#539`): this line is what `mcp
+            // list` and the dashboard show, and `https://user:pw@host/mcp` is exactly as much of a
+            // secret here as it is in a printout.
+            let url = spec.url.as_deref().unwrap_or("(no url declared)");
+            format!(
+                "http {}",
+                crate::config::redact_url(url).unwrap_or_else(|| url.to_string())
+            )
+        }
     }
 }
 
@@ -1510,6 +1516,33 @@ pub fn discover_all(dirs: &[PathBuf]) -> Vec<(String, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `#539`: the same endpoint `config show` scrubs was printed verbatim in the one line `mcp list`
+    /// and the dashboard use — `http https://user:pw@host/mcp` is the password on screen.
+    #[test]
+    fn an_mcp_listing_line_does_not_print_the_credentials_in_its_url() {
+        let spec: mcp::Spec = toml::from_str(
+            "name = \"gh\"\ntransport = \"http\"\nurl = \"https://user:pw@example.test/mcp?token=abc\"\n",
+        )
+        .unwrap();
+        let line = describe_command(&spec);
+        assert!(!line.contains("pw"), "{line}");
+        assert!(!line.contains("abc"), "{line}");
+        assert!(
+            line.contains("example.test/mcp"),
+            "the endpoint is still recognisable: {line}"
+        );
+
+        let plain: mcp::Spec = toml::from_str(
+            "name = \"plain\"\ntransport = \"http\"\nurl = \"https://example.test/mcp\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            describe_command(&plain),
+            "http https://example.test/mcp",
+            "nothing to hide, nothing changed"
+        );
+    }
 
     fn write(dir: &Path, rel: &str, text: &str) {
         let p = dir.join(rel);
