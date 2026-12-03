@@ -5285,7 +5285,10 @@ mod tests {
         assert_eq!(row("tools.deferred")["kind"], json!("list"));
 
         // The closed sets are the enums' own words, and an open key offers none.
-        assert_eq!(row("cli.approval")["choices"], json!(["ask", "auto"]));
+        assert_eq!(
+            row("cli.approval")["choices"],
+            json!(["ask", "auto", "smart"])
+        );
         assert_eq!(
             row("tools.shell")["choices"],
             json!(["deny", "ask", "allow"])
