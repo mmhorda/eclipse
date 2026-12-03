@@ -22,8 +22,10 @@ or keys. The one request it makes that is not a model call or yours is a daily u
 - **Asking is a menu, not a quiz:** an `ask` tool raises an arrow-key menu — allow once, allow
   this tool for the session, deny — with the cursor resting on deny; a pipe gets the `[y/s/N]`
   line so scripts keep working.
-- **Safe by default:** file reads are confined to a workspace; writes, shell and network
-  fetches require approval unless you set their policy to `allow`.
+- **Safe by default:** file reads are confined to a workspace and writes to the workspace and the
+  scripts directory, with a path outside them refused by name; shell, `execute_code`, `script` and
+  network fetches require approval unless you set their policy to `allow`. File writes are already
+  `allow` inside those two directories — the confinement is what makes that safe.
 - **Stoppable:** Ctrl-C (CLI) or Stop (dashboard) ends a run and keeps your prompt — the model
   request is dropped, a running command and everything it started is killed, and a subagent stops
   with its parent; one session is never run by two processes at once.
