@@ -6,6 +6,57 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.13.3] — 2026-12-03
+
+The remediation pass over the `agy` audit: thirteen findings, every one of them a place where the
+tool told a person something untrue, or told a model something that let it past a gate.
+
+### Fixed
+
+- **`config explain` printed a secret's live value** (`#595`). Redaction existed for `config show`
+  and nowhere else, so the command whose whole job is explaining a setting read the value out loud.
+  Both surfaces now share one rule, and it keys on the *name* — `token`, `secret`, `password`,
+  `api_key`, `*_key` — rather than on a list of known fields, so a setting added tomorrow is
+  covered the day it is added.
+- **`config show` printed the credentials in an `[[mcp]] url`** (`#539`). An MCP entry keeps its
+  endpoint under the bare key `url`, which the URL rule did not match, so
+  `https://user:pw@host/mcp?token=…` went into a printout documented as safe to paste into an issue.
+  The same endpoint was printed verbatim by the `http <url>` line `mcp list` shows; both are
+  scrubbed now, and a URL with nothing to hide still reads exactly as written.
+- **`judge::parse_reply` read a refusal as consent** (`#551`). The allow arm matched the first word
+  of the line and the separator list included a bare hyphen, so `allowed: false` and
+  `allow-list check failed — deny` both came back as `Allow` and the gated call ran with no card.
+  Only a line that *is* `allow` is permission; the prompt gives `deny` and `escalate` a reason after
+  a colon and gives `allow` none.
+- **`approve --list` printed model-controlled text raw** (`#588`). The listing is the text a person
+  reads immediately before typing `--all`, and a newline in a path printed a second, invented row
+  on it. Both fields now go through the same escaping the approval prompt already used.
+- **a `.env` read error was treated as an empty file** (`#538`). `unwrap_or_default()` turned
+  `EACCES`, `EIO` and invalid UTF-8 into `""`, and the write that followed replaced `.env` with one
+  line — saving a variable destroyed every other secret in it, with a success message. `NotFound` is
+  an empty file; anything else is a refusal that leaves the file alone. The value is read back
+  through the loader after writing, so a line that does not survive its own writer is reported
+  instead of passing as saved.
+- **`settings set` replaced the file before it knew the result loaded** (`#596`). An edit that the
+  next run would refuse is now caught before it becomes the file on disk.
+- **a piped `web passwd` read the password as the username** (`#597`), and could echo it. It now
+  asks for a name it can be given, and never prints what was typed.
+- **`upgrade --dry-run` rewrote `config.toml`** (`#601`) on an up-to-date release install: a
+  rehearsal that changed the thing it was rehearsing.
+- **a release swap could leave a mixed install** (`#599`) with a marker that disagreed with the
+  tree beside it. A swap that cannot write its record now goes back.
+- **`/cron` always reported the timer as disabled** (`#600`) — on a healthy install, the one line
+  that answers "will this job run again?" was wrong. The enable check now looks where the unit says
+  its symlink is.
+- **`gateway install` never restarted a running gateway** (`#603`), so a rewritten unit kept the
+  old process; `start` now enables what is already running instead of reporting it up.
+
+### Changed
+
+- **the docs stopped describing a tool that no longer exists**: the dashboard serves `/yolo` and
+  accepts attached pictures (`#614`), and file writes default to `allow` and are confined rather
+  than prompting (`#612`).
+
 ## [0.13.2] — 2026-12-03
 
 The release that reaches the registry: `eclipse-core`, `eclipse-web`, `eclipse-cli` and
