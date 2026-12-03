@@ -455,24 +455,30 @@ fn registry_sharing_model(
     // same `[tools] disabled`, same plugin tools and hooks, same workspace. Built here, once,
     // so a child is made without the configuration or the environment at hand.
     let child_turn_results = Arc::new(crate::tools_memory::TurnResults::default());
-    let child_tools = base_registry(
-        cfg,
-        loaded,
-        env,
-        &mut Vec::new(),
-        RegistryParts {
-            workspace,
-            delegate: None,
-            turn_results: Arc::clone(&child_turn_results),
-            skills: skills.clone(),
-        },
-    )
-    .with_hooks(Hooks::new(
-        loaded.hooks(),
-        workspace.to_path_buf(),
-        cfg.profile_name(),
-    ));
-    let delegate = cfg.sessions_dir(env).ok().map(|dir| {
+    let child_tools = Arc::new(
+        base_registry(
+            cfg,
+            loaded,
+            env,
+            &mut Vec::new(),
+            RegistryParts {
+                workspace,
+                delegate: None,
+                flares: None,
+                turn_results: Arc::clone(&child_turn_results),
+                skills: skills.clone(),
+            },
+        )
+        .with_hooks(Hooks::new(
+            loaded.hooks(),
+            workspace.to_path_buf(),
+            cfg.profile_name(),
+        )),
+    );
+    // One construction, two tools (`#171`): `delegate` is one job and `flares` is N, and both run
+    // their children through the same `DelegateTool`. Built here so a child is made without the
+    // configuration or the environment at hand.
+    let children = cfg.sessions_dir(env).ok().map(|dir| {
         // `chain.delegate`, not `cfg.provider.delegate`: the chain applies the rule that a pin
         // wins, so a child asked for no route goes where the run itself is allowed to go. The
         // pin is passed too, so a call cannot name a route the pin ruled out.
@@ -499,27 +505,45 @@ fn registry_sharing_model(
                 None,
             ),
         };
-        crate::tools_delegate::DelegateTool::new(
-            Arc::new(crate::tools_delegate::ConfigRoutes::new(
-                routes,
-                loaded.provider_profiles(),
-                delegate,
-                selected.unwrap_or_else(|| crate::config::DEFAULT_ROUTE.to_string()),
-                pinned,
-                model,
-            )),
-            Arc::new(child_tools),
-            SessionStore::new(dir),
-            crate::tools_delegate::DelegateSettings {
-                max_output_bytes: cfg.tools.max_output_bytes,
-                max_malformed_calls: cfg.agent.max_consecutive_malformed_tool_calls,
-                tool_concurrency: cfg.tools.concurrency,
-                lock_wait: std::time::Duration::from_secs(cfg.sessions.lock_wait_secs),
-            },
-        )
-        .with_hooks(hooks)
-        .with_turn_results(child_turn_results)
+        // The slot table is read before the routes move into the tool that resolves them: a
+        // route's `max_parallel` and `group` are what a run's cap is made of.
+        let slots: Vec<crate::flares::RouteSlot> =
+            routes.iter().map(crate::flares::RouteSlot::of).collect();
+        let store = SessionStore::new(dir);
+        let delegate = Arc::new(
+            crate::tools_delegate::DelegateTool::new(
+                Arc::new(crate::tools_delegate::ConfigRoutes::new(
+                    routes,
+                    loaded.provider_profiles(),
+                    delegate,
+                    selected.unwrap_or_else(|| crate::config::DEFAULT_ROUTE.to_string()),
+                    pinned,
+                    model,
+                )),
+                Arc::clone(&child_tools),
+                store.clone(),
+                crate::tools_delegate::DelegateSettings {
+                    max_output_bytes: cfg.tools.max_output_bytes,
+                    max_malformed_calls: cfg.agent.max_consecutive_malformed_tool_calls,
+                    tool_concurrency: cfg.tools.concurrency,
+                    lock_wait: std::time::Duration::from_secs(cfg.sessions.lock_wait_secs),
+                },
+            )
+            .with_hooks(hooks)
+            .with_turn_results(child_turn_results),
+        );
+        let flares = Arc::new(crate::flares::FlareTool::new(
+            Arc::clone(&delegate),
+            store,
+            cfg.flares.clone(),
+            slots,
+        ));
+        (delegate, flares)
     });
+    let (delegate, flares) = match children {
+        Some((delegate, flares)) => (Some(delegate), Some(flares)),
+        None => (None, None),
+    };
     base_registry(
         cfg,
         loaded,
@@ -528,6 +552,7 @@ fn registry_sharing_model(
         RegistryParts {
             workspace,
             delegate,
+            flares,
             turn_results,
             skills,
         },
@@ -540,7 +565,10 @@ fn registry_sharing_model(
 /// these four are one thing, the same way `TurnSpec` bundles a turn.
 pub(crate) struct RegistryParts<'a> {
     pub workspace: &'a Path,
-    pub delegate: Option<crate::tools_delegate::DelegateTool>,
+    /// The one-job child tool (`delegate`), shared with the flare run so both use one engine.
+    pub delegate: Option<Arc<crate::tools_delegate::DelegateTool>>,
+    /// The many-job child tool (`flares`, `#171`).
+    pub flares: Option<Arc<crate::flares::FlareTool>>,
     pub turn_results: Arc<crate::tools_memory::TurnResults>,
     /// `Some(names)` keeps the index to those names; `None` is every root.
     pub skills: Option<Vec<String>>,
@@ -563,8 +591,12 @@ fn base_registry(
     );
     // Before the plugin tools are matched against the built-in names, so a plugin that
     // claims `delegate` is refused like one that claims `shell`.
-    if let Some(delegate) = parts.delegate {
-        registry.register(Arc::new(delegate), cfg.tools.delegate);
+    if let Some(delegate) = parts.delegate.clone() {
+        registry.register(delegate, cfg.tools.delegate);
+    }
+    // The same policy as `delegate`: a flare run is the same spend, four jobs at a time.
+    if let Some(flares) = parts.flares.clone() {
+        registry.register(flares, cfg.tools.delegate);
     }
     let builtin = registry.names();
     let (plugin_tools, plugin_problems) =

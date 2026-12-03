@@ -206,6 +206,7 @@ impl fmt::Display for Setting {
 /// it honest.
 pub(crate) const ABSENT_BY_DEFAULT: &[(&str, &str, Kind)] = &[
     // `[provider]`: everything `provider.rs` reads and a default config does not write.
+    ("flares", "total_tokens", Kind::Integer),
     ("provider", "api_key", Kind::Str),
     ("provider", "api_key_env", Kind::Str),
     ("provider", "aux", Kind::Str),
@@ -540,6 +541,12 @@ pub fn about(path: &str) -> &'static str {
         ("vision.mode", "A picture goes to the turn's model (`native`), to a route that describes it (`text`), or wherever the model's declared vision allows (`auto`)"),
         ("vision.route", "The route that describes a picture, for `text` and for `auto`'s fallback; empty means there is none"),
         ("vision.allow_cloud", "Let a picture be described by a route that is not on this machine"),
+        // [flares]
+        ("flares.count", "Default number of jobs for `flares run -n`; a local run starts from it (default 3)"),
+        ("flares.max_concurrent", "The most flares one run may have in flight, whatever the routes allow"),
+        ("flares.max_iterations", "Per flare, when the job does not say: what `delegate` gives a child"),
+        ("flares.total_iterations", "The run's own budget: what stops one wandering flare eating the others' turns"),
+        ("flares.total_tokens", "Optional spend cap for the whole run, in tokens; unset = the budgets are the ceiling"),
         // [tools]
         ("tools.concurrency", "How many of one turn's tool calls run at the same time; 1 runs them in order"),
         ("tools.deferred", "Tools that stay callable but are not described in the request, so they cost no tokens until needed"),

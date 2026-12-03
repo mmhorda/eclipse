@@ -497,6 +497,8 @@ mod tests {
         let profiles: Vec<ProviderProfile> = Vec::new();
         let route = |base: &str| NamedRoute {
             name: "sight".into(),
+            max_parallel: None,
+            group: None,
             config: ProviderConfig {
                 base_url: base.into(),
                 model: "m".into(),

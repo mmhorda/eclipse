@@ -463,6 +463,19 @@ pub struct ProviderConfig {
 pub struct RouteConfig {
     /// What `--route`, `fallback` and the readout call this route.
     pub name: String,
+    /// How many flares this route may run at once (`#171`). Unset takes the profile's default:
+    /// one for a local server, which serves one model and swaps rather than multiplying, and four
+    /// for an OpenAI-compatible API, where the limit is money and rate, not hardware. `0` reads
+    /// as `1`, the same rule [`ToolsConfig::concurrency`] keeps, because a route with no slot is
+    /// a route flares cannot use and silently starving them is worse than a slow run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_parallel: Option<usize>,
+    /// Routes that share one server share its bound (`#171`): two local routes pointed at the same
+    /// llama-swap are one slot, not two, because it swaps by stopping one model to start another.
+    /// A group takes its **lowest** member's bound, the conservative reading of "these are the
+    /// same box".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     #[serde(flatten)]
     pub config: ProviderConfig,
 }
@@ -489,9 +502,36 @@ impl<'de> Deserialize<'de> for RouteConfig {
         } else {
             format!("route `{name}`")
         };
+        // Two keys on a route are not provider settings: they shape how many flares may run on
+        // it (`#171`). Removed here so `ProviderConfig` cannot read one as an unknown key and so
+        // a wrong type is reported against the route that wrote it.
+        let max_parallel = match table.remove("max_parallel") {
+            None => None,
+            Some(toml::Value::Integer(n)) if n >= 0 => Some(n as usize),
+            Some(other) => {
+                return Err(D::Error::custom(format!(
+                    "{label}: `max_parallel` must be a positive integer, got {}",
+                    other.type_str()
+                )))
+            }
+        };
+        let group = match table.remove("group") {
+            None => None,
+            Some(toml::Value::String(g)) if !g.trim().is_empty() => Some(g),
+            Some(_) => {
+                return Err(D::Error::custom(format!(
+                    "{label}: `group` must be a non-empty string"
+                )))
+            }
+        };
         let config = ProviderConfig::deserialize(toml::Value::Table(table))
             .map_err(|e| D::Error::custom(format!("{label}: {e}")))?;
-        Ok(Self { name, config })
+        Ok(Self {
+            name,
+            max_parallel,
+            group,
+            config,
+        })
     }
 }
 
@@ -520,10 +560,42 @@ impl ProviderConfig {
 #[derive(Debug, Clone, PartialEq)]
 pub struct NamedRoute {
     pub name: String,
+    /// `[[provider.route]] max_parallel` (`#171`); `None` takes the profile's default.
+    pub max_parallel: Option<usize>,
+    /// `[[provider.route]] group` (`#171`): routes that are one server's worth of slots.
+    pub group: Option<String>,
     pub config: ProviderConfig,
 }
 
 impl NamedRoute {
+    /// What a flare run may assume about this route when the config says nothing: a local server
+    /// serves one model at a time (llama-swap swaps rather than multiplying), and an API's limit
+    /// is rate and spend. The profile name is the only signal the config gives, so it is the one
+    /// used — guessing from a port would be a rule nobody could read out of the file.
+    pub fn default_parallel(&self) -> usize {
+        let profile = self.config.profile.as_deref().unwrap_or("openai");
+        if profile.eq_ignore_ascii_case("openai") {
+            4
+        } else {
+            1
+        }
+    }
+
+    /// How many flares this route may run at once, with `0` read as `1`.
+    pub fn parallel(&self) -> usize {
+        self.max_parallel
+            .unwrap_or_else(|| self.default_parallel())
+            .max(1)
+    }
+
+    /// The two route keys that are about flares rather than the wire (`#171`), attached after
+    /// construction because the default route has neither.
+    pub fn with_flare_shape(mut self, max_parallel: Option<usize>, group: Option<String>) -> Self {
+        self.max_parallel = max_parallel;
+        self.group = group;
+        self
+    }
+
     fn new(name: &str, config: &ProviderConfig) -> Self {
         let mut config = config.clone();
         config.route.clear();
@@ -532,6 +604,8 @@ impl NamedRoute {
         config.delegate = None;
         Self {
             name: name.to_string(),
+            max_parallel: None,
+            group: None,
             config,
         }
     }
@@ -1300,11 +1374,68 @@ pub struct Config {
     /// able to lock someone out of their own agent.
     #[serde(skip)]
     pub no_mcp: bool,
+    /// `[flares]`: the budget and cap defaults a flare run starts from (`#171`).
+    #[serde(default)]
+    pub flares: FlaresConfig,
     /// `[bots.<name>]`: named agent identities (`#509`). A bot is a declaration plus one session
     /// whose `origin` is `bot:<name>` — no second runtime and no second store. The gateway reads
     /// this table at startup, keeps an agent per bot, and the Bots tab lists what it found.
     #[serde(default)]
     pub bots: std::collections::BTreeMap<String, BotConfig>,
+}
+
+/// `[flares]`: what a run costs and how wide it may go (`#171`).
+///
+/// Every number here is a limit, not a promise: a run is N jobs the lead named, and these are
+/// what stops an N from being expensive. `count` is only the default for `flares run -n` — the
+/// model-facing tool never gets a count, it names its jobs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FlaresConfig {
+    /// The default for `flares run -n`, and the number a local run starts from. An accidental
+    /// fan-out on a server that serves one model at a time is ten minutes of serial turns.
+    pub count: usize,
+    /// The most flares one run may have in flight, whatever the routes would allow.
+    pub max_concurrent: usize,
+    /// Per flare, when the job does not say: the same budget `delegate` gives a child.
+    pub max_iterations: usize,
+    /// The run's own budget. Not `count x max_iterations` in disguise: this is what stops one
+    /// wandering flare before it eats the budget of the three beside it.
+    pub total_iterations: usize,
+    /// Optional spend cap for the whole run, in tokens. Unset: no cap beyond iterations.
+    pub total_tokens: Option<u64>,
+}
+
+impl Default for FlaresConfig {
+    fn default() -> Self {
+        Self {
+            count: 3,
+            max_concurrent: 4,
+            max_iterations: 6,
+            total_iterations: 24,
+            total_tokens: None,
+        }
+    }
+}
+
+impl FlaresConfig {
+    /// What this config can actually do: `max_concurrent`, floored by the slots the named routes
+    /// bring, and never below one.
+    pub fn concurrency(&self) -> usize {
+        self.max_concurrent.max(1)
+    }
+
+    /// How many iterations one flare gets when its job does not say.
+    pub fn per_flare(&self) -> usize {
+        self.max_iterations.max(1)
+    }
+
+    /// The run's budget as written. Deliberately **not** floored at one flare's worth: a run set
+    /// to two iterations with a per-flare default of six gives its first flare two and drops the
+    /// rest, and saying so is more honest than quietly raising the number the operator typed.
+    pub fn budget(&self) -> usize {
+        self.total_iterations.max(1)
+    }
 }
 
 /// `[bots.<name>]`: one named agent identity (`#509`).
@@ -1691,12 +1822,9 @@ impl Config {
         if self.provider.route.is_empty() || self.provider.declares_connection() {
             out.push(NamedRoute::new(DEFAULT_ROUTE, &self.provider));
         }
-        out.extend(
-            self.provider
-                .route
-                .iter()
-                .map(|r| NamedRoute::new(&r.name, &r.config)),
-        );
+        out.extend(self.provider.route.iter().map(|r| {
+            NamedRoute::new(&r.name, &r.config).with_flare_shape(r.max_parallel, r.group.clone())
+        }));
         out
     }
 
@@ -2331,6 +2459,7 @@ const SECTION_ORDER: &[&str] = &[
     "provider",
     "agent",
     "tools",
+    "flares",
     "sessions",
     "attachments",
     "context",
@@ -3237,6 +3366,104 @@ fn writing_the_empty_value_proves_itself_by_reading_back_as_unset() {
 
 #[cfg(test)]
 mod tests {
+    // ---------------------------------------------------------------------------------------
+    // `#171`: two route keys say how many flares a route holds, and `[flares]` says what a run
+    // costs. The arithmetic that combines them lives in `flares::slots`, but the reading of the
+    // keys is here.
+    // ---------------------------------------------------------------------------------------
+
+    #[test]
+    fn a_route_can_say_how_many_flares_it_holds() {
+        let cfg = Config::from_toml_str(
+            r#"
+[provider]
+fallback = ["local", "cloud"]
+
+[[provider.route]]
+name = "local"
+base_url = "http://127.0.0.1:8080/v1"
+model = "qwen"
+profile = "llamacpp"
+group = "gpu0"
+max_parallel = 2
+
+[[provider.route]]
+name = "cloud"
+base_url = "https://api.example.com/v1"
+model = "big"
+"#,
+        )
+        .unwrap();
+        let routes = cfg.declared_routes();
+        let local = routes.iter().find(|r| r.name == "local").unwrap();
+        assert_eq!(local.parallel(), 2, "the route said two slots");
+        assert_eq!(local.group.as_deref(), Some("gpu0"));
+        let cloud = routes.iter().find(|r| r.name == "cloud").unwrap();
+        // An API states no shape, so the profile decides: openai is four, a local server one.
+        assert_eq!(cloud.parallel(), 4, "an openai route defaults to four");
+        assert!(cloud.group.is_none());
+        assert_eq!(
+            local.default_parallel(),
+            1,
+            "llamacpp serves one model at a time"
+        );
+
+        // `0` is read as `1`: a route with no slot is a route flares cannot use, and starving
+        // them silently is worse than a slow run.
+        let zero = Config::from_toml_str(
+            r#"
+[[provider.route]]
+name = "local"
+base_url = "http://127.0.0.1:8080/v1"
+model = "qwen"
+max_parallel = 0
+"#,
+        )
+        .unwrap();
+        assert_eq!(zero.declared_routes()[0].parallel(), 1);
+
+        // A wrong type is the route's error, not a mysterious one about `provider.route`.
+        let bad = Config::from_toml_str(
+            r#"
+[[provider.route]]
+name = "local"
+base_url = "http://127.0.0.1:8080/v1"
+model = "qwen"
+max_parallel = "two"
+"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(bad.contains("route `local`"), "{bad}");
+        assert!(bad.contains("max_parallel"), "{bad}");
+    }
+
+    #[test]
+    fn flares_default_to_three_on_one_local_slot() {
+        let cfg = Config::from_toml_str("").unwrap();
+        assert_eq!(cfg.flares.count, 3, "the local default");
+        assert_eq!(cfg.flares.concurrency(), 4);
+        assert_eq!(cfg.flares.per_flare(), 6);
+        assert_eq!(cfg.flares.budget(), 24);
+
+        let cfg = Config::from_toml_str(
+            r#"
+[flares]
+count = 5
+max_concurrent = 0
+max_iterations = 0
+total_iterations = 2
+"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.flares.count, 5);
+        // Zero is never a usable cap: the same rule as `[tools] concurrency`, and a run allowed
+        // fewer turns than one flare would fail before it began.
+        assert_eq!(cfg.flares.concurrency(), 1);
+        assert_eq!(cfg.flares.per_flare(), 1);
+        assert_eq!(cfg.flares.budget(), 2);
+    }
+
     use super::*;
     use std::collections::HashMap;
 
