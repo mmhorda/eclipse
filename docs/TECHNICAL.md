@@ -2920,7 +2920,11 @@ mitigated and not tested.
   `/` read-only, a fresh `/tmp`, the workspace and scripts directory writable, `shell_isolate_hide`
   emptied and the network optional — bubblewrap, refused if it is missing). It is a partial
   sandbox in both modes, not a complete one: no resource limits (CPU, memory,
-  processes), and a daemon that double-forks is reparented to init and survives the kill.
+  processes), and a daemon that double-forks is reparented to init and survives the kill. One
+  `Sandbox` value is built per registry and handed to every tool that starts a process — `shell`,
+  `script` and `execute_code` — so `plan()` is the only place the wrap is decided and `refusal()`
+  the only place `fs`-without-bwrap is refused; a tool that built its own command would be a
+  policy the mode does not reach (#550).
 
 ### `fetch` and SSRF classification
 

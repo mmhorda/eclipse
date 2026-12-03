@@ -330,8 +330,36 @@ struct Run {
 }
 
 impl Run {
-    fn command(&self) -> tokio::process::Command {
-        tokio::process::Command::from(command(&self.dir, &self.script, &self.args))
+    /// The program and arguments to run, re-planned through the sandbox exactly as `shell` does
+    /// (#550). Fallible only for a mode that refuses, which is the point: a script must not run
+    /// uncontained where `shell` refuses to.
+    fn plan(
+        &self,
+        sandbox: &crate::sandbox::Sandbox,
+        extra_rw: &[PathBuf],
+    ) -> Result<crate::sandbox::Plan, ToolError> {
+        let args: Vec<std::ffi::OsString> =
+            self.args.iter().map(std::ffi::OsString::from).collect();
+        sandbox.plan_with(self.script.as_os_str(), &args, &self.dir, extra_rw)
+    }
+
+    /// A command for one attempt. Infallible: a retry after `ETXTBSY` rebuilds the same plan
+    /// rather than deciding it again.
+    fn command(&self, plan: &crate::sandbox::Plan) -> tokio::process::Command {
+        let mut cmd = tokio::process::Command::new(&plan.program);
+        cmd.args(&plan.args).current_dir(&self.dir);
+        apply_env(&mut cmd, &self.dir);
+        cmd
+    }
+}
+
+/// The environment a run gets: the scripts directory by name, and on `PATH` after the real
+/// commands. Shared so `execute_code` — which builds its own command over the same directory —
+/// cannot drift from what `script` gives one (#550).
+pub fn apply_env(cmd: &mut tokio::process::Command, dir: &Path) {
+    cmd.env(ENV_SCRIPTS_DIR, dir);
+    if let Some(path) = path_with(dir) {
+        cmd.env("PATH", path);
     }
 }
 
@@ -414,6 +442,10 @@ pub struct ScriptTool {
     timeout: Duration,
     max_bytes: usize,
     kill_grace: Duration,
+    /// The policy `shell` enforces, so a script runs under the same containment (#550). `off`
+    /// until a registry hands in the profile's own sandbox, which is what the CLI does not do:
+    /// `eclipse scripts run` is the person running their own script.
+    sandbox: crate::sandbox::Sandbox,
     /// Built once, when the registry is. `Tool::description` returns a borrowed string and
     /// cannot be recomputed per call, so the names in it are the ones that existed then;
     /// `{"list": true}` is what is there now.
@@ -429,8 +461,15 @@ impl ScriptTool {
             timeout,
             max_bytes,
             kill_grace: SHELL_KILL_GRACE,
+            sandbox: crate::sandbox::Sandbox::off(),
             description,
         }
+    }
+
+    /// Run this tool's scripts under the same sandbox the `shell` tool got (#550).
+    pub fn with_sandbox(mut self, sandbox: crate::sandbox::Sandbox) -> Self {
+        self.sandbox = sandbox;
+        self
     }
 
     fn render_list(&self) -> Result<String, ToolError> {
@@ -560,8 +599,9 @@ impl Tool for ScriptTool {
             Action::Run { name, args } => (name, args),
         };
         let run = prepare(&self.dir, &name, &script_args)?;
+        let plan = run.plan(&self.sandbox, &[])?;
         crate::tools::run_built(
-            || run.command(),
+            || run.command(&plan),
             self.timeout,
             self.max_bytes,
             self.kill_grace,
@@ -582,8 +622,14 @@ impl Tool for ScriptTool {
             Action::Run { name, args } => (name, args),
         };
         let run = prepare(&self.dir, &name, &script_args)?;
+        // Bound before the plan, so the run can mount the socket's directory: under
+        // `shell_isolate = "fs"` the child gets a fresh `/tmp`, and a socket it cannot see is a
+        // bridge it cannot call (#550).
+        let bridge = crate::tools_bridge::Bridge::bind()?;
+        let plan = run.plan(&self.sandbox, &[bridge.dir().to_path_buf()])?;
         crate::tools_bridge::run_with_bridge_built(
-            || run.command(),
+            || run.command(&plan),
+            &bridge,
             self.max_bytes,
             self.timeout,
             self.kill_grace,
@@ -891,6 +937,31 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("stderr:\noops"), "{out}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_read_only_promise_without_bubblewrap_refuses_a_script_too() {
+        // `shell_isolate = "fs"` promises a read-only machine, and `shell` refuses to run when
+        // bubblewrap is missing. `script` is the same act with the words already written down, so
+        // it has to give the same answer rather than run the file uncontained (#550).
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("ran");
+        write_script(
+            tmp.path(),
+            "touch-marker.sh",
+            &format!("#!/bin/sh\ntouch {}\n", marker.display()),
+            0o755,
+        );
+        let tool = tool(tmp.path()).with_sandbox(crate::sandbox::Sandbox::without_bwrap(
+            crate::config::ShellIsolate::Fs,
+        ));
+        let e = call(&tool, json!({"name": "touch-marker.sh"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("which is not on PATH"), "{e}");
+        assert!(!marker.exists(), "the script must not have run");
     }
 
     #[cfg(unix)]
