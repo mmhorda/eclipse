@@ -948,7 +948,7 @@ impl SessionStore {
         validate_id(id)?;
         self.with_db(|db| {
             let mut stmt = db.conn.prepare(
-                "SELECT seq, ord, call_id, tool, summary, args, decision, decided_ms
+                "SELECT seq, ord, call_id, tool, summary, args, decision, decided_ms, by
                    FROM approvals WHERE session_id = ?1 ORDER BY seq, ord",
             )?;
             let rows = stmt
@@ -965,6 +965,7 @@ impl SessionStore {
                         ),
                         decision: stored.as_deref().map(crate::approvals::Decision::parse),
                         decided_ms: r.get(7)?,
+                        by: r.get(8)?,
                     })
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -981,16 +982,34 @@ impl SessionStore {
         seq: i64,
         ord: usize,
         decision: &crate::approvals::Decision,
+        by: &str,
     ) -> Result<()> {
         validate_id(id)?;
-        let stored = decision.store();
+        // `Defer` has no stored value, and writing one would make "still waiting" look like an
+        // answer: the row keeps its `NULL` and nothing goes in the log.
+        let Some(stored) = decision.store() else {
+            return Ok(());
+        };
         let now = now_ms() as i64;
         let changed = self.with_db(|db| {
-            Ok(db.conn.execute(
-                "UPDATE approvals SET decision = ?4, decided_ms = ?5
+            let changed = db.conn.execute(
+                "UPDATE approvals SET decision = ?4, decided_ms = ?5, by = ?6
                   WHERE session_id = ?1 AND seq = ?2 AND ord = ?3",
-                params![id, seq, ord as i64, stored, now],
-            )?)
+                params![&id, seq, ord as i64, &stored, now, by],
+            )?;
+            // The row is deleted once the answer is in the transcript, so the log is what makes
+            // "who let this through" answerable afterwards — written in the same transaction as
+            // the answer, so a ruling cannot exist in one and not the other.
+            if changed > 0 {
+                db.conn.execute(
+                    "INSERT INTO approval_log
+                         (session_id, at_ms, call_id, tool, summary, decision, by)
+                     SELECT session_id, ?4, call_id, tool, summary, ?5, ?6 FROM approvals
+                      WHERE session_id = ?1 AND seq = ?2 AND ord = ?3",
+                    params![&id, seq, ord as i64, now, &stored, by],
+                )?;
+            }
+            Ok(changed)
         })?;
         if changed == 0 {
             return Err(Error::Session(format!(
@@ -998,6 +1017,69 @@ impl SessionStore {
             )));
         }
         Ok(())
+    }
+
+    /// Note a ruling that had no waiting row: a judge's allow or deny (`#340`).
+    ///
+    /// Those calls never become pending — nothing is waiting on them — so there is no row to hang
+    /// the decider on, and the log is the only place the decision can live. Written best-effort by
+    /// the caller: a bookkeeping failure must never turn an approval into a refusal.
+    pub fn log_decision(
+        &self,
+        id: &str,
+        call: &crate::approvals::Pending,
+        decision: &crate::approvals::Decision,
+        by: &str,
+    ) -> Result<()> {
+        validate_id(id)?;
+        let Some(stored) = decision.store() else {
+            return Ok(());
+        };
+        let now = now_ms() as i64;
+        self.with_db(|db| {
+            Ok(db.conn.execute(
+                "INSERT INTO approval_log (session_id, at_ms, call_id, tool, summary, decision, by)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    id,
+                    now,
+                    &call.call_id,
+                    &call.tool,
+                    &call.summary,
+                    &stored,
+                    by
+                ],
+            )?)
+        })?;
+        Ok(())
+    }
+
+    /// Every ruling recorded for a session, oldest first (`#340`).
+    ///
+    /// The pending rows are transient by design, so this is the only place "who let this through"
+    /// survives. One row per answered call: the decision as stored (`allow`, `deny:<why>`) and who
+    /// answered it.
+    pub fn approval_log(&self, id: &str) -> Result<Vec<crate::approvals::Ruling>> {
+        validate_id(id)?;
+        self.with_db(|db| {
+            let mut stmt = db.conn.prepare(
+                "SELECT at_ms, call_id, tool, summary, decision, by FROM approval_log
+                  WHERE session_id = ?1 ORDER BY at_ms, rowid",
+            )?;
+            let rows = stmt
+                .query_map(params![id], |r| {
+                    Ok(crate::approvals::Ruling {
+                        at_ms: r.get(0)?,
+                        call_id: r.get(1)?,
+                        tool: r.get(2)?,
+                        summary: r.get(3)?,
+                        decision: crate::approvals::Decision::parse(&r.get::<_, String>(4)?),
+                        by: r.get(5)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
     }
 
     /// Forget the recorded calls of a session — the run that asked has answered them in the
@@ -2267,6 +2349,12 @@ impl Db {
         }
         // `#344`: the last turn's numbers, as one JSON snapshot. Nullable on purpose — a session
         // that has never finished a turn has none, and "no record" must not look like a zero.
+        // `#340`: who decided. `NULL` on a row written before the column existed is honest —
+        // nobody recorded it — and `user` is what every answer through `eclipse approve` writes.
+        if !has_column(&conn, "approvals", "by").map_err(db_err(&path))? {
+            conn.execute_batch("ALTER TABLE approvals ADD COLUMN by TEXT")
+                .map_err(db_err(&path))?;
+        }
         if !has_column(&conn, "sessions", "last_cost").map_err(db_err(&path))? {
             conn.execute_batch("ALTER TABLE sessions ADD COLUMN last_cost TEXT")
                 .map_err(db_err(&path))?;
@@ -2477,6 +2565,23 @@ CREATE TABLE IF NOT EXISTS approvals (
   PRIMARY KEY (session_id, seq, ord)
 );
 CREATE INDEX IF NOT EXISTS approvals_by_call ON approvals(session_id, call_id);
+-- `#340`: who answered a call, and a log that outlives the row.
+--
+-- `approvals` is deliberately transient — `clear_call` deletes the row once the answer is in the
+-- transcript, because a row left behind would let a resume replay a call that already ran. That
+-- makes it the wrong place to ask what the model waved through last week, so the decider goes
+-- on the row (who answered *this* waiting call) and every ruling is also appended here, where
+-- nothing ever deletes it.
+CREATE TABLE IF NOT EXISTS approval_log (
+  session_id TEXT NOT NULL,
+  at_ms      INTEGER NOT NULL,
+  call_id    TEXT NOT NULL,
+  tool       TEXT NOT NULL,
+  summary    TEXT NOT NULL,
+  decision   TEXT NOT NULL,
+  by         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS approval_log_by_session ON approval_log(session_id, at_ms);
 -- `#447`: how a tool call ended, kept beside the message rather than inside it. A stored `tool`
 -- message is the model's wire shape and carries no verdict, so a replayed row used to read the
 -- mark off the text and call a failed `read_file` a ✓. The call id is the key the dashboard

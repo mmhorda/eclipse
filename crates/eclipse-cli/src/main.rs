@@ -1747,6 +1747,8 @@ fn build_status(agent: &Agent, cfg: &Config, budget: usize) -> status::Status {
     // `#264`: the effort in force, read from the dial the agent holds — never from
     // `[provider] reasoning_effort`, which stops being the answer the moment `/reasoning` runs.
     s.effort = Some(agent.reasoning_report());
+    // `#340`: the mode that decides instead of asking, on the same row as `/yolo`.
+    s.judged = agent.approval_judge();
     s
 }
 

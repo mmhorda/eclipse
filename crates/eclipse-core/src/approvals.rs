@@ -26,6 +26,15 @@
 use crate::session::SessionStore;
 use crate::Result;
 
+/// Who answered a waiting call, for the `by` column (`#340`).
+///
+/// `user` is every answer that came through a person — `eclipse approve`, a card, a dashboard
+/// button. `judge` is the aux route in `smart` mode. `policy` is reserved for a call a rule
+/// settled without either, so the column's vocabulary is fixed before anything writes a third word.
+pub const DECIDED_BY_USER: &str = "user";
+/// The aux route in `smart` mode (`#340`).
+pub const DECIDED_BY_JUDGE: &str = "judge";
+
 /// One call the model made, as the gate sees it: enough to ask, enough to re-run it later.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Pending {
@@ -97,6 +106,21 @@ impl Decision {
     }
 }
 
+/// One line of the append-only log: a call, its answer, and who gave it (`#340`).
+///
+/// The waiting rows in `approvals` are deleted as soon as the answer reaches the transcript, so
+/// this is what a later reader has: "what did the model wave through last week" is a query over
+/// these, and it is answerable because nothing removes them.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Ruling {
+    pub at_ms: i64,
+    pub call_id: String,
+    pub tool: String,
+    pub summary: String,
+    pub decision: Decision,
+    pub by: String,
+}
+
 /// One stored row: a call, and the answer if one arrived.
 #[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct PendingCall {
@@ -107,6 +131,10 @@ pub struct PendingCall {
     pub call: Pending,
     pub decision: Option<Decision>,
     pub decided_ms: Option<i64>,
+    /// Who answered: `user`, `judge` or `policy` (`#340`). `None` for a row that has no answer
+    /// yet, and for one written before the column existed — nobody recorded it, and saying so is
+    /// better than guessing a name.
+    pub by: Option<String>,
 }
 
 impl PendingCall {
@@ -172,14 +200,14 @@ pub fn answer(
             waiting.len()
         )));
     };
-    store.decide_pending(session, row.seq, row.ord, decision)
+    store.decide_pending(session, row.seq, row.ord, decision, DECIDED_BY_USER)
 }
 
 /// Answer every waiting call.
 pub fn answer_all(store: &SessionStore, session: &str, decision: &Decision) -> Result<usize> {
     let waiting = waiting(store, session)?;
     for row in &waiting {
-        store.decide_pending(session, row.seq, row.ord, decision)?;
+        store.decide_pending(session, row.seq, row.ord, decision, DECIDED_BY_USER)?;
     }
     Ok(waiting.len())
 }

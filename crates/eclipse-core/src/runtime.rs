@@ -324,6 +324,10 @@ pub struct Agent {
     /// [`crate::compact::JUDGEMENT_BULLET_CHARS`] characters), not by a token knob: the provider
     /// trait has no per-call cap, and a fake one in the config would be a lie.
     judge_timeout: std::time::Duration,
+    /// `#340`: `[cli] approval = "smart"`. Every call the registry marked `ask` and the tool says
+    /// needs approval is put to the aux route before a person sees a card. Off in [`Agent::new`]
+    /// and off unless the config asks for it: a mode that can skip cards is never a default.
+    judge_approvals: bool,
     /// Name a session from its opening message on the turn's own path, and allow one small call
     /// to replace that name. Off in [`Agent::new`] and on from the config: a test that builds an
     /// agent by hand expects the requests it wrote to be the only ones its provider sees.
@@ -676,6 +680,7 @@ impl Agent {
             handoff_chars: 6_000,
             advertised_window: std::sync::atomic::AtomicUsize::new(0),
             judge: true,
+            judge_approvals: false,
             autotitle: false,
             compact_forced: std::sync::atomic::AtomicBool::new(false),
             judge_timeout: std::time::Duration::from_secs(20),
@@ -980,6 +985,19 @@ impl Agent {
         self.judge = on;
         self.judge_timeout = timeout;
         self
+    }
+
+    /// `#340`: let the aux route decide `ask`-policy calls — allow, deny, or escalate to the
+    /// person. Never on unless the config says `[cli] approval = "smart"`.
+    pub fn with_approval_judge(mut self, on: bool) -> Self {
+        self.judge_approvals = on;
+        self
+    }
+
+    /// Whether this agent is in `smart` approval mode. Read by the stats row, so a mode that skips
+    /// cards cannot be on without saying so.
+    pub fn approval_judge(&self) -> bool {
+        self.judge_approvals
     }
 
     /// Let sessions be named: the derived name on the turn's own path, and at most one small call
@@ -1708,6 +1726,8 @@ impl Agent {
             cfg.context.judge,
             std::time::Duration::from_secs(cfg.context.judge_timeout_secs.max(1)),
         )
+        // `#340`: the third approval mode, off unless the config names it.
+        .with_approval_judge(cfg.cli.approval == crate::config::Approval::Smart)
         .with_context_policy(
             cfg.context.compact_at,
             cfg.context.protect_last_n,
@@ -2679,6 +2699,30 @@ Rules, and an answer that breaks them is thrown away whole:
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
+        // `#340`: `smart` is a mode of the run, not a property of whoever built the gate. The
+        // judge wraps whatever approver the front passed, so every front gets the same behaviour
+        // and an escalate lands on that front's own card. It lives here, and not in `tools.rs`,
+        // because the ask it needs as context — the user's prompt — is a run's, not a call's.
+        let judgement;
+        let approver = if self.judge_approvals {
+            // Best effort: a bookkeeping failure must never turn an approval into a refusal.
+            let store = self.store.clone();
+            let logged_session = session_id.clone();
+            let log: crate::judge::RulingLog = std::sync::Arc::new(move |call, decision, _why| {
+                let _ = store.log_decision(
+                    &logged_session,
+                    call,
+                    decision,
+                    crate::approvals::DECIDED_BY_JUDGE,
+                );
+            });
+            judgement =
+                crate::judge::Judge::new(self.aux_provider(), prompt, self.judge_timeout, approver)
+                    .with_log(log);
+            &judgement as &dyn Approver
+        } else {
+            approver
+        };
         let mut turns = 0usize;
         let run_provider = self.provider_for_run()?;
         let scope = crate::tools::RunScope::new(&session_id).cancellable(cancel);
@@ -5574,6 +5618,231 @@ mod tests {
     }
 
     // ---- durable approvals ----------------------------------------------------------------
+    // ---- `#340`: the aux route decides ------------------------------------------------------
+
+    /// The aux route in these tests: a queue of answers, and a count of how many times it was
+    /// asked — the count is the point of the failure-cap test.
+    struct Rulings {
+        answers: Mutex<Vec<crate::Result<String>>>,
+        asked: Mutex<usize>,
+    }
+
+    impl Rulings {
+        fn new(answers: Vec<crate::Result<String>>) -> Arc<Self> {
+            Arc::new(Self {
+                answers: Mutex::new(answers),
+                asked: Mutex::default(),
+            })
+        }
+        fn asked(&self) -> usize {
+            *self.asked.lock().unwrap()
+        }
+    }
+
+    #[async_trait]
+    impl ChatProvider for Rulings {
+        async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> Result<Message> {
+            *self.asked.lock().unwrap() += 1;
+            let mut answers = self.answers.lock().unwrap();
+            if answers.is_empty() {
+                // A route that has stopped answering: the same shape as a timeout.
+                return Err(Error::Provider("no answer".into()));
+            }
+            let next = answers.remove(0);
+            next.map(Message::assistant)
+        }
+    }
+
+    /// The judge decides two calls and cannot read the third: one tool runs, one is refused with
+    /// the judge's own sentence, and the third becomes a card — which is the whole feature.
+    #[tokio::test]
+    async fn a_judge_allows_denies_and_escalates_with_the_persons_gate_behind_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![
+            write_call("c1", "one.txt"),
+            write_call("c2", "two.txt"),
+            write_call("c3", "three.txt"),
+            Message::assistant("done"),
+        ]);
+        let aux = Rulings::new(vec![
+            Ok("allow".into()),
+            Ok("deny: that path is the repository".into()),
+            Ok("sounds fine to me".into()),
+        ]);
+        let a = agent_with(p, dir.path(), 8)
+            .with_aux_provider(aux)
+            .with_approval_judge(true);
+
+        // The person's own gate: nobody is at the terminal. Everything the judge does not settle
+        // lands here, and here it is recorded rather than assumed.
+        let err = a
+            .run(Some("s1"), "write three files", &Defer, &|_| {})
+            .await
+            .expect_err("the third call was escalated, so nothing answered it");
+        let ws = dir.path().join("ws");
+        assert!(ws.join("one.txt").exists(), "the allowed call ran");
+        assert!(!ws.join("two.txt").exists(), "the denied call did not");
+        assert!(!ws.join("three.txt").exists(), "the escalated call did not");
+
+        // The judge's sentence reached the model as the tool result — that is what a denial is for.
+        let history = a.store().load("s1").unwrap();
+        let denial = history
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .find(|c| c.contains("that path is the repository"))
+            .unwrap_or_else(|| panic!("the reason is in the transcript: {history:#?}"));
+        assert!(denial.contains("declined"), "{denial}");
+
+        // Exactly one card: the escalated call.
+        match err {
+            Error::AwaitingApproval(w) => assert_eq!(w.calls, 1, "{}", w.hint()),
+            other => panic!("expected the run to wait on the third call, got {other}"),
+        }
+
+        // And the log says who decided. The escalated call has no ruling: escalate is a hand-off,
+        // not an answer, so it is absent rather than recorded as a decision nobody made.
+        let log = a.store().approval_log("s1").unwrap();
+        assert_eq!(log.len(), 2, "{log:#?}");
+        assert_eq!(log[0].call_id, "c1");
+        assert_eq!(log[0].decision, crate::approvals::Decision::Allow);
+        assert_eq!(log[0].by, crate::approvals::DECIDED_BY_JUDGE);
+        assert_eq!(log[1].call_id, "c2");
+        assert!(
+            matches!(&log[1].decision, crate::approvals::Decision::Deny(why) if why == "that path is the repository"),
+            "{:?}",
+            log[1].decision
+        );
+        assert_eq!(log[1].by, crate::approvals::DECIDED_BY_JUDGE);
+    }
+
+    /// A route that is not there is not permission. Three calls in one turn, every one of them a
+    /// card, and not one of them run.
+    #[tokio::test]
+    async fn a_dead_aux_route_turns_every_gated_call_into_a_card_and_allows_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reply = write_call("c1", "one.txt");
+        for (id, path) in [("c2", "two.txt"), ("c3", "three.txt")] {
+            reply.tool_calls.push(crate::message::ToolCall {
+                id: id.into(),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "write_file".into(),
+                    arguments: format!(r#"{{"path":"{path}","content":"x"}}"#),
+                },
+            });
+        }
+        let p = Scripted::new(vec![reply]);
+        // A closed port: the provider fails on every call, which is what `ConnectionRefused`
+        // looks like from here.
+        let aux = Rulings::new(Vec::new());
+        let a = agent_with(p, dir.path(), 8)
+            .with_aux_provider(aux)
+            .with_approval_judge(true);
+
+        let err = a
+            .run(Some("s1"), "write three files", &Defer, &|_| {})
+            .await
+            .expect_err("nothing answered the gate");
+        match err {
+            Error::AwaitingApproval(w) => assert_eq!(w.calls, 3, "{}", w.hint()),
+            other => panic!("expected three cards, got {other}"),
+        }
+        let ws = dir.path().join("ws");
+        for name in ["one.txt", "two.txt", "three.txt"] {
+            assert!(
+                !ws.join(name).exists(),
+                "{name} ran although the judge could not be reached"
+            );
+        }
+        assert!(
+            a.store().approval_log("s1").unwrap().is_empty(),
+            "no ruling was made, so none is recorded"
+        );
+    }
+
+    /// A judge that keeps failing stops being asked: a turn with more gated calls than the cap
+    /// costs the cap in timeouts, not one per call, and the rest go straight to the person.
+    #[tokio::test]
+    async fn a_judge_that_keeps_failing_stops_being_consulted_for_the_rest_of_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reply = write_call("c1", "one.txt");
+        for i in 2..=5 {
+            reply.tool_calls.push(crate::message::ToolCall {
+                id: format!("c{i}"),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "write_file".into(),
+                    arguments: format!(r#"{{"path":"{i}.txt","content":"x"}}"#),
+                },
+            });
+        }
+        let p = Scripted::new(vec![reply]);
+        let aux = Rulings::new(Vec::new());
+        let asked = Arc::clone(&aux);
+        let a = agent_with(p, dir.path(), 8)
+            .with_aux_provider(aux)
+            .with_approval_judge(true);
+
+        let err = a
+            .run(Some("s1"), "write five files", &Defer, &|_| {})
+            .await
+            .expect_err("nothing answered the gate");
+        match err {
+            Error::AwaitingApproval(w) => assert_eq!(w.calls, 5, "{}", w.hint()),
+            other => panic!("expected five cards, got {other}"),
+        }
+        assert!(
+            asked.asked() <= crate::judge::FAILURES_BEFORE_QUIET,
+            "the judge was asked {} times for {} calls; after {} failures it must stop",
+            asked.asked(),
+            5,
+            crate::judge::FAILURES_BEFORE_QUIET
+        );
+    }
+
+    /// A judge that is off is off: the same call, the same gate, and the person is asked first.
+    #[tokio::test]
+    async fn the_judge_is_not_consulted_unless_the_mode_is_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![write_call("c1", "one.txt")]);
+        let aux = Rulings::new(vec![Ok("allow".into())]);
+        let asked = Arc::clone(&aux);
+        let a = agent_with(p, dir.path(), 4).with_aux_provider(aux);
+
+        let err = a
+            .run(Some("s1"), "write it", &Defer, &|_| {})
+            .await
+            .expect_err("the default mode asks, and nobody answered");
+        assert!(matches!(err, Error::AwaitingApproval(_)), "{err:?}");
+        assert_eq!(asked.asked(), 0, "the aux route was not asked anything");
+    }
+
+    #[tokio::test]
+    async fn a_persons_answer_is_recorded_as_theirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = agent_with(Scripted::new(Vec::new()), dir.path(), 2);
+        // A row belongs to a session: the foreign key is what makes "deleting a session forgets its
+        // approvals" true, so the session has to exist before anything is recorded against it.
+        a.store().append("s1", &Message::user("write it")).unwrap();
+        let call =
+            crate::approvals::Pending::new("c1", "write_file", "write one.txt".into(), "{}".into());
+        a.store()
+            .record_pending("s1", 0, std::slice::from_ref(&call))
+            .unwrap();
+        crate::approvals::answer(
+            &a.store().clone(),
+            "s1",
+            1,
+            &crate::approvals::Decision::Allow,
+        )
+        .unwrap();
+
+        let log = a.store().approval_log("s1").unwrap();
+        assert_eq!(log.len(), 1, "{log:#?}");
+        assert_eq!(log[0].by, crate::approvals::DECIDED_BY_USER);
+        assert_eq!(log[0].decision, crate::approvals::Decision::Allow);
+        assert_eq!(log[0].tool, "write_file");
+    }
 
     /// Nobody to ask. The shape `run --approvals-out` puts in place of the prompt.
     struct Defer;

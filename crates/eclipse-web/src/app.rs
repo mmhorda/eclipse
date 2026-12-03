@@ -1203,6 +1203,12 @@ async fn index(State(st): State<Shared>, headers: HeaderMap) -> Html<String> {
         })
         .collect::<String>();
     let status = st.config_error.as_deref().unwrap_or("");
+    // `#340`: read per page, not cached at startup — the word on the row must be the mode in
+    // force now, and a config edit is exactly the kind of thing a reload is for.
+    let judged = st
+        .reload_config()
+        .map(|c| c.cli.approval == eclipse_core::config::Approval::Smart)
+        .unwrap_or(false);
     let model = st.current_model();
     let model = model.as_deref().unwrap_or("(not configured)");
     // The effort in force is a fact about the process rather than about a turn, so it is rendered
@@ -1248,6 +1254,10 @@ async fn index(State(st): State<Shared>, headers: HeaderMap) -> Html<String> {
                 "{{YOLO_DETAIL}}",
                 &escape_html(&eclipse_core::yolo::announce(st.yolo.on())),
             )
+            // `#340`: `[cli] approval = "smart"` — a mode in which the aux route settles some
+            // calls without a card. Same rule as `/yolo` (#285): a mode that decides without
+            // asking is on the row, in the alert colour, before the first call it decides.
+            .replace("{{JUDGE_ATTR}}", if judged { "" } else { "hidden" })
             .replace("{{VERSION}}", env!("CARGO_PKG_VERSION"))
             // The composer's "is this paste big" threshold is `eclipse_core::paste`'s, not a
             // number typed into the page: the terminal and the dashboard follow one rule (#220).

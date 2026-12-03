@@ -1182,6 +1182,13 @@ fn readout(f: &mut Frame, app: &App, area: Rect) {
             " · approvals: auto",
             Style::default().fg(ACCENT),
         ));
+    } else if s.judged {
+        // `#340`: `smart` is on, so some calls run without a card. Silent for `ask`, which is the
+        // default and the ordinary case — the word here means "something is deciding for you".
+        left.push(Span::styled(
+            " · approvals: judged",
+            Style::default().fg(ACCENT),
+        ));
     }
 
     let mut right: Vec<Span> = Vec::new();
