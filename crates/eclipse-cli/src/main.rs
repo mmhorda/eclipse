@@ -4484,11 +4484,16 @@ async fn real_main() -> Result<()> {
                     println!("{}", out.dim(&format!("nothing is waiting in {session}")));
                 }
                 for (n, row) in waiting.iter().enumerate() {
+                    // Both fields come from the model's own arguments, so they are escaped the same
+                    // way the approval prompt escapes them (`#588`): a `\r`, an ANSI sequence or a
+                    // newline in a summary could otherwise make row 2 read as part of row 1, or a
+                    // dangerous call as a harmless one, in the listing someone reads just before
+                    // typing `--all`.
                     println!(
                         "{:>2}. {}  {}",
                         n + 1,
-                        out.bold(&row.call.tool),
-                        row.call.summary
+                        out.bold(&sanitize(&row.call.tool, false)),
+                        sanitize(&row.call.summary, false)
                     );
                 }
                 return Ok(());

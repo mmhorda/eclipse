@@ -2979,7 +2979,9 @@ stdin; only `y`/`yes` approve, and end-of-input declines. `-y` swaps in `AllowAl
 Untested: what happens to an `ask` tool when stdin is not a terminal beyond "EOF
 declines" (a pipe whose next line happens to be `y` would approve). Tool names, arguments
 and results are passed through `sanitize` before being printed so model output cannot
-inject terminal escape sequences.
+inject terminal escape sequences — including the `approve --list` rows, which are the text a person
+reads immediately before typing `--all`: a newline in a path would otherwise print a second,
+invented row, and an escape sequence would redraw the screen (`#588`).
 
 ## Install marker, upgrade and the update notice
 
