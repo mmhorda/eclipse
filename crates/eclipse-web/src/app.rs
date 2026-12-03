@@ -6388,6 +6388,72 @@ mod tests {
         );
     }
 
+    /// '#'345: a closed section must stay closed across the rebuild that follows every refresh, and
+    /// the rows it holds must still be findable by the three readers that ask "where am I".
+    #[tokio::test]
+    async fn a_closed_section_reads_its_state_from_outside_the_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let html = text(
+            router(state(dir.path(), true))
+                .oneshot(get_req("/", "localhost:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+
+        // The set of closed sections is module state, not the DOM. `groupList` re-runs after every
+        // refresh, so a section that read its own state off the rows it had just rebuilt would
+        // reopen itself the moment anything was renamed, pinned or written.
+        let groups = function_body(&html, "groupList").expect("groupList is the one partition");
+        assert!(
+            groups.contains("collapsed.has"),
+            "the rebuild consults the closed set: {groups}"
+        );
+        assert!(
+            !groups.contains("saveCollapsed"),
+            "the rebuild never writes the set back: {groups}"
+        );
+        assert!(
+            !groups.contains("list.children"),
+            "rows come from `master`, not from what is currently on screen: {groups}"
+        );
+        // One listener for every heading, present and future, because the headings are rebuilt.
+        assert!(
+            html.contains("closest('.grouptoggle')"),
+            "one delegated listener toggles any heading"
+        );
+
+        // A heading is a control now, so it is a button carrying `aria-expanded`, and the count is
+        // built from the same partition that builds the rows.
+        let head = function_body(&html, "header").expect("header builds every heading");
+        for bit in [
+            "createElement('button')",
+            "aria-expanded",
+            "grouptoggle",
+            "\\u00b7",
+        ] {
+            assert!(head.contains(bit), "a heading carries {bit}: {head}");
+        }
+
+        // Remembered per browser, because a collapse that forgets is the same annoyance as a stats
+        // row that forgets.
+        assert!(
+            html.contains("localStorage.setItem(COLLAPSED_KEY"),
+            "the set persists"
+        );
+        assert!(
+            html.contains("localStorage.getItem(COLLAPSED_KEY"),
+            "and is read back"
+        );
+
+        // The row being read can be off screen, so the mark has two homes.
+        let mark = function_body(&html, "markActive").expect("markActive");
+        assert!(
+            mark.contains("isConnected"),
+            "a row that is not in the DOM marks its heading instead: {mark}"
+        );
+    }
+
     /// The body of `function <name>(`: a one-liner closes on its own line, a block at its indent.
     fn function_body<'a>(html: &'a str, name: &str) -> Option<&'a str> {
         let start = html.find(&format!("function {name}("))?;
@@ -8615,8 +8681,9 @@ mod tests {
             "the name is read off the row the list already drew, not fetched again"
         );
         assert!(
-            script.contains("showOpen()"),
-            "and it follows every rebuild of the list"
+            script.contains("showOpen(parked)"),
+            "and it follows every rebuild of the list, naming the row the list may not be showing \
+             (#345: the section holding the open session can be closed)"
         );
         assert!(
             INDEX_HTML.contains("#open[hidden] { display:none; }"),
@@ -8649,7 +8716,7 @@ mod tests {
             "the menu offers the write and its undo"
         );
         assert!(
-            INDEX_HTML.contains("header('Archived')"),
+            INDEX_HTML.contains("add('Archived', archived)"),
             "filed rows get their own heading, not a date bucket"
         );
         // The menu row is not the `.danger` one: delete still is, and archive says what it keeps.
