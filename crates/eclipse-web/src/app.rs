@@ -3121,7 +3121,7 @@ fn mcp_listing(cfg: &eclipse_core::config::Config) -> (Vec<serde_json::Value>, V
         &cfg.plugins.enabled,
     )
     .with_mcp(eclipse_core::plugins::McpSettings::from_config(cfg))
-    .with_config_mcp(cfg.mcp.clone());
+    .with_config_mcp(cfg);
     let workspace = cfg.workspace_root(&eclipse_core::config::process_env);
     let (servers, problems) = loaded.mcp_report(&workspace);
     (servers.iter().map(mcp_row).collect(), problems)

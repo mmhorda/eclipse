@@ -1940,7 +1940,7 @@ fn build_registry(cfg: &Config) -> (eclipse_core::tools::ToolRegistry, Vec<Strin
     let loaded = plugins::load(&cfg.plugins_dirs(&process_env), &cfg.plugins.enabled)
         .with_scripts_dir(cfg.scripts_dir(&process_env))
         .with_mcp(plugins::McpSettings::from_config(cfg))
-        .with_config_mcp(cfg.mcp.clone());
+        .with_config_mcp(cfg);
     let workspace = cfg.workspace_root(&process_env);
     let mut problems = loaded.problems.clone();
     let registry =
@@ -2147,7 +2147,7 @@ fn print_mcp(cfg: &Config, style: &Style, json: bool, only: Option<&str>) {
     let loaded = plugins::load(&cfg.plugins_dirs(&process_env), &cfg.plugins.enabled)
         .with_scripts_dir(cfg.scripts_dir(&process_env))
         .with_mcp(plugins::McpSettings::from_config(cfg))
-        .with_config_mcp(cfg.mcp.clone());
+        .with_config_mcp(cfg);
     let workspace = cfg.workspace_root(&process_env);
     let (servers, problems) = loaded.mcp_report(&workspace);
     if json {
@@ -3789,7 +3789,7 @@ async fn real_main() -> Result<()> {
                 let cfg = load_config(&cli)?;
                 let loaded = plugins::load(&cfg.plugins_dirs(&process_env), &cfg.plugins.enabled)
                     .with_mcp(plugins::McpSettings::from_config(&cfg))
-                    .with_config_mcp(cfg.mcp.clone());
+                    .with_config_mcp(&cfg);
                 let ctx = context_files::for_config(&cfg, &process_env, &loaded);
                 println!("# profile: {}", cfg.profile_name());
                 // `#244`: the blocks below are not files and have no budget of their own, so the
