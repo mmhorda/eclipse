@@ -1934,7 +1934,7 @@ fn print_mcp(cfg: &Config, style: &Style, json: bool, only: Option<&str>) {
                     "timeout_secs": s.timeout_secs,
                     "disabled": s.disabled,
                     "tools": s.tools,
-                    "started": s.error.is_none(),
+                    "started": s.error.is_none() && !s.disabled,
                     "error": s.error,
                     "protocol": s.protocol,
                     "server_name": s.server_name,
