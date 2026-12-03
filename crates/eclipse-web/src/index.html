@@ -204,12 +204,24 @@
     cursor:pointer; }
   #sessions .menu button:hover, #sessions .menu button:focus-visible { background:var(--hover); }
   #sessions .menu button.danger { color:var(--bad); }
-  /* A section label: the day's name, and a hairline running out to the edge of the list. */
-  #sessions li.group { display:flex; align-items:center; gap:8px; padding:10px 16px 4px; border:0;
-    cursor:default; font:10px/1.4 ui-monospace, monospace; letter-spacing:.12em;
-    text-transform:uppercase; color:var(--dim); }
-  #sessions li.group:hover { background:transparent; }
-  #sessions li.group::after { content:''; flex:1; height:1px; background:var(--line); }
+  /* A section label: the day's name, the count, and a hairline running out to the edge of the list.
+     The label is a button (#345) — it opens and closes the section — so the whole row is the
+     control and the hairline lives on it, which keeps the row reading as "label - rule - edge". */
+  #sessions li.group { display:flex; align-items:center; padding:0; border:0; }
+  #sessions li.group > button { display:flex; align-items:center; gap:8px; flex:1; width:100%;
+    padding:10px 16px 4px; border:0; background:transparent; cursor:pointer;
+    font:10px/1.4 ui-monospace, monospace; letter-spacing:.12em; text-transform:uppercase;
+    color:var(--dim); text-align:left; }
+  #sessions li.group > button::after { content:''; flex:1; height:1px; background:var(--line); }
+  #sessions li.group > button:hover { color:var(--fg); }
+  #sessions li.group > button:focus-visible { outline:2px solid var(--accent); outline-offset:-3px;
+    border-radius:6px; }
+  #sessions li.group .chev { width:9px; flex:0 0 9px; }
+  #sessions li.group .gcount { color:var(--dim); opacity:.7; letter-spacing:.06em; }
+  /* The section holding the session being read, when that row is not on screen: the heading is the
+     only place left to answer "where am I" (#345). */
+  #sessions li.group > button.here .chev { color:var(--accent); }
+  #sessions li.group > button.here .gname { color:var(--accent); }
   /* An archived row is only here because the filter asked for it (#240): the same row, quieter,
      so the list a person reads and the list they asked to see are still told apart at a glance. */
   #sessions li.session[data-archived="1"] .name { color:var(--dim); }
@@ -708,6 +720,12 @@
   let effortLabel = EFFORT0;
   let sessionId = null;
   let runId = null;   // id of the chat run in flight; the one control cancels it
+  // Every session row the page holds, in the store's order — including the ones a closed section
+  // has taken out of the DOM (#345). Three readers need a row the list may not be showing
+  // (`markActive`, `showOpen`, `costOf`), and a row that is off screen is still a place: finding
+  // rows by walking `list.children` would make "where am I" unanswerable the moment its section is
+  // collapsed, and would lose the open session's numbers with it.
+  let master = [];
 
   // One control, three states (#236). `starting` is the gap between the press and the run's id
   // arriving with the `session` event: it says what is happening rather than swallowing the press,
@@ -1049,7 +1067,7 @@
   // list carries it, so opening a session costs no request of its own.
   function costOf(id) {
     if (!id) return null;
-    for (const li of list.children) {
+    for (const li of master) {
       if (li.dataset.id !== id) continue;
       try { return li.dataset.cost ? JSON.parse(li.dataset.cost) : null; }
       catch (e) { return null; }
@@ -1065,9 +1083,22 @@
     paintCost(costOf(sessionId));
   }
 
+  // The row being read can be off screen — its section may be closed (#345) — so the mark has two
+  // homes: the row when it is in the DOM, and the heading of the section holding it when it is not.
+  // Without the second, closing `Today` while reading today's session leaves the sidebar with no
+  // answer to "where am I".
   function markActive() {
-    for (const li of list.children) li.classList.toggle('active', li.dataset.id === sessionId);
-    showOpen();
+    let parked = null;
+    for (const li of master) {
+      const mine = li.dataset.id === sessionId;
+      li.classList.toggle('active', mine);
+      if (mine && !li.isConnected) parked = li;
+    }
+    const here = parked ? sectionOf(parked) : null;
+    for (const btn of list.querySelectorAll('.grouptoggle')) {
+      btn.classList.toggle('here', here !== null && btn.dataset.section === here);
+    }
+    showOpen(parked);
   }
 
   // The name of the session being read, above its transcript: the sidebar scrolls away from the
@@ -1080,8 +1111,8 @@
   // person called the session. Archived rows carry no mark — the `Archived` heading says it, and
   // `⊘` already means "someone declined this tool call" in the transcript (#240).
   const MARKS = /^\u2605 /;
-  function showOpen() {
-    const row = [...list.children].find(li => li.dataset.id === sessionId);
+  function showOpen(parked) {
+    const row = parked || master.find(li => li.dataset.id === sessionId);
     const name = row && row.querySelector('.name');
     openbar.hidden = !sessionId;
     openname.textContent = name ? name.textContent.replace(MARKS, '') : '';
@@ -1195,41 +1226,106 @@
     return 'Older';
   }
 
+  // Which heading a row belongs under: the same rule `groupList` partitions by, so the mark
+  // `markActive` paints and the section its row vanished into cannot disagree.
+  function sectionOf(li, now) {
+    if (li.dataset.archived === '1') return 'Archived';
+    if (li.dataset.pinned === '1') return 'Pinned';
+    return section(Number(li.dataset.updated) || 0, now || Date.now());
+  }
+
+  // Closed sections (#345). The state lives outside the rebuild because `groupList` re-runs after
+  // every refresh: a section that reopens itself on the next list refresh is worse than no toggle
+  // at all. One key in `localStorage`, per browser, because a thing a person sets once should stay
+  // set — the same reason the stats row remembers its position.
+  const COLLAPSED_KEY = 'sessions.collapsed';
+  function loadCollapsed() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(COLLAPSED_KEY) || '[]');
+      return new Set(Array.isArray(saved) ? saved.filter(n => typeof n === 'string') : []);
+    } catch (e) { return new Set(); }
+  }
+  const collapsed = loadCollapsed();
+  function saveCollapsed() {
+    try { localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...collapsed])); } catch (e) {}
+  }
+
+  // A heading is a control now, so it is a `button`: Enter and Space work without a keydown
+  // handler, it is in the tab order, and `aria-expanded` is what tells a screen reader that the
+  // rows under it changed. The count comes from the partition that produces the rows, so it cannot
+  // drift from them — and on a closed section it is the only thing saying whether opening is worth
+  // a click.
+  function header(label, count) {
+    const li = document.createElement('li');
+    li.className = 'group';
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'grouptoggle';
+    btn.dataset.section = label;
+    const shut = collapsed.has(label);
+    btn.setAttribute('aria-expanded', String(!shut));
+    btn.title = (shut ? 'open ' : 'close ') + label.toLowerCase();
+    const chev = document.createElement('span');
+    chev.className = 'chev';
+    chev.textContent = shut ? '\u25b8' : '\u25be';
+    const name = document.createElement('span');
+    name.className = 'gname';
+    name.textContent = label;
+    const num = document.createElement('span');
+    num.className = 'gcount';
+    num.textContent = '\u00b7 ' + count;
+    btn.append(chev, name, num);
+    li.append(btn);
+    return li;
+  }
+
   // Rows are partitioned, never re-sorted: the ordering rule is the store's, shared with the
   // terminal, and a page that sorted by its own key would be a second rule. Pinned sessions come
   // out of the date buckets and go first — that is what a pin promises. Archived ones come out
   // too, and go last under their own heading: looking at the archive must not move a live row.
+  //
+  // A closed section's rows are not appended at all, so what the page holds and what it shows are
+  // the same thing — and the rows that stay are the same elements, with their menus and their
+  // listeners, ready to come back untouched.
   function groupList() {
-    const rows = Array.from(list.children).filter(li => li.classList.contains('session'));
-    if (!rows.length) return;
+    if (!master.length) return;
     const now = Date.now();
     const pinned = [];
     const archived = [];
     const buckets = new Map();
-    for (const li of rows) {
-      if (li.dataset.archived === '1') { archived.push(li); continue; }
-      if (li.dataset.pinned === '1') { pinned.push(li); continue; }
-      const name = section(Number(li.dataset.updated) || 0, now);
+    for (const li of master) {
+      const name = sectionOf(li, now);
+      if (name === 'Archived') { archived.push(li); continue; }
+      if (name === 'Pinned') { pinned.push(li); continue; }
       if (!buckets.has(name)) buckets.set(name, []);
       buckets.get(name).push(li);
     }
-    const header = label => {
-      const li = document.createElement('li');
-      li.className = 'group';
-      li.setAttribute('role', 'presentation');
-      li.textContent = label;
-      return li;
-    };
     const out = [];
-    if (pinned.length) out.push(header('Pinned'), ...pinned);
-    // An empty section is not a heading with nothing under it.
-    for (const name of SECTIONS) {
-      const inSection = buckets.get(name);
-      if (inSection && inSection.length) out.push(header(name), ...inSection);
-    }
-    if (archived.length) out.push(header('Archived'), ...archived);
+    // An empty section is not a heading with nothing under it — but a closed one keeps its heading,
+    // because that heading is the only way back to the rows it is holding.
+    const add = (label, rows) => {
+      if (!rows.length) return;
+      out.push(header(label, rows.length));
+      if (!collapsed.has(label)) out.push(...rows);
+    };
+    add('Pinned', pinned);
+    for (const name of SECTIONS) add(name, buckets.get(name) || []);
+    add('Archived', archived);
     list.replaceChildren(...out);
   }
+
+  // One listener for every heading, present and future: they are rebuilt on every refresh, so a
+  // listener per heading would be re-attached forever. `Pinned` and `Archived` close like the rest
+  // — an exception is a rule someone has to remember.
+  list.addEventListener('click', ev => {
+    const btn = ev.target.closest('.grouptoggle');
+    if (!btn) return;
+    const label = btn.dataset.section;
+    if (collapsed.has(label)) collapsed.delete(label); else collapsed.add(label);
+    saveCollapsed();
+    groupList();
+    markActive();
+  });
 
   async function refreshSessions() {
     // One store call on the server either way; `archived=1` is the same list with the filed-away
@@ -1240,8 +1336,7 @@
     catch (e) { return; }
     if (r.status === 401) return location.reload();
     if (!r.ok) return;
-    const rows = (await r.json()).map(sessionRow);
-    list.replaceChildren(...rows);
+    master = (await r.json()).map(sessionRow);
     groupList();
     markActive();
   }
@@ -1251,7 +1346,7 @@
   // store's rows in the store's order — and turning it off takes them away again. A find box with
   // a query up is showing hits, and its saved copy of the list is from before this change: it is
   // emptied first, so the filter cannot be undone by a stale restore.
-  showarchived.addEventListener('change', () => { dropFind(); refreshSessions(); });
+  showarchived.addEventListener('change', () => { dropFind({ rebuild: false }); refreshSessions(); });
 
   // One write on one session. The five actions go through four routes on the server, each of
   // which calls the store function the terminal calls — so a rename here is the rename
@@ -1271,7 +1366,7 @@
   // holds hits, not sessions, so it is emptied first rather than restored from a stale clone
   // that still shows the old title.
   async function afterWrite() {
-    if (find.value) dropFind();
+    if (find.value) dropFind({ rebuild: false });
     await refreshSessions();
   }
 
@@ -1404,27 +1499,24 @@
   // list exactly as it was, including a session started while the box had text.
   const find = document.getElementById('find');
   const findinfo = document.getElementById('findinfo');
-  let restore = null; // a copy of the list as it stood before the first query
   let findTimer = null;
   let findSeq = 0;
 
-  function dropFind() {
+  // Clearing the box rebuilds the list from the store. It used to put back a clone taken before the
+  // first query; a clone is copies of rows, so `master` would be pointing at elements the page no
+  // longer holds and every closed section would be re-rendered against rows that are not there
+  // (#345). One GET is the honest way back to the list a filter covered, and `rebuild: false` lets
+  // a caller that is about to refresh anyway avoid asking twice.
+  function dropFind(opts) {
     find.value = '';
     clearTimeout(findTimer);
     findinfo.textContent = '';
-    // A clone, not an HTML string: putting back nodes the page already parsed cannot introduce
-    // markup, and there is nothing here that needs escaping again.
-    if (restore !== null) {
-      list.replaceChildren(...Array.from(restore.cloneNode(true).children));
-      restore = null;
-    }
-    markActive();
+    if (!opts || opts.rebuild !== false) refreshSessions();
   }
 
   async function runFind() {
     const q = find.value.trim();
     if (!q) return dropFind();
-    if (restore === null) restore = list.cloneNode(true);
     const mine = ++findSeq;
     let r;
     try { r = await fetch('/api/search?q=' + encodeURIComponent(q)); }
@@ -2298,11 +2390,14 @@
         if (runId && busy) setGo('stop');
         // A session that starts while the find box has text would otherwise be prepended into a
         // list of search hits, which is a different list. The box empties and the list comes back.
-        if (find.value) dropFind();
-        if (!list.querySelector('[data-id="' + CSS.escape(sessionId) + '"]')) {
+        if (find.value) dropFind({ rebuild: false });
+        // The `groupList()` below rebuilds the list from `master`, so the hits a filter was showing
+        // are replaced by the sessions again — the box is empty by now.
+        if (!master.some(li => li.dataset.id === sessionId)) {
           // The row a run just created: same shape as the list's, so the actions are there
-          // without waiting for the reply to finish and the list to be read back.
-          list.prepend(sessionRow({ id: sessionId, preview: input.dataset.last || '' }));
+          // without waiting for the reply to finish and the list to be read back. It joins
+          // `master`, or the rebuild that follows would drop a row the DOM was just given (#345).
+          master.unshift(sessionRow({ id: sessionId, preview: input.dataset.last || '' }));
         }
         groupList();
         markActive();
