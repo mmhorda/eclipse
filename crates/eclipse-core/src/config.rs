@@ -2788,8 +2788,8 @@ pub fn toml_value(text: &str, section: &str, key: &str) -> Option<String> {
     let mut in_section = false;
     for line in text.lines() {
         let trimmed = line.trim();
-        if let Some(name) = section_header(trimmed) {
-            in_section = name == section;
+        if let Some(state) = header_state(trimmed, section) {
+            in_section = state;
             continue;
         }
         if !in_section || trimmed.starts_with('#') {
@@ -2972,7 +2972,10 @@ fn render_mcp_entry(entry: &crate::mcp::Spec) -> String {
                     Policy::Ask => "ask",
                     Policy::Allow => "allow",
                 };
-                format!("{tool} = \"{policy}\"")
+                // The tool name is the server's word, not a TOML key: unquoted, `a.b` becomes a
+                // nested table and `a b` does not parse at all, so `mcp add` rejected its own
+                // output for such a name (#541).
+                format!("{} = \"{policy}\"", quote(tool))
             })
             .collect();
         out.push_str(&format!("policies = {{ {} }}\n", pairs.join(", ")));
@@ -3293,8 +3296,8 @@ fn place_line(text: &str, section: &str, key: &str, replacement: &str) -> String
     let mut commented_at: Option<usize> = None;
     for (i, line) in lines.iter().enumerate() {
         let trimmed = line.trim();
-        if let Some(name) = section_header(trimmed) {
-            in_section = name == section;
+        if let Some(state) = header_state(trimmed, section) {
+            in_section = state;
             if in_section && header_at.is_none() {
                 header_at = Some(i);
             }
@@ -3358,7 +3361,7 @@ pub fn stamp_version(text: &str, version: u32) -> std::result::Result<String, St
         // so a migrated file and a fresh one cannot be told apart by looking at them.
         let first_table = lines
             .iter()
-            .position(|l| section_header(l.trim()).is_some())
+            .position(|l| !matches!(classify(l.trim()), Header::Other))
             .unwrap_or(lines.len());
         let mut insert_at = 0;
         while insert_at < first_table
@@ -3390,8 +3393,8 @@ pub fn toml_comment_out(text: &str, section: &str, key: &str) -> String {
     let mut in_section = false;
     for line in lines.iter_mut() {
         let trimmed = line.trim();
-        if let Some(name) = section_header(trimmed) {
-            in_section = name == section;
+        if let Some(state) = header_state(trimmed, section) {
+            in_section = state;
             continue;
         }
         if !in_section || trimmed.starts_with('#') {
@@ -3408,18 +3411,51 @@ pub fn toml_comment_out(text: &str, section: &str, key: &str) -> String {
     join_lines(lines)
 }
 
-/// `[section]` → `section`, and nothing else (a `[[table]]` array header is not a section we
-/// edit, and `[a.b]` is its own name, not `a`).
-pub(crate) fn section_header(trimmed: &str) -> Option<&str> {
+/// What a line is, as far as the line editor is concerned.
+///
+/// Three answers rather than `Option<&str>` because `[[provider.route]]` is neither "a section"
+/// nor "not a header": it *ends* the section above it, and none of that section's keys may be
+/// edited inside it. A route flattens a provider config, so it carries the same key names as
+/// `[provider]` — read as part of the section, `config unset provider.timeout_secs` commented out
+/// the route's key, saved, and reported success (#535).
+pub(crate) enum Header<'a> {
+    /// `[section]` — the current section becomes this name.
+    Section(&'a str),
+    /// `[[a.b]]` — one element of an array of tables. It ends the current section.
+    Array,
+    /// Not a header at all.
+    Other,
+}
+
+/// `[section]` → `section`; `[[table]]` → an array header; anything else is not a header. `[a.b]`
+/// is its own name, not `a`.
+pub(crate) fn classify(trimmed: &str) -> Header<'_> {
     if trimmed.starts_with("[[") {
-        return None;
+        return Header::Array;
     }
-    let rest = trimmed.strip_prefix('[')?;
-    let name = rest.strip_suffix(']')?;
+    let Some(rest) = trimmed.strip_prefix('[') else {
+        return Header::Other;
+    };
+    let Some(name) = rest.strip_suffix(']') else {
+        return Header::Other;
+    };
     if name.contains(['[', ']']) || name.trim() != name || name.is_empty() {
-        return None;
+        return Header::Other;
     }
-    Some(name)
+    Header::Section(name)
+}
+
+/// If this line is a table header, whether it starts `section`.
+///
+/// `Some(false)` for `[[a.b]]`: the walkers below are looking for one section's keys, and an array
+/// element is the end of whatever came before it. `None` means the line is not a header, so the
+/// caller should read it as content.
+pub(crate) fn header_state(trimmed: &str, section: &str) -> Option<bool> {
+    match classify(trimmed) {
+        Header::Section(name) => Some(name == section),
+        Header::Array => Some(false),
+        Header::Other => None,
+    }
 }
 
 /// `key = value` → (`key`, unquoted value). Anything without an `=` or with an empty key is
@@ -3701,6 +3737,103 @@ total_iterations = 2
         assert_eq!(cfg.flares.concurrency(), 1);
         assert_eq!(cfg.flares.per_flare(), 1);
         assert_eq!(cfg.flares.budget(), 2);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // `#535`: the line editor walks text looking for one section's keys, and `[[provider.route]]`
+    // carries the same key names as `[provider]` (a route is a whole provider config). An array
+    // header that did not end the section let `config unset provider.timeout_secs` comment out a
+    // *route's* key, save the file and report success.
+    // ---------------------------------------------------------------------------------------
+
+    /// `[provider]` says nothing about `timeout_secs`; the first route does. That is the shape the
+    /// bug needed: a key the section does not set but a route does, which the walker used to find
+    /// inside `[[provider.route]]` and edit there.
+    const ROUTED: &str = "\
+[provider]
+base_url = \"http://127.0.0.1:8080/v1\"
+
+[[provider.route]]
+name = \"slow\"
+base_url = \"http://gpu-box:8000/v1\"
+model = \"m\"
+timeout_secs = 900
+";
+
+    #[test]
+    fn an_array_header_ends_the_section_above_it() {
+        assert_eq!(
+            toml_value(ROUTED, "provider", "timeout_secs"),
+            None,
+            "the route's key is not `[provider]`'s"
+        );
+
+        // Unsetting what `[provider]` does not set is a no-op, and the route keeps its line.
+        let unset = toml_comment_out(ROUTED, "provider", "timeout_secs");
+        assert_eq!(unset, ROUTED, "nothing in `[provider]` to comment out");
+
+        // Setting it writes under `[provider]` — not over the route's 900, which is what the
+        // walker used to do while reporting success.
+        let set = toml_set_value(ROUTED, "provider", "timeout_secs", "45");
+        let (provider, routes) = set.split_once("[[provider.route]]").unwrap();
+        assert!(
+            provider.contains("timeout_secs = 45"),
+            "written under `[provider]`: {set}"
+        );
+        assert!(
+            routes.contains("timeout_secs = 900"),
+            "the route keeps its own timeout: {set}"
+        );
+    }
+
+    #[test]
+    fn a_key_the_section_does_not_have_yet_is_added_under_its_own_header() {
+        let set = toml_set_string(ROUTED, "provider", "api_key_env", "LOCAL_KEY");
+        let (provider, routes) = set.split_once("[[provider.route]]").unwrap();
+        assert!(
+            provider.contains("api_key_env = \"LOCAL_KEY\""),
+            "added under `[provider]`, not inside a route: {set}"
+        );
+        assert!(
+            !routes.contains("api_key_env"),
+            "the route is untouched: {set}"
+        );
+    }
+
+    #[test]
+    fn a_header_is_classified_by_what_it_names() {
+        assert!(matches!(
+            classify("[provider]"),
+            Header::Section("provider")
+        ));
+        assert!(matches!(classify("[[provider.route]]"), Header::Array));
+        assert!(matches!(classify("[a.b]"), Header::Section("a.b")));
+        assert!(matches!(classify("[ spaced ]"), Header::Other));
+        assert!(matches!(classify("[provider"), Header::Other));
+        assert!(matches!(classify("key = 1"), Header::Other));
+        assert_eq!(header_state("[provider]", "provider"), Some(true));
+        assert_eq!(header_state("[[provider.route]]", "provider"), Some(false));
+        assert_eq!(header_state("key = 1", "provider"), None);
+    }
+
+    /// `#541`: a tool name is the server's word, not a TOML key.
+    #[test]
+    fn an_mcp_tool_name_with_a_dot_or_a_space_is_quoted() {
+        let spec: crate::mcp::Spec = toml::from_str(
+            "name = \"srv\"\ncommand = \"x\"\n\
+             policies = { \"a.b\" = \"allow\", \"read text\" = \"deny\" }\n",
+        )
+        .unwrap();
+        let out = render_mcp_entry(&spec);
+        assert!(out.contains("\"a.b\" = \"allow\""), "{out}");
+        assert!(out.contains("\"read text\" = \"deny\""), "{out}");
+        // The point of quoting is that the file this writes is a file the loader reads again.
+        // `render_mcp_entry` starts with the `[[mcp]]` header, which belongs to the file rather
+        // than to the entry: the loader is handed the block without it.
+        let body = out.lines().skip(1).collect::<Vec<_>>().join("\n");
+        let back: crate::mcp::Spec = toml::from_str(&body).unwrap();
+        assert_eq!(back.policies.get("a.b"), Some(&Policy::Allow));
+        assert_eq!(back.policies.get("read text"), Some(&Policy::Deny));
     }
 
     use super::*;
