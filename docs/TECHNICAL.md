@@ -2048,9 +2048,11 @@ outcomes, each of them the table's own:
   sentence, because the two surfaces answering differently about the same keystroke was the split
   this closes. Anything else is a prompt, exactly as before.
 
-`/yolo` is deliberately **not** served here. `Yolo`'s promise is approvals off *visibly*, and the
-dashboard has no strip that shows it — a verb that stops the approval cards and says nothing is
-worse than one that says where it lives (#285).
+`/yolo` **is** served here (`#285`), and only because the page can now show it: `Yolo`'s promise is
+approvals off *visibly*, and the stats row carries a `YOLO` chip in the alert colour with the
+sentence as its tooltip, drawn from the server's state rather than the tab's. The verb declares
+`Front::Web` in the same table the terminal reads, so its row and its help sentence cannot drift
+from the terminal's.
 
 **The menu is the table, served (`#282`).** `GET /api/commands` answers `COMMANDS` filtered to
 `Front::Web`, in table order. The page fetches it once, keeps it, and filters by prefix as the word
@@ -2078,16 +2080,18 @@ written yet and the later one silently drops the earlier one's key.
 **An attachment is folded into the text, and the server does not read files (`#239`).** `POST
 /api/chat` takes `attachments: [{kind, name, value}]`, and `compose_attachments` turns them into
 blocks under the person's words — nothing else in the run changes, so a turn with a file is still
-one request, one `run_cancellable_with`, one stored user message. The kinds are three because the
-page cannot do more: `text` is a file the page read (a `File` object, which is bytes and not a
-path), `path` and `url` are *references* spelled into the message, deliberately, because
-`tools::confine` and `fetch` are the implementations of those rules and a web route that read a
-path itself would be a second, weaker one. `image` and `audio` are refused by name rather than
-accepted and dropped: the wire has no part for either (`docs/TODO.md`, "the auxiliaries"), so
-accepting one would hand the model a filename and let it answer as if it had seen the picture. Two
-caps — `MAX_ATTACHMENT_CHARS` (64 KiB per item) and `MAX_ATTACHED_CHARS` (192 KiB per turn) — and
-every refusal is a 400 with a sentence naming the item, because each is something the page could
-have caught. A command line carrying an attachment is refused instead of run: the verb answers and
+one request, one `run_cancellable_with`, one stored user message. The kinds are four: `text` is a
+file the page read (a `File` object, which is bytes and not a path), `path` and `url` are
+*references* spelled into the message, deliberately, because `tools::confine` and `fetch` are the
+implementations of those rules and a web route that read a path itself would be a second, weaker
+one, and `image` is the one kind that is neither a reference nor text — it travels as the message's
+own part (`#346`), with a one-line block saying so in its place. `audio` and anything else are
+refused by name rather than accepted and dropped: the wire has no part for them (`docs/TODO.md`,
+"the auxiliaries"), so accepting one would hand the model a filename and let it answer as if it had
+heard something. Two caps — `MAX_ATTACHMENT_CHARS` (64 KiB per item) and `MAX_ATTACHED_CHARS`
+(192 KiB per turn) — and every refusal is a 400 with a sentence naming the item, because each is
+something the page could have caught. A command line carrying an attachment is refused instead of
+run: the verb answers and
 the chip would vanish, and a chip that disappears is worse than one that is refused.
 
 **There is no `!command` in the browser, and the refusal is the feature.** `bang::Surface` has no
