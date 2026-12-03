@@ -710,7 +710,7 @@ fn check_tool_schemas(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
     // The built-ins are the baseline this build was designed around, so what is measured is what
     // everything *else* adds: past twenty tools, or past four thousand characters contributed by a
     // plugin or an MCP server, the cost is somebody's choice and worth a warning. A stock install
-    // is fourteen built-ins and no warning — that is the price of the tools Eclipse is.
+    // is all built-ins and no warning — that is the price of the tools Eclipse is.
     let builtin_chars = rows
         .iter()
         .find(|(label, _, _)| label == "builtin")

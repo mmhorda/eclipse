@@ -635,6 +635,17 @@ fn base_registry(
         );
     }
 
+    // `plan` keeps the steps of the job in hand — the list that used to survive a compaction only
+    // as whichever sentences happened to contain "todo" (`#657`). It writes one row in the store
+    // the session already owns: no file, no network, no process, so there is nothing to gate and
+    // no `Policy` key to get wrong. `allow`.
+    if let Ok(dir) = cfg.sessions_dir(env) {
+        registry.register(
+            Arc::new(crate::tools_plan::PlanTool::new(SessionStore::new(dir))),
+            crate::config::Policy::Allow,
+        );
+    }
+
     // `cronjob_manage` writes `cron/jobs.toml`, the same file `eclipse cron` reads and the timer
     // executes. Scheduling work is not the agent's own file the way MEMORY.md is: it is the
     // user's time and the user's model budget, spent later without them there to say no. `ask`.
