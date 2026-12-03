@@ -663,7 +663,17 @@ pub fn editable(cfg: &crate::config::Config, env: crate::config::EnvFn) -> Vec<E
     let position_of = |path: &Path| layers.iter().position(|l| l.path == path).map(|i| i + 1);
 
     let workspace = cfg.workspace_root(env);
-    let project = project_files(&workspace, cfg.home(env).as_deref());
+    // The walk's own boundary, which is the rule `gather` confines a project layer to (`#358`) —
+    // and the editor used to skip it (`#559`). A cloned repository whose `AGENT.md` is a symlink to
+    // `~/.ssh/id_rsa` was refused by the prompt and served here in full, then written through on
+    // save. `project_walk` already answers "where did the walk stop", so this is the loader's rule
+    // and not a second one that could drift. A link that resolves inside the tree — the dotfiles
+    // shape — is still offered.
+    let (project, boundary) = project_walk(&workspace, cfg.home(env).as_deref());
+    let project: Vec<PathBuf> = project
+        .into_iter()
+        .filter(|path| canonical_or(path).starts_with(&boundary))
+        .collect();
 
     let mut rows = Vec::new();
 
@@ -1027,6 +1037,76 @@ mod tests {
         // ...and the page can say that two more AGENT.md layers are also injected above it.
         assert_eq!(agent.others, 2);
         assert_eq!(agent.position, Some(3), "global, repo, leaf");
+    }
+
+    /// A cloned repository is untrusted input, and the editor is a second reader of the very file
+    /// the prompt confines: `AGENT.md -> ~/.ssh/id_rsa` was refused by `gather` and served in full
+    /// by the dashboard, which then wrote through the link on save (`#559`).
+    #[test]
+    fn a_project_agent_file_that_points_outside_the_tree_is_not_offered_for_editing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let workspace = home.join("work");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let secret = tmp.path().join("id_rsa");
+        write(&secret, "-----BEGIN OPENSSH PRIVATE KEY-----\n");
+        std::os::unix::fs::symlink(&secret, workspace.join("AGENT.md")).unwrap();
+
+        let cfg = cfg_in(&home, &workspace);
+        let env = home_env(&home);
+        let agent = editable(&cfg, &env)
+            .into_iter()
+            .find(|r| r.which == Which::Agent)
+            .expect("the row still exists: it promises the file a save would create");
+        assert!(
+            !agent.text.contains("PRIVATE KEY"),
+            "the key is not served: {:?}",
+            agent.text
+        );
+        // The row is the profile's own file — the one the prompt reads after refusing the project
+        // one, and the one a save creates.
+        assert_eq!(agent.path, home.join(".eclipse/memory/AGENT.md"));
+        assert!(!agent.exists);
+
+        // ...and the save cannot reach the secret either, because the row it writes is that one.
+        write_file(&cfg, &env, Which::Agent, "my rules\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&secret).unwrap(),
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n",
+            "the key was not written through"
+        );
+        assert_eq!(
+            std::fs::read_to_string(home.join(".eclipse/memory/AGENT.md")).unwrap(),
+            "my rules\n"
+        );
+    }
+
+    /// The boundary is the target's location, not "symlinks are refused": a link to a file inside
+    /// the project is the dotfiles shape and stays editable.
+    #[test]
+    fn a_project_agent_file_that_points_inside_the_tree_is_still_offered() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let workspace = home.join("work");
+        std::fs::create_dir_all(&workspace).unwrap();
+        write(&workspace.join("docs/conventions.md"), "run make\n");
+        std::os::unix::fs::symlink(
+            workspace.join("docs/conventions.md"),
+            workspace.join("AGENT.md"),
+        )
+        .unwrap();
+
+        let cfg = cfg_in(&home, &workspace);
+        let env = home_env(&home);
+        let agent = editable(&cfg, &env)
+            .into_iter()
+            .find(|r| r.which == Which::Agent)
+            .unwrap();
+        assert_eq!(agent.text, "run make\n");
+        assert_eq!(
+            agent.path,
+            std::fs::canonicalize(workspace.join("docs/conventions.md")).unwrap()
+        );
     }
 
     #[test]
