@@ -3048,18 +3048,25 @@ Then four checks, in this order, each of which leaves the install untouched when
    is the check that catches a wrong-platform or truncated tarball, and the one that would catch a
    mirror serving something else under the right name.
 4. **Swap.** Every binary is copied to a staging name beside its target (`.eclipse.new`), then each
-   is `rename`d over its target — atomic on one filesystem, so no moment has no binary — with the
-   previous file copied to `<name>.old` first. A failure while *staging* leaves every old binary in
-   place. Replacing is three renames and cannot be atomic across them, so a failure there puts the
-   binaries already replaced back (renaming `<name>.old` over the target) before returning; if that
-   restore also fails, the error names the binary still carrying the new version instead of
-   reporting a clean rollback that did not happen.
+   is `rename`d over its target — atomic on one filesystem, so no moment has no binary. Every
+   `<name>.old` is taken *before the first rename*, not as each target is reached, so a backup that
+   cannot be kept is a refusal while the install is still whole rather than a swap already under way
+   with nothing to put back; and it makes "did this target exist" a fact about the install rather
+   than about a `.old` an earlier upgrade left lying there. Replacing is three renames and cannot be
+   atomic across them, so a failure there puts the install back before returning: a target that was
+   there is restored by renaming `<name>.old` over it, and a target the swap *introduced* is removed
+   — it was not in this install before, and leaving it is a mixed set with an extra binary. If that
+   undo also fails, the error names the binary still carrying the new version instead of reporting a
+   clean rollback that did not happen.
 
-The record is rewritten last, atomically, with `version` set and `workspace`/`commit` null: an
-upgrade that died before this line is still reported as the version it replaced. The record it
-replaces is copied to `install.json.old` before the swap, beside the binaries' `.old` copies, because
-a rollback that restores the files but not the record leaves an install whose marker names the version
-it no longer runs — and `upgrade` then answers "already up to date" for that version for ever. The scratch tree
+The record is rewritten last, atomically, with `version` set and `workspace`/`commit` null, and it is
+the commit point: a record that cannot be written takes the swap back with it. An upgrade that died
+before this line is still reported as the version it replaced; an upgrade whose *record* failed with
+the new binaries already in place would be reported as up to date for ever, which is the one state
+nothing on the next run can see. The record it replaces is copied to `install.json.old` before the
+swap, beside the binaries' `.old` copies, because a rollback that restores the files but not the
+record leaves an install whose marker names the version it no longer runs — and `upgrade` then
+answers "already up to date" for that version for ever. The scratch tree
 is removed on both paths (the failed download is deliberately left for inspection). `--check`
 asks the question and stops; `--dry-run` asks it (it must, to know the tag) and then prints the
 plan without fetching an asset.
