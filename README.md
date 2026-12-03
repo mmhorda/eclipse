@@ -396,6 +396,12 @@ Done (see the documentation above):
 - [x] Subagents: the `delegate` tool hands one self-contained job to a child agent on a route you
       name (or the default), returns its final text with its own usage line, and inherits the
       parent's cancellation.
+- [x] Bots: `[bots.<name>]` declares an identity — its own instructions, its own skills, its own
+      memory file — and one long-lived conversation stored as a session with `origin = "bot:<name>"`.
+      The dashboard grows a **Bots** tab that lists, opens, renames, clears and shows each bot's
+      prompt; the session's own `origin` decides which agent answers, so the web and an adapter
+      would be the same run. Bot conversations stay out of the human's session list and out of
+      `session_search` unless it asks for them.
 - [x] Durable approvals: `run --approvals-out` exits `3` with the pending call, `eclipse approve`
       answers it and resumes the run — an `ask` survives the process that asked.
 - [x] Structured output: `run --schema` (or `[agent] output_schema`) demands a shape, validates it
@@ -419,8 +425,10 @@ Done (see the documentation above):
 
 Honest list of what is **not** implemented:
 
-- [ ] Multi-channel gateways (chat bots, email, messaging apps) — currently the CLI, the
-      dashboard and the gateway's OpenAI-compatible API, and nothing that speaks a chat network.
+- [ ] Multi-channel gateways (email, messaging apps) — currently the CLI, the dashboard and the
+      gateway's OpenAI-compatible API. A [bot](#bots-a-named-identity) is a declared identity with
+      its own conversation, memory and skills, but no adapter drives a lane: `adapter = "telegram"`
+      is read and shown, and nothing speaks Telegram yet.
 - [ ] Native (non-OpenAI-compatible) provider APIs. The wire profile can reshape a request, not
       speak Anthropic's or Gemini's own protocol.
 - [ ] Any plugin runtime other than a command: no WASM, no embedded scripting, no plugin

@@ -390,9 +390,11 @@
   /* A row describing a turn nobody is watching (#344): the suffix says so in words, and the
      dimming says it before the words are read. Opacity, not a colour — the palette owns colour. */
   #stats.last { opacity:.72; }
-  #cron { display:block; width:100%; margin:0 0 8px; background:transparent; color:var(--dim);
+  /* `#509`: `#bots` is the same button as `#cron`, because it is the same kind of thing — a view
+     that takes the column — and a second set of four declarations would drift from the first. */
+  #cron, #bots { display:block; width:100%; margin:0 0 8px; background:transparent; color:var(--dim);
     border:1px solid var(--line); border-radius:8px; padding:5px 0; cursor:pointer; }
-  #cron:hover, #cron.on { color:var(--fg); border-color:var(--accent); }
+  #cron:hover, #cron.on, #bots:hover, #bots.on { color:var(--fg); border-color:var(--accent); }
   main.cron #log, main.cron #stats, main.cron #status, main.cron #form,
   main.cron #thinkbar, main.cron #notice, main.cron #open { display:none; }
   #cronpane { display:none; flex:1; overflow-y:auto; padding:16px 20px; }
@@ -500,6 +502,35 @@
   #problemstable td.none { color:var(--ok); }
   #problemschecked { color:var(--dim); font:11px ui-monospace, monospace; white-space:pre-wrap;
     margin-top:14px; overflow-wrap:anywhere; }
+  /* `#509`: the Bots tab. The same pane shape as cron and mcp — a header, one message line, a
+     table — because a bot row answers the same three questions a job row does: what is it, where
+     does it live, when did it last do something. */
+  main.bots #log, main.bots #stats, main.bots #status, main.bots #form,
+  main.bots #thinkbar, main.bots #notice, main.bots #open { display:none; }
+  #botspane { display:none; flex:1; overflow-y:auto; padding:16px 20px; }
+  main.bots #botspane { display:block; }
+  #botspane h2 { font-size:15px; margin:0 0 2px; font-weight:600; }
+  #botspane header { display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; margin-bottom:12px; }
+  #botspane header small { color:var(--dim); font:11px ui-monospace, monospace; overflow-wrap:anywhere; }
+  #botspane header .grow { flex:1; }
+  #botspane button { background:transparent; color:var(--dim); border:1px solid var(--line);
+    border-radius:4px; padding:3px 9px; cursor:pointer; font-size:11px; font-family:inherit; }
+  #botspane button:hover:not(:disabled) { color:var(--fg); border-color:var(--accent); }
+  #botspane button.go { color:var(--accent); }
+  #botspane button.bad:hover { color:var(--bad); border-color:var(--bad); }
+  #botstable { width:100%; border-collapse:collapse; font-size:12px; }
+  #botstable th { text-align:left; color:var(--dim); font-weight:600; font-size:10px;
+    text-transform:uppercase; letter-spacing:.06em; border-bottom:1px solid var(--rule); padding:4px 8px 4px 0; }
+  #botstable td { border-bottom:1px solid var(--line); padding:6px 8px 6px 0; vertical-align:top; }
+  #botstable td.name { color:var(--fg); font-weight:600; white-space:nowrap; }
+  #botstable td.acts { white-space:nowrap; text-align:right; }
+  #botstable td.acts button { margin-left:4px; }
+  #botsmsg { color:var(--dim); font-size:12px; min-height:16px; margin-bottom:8px; }
+  #botsmsg.bad { color:var(--bad); }
+  #botsprompt { margin-top:16px; border-top:1px solid var(--rule); padding-top:12px; }
+  #botsprompt h3 { font-size:12px; margin:0 0 6px; color:var(--dim); font-weight:600; }
+  #botsprompt pre { white-space:pre-wrap; overflow-wrap:anywhere; font:11px/1.5 ui-monospace, monospace;
+    color:var(--fg); background:var(--panel); border:1px solid var(--line); border-radius:4px; padding:10px; }
 </style>
 </head>
 <body>
@@ -521,6 +552,9 @@
     <input id="showarchived" type="checkbox"> show archived
   </label>
   <ul id="sessions">{{SESSIONS}}</ul>
+  <!-- `#509`: the Bots tab. The server writes this line only when `[bots]` declared something, so
+       a config with no bots renders exactly the sidebar it rendered before there were bots. -->
+  {{BOTS_BUTTON}}
   <button id="settings" type="button" aria-expanded="false"
           title="every key this build reads, as the file says it">settings</button>
   <!-- The settings window (#267): a dialog rather than a sidebar box. Every row it draws — the
@@ -568,6 +602,7 @@
     </div>
   </div>
   <div id="open" hidden><span id="openname"></span><small id="openid"></small></div>
+  {{BOTS_PANE}}
   <section id="cronpane" hidden aria-label="scheduled jobs">
     <header>
       <h2>scheduled jobs</h2>
@@ -3404,24 +3439,33 @@
     const cron = view === 'cron';
     const mcp = view === 'mcp';
     const problems = view === 'problems';
+    // `#509`: the Bots tab exists only when a bot was declared, so its button and pane can be
+    // absent — the view is still asked for, and a page with no bots simply has no such view.
+    const bots = view === 'bots' && Boolean(botsBtn);
     cronOpen = cron;
     mcpOpen = mcp;
     problemsOpen = problems;
+    botsOpen = bots;
     cronPane.hidden = !cron;
     mcpPane.hidden = !mcp;
     problemsPane.hidden = !problems;
+    if (botsPane) botsPane.hidden = !bots;
     document.querySelector('main').classList.toggle('cron', cron);
     document.querySelector('main').classList.toggle('mcp', mcp);
     document.querySelector('main').classList.toggle('problems', problems);
+    document.querySelector('main').classList.toggle('bots', bots);
     cronBtn.classList.toggle('on', cron);
     mcpBtn.classList.toggle('on', mcp);
     problemsBtn.classList.toggle('on', problems);
+    if (botsBtn) botsBtn.classList.toggle('on', bots);
     cronBtn.setAttribute('aria-expanded', String(cron));
     mcpBtn.setAttribute('aria-expanded', String(mcp));
     problemsBtn.setAttribute('aria-expanded', String(problems));
+    if (botsBtn) botsBtn.setAttribute('aria-expanded', String(bots));
     if (cron) loadCron(); else cancelForm();
     if (mcp) loadMcp(); else cancelMcpForm();
     if (problems) loadProblems();
+    if (bots) loadBots();
   }
 
   // ---------------------------------------------------------------------------------------
@@ -3523,6 +3567,191 @@
 
   problemsBtn.addEventListener('click', () => showProblems(!problemsOpen));
   document.getElementById('problemsrefresh').addEventListener('click', () => loadProblems());
+
+  // ---------------------------------------------------------------------------------------
+  // `#509`: the Bots tab. A bot is a declaration in `[bots]` plus one long-lived conversation,
+  // and this pane lists the *identities*, not the sessions: name, the lane it answers on, when it
+  // last spoke, and how much it has said. Opening one loads its conversation into the ordinary
+  // transcript view; the send path needs no second field, because the session row's own `origin`
+  // is what makes that turn run on the bot's agent (its instructions, its memory, its skills).
+  //
+  // Every button calls a route that calls the store method the CLI calls, so a rename here is the
+  // rename `eclipse sessions rename` performs. The declaration itself is not editable from this
+  // pane: a bot's name is its key in `[bots]`, and a page that could invent one would be a second
+  // config file.
+  //
+  // `var`, not `let`: `setView` above mentions these, and a page with no bots has no buttons to
+  // find. A hoisted undefined is "there are no bots here", which is the truth; a TDZ throw on a
+  // dashboard with no bots would be the one thing this tab must never do.
+  // ---------------------------------------------------------------------------------------
+  var botsBtn = document.getElementById('bots');
+  var botsPane = document.getElementById('botspane');
+  var botsRows = document.getElementById('botsrows');
+  var botsMsg = document.getElementById('botsmsg');
+  var botsFile = document.getElementById('botsfile');
+  var botsPrompt = document.getElementById('botsprompt');
+  var botsOpen = false;
+
+  function botsSay(text, bad) {
+    if (!botsMsg) return;
+    botsMsg.textContent = text || '';
+    botsMsg.className = bad ? 'bad' : '';
+  }
+
+  async function botWrite(name, act, body) {
+    const url = '/api/bots/' + encodeURIComponent(name) + '/' + act;
+    let r;
+    try { r = await post(url, body); }
+    catch (e) { botsSay(String(e), true); return null; }
+    if (r.status === 401) { location.reload(); return null; }
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) { botsSay(data.error || ('HTTP ' + r.status), true); return null; }
+    return data;
+  }
+
+  function renderBots(bots) {
+    if (!botsRows) return;
+    botsRows.textContent = '';
+    if (botsPrompt) { botsPrompt.hidden = true; botsPrompt.textContent = ''; }
+    if (!bots.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 5;
+      td.className = 'when';
+      td.textContent = 'no bots are declared — add a [bots.<name>] section to the config file';
+      tr.appendChild(td);
+      botsRows.appendChild(tr);
+      return;
+    }
+    if (botsFile) botsFile.textContent = bots.length + ' declared';
+    for (const bot of bots) {
+      const tr = document.createElement('tr');
+      tr.dataset.name = bot.name;
+      const name = document.createElement('td');
+      name.className = 'name';
+      name.textContent = bot.name;
+      const lane = document.createElement('td');
+      lane.textContent = bot.lane;
+      const last = document.createElement('td');
+      last.textContent = bot.last_activity_ms ? agoWords(bot.last_activity_ms) : 'never';
+      const said = document.createElement('td');
+      if (bot.problem) {
+        // A declaration that cannot run says why, in the row, instead of offering a button that
+        // would answer 503.
+        said.textContent = bot.problem;
+        said.className = 'bad';
+      } else {
+        said.textContent = bot.messages + ' msg' + (bot.messages === 1 ? '' : 's') +
+          (bot.sessions > 1 ? ' · ' + bot.sessions + ' conversations' : '') +
+          (bot.archived ? ' · cleared' : '');
+      }
+      const acts = document.createElement('td');
+      acts.className = 'acts';
+      if (!bot.problem) {
+        acts.appendChild(rowButton('open', 'open this bot\'s conversation',
+          () => openBot(bot.name), 'go'));
+        acts.appendChild(rowButton('rename', 'name this bot\'s conversation',
+          () => renameBot(bot.name)));
+        acts.appendChild(rowButton('clear', 'file this conversation away and start a fresh one',
+          () => clearBot(bot.name), 'bad'));
+      }
+      acts.appendChild(rowButton('prompt', 'the instructions this bot runs with',
+        () => showBotPrompt(bot.name)));
+      tr.appendChild(name); tr.appendChild(lane); tr.appendChild(last);
+      tr.appendChild(said); tr.appendChild(acts);
+      botsRows.appendChild(tr);
+    }
+  }
+
+  async function loadBots(quiet) {
+    if (!botsRows) return;
+    let r;
+    try { r = await fetch('/api/bots'); } catch (e) {
+      if (!quiet) botsSay('the dashboard is not answering', true);
+      return;
+    }
+    if (r.status === 401) return location.reload();
+    const data = await r.json().catch(() => ([]));
+    if (!r.ok) {
+      botsSay(data.error || ('could not read the bots (' + r.status + ')'), true);
+      return;
+    }
+    if (!quiet) botsSay('');
+    renderBots(data);
+  }
+
+  async function openBot(name) {
+    botsSay('opening ' + name + '…');
+    const data = await botWrite(name, 'open');
+    if (!data) return;
+    botsSay('');
+    await loadSession(data.session_id);
+    await refreshSessions();
+  }
+
+  async function renameBot(name) {
+    const typed = window.prompt('Title for this bot\'s conversation', name);
+    if (typed === null) return;
+    const title = typed.trim();
+    if (!title) return;
+    const data = await botWrite(name, 'rename', { title });
+    if (!data) return;
+    botsSay('renamed the ' + name + ' conversation to “' + title + '”');
+    await loadBots(true);
+    await refreshSessions();
+  }
+
+  async function clearBot(name) {
+    if (!window.confirm('File the ' + name + ' conversation away and start a fresh one? The ' +
+      'transcript stays in the archive; the bot keeps its identity.')) return;
+    const data = await botWrite(name, 'clear');
+    if (!data) return;
+    botsSay('cleared ' + name + ' · ' + data.archived + ' conversation(s) archived');
+    await loadBots(true);
+    await refreshSessions();
+  }
+
+  async function showBotPrompt(name) {
+    let r;
+    try { r = await fetch('/api/bots/' + encodeURIComponent(name) + '/prompt'); }
+    catch (e) { return botsSay(String(e), true); }
+    if (r.status === 401) return location.reload();
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) return botsSay(data.error || ('could not read the prompt (' + r.status + ')'), true);
+    if (!botsPrompt) return;
+    botsPrompt.textContent = '';
+    const h = document.createElement('h3');
+    h.textContent = 'prompt · ' + data.name +
+      (data.instructions && data.instructions.path ? ' · ' + data.instructions.path : '');
+    botsPrompt.appendChild(h);
+    const pre = document.createElement('pre');
+    if (data.instructions && data.instructions.body) {
+      pre.textContent = data.instructions.body;
+    } else if (data.why) {
+      pre.textContent = data.why;
+    } else {
+      pre.textContent = 'this bot declares no instructions — it runs on the agent\'s own prompt, ' +
+        'with its own memory and the skills it named';
+    }
+    botsPrompt.appendChild(pre);
+    const facts = document.createElement('h3');
+    facts.textContent = 'declaration';
+    botsPrompt.appendChild(facts);
+    const decl = document.createElement('pre');
+    const skills = data.skills ? (data.skills.join(', ') || '(none)') : '(every root)';
+    decl.textContent = 'lane: ' + (data.adapter || 'web') +
+      '\nmemory: ' + (data.memory || '(none)') +
+      '\nskills: ' + skills +
+      (data.problem ? '\nproblem: ' + data.problem : '');
+    botsPrompt.appendChild(decl);
+    botsPrompt.hidden = false;
+  }
+
+  if (botsBtn) {
+    botsBtn.addEventListener('click', () => setView(botsOpen ? 'session' : 'bots'));
+    const botsRefresh = document.getElementById('botsrefresh');
+    if (botsRefresh) botsRefresh.addEventListener('click', () => loadBots());
+  }
 
   function showCron(open) { setView(open ? 'cron' : 'session'); }
 

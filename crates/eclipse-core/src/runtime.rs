@@ -432,6 +432,7 @@ pub fn registry_for(
         Arc::default(),
         LoopHooks::default(),
         Arc::default(),
+        None,
     )
 }
 
@@ -448,6 +449,7 @@ fn registry_sharing_model(
     model: Arc<Mutex<Option<String>>>,
     hooks: LoopHooks,
     turn_results: Arc<crate::tools_memory::TurnResults>,
+    skills: Option<Vec<String>>,
 ) -> ToolRegistry {
     // What a child gets is this registry built the same way without `delegate`: same policies,
     // same `[tools] disabled`, same plugin tools and hooks, same workspace. Built here, once,
@@ -456,11 +458,14 @@ fn registry_sharing_model(
     let child_tools = base_registry(
         cfg,
         loaded,
-        workspace,
         env,
         &mut Vec::new(),
-        None,
-        Arc::clone(&child_turn_results),
+        RegistryParts {
+            workspace,
+            delegate: None,
+            turn_results: Arc::clone(&child_turn_results),
+            skills: skills.clone(),
+        },
     )
     .with_hooks(Hooks::new(
         loaded.hooks(),
@@ -518,23 +523,37 @@ fn registry_sharing_model(
     base_registry(
         cfg,
         loaded,
-        workspace,
         env,
         problems,
-        delegate,
-        turn_results,
+        RegistryParts {
+            workspace,
+            delegate,
+            turn_results,
+            skills,
+        },
     )
+}
+
+/// What this particular agent may reach, as opposed to what the config says every agent may reach:
+/// where it writes, the child-agent tool, the turn-results store, and — for a bot (`#509`) — the
+/// skills it narrowed the index to. Bundled because eight parameters is clippy's limit and because
+/// these four are one thing, the same way `TurnSpec` bundles a turn.
+pub(crate) struct RegistryParts<'a> {
+    pub workspace: &'a Path,
+    pub delegate: Option<crate::tools_delegate::DelegateTool>,
+    pub turn_results: Arc<crate::tools_memory::TurnResults>,
+    /// `Some(names)` keeps the index to those names; `None` is every root.
+    pub skills: Option<Vec<String>>,
 }
 
 fn base_registry(
     cfg: &Config,
     loaded: &Plugins,
-    workspace: &Path,
     env: EnvFn,
     problems: &mut Vec<String>,
-    delegate: Option<crate::tools_delegate::DelegateTool>,
-    turn_results: Arc<crate::tools_memory::TurnResults>,
+    parts: RegistryParts<'_>,
 ) -> ToolRegistry {
+    let workspace = parts.workspace;
     let roots = crate::skills::roots_for(cfg, env, loaded, workspace);
     let mut registry = ToolRegistry::from_config_full(
         &cfg.tools,
@@ -544,7 +563,7 @@ fn base_registry(
     );
     // Before the plugin tools are matched against the built-in names, so a plugin that
     // claims `delegate` is refused like one that claims `shell`.
-    if let Some(delegate) = delegate {
+    if let Some(delegate) = parts.delegate {
         registry.register(Arc::new(delegate), cfg.tools.delegate);
     }
     let builtin = registry.names();
@@ -566,7 +585,7 @@ fn base_registry(
         registry.register(
             Arc::new(
                 crate::tools_memory::MemoryTool::new(memory)
-                    .with_turn_results(Arc::clone(&turn_results)),
+                    .with_turn_results(Arc::clone(&parts.turn_results)),
             ),
             cfg.tools.memory,
         );
@@ -602,19 +621,26 @@ fn base_registry(
     // file the way MEMORY.md is, so it is `ask`. Skills do not contribute tools of their own:
     // `ToolSource::Skill` stays unused until there is an honest way for one to.
     registry.register(
-        Arc::new(crate::tools_skills::SkillViewTool::new(roots.clone())),
+        Arc::new(
+            crate::tools_skills::SkillViewTool::new(roots.clone()).with_only(parts.skills.clone()),
+        ),
         crate::config::Policy::Allow,
     );
     // `#350`: the index can only fit so many skills, and a skill it could not name was invisible
     // to the one reader that could have asked for it. `skill_search` is that reader's verb; it
     // reads files and nothing else, so `allow`.
     registry.register(
-        Arc::new(crate::tools_skills::SkillSearchTool::new(roots.clone())),
+        Arc::new(
+            crate::tools_skills::SkillSearchTool::new(roots.clone())
+                .with_only(parts.skills.clone()),
+        ),
         crate::config::Policy::Allow,
     );
     if crate::skills::user_root(&roots).is_some() {
         registry.register(
-            Arc::new(crate::tools_skills::SkillManageTool::new(roots)),
+            Arc::new(
+                crate::tools_skills::SkillManageTool::new(roots).with_only(parts.skills.clone()),
+            ),
             crate::config::Policy::Ask,
         );
     }
@@ -1548,6 +1574,13 @@ impl Agent {
 
     /// The context files gathered for this agent (`AGENT.md`, `USER.md`, `MEMORY.md`) and the skills index, in
     /// injection order, with what was truncated or dropped.
+    /// The assembled system prompt this agent sends: the configured prompt, the context files,
+    /// the plugin fragments, the skills index, and a bot's own instructions when it is one
+    /// (`#509`). Read by the Bots tab's prompt view and by the tests that hold the overlay to it.
+    pub fn system_prompt(&self) -> &str {
+        &self.system_prompt
+    }
+
     pub fn context(&self) -> &crate::context_files::Context {
         &self.context
     }
@@ -1575,6 +1608,73 @@ impl Agent {
         cfg: &Config,
         env: EnvFn,
         reporting: crate::hooks::Reporting,
+    ) -> Result<Self> {
+        Self::from_config_for(cfg, env, reporting, None)
+    }
+
+    /// `#509`: the agent one bot's conversation runs on.
+    ///
+    /// The same config, the same provider, the same store, the same loop — a bot is an identity,
+    /// not a second runtime. Three things differ, and only these three: the instructions named by
+    /// `[bots.<name>].instructions` are **added** to the assembled system prompt (never a
+    /// replacement — the run is still the CLI/web agent with the bot's words in front of it), the
+    /// memory tool and the `MEMORY.md` layer point at the bot's own file, and `skills` narrows the
+    /// index and the `skill_*` tools to the names the bot declared.
+    ///
+    /// A bot's memory file is `[bots.<name>].memory`, else `<profile>/memory/bots/<name>/`
+    /// alongside the human's own `MEMORY.md` name — never the human's file, which is the one thing
+    /// a bot must not be able to write.
+    pub fn for_bot(cfg: &Config, env: EnvFn, name: &str) -> Result<Self> {
+        let Some(bot) = cfg.bots.get(name) else {
+            return Err(Error::Config(format!(
+                "no bot `{name}` is declared in `[bots]`"
+            )));
+        };
+        let memory = cfg.bot_memory(env, name, bot).ok_or_else(|| {
+            Error::Config(format!(
+                "cannot work out where bot `{name}` keeps its memory: no HOME and no \
+                 `[bots.{name}] memory`"
+            ))
+        })?;
+        let instructions = match bot.instructions.as_deref().filter(|p| !p.trim().is_empty()) {
+            Some(declared) => {
+                let path = cfg.bot_file(env, declared).ok_or_else(|| {
+                    Error::Config(format!(
+                        "bot `{name}`: cannot resolve `instructions = {declared:?}` — no HOME \
+                         and no config directory"
+                    ))
+                })?;
+                Some(std::fs::read_to_string(&path).map_err(|e| Error::io(&path, e))?)
+            }
+            None => None,
+        };
+        let mut over = cfg.clone();
+        // An absolute path wins over the join in `memory_dir`, which is how one field carries
+        // both spellings: `MEMORY.md` beside the human's, or `~/.eclipse/bots/<name>/MEMORY.md`.
+        over.user.memory_file = memory.to_string_lossy().into_owned();
+        let mut agent = Self::from_config_for(
+            &over,
+            env,
+            crate::hooks::Reporting::default(),
+            bot.skills.clone(),
+        )?;
+        if let Some(text) = instructions {
+            let text = text.trim_end();
+            if !text.is_empty() {
+                agent.system_prompt.push_str("\n\n");
+                agent.system_prompt.push_str(text);
+            }
+        }
+        Ok(agent)
+    }
+
+    /// [`from_config_reporting`](Self::from_config_reporting), with the skills a run may see
+    /// narrowed to `skills` when it is set.
+    fn from_config_for(
+        cfg: &Config,
+        env: EnvFn,
+        reporting: crate::hooks::Reporting,
+        skills: Option<Vec<String>>,
     ) -> Result<Self> {
         let chain = cfg.chain()?;
         // One dial for the whole session, built before any route is: every provider below reads the
@@ -1629,6 +1729,7 @@ impl Agent {
             Arc::clone(&model_cell),
             loop_hooks.clone(),
             Arc::clone(&turn_results),
+            skills.clone(),
         );
         loaded.problems = problems;
         let hooks = Hooks::new(loaded.hooks(), workspace, cfg.profile_name());
@@ -1636,7 +1737,7 @@ impl Agent {
 
         // The layered context: the configured prompt, the AGENT.md files found from the
         // workspace, plugin fragments, then USER.md, MEMORY.md and the skills index.
-        let ctx = crate::context_files::for_config(cfg, env, &loaded);
+        let ctx = crate::context_files::for_config_with(cfg, env, &loaded, skills.as_deref());
         let prompt =
             crate::context_files::assemble(&cfg.agent.system_prompt, &ctx, &loaded.prompts());
         let first_provider = routes
@@ -6807,6 +6908,163 @@ mod tests {
                 .unwrap()
                 .contains(payload),
             "turn 2 wrote the entry"
+        );
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // `#509`: a bot is a declaration plus one session, and the agent it runs on differs in three
+    // things — its instructions added to the prompt, its own memory file, and the skills it named.
+    // These hold the overlay at construction, which is where it is decided; the send path reads
+    // the row's `origin` and gets this agent back.
+    // ---------------------------------------------------------------------------------------
+
+    /// An environment with a `HOME` and nothing else: `memory_dir` is worked out from it, which is
+    /// the fallback the "no `memory` key" test exists to hold.
+    fn env_at(home: &std::path::Path) -> impl Fn(&str) -> Option<String> + '_ {
+        move |key| (key == "HOME").then(|| home.display().to_string())
+    }
+
+    /// A config with one bot, one workspace skill it declares and one it does not.
+    fn bot_config(dir: &std::path::Path) -> Config {
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(ws.join(".eclipse/skills/one")).unwrap();
+        std::fs::create_dir_all(ws.join(".eclipse/skills/two")).unwrap();
+        std::fs::write(
+            ws.join(".eclipse/skills/one/SKILL.md"),
+            "---\nname: one\ndescription: the one this bot declared\n---\nbody one\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join(".eclipse/skills/two/SKILL.md"),
+            "---\nname: two\ndescription: the one it did not\n---\nbody two\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("nox.md"),
+            "you are nox, and this is your own prompt\n",
+        )
+        .unwrap();
+        let text = format!(
+            r#"
+[provider]
+base_url = "http://127.0.0.1:1/v1"
+model = "test"
+api_key = "k"
+
+[sessions]
+dir = {sessions:?}
+
+[tools]
+workspace_root = {workspace:?}
+
+[bots.nox]
+instructions = {instructions:?}
+skills = ["one"]
+memory = {memory:?}
+"#,
+            sessions = dir.join("sessions").display().to_string(),
+            workspace = ws.display().to_string(),
+            instructions = dir.join("nox.md").display().to_string(),
+            memory = dir.join("bots/nox/MEMORY.md").display().to_string(),
+        );
+        Config::from_toml_str(&text).unwrap()
+    }
+
+    #[test]
+    fn a_bot_agent_adds_its_instructions_and_narrows_its_skills() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = bot_config(dir.path());
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let env = env_at(&home);
+        // A memory file is a layer only once it exists — the same rule the human's follows — so
+        // the file the bot will write is written first, and the layer that comes back is proof of
+        // both halves: what the prompt reads and what the `memory` tool would overwrite.
+        std::fs::create_dir_all(dir.path().join("bots/nox")).unwrap();
+        std::fs::write(
+            dir.path().join("bots/nox/MEMORY.md"),
+            "the bot remembered this\n",
+        )
+        .unwrap();
+        let agent = Agent::for_bot(&cfg, &env, "nox").unwrap();
+
+        // The instructions are **added**: the configured prompt is still in front of them, so the
+        // run is the ordinary agent with the bot's words at the end rather than a second shell.
+        let prompt = agent.system_prompt();
+        assert!(prompt.contains("you are nox"), "{prompt}");
+        assert!(
+            prompt.contains(&cfg.agent.system_prompt),
+            "the bot's words replaced the prompt instead of following it"
+        );
+
+        // Its own memory file, and not the human's.
+        let memory = agent.context().memory.as_ref().expect("a bot has a memory");
+        assert!(
+            memory.path.ends_with("bots/nox/MEMORY.md"),
+            "{:?}",
+            memory.path
+        );
+        assert!(
+            memory.body.contains("the bot remembered this"),
+            "{}",
+            memory.body
+        );
+
+        // One skill: the one it declared. The other one is still on disk and still outside it.
+        let skills = agent.context().skills.as_ref().expect("a bot has skills");
+        assert_eq!(skills.names, vec!["one".to_string()]);
+        assert!(!skills.body.contains("two"), "{}", skills.body);
+    }
+
+    #[test]
+    fn an_undeclared_bot_is_an_error_that_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = bot_config(dir.path());
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let env = env_at(&home);
+        let e = match Agent::for_bot(&cfg, &env, "lux") {
+            Ok(_) => panic!("an undeclared bot built an agent"),
+            Err(e) => e.to_string(),
+        };
+        assert!(e.contains("lux"), "{e}");
+        assert!(e.contains("bots"), "the sentence says where to look: {e}");
+    }
+
+    #[test]
+    fn a_bot_with_no_memory_key_keeps_its_own_file_beside_the_humans() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = bot_config(dir.path());
+        cfg.bots.get_mut("nox").unwrap().memory = None;
+        // No `instructions` is the other half of the same default: the bot runs on the agent's
+        // prompt, and nothing here invents words it did not write.
+        cfg.bots.get_mut("nox").unwrap().instructions = None;
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let env = env_at(&home);
+        // The default is `<profile>/memory/bots/nox/MEMORY.md`, worked out from HOME.
+        let default =
+            crate::config::home_dir(&env).map(|h| h.join(".eclipse/memory/bots/nox/MEMORY.md"));
+        if let Some(path) = &default {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "the bot's own file\n").unwrap();
+        }
+        let agent = Agent::for_bot(&cfg, &env, "nox").unwrap();
+        let memory = agent.context().memory.as_ref().expect("a bot has a memory");
+        assert!(
+            memory.path.ends_with("bots/nox/MEMORY.md"),
+            "{:?}",
+            memory.path
+        );
+        assert!(
+            !memory.path.ends_with("MEMORY.md")
+                || memory
+                    .path
+                    .parent()
+                    .map(|p| p.ends_with("nox"))
+                    .unwrap_or(false),
+            "the bot fell back to the human's own memory file: {:?}",
+            memory.path
         );
     }
 }

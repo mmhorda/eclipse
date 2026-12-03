@@ -162,6 +162,10 @@ pub async fn prepare(opts: &Options) -> Result<Prepared> {
     };
     let mut state = AppState::new(agent, store, model_name, config_error, token, login_ttl)
         .with_credentials(credentials)
+        // `#509`: one agent per declared bot. A bot's declaration is read with the same config the
+        // rest of the process runs on — same provider, same store, same permissions — so a bot
+        // differs in its instructions, its memory file and its skills and in nothing else.
+        .with_bots(&cfg, &process_env)
         // The settings page reads and writes this file, so the process has to say which one
         // it was started with — including the overlay, which is where a profile's writes go.
         .with_config_path(

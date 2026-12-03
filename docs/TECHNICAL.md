@@ -3762,7 +3762,9 @@ Both are covered by tests.
 
 Deliberately not implemented (the authoritative list is the README TODO):
 
-- Multi-channel gateways (chat bots, email, messaging apps): only CLI and web.
+- Multi-channel gateways (email, messaging apps): only CLI and web. A **bot** (#509) is a
+  declaration plus a session (`origin = "bot:<name>"`), not a long-running process and not a
+  second store; `adapter` is read, validated and shown, and no adapter drives a lane yet.
 - Native non-OpenAI-compatible provider APIs.
 - Any plugin execution model other than "run a command" — no WASM, no in-process scripting. MCP is
   the one other kind (`kind = "mcp"`, stdio JSON-RPC only — no HTTP/SSE transport, resources,

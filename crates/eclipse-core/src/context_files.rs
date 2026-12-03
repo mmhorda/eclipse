@@ -523,9 +523,25 @@ pub fn for_config(
     env: crate::config::EnvFn,
     plugins: &crate::plugins::Plugins,
 ) -> Context {
+    for_config_with(cfg, env, plugins, None)
+}
+
+/// [`for_config`], with the skills index narrowed to `only` when it is set (`#509`).
+///
+/// The index is what a bot *sees it can ask for*; the `skill_*` tools read the same filter, so a
+/// skill that is absent from the index is also refused by name. `None` is every root's skill.
+pub fn for_config_with(
+    cfg: &crate::config::Config,
+    env: crate::config::EnvFn,
+    plugins: &crate::plugins::Plugins,
+    only: Option<&[String]>,
+) -> Context {
     let workspace = cfg.workspace_root(env);
     let ctx = gather_for(cfg, env);
-    let report = crate::skills::discover(&crate::skills::roots_for(cfg, env, plugins, &workspace));
+    let report = crate::skills::discover_only(
+        &crate::skills::roots_for(cfg, env, plugins, &workspace),
+        only,
+    );
     ctx.with_skills(&report, cfg.skills.index_budget_chars)
 }
 

@@ -2783,6 +2783,53 @@ touch anything your user can. Setting `tools.shell_allowlist` restricts `shell` 
 named programs executed directly (no shell syntax at all), but arguments to those
 programs are unrestricted. Details in [TECHNICAL.md](TECHNICAL.md#security-model).
 
+## Bots: a named identity
+
+A bot is an agent you can address. It has its own instructions, its own skills, its own memory
+file, and one long-lived conversation it keeps across messages — and it is **not** a second
+runtime: it is a declaration plus a session, so the store, compaction, the cost ledger and every
+tool are the ones you already have.
+
+```toml
+[bots.nox]
+instructions = "skills/bot-nox.md"      # its own prompt, added after the agent's
+skills = ["youtube-content"]            # narrows the index to these; unset = every root
+memory = "~/.eclipse/bots/nox/MEMORY.md" # unset = <profile>/memory/bots/nox/MEMORY.md
+adapter = "telegram"                    # declared lane; unset = web only
+```
+
+The name is the key: lowercase letters, digits, `-` and `_`, at most 32 characters — it ends up in
+an `origin` string, a URL and a prompt, so it cannot carry a `:` or a space. Declaring a bot adds a
+**bots** button to the sidebar, beside `scheduled jobs` and `mcp servers`; a config with no `[bots]`
+section renders no button and no pane, so nothing changes for someone who has none.
+
+**Opening one** reuses its conversation: `POST /api/bots/<name>/open` creates the session on first
+use and returns the same id on every later open, which the dashboard loads as an ordinary
+transcript. The session's `origin` is `bot:<name>`, and that string — not a field in the send
+request — is what makes the turn run on that bot's agent, with its instructions, its memory and its
+skills. Talking to a bot in the dashboard and talking to it through an adapter are therefore the
+same run.
+
+**What is shared and what is not.** The bot's conversation is a session row like any other, so
+`eclipse sessions show <id>` reads it and a resume works. What it is *not* is one of yours:
+`sessions list`, `sessions list --archived` and `sessions search` answer with the human's
+conversations only, and the `session_search` tool leaves bot rows out unless the call passes
+`bots = true`. Archiving is per conversation; **clear** files a bot's conversation away and starts a
+fresh one, and the bot keeps its identity — its memory file and instructions are untouched.
+
+**Memory.** A bot writes to its own `MEMORY.md`, never to the human's, and reads its own file at
+startup the way the human's is read. A file that does not exist yet is an empty memory, not an
+error.
+
+**A bot may lead a flare run.** `delegate` is still the same tool: the bot's turn starts the run, the
+run's result lands in the bot's conversation, and each child's transcript stays in its own
+`subagent:` session — nothing about a bot changes what a worker is.
+
+**What is not here yet.** No adapter drives a lane. `adapter` is read, validated and shown in the
+Bots tab as the declared lane, and nothing speaks Telegram or any other network — that is the
+gateway's work (#509's slice 3). A bot with no lane is a saved prompt with a memory, which is
+exactly what this slice is.
+
 ## Sessions
 
 A session is a row in a SQLite database, `<state>/sessions/sessions.db`, with one row per
