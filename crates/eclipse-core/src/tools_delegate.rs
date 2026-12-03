@@ -621,11 +621,15 @@ impl Tool for DelegateTool {
 }
 
 impl DelegateTool {
-    /// The registry a flare runs with: the child registry with the write tools **removed**
-    /// (`#171`). Here rather than in `flares.rs` because this is the one place that knows what a
-    /// child gets, so it is the one place that should know what a flare does not.
+    /// The registry a flare runs with: the child registry narrowed to the readers (`#171`,
+    /// `#548`). Here rather than in `flares.rs` because this is the one place that knows what a
+    /// child gets, so it is the one place that should know what a flare may hold.
+    ///
+    /// An allowlist, not a subtraction: `cronjob_manage`, `skill_manage` and every plugin and MCP
+    /// tool were in the child registry and stayed in a flare's, so a read-only fan-out could
+    /// schedule work and rewrite the skills directory.
     pub(crate) fn flare_registry(&self) -> ToolRegistry {
-        self.tools.without(crate::flares::WRITE_TOOLS)
+        self.tools.only(crate::flares::READ_TOOLS)
     }
 
     /// The route a child goes to when the call names none — a flare run needs the same answer a

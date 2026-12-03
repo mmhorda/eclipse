@@ -1,9 +1,9 @@
 //! `#171`: a flare run — N read-only sibling agents on one task, and the merge of what they said.
 //!
 //! A **flare** is one child agent: its own session (`origin = "flare:<run>:<n>"`), its own route,
-//! a small iteration budget, and a registry with the write tools **taken out**. A **flare run** is
-//! the set of them on one task, plus the merge. The lead is unchanged — it is the only agent that
-//! writes.
+//! a small iteration budget, and a registry holding **only the readers** ([`READ_TOOLS`]). A
+//! **flare run** is the set of them on one task, plus the merge. The lead is unchanged — it is the
+//! only agent that writes.
 //!
 //! This is not a second runtime. A flare is what a `delegate` child is, times N, plus a scheduler:
 //! [`DelegateTool::run_child`] builds both, so the preamble, the hooks, the usage capture and the
@@ -20,10 +20,10 @@
 //!
 //! # What keeps a fan-out safe
 //!
-//! Every flare is read-only, and read-only is a property of its registry, not of a policy: the
-//! write tools are removed by [`crate::tools::ToolRegistry::without`], so a `tool_call` bridge
-//! cannot reach one. Approvals stay one at a time on purpose (`runtime.rs`'s gate), and a
-//! read-only flare asks nothing at all.
+//! Every flare is read-only, and read-only is a property of its registry, not of a policy: it is
+//! narrowed to [`READ_TOOLS`] by [`crate::tools::ToolRegistry::only`], so a `tool_call` bridge
+//! cannot reach anything that is not there. Approvals stay one at a time on purpose (`runtime.rs`'s
+//! gate), and a read-only flare asks nothing at all.
 
 use crate::cancel::Cancel;
 use crate::config::FlaresConfig;
@@ -35,21 +35,28 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-/// The tools a flare never has (`#171`). Removed from its registry, not disabled: the whole claim
-/// of a read-only fan-out is that the capability is not there.
+/// The tools a flare **does** have (`#548`): the readers, named one at a time.
 ///
-/// `delegate` and `flares` are on the list for the reason a `delegate` child does not get
-/// `delegate` — no nesting — and `memory` because a flare is a worker, not an identity: it has no
-/// memory of its own to write to.
-pub const WRITE_TOOLS: &[&str] = &[
-    "write_file",
-    "patch",
-    "shell",
-    "script",
-    "execute_code",
-    "memory",
-    "delegate",
-    "flares",
+/// This is an allowlist on purpose, and the direction is the fix. A denylist was only correct
+/// until the next tool was registered: `cronjob_manage` and `skill_manage` sit in the same registry
+/// as the readers, so does every plugin tool and every MCP server's tool, and each of those was
+/// handed to a read-only flare by default. Approvals `ask` on them is not the guarantee the tool's
+/// own doc claims — under `auto`, `smart` or `--yes` a flare could schedule cron runs and rewrite
+/// the skills directory while its description said the capability was not there.
+///
+/// Nothing here writes, schedules work for later, spends a budget nobody is watching, or edits the
+/// user's install: a flare reads what it is pointed at and answers. `delegate` and `flares` are
+/// absent for the reason a `delegate` child does not get `delegate` — no nesting — and `memory`
+/// because a flare is a worker, not an identity: it has no memory of its own to write to. The
+/// `tool_search` bridge is absent as well: it reaches whatever the registry holds, so naming it
+/// back would hand a flare the deferred half of the lead's capability.
+pub const READ_TOOLS: &[&str] = &[
+    "read_file",
+    "search_files",
+    "fetch",
+    "session_search",
+    "skill_view",
+    "skill_search",
 ];
 
 /// The most jobs one call may name. A model that wants more has not split the task, it has
@@ -201,8 +208,9 @@ impl FlareTool {
         let description = format!(
             "Run several read-only agents on one task at the same time. Name every job: a job is \
              one prompt and the route it runs on. Each agent gets its own session, its own route \
-             and a small iteration budget, cannot write (no `write_file`, `patch`, `shell`, \
-             `script`, `execute_code`) and cannot delegate. Use it to read several things at once \
+             and a small iteration budget, holds only the readers (`read_file`, `search_files`, \
+             `fetch`, `session_search`, `skill_view`, `skill_search`) and cannot write, schedule or \
+             delegate. Use it to read several things at once \
              and get one answer back; do not use it for work you could do in one turn. At most \
              {MAX_FLARES_PER_RUN} jobs."
         );
@@ -843,15 +851,51 @@ mod tests {
         }
     }
 
+    /// A tool that exists only to be named: these tests are about which names a registry holds,
+    /// not about what the tools do.
+    struct Named(&'static str);
+
+    #[async_trait]
+    impl Tool for Named {
+        fn name(&self) -> &str {
+            self.0
+        }
+        fn description(&self) -> &str {
+            "named"
+        }
+        fn parameters(&self) -> Value {
+            json!({"type": "object"})
+        }
+        async fn call(&self, _: Value) -> std::result::Result<String, ToolError> {
+            Ok(String::new())
+        }
+    }
+
     fn harness(
         dir: &std::path::Path,
         provider: Arc<Scripted>,
         cfg: FlaresConfig,
     ) -> (FlareTool, SessionStore) {
+        let (tool, store, _) = harness_with_extra(dir, provider, cfg, &[]);
+        (tool, store)
+    }
+
+    /// The same harness with extra tools in the lead's registry, and the names the lead ended up
+    /// with — a test about what a flare does *not* hold has to prove the lead held it.
+    fn harness_with_extra(
+        dir: &std::path::Path,
+        provider: Arc<Scripted>,
+        cfg: FlaresConfig,
+        extra: &[&'static str],
+    ) -> (FlareTool, SessionStore, Vec<String>) {
         let store = SessionStore::new(dir.join("sessions"));
         let mut registry = ToolRegistry::new(4096);
         registry.register(Arc::new(ReadFile), crate::config::Policy::Allow);
         registry.register(Arc::new(WriteFile), crate::config::Policy::Allow);
+        for name in extra {
+            registry.register(Arc::new(Named(name)), crate::config::Policy::Allow);
+        }
+        let lead_names = registry.names();
         let routes = Routes {
             routes: vec![("local".to_string(), provider as Arc<dyn ChatProvider>)],
             default: "local".to_string(),
@@ -872,7 +916,56 @@ mod tests {
             parallel: 1,
             group: None,
         }];
-        (FlareTool::new(delegate, store.clone(), cfg, slots), store)
+        (
+            FlareTool::new(delegate, store.clone(), cfg, slots),
+            store,
+            lead_names,
+        )
+    }
+
+    /// Read-only is an allowlist, not a subtraction (`#548`). A flare's registry used to be the
+    /// lead's minus eight names, which left `cronjob_manage`, `skill_manage` and every plugin and
+    /// MCP tool in it — under `auto`, `smart` or `--yes` a flare could schedule future cron runs
+    /// and rewrite the user's skills directory while its own description said the capability was
+    /// not there.
+    #[test]
+    fn a_flare_holds_the_readers_and_nothing_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Scripted::new(&["unused"]);
+        let extra = [
+            "search_files",
+            "fetch",
+            "session_search",
+            "skill_view",
+            "skill_search",
+            "cronjob_manage",
+            "skill_manage",
+            "plugin:notes:publish",
+            "tool_call",
+        ];
+        let (tool, _store, lead) =
+            harness_with_extra(dir.path(), provider, FlaresConfig::default(), &extra);
+
+        // The lead really did hold the four, or the assertion below proves nothing.
+        for name in &extra {
+            assert!(
+                lead.iter().any(|held| held == name),
+                "the lead's registry holds `{name}`: {lead:?}"
+            );
+        }
+
+        assert_eq!(
+            tool.tools.names(),
+            [
+                "fetch",
+                "read_file",
+                "search_files",
+                "session_search",
+                "skill_search",
+                "skill_view"
+            ],
+            "a flare holds the readers and nothing else"
+        );
     }
 
     #[test]
