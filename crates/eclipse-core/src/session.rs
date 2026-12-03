@@ -868,6 +868,109 @@ impl SessionStore {
         })
     }
 
+    /// `#657`: replace a session's plan and report the revision it is now at.
+    ///
+    /// One act, four statements, one transaction: the session row (a plan can exist before the
+    /// session has any messages), the revision, the deletion of the old steps, and the new ones.
+    /// `#565` is why they are not four autocommit calls — a crash between the delete and the
+    /// insert would leave a plan with no steps, which reads as "nothing to do".
+    ///
+    /// The revision is read back inside the transaction rather than computed here: two writers
+    /// racing must not both believe they are at revision 4.
+    pub fn set_plan(&self, session: &str, items: &[crate::plans::Item]) -> Result<u64> {
+        validate_id(session)?;
+        let now = now_ms();
+        self.with_db(|db| {
+            let tx = db
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT INTO sessions (id, created_ms, updated_ms, messages, origin)
+                 VALUES (?1, ?2, ?2, 0, 'native')
+                 ON CONFLICT(id) DO NOTHING",
+                params![session, now as i64],
+            )
+            .map_err(|e| Error::Session(format!("could not ensure the session row: {e}")))?;
+            tx.execute(
+                "INSERT INTO plans (session_id, revision, updated_ms) VALUES (?1, 1, ?2)
+                 ON CONFLICT(session_id) DO UPDATE SET
+                     revision = revision + 1,
+                     updated_ms = excluded.updated_ms",
+                params![session, now as i64],
+            )
+            .map_err(|e| Error::Session(format!("could not save the plan: {e}")))?;
+            let revision: i64 = tx
+                .query_row(
+                    "SELECT revision FROM plans WHERE session_id = ?1",
+                    params![session],
+                    |r| r.get(0),
+                )
+                .map_err(|e| Error::Session(format!("could not read the plan revision: {e}")))?;
+            tx.execute(
+                "DELETE FROM plan_items WHERE session_id = ?1",
+                params![session],
+            )
+            .map_err(|e| Error::Session(format!("could not replace the steps: {e}")))?;
+            for (position, item) in items.iter().enumerate() {
+                tx.execute(
+                    "INSERT INTO plan_items (session_id, id, content, status, parent, position)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        session,
+                        item.id,
+                        item.content,
+                        item.status.as_str(),
+                        item.parent,
+                        position as i64
+                    ],
+                )
+                .map_err(|e| Error::Session(format!("could not save step `{}`: {e}", item.id)))?;
+            }
+            tx.commit()?;
+            Ok(revision as u64)
+        })
+    }
+
+    /// `#657`: a session's plan, in the order it was written, if it has one.
+    pub fn plan(&self, session: &str) -> Result<Option<crate::plans::Plan>> {
+        validate_id(session)?;
+        self.with_db(|db| {
+            let revision: Option<i64> = db
+                .conn
+                .query_row(
+                    "SELECT revision FROM plans WHERE session_id = ?1",
+                    params![session],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(revision) = revision else {
+                return Ok(None);
+            };
+            let mut stmt = db.conn.prepare(
+                "SELECT id, content, status, parent FROM plan_items
+                   WHERE session_id = ?1 ORDER BY position",
+            )?;
+            let items = stmt
+                .query_map(params![session], |r| {
+                    Ok(crate::plans::Item {
+                        id: r.get(0)?,
+                        content: r.get(1)?,
+                        // A status word this build does not know is `pending`, not a failed read:
+                        // a newer eclipse that wrote `blocked` must not make an older one refuse
+                        // to open the session at all.
+                        status: crate::plans::Status::parse(&r.get::<_, String>(2)?)
+                            .unwrap_or(crate::plans::Status::Pending),
+                        parent: r.get(3)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(Some(crate::plans::Plan {
+                revision: revision as u64,
+                items,
+            }))
+        })
+    }
+
     /// `#172`: a session's goal, if it has one.
     pub fn goal(&self, id: &str) -> Result<Option<crate::goals::Goal>> {
         validate_id(id)?;
@@ -3134,6 +3237,24 @@ CREATE TABLE IF NOT EXISTS goal_turns (
   at_ms      INTEGER NOT NULL,
   PRIMARY KEY (session_id, turn)
 );
+-- `#657`: the plan — the steps of a job, in priority order, and which one is being done. Two
+-- tables for the reason `goals` is two: a status change is then one row updated rather than a blob
+-- rewritten, and `position` is the order the model wrote, which means nothing inside a blob and
+-- everything to a list. The foreign key is the whole of `deleting a session deletes its plan`.
+CREATE TABLE IF NOT EXISTS plans (
+  session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  revision   INTEGER NOT NULL,
+  updated_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS plan_items (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  id         TEXT NOT NULL,
+  content    TEXT NOT NULL,
+  status     TEXT NOT NULL,
+  parent     TEXT,
+  position   INTEGER NOT NULL,
+  PRIMARY KEY (session_id, id)
+);
 -- `#171`: a flare run and its N children. A run that cannot be listed after a restart is a run
 -- that cannot be cancelled, so the ledger is a table rather than a field on the agent that
 -- started it — and it is two tables because the run's cost is a sum over children that may have
@@ -5074,6 +5195,55 @@ mod tests {
             store.delete(&id).is_err(),
             "deleting it twice still says there is no such session"
         );
+    }
+
+    /// `#657`: a plan is two tables keyed to the session, so the foreign key is the whole of
+    /// "deleting a session deletes its plan". Asserted rather than assumed — a cascade that
+    /// silently does not fire leaves the next session reading somebody else's steps as its own.
+    #[test]
+    fn deleting_a_session_deletes_its_plan_and_its_steps() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let doomed = store.new_id();
+        let kept = store.new_id();
+        let items = vec![
+            crate::plans::Item::new("1", "read the audit", crate::plans::Status::Done),
+            crate::plans::Item::new("2", "fix the writer", crate::plans::Status::InProgress),
+        ];
+        assert_eq!(store.set_plan(&doomed, &items).unwrap(), 1);
+        assert_eq!(
+            store.set_plan(&doomed, &items).unwrap(),
+            2,
+            "every write bumps the revision, so two surfaces can tell a stale list"
+        );
+        store.set_plan(&kept, &items).unwrap();
+        let read = store.plan(&doomed).unwrap().unwrap();
+        assert_eq!(read.revision, 2);
+        assert_eq!(read.items, items, "read back in `position` order");
+
+        store.delete(&doomed).unwrap();
+
+        assert!(
+            store.plan(&doomed).unwrap().is_none(),
+            "the plan goes with the session"
+        );
+        store
+            .with_db(|db| {
+                let gone: i64 = db.conn.query_row(
+                    "SELECT count(*) FROM plan_items WHERE session_id = ?1",
+                    params![doomed],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(gone, 0, "and so do its steps");
+                let kept_steps: i64 = db.conn.query_row(
+                    "SELECT count(*) FROM plan_items WHERE session_id = ?1",
+                    params![kept],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(kept_steps, 2, "the other session's plan is untouched");
+                Ok(())
+            })
+            .unwrap();
     }
 
     /// Both backends answer "newest first". Without the ORDER BY, FTS5 answers in rowid order — which
