@@ -26,8 +26,9 @@
 //! trust model.
 
 use crate::config::Policy;
+use crate::mcp;
 use crate::provider::ProviderProfile;
-use crate::tools::{read_capped, Tool, ToolError, ToolOutcome};
+use crate::tools::{read_capped, Tool, ToolError, ToolOutcome, ToolSource};
 use async_trait::async_trait;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -64,8 +65,9 @@ pub enum Kind {
     Mcp,
 }
 
-/// Working directory for a plugin command.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+/// Working directory for a plugin command, and for an MCP server `config.toml` declares — which
+/// is why it serializes: the spec carrying it round-trips through `config show` (`#352`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, serde::Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Cwd {
     /// The configured workspace (default): a plugin tool sees what the agent sees.
@@ -323,10 +325,66 @@ pub struct Plugin {
 pub struct PluginTool {
     pub tool: Arc<dyn Tool>,
     pub policy: Policy,
-    pub plugin: String,
+    /// Where the tool came from, as `tools list` prints it: `plugin:<name>` for a plugin's own
+    /// tool, `plugin:mcp:<server>` for one an MCP server listed, `config:mcp:<server>` for a
+    /// server `config.toml` declares (`#352`).
+    pub source: ToolSource,
 }
 
 pub type ToolsAndProblems = (Vec<PluginTool>, Vec<String>);
+
+/// One `[[mcp]]` server as it will be started, with where it resolves from and what its tools
+/// will be reported as (`#352`). Built by [`Plugins::servers`] from both providers.
+struct ServerRef<'a> {
+    spec: &'a mcp::Spec,
+    /// The plugin's directory, or the workspace for a server `config.toml` declares.
+    base: PathBuf,
+    /// `plugin `<name>`` or `config` — what a message calls whoever declared it.
+    owner: String,
+    source: ToolSource,
+}
+
+/// What `mcp list` prints for one server: the declaration, and what it actually did.
+#[derive(Debug, Clone)]
+pub struct McpServerState {
+    pub name: String,
+    pub source: ToolSource,
+    pub owner: String,
+    /// `command arg arg`, or `http <url>` — the one line a reader needs to recognise the entry.
+    pub command: String,
+    pub policy: Policy,
+    pub prefix: String,
+    pub timeout_secs: u64,
+    pub disabled: bool,
+    /// Tools the server listed. Zero with an `error` is a server that did not start; zero without
+    /// one is a server that started and offers nothing.
+    pub tools: usize,
+    pub error: Option<String>,
+    /// What the server answered `initialize` with: the protocol version it speaks, and its own
+    /// name and version. `None` when it never got that far.
+    pub protocol: Option<String>,
+    pub server_name: Option<String>,
+    pub server_version: Option<String>,
+}
+
+/// `command arg arg` for a stdio server, `http <url>` for one reached over HTTP — the shape of the
+/// entry in one line, for `mcp list`.
+fn describe_command(spec: &mcp::Spec) -> String {
+    match spec.transport {
+        crate::mcp::Transport::Stdio => {
+            let mut out = spec.command.clone();
+            for arg in &spec.args {
+                out.push(' ');
+                out.push_str(arg);
+            }
+            out
+        }
+        crate::mcp::Transport::Http => format!(
+            "http {}",
+            spec.url.as_deref().unwrap_or("(no url declared)")
+        ),
+    }
+}
 
 /// A started MCP server and the tools it listed, or why it would not start. Cached so the two
 /// `tools()` calls a CLI process makes share one process; the reason is cached too, so a broken
@@ -346,6 +404,9 @@ pub struct Plugins {
     /// The ceiling for a `[[mcp]]` entry that states no `timeout_secs`, or `None` when MCP is off
     /// for this process (`--no-mcp`). Off means no server is ever started, not merely hidden.
     mcp: Option<Duration>,
+    /// Servers `config.toml` declares under `[[mcp]]` (`#352`). A second provider for the same
+    /// thing a manifest declares, merged by [`Plugins::servers`]; the config wins a name clash.
+    config_mcp: Vec<mcp::Spec>,
     /// MCP servers already started, by `plugin/server`. `tools()` is called more than once in a
     /// process (the startup warnings ask, then the registry asks), and starting a second copy of a
     /// server would double its processes and its memory for nothing.
@@ -364,6 +425,13 @@ impl Plugins {
     /// Left unset, a server that states no timeout gets [`DEFAULT_TIMEOUT`].
     pub fn with_mcp(mut self, settings: McpSettings) -> Self {
         self.mcp = settings.0;
+        self
+    }
+
+    /// Add the servers `config.toml` declares under `[[mcp]]` (`#352`). Call after [`load`]:
+    /// the manifests are read from disk, the config is already in memory.
+    pub fn with_config_mcp(mut self, specs: Vec<mcp::Spec>) -> Self {
+        self.config_mcp = specs;
         self
     }
 
@@ -486,54 +554,138 @@ impl Plugins {
                 out.push(PluginTool {
                     tool: Arc::new(tool) as Arc<dyn Tool>,
                     policy,
-                    plugin: plugin.name.clone(),
+                    source: ToolSource::Plugin(plugin.name.clone()),
                 });
             }
-            self.mcp_tools(plugin, workspace, builtin, &mut out, &mut problems);
+        }
+        // Servers are started once for the whole load, not per plugin: a `[[mcp]]` in
+        // `config.toml` has no plugin to belong to (`#352`).
+        self.mcp_tools(workspace, builtin, &mut out, &mut problems);
+        (out, problems)
+    }
+
+    /// Every `[[mcp]]` server this process knows about, in the order they are started: the
+    /// manifests' servers, then the ones `config.toml` declares.
+    ///
+    /// **A name clash is the config's** (`#352`): a `[[mcp]]` in `config.toml` is somebody's
+    /// decision about *this* machine, and a manifest is a file a plugin shipped, so the config
+    /// wins and the shadowed manifest entry is reported rather than silently started as well —
+    /// two servers answering to one name would collide on every tool name anyway.
+    fn servers(&self, workspace: &Path) -> (Vec<ServerRef<'_>>, Vec<String>) {
+        let mut problems = Vec::new();
+        let mut out: Vec<ServerRef> = Vec::new();
+        for plugin in &self.plugins {
+            for spec in &plugin.manifest.mcp {
+                out.push(ServerRef {
+                    spec,
+                    base: plugin.dir.clone(),
+                    owner: format!("plugin `{}`", plugin.name),
+                    source: ToolSource::Plugin(format!("mcp:{}", spec.name)),
+                });
+            }
+        }
+        for spec in &self.config_mcp {
+            // Drop the manifest entry this shadows, and say so: a server that was configured twice
+            // and started once is exactly the confusion this verb exists to remove.
+            if let Some(pos) = out.iter().position(|s| s.spec.name == spec.name) {
+                let shadowed = out.remove(pos);
+                problems.push(format!(
+                    "{}: mcp `{}` is also declared in config.toml, which wins; the manifest entry is ignored",
+                    shadowed.owner, spec.name
+                ));
+            }
+            out.push(ServerRef {
+                spec,
+                base: workspace.to_path_buf(),
+                owner: "config".to_string(),
+                source: ToolSource::Config(format!("mcp:{}", spec.name)),
+            });
         }
         (out, problems)
     }
 
-    /// Register the tools of every `[[mcp]]` server a plugin declares. A server that will not start
-    /// is one problem and no tools: a broken plugin must not stop the agent from running.
+    /// The servers as `mcp list` reports them, with the tool counts already resolved. Cheap to
+    /// call: the servers are cached per process, so listing does not start a second copy.
+    pub fn mcp_report(&self, workspace: &Path) -> (Vec<McpServerState>, Vec<String>) {
+        let (servers, shadowed) = self.servers(workspace);
+        // A shadowed manifest entry is the only problem listing can find: a server that will not
+        // start is reported per row (with the reason), not thrown away into a list.
+        let problems = shadowed;
+        let mut out = Vec::new();
+        for server in servers {
+            let started = self.start(server.spec, &server.base, workspace);
+            let (tools, error, handshake) = match &started {
+                Ok((session, tools)) => (tools.len(), None, session.handshake()),
+                Err(why) => (0, Some(why.clone()), None),
+            };
+            let field = |key: &str| {
+                handshake
+                    .as_ref()
+                    .and_then(|h| h.get(key))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            };
+            // `serverInfo` is `{ name, version }`; both are optional in practice because not every
+            // server fills them in, and a missing one is not an error.
+            let info = |key: &str| {
+                handshake
+                    .as_ref()
+                    .and_then(|h| h.get("serverInfo"))
+                    .and_then(|i| i.get(key))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            };
+            out.push(McpServerState {
+                name: server.spec.name.clone(),
+                source: server.source,
+                owner: server.owner,
+                command: describe_command(server.spec),
+                policy: server.spec.policy,
+                prefix: server.spec.prefix.clone(),
+                timeout_secs: server
+                    .spec
+                    .timeout_secs
+                    .or_else(|| self.mcp.map(|d| d.as_secs()))
+                    .unwrap_or(0),
+                disabled: server.spec.disabled,
+                tools,
+                error,
+                protocol: field("protocolVersion"),
+                server_name: info("name"),
+                server_version: info("version"),
+            });
+        }
+        (out, problems)
+    }
+
+    /// Register the tools of every `[[mcp]]` server. A server that will not start is one problem
+    /// and no tools: a broken plugin must not stop the agent from running.
     fn mcp_tools(
         &self,
-        plugin: &Plugin,
         workspace: &Path,
         builtin: &[String],
         out: &mut Vec<PluginTool>,
         problems: &mut Vec<String>,
     ) {
-        let Some(default_timeout) = self.mcp else {
+        if self.mcp.is_none() {
             return;
-        };
-        for spec in &plugin.manifest.mcp {
-            if spec.disabled {
+        }
+        let (servers, shadowed) = self.servers(workspace);
+        problems.extend(shadowed);
+        for server in servers {
+            if server.spec.disabled {
                 continue;
             }
             // `#502`: the entry is checked once, here, for the transport it names *and* for the
             // fields that belong to the other one. One place, so a manifest cannot be half-checked.
-            if let Err(why) = spec.validate() {
+            if let Err(why) = server.spec.validate() {
                 problems.push(format!(
-                    "plugin `{}`: mcp `{}`: {why}",
-                    plugin.name, spec.name
+                    "{}: mcp `{}`: {why}",
+                    server.owner, server.spec.name
                 ));
                 continue;
             }
-            let key = format!("{}/{}", plugin.name, spec.name);
-            let started = {
-                let mut cache = self.servers.lock().unwrap_or_else(|e| e.into_inner());
-                cache
-                    .entry(key)
-                    .or_insert_with(|| {
-                        crate::mcp::Server::start(spec, &plugin.dir, workspace, default_timeout)
-                            .map_err(|e| {
-                                format!("plugin `{}`: mcp `{}`: {e}", plugin.name, spec.name)
-                            })
-                    })
-                    .clone()
-            };
-            let (server, tools) = match started {
+            let (session, tools) = match self.start(server.spec, &server.base, workspace) {
                 Ok(started) => started,
                 Err(why) => {
                     problems.push(why);
@@ -541,20 +693,20 @@ impl Plugins {
                 }
             };
             for remote in tools {
-                let tool = crate::mcp::McpTool::new(Arc::clone(&server), &remote);
+                let tool = crate::mcp::McpTool::new(Arc::clone(&session), &remote);
                 let name = tool.name().to_string();
                 // `#373`: a name the alphabet or the length ceiling forced to change is said out
                 // loud. The model calls the sanitised name, and it looks nothing like the one the
                 // server published — silence here would send someone reading the server's docs
                 // looking for a tool the agent does not have.
-                let published = format!("{}{}", server.prefix(), remote.name);
+                let published = format!("{}{}", session.prefix(), remote.name);
                 if name != published {
                     problems.push(format!(
-                        "plugin `{}`: mcp `{}`: tool {:?} is called as `{}` (a name must be [A-Za-z0-9_-], at most {} characters)",
-                        plugin.name,
-                        spec.name,
+                        "{}: mcp `{}`: tool {:?} is called as `{}` (a name must be [A-Za-z0-9_-], at most {} characters)",
+                        server.owner,
+                        server.spec.name,
                         remote.name,
-                        name.trim_start_matches(server.prefix()),
+                        name.trim_start_matches(session.prefix()),
                         crate::mcp::TOOL_NAME_MAX
                     ));
                 }
@@ -563,26 +715,42 @@ impl Plugins {
                 // the agent's `read_file`.
                 let taken =
                     builtin.iter().any(|b| b == &name) || out.iter().any(|t| t.tool.name() == name);
-                if taken && !server.override_builtin() {
+                if taken && !session.override_builtin() {
                     problems.push(format!(
                         concat!(
-                            "plugin `{}`: mcp `{}`: tool `{}` collides with a tool that ",
+                            "{}: mcp `{}`: tool `{}` collides with a tool that ",
                             "already exists; set `override = true` on the server entry to replace it"
                         ),
-                        plugin.name, spec.name, name
+                        server.owner, server.spec.name, name
                     ));
                     continue;
                 }
-                let policy = server.policy_for(&remote.name);
+                let policy = session.policy_for(&remote.name);
                 out.push(PluginTool {
                     tool: Arc::new(tool) as Arc<dyn Tool>,
                     policy,
-                    // `mcp:` in front, so `tools schema` says where a tool came from without
-                    // having to look up the manifest.
-                    plugin: format!("mcp:{}", spec.name),
+                    source: server.source.clone(),
                 });
             }
         }
+    }
+
+    /// Start one server, or hand back why it would not start. Cached per process: `tools()` is
+    /// called more than once (the startup warnings ask, then the registry asks) and starting a
+    /// second copy would double its processes for nothing.
+    fn start(&self, spec: &mcp::Spec, base: &Path, workspace: &Path) -> StartedServer {
+        let Some(default_timeout) = self.mcp else {
+            return Err("MCP is off for this process (`--no-mcp`)".to_string());
+        };
+        let key = format!("{}:{}", base.display(), spec.name);
+        let mut cache = self.servers.lock().unwrap_or_else(|e| e.into_inner());
+        cache
+            .entry(key)
+            .or_insert_with(|| {
+                crate::mcp::Server::start(spec, base, workspace, default_timeout)
+                    .map_err(|e| format!("mcp `{}`: {e}", spec.name))
+            })
+            .clone()
     }
 
     /// Hooks in load order: every plugin's `before_tool` hooks run before any tool.
@@ -1281,6 +1449,47 @@ mod tests {
         );
     }
 
+    /// `#352`: the config is a second provider for `[[mcp]]`, and it wins a name clash — a server
+    /// declared in both places must not be started twice under one name.
+    #[test]
+    fn a_config_server_shadows_a_manifest_server_of_the_same_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("plugins");
+        write(
+            &dir.join("pack"),
+            "plugin.toml",
+            r#"name = "pack"
+version = "0.1.0"
+
+[[mcp]]
+name = "notes"
+command = "true"
+policy = "allow"
+"#,
+        );
+        let from_config: mcp::Spec = toml::from_str(
+            "name = \"notes\"
+command = \"false\"
+",
+        )
+        .unwrap();
+        let loaded = load(&[dir], &["pack".into()]).with_config_mcp(vec![from_config]);
+        let (servers, problems) = loaded.servers(tmp.path());
+        assert_eq!(servers.len(), 1, "one server, not two");
+        assert_eq!(servers[0].source.label(), "config:mcp:notes");
+        assert_eq!(servers[0].spec.command, "false", "the config's command");
+        assert!(
+            problems.iter().any(|p| p.contains("which wins")),
+            "the shadowed entry is said out loud: {problems:?}"
+        );
+
+        // With no config entry the manifest's own server is the one that runs, and says whose it is.
+        let alone = load(&[tmp.path().join("plugins")], &["pack".into()]);
+        let (servers, problems) = alone.servers(tmp.path());
+        assert_eq!(servers[0].source.label(), "plugin:mcp:notes");
+        assert!(problems.is_empty(), "{problems:?}");
+    }
+
     #[test]
     fn loads_an_enabled_plugin_and_its_tool() {
         let tmp = tempfile::tempdir().unwrap();
@@ -1632,7 +1841,7 @@ for line in sys.stdin:
         assert_eq!(names, ["read_text_file", "write_text_file"]);
         // The source names the server, not just the plugin: two servers in one manifest is normal.
         for t in &tools {
-            assert_eq!(t.plugin, "mcp:files", "{}", t.tool.name());
+            assert_eq!(t.source.label(), "plugin:mcp:files", "{}", t.tool.name());
         }
         // The per-tool override wins; everything else keeps the server's `ask`.
         let read = tools

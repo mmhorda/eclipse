@@ -3280,7 +3280,21 @@ ignored.
 ### MCP servers: `[[mcp]]`
 
 An [MCP](https://modelcontextprotocol.io) server speaks JSON-RPC — over stdin/stdout, or over HTTP —
-and can offer dozens of tools, so it is declared **once per server** rather than once per tool:
+and can offer dozens of tools, so it is declared **once per server** rather than once per tool.
+
+An entry lives in one of two places, and both feed the same loader: a plugin's `plugin.toml`
+(hand-written, shipped with the plugin) or `config.toml` (yours, on this machine). Everything below
+applies in either. Which one a server came from is in its tools' source — `plugin:mcp:fs` or
+`config:mcp:fs` — and in `eclipse mcp list`.
+
+```toml
+# config.toml: the same entry, without a plugin around it
+[[mcp]]
+name = "fs"
+transport = "http"                              # "stdio" (default) or "http"
+url = "http://127.0.0.1:18811/api/mcp"          # required for http; `command` is refused
+```
+
 
 ```toml
 name = "mcp-files"
@@ -3297,6 +3311,34 @@ prefix = ""                                     # e.g. "fs_" if the names are to
 env = ["GIT_DIR"]                               # names copied from the agent's environment
 override = true                                 # only to replace a built-in of the same name
 disabled = false
+```
+
+`eclipse mcp list` is the surface for all of this — one row per server with where it is declared, the
+command it would run, its policy and prefix, and how many tools it contributed:
+
+```text
+$ eclipse mcp list
+mcp: 2 server(s), 1 declared in config.toml
+
+NAME   SOURCE             TOOLS  COMMAND
+fs     config:mcp:fs      12     npx -y @modelcontextprotocol/server-filesystem /srv/data
+ghost  plugin:mcp:ghost   failed /nonexistent/mcp-binary
+       could not start `...`: No such file or directory
+```
+
+`failed` is a distinct answer from `0`: a server that will not start says so with the reason, where
+before it looked exactly like one that was never configured. `eclipse mcp test <name>` goes one step
+further and prints what the server actually answered — the protocol version it speaks, its own name
+and version, and the tools it listed on the spot. A name nobody configured is an error, not an empty
+table. `--json` on either verb gives the same rows to a script.
+
+**A name declared in both places is the config's.** Your `config.toml` is a decision about this
+machine; a manifest is a file a plugin shipped. The manifest entry is ignored rather than started
+beside it, and the warning says which plugin lost:
+
+```text
+warning: plugin `notes-pack`: mcp `notes` is also declared in config.toml, which wins; the
+manifest entry is ignored
 ```
 
 *A server that speaks HTTP instead* (`#502`) names a URL rather than a process:
