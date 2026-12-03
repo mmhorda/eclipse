@@ -2789,20 +2789,27 @@ fn config_target(cli: &Cli) -> Result<PathBuf> {
 /// printed the overlay's old value and the profile kept serving it. Which is also why the loader's
 /// answer is not what gets echoed — the value read back has to come from the file that was written.
 fn config_write_target(cli: &Cli) -> Result<PathBuf> {
-    if cli.config.is_some() {
-        return config_target(cli);
-    }
-    match cli.profile.as_deref() {
-        None | Some("default") => config_target(cli),
-        Some(name) => {
-            let dir = config::profile_dir(&process_env, name)
-                .with_context(|| format!("cannot find the directory for the profile `{name}`"))?;
-            // The first `config set` under a new profile creates the overlay; the writer opens the
-            // file, it does not build the directory for it.
-            std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-            Ok(dir.join("config.toml"))
+    let base = config_target(cli)?;
+    let root = config::home_root(&process_env);
+    let Some(path) = config::write_target(
+        root.as_deref(),
+        cli.config.as_deref(),
+        Some(&base),
+        cli.profile.as_deref(),
+    ) else {
+        match cli.profile.as_deref() {
+            Some(name) => bail!("cannot find the directory for the profile `{name}`"),
+            None => bail!("cannot determine config path: HOME is not set"),
+        }
+    };
+    // The first `config set` under a new profile creates the overlay, and the writer opens the
+    // file rather than building the directory for it.
+    if let Some(dir) = path.parent() {
+        if matches!(cli.profile.as_deref(), Some(name) if name != "default") {
+            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
         }
     }
+    Ok(path)
 }
 
 /// The text of `path`, or empty for a file that is not there yet — an overlay is written into
