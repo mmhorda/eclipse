@@ -982,7 +982,12 @@ pub struct ToolsConfig {
 /// The state directory is deliberately absent: it holds the scripts directory, which every run
 /// writes into, so a hide over it would be dropped every time and the status line would carry a
 /// warning that never means anything. A profile that keeps its own state elsewhere can add it.
-fn default_hidden_paths() -> Vec<PathBuf> {
+/// The paths `[tools] shell_isolate_hide` names when the file says nothing.
+///
+/// Public because the sandbox has to tell "this machine does not have `~/.aws`" from "you spelled
+/// your own hide wrong": the first is a suggestion that missed, the second leaves a file the
+/// person believes is withheld (#552).
+pub fn default_hidden_paths() -> Vec<PathBuf> {
     ["~/.ssh", "~/.gnupg", "~/.aws", "~/.hermes"]
         .iter()
         .map(PathBuf::from)

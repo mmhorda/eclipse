@@ -2557,7 +2557,7 @@ what the agent wrote is not a policy:
 |---|---|---|
 | `off` | a plain process: your files, your network, and anything it starts outlives the call | — |
 | `process` *(default)* | a private PID namespace. The filesystem is unchanged, but nothing it starts outlives the call: when the run ends the namespace's init dies and the kernel takes the rest with it | `bwrap`; without it the command runs plainly and the result says so |
-| `fs` | the same namespace, plus `/` read-only, a fresh `/tmp`, the workspace and the scripts directory writable, `shell_isolate_hide` paths emptied, and the network optional | `bwrap`, and it **refuses** to run without it |
+| `fs` | the same namespace, plus `/` read-only, a fresh `/tmp`, the workspace and the scripts directory writable, `shell_isolate_hide` paths emptied — a *file* among them (`~/.netrc`, a `.env`) bound over with `/dev/null`, since a file cannot be emptied — and the network optional | `bwrap`, and it **refuses** to run without it |
 
 bubblewrap is a system package, not something Eclipse ships: `apt install bubblewrap` on
 Debian/Ubuntu, `dnf install bubblewrap` on Fedora, `pacman -S bubblewrap` on Arch. The two modes
@@ -2573,8 +2573,13 @@ Two consequences worth knowing before you switch to `fs`:
 - A build that writes outside the workspace needs that path in `shell_isolate_writable`: cargo
   wants `~/.cargo`, pip wants `~/.cache`. Nothing else under `/` is writable.
 - A hide that would contain the workspace is **dropped and reported**, because emptying the run's
-  own directory would break every command in it. The status line names it, so a path is never
-  believed hidden when it is not.
+  own directory would break every command in it. The status line names it, and `eclipse doctor`
+  raises it as a warning, so a path is never believed hidden when it is not. A hide that names a
+  path this machine does not have is reported the same way — that is usually a typo, and a typo
+  leaves the file it was meant to cover readable — except for the four defaults above, which are
+  only suggestions.
+- Paths are compared **after both sides are resolved**, so a hide that reaches the workspace
+  through a symlinked home is recognised as containing it rather than quietly emptying it.
 
 The default hide list is `~/.ssh`, `~/.gnupg`, `~/.aws` and `~/.hermes` — what an injected
 command would look for first, and none of which a build needs. The state directory is not on it:
