@@ -7956,6 +7956,73 @@ fn a_server_that_exits_instantly_is_a_failed_row_not_a_dead_process() {
 /// `#171`: the run ledger has a surface, and it is honest about an empty one. The engine is
 /// covered in `eclipse-core`; here is the verb a person types.
 #[cfg(unix)]
+/// `#589`: a `--json` run that repaired something must report the state *after* its own repairs.
+/// The re-check was gated on `!json`, so a machine consumer was told about the findings that had
+/// just been fixed — and exited 1 for a machine that was fine.
+#[test]
+fn a_json_run_reports_the_state_after_its_own_repairs() {
+    let home = tempfile::tempdir().unwrap();
+    assert!(run(home.path(), &["config", "init"]).status.success());
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"\"\n[plugins]\nenabled = [\"gone\"]\n",
+    );
+
+    let out = run(home.path(), &["doctor", "--offline", "--fix", "--json"]);
+    let said = stdout(&out);
+    let parsed: serde_json::Value = serde_json::from_str(&said).expect("valid json");
+    assert_eq!(
+        parsed["problems"], 0,
+        "the report is the state after the repair: {said}"
+    );
+    assert!(
+        !said.contains("gon"),
+        "a finding that was just fixed is still reported: {said}"
+    );
+    assert!(out.status.success(), "{out:?}");
+}
+
+/// `#592`: `--dry-run` promises to dispatch nothing, and it used to prune stored sessions before
+/// the turn even started — a dry run that deletes is worse than no dry run.
+#[test]
+fn a_flare_dry_run_prunes_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = sessions_dir(home.path());
+    let now = now_ms();
+    for i in 0..3 {
+        seed_aged_session(&dir, &format!("s{i:02}"), now - 10_000 + i);
+    }
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"\"\nmodel = \"m\"\n\
+         [sessions]\nauto_prune = true\nretention_keep_count = 1\n",
+    );
+    // The stub from `run_with_config`, but with this command's own words: that helper wraps
+    // everything in `run`, so `flares` would have arrived as prompt text and the test would have
+    // proved nothing about a dry run.
+    let (base, server) = serve_one_reply("1. one\n2. two");
+    let out = Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .args(["flares", "run", "--dry-run", "split this task"])
+        .env_clear()
+        .env("HOME", home.path())
+        .env("NO_COLOR", "1")
+        .env("ECLIPSE_BASE_URL", &base)
+        .env("ECLIPSE_MODEL", "m")
+        .output()
+        .unwrap();
+    server.join().unwrap();
+
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !err.contains("auto-prune"),
+        "a dry run pruned stored sessions: {err}"
+    );
+    let listed = stdout(&run(home.path(), &["sessions", "list"]));
+    for id in ["s00", "s01", "s02"] {
+        assert!(listed.contains(id), "a dry run pruned {id}: {listed}");
+    }
+}
+
 #[test]
 fn flares_list_and_cancel_say_what_they_found() {
     let home = tempfile::tempdir().unwrap();
