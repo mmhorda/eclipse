@@ -6,55 +6,82 @@ milestone below carries the design decisions already made so they are not re-lit
 
 - **Name:** Eclipse (repo, binaries, config/state directories, `ECLIPSE_*` env vars).
   The `Agent` type in `eclipse-core` is the runtime, not the product name.
-- **Status:** 0.9.0, alpha, **public**. M1–M26 are done — the core loop, the CLI, the
-  full-screen TUI, the loopback dashboard, sessions in SQLite with search, streaming,
-  cancellation, approvals (in and out of process), plugins (command and MCP), profiles, skills,
-  scripts, `execute_code`, deferred tools, compaction, provider routes and fallback, structured
-  output, scheduled prompts and upgrades on both channels (a checkout, or a release tarball),
-  sessions pinned/renamed/deleted from the dashboard (M23) and the archive injected as memory
-  (M26, shipped off by default) — plus M25: the gateway, one process carrying the dashboard, the
-  OpenAI-compatible `/v1/chat/completions` endpoint, the scheduled upgrade check and one-line
-  health. **1 246 tests**, `fmt` + `clippy -D warnings` clean, CI green on every push.
-- **Repo:** https://github.com/mmhorda/eclipse (Apache-2.0), **public since 2026-11-28**, with
-  `v0.1.0` through `v0.9.0` tagged and released as x86_64 Linux tarballs with `SHA256SUMS`.
-  The repository is the only remote copy, so a push is the backup. The update notice works
-  because the URL answers without a token.
-- **Since 0.4.1:** the dashboard can pin, rename and delete sessions (M23); the archive injects
-  as memory (M26); the gateway ships as its own binary (M25). **Next:** the *Later* list —
-  requests that need a design pass before they are work, not a queue of features.
+- **Status:** **0.13.3**, alpha, **public** (cut 2026-12-03). M1–M27 are done — the last five
+  are M23 (sessions you can manage), M24 (settings in both surfaces, and `doctor`), M25 (the
+  gateway), M26 (the archive as memory) and M27 (the mouse keeps selection and paste). The tree
+  is **130 004 lines of Rust in four crates** — `eclipse-core` 79 630, `eclipse-cli` 35 450,
+  `eclipse-web` 13 605, `eclipse-gateway` 1 319, over 123 files — plus a hand-written dashboard
+  (`index.html`) and a TOML writer that keeps a file's comments. **1 951 tests**, `fmt` +
+  `clippy -D warnings` clean, CI green on both jobs (`verify`, and the same suite on MSRV 1.95)
+  for every push.
+- **What it is now:** a whole agent from one binary, and no service needed to start it. The loop
+  — streaming, reasoning, tool calls, compaction — behind three front ends over one command
+  table (REPL, full-screen TUI, loopback dashboard); sessions in SQLite with search and
+  cross-session recall; approvals in and out of process plus a third `smart` mode; providers as
+  routes with fallback, an `aux` route and typed provider options; skills, plugins (command, and
+  MCP over stdio and Streamable HTTP), profiles, scripts, `execute_code`, deferred tools,
+  structured output, scheduled jobs and flares; shell isolation through bubblewrap; and the
+  gateway carrying the OpenAI-compatible `/v1/chat/completions` endpoint, the dashboard and the
+  scheduled upgrade check on one pid, with both upgrade channels and four crates on crates.io.
+- **Repo:** https://github.com/mmhorda/eclipse (Apache-2.0), **public since 2026-11-28**. Every
+  tag from `v0.1.0` to `v0.13.3` is a GitHub release carrying an x86_64 Linux tarball and
+  `SHA256SUMS`; all four crates are published from **0.13.2** onward (`#241`). The repository is
+  the only remote copy, so a push is the backup, and the update notice works because the release
+  API answers without a token.
+- **What the work is now:** not milestones. The `agy` audit turned the loop, the surfaces and
+  the docs over line by line and filed **228 issues**; 166 are fixed and closed and **62 are
+  open** — 26 major, 36 minor — alongside 8 enhancements and 3 roadmap items. A batch of related
+  fixes lands on `develop`, a patch release carries it, the next cluster starts. *The audit
+  backlog* below is the queue; the issue is the finding, and it carries the `path:line`, the
+  proof and the **Done when** list.
+- **How a release is cut:** `chore(release): X.Y.Z` on a branch off `develop` — workspace
+  version in `Cargo.toml`, `Cargo.lock`, and the dated `CHANGELOG.md` section — then a pull
+  request from `develop` into `main` (the branch policy refuses anything else), squash-merged on
+  green, the tag cut on that merge commit, and the four crates published in dependency order
+  afterwards. The release workflow refuses a tag that is not an ancestor of `origin/main`, and
+  refuses one whose version disagrees with `Cargo.toml`. 2026-12-03 carried **0.12.7 → 0.13.3**
+  that way, one release per remediation batch: the audit set that cadence, it is not an accident.
 - **Read next:** [docs/USER.md](USER.md) for how it behaves today,
   [docs/TECHNICAL.md](TECHNICAL.md) for how it is built, [docs/RIG-STUDY.md](RIG-STUDY.md)
   for the gap analysis against rig.rs that M9–M15 come from.
 
 ## Reading this file
 
-Four things live here, and each has its own kind of section:
+Five things live here, and each has its own kind of section:
 
-- **What is done and what is next** — the tables under *Order of work* (shipped, loop maturity,
-  and what is still to build), then *Now*, which names the three that are next.
+- **Where we are and what is next** — the head of this file, then *Order of work* (the milestone
+  record), then *Now* (the release in hand) and *The audit backlog* (the queue that replaced
+  milestone planning).
 - **The design of a milestone, and its "done when"** — its own `## M<n>` section.
 - **What a landed milestone did *not* deliver** — the matching `## M<n> state` section (M4, M5,
-  M12 slices 1–3, M18, M9b, M19). Read it before re-opening anything.
-- **Requests with no design yet, and known defects** — *Later*, and *Decisions already made* for
-  the things settled once so they are not argued again. M8 is closed (decisions 15–18).
+  M12 slices 1–3, M18, M9b, M19, M22, M23, M25, M26, M27). Read it before re-opening anything.
+- **The defect programme** — *The audit backlog*, which names clusters and issue numbers rather
+  than restating each finding.
+- **Decisions already made** — the things settled once so they are not argued again. M8 is
+  closed (decisions 15–18).
 
 Commit messages and `CHANGELOG.md` say what changed and when; this file says why.
 
 ## Contents
 
-`Order of work` · `Now` · M1 · M2 · M17 · M18 · M3 · M3b · M4 (+ state) · M5 (+ state) · M5.4 ·
-M5.5 · M6 · M16 · M7 · M8 · M9 (+ M9b state) · M10 · M11 · M12 (+ 3 state slices) · M13 · M14 ·
-M22 · M15 · M19 (+ state) · M20 · M21 · M23 · M26 · M24 · M25 · Later · Decisions · If this session is dead
+`Order of work` · `Now` · `The audit backlog` · M1 · M2 · M17 · M18 · M3 · M3b · M4 (+ state) ·
+M5 (+ state) · M5.4 · M5.5 · M6 · M16 · M7 · M8 · M9 (+ M9b state) · M10 · M11 · M12 (+ 3 state
+slices) · M13 · M14 · M22 · M15 · M19 (+ state) · M20 · M21 · M23 · M26 · M24 · M25 · M27 · M1
+slice record · Later · Decisions · If this session is dead
 
 ## Order of work
 
-**Shipped recently** (so nobody re-opens it): 0.3.0 (the release channel, `upgrade` for both
-channels), 0.3.1 (the dashboard request guard — a CSRF token for writes, and a browser reporting
-`Origin: null` no longer locked out of its own dashboard), 0.4.0 (shell isolation: `process` by
-default through bubblewrap, `fs` for a read-only machine) and 0.4.1 (isolation reported by
-`tools list`, and a default hide path that could never apply removed). Before those: the startup
-panel and per-request readout, the full-screen TUI, sessions in SQLite with search, M1 in full,
-and M9's hook surface. Details in `CHANGELOG.md`.
+**Every milestone is closed**, M1 through M27. The two tables below are the record of what each
+one was and why it exists; the five that landed last are named again under *Now*, because a
+reader who stops at the tables would think M24 and M25 were still ahead. Nothing here is a
+queue — the queue is *The audit backlog*.
+
+**Shipped, newest last** (so nobody re-opens it): 0.4.0 shell isolation and 0.4.1's isolation
+report; 0.5.0 settings, `doctor` and the archive as memory; 0.6.0 the gateway as one process;
+0.7.0 a day of repairs; 0.8.0–0.9.0 the dashboard becoming a program and not a viewer; 0.10.0
+`config migrate`; 0.11.0 the two shipped skills; 0.12.0 sight; 0.12.5–0.13.3 the four crates
+reaching crates.io and the audit's first forty-odd confirmed defects closing. Details in
+`CHANGELOG.md`.
 
 | # | Milestone | Why it is here | Size |
 |---|---|---|---|
@@ -89,126 +116,103 @@ product around it). Order matters: M9 is the extension point every later milesto
 | **M15** | Structured output (`run_typed`) | **done** — `--schema`/`[agent] output_schema`, `run_typed`, one retry carrying the parse error. See `## M15 state` | S–M |
 | **M22** | Compaction: compile the handoff, then one bounded question | **done** (22a–22d; see `## M22 state`) — replaces drop-the-oldest trimming with the `nox-compact` design: deterministic compile of the middle window, one validated judgement pass on `aux`, and the harness that measures both | S / L / M / S–M in four slices |
 
-Recommended order is the table order. **Every milestone in both tables is closed**, M22 included:
-M7 (the MCP plugin kind) and M8 (the hardening list) were the last two product-side ones, and M8's
-work items — `config check`, the `ETXTBSY` retry, cancellation reach — are done, and its four
-stance entries are decisions 15–18 below; 0.4.0 added the shell isolation it called the biggest
-gap, so nothing in M8 is open. The follow-up tail closed with it: **M5.4's leftovers**, **M15's
-`cron --schema`**, **M7's `--no-mcp` and `[plugins] mcp_timeout_secs`**, and **M5.5**.
+Recommended order was the table order, and **every milestone in both tables is closed**, M22
+included: M7 (the MCP plugin kind) and M8 (the hardening list) were the last two product-side
+ones, and M8's work items — `config check`, the `ETXTBSY` retry, cancellation reach — are done.
+Its four stance entries are decisions 15–18 below. The follow-up tail closed with it: M5.4's
+leftovers, M15's `cron --schema`, M7's `--no-mcp` and `[plugins] mcp_timeout_secs`, and M5.5.
 
-**The next two are new, and neither is started.** M24 and M25 below — settings you can change
-without editing TOML, and the gateway that keeps the whole thing running. **M23 is done**
-(`## M23 state`), and so is **M26** (`## M26 state`), which was the gap Max found between the two:
-cross-session search existed as a tool and never as a memory. The *Later* list keeps the auxiliaries (search, hands — sight shipped with `[vision]`, `#346`) and the
-session-recall and self-knowledge requests; none of those has a design yet.
+**The five that landed after these tables were written** — named here because a reader who stops
+at the tables would think they were still ahead:
 
-**Still to build** — the whole of it, in the order above:
+| # | Milestone | What it delivered |
+|---|---|---|
+| **M23** | Sessions you can manage | pinned is a column; pin, rename and delete from the dashboard behind the CSRF token; one ordering rule behind every surface |
+| **M24** | Settings in both surfaces, and `eclipse doctor` | one `config set` behind a TUI pane and a web page; `doctor` finds what will not load and can disable it instead of failing the run |
+| **M25** | The gateway | one process, one systemd user unit: the dashboard, `/v1/chat/completions` and the scheduled upgrade check on the same pid; cron keeps its own timer |
+| **M26** | Cross-session recall | the archive injected as memory (off by default), archive-wide discovery, and the ranking that keeps the two from fighting |
+| **M27** | The mouse owns what capture took | drag-select with edge scrolling, a button-2 Copy/Paste/Clear menu, `wl-copy`/`xclip`/`xsel` then OSC 52 — selection and paste back from `EnableMouseCapture` |
 
-| # | Milestone | Why it is there | Size |
+**What "done" does not mean.** It means the milestone's own acceptance criteria are met and
+pinned by tests — not that nothing was left out. Each `## M<n> state` section lists what its
+milestone deliberately did not do, and those lists are the real backlog: a milestone that left
+something open still left it open when nothing later claimed it, which is exactly how most of
+the audit's findings survived as long as they did.
+
+## Now — 0.13.3, cut 2026-12-03
+
+**The release in hand.** 0.13.3 is the first pass of the `agy` audit remediation: thirteen
+findings, every one of them a place where the tool told a person something untrue or told a
+model something that let it past a gate. `config explain` printed a live secret and `config show`
+printed credentials carried inside an `[[mcp]] url`; `judge::parse_reply` read `allowed: false`
+as consent; `approve --list` printed model-controlled text raw, so a newline in a path invented a
+row; a `.env` read error was treated as an empty file and the next save destroyed every other
+secret in it; `settings set` replaced the file before it knew the result loaded; a piped
+`web passwd` read the password as the username. Four release and service paths disagreed with
+what they reported — `upgrade --dry-run` rewrote `config.toml`, a swap could leave a mixed
+install whose marker agreed with neither side, `/cron` always said the timer was disabled, and
+`gateway install` never restarted a running gateway. Two more landed after the version bump and
+ride with it: `cron run` reads state and picks due jobs under the tick lock (`#598`), and the
+two-table session writes go in one immediate transaction (`#565`).
+
+**Nothing is left unmerged.** Fifty of the fifty-one pull requests opened on 2026-12-03 merged
+the day they were opened — the one still open is this file's own edit, which lands before the
+tag — `develop` holds no commit that is not in this release, and no local branch carries work
+the tree does not already have. That is the rule now: **close the merge queue before cutting a
+version**, because a tag on a tree with pending work is a version that lies about itself.
+
+**The next batch is the majors**, in the cluster order *The audit backlog* gives below: the config
+writer and its validation, then concurrency and cancellation, then isolation and the web
+boundary, then the TUI, then MCP transport, then flares. One branch per issue, one pull request
+into `develop` per issue, one patch release per cluster — and the merge queue is emptied before
+that release is cut, not after.
+
+## The audit backlog
+
+**What the audit was.** `agy` 1.5.23 on `gemini-4-neon-high`, print mode, `--mode plan`,
+read-only: seven passes over the config surface, execution and cancellation, state and I/O, the
+web and gateway surfaces, the CLI verb core, the feature commands, and the TUI with the docs as
+a contract. Every finding was opened and checked by hand at the cited line before it was kept;
+each issue carries a severity, a `path:line`, the quote that proves it, and a **Done when** list.
+The working file is `/mnt/sandbox/projects/eclipse-audit/findings.md` (55 KB, deliberately
+outside the repository); the issues are the durable copy.
+
+**Where it stands:** 166 closed, **62 open — 26 major, 36 minor.** The clusters, majors named so
+the order is arguable against numbers rather than adjectives:
+
+| Cluster | Majors | Minors | Major issues |
 |---|---|---|---|
-| **M24** | Settings in the TUI and the web, and `eclipse doctor` | every setting is still a file edit, and a typo is found by a command nobody runs | L |
-| **M25** | The gateway: one process, one unit, the API and the web on one pid | cron, the dashboard and the upgrade check are three things a person must remember to start | L |
-| — | The auxiliaries — search, hands — behind a setup wizard | after installing, two senses are missing; each is a client for something already running locally. **Sight shipped in 0.12.0** (`[vision]`, `#346`) | L |
+| Config writer, validation, and who a file belongs to | 6 | 5 | #535 #537 #540 #542 #543 #546 |
+| Concurrency, cancellation, goals and flares | 8 | 6 | #549 #555 #556 #573 #583 #584 #592 #607 |
+| Isolation, approvals and the web boundary | 6 | 6 | #550 #552 #574 #575 #586 #587 |
+| The TUI and the dashboard | 4 | 10 | #563 #608 #609 #610 |
+| MCP transport | 2 | 2 | #564 #568 |
+| State, cron persistence, and the regenerated manual | — | 2 | #570 #602 |
+| Docs that disagree with the code | — | 5 | #611 #613 #616 #617 #618 |
 
-M1 → M2 → M4 is the spine: config decides where the files live, M2 defines what goes into
-the prompt, M4 builds on both. M3, M5, M6 are independent and can be interleaved.
+Six of the majors are one shape — **a gate that reports success while the thing it guards is
+wrong** (`#535` writes keys into the wrong section, `#540` saves a config that cannot load,
+`#575` sends one route's key to another route's endpoint, `#586` weakens `deny` policies on a
+re-run of `setup`, `#552` drops every regular file from the hide list, `#549` defeats the #482
+memory taint gate). They go first inside each cluster, because a wrong success message is worse
+than a refusal.
 
-## Now — the release
+**How a finding becomes a fix.** One branch per issue, named after it (`fix/535-writer-section`,
+`fix/598-tick-lock`), one pull request into `develop`, squash-merged on green, and the issue
+closes with the merge. A fix that discovers a second defect files a new issue in the same
+session rather than folding it in silently, so a cluster can grow while it is being worked —
+which is expected, and better than a finding that survives only in a commit message.
+Every fix quotes the behaviour it changes in `CHANGELOG.md`, in the voice the audit used: what
+was true, what is true now.
 
-**Released: 0.6.0 (2026-11-30)** — M23, M24, M25 and M26 are in it, and M25 shipped as the
-third binary (`eclipse-gateway`, its own crate; `eclipse-web` is the library plus a thin
-dashboard binary). What is left of the plan is the `Later` list, which starts with the
-auxiliaries (search, hands) and the setup wizard that walks through them.
+**What is not the audit.** Eight enhancements (#641–#648: local provider profiles, Ollama Cloud
+as a provider `setup` offers, search, mid-run input, `/stop`, the dashboard's reload, reasoning
+display, an audio lane) and three roadmap items (#171 write-capable flares, #242 `shell_isolate`
+cgroups, #509 the bot adapter). They are real requests with issues of their own and they are not
+in the remediation order: a defect that makes the tool lie outranks a feature that makes it
+useful, and the audit is what is in front.
 
-**State:** every milestone through **M23** is done. M23 landed after 0.4.1 and is unreleased; the
-plan for the three was agreed with Max on 2026-11-29, in the order he set: the two small
-user-facing ones first, the gateway after — it is the one that wants the other two already there,
-since a service that stays up is only worth having once there is something to configure and clean
-up.
-
-**State:** every milestone the tables below name is **done** — M1, M2, M3, M3b, M4, M5, M5.4, M5.5,
-M5.6, M6, M7, M8, M9, M9b, M10, M11, M12, M13, M14, M15, M16, M17, M18, M19, M20, M21, M22, M23, M26. `.env`, precedence
-and redaction, `[cli]`, `[web]`, the hook surface, the context files, skills, MCP, durable
-approvals, structured output and compaction are all in, and every one of them drives something
-real; 1 119 tests, `fmt` + `clippy -D warnings` clean, CI green on every push. M1's `[user]` section
-landed with M2, which is what it was waiting for.
-
-**What "done" does not mean.** It means the milestone's own acceptance criteria are met and pinned
-by tests — not that nothing was left out. Each state section lists what its milestone deliberately
-did not do, and those lists are the real backlog. Most of what they once named has since landed
-(M5.4's picker and search, M7's `--no-mcp`, M9b's `repair`/`documents`, M15's `cron --schema`), so
-read the newest state section rather than the oldest complaint: what a milestone left open is
-still there when nothing later claims it.
-
-Next, in this order:
-
-1. ~~**M18** (upgrade)~~ — **done**; `## M18 state` lists what it did not deliver. M5 is done;
-   its section says what it left for later. **M12 is closed** (slices 1–3; `## M12 state —
-   slice 3` lists what it did not deliver, so nothing in it is re-opened by mistake).
-2. ~~**M9b — make the hooks reachable.**~~ — **done**, and both held-back items have since landed
-   (`## M9b state`: `documents` / `history` in `RequestPatch`, and `repair(name, args)` on a
-   dispatch) — they were waiting on M14's trace/cassette shape and M13's per-run hook state,
-   and both of those milestones are closed.
-3. ~~**M22 — compaction**~~ — **done**, all four slices (22a–22d; `## M22 state` and `## M22 state
-   — 22d` say what each one left out). It is what a long session *is* now: the oldest-turn trim
-   was replaced by head + verbatim tail + a compiled handoff, and the document's own claims are
-   checkable with `eclipse compact verify|compare`.
-4. ~~**M13 — durable runs and out-of-process approvals**~~ — **done** (`## M13 state`), and
-   **M15 — structured output** with it (`## M15 state`). Nothing in the loop-maturity table is
-   open. ~~**M7** (MCP plugin kind)~~ and ~~**M8** (hardening leftovers)~~ are **done** as well;
-   the **M5.4 leftovers** are closed too, as is `cron --schema`.
-5. ~~**M23 — sessions you can manage.**~~ — **done** (`## M23 state`). Pinned is a column, all
-   three write actions are in the dashboard behind the CSRF token, and every surface lists
-   through the one ordering rule.
-6. **M24 — settings in both surfaces, and `eclipse doctor`.** `config` can write a starter file,
-   show the result and check it; it cannot change one key. A settings pane in the TUI, a page in
-   the web, one `config set` behind both, and a doctor that finds and fixes what is broken —
-   including disabling a plugin, skill or profile that will not load instead of failing the run.
-7. **M25 — the gateway.** One process, one systemd user unit, the API and the web on the same
-   pid, the upgrade check on a schedule. Cron keeps its own timer so a wedged tick cannot take
-   the dashboard with it.
-
-**State of the tree (2026-11-29, last session before the next).** M13 and M15 are closed: an
-approval survives the process that asked (`run --approvals-out` exits 3, `eclipse approve` answers
-and resumes), and a run can demand a shape (`run --schema`, `run_typed`, one retry carrying the
-parse error, exit 4). Both are pinned by tests at the store, the loop and the CLI. M14 is closed:
-the cassette is wired into `eclipse run` (`--cassette` / `--replay-cassette`, saved on a completed
-run only), a recorded run replays against a dead port, and the dashboard renders reasoning and a
-call being composed. The readout's context figure is now the endpoint's
-advertised window for **the model that will answer next** — probed at startup and re-probed
-after `/model` switches model or route, with `context_budget_tokens` always winning. Verified
-live against llama-swap (`inkling-2-mini` 327680, `gemma-4-12b-it-qat` 131072) and in a pty
-against a stub for the switch path. The TUI shows the model once (bottom-left readout only),
-and `/model` says `· listing models` while its request is out. The readout's *bar* was the last
-surface still lying: it filled against the compaction rail, so a 327K model was drawn as a 279K
-one. It now fills against the window with the threshold marked (commit `0821aa1`, and `docs/USER.md`
-says what the shape means).
-
-**Both upgrade channels are complete (2026-11-29).** A release install — an unpacked tarball —
-records `channel: "release"` and the tarball's version, and `eclipse upgrade` downloads the next
-tag, verifies the SHA256, requires the unpacked binary to report that tag, and swaps both binaries
-in by rename with the old ones kept as `.old`. The update notice compares versions for that
-channel instead of commits. `## M18 state` records what it does and the two things it deliberately
-does not do (a source install still compares commits; a major prompt links the notes rather than
-quoting them). Proved end to end against a real loopback HTTP server: install from a tarball, a
-successful upgrade, a mismatch refused with both digests printed, a tarball whose binary lies
-about its version refused before the swap, and a rollback by renaming `.old` back.
-
-**Open question, not a plan item:** the reporter saw the model menu need two Enters. A pty run
-of the real binary showed one Enter picking (list up, cursor moved, `model: … this session
-only` note). The reproducible half — an Enter landing before the endpoint answers — is fixed
-by the `listing models` state. If it recurs, get the terminal and whether the first press moved
-the cursor; that points at escape-sequence handling, which a pty on another machine cannot
-show.
-
-**Profile-aware `setup` is done.** `eclipse --profile <name> setup` writes
-`profiles/<name>/config.toml` (the base config is untouched), starts a new overlay from
-`config::STARTER_PROFILE_CONFIG` rather than restating every default, offers the *merged*
-values as defaults, and skips the dashboard question (which reads the base config). Covered by
-an integration test that then runs a prompt through the profile. M16's remaining slice is a
-`[user]` file, which belongs with M2 and is not started.
-
-### M1 slice record (closed)
+## M1 slice record (closed)
 
 M1 was built in slices, so a dead session lost minutes rather than a milestone. Kept as the
 record of what each slice cost and what was reviewed — nothing in it is open:
@@ -2654,19 +2658,46 @@ ranking by embeddings — FTS plus term overlap is what fits inside a hook that 
 prompt. `recall-sessions` has no per-turn "why" in the transcript: its note is on stderr, and the
 injected block itself says which session and row each line came from.
 
+## M27 — The mouse owns what capture took
+
+**Why this exists.** `EnableMouseCapture` bought the wheel and silently took two other things:
+selection and the right-click menu. The user's report was exactly that — *"mouse copy and paste is
+super weird"*, with the terminal's own paste (`shift+insert`) the only route that worked.
+
+**Done.** Drag-select over the drawn lines, with edge scrolling; a button-2 menu (Copy / Paste /
+Clear selection) placed at the click and clamped inside the frame; `shift+ctrl+c` to copy and
+`ctrl+v`/`shift+ctrl+v` to paste; `tui/clipboard.rs` reading and writing through `wl-copy`/`wl-paste`,
+`xclip`, then `xsel`, and falling back to OSC 52 with a note that says which route ran. A drag no
+longer copies on mouse-up: the selection stays lit until something is done with it. `shift+drag` and
+`shift+insert` are untouched, so the terminal's own selection and paste still work.
+
+**Verified by hand, in a pty** (`xterm-256color`, 100×30, fake provider): a drag over the echoed line
+selected 14 characters, button 2 drew the box, a click on Copy emitted
+`ESC ]52;c;ICAgICAg4paE4paE4paE4paE4paE4paEICA= BEL` and noted *"copied 14 character(s) to the
+terminal's clipboard (osc 52; the terminal may refuse it); no clipboard tool worked (xclip: exited
+with exit status: 1)"* — which is the shape of the bug it replaces: on a headless box `xclip` exists
+and has no X server, and a terminal that refuses OSC 52 does so in silence.
+
+**Deliberately not done.** No app-side scrollback of the selection beyond the screen; no clipboard
+history; no middle-click paste (that is the terminal's, and it stays the terminal's); plain `ctrl+c`
+is not a copy — a terminal that folds `shift+ctrl+c` into `ctrl+c` cancels rather than copies, which
+is why the menu is the route that always works. `ctrl+v` is bound as well as `shift+ctrl+v` because
+the legacy keyboard protocol encodes them identically.
+
 ## Later — asked for, not scheduled
 
 Not milestones. Nothing here has a design yet, none of it blocks the order above, and all of it
 is a request rather than a plan: kept so it is not lost in a chat log.
 
-- **The auxiliaries: search, hands — and a setup wizard that walks through them.** (Sight is done:
-  `[vision]`, `#346`.)
-  After `eclipse` is installed it must be usable, which today means three things it cannot do:
-  find something out (`fetch` needs a URL you already have; there is no search), look at an
-  image (no `image_url` part in the wire, `read_file` refuses a picture), and drive a page
-  (no clicking, no logging in). Each of those is a *client* for something a self-hoster already
-  runs — SearXNG, a vision model behind an OpenAI-compatible endpoint, a browser container —
-  so the shape is a tool plus a connection, not a new dependency.
+- **The auxiliaries: search, browser, audio — and a setup wizard that walks through them.**
+  (Sight is done: `[vision]`, `#346`. Search is `#644`; audio — transcribing a file and speaking
+  the answer — is `#648`; neither has been built yet.)
+  After `eclipse` is installed it must be usable, which today still means things it cannot do:
+  find something out (`fetch` needs a URL you already have), drive a page (no clicking, no
+  logging in), and take a sound file as input or give one back. Each of those is a *client* for
+  something a self-hoster already runs — SearXNG, a vision model behind an OpenAI-compatible
+  endpoint, a browser container, a TTS/STT endpoint — so the shape is a tool plus a connection,
+  not a new dependency.
   **Max, 2026-11-29: the first-run setup — `config init` — must become a wizard that walks
   through every piece that is supposed to be connected or configured, and offers the local one
   first**, not a file with commented keys and a hope. So the milestone has two halves that ship
@@ -2785,17 +2816,27 @@ is a request rather than a plan: kept so it is not lost in a chat log.
 ## If this session is dead
 
 ```sh
-cd ~/src/eclipse
-git pull                              # repo: github.com/mmhorda/eclipse
-CARGO_NET_OFFLINE=1 ./verify.sh      # 1 164 tests, fmt + clippy, must be green
-./target/debug/eclipse context show   # once M2 exists: what is in the prompt and why
+cd /mnt/sandbox/projects/rust-agent
+git pull --ff-only                    # repo: github.com/mmhorda/eclipse, branch develop
+CARGO_NET_OFFLINE=1 ./verify.sh      # 1 951 tests, fmt + clippy, must be green
+gh issue list --label audit --state open   # the queue, not a milestone list
 ```
 
-Then read "Now" first: it says which slice is in flight and what is left of it. Otherwise pick
-the first unchecked milestone above. Conventions to keep: `fmt` + `clippy -D
-warnings` clean, every new behaviour with a test named as a sentence, docs updated in the same
-commit (`docs/USER.md` for behaviour, `docs/TECHNICAL.md` for internals, this file for plan),
+Then read "Now" first: it says which release is in hand and which cluster is next, and *The audit
+backlog* says what the queue is. Pick the first major in the next cluster and take it as one
+branch, one pull request, one issue. Conventions to keep: `fmt` + `clippy -D warnings` clean,
+every new behaviour with a test named as a sentence, docs updated in the same commit
+(`docs/USER.md` for behaviour, `docs/TECHNICAL.md` for internals, this file for plan),
 conventional commit messages, push to GitHub so nothing lives only in a session.
+
+**Cutting a release** (the whole of it, in this order — a step skipped is a version that lies):
+bump the workspace version in `Cargo.toml`, `Cargo.lock` and add the dated `CHANGELOG.md`
+section; pull request `develop` → `main` (the branch policy refuses anything but `develop` or
+`hotfix/*`), squash-merge on green; tag that merge commit `vX.Y.Z` and push the tag; wait for
+`release.yml` to attach the tarball and `SHA256SUMS`; then `cargo publish` in dependency order —
+**`eclipse-core`, `eclipse-web`, `eclipse-gateway`, `eclipse-cli`** — and read the four versions
+back off crates.io. `eclipse upgrade` follows `origin/main`, so a tag anywhere else is artefacts
+without an upgrade, which is what the workflow's ancestor check exists to refuse.
 
 **Where a commit goes.** `develop` is the integration branch and `main` is what is released;
 neither takes a direct push. A change is a short-lived branch (`feat/…`, `fix/…`, `docs/…`,
@@ -2803,28 +2844,3 @@ neither takes a direct push. A change is a short-lived branch (`feat/…`, `fix/
 `main` moves only by a pull request from `develop`, and the tag is cut on `main` after the
 release workflow has attached the artefacts. Both branches are protected: a pull request is
 required, `verify` must pass, force pushes and deletions are refused.
-## M27 — The mouse owns what capture took
-
-**Why this exists.** `EnableMouseCapture` bought the wheel and silently took two other things:
-selection and the right-click menu. The user's report was exactly that — *"mouse copy and paste is
-super weird"*, with the terminal's own paste (`shift+insert`) the only route that worked.
-
-**Done.** Drag-select over the drawn lines, with edge scrolling; a button-2 menu (Copy / Paste /
-Clear selection) placed at the click and clamped inside the frame; `shift+ctrl+c` to copy and
-`ctrl+v`/`shift+ctrl+v` to paste; `tui/clipboard.rs` reading and writing through `wl-copy`/`wl-paste`,
-`xclip`, then `xsel`, and falling back to OSC 52 with a note that says which route ran. A drag no
-longer copies on mouse-up: the selection stays lit until something is done with it. `shift+drag` and
-`shift+insert` are untouched, so the terminal's own selection and paste still work.
-
-**Verified by hand, in a pty** (`xterm-256color`, 100×30, fake provider): a drag over the echoed line
-selected 14 characters, button 2 drew the box, a click on Copy emitted
-`ESC ]52;c;ICAgICAg4paE4paE4paE4paE4paE4paEICA= BEL` and noted *"copied 14 character(s) to the
-terminal's clipboard (osc 52; the terminal may refuse it); no clipboard tool worked (xclip: exited
-with exit status: 1)"* — which is the shape of the bug it replaces: on a headless box `xclip` exists
-and has no X server, and a terminal that refuses OSC 52 does so in silence.
-
-**Deliberately not done.** No app-side scrollback of the selection beyond the screen; no clipboard
-history; no middle-click paste (that is the terminal's, and it stays the terminal's); plain `ctrl+c`
-is not a copy — a terminal that folds `shift+ctrl+c` into `ctrl+c` cancels rather than copies, which
-is why the menu is the route that always works. `ctrl+v` is bound as well as `shift+ctrl+v` because
-the legacy keyboard protocol encodes them identically.
