@@ -6,6 +6,79 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.13.0] — 2026-12-03
+
+### Added
+
+- **Flares: N read-only sibling agents on one task, from the terminal and the dashboard** (`#171`,
+  three parts). `delegate` hands one job to one child; `flares` hands N jobs to N siblings — each one
+  a session (`origin = "flare:<run>:<n>"`) with its own route, its own small iteration budget, and a
+  registry with the write tools **removed** rather than denied, so a `tool_call` bridge cannot reach
+  them, two flares cannot write one file, and a read-only fan-out asks nothing at approval time.
+  Effective concurrency is `min(max_concurrent, sum of the group bounds)` with `max_parallel`/`group`
+  per route, so N flares on one local route are N sequential turns **by design**: what a run buys is
+  isolation, not speed. A run keeps its own ledger (`flare_runs`/`flare_jobs`), so
+  `eclipse flares run -n / --dry-run / list / show / cancel` answers after a restart and a cancel
+  from one process reaches a run started in another — checked between children, so a queued flare is
+  dropped before it pays for its first turn. The dashboard's **Flares** tab reads the same ledger:
+  runs newest first with state, age, routes, job count and cost, a run expanding in place to its
+  children, a child with a session opening in the ordinary transcript view, and a **dropped** child
+  shown with its reason rather than as a blank row.
+- **Bots: a declared identity with its own memory and one conversation** (`#509`). `[bots.<name>]`
+  declares `instructions`, `skills`, `memory` and an `adapter` lane; the bot's conversation is a
+  session with `origin = "bot:<name>"`, reused on every open, and that string — not a field in the
+  send request — is what makes a turn run on the bot's own agent, so talking to it in the dashboard
+  and talking to it through an adapter would be the same run. A bot writes to its own `MEMORY.md`,
+  reads its own skills, and stays out of the human's `sessions list`/`search` and out of
+  `session_search` unless the call asks for it. The dashboard grows a **Bots** tab that lists, opens,
+  renames, clears and shows each bot's prompt; clearing archives the conversation and keeps the
+  identity. No adapter speaks a lane yet — that is the next slice.
+- **`/loop` — re-enter this session on an interval** (`#173`). Cron grammar and bare intervals
+  (`30m`, `every 2h`, `0 9 * * *`), one state record per session, pause/resume/end, an owner-alive
+  probe, and `--until` asked on the aux route so a tick can stop on a condition rather than a clock
+  alone. A busy session records a skipped tick instead of queueing a run, and the dashboard sweeper
+  fires ticks under an `Unattended` approver — a call that needs a card is refused with a reason,
+  because no browser is listening to a tick's stream. In the plain REPL a tick is taken at the turn
+  boundary rather than while someone types, and the `/loop` sentence says so.
+- **`/goal` — a standing goal, judged after every turn** (`#172`). A request becomes a goal with a
+  budget; after each turn one aux call answers done/continue/blocked through a strict three-word
+  reader, the verdict is redacted, and a garbage answer twice in a row blocks rather than loops. The
+  judge's command passes the gate through the `shell` tool, and the state machine (budget, done,
+  blocked, pause/resume) is one pure function every front shares, so the TUI, the REPL and the
+  dashboard cannot disagree about whether a session owes a turn.
+- **Attachments: keep the original, send a copy that fits** (`#499`). An attached file is stored
+  whole (hash-named, `0600`/`0700`) and a working copy is produced by whichever helper is present —
+  `magick`/`convert`, then `python3` with Pillow, then `ffmpeg` — with a least-recently-used byte
+  budget that prunes copies and never the originals. `MAX_UPLOAD_BYTES` (32 MiB) is the attach cap;
+  the wire's 2 MiB picture limit applies to the copy. The user message carries a note naming the
+  copy, the original's path, its size and its dimensions, so a turn can say what it was given.
+- **The dashboard shows what the loaders complained about** (`#505`). `problems` collects, from a
+  fresh read every call, the plugin manifests that did not load, the skills with their reasons, and
+  the context-file notes — each with a kind, a source and a path — and `GET /api/problems` answers
+  `200` even when the config itself failed, with `config_error` set. The sidebar button carries the
+  count and the pane groups the rows by which loader said it, so a broken skill is one click away
+  instead of a line on stderr nobody reads.
+- **A third approval mode where the aux route decides** (`#340`). `[cli] approval = "smart"` installs
+  a judge as a wrapper around whatever approver the front passed, so every front gets it: it answers
+  allow, deny-with-a-sentence (which lands in the tool result), or defer to the person. Three
+  consecutive failures silence it for the run, so a dead aux route degrades to asking rather than to
+  guessing. The decision's *decider* is now recorded (`approvals.by`, an approval log), and the mode
+  shows on the stats row next to the YOLO chip — the rule that a mode which decides without asking
+  is on screen before the first call it decides.
+- **A session-list section opens and closes, and stays that way** (`#345`). The date headings are
+  controls now — a button, a chevron and the row count — and the state survives a refresh and a
+  reload, because a collapse that forgets is the same annoyance as a stats row that forgets. A
+  closed section's rows are not dropped from the page's model, so the open session's own heading can
+  still carry its mark.
+
+### Changed
+
+- **The crates' internal dependencies are pinned, and a bump that forgets one fails the build**
+  (`#241`). `cargo publish` needs a `version` beside every `path` dependency, and a pin goes stale
+  the moment the workspace version moves — so `packaging.rs` reads the workspace version and every
+  internal dependency line and refuses with the crate, the line and the command, and the release
+  order (core, then web, then the two binaries) is asserted rather than remembered.
+
 ## [0.12.7] — 2026-12-03
 
 ### Added
