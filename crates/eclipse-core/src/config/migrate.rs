@@ -253,8 +253,8 @@ fn has_commented_line(text: &str, section: &str, key: &str) -> bool {
     let mut in_section = false;
     for line in text.lines() {
         let trimmed = line.trim();
-        if let Some(name) = super::section_header(trimmed) {
-            in_section = name == section;
+        if let Some(state) = super::header_state(trimmed, section) {
+            in_section = state;
             continue;
         }
         if !in_section {
