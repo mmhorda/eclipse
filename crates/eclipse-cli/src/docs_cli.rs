@@ -134,7 +134,12 @@ pub fn explain(cfg: &Config, wanted: &str) -> Result<String, String> {
             Some(value) => out.push_str(&format!("  default: {value}\n")),
             None => out.push_str("  default: none — unset until you set it\n"),
         }
-        out.push_str(&format!("  now:     {}\n", setting.rendered()));
+        // Through the same reader `/settings` uses: a secret prints as `(set)` or `(not set)`, so
+        // this page answers "did my key take" without ever holding the key (`#595`).
+        out.push_str(&format!(
+            "  now:     {}\n",
+            crate::settings_cli::shown(&setting)
+        ));
         if !setting.choices.is_empty() {
             out.push_str(&format!("  accepts: {}\n", setting.choices.join(" · ")));
         }
@@ -398,4 +403,63 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
         lines.push(line);
     }
     lines
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Not credential-shaped on purpose: a literal that looks like a key is unreadable in a
+    /// transcript of this file, and this test is about a word that must not appear.
+    const SECRET_VALUE: &str = "value-to-hide";
+
+    fn cfg(body: &str) -> Config {
+        eclipse_core::config::parse_text(&format!("[provider]\n{body}")).expect("a config")
+    }
+
+    /// `#595` was filed as "`explain` prints a secret's live value". It does not — `Setting::rendered`
+    /// is the redaction and every surface goes through it — but what the page printed instead was
+    /// `«redacted»`, which cannot tell a key that is set from one that is not, while `/settings`
+    /// said `(set)`. Two surfaces, two answers about the same field, and this is the one a person
+    /// reads to decide whether the key took.
+    #[test]
+    fn explaining_a_secret_says_whether_it_is_set_and_never_prints_it() {
+        let cfg = cfg(&format!("api_key = \"{SECRET_VALUE}\"\nmodel = \"m\"\n"));
+        let text = explain(&cfg, "provider.api_key").expect("the key is in the catalogue");
+        assert!(
+            !text.contains(SECRET_VALUE),
+            "the value reached the page: {text}"
+        );
+        assert!(
+            text.contains("now:     (set)"),
+            "it says the key is there without saying what it is: {text}"
+        );
+        assert!(
+            text.contains("a secret"),
+            "and says where a secret belongs: {text}"
+        );
+    }
+
+    /// The other half of the same answer: an unset secret is a fact about the install, and
+    /// `«redacted»` for a key nobody has set is the least useful thing the line could say.
+    #[test]
+    fn explaining_a_secret_that_is_unset_says_it_is_not_set() {
+        let cfg = cfg("model = \"m\"\n");
+        let text = explain(&cfg, "provider.api_key").expect("the key is in the catalogue");
+        assert!(
+            text.contains("now:     (not set)"),
+            "an unset key says so: {text}"
+        );
+    }
+
+    /// ...and a value that is not a secret is still printed, so the two above are about the
+    /// redaction and not about a page that has stopped showing anything.
+    #[test]
+    fn explaining_an_ordinary_key_still_prints_its_value() {
+        let cfg = cfg(&format!(
+            "api_key = \"{SECRET_VALUE}\"\nmodel = \"readable-model\"\n"
+        ));
+        let text = explain(&cfg, "provider.model").expect("the key is in the catalogue");
+        assert!(text.contains("readable-model"), "{text}");
+    }
 }
