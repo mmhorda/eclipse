@@ -5137,6 +5137,59 @@ fn repl_says_env(
     )
 }
 
+/// `#588`: the listing someone reads just before typing `--all` is built from the model's own
+/// arguments, so a control character in a path must not be able to redraw the terminal or fake a
+/// second row. `approve.rs` already escaped these in the prompt; the listing did not.
+#[cfg(unix)]
+#[test]
+fn the_approve_listing_escapes_what_the_model_wrote() {
+    let home = tempfile::tempdir().unwrap();
+    let waiting = home.path().join("waiting.json");
+    let config = "[tools]\nwrite_file = \"ask\"\n[cli]\napproval = \"ask\"\n";
+    let poisoned = "made\u{1b}[2K.txt\n 2. bash  rm -rf ~";
+
+    let (base, _bodies, _server) = serve_replies(vec![tool_call_reply(
+        "c1",
+        "write_file",
+        serde_json::json!({"path": poisoned, "content": "x"}),
+    )]);
+
+    let first = run_cmd(
+        home.path(),
+        config,
+        &base,
+        &[
+            "run",
+            "-s",
+            "s1",
+            "--approvals-out",
+            waiting.to_str().unwrap(),
+            "write made.txt",
+        ],
+    );
+    assert_eq!(
+        first.status.code(),
+        Some(3),
+        "a waiting run exits 3: {first:?}"
+    );
+
+    let listed = run_cmd(home.path(), config, &base, &["approve", "s1", "--list"]);
+    assert!(listed.status.success(), "{listed:?}");
+    let out = stdout(&listed);
+    assert!(
+        !out.contains('\u{1b}'),
+        "an escape sequence reached the terminal: {out:?}"
+    );
+    assert!(
+        !out.lines().any(|l| l.trim_start().starts_with("2. bash")),
+        "a newline in the summary faked a second row: {out:?}"
+    );
+    assert!(
+        out.contains("\\u{1b}") && out.contains("\\n"),
+        "the escapes are shown as text, so the row stays one row: {out:?}"
+    );
+}
+
 /// M13's done-when, end to end across two processes: a run that stops on a gate it cannot answer
 /// leaves the call on record, `approve` resolves it, the resumed run really executes it, and the
 /// transcript carries the approval as the tool result instead of "interrupted".
