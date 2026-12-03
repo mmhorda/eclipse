@@ -3790,9 +3790,11 @@ Deliberately not implemented (the authoritative list is the README TODO):
   prompts, sampling or roots).
 - Plugin signing, a plugin registry, or any sandbox around plugin processes: a plugin is
   trusted local code.
-- Published crates (`cargo publish` has not been run). Release binaries and automation are
-  **done** — `release.yml` builds a tarball plus `SHA256SUMS` on a tag, and `v0.1.0` is public
-  with both attached.
+- Published crates: **done as of 0.13.2** (2026-12-03). All four are on crates.io, published from
+  the `v0.13.2` tag in dependency order. `eclipse-core` 0.13.1 went up alone before `eclipse-web`
+  failed verification on an asset path that resolved only inside the workspace, so the first
+  complete set is 0.13.2. Release binaries were already **done** — `release.yml` builds a tarball
+  plus `SHA256SUMS` on a tag, and `v0.1.0` through `v0.13.2` are public with both attached.
 - A complete `shell` sandbox: `[tools] shell_isolate` names a private process view (`process`) or
   a read-only root with a hidden-path list and an optional network switch (`fs`), both under
   bubblewrap — but no resource limits. The kill
