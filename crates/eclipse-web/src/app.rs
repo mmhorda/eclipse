@@ -14,6 +14,7 @@ use eclipse_core::cancel::Cancel;
 use eclipse_core::commands::{Front, Parsed};
 use eclipse_core::contextbar::Reading;
 use eclipse_core::runtime::{Agent, AgentEvent, RunOptions};
+use eclipse_core::session::{FlareJobRow, FlareRunRow};
 use eclipse_core::tools::Approver;
 use futures_util::stream::{self, Stream};
 use futures_util::StreamExt;
@@ -47,6 +48,27 @@ const BOTS_PANE: &str = r#"  <section id="botspane" hidden aria-label="bots">
       <tbody id="botsrows"></tbody>
     </table>
     <div id="botsprompt" hidden></div>
+  </section>
+"#;
+
+/// `#171`: the Flares pane, spliced into the page only when the run ledger holds a run.
+///
+/// The same promise as [`BOTS_PANE`], and for a sharper reason: a flare run belongs to a session,
+/// so a person who has never fanned one out must get the dashboard they had before the feature
+/// existed. The placeholder becomes an empty string and the pane, its styles and its sidebar
+/// button are simply not in the document.
+const FLARES_PANE: &str = r#"  <section id="flarespane" hidden aria-label="flare runs">
+    <header>
+      <h2>flare runs</h2>
+      <small id="flaresfile"></small>
+      <span class="grow"></span>
+      <button id="flaresrefresh" type="button">refresh</button>
+    </header>
+    <div id="flaresmsg"></div>
+    <table id="flaretable">
+      <thead><tr><th>run</th><th>state</th><th>age</th><th>routes</th><th>jobs</th><th>cost</th><th></th></tr></thead>
+      <tbody id="flarerows"></tbody>
+    </table>
   </section>
 "#;
 
@@ -614,6 +636,13 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/api/bots/:name/rename", post(rename_bot))
         .route("/api/bots/:name/clear", post(clear_bot))
         .route("/api/bots/:name/prompt", get(bot_prompt))
+        // `#171`: the Flares tab. Two reads over the run ledger (`flares list` and `flares show`
+        // answer from the same two store calls) and one write — "stop asking", the same flag
+        // `eclipse flares cancel` sets. Nothing here starts a run: a fan-out is the model calling
+        // the tool, and a page that could launch one would be a second scheduler.
+        .route("/api/flares", get(list_flares))
+        .route("/api/flares/:run", get(read_flare))
+        .route("/api/flares/:run/cancel", post(cancel_flare))
         .route("/api/sessions/:id", get(get_session))
         .route("/api/sessions/:id/rename", post(rename_session))
         .route("/api/sessions/:id/pin", post(pin_session))
@@ -1299,6 +1328,15 @@ async fn index(State(st): State<Shared>, headers: HeaderMap) -> Html<String> {
             false,
         ),
     };
+    // `#171`: the Flares tab, kept out of the page the same way the Bots tab is — by the server,
+    // not by a CSS rule someone has to remember. One row and `LIMIT 1`, because the page never
+    // needs the count (the pane's own listing says it) and a dashboard with no flares must cost a
+    // person nothing for the feature.
+    let probe = st.store.clone();
+    let has_flares = matches!(
+        blocking(move || probe.flare_runs(1)).await,
+        Some(Ok(runs)) if !runs.is_empty()
+    );
     Html(
         INDEX_HTML
             .replace("{{PALETTE}}", &palette_css())
@@ -1352,6 +1390,22 @@ title=\"the bots this config declared — open one and talk to it in its own con
             .replace(
                 "{{BOTS_PANE}}",
                 if st.bots.is_empty() { "" } else { BOTS_PANE },
+            )
+            // `#171`: the same rule, from the store rather than from the config — a run exists or
+            // it does not, and a person who has never fanned one out gets no button and no pane.
+            .replace(
+                "{{FLARES_BUTTON}}",
+                &if has_flares {
+                    "  <button id=\"flares\" type=\"button\" aria-expanded=\"false\" \
+title=\"the flare runs this install has started — one task split across N read-only agents\">flares</button>"
+                        .to_string()
+                } else {
+                    String::new()
+                },
+            )
+            .replace(
+                "{{FLARES_PANE}}",
+                if has_flares { FLARES_PANE } else { "" },
             ),
     )
 }
@@ -1715,6 +1769,138 @@ async fn bot_prompt(State(st): State<Shared>, Path(name): Path<String>) -> Respo
         "why": why,
     }))
     .into_response()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Flares: the run ledger, read by the tab (`#171`)
+// ---------------------------------------------------------------------------------------------
+
+/// One run, as `GET /api/flares` and `GET /api/flares/<run>` hand it over.
+///
+/// The keys carry the store's own names. Two are decided here and only here: `running` spells out
+/// `!finished()`, so the page never has to derive a state word from a timestamp, and a token count
+/// the run never reported stays `null` rather than becoming `0` — the page prints `?` for it, the
+/// same thing `count_tokens` prints on the command line. A zero here would read as "it was free".
+fn flare_json(run: &FlareRunRow) -> serde_json::Value {
+    json!({
+        "id": run.id,
+        "task": run.task,
+        "state": run.state,
+        "routes": run.routes,
+        "jobs": run.jobs,
+        "parent": run.parent,
+        "started_ms": run.started_ms,
+        "finished_ms": run.finished_ms,
+        "prompt_tokens": run.prompt_tokens,
+        "completion_tokens": run.completion_tokens,
+        "iterations": run.iterations,
+        "running": !run.finished(),
+    })
+}
+
+/// One child of a run, as the pane's expansion draws it.
+///
+/// `session_id` is `null` for a **dropped** child: it never started, so it has no transcript to
+/// open and no cost to show, and `why` is the line it ended with. The page prints that reason in
+/// the row rather than leaving it blank — "never ran" and "ran for nothing" are different facts
+/// and a blank says neither.
+fn flare_job_json(job: &FlareJobRow) -> serde_json::Value {
+    json!({
+        "n": job.n,
+        "route": job.route,
+        "session_id": job.session_id,
+        "state": job.state,
+        "prompt_tokens": job.prompt_tokens,
+        "completion_tokens": job.completion_tokens,
+        "iterations": job.iterations,
+        "why": job.why,
+    })
+}
+
+/// The list's own query string: how many runs back to go. The store clamps it to 1..=200, so a
+/// wild number is a shorter list rather than an error.
+#[derive(Deserialize)]
+struct FlaresQuery {
+    limit: Option<usize>,
+}
+
+/// `GET /api/flares` — the Flares tab's listing (`#171`).
+///
+/// Newest first, from `flare_runs` — the same call `eclipse flares list` makes, so the pane and the
+/// terminal cannot disagree about the order or about what a row says. A dashboard session that
+/// started a run and a run started from a shell appear in the same list, because the ledger is the
+/// store's and not the process's.
+async fn list_flares(State(st): State<Shared>, Query(q): Query<FlaresQuery>) -> Response {
+    let limit = q.limit.unwrap_or(50);
+    let store = st.store.clone();
+    match blocking(move || store.flare_runs(limit)).await {
+        Some(Ok(runs)) => Json(
+            runs.iter()
+                .map(flare_json)
+                .collect::<Vec<serde_json::Value>>(),
+        )
+        .into_response(),
+        Some(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        None => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the store did not answer",
+        )
+        .into_response(),
+    }
+}
+
+/// `GET /api/flares/<run>` — one run and its children, in the order the lead asked for them.
+///
+/// The children come from `flare_run`, which reads `flare_jobs`: that is the ledger's own record of
+/// how each child ended, so a run that was cancelled part-way lists fewer children than it planned
+/// and says so with the ones it has. `flares_of` is deliberately not used here — it answers with
+/// sessions, and a dropped child has none, which is exactly the row this pane must not lose.
+async fn read_flare(State(st): State<Shared>, Path(run): Path<String>) -> Response {
+    let store = st.store.clone();
+    let wanted = run.clone();
+    match blocking(move || store.flare_run(&wanted)).await {
+        Some(Ok(Some((row, jobs)))) => {
+            let jobs: Vec<serde_json::Value> = jobs.iter().map(flare_job_json).collect();
+            Json(json!({ "run": flare_json(&row), "jobs": jobs })).into_response()
+        }
+        Some(Ok(None)) => {
+            error(StatusCode::NOT_FOUND, format!("no flare run `{run}`")).into_response()
+        }
+        Some(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        None => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the store did not answer",
+        )
+        .into_response(),
+    }
+}
+
+/// `POST /api/flares/<run>/cancel` — the flag `eclipse flares cancel` sets (`#171`).
+///
+/// It asks rather than stops: the run checks between children, so a queued flare is dropped before
+/// it starts and a running one ends at its next boundary. Saying that in the answer is the point —
+/// a page that reported "cancelled" over a child that is still reading files would be lying about
+/// what the flag does.
+async fn cancel_flare(State(st): State<Shared>, Path(run): Path<String>) -> Response {
+    let store = st.store.clone();
+    let wanted = run.clone();
+    match blocking(move || store.cancel_flare_run(&wanted)).await {
+        Some(Ok(true)) => Json(json!({
+            "run": run,
+            "cancel_requested": true,
+            "note": "cancel requested: queued flares are dropped, running ones stop at their next boundary",
+        }))
+        .into_response(),
+        Some(Ok(false)) => {
+            error(StatusCode::NOT_FOUND, format!("no flare run `{run}`")).into_response()
+        }
+        Some(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        None => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the store did not answer",
+        )
+        .into_response(),
+    }
 }
 
 /// `GET /api/search?q=term&limit=N` — the sidebar's find box.
@@ -5243,13 +5429,15 @@ mod tests {
         );
         // Every POST in the page goes through the helper that adds the header: model, reasoning,
         // settings, the context files, approval, chat, cancel, sign-out, the session writes
-        // (rename, pin, delete) and the three bot writes (`#509`) — one helper, so a fourth bot
-        // verb cannot be the one request that forgot the token.
+        // (rename, pin, delete), the bot writes (`#509`) and the flare cancel (`#171`) — one
+        // helper, so another verb cannot be the one request that forgot the token. The flare
+        // *reads* are `fetch` and do not count: a GET that changes nothing needs no proof, and
+        // the count is of writes for exactly that reason.
         assert_eq!(
             page.matches("await post(").count(),
-            10,
+            11,
             "model, reasoning, settings, context, approval, chat, cancel, logout, the session \
-             writes and the bot writes"
+             writes, the bot writes and the flare cancel"
         );
         assert!(page.contains("'X-Eclipse-CSRF': CSRF"), "{page:.0}");
         assert!(page.contains("id=\"logout\""), "sign-out is a fetch too");
@@ -11206,5 +11394,192 @@ adapter = "telegram"
         );
         assert_eq!(data["skills"], serde_json::json!(["one"]));
         assert_eq!(data["adapter"], "telegram");
+    }
+
+    /// `#171`: a person who has never fanned a task out gets the page they had — no button, no
+    /// pane, no `main.flares`. The same rule the Bots tab keeps, decided the same way: the server
+    /// leaves the markup out, so there is no CSS rule to remember and nothing to reach.
+    #[tokio::test]
+    async fn a_page_with_no_flare_runs_carries_no_flares_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(state(dir.path(), true));
+        let page = body_text(app.oneshot(get_req("/", "127.0.0.1:8787")).await.unwrap()).await;
+        assert!(
+            !page.contains("id=\"flares\""),
+            "a person with no flare runs grew a Flares button"
+        );
+        assert!(
+            !page.contains("<section id=\"flarespane\""),
+            "the pane is in the page with no runs to show"
+        );
+        // The stylesheet is one block for every view and stays: it is inert without the pane, the
+        // same way the Bots tab's rules are. What must not be there is anything to reach.
+        assert!(
+            page.contains("main.flares #flarespane"),
+            "the tab's styles are part of the page, not spliced with it"
+        );
+        assert!(
+            page.contains("<ul id=\"sessions\">"),
+            "the session list is still there"
+        );
+    }
+
+    /// `#171`: the tab is the run ledger read back — a run, its children, and the one write the
+    /// page is allowed. Both child shapes are here, because drawing them the same way is the bug
+    /// this test exists for: one that ran (a session, a cost) and one that was **dropped** (no
+    /// session, no cost, a reason). A dropped child's tokens are `null`, never `0` — a zero would
+    /// read as a flare that ran for free.
+    #[tokio::test]
+    async fn a_flare_run_lists_its_children_and_a_cancel_reaches_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.store.clone();
+        store
+            .begin_flare_run(
+                "run-1",
+                "audit the retry paths",
+                &["local".to_string(), "cloud".to_string()],
+                2,
+                "web",
+            )
+            .unwrap();
+        store.begin_flare("flare-child-1", "run-1", 1).unwrap();
+        store
+            .flare_job_running("run-1", 1, "local", "flare-child-1")
+            .unwrap();
+        store
+            .flare_job_done(&FlareJobRow {
+                run_id: "run-1".into(),
+                n: 1,
+                route: "local".into(),
+                session_id: Some("flare-child-1".into()),
+                state: "done".into(),
+                prompt_tokens: Some(1200),
+                completion_tokens: Some(340),
+                iterations: 2,
+                why: None,
+            })
+            .unwrap();
+        store
+            .flare_job_done(&FlareJobRow {
+                run_id: "run-1".into(),
+                n: 2,
+                route: "cloud".into(),
+                session_id: None,
+                state: "dropped".into(),
+                prompt_tokens: None,
+                completion_tokens: None,
+                iterations: 0,
+                why: Some("the run was cancelled before it started".into()),
+            })
+            .unwrap();
+        store
+            .finish_flare_run("run-1", "cancelled", Some(1200), Some(340), 2)
+            .unwrap();
+        let app = router(st);
+
+        // The other half of the rule above: with a run on the ledger, the button and the pane are
+        // in the page. The tab is a class on `<main>`, like every other view.
+        let page = body_text(
+            app.clone()
+                .oneshot(get_req("/", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            page.contains("id=\"flares\""),
+            "the sidebar has no Flares button"
+        );
+        assert!(
+            page.contains("<section id=\"flarespane\""),
+            "the pane is missing"
+        );
+        assert!(
+            page.contains("main.flares #flarespane"),
+            "the pane's styles came with the page"
+        );
+
+        let listed = body_text(
+            app.clone()
+                .oneshot(get_req("/api/flares", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&listed).unwrap();
+        assert_eq!(rows.len(), 1, "{listed}");
+        assert_eq!(rows[0]["id"], "run-1");
+        assert_eq!(
+            rows[0]["jobs"], 2,
+            "the count the run planned, not the children that started"
+        );
+        assert_eq!(
+            rows[0]["routes"],
+            serde_json::json!(["local", "cloud"]),
+            "the routes the run named"
+        );
+        assert_eq!(rows[0]["state"], "cancelled");
+        assert_eq!(rows[0]["running"], false);
+        assert_eq!(rows[0]["prompt_tokens"], 1200);
+
+        let one = body_text(
+            app.clone()
+                .oneshot(get_req("/api/flares/run-1", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let one: serde_json::Value = serde_json::from_str(&one).unwrap();
+        assert_eq!(
+            one["jobs"][0]["session_id"], "flare-child-1",
+            "the session a click opens in the transcript view"
+        );
+        assert_eq!(one["jobs"][0]["completion_tokens"], 340);
+        assert!(
+            one["jobs"][1]["session_id"].is_null(),
+            "a dropped child has no transcript"
+        );
+        assert!(
+            one["jobs"][1]["prompt_tokens"].is_null(),
+            "a dropped child costs nothing, and `null` is what the page turns into `?`"
+        );
+        assert_eq!(
+            one["jobs"][1]["why"],
+            "the run was cancelled before it started"
+        );
+
+        // The one write: the same flag `eclipse flares cancel` sets, answered with the sentence
+        // that says what the flag does rather than claiming the children have stopped.
+        let cancelled = app
+            .clone()
+            .oneshot(
+                HttpRequest::post("/api/flares/run-1/cancel")
+                    .header("host", "127.0.0.1:8787")
+                    .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = cancelled.status();
+        let body = body_text(cancelled).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body.contains("next boundary"),
+            "the answer says what a cancel does, not that it is done: {body}"
+        );
+        assert!(
+            store.flare_cancel_requested("run-1").unwrap(),
+            "the flag the run checks between children"
+        );
+
+        // A run nobody has is a 404 with a sentence, on the read as on the write.
+        let missing = app
+            .oneshot(get_req("/api/flares/nope", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     }
 }
