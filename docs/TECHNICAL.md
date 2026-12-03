@@ -1839,9 +1839,13 @@ call to the aux route before a person sees a card, and maps three answers onto t
 
 Decisions the shape is built around:
 
-- **The failure path is the feature.** Every doubt escalates. The only text that produces `Allow`
-  is a line whose first word is `allow`; `{"allow": true}`, `sure, go ahead` and an empty answer are
-  all escalations. `FAILURES_BEFORE_QUIET` (3, per run) stops the judge being consulted after that
+- **The failure path is the feature.** Every doubt escalates. The only text that produces `Allow` is
+  a line that *is* `allow` — the word, a full stop if it likes one, nothing else. The prompt gives
+  `deny` and `escalate` a reason after a colon and gives `allow` none, so anything after the word is
+  a judge that did not answer the question: `allowed: false`, `allow: but it deletes the repo`,
+  `allow-list check failed — deny`, `{"allow": true}`, `sure, go ahead` and an empty answer all
+  escalate. Reading the allow arm by its first word let a refusal in prose open the gate (`#551`).
+  `FAILURES_BEFORE_QUIET` (3, per run) stops the judge being consulted after that
   many *failures* — an explicit `escalate` is a working judge and is not counted — so a route that
   is down costs three timeouts and then ordinary prompts, not one timeout per call.
 - **It can narrow nothing and widen nothing.** `crate::judge::Judge` wraps the front's approver and
