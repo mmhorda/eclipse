@@ -407,6 +407,10 @@ pub struct Plugins {
     /// Servers `config.toml` declares under `[[mcp]]` (`#352`). A second provider for the same
     /// thing a manifest declares, merged by [`Plugins::servers`]; the config wins a name clash.
     config_mcp: Vec<mcp::Spec>,
+    /// The `.env` values that config loaded, so a `token_env` naming a variable stored there
+    /// resolves (`#516`). Carried beside `config_mcp` because it is only ever a server from
+    /// `config.toml` that can point at that file.
+    secrets: crate::mcp::Secrets,
     /// MCP servers already started, by `plugin/server`. `tools()` is called more than once in a
     /// process (the startup warnings ask, then the registry asks), and starting a second copy of a
     /// server would double its processes and its memory for nothing.
@@ -428,10 +432,15 @@ impl Plugins {
         self
     }
 
-    /// Add the servers `config.toml` declares under `[[mcp]]` (`#352`). Call after [`load`]:
-    /// the manifests are read from disk, the config is already in memory.
-    pub fn with_config_mcp(mut self, specs: Vec<mcp::Spec>) -> Self {
-        self.config_mcp = specs;
+    /// Add the servers `config.toml` declares under `[[mcp]]` (`#352`), and the `.env` values their
+    /// `token_env` variables resolve against (`#516`). Call after [`load`]: the manifests are read
+    /// from disk, the config is already in memory.
+    ///
+    /// One call rather than two, because a server handed its spec without the values is exactly the
+    /// bug `#516` was: the entry says which variable, and only the config says whether it resolves.
+    pub fn with_config_mcp(mut self, cfg: &crate::config::Config) -> Self {
+        self.config_mcp = cfg.mcp.clone();
+        self.secrets = cfg.dotenv.values.clone();
         self
     }
 
@@ -755,7 +764,7 @@ impl Plugins {
         cache
             .entry(key)
             .or_insert_with(|| {
-                crate::mcp::Server::start(spec, base, workspace, default_timeout)
+                crate::mcp::Server::start(spec, base, workspace, default_timeout, &self.secrets)
                     .map_err(|e| format!("mcp `{}`: {e}", spec.name))
             })
             .clone()
@@ -1475,13 +1484,12 @@ command = "true"
 policy = "allow"
 "#,
         );
-        let from_config: mcp::Spec = toml::from_str(
-            "name = \"notes\"
-command = \"false\"
-",
-        )
-        .unwrap();
-        let loaded = load(&[dir], &["pack".into()]).with_config_mcp(vec![from_config]);
+        // Through the door the product uses: `with_config_mcp` takes the loaded config, not a
+        // `Vec<Spec>`, because a server also needs the `.env` values its `token_env` may name
+        // (`#516`).
+        let cfg =
+            crate::config::parse_text("[[mcp]]\nname = \"notes\"\ncommand = \"false\"\n").unwrap();
+        let loaded = load(&[dir], &["pack".into()]).with_config_mcp(&cfg);
         let (servers, problems) = loaded.servers(tmp.path());
         assert_eq!(servers.len(), 1, "one server, not two");
         assert_eq!(servers[0].source.label(), "config:mcp:notes");
