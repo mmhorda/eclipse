@@ -423,6 +423,53 @@ mod tests {
         tool.call_scoped(args, &scope).await
     }
 
+    /// `#498`: a search that runs inside a session writes a call row and an answer row into the
+    /// session it is searching, so the next search found the previous one first — four turns in a
+    /// row on one real session, each showing the caller its own tail.
+    #[tokio::test]
+    async fn a_search_never_returns_the_search_that_made_it() {
+        let store = fixture();
+        let search_call = crate::message::ToolCall {
+            id: "call-1".to_string(),
+            kind: "function".to_string(),
+            function: crate::message::FunctionCall {
+                name: "session_search".to_string(),
+                arguments: "{\"query\":\"avatar_small\"}".to_string(),
+            },
+        };
+        store
+            .append(
+                "s1",
+                &Message::assistant_tool_calls(None, vec![search_call]),
+            )
+            .unwrap();
+        store
+            .append(
+                "s1",
+                &Message::tool_result("call-1", "archive: 0 match(es) for \"avatar_small\""),
+            )
+            .unwrap();
+        // The fact the model was actually looking for, said by the user earlier in the session.
+        store
+            .append("s1", &Message::user("the avatar_small file lives here"))
+            .unwrap();
+
+        let out = call(store, json!({"query": "avatar_small"})).await.unwrap();
+        assert!(
+            out.contains("the avatar_small file lives here"),
+            "the user's own words are still a hit: {out}"
+        );
+        assert_eq!(
+            out.matches("match(es)").count(),
+            1,
+            "the user's row is the only match: {out}"
+        );
+        assert!(
+            !out.contains("assistant:"),
+            "neither the call nor its answer is listed: {out}"
+        );
+    }
+
     /// `#421`: the notice said `messages.len()`, the size of the whole window, so a reader that had
     /// already been shown four of six was told six were left — and a model decides whether to read
     /// further from exactly that number. What is left is what was not rendered.

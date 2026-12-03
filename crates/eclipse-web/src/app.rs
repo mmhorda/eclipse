@@ -8,7 +8,7 @@ use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post, put};
+use axum::routing::{delete, get, post, put};
 use axum::{Form, Json, Router};
 use eclipse_core::cancel::Cancel;
 use eclipse_core::commands::{Front, Parsed};
@@ -556,6 +556,13 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/api/cron/:name/enabled", post(set_cron_enabled))
         .route("/api/cron/:name/run", post(run_cron_now))
         .route("/api/cron/:name/logs", get(cron_logs))
+        // MCP: the same `[[mcp]]` entries `eclipse mcp list` prints, seen and edited from the
+        // page (#352). Every write goes through the `config::mcp_*` writers the CLI calls, under
+        // the same config write lock (`#399`), so the two surfaces cannot drift.
+        .route("/api/mcp", get(list_mcp).post(add_mcp))
+        .route("/api/mcp/:name", delete(remove_mcp))
+        .route("/api/mcp/:name/enabled", post(set_mcp_enabled))
+        .route("/api/mcp/:name/test", post(test_mcp))
         // A message body is text a person pasted, not a file: the cap is generous enough for a long
         // error log and small enough that one request cannot be a memory event. `refuse_oversized`
         // runs first and answers over the declared length, so the refusal is a sentence rather than
@@ -1995,9 +2002,12 @@ pub(crate) async fn apply_reasoning(
             }
             // Refused where the route cannot take it, with the policy's own sentence (`#275`): a
             // click that is clamped or dropped in silence is the thing the menu exists to stop.
+            // `omit` is exempt: it is not a level the wire is asked to take, it is the absence of
+            // the field, so every route can be told it and nothing can refuse it (`#278`).
+            let omit = eclipse_core::reasoning::is_omit(&level);
             match agent.reasoning_control() {
                 Some(Reasoning::Policy(policy)) => {
-                    if matches!(policy.resolve(Some(&level)), Wire::Omit(_)) {
+                    if !omit && matches!(policy.resolve(Some(&level)), Wire::Omit(_)) {
                         return Err((
                             StatusCode::BAD_REQUEST,
                             format!(
@@ -2009,16 +2019,18 @@ pub(crate) async fn apply_reasoning(
                     }
                 }
                 Some(Reasoning::Off) => {
-                    return Err((
-                        StatusCode::BAD_REQUEST,
-                        "no reasoning control on this model: it has no field to carry a level"
-                            .to_string(),
-                    ));
+                    if !omit {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            "no reasoning control on this model: it has no field to carry a level"
+                                .to_string(),
+                        ));
+                    }
                 }
                 // An undeclared backend is sent a level verbatim, so the only thing to check is
                 // that the word is one of ours — the ladder `/reasoning` accepts in the terminal.
                 Some(Reasoning::Undeclared) => {
-                    if !eclipse_core::reasoning::is_level(&level) {
+                    if !omit && !eclipse_core::reasoning::is_level(&level) {
                         return Err((
                             StatusCode::BAD_REQUEST,
                             format!(
@@ -2526,6 +2538,343 @@ async fn cron_logs(
 #[derive(Deserialize)]
 struct LogsQuery {
     limit: Option<usize>,
+}
+
+// ---------------------------------------------------------------------------------------------
+// MCP: the servers config.toml and the plugins declare, seen and edited from the dashboard
+// ---------------------------------------------------------------------------------------------
+
+/// Which `config.toml` the `[[mcp]]` entries live in, or the refusal that says this process has
+/// none. The same shape as `cron_root`: one answer to "which file does this page mean".
+fn mcp_config_path(st: &AppState) -> Result<std::path::PathBuf, Refusal> {
+    st.config_path.clone().ok_or((
+        StatusCode::SERVICE_UNAVAILABLE,
+        "this dashboard was started without a config file, so it has no `[[mcp]]` entries to \
+         show or edit"
+            .to_string(),
+    ))
+}
+
+/// One server as the page and `eclipse mcp list --json` print it. The fields are deliberately
+/// the CLI's: one row read side by side on two surfaces must not be two shapes, and two shapes
+/// is how drift starts (`#352`).
+fn mcp_row(s: &eclipse_core::plugins::McpServerState) -> serde_json::Value {
+    json!({
+        "name": s.name,
+        "source": s.source.label(),
+        "owner": s.owner,
+        "command": s.command,
+        "policy": format!("{:?}", s.policy).to_lowercase(),
+        "prefix": s.prefix,
+        "timeout_secs": s.timeout_secs,
+        "disabled": s.disabled,
+        "tools": s.tools,
+        // A disabled entry is never started (`mcp_report` does not spawn it), so "no error" is
+        // not the same thing as "it ran": the pane would show a green row for something it chose
+        // not to try.
+        "started": s.error.is_none() && !s.disabled,
+        "error": s.error,
+        "protocol": s.protocol,
+        "server_name": s.server_name,
+        "server_version": s.server_version,
+    })
+}
+
+/// The whole report, on the blocking pool: `mcp_report` starts every server that is not
+/// disabled, which is process-spawning and pipe-writing work and must not sit on an async
+/// worker — the same reasoning that put `cron::views` there.
+fn mcp_listing(cfg: &eclipse_core::config::Config) -> (Vec<serde_json::Value>, Vec<String>) {
+    let loaded = eclipse_core::plugins::load(
+        &cfg.plugins_dirs(&eclipse_core::config::process_env),
+        &cfg.plugins.enabled,
+    )
+    .with_mcp(eclipse_core::plugins::McpSettings::from_config(cfg))
+    .with_config_mcp(cfg.mcp.clone());
+    let workspace = cfg.workspace_root(&eclipse_core::config::process_env);
+    let (servers, problems) = loaded.mcp_report(&workspace);
+    (servers.iter().map(mcp_row).collect(), problems)
+}
+
+/// The status a `[[mcp]]` writer's sentence deserves, without re-saying it. The writers name
+/// their own failures in fixed phrases (`config.rs` tests pin them): a missing entry always
+/// opens with "no `[[mcp]]` entry", a duplicate always says where the earlier one is, and an
+/// unusable entry always says it was not usable — so the pane can answer 404/409/400 with the
+/// writer's own words rather than paraphrase it into something that drifts from `eclipse mcp`.
+fn mcp_writer_error(why: String) -> (StatusCode, String) {
+    let status = if why.starts_with("no `[[mcp]]` entry") {
+        StatusCode::NOT_FOUND
+    } else if why.contains("is already declared at line") {
+        StatusCode::CONFLICT
+    } else if why.starts_with("that entry is not usable") {
+        StatusCode::BAD_REQUEST
+    } else {
+        StatusCode::INTERNAL_SERVER_ERROR
+    };
+    (status, why)
+}
+
+/// Read `config.toml`, hand its text to one `config::mcp_*` writer, save, load back — all of it
+/// inside the `#399` write lock and on the blocking pool, exactly as `apply_setting` does. The
+/// re-read answers with what the file now says, not with what was asked for.
+async fn mcp_edit(
+    st: &AppState,
+    edit: impl FnOnce(&str) -> Result<String, (StatusCode, String)> + Send + 'static,
+) -> Result<eclipse_core::config::Config, (StatusCode, String)> {
+    let path = mcp_config_path(st)?;
+    let profile = st.profile.clone();
+    let writes = st.config_writes.clone();
+    let written = blocking(move || -> Result<_, (StatusCode, String)> {
+        let _one_writer = writes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let text = std::fs::read_to_string(&path).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("{}: {e}", path.display()),
+            )
+        })?;
+        let edited = edit(&text)?;
+        eclipse_core::config::save_config_text(&path, &edited)
+            .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        eclipse_core::config::Config::load_with_profile(
+            Some(&path),
+            profile.as_deref(),
+            &eclipse_core::config::process_env,
+        )
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))
+    })
+    .await;
+    let Some(written) = written else {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the write did not finish".to_string(),
+        ));
+    };
+    written
+}
+
+/// The listing after a write: the row called `name`, or the sentence that the file did not read
+/// back — the same check `create_cron` makes on the jobs file.
+async fn mcp_row_after(
+    cfg: eclipse_core::config::Config,
+    name: &str,
+) -> Result<serde_json::Value, (StatusCode, String)> {
+    let Some(rows) = blocking(move || mcp_listing(&cfg)).await else {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the blocking pool did not take the read; try again".to_string(),
+        ));
+    };
+    rows.0
+        .into_iter()
+        .find(|r| r["name"] == name)
+        .ok_or_else(|| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("the entry was written but `{name}` does not read back"),
+            )
+        })
+}
+
+/// `GET /api/mcp` — every server the load would start, with where it is declared, what it
+/// answered, and the problems (a shadowed manifest entry) that are not one server's row.
+async fn list_mcp(State(st): State<Shared>) -> Response {
+    let path = match mcp_config_path(&st) {
+        Ok(path) => path,
+        Err((status, why)) => return error(status, why).into_response(),
+    };
+    let cfg = match st.reload_config() {
+        Ok(cfg) => cfg,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
+    let Some(listing) = blocking(move || mcp_listing(&cfg)).await else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the blocking pool did not take the read; try again",
+        )
+        .into_response();
+    };
+    Json(json!({
+        "config_path": path.display().to_string(),
+        "servers": listing.0,
+        "problems": listing.1,
+    }))
+    .into_response()
+}
+
+/// The shape of `token_env`, under a name: the field carries a variable *name* (the rule
+/// `Spec::token_env` states in core), and the alias keeps that visible where it is written.
+type TokenEnv = Option<String>;
+
+/// What `POST /api/mcp` accepts: the two transports' fields as one shape, because the entry
+/// decides which belong to it (`Spec::validate` is the judge, and its sentence is the refusal).
+#[derive(Deserialize)]
+struct McpAdd {
+    name: String,
+    /// `stdio` or `http`. Left out, the entry says which it is: a `url` and no `command` is an
+    /// HTTP server — the same inference `eclipse mcp add` makes.
+    #[serde(default)]
+    transport: Option<String>,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    args: Option<Vec<String>>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    prefix: Option<String>,
+    #[serde(default)]
+    policy: Option<String>,
+    #[serde(default)]
+    token_env: TokenEnv,
+    #[serde(default)]
+    timeout_secs: Option<u64>,
+}
+
+fn filled(v: Option<&String>) -> bool {
+    v.is_some_and(|s| !s.trim().is_empty())
+}
+
+/// `POST /api/mcp` — one new `[[mcp]]` entry, through `config::mcp_add`. A duplicate name or a
+/// nonsense entry comes back as the writer's own sentence, naming the line or the field, because
+/// that is the sentence that says what to fix.
+async fn add_mcp(State(st): State<Shared>, Json(body): Json<McpAdd>) -> Response {
+    let name = body.name.trim();
+    if name.is_empty() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "a server needs a name — it is what `eclipse mcp test` and the tool names use",
+        )
+        .into_response();
+    }
+    let transport = match body.transport.as_deref() {
+        None | Some("") => {
+            if filled(body.url.as_ref()) && !filled(body.command.as_ref()) {
+                eclipse_core::mcp::Transport::Http
+            } else {
+                eclipse_core::mcp::Transport::Stdio
+            }
+        }
+        Some("stdio") => eclipse_core::mcp::Transport::Stdio,
+        Some("http") => eclipse_core::mcp::Transport::Http,
+        Some(other) => {
+            return error(
+                StatusCode::BAD_REQUEST,
+                format!("`{other}` is not a transport: this build speaks `stdio` and `http`"),
+            )
+            .into_response();
+        }
+    };
+    let policy = match body.policy.as_deref() {
+        None | Some("") => eclipse_core::config::Policy::Ask,
+        Some(raw) => match serde_json::from_value::<eclipse_core::config::Policy>(json!(raw)) {
+            Ok(policy) => policy,
+            Err(_) => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    format!("`{raw}` is not a policy: `ask`, `allow` or `deny`"),
+                )
+                .into_response();
+            }
+        },
+    };
+    let spec = eclipse_core::mcp::Spec {
+        name: name.to_string(),
+        transport,
+        command: body.command.unwrap_or_default(),
+        args: body.args.unwrap_or_default(),
+        env: Vec::new(),
+        cwd: Default::default(),
+        url: body.url.filter(|u| !u.trim().is_empty()),
+        token_env: body.token_env.filter(|t| !t.trim().is_empty()),
+        timeout_secs: body.timeout_secs,
+        policy,
+        policies: Default::default(),
+        prefix: body.prefix.unwrap_or_default(),
+        override_builtin: false,
+        disabled: false,
+    };
+    let wrote = mcp_edit(&st, move |text| {
+        eclipse_core::config::mcp_add(text, &spec).map_err(mcp_writer_error)
+    })
+    .await;
+    let cfg = match wrote {
+        Ok(cfg) => cfg,
+        Err((status, why)) => return error(status, why).into_response(),
+    };
+    match mcp_row_after(cfg, name).await {
+        Ok(row) => (StatusCode::CREATED, Json(row)).into_response(),
+        Err((status, why)) => error(status, why).into_response(),
+    }
+}
+
+/// `POST /api/mcp/:name/enabled` — the row's switch: `disabled = true` written into that entry,
+/// the way `eclipse mcp disable` writes it. Its own route for the same reason cron's is: a
+/// toggle is one bit, and resending a whole form would overwrite another tab's newer edit.
+async fn set_mcp_enabled(
+    State(st): State<Shared>,
+    Path(name): Path<String>,
+    Json(body): Json<EnabledBody>,
+) -> Response {
+    let for_writer = name.clone();
+    let wrote = mcp_edit(&st, move |text| {
+        eclipse_core::config::mcp_set_disabled(text, &for_writer, !body.enabled)
+            .map_err(mcp_writer_error)
+    })
+    .await;
+    let cfg = match wrote {
+        Ok(cfg) => cfg,
+        Err((status, why)) => return error(status, why).into_response(),
+    };
+    match mcp_row_after(cfg, &name).await {
+        Ok(row) => Json(row).into_response(),
+        Err((status, why)) => error(status, why).into_response(),
+    }
+}
+
+/// `POST /api/mcp/:name/test` — the same start-and-report the listing runs, for the one server,
+/// answering with what it reported: the protocol it speaks, its own name and version, the tools
+/// it listed, or the reason it did not. `mcp_report` is per-load and this builds a fresh one, so
+/// the button re-runs the handshake rather than replaying a cache — which is the point of a
+/// button whose whole job is turning "configured" into "works".
+async fn test_mcp(State(st): State<Shared>, Path(name): Path<String>) -> Response {
+    if let Err((status, why)) = mcp_config_path(&st) {
+        return error(status, why).into_response();
+    }
+    let cfg = match st.reload_config() {
+        Ok(cfg) => cfg,
+        Err(e) => return error(StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
+    let wanted = name.clone();
+    let Some(rows) = blocking(move || mcp_listing(&cfg)).await else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the blocking pool did not take the run; try again",
+        )
+        .into_response();
+    };
+    match rows.0.into_iter().find(|r| r["name"] == wanted) {
+        Some(row) => Json(row).into_response(),
+        None => error(
+            StatusCode::NOT_FOUND,
+            format!("no MCP server is called `{name}` — the list shows the names this build sees"),
+        )
+        .into_response(),
+    }
+}
+
+/// `DELETE /api/mcp/:name` — the entry goes; a server a plugin declared is not this file's to
+/// delete, and the writer's sentence says which entries the file does have.
+async fn remove_mcp(State(st): State<Shared>, Path(name): Path<String>) -> Response {
+    let for_writer = name.clone();
+    let wrote = mcp_edit(&st, move |text| {
+        eclipse_core::config::mcp_remove(text, &for_writer).map_err(mcp_writer_error)
+    })
+    .await;
+    match wrote {
+        Ok(_) => Json(json!({ "name": name, "removed": true })).into_response(),
+        Err((status, why)) => error(status, why).into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -7972,15 +8321,38 @@ mod tests {
         assert_eq!(r.status(), StatusCode::OK);
         let _ = text(r).await;
 
-        let seen = seen.lock().unwrap().clone();
-        assert_eq!(seen.len(), 1, "one request for the turn: {seen:?}");
+        let first = seen.lock().unwrap().clone();
+        assert_eq!(first.len(), 1, "one request for the turn: {first:?}");
         assert_eq!(
-            seen[0]["reasoning_effort"],
+            first[0]["reasoning_effort"],
             json!("none"),
             "the off is the policy's own word on this wire: {:?}",
-            seen[0]
+            first[0]
         );
         assert!(agent.reasoning().overridden(), "still a session dial");
+
+        // `#278`: `omit` is not a level, it is the absence of the field — accepted on every route,
+        // including the ones that would refuse `none`, and the body afterwards has no key at all.
+        let r = app
+            .clone()
+            .oneshot(reasoning_req(json!({ "level": "omit" })))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK, "omit on the route with a dial");
+        let r = app
+            .clone()
+            .oneshot(chat_req(json!({ "message": "now quiet" })))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let _ = text(r).await;
+        let bodies = seen.lock().unwrap().clone();
+        assert_eq!(bodies.len(), 2, "one request per turn: {bodies:?}");
+        assert!(
+            bodies[1].get("reasoning_effort").is_none(),
+            "asked for no field, and none is sent: {:?}",
+            bodies[1]
+        );
 
         // A route with no off switch refuses the flip instead of sending a level it would 400 on,
         // and the body afterwards is the one the file named.
@@ -8006,6 +8378,18 @@ mod tests {
         );
         let why = text(r).await;
         assert!(why.contains("not a level this backend takes"), "{why}");
+
+        // ...but `omit` is not that flip: nothing is sent, so there is nothing to refuse.
+        let r = app
+            .clone()
+            .oneshot(reasoning_req(json!({ "level": "omit" })))
+            .await
+            .unwrap();
+        assert_eq!(
+            r.status(),
+            StatusCode::OK,
+            "a route with no off switch can still be told to send nothing"
+        );
     }
 
     /// `#293`, the page's half. The row is a switch in every state, the levels are drawn from the
@@ -9850,5 +10234,221 @@ mod tests {
             CHAT_BODY_LIMIT > MAX_ATTACHMENTS / 2 * picture_in_base64,
             "half a turn of pictures must fit: {CHAT_BODY_LIMIT}"
         );
+    }
+
+    // -----------------------------------------------------------------------------------------
+    // MCP: the same `[[mcp]]` entries `eclipse mcp list` prints
+    // -----------------------------------------------------------------------------------------
+
+    /// A dashboard whose `config.toml` is the temp directory's, holding exactly `text`.
+    fn mcp_state(dir: &std::path::Path, text: &str) -> Shared {
+        std::fs::write(dir.join("config.toml"), text).unwrap();
+        state_with(dir, true, Some(dir.join("config.toml")))
+    }
+
+    /// The core `mcp.rs` test server, cut down to what a listing needs: it answers `initialize`
+    /// and lists two tools, so the pane can show a real handshake and a real count.
+    const FAKE_MCP: &str = r#"#!/usr/bin/env python3
+import json, sys
+
+def send(obj):
+    sys.stdout.write(json.dumps(obj) + "\n"); sys.stdout.flush()
+
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid, method = msg.get("id"), msg.get("method")
+    if method == "initialize":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2024-11-05",
+              "capabilities": {"tools": {}}, "serverInfo": {"name": "fake", "version": "0"}}})
+    elif method == "tools/list":
+        send({"jsonrpc": "2.0", "id": mid, "result": {"tools": [
+            {"name": "echo_text", "description": "Echo", "inputSchema": {"type": "object"}},
+            {"name": "read_note", "description": "Read", "inputSchema": {"type": "object"}}]}})
+"#;
+
+    fn fake_mcp(dir: &std::path::Path) -> String {
+        let path = dir.join("fake_mcp.py");
+        std::fs::write(&path, FAKE_MCP).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    fn servers_of(body: &str) -> Vec<serde_json::Value> {
+        let parsed: serde_json::Value = serde_json::from_str(body).expect("json");
+        parsed["servers"]
+            .as_array()
+            .expect("a servers array")
+            .clone()
+    }
+
+    #[tokio::test]
+    async fn an_mcp_entry_in_the_file_is_listed_with_its_source_and_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = fake_mcp(dir.path());
+        let app = router(mcp_state(
+            dir.path(),
+            &format!(
+                "[[mcp]]\nname = \"docs\"\ncommand = \"python3\"\nargs = [\"{script}\"]\n\
+                 timeout_secs = 20\n"
+            ),
+        ));
+        let body = body_text(
+            app.oneshot(cron_req("GET", "/api/mcp", None, None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let row = servers_of(&body)
+            .into_iter()
+            .find(|r| r["name"] == "docs")
+            .unwrap_or_else(|| panic!("the entry is not in the list: {body}"));
+        // The source says which file the row came from — the fact the issue was filed about.
+        assert_eq!(row["source"], "config:mcp:docs", "{body}");
+        assert_eq!(row["tools"], 2, "{body}");
+        assert_eq!(row["started"], true, "{body}");
+        // The listing reports what the server answered, not what the file promised.
+        assert_eq!(row["protocol"], "2024-11-05", "{body}");
+        assert_eq!(row["server_name"], "fake", "{body}");
+    }
+
+    #[tokio::test]
+    async fn switching_an_mcp_server_off_reaches_the_file_and_the_list_agrees() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(mcp_state(
+            dir.path(),
+            "[[mcp]]\nname = \"ghost\"\ncommand = \"/nonexistent/eclipse-test-mcp\"\n",
+        ));
+        let r = app
+            .clone()
+            .oneshot(cron_req(
+                "POST",
+                "/api/mcp/ghost/enabled",
+                Some(TEST_CSRF),
+                Some(json!({"enabled": false})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let body = body_text(r).await;
+        let row: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(row["disabled"], true, "{body}");
+        // Switched off means *not started*: it must not read as a green row it never earned.
+        assert_eq!(row["started"], false, "{body}");
+        assert_eq!(row["tools"], 0, "{body}");
+        // The file, not the page, is what the next run loads.
+        let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        assert!(text.contains("disabled = true"), "{text}");
+        // And a listing built from that file agrees with the row the toggle answered.
+        let listed = body_text(
+            app.clone()
+                .oneshot(cron_req("GET", "/api/mcp", None, None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let row = servers_of(&listed)
+            .into_iter()
+            .find(|r| r["name"] == "ghost")
+            .expect("switching off is not deleting");
+        assert_eq!(row["disabled"], true, "{listed}");
+        // Back on: the writer's counterpart, and the list follows the file again.
+        let r = app
+            .clone()
+            .oneshot(cron_req(
+                "POST",
+                "/api/mcp/ghost/enabled",
+                Some(TEST_CSRF),
+                Some(json!({"enabled": true})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        assert!(text.contains("disabled = false"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn adding_a_server_writes_the_entry_a_duplicate_refuses_and_a_removal_takes() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = fake_mcp(dir.path());
+        let app = router(mcp_state(
+            dir.path(),
+            "# mcp servers live below this note\n",
+        ));
+        let add = json!({"name": "docs", "command": "python3", "args": [script], "policy": "ask"});
+        let r = app
+            .clone()
+            .oneshot(cron_req(
+                "POST",
+                "/api/mcp",
+                Some(TEST_CSRF),
+                Some(add.clone()),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CREATED);
+        let body = body_text(r).await;
+        let row: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert_eq!(row["source"], "config:mcp:docs", "{body}");
+        assert_eq!(row["tools"], 2, "{body}");
+        let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        assert!(
+            text.contains("# mcp servers live below this note"),
+            "{text}"
+        );
+
+        // The same name again is the writer's own refusal, in its own words.
+        let r = app
+            .clone()
+            .oneshot(cron_req("POST", "/api/mcp", Some(TEST_CSRF), Some(add)))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::CONFLICT);
+        let body = body_text(r).await;
+        assert!(body.contains("is already declared at line"), "{body}");
+        let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        assert_eq!(text.matches("[[mcp]]").count(), 1, "{text}");
+
+        // An entry that mixes the transports is refused by the check the loader runs.
+        let r = app
+            .clone()
+            .oneshot(cron_req(
+                "POST",
+                "/api/mcp",
+                Some(TEST_CSRF),
+                Some(json!({"name": "mixed", "transport": "http", "command": "python3"})),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+        let body = body_text(r).await;
+        assert!(body.contains("that entry is not usable"), "{body}");
+
+        // Remove: the block goes, and the list no longer sees a server.
+        let r = app
+            .clone()
+            .oneshot(cron_req("DELETE", "/api/mcp/docs", Some(TEST_CSRF), None))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::OK);
+        let text = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+        assert!(!text.contains("[[mcp]]"), "{text}");
+        let listed = body_text(
+            app.clone()
+                .oneshot(cron_req("GET", "/api/mcp", None, None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(servers_of(&listed).is_empty(), "{listed}");
+
+        // And removing what is not there is the writer's sentence, not silence.
+        let r = app
+            .oneshot(cron_req("DELETE", "/api/mcp/docs", Some(TEST_CSRF), None))
+            .await
+            .unwrap();
+        assert_eq!(r.status(), StatusCode::NOT_FOUND);
     }
 }

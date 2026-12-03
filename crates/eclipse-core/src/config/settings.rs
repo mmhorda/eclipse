@@ -467,6 +467,10 @@ pub fn about(path: &str) -> &'static str {
         ("agent.output_schema", "A JSON Schema every reply must satisfy, as a path or inline JSON"),
         ("agent.system_prompt", "The standing instructions every run starts with, added to the built-in prompt rather than replacing it"),
         ("agent.trace_content", "Include prompts, arguments and results in trace spans"),
+        (
+            "agent.prompt_blocks",
+            "Standing prompt blocks after system_prompt: `auto` (per model family), a list of names, or `off`",
+        ),
         // [cli]
         ("cli.approval", "What an `ask` policy does: `ask` prompts, `auto` never does"),
         ("cli.clear_on_exit", "What an interactive exit does to the screen: `screen`, `all` or `off`"),
@@ -502,7 +506,7 @@ pub fn about(path: &str) -> &'static str {
         ("provider.model", "The model every request asks for"),
         ("provider.parallel_tool_calls", "Ask for several tool calls in one reply"),
         ("provider.profile", "Wire profile: `openai` (default), `llamacpp`, or one a plugin declares"),
-        ("provider.reasoning_effort", "How much the model thinks, on backends that have the knob (`low`, `medium`, `high` …)"),
+        ("provider.reasoning_effort", "How much the model thinks, on backends that have the knob (`low`, `medium`, `high` …), or `omit` to put no reasoning field on the wire at all"),
         ("provider.retry_after_send", "Also retry a request that failed after it went out — a dropped connection, or nothing for `timeout_secs`"),
         ("provider.retry_base_delay_ms", "How long the first retry waits; each further attempt doubles it"),
         ("provider.seed", "Ask for a reproducible sample, where the backend supports it"),
@@ -727,7 +731,7 @@ fn unknown_setting(schema: &Config, path: &str) -> String {
     )
 }
 
-fn one_line(text: &str) -> String {
+pub(super) fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -1063,6 +1067,26 @@ mod tests {
         assert_eq!(
             older.provider.reasoning_effort, None,
             "the config struct still sends nothing to a backend that declares no default"
+        );
+    }
+
+    /// `#278`: the sentinel is a value of a key that already exists, so the catalogue takes it
+    /// without knowing the word — which is the whole reason it is spelled there and not as a
+    /// second `reasoning = "off"` key with a precedence rule of its own.
+    #[test]
+    fn the_reasoning_key_takes_the_omit_sentinel_as_a_value() {
+        let cfg = super::super::parse_text(
+            "[provider]\nbase_url = \"http://h/v1\"\nmodel = \"m\"\nreasoning_effort = \"omit\"\n",
+        )
+        .expect("the sentinel loads");
+        assert_eq!(cfg.provider.reasoning_effort.as_deref(), Some("omit"));
+        let row = cfg
+            .setting("provider.reasoning_effort")
+            .expect("the key is in the catalogue");
+        assert_eq!(row.rendered(), "\"omit\"");
+        assert!(
+            !row.is_default(),
+            "an operator's choice, not the shipped default"
         );
     }
 

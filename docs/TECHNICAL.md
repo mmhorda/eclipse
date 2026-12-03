@@ -518,7 +518,9 @@ The same rule is applied to `.env` in one place (`Dotenv::load` drops an empty a
 later empty line *removes* an earlier value), which is what lets the shipped `.env` name every
 variable and set none. `KNOWN_WHEN_EMPTY` in `config/check.rs` exists because that rule makes those
 keys disappear from the *loaded* config: without it the shipped file reports seven of its own keys
-as spellings nothing reads.
+as spellings nothing reads. A `[[provider.route]]` entry answers to that list as well as to its own
+table, because the entry *is* a `ProviderConfig` (`#[serde(flatten)]`): without that inheritance a
+route's `api_key` resolved by `apply_key_env` was reported as a spelling nothing reads (`#496`).
 
 The manual (`eclipse-cli/src/docs_cli.rs`) renders `config docs`: `html` beside the config, `json`
 and `text` to stdout, plus `config explain <key>`. The words come from `settings::about` and
@@ -629,6 +631,19 @@ the dropped set is always a suffix of a list the user can reproduce, and the not
 entry in it. There is no usage tracking, so "least recently used" is not an available rule; this
 one is the closest that is honest. A dropped skill still loads by name through `skill_view`.
 Nothing truncates a description or a body to make room.
+
+**The omission rides in the prompt** (`#350`). The note that names the dropped skills went to
+stderr, which only a terminal user reads; on the dashboard the truncation was invisible to the
+operator *and* to the model, and 21 skills was a cliff rather than a degradation. So `index` appends
+one line — the count, and the two verbs that recover a skill — and it deliberately sits **outside**
+the budget: it is the escape hatch from the budget, and truncating it would restore the trap it
+removes. `skill_search` (`tools_skills.rs`) is the verb that line names: keyword search over name,
+description and tags across every skill that loaded, ranked in tiers (whole query in the name, all
+words in the name, all words in the text, a tag, some words) with ties on name, reusing
+`skills::entry_line` so its answer reads exactly like the index. It is `allow` and reads files only.
+No router: a matcher before every turn costs a model round trip per turn and buys back fewer tokens
+than it spends, while a search the model asks for costs nothing until it asks. `doctor` reports
+`the index fits N of M skill(s)` as a `Warn` with `[skills] index_budget_chars` as the fix.
 
 **`resolve_inside(dir, rel)`** is the one rule for "a path inside this skill". It refuses an
 empty path, an absolute path and any `..` by text, then canonicalises the deepest ancestor that
@@ -1551,6 +1566,88 @@ on itself: `request` holds the state mutex and `ensure` runs inside it, and `std
 not reentrant. Publishing after the handshake is also better behaviour — a server that cannot say
 hello is one problem at startup, not a mystery on the first call.
 
+**The `[[mcp]]` writer works on line ranges, not the parsed document** (`#352`). An entry is an
+array-of-tables *block*, so `toml_set_value` (one key in one section) cannot reach it, and
+re-rendering the file from the parsed config would delete every comment a person wrote — the exact
+thing `toml_set_value` exists to avoid. So `config::mcp_add` / `mcp_remove` / `mcp_set_disabled` find
+the block spans (header to the next header), edit only the one they were asked about, and hand the
+result to the same guard `settings::set_in_text` uses: `parse_text`, then read the entry back and
+refuse if it is not what was asked.
+
+**The dashboard's MCP pane is a second surface on these same writers** (`#352`). `GET /api/mcp`
+lists through `mcp_report` — the very load `eclipse mcp list` performs, so a row on the page is
+never a second implementation of "what is configured" — and every write (the add form, the row's
+enable switch, the remove button) runs `config::mcp_add` / `mcp_set_disabled` / `mcp_remove` inside
+the `#399` config write lock, the same lock every other setting write takes. One writer per edit and
+one lock per file: the pane cannot save what the CLI would refuse, and the two surfaces cannot
+overwrite each other's in-flight edit or drift into two meanings of one row.
+
+Two rules fall out of "a block is not a line", and both were wrong in the first cut, caught by tests
+rather than by reading:
+
+- **A block ends where the next one starts being described.** Blank lines and the comment directly
+  above the next `[[mcp]]` belong to that next entry, not to this one. Without that, `disabled = true`
+  landed under the neighbour's comment and a removal took the neighbour's note with it.
+- **A comment directly above a header goes with that entry** when it is removed — stopping at the
+  first blank line, which is where the *previous* entry's trailing note lives.
+
+`mcp_report` does not start a `disabled` entry: describing a server is not a reason to run it, and a
+server that would fail is a `failed` row that says nothing about the entry being switched off.
+
+**A dead server's pipe must not be able to kill the process.** The CLI sets `SIGPIPE` to `SIG_DFL` so
+that `eclipse … | head` exits quietly; the consequence is that a write to a pipe whose reader is gone
+is a *signal*. A server that exits before the handshake lands therefore killed the agent — and
+`mcp list`, which starts every server it lists, made that the ordinary case rather than a corner.
+`pthread_sigmask` does not fix it: a signal goes to any thread with it unblocked, and the reader
+threads already exist. `Server::write_stdin` therefore switches the disposition to `SIG_IGN` for the
+duration of each write (ignored signals are discarded, not queued, so nothing is delivered late) and
+puts it back, under a lock so two writers cannot interleave the swap. Both handshake writes go through
+it, not just `tools/call`.
+
+**Two providers for one entry, and the config wins** (`#352`). `[[mcp]]` is a `mcp::Spec` wherever it
+appears — a plugin manifest, or `config.toml` — and `Plugins::servers()` merges the two into one list
+of `ServerRef`s (spec, base directory, owner, source) that `mcp_tools` and `mcp_report` both consume.
+That is why there is exactly one place that knows how a server is started, and why `mcp list` cannot
+describe a different set than the registry got.
+
+Precedence is decided once, in `servers()`: a config entry whose name matches a manifest entry
+*replaces* it, and the shadowed entry is a problem string naming the plugin. The rule is not
+arbitrary — a config file is a decision about this machine and a manifest is what a plugin shipped —
+and it is also the only workable one, since two servers with one name would collide on every tool
+name and `override` would decide it by accident. A source filter that matches nothing stays legal
+(`plugin:mcp:*` on a box with no server), but a *duplicate* is never silent.
+
+`ToolSource::Config("mcp:<name>")` (label `config:mcp:<name>`) is the report side of the same fact:
+`PluginTool` carries a `ToolSource` rather than a plugin name, so a row in `tools list` says which
+file the server came from without a lookup. `config check` needed no change for the new section —
+its schema is the loaded config serialised back to TOML, so a field is known the moment it exists.
+
+`mcp::Server` keeps the `initialize` result (`handshake()`), captured at both transports' handshake
+sites, because `mcp test` is asked to prove a server *works* and "it listed three tools" says nothing
+about which protocol it speaks. `McpServerState` flattens that into protocol/server name/version, and
+a server that will not start is a row with an `error` rather than a zero — the distinction the issue
+was filed about.
+
+**Two transports, and `Conn` is where they meet** (`#502`). `Conn` became an enum:
+`Conn::Pipe(Pipe)` keeps the child, its stdin and the reader channel exactly as they were, and
+`Conn::Http(Http)` holds a client, the URL, the token and — once the server issues one — the
+`Mcp-Session-Id`. Everything above `Conn` is unchanged, which is the point: `list_tools`,
+`call_tool` and the policy machinery never learn which transport they are on, and the stdio tests did
+not move. `request` dispatches to `exchange_pipe` (which returns whether the exchange *poisoned* the
+pipe, so the drop that kills the process stays in one place) or `exchange_http` (which has nothing to
+poison — the next post just happens). `Spec::validate` is the single check on a `[[mcp]]` entry: an
+HTTP entry that names `command`, or a stdio entry that names `url`, is refused at load with a message
+naming both, because a half-ignored setting looks configured and is not.
+
+**The async client is confined to one thread.** This module is synchronous because a pipe gives it
+no choice, while `reqwest` is async. `Server::post` therefore hands the exchange to a thread that
+builds a current-thread runtime, runs the request and sends the answer back over a channel; the
+calling thread waits on it with the same `CANCEL_TICK` loop the pipe uses, so cancellation and
+timeouts behave the same on both transports — which is what the issue asked for and what a
+`block_on` inside a borrowed future could not have given without dragging `'static` bounds through
+every call site. A 4xx/5xx is reported as **the status and the body**, not as a dead process: there
+is no stderr to harvest and no pid to reap.
+
 **Timeouts kill, because a read cannot be interrupted.** Std gives no read timeout on a pipe, so a
 reader thread parses each line and forwards it over a channel, and a call is a `recv_timeout`
 filtering on its id (notifications and stale answers share the pipe). On timeout the connection —
@@ -1892,8 +1989,15 @@ apply unasked:
 | --- | --- |
 | `MakeDir` | a state, session or memory directory an install is supposed to have is missing |
 | `Chmod(_, 0o600)` | a file holding a secret or the session database is readable by others |
-| `ClearLock` | a `<session>.lock` whose `flock` is free: its holder died and the kernel released it |
+| `ClearLocks(paths)` | every `<session>.lock` whose `flock` is free: its holder died and the kernel released it |
 | `DisablePlugin(name)` | `[plugins] enabled` names a plugin whose directory is not on disk |
+
+**A lock file with no holder is the normal state of a session that is not running.** Every session
+leaves one behind and nothing removes it, so `#497` turned a per-file warning into one aggregate
+finding: a `note` when every lock names a session the store has, a `warn` when one names a session it
+does not (nothing will ever resume it, and `--fix` clears it), and one `warn` per lock a process is
+**holding** — that is a session in use right now, which is what a lock is for. The sentence still
+names the `flock` probe and never a liveness test (`#327`).
 
 Everything else is a human decision and is only described. The probes are the agent's own code paths
 — `plugins::load`, `skills::discover`, `SessionStore::open`, `Sandbox::status` — because a doctor with
@@ -2079,6 +2183,13 @@ first prompt is the worst possible query, because the user has not said enough y
 So the archive is reached the way every other durable store is: by a tool the model may call, with
 a query the model writes, at the moment it decides the answer needs history. `session_search`
 already exists and already reads the same store, including the compiled handoffs that cite rows.
+
+A search writes its own call row and answer row into the session it is searching, so a store that
+returns every match makes the tool find itself first — and the top hit is then the search that just
+ran (`#498`). `SessionStore::search` drops both shapes (`is_own_tail`: the `assistant` row carrying
+a `session_search` call, and the `tool` row whose `tool_call_id` names it), skips do not count
+against the limit, and a page that held nothing but them widens the read rather than answering "no
+match" about a transcript that matches.
 
 The hook stays implemented because "put the team's last three sessions in front of me" is a real
 want for a standup bot. Naming it in `order` turns it on; `describe()` prints it as
@@ -2458,6 +2569,19 @@ statement about the *prompt*, not about permission.
 plugin tool has no name until plugins have loaded — and registers the three tools that reach the
 deferred ones, **only if something was actually deferred**. A config that defers nothing pays no
 tokens for three tools with nothing to reach.
+
+**A pattern matches a name or a source** (`#351`). MCP tools keep the name the server published
+(the `#373` rule), so they cannot be deferred by name; the only way to say "every MCP tool" is to
+match the source label — `builtin`, `plugin:<name>`, `plugin:mcp:<server>` — which is what
+`plugin:mcp:*` does, and that is the shipped default in `config::default_deferred`. A *source*
+filter that matches nothing is a filter over an empty set, not a typo, so `defer` exempts a pattern
+carrying a `:` from the unknown report — `plugin:mcp:*` on a box with no MCP server must not warn
+on every run — while `note_*` or `shellish` matching nothing is still reported as a mistake. The cost is visible
+on the other side: `doctor`'s `tools` check builds the same registry through
+`runtime::registry_for`, sums `name + description + parameters` per source, and warns once a source
+other than the built-ins adds more than 4000 chars or the total passes twenty tools — the built-ins
+are the baseline this build is designed around, so a stock install prints the number as an `ok` and
+nothing else.
 
 `tool_call` dispatches through `ToolRegistry::dispatch_scoped`, the same funnel the loop uses:
 `disabled`, `deny`, `before_tool` hooks, the approval prompt on the *inner* tool's
@@ -3012,6 +3136,33 @@ policy. `eclipse config keys` reports `medium` as both value and default on a fr
 (`config::settings::absent_default`), `config unset` says what the file now falls back to, and
 `Dial::effort()` still returns only what a person asked for, so the request body keeps resolving the
 default through `Policy::resolve_at` rather than through the read-out.
+
+**The standing blocks are a library with gates, not a prompt rewrite** (`#244`).
+`prompt_blocks::BLOCKS` is a fixed table of `{name, body, families}`; `BLOCKS` is compiled in, so a
+name in `[agent] prompt_blocks` that the build does not ship is refused by the deserializer with the
+list of names that do exist — a typo would otherwise delete a block while the file looked like it
+asked for it. `Choice::{Auto, Off, List}` is the whole surface, one key rather than a boolean per
+block: the question worth answering is "what is my model being told", and a list of booleans answers
+it badly. The gate is a case-insensitive substring of the model name because that is all a request
+knows before it is asked anything — safe here and not in `#245`, where the subject was a *host* and
+`contains("ollama")` matched `ollama.com`; a model name is not a URL. Resolution happens once, in
+`context_files::Context::with_guidance`, from `[provider] model`; `assemble` puts the text straight
+after the configured sentence and before the `AGENT.md` layers, so `off` leaves exactly the prompt
+plus the files. The whole library is held under `MAX_CHARS` (4000) by a test because it rides in the
+cached prefix of every request: a prefix that changes between sessions is a prefix no cache helps.
+
+**`omit` is the sentinel that says "no field at all"** (`#278`). It is `ProviderConfig.reasoning_effort`
+holding the word `omit` — not a rung of the ladder and not a fifth `Kind`, because the two places that
+decide this are the file and the manifest's `[provider_profile.reasoning] default`, and both already
+speak the key's vocabulary. `Policy::resolve_at` answers it **before** the ladder and before the off
+switch (`Wire::Omit(Omitted::AskedToOmit)`, "not sent: asked for no field on this route"), so no clamp
+can turn it into a level that is sent; a policy with no dial at all still answers `NoPolicy`, because
+"there is no field" and "you asked for none" are different facts. `reasoning::is_omit` is the one
+predicate: `policy.vocabulary()` never offers the word (an offered word goes on the wire — `#275`),
+`/reasoning` and `POST /api/reasoning` accept it where a level goes, and an undeclared backend
+(`Reasoning::Undeclared`) must **not** be handed the literal string, which is what
+`an_undeclared_backend_is_not_sent_the_word_omit` pins. `none` is unchanged: it is a value the model
+reads, and on a wire without an off switch it is still a refusal.
 
 **The effort is read per request, not per client.** `reasoning::Dial` (an `Arc`) holds the configured
 level and an `Option<Option<String>>` session override; `OpenAiProvider::request_body_with` asks it for

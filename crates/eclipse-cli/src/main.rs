@@ -199,6 +199,12 @@ enum Cmd {
         #[command(subcommand)]
         action: PluginsCmd,
     },
+
+    /// MCP servers: what is configured, where, and whether it actually starts
+    Mcp {
+        #[command(subcommand)]
+        action: McpCmd,
+    },
     /// Inspect profiles
     Profiles {
         #[command(subcommand)]
@@ -393,7 +399,66 @@ enum ToolsCmd {
 #[derive(Subcommand)]
 enum PluginsCmd {
     /// List every plugin directory and whether it loads
-    List,
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+// `Add` carries eleven optional flags and the rest carry a name; that is a subcommand enum doing its
+// job, not a hot path where a fat variant costs anything. Boxed, clap would need an `Args` impl on
+// the box, which buys nothing but indirection.
+#[allow(clippy::large_enum_variant)]
+#[derive(Subcommand)]
+enum McpCmd {
+    /// Every server, where it is declared, and what it contributed (`#352`)
+    List {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start one server and report the handshake, not the promise
+    Test { name: String },
+    /// Declare a server in config.toml (`#352`)
+    Add {
+        /// The name it is addressed by and shown under
+        name: String,
+        /// HTTP endpoint; implies `transport = "http"` unless `--command` is given
+        #[arg(long)]
+        url: Option<String>,
+        /// Program to start, for a stdio server
+        #[arg(long)]
+        command: Option<String>,
+        /// One argument for `--command`; repeatable, in order (`--arg=-y` for a leading dash)
+        #[arg(long = "arg", value_name = "ARG", allow_hyphen_values = true)]
+        args: Vec<String>,
+        /// "stdio" (the default) or "http"
+        #[arg(long)]
+        transport: Option<String>,
+        /// Prefix for the registered tool names, e.g. `fs_`
+        #[arg(long)]
+        prefix: Option<String>,
+        /// "ask" (the default), "allow" or "deny" — for every tool the server offers
+        #[arg(long)]
+        policy: Option<String>,
+        /// Name of the environment variable holding a bearer token (never the token)
+        #[arg(long)]
+        token_env: Option<String>,
+        /// Per-call ceiling in seconds (default 30, capped at 600)
+        #[arg(long)]
+        timeout: Option<u64>,
+        /// Variable names copied from the agent's environment; repeatable
+        #[arg(long = "env", value_name = "VAR")]
+        env: Vec<String>,
+        /// Declare it switched off
+        #[arg(long)]
+        disabled: bool,
+    },
+    /// Delete a server's entry from config.toml
+    Remove { name: String },
+    /// Switch a server back on
+    Enable { name: String },
+    /// Switch a server off without deleting its entry
+    Disable { name: String },
 }
 
 #[derive(Subcommand)]
@@ -1644,7 +1709,8 @@ fn warn_about_skills(agent: &Agent) {
 fn build_registry(cfg: &Config) -> (eclipse_core::tools::ToolRegistry, Vec<String>) {
     let loaded = plugins::load(&cfg.plugins_dirs(&process_env), &cfg.plugins.enabled)
         .with_scripts_dir(cfg.scripts_dir(&process_env))
-        .with_mcp(plugins::McpSettings::from_config(cfg));
+        .with_mcp(plugins::McpSettings::from_config(cfg))
+        .with_config_mcp(cfg.mcp.clone());
     let workspace = cfg.workspace_root(&process_env);
     let mut problems = loaded.problems.clone();
     let registry =
@@ -1783,9 +1849,302 @@ fn print_tools(cfg: &Config, style: &Style, json: bool) {
 }
 
 /// The first line only: a description is prose, and a table wants one row.
-fn print_plugins(cfg: &Config, style: &Style) {
+/// One line on what a manifest carries. A plugin whose content is a server used to read
+/// `0 tool(s), 0 prompt fragment(s), …` — indistinguishable from an empty one — so a part is
+/// named only when it is there, and a manifest with nothing to say says `nothing` (`#352`).
+fn manifest_summary(m: &plugins::Manifest) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !m.tools.is_empty() {
+        parts.push(format!("{} tool(s)", m.tools.len()));
+    }
+    if !m.mcp.is_empty() {
+        parts.push(format!("{} MCP server(s)", m.mcp.len()));
+    }
+    if !m.prompts.is_empty() {
+        parts.push(format!("{} prompt fragment(s)", m.prompts.len()));
+    }
+    if !m.hooks.is_empty() {
+        parts.push(format!("{} hook(s)", m.hooks.len()));
+    }
+    if !m.provider_profiles.is_empty() {
+        parts.push(format!("{} provider profile(s)", m.provider_profiles.len()));
+    }
+    if parts.is_empty() {
+        "nothing — a manifest with no tool, server, prompt, hook or profile".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+/// `plugins list --json`: the same rows, for a script.
+fn print_plugins_json(cfg: &Config, dirs: &[std::path::PathBuf], loaded: &plugins::Plugins) {
+    let rows: Vec<serde_json::Value> = plugins::discover_all(dirs)
+        .into_iter()
+        .map(|(name, dir)| {
+            let enabled = cfg.plugins.enabled.iter().any(|e| e == &name);
+            match loaded.get(&name) {
+                Some(p) => serde_json::json!({
+                    "name": p.name,
+                    "version": p.version,
+                    "description": p.description,
+                    "dir": p.dir,
+                    "enabled": enabled,
+                    "loaded": true,
+                    "tools": p.manifest.tools.len(),
+                    "mcp_servers": p.manifest.mcp.iter().map(|s| s.name.clone()).collect::<Vec<_>>(),
+                    "prompts": p.manifest.prompts.len(),
+                    "hooks": p.manifest.hooks.len(),
+                    "provider_profiles": p.manifest.provider_profiles.len(),
+                }),
+                None => serde_json::json!({
+                    "name": name,
+                    "dir": dir,
+                    "enabled": enabled,
+                    "loaded": false,
+                }),
+            }
+        })
+        .collect();
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".into())
+    );
+}
+
+/// `mcp list` / `mcp test` (`#352`). One table, built from the same load the agent does, so what
+/// it says a server contributes is what the registry got.
+fn print_mcp(cfg: &Config, style: &Style, json: bool, only: Option<&str>) {
+    let loaded = plugins::load(&cfg.plugins_dirs(&process_env), &cfg.plugins.enabled)
+        .with_scripts_dir(cfg.scripts_dir(&process_env))
+        .with_mcp(plugins::McpSettings::from_config(cfg))
+        .with_config_mcp(cfg.mcp.clone());
+    let workspace = cfg.workspace_root(&process_env);
+    let (servers, problems) = loaded.mcp_report(&workspace);
+    if json {
+        let rows: Vec<serde_json::Value> = servers
+            .iter()
+            .map(|s| {
+                serde_json::json!({
+                    "name": s.name,
+                    "source": s.source.label(),
+                    "owner": s.owner,
+                    "command": s.command,
+                    "policy": format!("{:?}", s.policy).to_lowercase(),
+                    "prefix": s.prefix,
+                    "timeout_secs": s.timeout_secs,
+                    "disabled": s.disabled,
+                    "tools": s.tools,
+                    "started": s.error.is_none() && !s.disabled,
+                    "error": s.error,
+                    "protocol": s.protocol,
+                    "server_name": s.server_name,
+                    "server_version": s.server_version,
+                })
+            })
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&rows).unwrap_or_else(|_| "[]".into())
+        );
+        return;
+    }
+    for problem in &problems {
+        eprintln!("{} {problem}", style.yellow("warning:"));
+    }
+    if let Some(name) = only {
+        let Some(server) = servers.iter().find(|s| s.name == name) else {
+            eprintln!(
+                "{} no MCP server is called `{name}` — `eclipse mcp list` shows what is configured",
+                style.red("error:")
+            );
+            std::process::exit(1);
+        };
+        print_mcp_test(server, style);
+        return;
+    }
+    if servers.is_empty() {
+        println!(
+            "no MCP server is configured — add a `[[mcp]]` entry to {} or to a plugin manifest",
+            style.dim("config.toml")
+        );
+        return;
+    }
+    println!(
+        "{} {} server(s), {} declared in config.toml",
+        style.dim("mcp:"),
+        servers.len(),
+        servers
+            .iter()
+            .filter(|s| s.source.label().starts_with("config:"))
+            .count()
+    );
+    println!();
+    let width = servers
+        .iter()
+        .map(|s| s.name.len())
+        .max()
+        .unwrap_or(4)
+        .max(4);
+    println!(
+        "{:<width$}  {}  {}  {}",
+        style.dim("NAME"),
+        style.dim("SOURCE"),
+        style.dim("TOOLS"),
+        style.dim("COMMAND"),
+        width = width
+    );
+    for s in &servers {
+        let tools = match (s.error.is_none(), s.disabled) {
+            (true, true) => "off".to_string(),
+            (false, _) => style.red("failed").to_string(),
+            (true, false) => s.tools.to_string(),
+        };
+        println!(
+            "{:<width$}  {}  {:<6}  {}",
+            style.cyan(&s.name),
+            s.source.label(),
+            tools,
+            s.command,
+            width = width
+        );
+        if let Some(why) = &s.error {
+            println!("{} {why}", style.dim("          "));
+        }
+    }
+}
+
+/// `mcp test <name>`: what the server answered, not what the file promised.
+fn print_mcp_test(server: &plugins::McpServerState, style: &Style) {
+    println!(
+        "{} {} ({})",
+        style.dim("server:"),
+        style.cyan(&server.name),
+        server.source.label()
+    );
+    println!("{} {}", style.dim("command:"), server.command);
+    println!("{} {}", style.dim("declared by:"), server.owner);
+    println!(
+        "{} {}",
+        style.dim("policy:"),
+        format!("{:?}", server.policy).to_lowercase()
+    );
+    if server.disabled {
+        println!(
+            "{} disabled in its entry — it contributes nothing until that is cleared",
+            style.yellow("note:")
+        );
+    }
+    match &server.error {
+        Some(why) => {
+            println!("{} {why}", style.red("failed:"));
+            std::process::exit(1);
+        }
+        None => {
+            println!(
+                "{} protocol {}, {} tool(s)",
+                style.green("ok:"),
+                server.protocol.as_deref().unwrap_or("(not reported)"),
+                server.tools
+            );
+            if let (Some(name), version) = (&server.server_name, &server.server_version) {
+                println!(
+                    "{} {}{}",
+                    style.dim("identifies as:"),
+                    name,
+                    version
+                        .as_ref()
+                        .map(|v| format!(" v{v}"))
+                        .unwrap_or_default()
+                );
+            }
+        }
+    }
+}
+
+/// `mcp enable` / `mcp disable`: one line inside the entry's own block, then a read-back from disk.
+fn set_mcp_disabled(cli: &Cli, style: &Style, name: &str, disable: bool) -> anyhow::Result<()> {
+    let path = config_write_target(cli)?;
+    let text = config_text_or_empty(&path)?;
+    let edited = eclipse_core::config::mcp_set_disabled(&text, name, disable)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    config::save_config_text(&path, &edited)?;
+    let after = load_config(cli)?;
+    let Some(entry) = after.mcp.iter().find(|e| e.name == name) else {
+        bail!("`{name}` did not read back from {}", path.display());
+    };
+    if entry.disabled != disable {
+        bail!("`{name}` still reads `disabled = {}`", entry.disabled);
+    }
+    println!(
+        "{} mcp:{} in {}",
+        style.green(if disable { "disabled" } else { "enabled" }),
+        name,
+        path.display()
+    );
+    if disable {
+        println!(
+            "{} its entry is still in the file; `eclipse mcp remove {name}` would delete it",
+            style.dim("note:")
+        );
+    }
+    Ok(())
+}
+
+/// Turn `mcp add`'s flags into a `Spec`. The transport is inferred so the two common shapes are
+/// one flag each — `--url` alone is an HTTP server, `--command` alone a stdio one — and anything
+/// contradictory is left to `Spec::validate`, which already says which field belongs where.
+#[allow(clippy::too_many_arguments)]
+fn mcp_spec_from_flags(
+    name: String,
+    url: Option<String>,
+    command: Option<String>,
+    args: Vec<String>,
+    transport: Option<String>,
+    prefix: Option<String>,
+    policy: Option<String>,
+    token_env: Option<String>,
+    timeout: Option<u64>,
+    env: Vec<String>,
+    disabled: bool,
+) -> anyhow::Result<eclipse_core::mcp::Spec> {
+    let transport = match (transport.as_deref(), &url, &command) {
+        (Some("http"), _, _) => eclipse_core::mcp::Transport::Http,
+        (Some("stdio"), _, _) => eclipse_core::mcp::Transport::Stdio,
+        (Some(other), _, _) => bail!("--transport takes `stdio` or `http`, not `{other}`"),
+        (None, Some(_), None) => eclipse_core::mcp::Transport::Http,
+        (None, _, _) => eclipse_core::mcp::Transport::Stdio,
+    };
+    let policy = match policy.as_deref() {
+        None => config::Policy::Ask,
+        Some("ask") => config::Policy::Ask,
+        Some("allow") => config::Policy::Allow,
+        Some("deny") => config::Policy::Deny,
+        Some(other) => bail!("--policy takes `ask`, `allow` or `deny`, not `{other}`"),
+    };
+    Ok(eclipse_core::mcp::Spec {
+        name,
+        transport,
+        command: command.unwrap_or_default(),
+        args,
+        env,
+        cwd: eclipse_core::plugins::Cwd::default(),
+        url,
+        token_env,
+        timeout_secs: timeout,
+        policy,
+        policies: Default::default(),
+        prefix: prefix.unwrap_or_default(),
+        override_builtin: false,
+        disabled,
+    })
+}
+
+fn print_plugins(cfg: &Config, style: &Style, json: bool) {
     let dirs = cfg.plugins_dirs(&process_env);
     let loaded = plugins::load(&dirs, &cfg.plugins.enabled);
+    if json {
+        return print_plugins_json(cfg, &dirs, &loaded);
+    }
     println!(
         "{} {}",
         style.dim("profile:"),
@@ -1820,14 +2179,7 @@ fn print_plugins(cfg: &Config, style: &Style) {
                     sanitize(&p.description, false)
                 );
                 let m = &p.manifest;
-                println!(
-                    "          {} tool(s), {} prompt fragment(s), {} hook(s), {} provider \
-                     profile(s)",
-                    m.tools.len(),
-                    m.prompts.len(),
-                    m.hooks.len(),
-                    m.provider_profiles.len()
-                );
+                println!("          {}", manifest_summary(m));
                 let tools: Vec<&str> = m.tools.iter().map(|t| t.name.as_str()).collect();
                 if !tools.is_empty() {
                     println!("          tools: {}", tools.join(", "));
@@ -2028,9 +2380,23 @@ fn doctor_command(
                         Err("permissions are not a Unix concept here".to_string())
                     }
                 }
-                Repair::ClearLock(ref p) | Repair::ForgetTask(ref p) => std::fs::remove_file(p)
+                Repair::ForgetTask(ref p) => std::fs::remove_file(p)
                     .map(|()| said_now)
                     .map_err(|e| format!("{}: {e}", p.display())),
+                Repair::ClearLocks(ref paths) => {
+                    let mut failure = None;
+                    for p in paths {
+                        // A lock a run took between the probe and here is no longer stale; a
+                        // failure to unlink one of many must not stop the rest.
+                        if let Err(e) = std::fs::remove_file(p) {
+                            failure.get_or_insert(format!("{}: {e}", p.display()));
+                        }
+                    }
+                    match failure {
+                        None => Ok(said_now),
+                        Some(e) => Err(e),
+                    }
+                }
                 Repair::DisablePlugin(ref name) => {
                     let text = read_config_text(&path)?;
                     let cfg = eclipse_core::config::parse_text(&text)?;
@@ -2211,6 +2577,13 @@ fn check_config(cfg: &Config, cli: &Cli, style: &Style, strict: bool, json: bool
         for line in report.lines(style) {
             println!("{line}");
         }
+        // `#244`: which standing blocks this model is actually sent, by name. A block that is not
+        // in force is the one thing a reader cannot see anywhere else — the file says `auto`.
+        println!(
+            "{} {}",
+            style.dim("prompt blocks:"),
+            cfg.agent.prompt_blocks.summary(&cfg.provider.model)
+        );
         println!();
     }
     let base = config_target(cli)?;
@@ -2458,11 +2831,92 @@ async fn real_main() -> Result<()> {
         }
 
         Some(Cmd::Plugins { action }) => match action {
-            PluginsCmd::List => {
+            PluginsCmd::List { json } => {
                 let cfg = load_config(&cli)?;
-                print_plugins(&cfg, &style);
+                let style = Style::for_stdout().with_color_pref(cfg.cli.color);
+                print_plugins(&cfg, &style, *json);
             }
         },
+        Some(Cmd::Mcp { action }) => {
+            let cfg = load_config(&cli)?;
+            let style = Style::for_stdout().with_color_pref(cfg.cli.color);
+            match action {
+                McpCmd::List { json } => print_mcp(&cfg, &style, *json, None),
+                McpCmd::Test { name } => print_mcp(&cfg, &style, false, Some(name)),
+                McpCmd::Add {
+                    name,
+                    url,
+                    command,
+                    args,
+                    transport,
+                    prefix,
+                    policy,
+                    token_env,
+                    timeout,
+                    env,
+                    disabled,
+                } => {
+                    let spec = mcp_spec_from_flags(
+                        name.clone(),
+                        url.clone(),
+                        command.clone(),
+                        args.clone(),
+                        transport.clone(),
+                        prefix.clone(),
+                        policy.clone(),
+                        token_env.clone(),
+                        *timeout,
+                        env.clone(),
+                        *disabled,
+                    )?;
+                    let path = config_write_target(&cli)?;
+                    let text = config_text_or_empty(&path)?;
+                    let edited = eclipse_core::config::mcp_add(&text, &spec)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    config::save_config_text(&path, &edited)?;
+                    // Read back from disk, like `config set`: the proof is that a fresh load agrees.
+                    let after = load_config(&cli)?;
+                    match after.mcp.iter().find(|e| e.name == spec.name) {
+                        Some(entry) => println!(
+                            "{} mcp:{} ({}) in {}",
+                            style.green("added"),
+                            entry.name,
+                            entry.transport.as_str(),
+                            path.display()
+                        ),
+                        None => bail!(
+                            "the entry did not read back from {}; check the file",
+                            path.display()
+                        ),
+                    }
+                    if spec.disabled {
+                        println!(
+                            "{} it is declared `disabled`, so it contributes nothing until `eclipse mcp enable {}`",
+                            style.dim("note:"),
+                            spec.name
+                        );
+                    }
+                }
+                McpCmd::Remove { name } => {
+                    let path = config_write_target(&cli)?;
+                    let text = config_text_or_empty(&path)?;
+                    let edited = eclipse_core::config::mcp_remove(&text, name)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    config::save_config_text(&path, &edited)?;
+                    if load_config(&cli)?.mcp.iter().any(|e| &e.name == name) {
+                        bail!("`{name}` still loads; nothing was removed cleanly, check the file");
+                    }
+                    println!(
+                        "{} mcp:{} from {}",
+                        style.green("removed"),
+                        name,
+                        path.display()
+                    );
+                }
+                McpCmd::Enable { name } => set_mcp_disabled(&cli, &style, name, false)?,
+                McpCmd::Disable { name } => set_mcp_disabled(&cli, &style, name, true)?,
+            }
+        }
         Some(Cmd::Web { action }) => {
             let style = Style::for_stdout()
                 .with_color_pref(load_config(&cli).map(|c| c.cli.color).unwrap_or_default());
@@ -3099,9 +3553,16 @@ async fn real_main() -> Result<()> {
             ContextCmd::Show => {
                 let cfg = load_config(&cli)?;
                 let loaded = plugins::load(&cfg.plugins_dirs(&process_env), &cfg.plugins.enabled)
-                    .with_mcp(plugins::McpSettings::from_config(&cfg));
+                    .with_mcp(plugins::McpSettings::from_config(&cfg))
+                    .with_config_mcp(cfg.mcp.clone());
                 let ctx = context_files::for_config(&cfg, &process_env, &loaded);
                 println!("# profile: {}", cfg.profile_name());
+                // `#244`: the blocks below are not files and have no budget of their own, so the
+                // header says what put them there — otherwise `auto` looks like an accidental prompt.
+                println!(
+                    "# prompt blocks: {}",
+                    cfg.agent.prompt_blocks.summary(&cfg.provider.model)
+                );
                 println!(
                     "# budget: {} chars across files, {} per file",
                     cfg.agent.context_files_budget_chars, cfg.agent.context_file_max_chars

@@ -1,5 +1,6 @@
-//! The two skill tools: `skill_view`, which loads a skill (or a file it links) into the
-//! conversation, and `skill_manage`, which lets the agent write one.
+//! The skill tools: `skill_view`, which loads a skill (or a file it links) into the conversation;
+//! `skill_search`, which finds one the index had no room to name (`#350`); and `skill_manage`,
+//! which lets the agent write one.
 //!
 //! They are separate because their risk is: reading a skill the agent was told about in its own
 //! prompt is `allow`, while writing into the user's skills directory is `ask` — unlike
@@ -158,6 +159,145 @@ fn read_linked(found: &Found, path: &str) -> Result<String, ToolError> {
     let bytes = std::fs::read(&resolved).map_err(|e| refuse(format!("cannot read it: {e}")))?;
     let text = String::from_utf8(bytes).map_err(|_| refuse("it is not UTF-8 text".into()))?;
     Ok(format!("# skill: {} — {path}\n\n{text}", found.name))
+}
+
+/// `skill_search`: the fourth verb, for the skills the index could not fit (`#350`).
+///
+/// Deliberately not a router. A matcher that runs before every turn costs a model round trip per
+/// turn and buys back fewer tokens than it spends; this costs nothing until the model asks, and
+/// the index tells it when asking is worth it. Same shape as `tool_search`: never touches a skill,
+/// `allow` policy, and a miss says how many it looked at rather than "nothing found".
+pub const SKILL_SEARCH: &str = "skill_search";
+
+/// How many matches one search returns by default, and at most.
+const SEARCH_DEFAULT_LIMIT: usize = 8;
+const SEARCH_MAX_LIMIT: usize = 20;
+
+pub struct SkillSearchTool {
+    roots: Vec<Root>,
+}
+
+impl SkillSearchTool {
+    pub fn new(roots: Vec<Root>) -> Self {
+        Self { roots }
+    }
+
+    /// Skills matching `query`, best first: the name contains the whole query, then every word in
+    /// the name, then every word in the name-or-description, then a tag, then some of the words
+    /// ranked by how many matched. Ties break on name, which is stable and therefore reviewable.
+    fn ranked<'a>(
+        &self,
+        active: &'a [(&'a Found, &'a skills::Skill)],
+        query: &str,
+    ) -> Vec<&'a Found> {
+        let query = query.trim().to_lowercase();
+        let words: Vec<&str> = query.split_whitespace().collect();
+        let mut scored: Vec<(u8, std::cmp::Reverse<usize>, &Found)> = Vec::new();
+        for (found, skill) in active {
+            let name = found.name.to_lowercase();
+            let description = skill.meta.description.to_lowercase();
+            let tags = skill.meta.tags.join(" ").to_lowercase();
+            let text = format!("{name} {description} {tags}");
+            if words.is_empty() {
+                scored.push((5, std::cmp::Reverse(0), found));
+                continue;
+            }
+            let in_name = words.iter().filter(|w| name.contains(**w)).count();
+            let in_text = words.iter().filter(|w| text.contains(**w)).count();
+            let in_tags = words.iter().filter(|w| tags.contains(**w)).count();
+            let tier = if name.contains(&query) {
+                0
+            } else if in_name == words.len() {
+                1
+            } else if in_text == words.len() {
+                2
+            } else if in_tags > 0 {
+                3
+            } else if in_text > 0 {
+                4
+            } else {
+                continue;
+            };
+            scored.push((tier, std::cmp::Reverse(in_name + in_text), found));
+        }
+        scored.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then(a.1.cmp(&b.1))
+                .then(a.2.name.cmp(&b.2.name))
+        });
+        scored.into_iter().map(|(_, _, found)| found).collect()
+    }
+}
+
+#[async_trait]
+impl Tool for SkillSearchTool {
+    fn name(&self) -> &str {
+        SKILL_SEARCH
+    }
+
+    fn description(&self) -> &str {
+        "Find a skill the index did not have room to list: keyword search over every skill's \
+name, description and tags. Use it when the index says skills were left out, then call \
+`skill_view` on the one that fits. A skill already named in the index needs neither."
+    }
+
+    fn parameters(&self) -> Value {
+        json!({"type":"object","properties":{
+            "query":{"type":"string","description":"Words from the task: a subject, a tool name, a format. Empty lists every skill that loaded."},
+            "limit":{"type":"integer","description":format!("How many to return at most. Default {SEARCH_DEFAULT_LIMIT}, maximum {SEARCH_MAX_LIMIT}.")}
+        },"required":[]})
+    }
+
+    fn describe_call(&self, args: &Value) -> String {
+        format!(
+            "skill_search {:?}",
+            args["query"].as_str().unwrap_or("(everything)")
+        )
+    }
+
+    fn needs_approval(&self, _args: &Value) -> bool {
+        false
+    }
+
+    async fn call(&self, args: Value) -> Result<String, ToolError> {
+        let query = args["query"].as_str().unwrap_or("").to_string();
+        let limit = args["limit"]
+            .as_u64()
+            .map(|n| (n as usize).clamp(1, SEARCH_MAX_LIMIT))
+            .unwrap_or(SEARCH_DEFAULT_LIMIT);
+
+        // Fresh on every call, like `skill_view`: a skill created a moment ago is findable, and
+        // the index in the prompt (built once per agent) is the only thing that waits.
+        let report = skills::discover(&self.roots);
+        let active: Vec<(&Found, &skills::Skill)> = report.active().collect();
+        if active.is_empty() {
+            return Ok(format!(
+                "No skills loaded from {} root(s), so there is nothing to find.",
+                self.roots.len()
+            ));
+        }
+        let found = self.ranked(&active, &query);
+        if found.is_empty() {
+            // A miss says how much was looked at: "nothing found" alone reads like an empty box.
+            return Ok(format!(
+                "Nothing matched {query:?} among {} skill(s) that loaded. Try fewer words, or \
+                 the name of the tool or format the task uses.",
+                active.len()
+            ));
+        }
+        let mut out = format!("{} of {} skill(s) matched", found.len(), active.len());
+        if found.len() > limit {
+            out.push_str(&format!(" ({limit} shown)"));
+        }
+        out.push(':');
+        for found in found.iter().take(limit) {
+            let skill = found.skill().expect("active() yields loaded skills only");
+            out.push('\n');
+            out.push_str(&skills::entry_line(&skill.meta));
+        }
+        out.push_str("\n\n`skill_view` loads one by name.");
+        Ok(out)
+    }
 }
 
 /// `skill_manage`: create a skill, patch one, or write a file under its `references/`,
@@ -567,6 +707,59 @@ mod tests {
 
     fn err(result: Result<String, ToolError>) -> String {
         result.unwrap_err().to_string()
+    }
+
+    /// `#350`: the fourth verb. A skill the index could not name is still reachable by words from
+    /// the task, and a miss says how much it looked at instead of "nothing found".
+    #[tokio::test]
+    async fn skill_search_finds_a_skill_the_index_could_not_name_and_says_what_it_scanned() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (name, description) in [
+            ("pipeline-step-01", "stage one of the media pipeline"),
+            ("pipeline-step-31", "stage thirty-one of the media pipeline"),
+            ("pipeline-step-40", "the last stage of the media pipeline"),
+            ("ledger", "write a ledger entry"),
+        ] {
+            write(
+                &tmp.path().join(format!("skills/{name}/SKILL.md")),
+                &format!(
+                    "---\nname: {name}\ndescription: {description}\ntags: [media]\n---\nBody.\n"
+                ),
+            );
+        }
+        let tool = SkillSearchTool::new(root(tmp.path()));
+
+        // The whole point: the index has no room for step 31, and search finds it anyway.
+        let (index, _) = skills::index(
+            &skills::discover(&root(tmp.path())),
+            // Room for the preamble and one entry, so `pipeline-step-31` is provably not listed.
+            skills::PREAMBLE.chars().count() + 60,
+        );
+        let listed = index.map(|i| i.names).unwrap_or_default();
+        assert!(
+            !listed.iter().any(|n| n == "pipeline-step-31"),
+            "{listed:?}"
+        );
+
+        let out = tool
+            .call(json!({"query": "media pipeline stage thirty-one"}))
+            .await
+            .unwrap();
+        assert!(out.contains("pipeline-step-31"), "{out}");
+        assert!(out.contains("of 4 skill(s) matched"), "the count: {out}");
+
+        // A tag is words too — the index does not carry tags, search does.
+        let out = tool.call(json!({"query": "media"})).await.unwrap();
+        assert_eq!(out.matches("pipeline-step").count(), 3, "{out}");
+
+        // A name beats a description, and the limit is honoured.
+        let out = tool.call(json!({"query": "ledger"})).await.unwrap();
+        assert!(out.starts_with("1 of 4"), "{out}");
+
+        // A miss names the corpus: "nothing found" alone reads like an empty box.
+        let out = tool.call(json!({"query": "kubernetes"})).await.unwrap();
+        assert!(out.contains("Nothing matched"), "{out}");
+        assert!(out.contains("among 4 skill(s)"), "{out}");
     }
 
     #[tokio::test]

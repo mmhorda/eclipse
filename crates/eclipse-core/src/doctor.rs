@@ -47,8 +47,8 @@ pub enum Repair {
     MakeDir(PathBuf),
     /// `chmod <mode>`, for a file that holds something private.
     Chmod(PathBuf, u32),
-    /// Remove a session lock file that no process holds a lock on.
-    ClearLock(PathBuf),
+    /// Remove the session lock files that no process holds a lock on.
+    ClearLocks(Vec<PathBuf>),
     /// Take a plugin out of `[plugins] enabled`, which is what makes the next run start clean.
     DisablePlugin(String),
     /// Forget a background task whose process is gone. Its session and its log stay: what is
@@ -62,7 +62,10 @@ impl Repair {
         match self {
             Repair::MakeDir(p) => format!("created {}", p.display()),
             Repair::Chmod(p, mode) => format!("set {} to {mode:o}", p.display()),
-            Repair::ClearLock(p) => format!("removed the stale lock {}", p.display()),
+            Repair::ClearLocks(paths) => match paths.len() {
+                1 => format!("removed the stale lock {}", paths[0].display()),
+                n => format!("removed {n} stale lock files"),
+            },
             Repair::DisablePlugin(name) => {
                 format!("removed `{name}` from [plugins] enabled (the directory stays)")
             }
@@ -168,6 +171,7 @@ pub fn check(cfg: &Config, env: EnvFn<'_>) -> Vec<Finding> {
     check_sessions(cfg, env, &mut found);
     check_plugins(cfg, env, &mut found);
     check_skills(cfg, env, &mut found);
+    check_tool_schemas(cfg, env, &mut found);
     check_vision(cfg, env, &mut found);
     check_shell(cfg, env, &mut found);
     check_tasks(cfg, env, &mut found);
@@ -444,10 +448,16 @@ fn check_sessions(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
         return;
     };
     let store = crate::session::SessionStore::new(dir.clone());
+    // The ids this store actually holds, so a leftover lock from a session that is gone can be
+    // told apart from one whose session is still here and merely not running.
+    let mut known: std::collections::HashSet<String> = std::collections::HashSet::new();
     match store.list_with_archived() {
         Ok(list) => {
             // Every row, archived ones included: "0 session(s)" on a store of filed-away work
             // would read as a lost database (`#240`).
+            for session in &list {
+                known.insert(session.id.clone());
+            }
             let archived = list.iter().filter(|s| s.archived).count();
             let mut detail = match archived {
                 0 => format!("{} session(s) in {}", list.len(), dir.display()),
@@ -470,27 +480,78 @@ fn check_sessions(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
     }
 
     // A lock file left behind by a process that no longer exists blocks the session until the
-    // kernel releases it — which it did, when the process died. The file is then just a file.
-    for lock in crate::session::stale_locks(&dir) {
-        found.push(
-            Finding::new(
-                Level::Warn,
-                "sessions",
-                // Not "held by pid X, which is not running": nothing checked whether X lives.
-                // The decision is the `flock` probe in `session::stale_locks`, which the kernel
-                // answers for the whole machine -- so this finding is right even when `doctor` runs
-                // inside the `shell` sandbox, whose PID namespace hides every host process. A model
-                // read the old sentence as a pid check it could watch failing, concluded the
-                // warnings were false positives, and wrote that into MEMORY.md (#327).
-                format!(
-                    "{} has no holder (checked with flock), left behind by {}",
-                    lock.path.display(),
-                    lock.holder
-                ),
-            )
-            .fix(format!("rm {}", lock.path.display()))
-            .repair(Repair::ClearLock(lock.path.clone())),
+    // kernel releases it — which it did, when the process died. The file is then just a file, and
+    // that is the *normal* state of a session that is not running right now: one finding per
+    // finished session turns the report into a list of the box's history (`#497` — 348 of them on
+    // one install, against a report that shows 30 and hides the count).
+    let stale = crate::session::stale_locks(&dir);
+    if !stale.is_empty() {
+        let orphans: Vec<&crate::session::StaleLock> = stale
+            .iter()
+            .filter(|lock| !known.contains(&lock.id))
+            .collect();
+        let mut detail = format!(
+            "{} lock file(s) with no holder in {} (checked with flock)",
+            stale.len(),
+            dir.display()
         );
+        // Not "held by pid X, which is not running": nothing checked whether X lives. The
+        // decision is the `flock` probe in `session::stale_locks`, which the kernel answers for
+        // the whole machine -- so this finding is right even when `doctor` runs inside the `shell`
+        // sandbox, whose PID namespace hides every host process. A model read the old sentence as
+        // a pid check it could watch failing, concluded the warnings were false positives, and
+        // wrote that into MEMORY.md (#327).
+        let level = if orphans.is_empty() {
+            detail.push_str(" — normal for sessions that are not running");
+            Level::Note
+        } else {
+            let names: Vec<&str> = orphans.iter().take(3).map(|l| l.id.as_str()).collect();
+            let more = orphans.len().saturating_sub(names.len());
+            detail.push_str(&format!(
+                ", {} of them naming a session this store does not have: {}{}",
+                orphans.len(),
+                names.join(", "),
+                if more > 0 {
+                    format!(" and {more} more")
+                } else {
+                    String::new()
+                }
+            ));
+            Level::Warn
+        };
+        found.push(
+            Finding::new(level, "sessions", detail)
+                .fix("`eclipse doctor --fix` removes them; the sessions themselves are unaffected")
+                .repair(Repair::ClearLocks(
+                    stale.iter().map(|lock| lock.path.clone()).collect(),
+                )),
+        );
+    }
+
+    // A lock something is holding is a session in use right now — the case a lock file exists
+    // for. Worth one line, because it is what an "a run is in progress" refusal is talking about.
+    let held = crate::session::held_locks(&dir);
+    if !held.is_empty() {
+        let names: Vec<String> = held
+            .iter()
+            .take(3)
+            .map(|lock| format!("{} ({})", lock.id, lock.holder))
+            .collect();
+        let more = held.len().saturating_sub(names.len());
+        found.push(Finding::new(
+            Level::Warn,
+            "sessions",
+            format!(
+                "{} session(s) in use right now: {}{} — the lock is released when that run ends",
+                held.len(),
+                names.join(", "),
+                if more > 0 {
+                    format!(" and {more} more")
+                } else {
+                    String::new()
+                }
+            ),
+        ));
     }
 }
 
@@ -566,6 +627,116 @@ fn check_skills(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
     if report.problems.is_empty() && report.broken().next().is_none() {
         found.push(Finding::ok("skills", format!("{active} load(s)")));
     }
+    // `#350`: an index that does not fit used to be a stderr line on the CLI and nothing at all on
+    // the dashboard. The model now reads the omission in its own prompt; this is the operator's
+    // copy of the same fact, and the only one that names the knob.
+    let (index, _) = crate::skills::index(&report, cfg.skills.index_budget_chars);
+    let kept = index.as_ref().map(|i| i.names.len()).unwrap_or(0);
+    if kept < active {
+        found.push(
+            Finding::new(
+                Level::Warn,
+                "skills",
+                format!(
+                    "the index fits {kept} of {active} skill(s); the rest are reachable only by \
+                     name (`skill_search`, then `skill_view`)"
+                ),
+            )
+            .fix(format!(
+                "raise `[skills] index_budget_chars` ({} now) if the dropped ones matter, or leave \
+                 it: the model is told they exist",
+                cfg.skills.index_budget_chars
+            )),
+        );
+    }
+}
+
+/// `[tools]`: what the tool schemas cost, and where they come from (`#351`).
+///
+/// Every tool described in a request is paid for on every turn, whether or not the model calls it.
+/// Fourteen built-ins are a fair price; forty from an MCP server are not, and nothing used to say
+/// so — the deferral existed, defaulted to nothing, and was invisible. This is the number, split by
+/// the loader that contributed it, plus the knob that moves a source behind `tool_search`.
+fn check_tool_schemas(cfg: &Config, env: EnvFn<'_>, found: &mut Vec<Finding>) {
+    let loaded = crate::plugins::load(&cfg.plugins_dirs(env), &cfg.plugins.enabled)
+        .with_mcp(crate::plugins::McpSettings::from_config(cfg))
+        .with_config_mcp(cfg.mcp.clone());
+    let workspace = cfg.workspace_root(env);
+    let mut problems = Vec::new();
+    let registry = crate::runtime::registry_for(cfg, &loaded, &workspace, &env, &mut problems);
+    let described = registry.descriptors();
+    let offered: Vec<&crate::tools::ToolDescriptor> =
+        described.iter().filter(|d| d.advertised).collect();
+    if offered.is_empty() {
+        found.push(Finding::ok("tools", "no tool is offered"));
+        return;
+    }
+    // What one schema costs: the name, the description and the arguments document, which is what
+    // goes into the `tools` array. Close enough to the token cost to compare one source to another.
+    let cost = |d: &crate::tools::ToolDescriptor| {
+        d.name.chars().count()
+            + d.description.chars().count()
+            + d.parameters.to_string().chars().count()
+    };
+    let total: usize = offered.iter().map(|d| cost(d)).sum();
+    // Split by loader, biggest first: the reader wants to know which one to defer, not a table.
+    let mut by_source: std::collections::BTreeMap<String, (usize, usize)> =
+        std::collections::BTreeMap::new();
+    for d in &offered {
+        let entry = by_source.entry(d.source.label()).or_insert((0, 0));
+        entry.0 += 1;
+        entry.1 += cost(d);
+    }
+    let mut rows: Vec<(String, usize, usize)> = by_source
+        .into_iter()
+        .map(|(label, (count, chars))| (label, count, chars))
+        .collect();
+    rows.sort_by(|a, b| b.2.cmp(&a.2).then(a.0.cmp(&b.0)));
+    let split = rows
+        .iter()
+        .map(|(label, count, chars)| format!("{label} {count} tool(s) {chars} chars"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let deferred = described.iter().filter(|d| d.deferred).count();
+    let line = format!(
+        "{total} chars of schema in every request from {} tool(s) ({split}){}",
+        offered.len(),
+        if deferred == 0 {
+            String::new()
+        } else {
+            format!("; {deferred} more deferred behind `tool_search`")
+        }
+    );
+    // The built-ins are the baseline this build was designed around, so what is measured is what
+    // everything *else* adds: past twenty tools, or past four thousand characters contributed by a
+    // plugin or an MCP server, the cost is somebody's choice and worth a warning. A stock install
+    // is fourteen built-ins and no warning — that is the price of the tools Eclipse is.
+    let builtin_chars = rows
+        .iter()
+        .find(|(label, _, _)| label == "builtin")
+        .map(|(_, _, chars)| *chars)
+        .unwrap_or(0);
+    let heavy = offered.len() > 20 || total.saturating_sub(builtin_chars) > 4_000;
+    // Name the source that costs the most, so the example is about *this* box rather than about
+    // MCP in general — the reader came here because something specific got expensive.
+    let heaviest = rows
+        .iter()
+        .find(|(label, _, _)| label != "builtin")
+        .map(|(label, _, _)| label.clone())
+        .unwrap_or_else(|| "plugin:mcp:*".to_string());
+    let fix = format!(
+        "defer it with `[tools] deferred = [\"{heaviest}\"]` (now: {:?}); a deferred tool stays \
+         callable through `tool_search` then `tool_call`",
+        cfg.tools.deferred
+    );
+    // Under the ceilings the number is still worth printing — it is the answer to "what do my
+    // tools cost?" — but it is a confirmation, not a finding to fix. A `Note` counts as a problem
+    // in the tally, and a healthy install has none.
+    found.push(if heavy {
+        Finding::new(Level::Warn, "tools", line).fix(fix)
+    } else {
+        Finding::ok("tools", line)
+    });
 }
 
 /// `[vision]`: whether the configured mode and routes can handle a picture (`#346`, `#491`).
@@ -875,12 +1046,21 @@ mod tests {
         std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
         let lock = sessions.join("1796000000000-4242-0.lock");
         std::fs::write(&lock, "4242\n").unwrap();
+        // The session is in the store, so this lock is a finished session's leftover and not an
+        // orphan: the report says so, at the level that says "nothing is wrong".
+        crate::session::SessionStore::new(sessions.clone())
+            .append(
+                "1796000000000-4242-0",
+                &crate::message::Message::user("hello"),
+            )
+            .unwrap();
 
         let findings = check(&Config::default(), &env);
         let stale = areas(&findings, "sessions")
             .into_iter()
-            .find(|f| f.detail.contains("1796000000000-4242-0.lock"))
-            .expect("the unheld lock is reported");
+            .find(|f| f.detail.contains("no holder"))
+            .expect("the unheld lock is counted");
+        assert_eq!(stale.level, Level::Note, "{}", stale.detail);
         assert!(
             stale.detail.contains("flock"),
             "the sentence names the check it made: {}",
@@ -892,16 +1072,87 @@ mod tests {
             stale.detail
         );
         assert!(
-            stale.detail.contains("4242"),
-            "the recorded pid is kept: {}",
+            stale
+                .detail
+                .contains("normal for sessions that are not running"),
+            "it says the state is the ordinary one: {}",
             stale.detail
         );
     }
 
-    /// The other half, and the one that proves the check is not pid-based: a lock this very process
-    /// holds is never reported, however invisible the holder is to `ps`.
+    /// `#497`: every session ever run leaves a lock file, so a per-file finding made the report a
+    /// list of the box's history — 348 warnings on one install, of which 30 were shown. One box
+    /// gets one line, whatever the pile is.
     #[test]
-    fn a_lock_the_current_process_holds_is_never_reported() {
+    fn a_pile_of_finished_sessions_is_one_finding_about_locks() {
+        let (dir, env) = temp();
+        let sessions = dir.path().join(".eclipse/state/sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        let store = crate::session::SessionStore::new(sessions.clone());
+        for i in 0..40u32 {
+            let id = format!("17960000000{i:02}-4400-0");
+            store
+                .append(&id, &crate::message::Message::user("hi"))
+                .unwrap();
+            std::fs::write(
+                sessions.join(format!("{id}.lock")),
+                format!("{}\n", 4400 + i),
+            )
+            .unwrap();
+        }
+
+        let findings = check(&Config::default(), &env);
+        let about_locks: Vec<&Finding> = areas(&findings, "sessions")
+            .into_iter()
+            .filter(|f| f.detail.contains("lock"))
+            .collect();
+        assert_eq!(
+            about_locks.len(),
+            1,
+            "one line for the whole pile: {about_locks:#?}"
+        );
+        assert!(
+            about_locks[0].detail.contains("40"),
+            "{}",
+            about_locks[0].detail
+        );
+        assert_eq!(about_locks[0].level, Level::Note);
+        // And the repair is the pile, not one file: `--fix` has to be able to clear what was
+        // counted, or the next run reports the same 40.
+        match about_locks[0].repair {
+            Some(Repair::ClearLocks(ref paths)) => assert_eq!(paths.len(), 40),
+            ref other => panic!("expected a ClearLocks repair, got {other:?}"),
+        }
+    }
+
+    /// A lock that names no session this store has is the case worth a warning: nothing will ever
+    /// resume it and nothing removes it.
+    #[test]
+    fn a_lock_with_no_session_behind_it_warns() {
+        let (dir, env) = temp();
+        let sessions = dir.path().join(".eclipse/state/sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::create_dir_all(dir.path().join(".eclipse/memory")).unwrap();
+        std::fs::write(sessions.join("1796000000009-9090-0.lock"), "9090\n").unwrap();
+
+        let findings = check(&Config::default(), &env);
+        let orphan = areas(&findings, "sessions")
+            .into_iter()
+            .find(|f| f.detail.contains("no holder"))
+            .expect("the lock is counted");
+        assert_eq!(orphan.level, Level::Warn, "{}", orphan.detail);
+        assert!(
+            orphan.detail.contains("1796000000009-9090-0"),
+            "it names the session nothing has: {}",
+            orphan.detail
+        );
+    }
+
+    /// The other half, and the one that proves the check is not pid-based: a lock this very process
+    /// holds is a session in use, never a leftover, however invisible the holder is to `ps`.
+    #[test]
+    fn a_lock_a_run_holds_is_reported_as_in_use_and_never_as_stale() {
         let (dir, env) = temp();
         let sessions = dir.path().join(".eclipse/state/sessions");
         std::fs::create_dir_all(&sessions).unwrap();
@@ -931,9 +1182,19 @@ mod tests {
         assert!(
             !areas(&findings, "sessions")
                 .iter()
-                .any(|f| f.detail.contains("1796000000001-4243-0.lock")),
-            "a lock this process holds is not stale: {:?}",
-            findings
+                .any(|f| f.detail.contains("no holder")
+                    || f.detail.contains("1796000000001-4243-0.lock")),
+            "a lock this process holds is not stale: {findings:#?}"
+        );
+        let in_use = areas(&findings, "sessions")
+            .into_iter()
+            .find(|f| f.detail.contains("in use right now"))
+            .expect("a held lock is a session in use");
+        assert_eq!(in_use.level, Level::Warn);
+        assert!(
+            in_use.detail.contains("1796000000001-4243-0"),
+            "{}",
+            in_use.detail
         );
         drop(file);
     }
@@ -1108,6 +1369,52 @@ mod tests {
         assert!(
             named.iter().all(|f| f.repair.is_none()),
             "a skill has no disabled list to repair into: {named:#?}"
+        );
+    }
+
+    /// `#350`: an index that cannot fit every skill is a finding, not a stderr line only a
+    /// terminal user ever sees. It names the count and the knob, and it is repairable by
+    /// definition — the fix is the setting.
+    #[test]
+    fn an_index_that_cannot_fit_every_skill_names_the_count_and_the_knob() {
+        let (dir, env) = temp();
+        for name in ["alpha", "beta", "gamma"] {
+            let dir = dir.path().join(format!(".eclipse/skills/{name}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("SKILL.md"),
+                format!(
+                    "---\nname: {name}\ndescription: {}\n---\nbody\n",
+                    "x".repeat(120)
+                ),
+            )
+            .unwrap();
+        }
+        let mut cfg = Config::default();
+        cfg.skills.index_budget_chars = 120;
+        let findings = check(&cfg, &env);
+        let warn = areas(&findings, "skills")
+            .into_iter()
+            .find(|f| f.level == Level::Warn && f.detail.contains("index fits"))
+            .unwrap_or_else(|| panic!("{findings:#?}"));
+        assert!(warn.detail.contains("of 3 skill(s)"), "{}", warn.detail);
+        assert!(
+            warn.fix
+                .as_deref()
+                .unwrap_or("")
+                .contains("index_budget_chars"),
+            "{warn:#?}"
+        );
+
+        // With room for all three, no finding: the check is about a truncation, not about skills.
+        let mut roomy = Config::default();
+        roomy.skills.index_budget_chars = 0;
+        let findings = check(&roomy, &env);
+        assert!(
+            !areas(&findings, "skills")
+                .into_iter()
+                .any(|f| f.detail.contains("index fits")),
+            "{findings:#?}"
         );
     }
 

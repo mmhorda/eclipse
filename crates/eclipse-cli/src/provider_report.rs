@@ -72,7 +72,14 @@ impl Report {
         ));
         out.push(format!("{} {}", style.dim("reasoning:"), self.reasoning));
         if let Some(effort) = &self.effort {
-            out.push(format!("{} {effort}", style.dim("effort now:")));
+            // The sentinel is a spelling, not a level: saying `omit` alone next to "reasoning:
+            // not sent" reads like two settings that disagree (`#278`).
+            let word = if eclipse_core::reasoning::is_omit(effort) {
+                format!("{effort} (no field is sent)")
+            } else {
+                effort.clone()
+            };
+            out.push(format!("{} {word}", style.dim("effort now:")));
         }
         if let Some(vision) = self.vision {
             out.push(format!(

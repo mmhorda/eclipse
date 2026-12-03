@@ -697,6 +697,10 @@ pub struct AgentConfig {
     /// Include prompts, arguments and results in tracing spans. Off by default: the
     /// transcript is already readable; the spans exist for timing and routing.
     pub trace_content: bool,
+    /// Which standing prompt blocks ride after `system_prompt` (`#244`): `auto` (the default) takes
+    /// every block whose gate matches the model, a list names them, `off` sends none. The library is
+    /// [`crate::prompt_blocks`]; `config check` prints what this model is actually being told.
+    pub prompt_blocks: crate::prompt_blocks::Choice,
 }
 
 /// No cap. `usize::MAX` rather than an `Option` so every caller that multiplies, counts or
@@ -762,6 +766,7 @@ Use tools only when they are needed, and explain briefly what you did."
             context_file_max_chars: crate::context_files::DEFAULT_MAX_FILE_CHARS,
             context_files_budget_chars: crate::context_files::DEFAULT_BUDGET_CHARS,
             trace_content: false,
+            prompt_blocks: crate::prompt_blocks::Choice::Auto,
         }
     }
 }
@@ -846,8 +851,14 @@ pub struct ToolsConfig {
     /// `tool_describe` gives their arguments, and `tool_call` runs them — all three through the
     /// same policy, approval and hook path as a direct call, so deferring a tool moves it out of
     /// the prompt and changes nothing else. `"*"` defers everything registered, and a trailing
-    /// `*` is a prefix (`"mcp_github_*"`), because deferring is mostly something a whole MCP
-    /// server's worth of tools wants at once.
+    /// `*` is a prefix. A pattern is matched against a tool's **name** and against its **source**
+    /// (`plugin:mcp:<server>`), because MCP tools keep the names their server published and so
+    /// cannot be deferred by name (`#351`).
+    ///
+    /// The shipped default is `plugin:mcp:*`: an MCP server is where forty tools come from, and
+    /// forty schemas in every request is four thousand tokens of promise. Plugins that declare a
+    /// handful of tools stay visible; anything can be deferred or un-deferred explicitly.
+    #[serde(default = "default_deferred")]
     pub deferred: Vec<String>,
     /// The three tools that reach the deferred ones. `allow` by default: none of them has a
     /// side effect of its own, and `tool_call` is a router — the tool it routes *to* is what
@@ -874,6 +885,14 @@ fn default_hidden_paths() -> Vec<PathBuf> {
 /// 32 KB: large enough that no honest one-shot rewrite trips it (a README, a config file, a
 /// script), small enough that the files worth patching — a single-file app, a long document —
 /// are guarded. A rewrite of something bigger is a decision, not an accident.
+/// MCP tools are deferred out of the box (`#351`): an MCP server is where forty tools come from,
+/// and forty schemas in every request is four thousand tokens of promise. Matched against the
+/// tool's source label (`plugin:mcp:<server>`), not its name — MCP tools keep the name the server
+/// published (`#373`), so `mcp_*` would match nothing.
+fn default_deferred() -> Vec<String> {
+    vec!["plugin:mcp:*".to_string(), "config:mcp:*".to_string()]
+}
+
 fn default_rewrite_guard() -> usize {
     32 * 1024
 }
@@ -908,7 +927,7 @@ impl Default for ToolsConfig {
             max_output_bytes: 32 * 1024,
             concurrency: 1,
             disabled: Vec::new(),
-            deferred: Vec::new(),
+            deferred: default_deferred(),
             tool_search: Policy::Allow,
             tool_describe: Policy::Allow,
             tool_call: Policy::Allow,
@@ -1235,6 +1254,12 @@ pub struct Config {
     /// serialised: values are exactly what must not be printed.
     #[serde(skip)]
     pub dotenv: Dotenv,
+    /// `[[mcp]]`: MCP servers declared in `config.toml` (`#352`). The same spec a plugin manifest
+    /// carries — one loader, two providers — and the one a name clash with a manifest wins, because
+    /// this file is somebody's decision about this machine while a manifest is what a plugin
+    /// shipped. Tools they list are reported as `config:mcp:<server>`.
+    #[serde(default)]
+    pub mcp: Vec<crate::mcp::Spec>,
     /// `--no-mcp`: start no MCP server for this process. Not part of the file — it is a decision
     /// about one invocation, and it exists because a server that hangs at startup must not be
     /// able to lock someone out of their own agent.
@@ -2483,6 +2508,317 @@ pub fn toml_set_string(text: &str, section: &str, key: &str, value: &str) -> Str
 /// `"text"` with its quotes. The line-editing rules are [`toml_set_string`]'s.
 pub fn toml_set_value(text: &str, section: &str, key: &str, value: &str) -> String {
     place_line(text, section, key, &format!("{key} = {value}"))
+}
+
+// ── `[[mcp]]` entries (`#352`) ────────────────────────────────────────────────────────────────
+//
+// An entry is an array-of-tables *block*, not a line, so `place_line` cannot reach it: it edits one
+// key inside one section. These three writers therefore work on line ranges, and each touches only
+// the block it names — a `mcp add` leaves every hand-written entry, and every comment around it,
+// exactly as it was. Re-rendering the whole file from the parsed config would be far less code and
+// would delete every comment a person wrote, which is the one thing `toml_set_value` exists to
+// avoid.
+
+/// One `[[mcp]]` block: its line range (`end` exclusive) and the name it declares, if the block
+/// reads at all. A malformed block keeps its place and has no name, so no name-based verb can
+/// silently match it.
+struct McpSpan {
+    name: Option<String>,
+    start: usize,
+    end: usize,
+}
+
+fn is_table_header(trimmed: &str) -> bool {
+    trimmed.starts_with('[')
+}
+
+fn mcp_spans(lines: &[String]) -> Vec<McpSpan> {
+    let mut spans: Vec<McpSpan> = Vec::new();
+    let mut open: Option<usize> = None;
+    let mut closed_by_header = true;
+    for (i, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if open.is_some() && is_table_header(trimmed) {
+            if let Some(start) = open.take() {
+                spans.push(McpSpan {
+                    name: None,
+                    start,
+                    end: i,
+                });
+                closed_by_header = true;
+            }
+        }
+        if trimmed == "[[mcp]]" {
+            open = Some(i);
+        }
+    }
+    if let Some(start) = open {
+        spans.push(McpSpan {
+            name: None,
+            start,
+            end: lines.len(),
+        });
+        closed_by_header = false;
+    }
+    // A block ends where the next one *starts being described*, not where its header sits: blank
+    // lines and the comment directly above the next `[[mcp]]` are the next entry's. Trimming them
+    // here is what keeps `disabled` out from under that comment, and what stops a removal from
+    // taking the neighbour's note with it. The last block keeps its trailing lines — at the end of
+    // the file there is nobody else they could belong to.
+    let count = spans.len();
+    for (i, span) in spans.iter_mut().enumerate() {
+        let at_eof = i + 1 == count && !closed_by_header;
+        while span.end > span.start + 1 {
+            let tail = lines[span.end - 1].trim();
+            let belongs_to_next = !at_eof && (tail.is_empty() || tail.starts_with('#'));
+            if tail.is_empty() || belongs_to_next {
+                span.end -= 1;
+            } else {
+                break;
+            }
+        }
+    }
+    for span in &mut spans {
+        let body = lines[span.start + 1..span.end].join("\n");
+        span.name = toml::from_str::<crate::mcp::Spec>(&body)
+            .ok()
+            .map(|spec| spec.name);
+    }
+    spans
+}
+
+/// Collapse runs of blank lines left behind by a removal. Comments are never touched: a file that
+/// gains a double blank line is untidy, and a file that loses somebody's note is broken.
+fn tidy_blanks(lines: Vec<String>) -> Vec<String> {
+    let mut end = lines.len();
+    while end > 0 && lines[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+    let mut out: Vec<String> = Vec::with_capacity(end);
+    let mut blanks = 0;
+    for line in &lines[..end] {
+        if line.trim().is_empty() {
+            blanks += 1;
+            if blanks > 1 {
+                continue;
+            }
+        } else {
+            blanks = 0;
+        }
+        out.push(line.clone());
+    }
+    out
+}
+
+/// How one entry is written back out: only the keys it actually sets, in the order the docs list
+/// them. Rendering the whole struct would emit `args = []`, `env = []`, `policies = {}` and every
+/// default beside the two lines a person meant to write.
+fn render_mcp_entry(entry: &crate::mcp::Spec) -> String {
+    let quote = |s: &str| toml::Value::String(s.to_string()).to_string();
+    let mut out = String::from("[[mcp]]\n");
+    out.push_str(&format!("name = {}\n", quote(&entry.name)));
+    if entry.transport == crate::mcp::Transport::Http {
+        out.push_str("transport = \"http\"\n");
+    }
+    if !entry.command.is_empty() {
+        out.push_str(&format!("command = {}\n", quote(&entry.command)));
+    }
+    if !entry.args.is_empty() {
+        let args: Vec<String> = entry.args.iter().map(|a| quote(a)).collect();
+        out.push_str(&format!("args = [{}]\n", args.join(", ")));
+    }
+    if let Some(url) = &entry.url {
+        out.push_str(&format!("url = {}\n", quote(url)));
+    }
+    if let Some(var) = &entry.token_env {
+        out.push_str(&format!("token_env = {}\n", quote(var)));
+    }
+    if entry.cwd != crate::plugins::Cwd::default() {
+        let cwd = match entry.cwd {
+            crate::plugins::Cwd::Workspace => "workspace",
+            crate::plugins::Cwd::Plugin => "plugin",
+        };
+        out.push_str(&format!("cwd = \"{cwd}\"\n"));
+    }
+    if let Some(secs) = entry.timeout_secs {
+        out.push_str(&format!("timeout_secs = {secs}\n"));
+    }
+    if entry.policy != Policy::Ask {
+        let policy = match entry.policy {
+            Policy::Deny => "deny",
+            Policy::Ask => "ask",
+            Policy::Allow => "allow",
+        };
+        out.push_str(&format!("policy = \"{policy}\"\n"));
+    }
+    if !entry.policies.is_empty() {
+        let pairs: Vec<String> = entry
+            .policies
+            .iter()
+            .map(|(tool, policy)| {
+                let policy = match policy {
+                    Policy::Deny => "deny",
+                    Policy::Ask => "ask",
+                    Policy::Allow => "allow",
+                };
+                format!("{tool} = \"{policy}\"")
+            })
+            .collect();
+        out.push_str(&format!("policies = {{ {} }}\n", pairs.join(", ")));
+    }
+    if !entry.prefix.is_empty() {
+        out.push_str(&format!("prefix = {}\n", quote(&entry.prefix)));
+    }
+    if !entry.env.is_empty() {
+        let env: Vec<String> = entry.env.iter().map(|e| quote(e)).collect();
+        out.push_str(&format!("env = [{}]\n", env.join(", ")));
+    }
+    if entry.override_builtin {
+        out.push_str("override = true\n");
+    }
+    if entry.disabled {
+        out.push_str("disabled = true\n");
+    }
+    out
+}
+
+/// Add `[[mcp]]` entry — to `config.toml`, which is the file this edits (`#352`).
+pub fn mcp_add(text: &str, entry: &crate::mcp::Spec) -> std::result::Result<String, String> {
+    entry
+        .validate()
+        .map_err(|why| format!("that entry is not usable, so nothing was saved: {why}"))?;
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let spans = mcp_spans(&lines);
+    if let Some(existing) = spans
+        .iter()
+        .find(|s| s.name.as_deref() == Some(&entry.name))
+    {
+        return Err(format!(
+            "`{}` is already declared at line {} — `eclipse mcp remove {}` first, or edit that entry",
+            entry.name,
+            existing.start + 1,
+            entry.name
+        ));
+    }
+    let rendered = render_mcp_entry(entry);
+    match spans.last() {
+        Some(last) => {
+            let at = last.end;
+            let mut fresh: Vec<String> = Vec::new();
+            // One blank line between entries; a block that already ends with one does not get two.
+            if at > 0 && !lines[at - 1].trim().is_empty() {
+                fresh.push(String::new());
+            }
+            fresh.extend(rendered.lines().map(str::to_string));
+            lines.splice(at..at, fresh);
+        }
+        None => {
+            if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                lines.push(String::new());
+            }
+            lines.extend(rendered.lines().map(str::to_string));
+        }
+    }
+    let out = join_lines(tidy_blanks(lines));
+    readback_mcp(&out, &entry.name, |spec| spec == entry)
+}
+
+/// Remove the `[[mcp]]` entry called `name`. Only that block goes.
+pub fn mcp_remove(text: &str, name: &str) -> std::result::Result<String, String> {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let spans = mcp_spans(&lines);
+    let Some(span) = spans.iter().find(|s| s.name.as_deref() == Some(name)) else {
+        let known: Vec<&str> = spans.iter().filter_map(|s| s.name.as_deref()).collect();
+        return Err(if known.is_empty() {
+            format!("no `[[mcp]]` entry for `{name}` in this file")
+        } else {
+            format!(
+                "no `[[mcp]]` entry for `{name}`; this file declares {}",
+                known.join(", ")
+            )
+        });
+    };
+    // A comment directly above the header describes this entry, so it goes with it — stopping at
+    // the first blank line, which is where the previous entry's own trailing note lives.
+    let mut start = span.start;
+    while start > 0 && lines[start - 1].trim_start().starts_with('#') {
+        start -= 1;
+    }
+    // Take the blank line *after* the block with it when there is one, so removing an entry does
+    // not leave a hole where the next entry's separation used to be.
+    let mut end = span.end;
+    if end < lines.len() && lines[end].trim().is_empty() {
+        end += 1;
+    }
+    lines.drain(start..end);
+    readback_mcp_absent(&join_lines(tidy_blanks(lines)), name)
+}
+
+/// Switch an entry off (or back on) in place: `disabled = true` inside its own block.
+pub fn mcp_set_disabled(
+    text: &str,
+    name: &str,
+    disabled: bool,
+) -> std::result::Result<String, String> {
+    let mut lines: Vec<String> = text.lines().map(str::to_string).collect();
+    let spans = mcp_spans(&lines);
+    let Some(span) = spans.iter().find(|s| s.name.as_deref() == Some(name)) else {
+        return Err(format!("no `[[mcp]]` entry for `{name}` in this file"));
+    };
+    let line = if disabled {
+        "disabled = true".to_string()
+    } else {
+        // Written rather than deleted: a person reading the file sees the server was switched off
+        // deliberately, and the loader treats `false` exactly like absence.
+        "disabled = false".to_string()
+    };
+    let body = span.start + 1..span.end;
+    match lines[body.clone()].iter().position(|l| {
+        l.trim_start()
+            .strip_prefix("disabled")
+            .is_some_and(|rest| rest.trim_start().starts_with('='))
+    }) {
+        Some(offset) => lines[span.start + 1 + offset] = line,
+        None => lines.insert(span.end, line),
+    }
+    readback_mcp(&join_lines(lines), name, |spec| spec.disabled == disabled)
+}
+
+/// The guard every writer here shares, in `set_in_text`'s voice: the text must load, and the entry
+/// it names must read back as what was asked. Anything else means nothing is written.
+fn readback_mcp(
+    text: &str,
+    name: &str,
+    ok: impl Fn(&crate::mcp::Spec) -> bool,
+) -> std::result::Result<String, String> {
+    let cfg = parse_text(text).map_err(|e| {
+        format!(
+            "that would not load, so nothing was saved: {}",
+            settings::one_line(&e.to_string())
+        )
+    })?;
+    match cfg.mcp.iter().find(|s| s.name == name) {
+        Some(spec) if ok(spec) => Ok(text.to_string()),
+        Some(_) => {
+            Err("the file would not read that entry back as written; nothing was saved".into())
+        }
+        None => Err(format!(
+            "the edit lost `{name}` on the way back in; nothing was saved"
+        )),
+    }
+}
+
+fn readback_mcp_absent(text: &str, name: &str) -> std::result::Result<String, String> {
+    let cfg = parse_text(text).map_err(|e| {
+        format!(
+            "that would not load, so nothing was saved: {}",
+            settings::one_line(&e.to_string())
+        )
+    })?;
+    if cfg.mcp.iter().any(|s| s.name == name) {
+        return Err(format!("`{name}` survived the removal; nothing was saved"));
+    }
+    Ok(text.to_string())
 }
 
 /// Replace the line for `[section] key` with `replacement`, or insert one after the section header.
@@ -4758,5 +5094,168 @@ model = \"cm\"
             .context
             .validate()
             .is_ok());
+    }
+}
+
+#[cfg(test)]
+mod mcp_editor_tests {
+    use super::*;
+    use crate::mcp::Spec;
+
+    fn spec(text: &str) -> Spec {
+        toml::from_str(text).unwrap()
+    }
+
+    fn add(spec: &Spec) -> String {
+        let out = mcp_add(CONFIG, spec).unwrap();
+        // Every writer proves itself the same way: the file it returns loads.
+        parse_text(&out).unwrap();
+        out
+    }
+
+    const CONFIG: &str = r#"# my config
+[provider]
+base_url = "http://127.0.0.1:8081/v1"
+model = "m"
+
+# this comment belongs to the first entry
+[[mcp]]
+name = "first"
+command = "one"
+
+# and this one to the second
+[[mcp]]
+name = "second"
+command = "two"
+policy = "allow"
+"#;
+
+    #[test]
+    fn an_added_entry_reads_back_and_leaves_the_comments_alone() {
+        let out = add(&spec(
+            "name = \"third\"\ncommand = \"three\"\nargs = [\"--x\"]\nprefix = \"t_\"\n",
+        ));
+        let cfg = parse_text(&out).unwrap();
+        assert_eq!(
+            cfg.mcp.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["first", "second", "third"]
+        );
+        let third = cfg.mcp.iter().find(|s| s.name == "third").unwrap();
+        assert_eq!(third.args, ["--x"]);
+        assert_eq!(third.prefix, "t_");
+        // The two hand-written entries and both comments are untouched, byte for byte.
+        for line in [
+            "# my config",
+            "# this comment belongs to the first entry",
+            "# and this one to the second",
+        ] {
+            assert!(out.contains(line), "lost {line:?}:\n{out}");
+        }
+        assert!(
+            out.contains("[[mcp]]\nname = \"first\"\ncommand = \"one\""),
+            "{out}"
+        );
+        assert!(
+            !out.contains("args = []"),
+            "only what was set is written:\n{out}"
+        );
+    }
+
+    #[test]
+    fn a_duplicate_name_is_refused_and_named_by_line() {
+        let err = mcp_add(CONFIG, &spec("name = \"first\"\ncommand = \"again\"")).unwrap_err();
+        assert!(err.contains("already declared at line 7"), "{err}");
+    }
+
+    #[test]
+    fn an_unusable_entry_is_refused_before_anything_is_written() {
+        // http with a command: `Spec::validate`'s own refusal, wrapped in the writer's voice.
+        let err = mcp_add(
+            CONFIG,
+            &spec("name = \"bad\"\ntransport = \"http\"\ncommand = \"x\"\nurl = \"http://h/mcp\""),
+        )
+        .unwrap_err();
+        assert!(err.starts_with("that entry is not usable"), "{err}");
+        assert!(err.contains("belong to the stdio transport"), "{err}");
+    }
+
+    #[test]
+    fn remove_takes_the_named_block_and_the_blank_line_after_it() {
+        let out = mcp_remove(CONFIG, "first").unwrap();
+        let cfg = parse_text(&out).unwrap();
+        assert_eq!(
+            cfg.mcp.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(),
+            ["second"]
+        );
+        // The second entry's comment stays with the second entry.
+        assert!(out.contains("# and this one to the second"), "{out}");
+        assert!(!out.contains("name = \"first\""), "{out}");
+        assert!(!out.contains("\n\n\n"), "no hole left behind:\n{out}");
+    }
+
+    #[test]
+    fn remove_says_what_the_file_does_declare() {
+        let err = mcp_remove(CONFIG, "nope").unwrap_err();
+        assert!(err.contains("declares first, second"), "{err}");
+        let bare = "[provider]\nbase_url = \"http://d/v1\"\nmodel = \"m\"\n";
+        let err = mcp_remove(bare, "nope").unwrap_err();
+        assert!(err.contains("no `[[mcp]]` entry for `nope`"), "{err}");
+    }
+
+    #[test]
+    fn disable_flips_the_line_inside_its_own_block() {
+        let off = mcp_set_disabled(CONFIG, "second", true).unwrap();
+        let cfg = parse_text(&off).unwrap();
+        assert!(
+            cfg.mcp
+                .iter()
+                .find(|s| s.name == "second")
+                .unwrap()
+                .disabled
+        );
+        assert!(!cfg.mcp.iter().find(|s| s.name == "first").unwrap().disabled);
+        // Written into the block that already exists, not appended to the file.
+        let second_at = off.find("name = \"second\"").unwrap();
+        let tail = &off[second_at..];
+        assert!(tail.contains("disabled = true"), "{off}");
+        assert!(tail.find("disabled").unwrap() < tail.find("\n[[").unwrap_or(tail.len()));
+
+        let on = mcp_set_disabled(&off, "second", false).unwrap();
+        let cfg = parse_text(&on).unwrap();
+        assert!(
+            !cfg.mcp
+                .iter()
+                .find(|s| s.name == "second")
+                .unwrap()
+                .disabled
+        );
+        assert!(
+            on.contains("disabled = false"),
+            "said out loud, not deleted:\n{on}"
+        );
+    }
+
+    #[test]
+    fn disable_on_an_entry_without_the_key_inserts_one() {
+        let off = mcp_set_disabled(CONFIG, "first", true).unwrap();
+        assert!(off.contains("command = \"one\"\ndisabled = true"), "{off}");
+        assert!(parse_text(&off).unwrap().mcp[0].disabled);
+    }
+
+    #[test]
+    fn an_empty_file_gets_its_first_entry_cleanly() {
+        let out = mcp_add("", &spec("name = \"only\"\ncommand = \"x\"")).unwrap();
+        assert!(out.starts_with("[[mcp]]\n"), "{out:?}");
+        assert_eq!(parse_text(&out).unwrap().mcp[0].name, "only");
+    }
+
+    #[test]
+    fn a_second_entry_is_separated_by_exactly_one_blank_line() {
+        let out = add(&spec("name = \"third\"\ncommand = \"three\""));
+        assert!(!out.contains("\n\n\n"), "{out}");
+        assert!(
+            out.contains("policy = \"allow\"\n\n[[mcp]]\nname = \"third\""),
+            "{out}"
+        );
     }
 }

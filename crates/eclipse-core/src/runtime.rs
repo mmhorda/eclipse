@@ -7,7 +7,7 @@ use crate::message::Message;
 use crate::plugins::{self, Hooks, Plugins};
 use crate::provider::{ChatProvider, OpenAiProvider};
 use crate::session::SessionStore;
-use crate::tools::{Approver, ToolRegistry, ToolSource};
+use crate::tools::{Approver, ToolRegistry};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -544,11 +544,7 @@ fn base_registry(
         loaded.tools(workspace, cfg.tools.max_output_bytes, &builtin);
     problems.extend(plugin_problems);
     for offered in plugin_tools {
-        registry.register_with_source(
-            offered.tool,
-            offered.policy,
-            ToolSource::Plugin(offered.plugin),
-        );
+        registry.register_with_source(offered.tool, offered.policy, offered.source);
     }
 
     // The memory tool writes MEMORY.md, which is loaded into every later system prompt of the
@@ -599,6 +595,13 @@ fn base_registry(
     // `ToolSource::Skill` stays unused until there is an honest way for one to.
     registry.register(
         Arc::new(crate::tools_skills::SkillViewTool::new(roots.clone())),
+        crate::config::Policy::Allow,
+    );
+    // `#350`: the index can only fit so many skills, and a skill it could not name was invisible
+    // to the one reader that could have asked for it. `skill_search` is that reader's verb; it
+    // reads files and nothing else, so `allow`.
+    registry.register(
+        Arc::new(crate::tools_skills::SkillSearchTool::new(roots.clone())),
         crate::config::Policy::Allow,
     );
     if crate::skills::user_root(&roots).is_some() {
@@ -1558,7 +1561,8 @@ impl Agent {
         ));
         let mut loaded = plugins::load(&cfg.plugins_dirs(env), &cfg.plugins.enabled)
             .with_scripts_dir(cfg.scripts_dir(env))
-            .with_mcp(plugins::McpSettings::from_config(cfg));
+            .with_mcp(plugins::McpSettings::from_config(cfg))
+            .with_config_mcp(cfg.mcp.clone());
         let mut routes = Vec::with_capacity(chain.routes.len());
         for route in &chain.routes {
             let provider = OpenAiProvider::with_dial(

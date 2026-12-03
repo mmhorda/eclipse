@@ -416,6 +416,44 @@
   #cronlogs pre { margin:4px 0 0; white-space:pre-wrap; overflow-wrap:anywhere;
     font:12px/1.5 ui-monospace, monospace; color:var(--fg); }
   #cronlogs .more { color:var(--warn); font-size:11px; }
+  #mcp { display:block; width:100%; margin:0 0 8px; background:transparent; color:var(--dim);
+    border:1px solid var(--line); border-radius:8px; padding:5px 0; cursor:pointer; }
+  #mcp:hover, #mcp.on { color:var(--fg); border-color:var(--accent); }
+  main.mcp #log, main.mcp #stats, main.mcp #status, main.mcp #form,
+  main.mcp #thinkbar, main.mcp #notice, main.mcp #open { display:none; }
+  #mcppane { display:none; flex:1; overflow-y:auto; padding:16px 20px; }
+  main.mcp #mcppane { display:block; }
+  #mcppane h2 { font-size:15px; margin:0 0 2px; font-weight:600; }
+  #mcppane header { display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; margin-bottom:12px; }
+  #mcppane header small { color:var(--dim); font:11px ui-monospace, monospace; overflow-wrap:anywhere; }
+  #mcppane header .grow { flex:1; }
+  #mcppane button { background:transparent; color:var(--dim); border:1px solid var(--line);
+    border-radius:6px; padding:3px 9px; cursor:pointer; font:12px/1.4 inherit; }
+  #mcppane button:hover:not(:disabled) { color:var(--fg); border-color:var(--accent); }
+  #mcppane button:disabled { opacity:.45; cursor:default; }
+  #mcppane button.go { color:var(--accent); }
+  #mcppane button.bad:hover { color:var(--bad); border-color:var(--bad); }
+  #mcptable { width:100%; border-collapse:collapse; font-size:13px; }
+  #mcptable th { text-align:left; color:var(--dim); font-weight:normal; font-size:11px;
+    text-transform:uppercase; letter-spacing:.06em; border-bottom:1px solid var(--rule); padding:4px 8px 4px 0; }
+  #mcptable td { border-bottom:1px solid var(--line); padding:6px 8px 6px 0; vertical-align:top; }
+  #mcptable td.name { font-family:ui-monospace, monospace; color:var(--accent); overflow-wrap:anywhere; }
+  #mcptable td.when { color:var(--dim); white-space:nowrap; }
+  #mcptable td.cmd { font-family:ui-monospace, monospace; overflow-wrap:anywhere; color:var(--dim); }
+  #mcptable td.acts { text-align:right; white-space:nowrap; }
+  #mcptable td.acts button { margin-left:4px; padding:2px 7px; }
+  #mcptable tr.off td.name, #mcptable tr.off td.when { color:var(--dim); text-decoration:line-through; }
+  #mcptable td.state.ok { color:var(--ok); }
+  #mcptable td.state.failed { color:var(--bad); }
+  #mcpmsg { font-size:12px; min-height:1.2em; margin:0 0 10px; color:var(--dim); }
+  #mcpmsg.bad { color:var(--bad); }
+  #mcpform { border:1px solid var(--line); border-radius:8px; padding:12px; margin:14px 0; }
+  #mcpform label { display:block; color:var(--dim); font-size:12px; margin-bottom:8px; }
+  #mcpform input, #mcpform select { display:block; width:100%; margin-top:3px; background:var(--bg);
+    color:var(--fg); border:1px solid var(--line); border-radius:6px; padding:5px 8px;
+    font:13px/1.5 ui-monospace, monospace; }
+  #mcpform input:focus, #mcpform select:focus { outline:1px solid var(--accent); }
+  #mcpform .row { display:flex; gap:8px; margin-top:8px; }
 </style>
 </head>
 <body>
@@ -459,6 +497,8 @@
   </dialog>
   <button id="cron" type="button" aria-expanded="false"
           title="the jobs the timer runs — the same ones `eclipse cron` shows">scheduled jobs</button>
+  <button id="mcp" type="button" aria-expanded="false"
+          title="the MCP servers — the same ones `eclipse mcp list` shows">mcp servers</button>
   <form id="logout"><button type="submit">Sign out</button></form>
 </aside>
 <main>
@@ -514,6 +554,57 @@
       </div>
     </form>
     <div id="cronlogs" hidden></div>
+  </section>
+  <section id="mcppane" hidden aria-label="mcp servers">
+    <header>
+      <h2>mcp servers</h2>
+      <small id="mcpfile"></small>
+      <span class="grow"></span>
+      <button id="mcpnew" type="button">+ add server</button>
+      <button id="mcprefresh" type="button">refresh</button>
+    </header>
+    <div id="mcpmsg"></div>
+    <table id="mcptable">
+      <thead><tr><th>name</th><th>source</th><th>tools</th><th>command</th><th>state</th><th></th></tr></thead>
+      <tbody id="mcprows"></tbody>
+    </table>
+    <form id="mcpform" hidden>
+      <label>name
+        <input id="mp-name" autocomplete="off" spellcheck="false" placeholder="fs">
+      </label>
+      <label>transport
+        <select id="mp-transport">
+          <option value="">auto — a url means http, a command means stdio</option>
+          <option value="stdio">stdio — a process this build starts</option>
+          <option value="http">http — an endpoint this build posts to</option>
+        </select>
+      </label>
+      <label>url (http)
+        <input id="mp-url" autocomplete="off" spellcheck="false"
+               placeholder="http://127.0.0.1:18811/api/mcp">
+      </label>
+      <label>command (stdio)
+        <input id="mp-command" autocomplete="off" spellcheck="false" placeholder="npx">
+      </label>
+      <label>args (stdio, space-separated)
+        <input id="mp-args" autocomplete="off" spellcheck="false"
+               placeholder="-y @modelcontextprotocol/server-filesystem /srv/data">
+      </label>
+      <label>prefix (optional)
+        <input id="mp-prefix" autocomplete="off" spellcheck="false" placeholder="fs_">
+      </label>
+      <label>policy
+        <select id="mp-policy">
+          <option value="">ask — approve every call (the default)</option>
+          <option value="allow">allow — run without asking</option>
+          <option value="deny">deny — never run</option>
+        </select>
+      </label>
+      <div class="row">
+        <button type="submit" class="go" id="mcpsave">save</button>
+        <button type="button" id="mcpcancel">cancel</button>
+      </div>
+    </form>
   </section>
   <div id="log"></div>
   <div id="statsrow">
@@ -3163,12 +3254,19 @@
   // cannot forget the one it replaces.
   function setView(view) {
     const cron = view === 'cron';
+    const mcp = view === 'mcp';
     cronOpen = cron;
+    mcpOpen = mcp;
     cronPane.hidden = !cron;
+    mcpPane.hidden = !mcp;
     document.querySelector('main').classList.toggle('cron', cron);
+    document.querySelector('main').classList.toggle('mcp', mcp);
     cronBtn.classList.toggle('on', cron);
+    mcpBtn.classList.toggle('on', mcp);
     cronBtn.setAttribute('aria-expanded', String(cron));
+    mcpBtn.setAttribute('aria-expanded', String(mcp));
     if (cron) loadCron(); else cancelForm();
+    if (mcp) loadMcp(); else cancelMcpForm();
   }
 
   function showCron(open) { setView(open ? 'cron' : 'session'); }
@@ -3177,6 +3275,188 @@
   // While the pane is open: the same two files re-read every ten seconds, so a job that fired on
   // its schedule while you watched shows up without a reload.
   setInterval(() => { if (cronOpen) loadCron(true); }, 10000);
+
+  // ---------------------------------------------------------------------------------------
+  // MCP servers. The pane is a viewer and an editor of the same `[[mcp]]` entries the CLI
+  // lists: every button here calls a route that calls a `config::mcp_*` writer, and the page
+  // paraphrases nothing — a refusal shown here is the writer's own sentence, naming the line
+  // or the field. There is no ten-second poll on purpose: listing *starts* every server it
+  // shows (a row that says "12 tools" only ever comes from asking), so the rows refresh on a
+  // click and after a write, not behind the clock.
+  // ---------------------------------------------------------------------------------------
+  const mcpBtn = document.getElementById('mcp');
+  const mcpPane = document.getElementById('mcppane');
+  const mcpRows = document.getElementById('mcprows');
+  const mcpMsg = document.getElementById('mcpmsg');
+  const mcpFile = document.getElementById('mcpfile');
+  const mcpForm = document.getElementById('mcpform');
+  const mpName = document.getElementById('mp-name');
+  const mpTransport = document.getElementById('mp-transport');
+  const mpUrl = document.getElementById('mp-url');
+  const mpCommand = document.getElementById('mp-command');
+  const mpArgs = document.getElementById('mp-args');
+  const mpPrefix = document.getElementById('mp-prefix');
+  const mpPolicy = document.getElementById('mp-policy');
+  let mcpOpen = false;
+  let mcpServers = [];
+  let mcpBusy = new Set();   // server names whose test has not come back yet
+
+  function mcpSay(text, bad) {
+    mcpMsg.textContent = text || '';
+    mcpMsg.className = bad ? 'bad' : '';
+  }
+
+  function mcpCell(td, text, cls) {
+    td.textContent = text;
+    if (cls) td.className = cls;
+    return td;
+  }
+
+  // A fresh row from any route replaces the one it describes: the row is what the file and
+  // the server now say, so the page adopts it rather than keeping its own copy.
+  function replaceServer(row) {
+    const i = mcpServers.findIndex(s => s.name === row.name);
+    if (i >= 0) mcpServers[i] = row;
+    else mcpServers.push(row);
+    renderMcp();
+  }
+
+  function renderMcp() {
+    mcpRows.textContent = '';
+    if (!mcpServers.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 6;
+      td.className = 'when';
+      td.textContent = 'no MCP server is configured — “+ add server” writes the first entry';
+      tr.appendChild(td);
+      mcpRows.appendChild(tr);
+      return;
+    }
+    for (const s of mcpServers) {
+      const tr = document.createElement('tr');
+      if (s.disabled) tr.className = 'off';
+      tr.appendChild(mcpCell(document.createElement('td'), s.name, 'name'));
+      tr.appendChild(mcpCell(document.createElement('td'), s.source, 'when'));
+      tr.appendChild(mcpCell(document.createElement('td'),
+        s.disabled ? 'off' : (s.error ? 'failed' : String(s.tools)), 'when'));
+      tr.appendChild(mcpCell(document.createElement('td'), s.command, 'cmd'));
+      // The state cell answers "does it work": off, failed (with the reason as the title),
+      // ok — or, once `test` has run, what the server actually reported.
+      let state = s.disabled ? 'off' : (s.error ? 'failed' : 'ok');
+      if (s.tested && !s.disabled && !s.error) {
+        state = 'protocol ' + (s.protocol || '(not reported)') + ' · ' + s.tools + ' tool(s)';
+      }
+      const stateTd = mcpCell(document.createElement('td'), state,
+        'state ' + (s.error ? 'failed' : s.disabled ? '' : 'ok'));
+      if (s.error) stateTd.title = s.error;
+      tr.appendChild(stateTd);
+      const acts = document.createElement('td');
+      acts.className = 'acts';
+      const testing = mcpBusy.has(s.name);
+      const test = rowButton(testing ? 'testing…' : 'test',
+        'start it and report what it answers: the protocol, the tool count, or the reason it failed',
+        () => testServer(s.name), 'go');
+      test.disabled = testing || Boolean(s.disabled);
+      acts.appendChild(test);
+      acts.appendChild(rowButton(s.disabled ? 'on' : 'off',
+        s.disabled ? 'clear disabled, so the next run starts it' : 'write disabled = true; the entry stays',
+        () => toggleServer(s.name, s.disabled)));
+      acts.appendChild(rowButton('remove', 'delete the entry from config.toml',
+        () => removeServer(s.name), 'bad'));
+      tr.appendChild(acts);
+      mcpRows.appendChild(tr);
+    }
+  }
+
+  async function loadMcp(quiet) {
+    let r;
+    try { r = await fetch('/api/mcp'); } catch (e) { mcpSay('the dashboard is not answering', true); return; }
+    if (r.status === 401) return location.reload();
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) { mcpSay(data.error || ('could not read the entries (' + r.status + ')'), true); return; }
+    mcpServers = data.servers || [];
+    mcpFile.textContent = data.config_path || '';
+    renderMcp();
+    // A shadowed manifest entry is not a server's row, so it rides here — the same warnings
+    // `eclipse mcp list` prints above the table.
+    const problems = data.problems || [];
+    if (problems.length) mcpSay(problems.join(' · '));
+    else if (!quiet) mcpSay('');
+  }
+
+  async function toggleServer(name, wasDisabled) {
+    const r = await write('POST', '/api/mcp/' + encodeURIComponent(name) + '/enabled',
+      { enabled: wasDisabled });
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) return mcpSay(data.error || 'could not change it', true);
+    replaceServer(data);
+    mcpSay((wasDisabled ? 'enabled ' : 'disabled ') + name);
+  }
+
+  async function testServer(name) {
+    mcpBusy.add(name);
+    renderMcp();
+    let r;
+    try { r = await write('POST', '/api/mcp/' + encodeURIComponent(name) + '/test'); }
+    catch (e) { mcpBusy.delete(name); renderMcp(); return mcpSay('the dashboard is not answering', true); }
+    const data = await r.json().catch(() => ({}));
+    mcpBusy.delete(name);
+    if (!r.ok) { renderMcp(); return mcpSay(data.error || 'could not run the test', true); }
+    data.tested = true;
+    replaceServer(data);
+    mcpSay(data.error ? name + ': ' + data.error :
+      name + ' speaks protocol ' + (data.protocol || '(not reported)') +
+      ' and lists ' + data.tools + ' tool(s)');
+  }
+
+  async function removeServer(name) {
+    if (!confirm('remove the entry “' + name + '”? the other entries and their comments stay.')) return;
+    const r = await write('DELETE', '/api/mcp/' + encodeURIComponent(name));
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) return mcpSay(data.error || 'could not remove it', true);
+    mcpServers = mcpServers.filter(s => s.name !== name);
+    if (mpName.value.trim() === name) cancelMcpForm();
+    mcpSay('removed ' + name);
+    renderMcp();
+  }
+
+  function cancelMcpForm() {
+    mcpForm.hidden = true;
+    mcpForm.reset();
+  }
+
+  mcpForm.addEventListener('submit', async e => {
+    e.preventDefault();
+    const args = mpArgs.value.trim();
+    const body = {
+      name: mpName.value.trim(),
+      transport: mpTransport.value || null,
+      url: mpUrl.value.trim() || null,
+      command: mpCommand.value.trim() || null,
+      args: args ? args.split(/\s+/) : null,
+      prefix: mpPrefix.value.trim() || null,
+      policy: mpPolicy.value || null,
+    };
+    const r = await write('POST', '/api/mcp', body);
+    const data = await r.json().catch(() => ({}));
+    if (!r.ok) return mcpSay(data.error || 'could not save it', true);
+    cancelMcpForm();
+    replaceServer(data);
+    mcpSay('added ' + data.name + ' (' + data.source + ')');
+  });
+
+  document.getElementById('mcpcancel').addEventListener('click', cancelMcpForm);
+  document.getElementById('mcprefresh').addEventListener('click', () => loadMcp());
+  document.getElementById('mcpnew').addEventListener('click', () => {
+    cancelMcpForm();
+    mcpForm.hidden = false;
+    mpName.focus();
+  });
+
+  function showMcp(open) { setView(open ? 'mcp' : 'session'); }
+
+  mcpBtn.addEventListener('click', () => showMcp(!mcpOpen));
 
   // The server-rendered rows carry no actions (no JavaScript ran to build them), so the list is
   // read back once on load and from then on it is the API's.

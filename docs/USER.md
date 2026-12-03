@@ -1203,9 +1203,30 @@ reaches into your home directory through it would be in the system prompt with n
 approve. The global `AGENT.md` in your profile is yours, so it may point anywhere. A context
 file larger than 1 MB is read only up to that point.
 
-**What gets injected.** The configured `[agent] system_prompt` first, then the `AGENT.md`
-files, then any plugin prompt fragments, then `USER.md`, then `MEMORY.md`, then the skills index
-(see [Skills](#skills)). Each file layer is labelled with its own path:
+**What gets injected.** The configured `[agent] system_prompt` first, then the standing **prompt
+blocks** in force, then the `AGENT.md` files, then any plugin prompt fragments, then `USER.md`, then
+`MEMORY.md`, then the skills index (see [Skills](#skills)).
+
+**The standing blocks.** `[agent] prompt_blocks` decides which of the built-in guidance blocks ride
+in the prompt:
+
+```toml
+[agent]
+prompt_blocks = "auto"     # the default
+# prompt_blocks = "off"    # the sentence and the context files, nothing else
+# prompt_blocks = ["task-completion", "parallel-tool-calls"]
+```
+
+`auto` takes every block whose gate matches `[provider] model`: `task-completion` and
+`parallel-tool-calls` for every model, then `tool-use-enforcement` and `execution-guidance` for the
+families they were written for (gpt/codex, qwen, deepseek, glm, grok, muse), and
+`google-operational` instead of `execution-guidance` for Gemini and Gemma. A model no block claims
+gets the first two and nothing else. A list takes exactly the names it holds, whatever the model; a
+name this build does not ship is a config error rather than a silent no-op. `off` sends neither —
+the prompt is then the sentence and the files, which is what it was before these blocks existed.
+`eclipse config check` prints the line that answers "what is my model being told", by name.
+
+Each file layer is labelled with its own path:
 
 ```
 ## AGENT.md (/home/you/repo/AGENT.md)
@@ -1306,9 +1327,16 @@ So a profile's `backup-notes` replaces the shared one, and a project can replace
 paragraph on how to load one, as the last layer after `MEMORY.md`. `[skills] index_budget_chars`
 (default 4000, 0 for no cap) limits the whole block. When there are too many skills for it,
 the last entries are dropped — workspace skills are kept first, then the profile's, then
-plugins', then shared ones, alphabetically within each — and `eclipse context show` names every
-one it left out. A dropped skill can still be loaded by name; it is only missing from the list.
-Nothing is ever cut in half to make it fit.
+plugins', then shared ones, alphabetically within each. Nothing is ever cut in half to make it fit.
+
+**A skill that did not fit is not invisible.** The index ends with one line saying how many were
+left out and how to reach them — `(12 more skill(s) exist but did not fit here; call skill_search
+with words from the task to find them, then skill_view the one that fits.)` — so the model knows a
+skill exists that it cannot see (`#350`). `skill_search` is keyword search over every skill's name,
+description and tags, including the ones the index dropped; it answers with the same
+`- name: description` lines the index uses, and a miss says how many skills it looked at rather
+than "nothing found". `eclipse doctor` warns when the index fits fewer skills than exist, naming
+the count and the knob, and `eclipse context show` names every skill it left out.
 
 **A broken skill is reported, not ignored.** A skill with no `name`, a frontmatter fence that
 never closes, an empty body, a file that is not UTF-8, a `SKILL.md` that is a directory, or a
@@ -2085,6 +2113,12 @@ note: this session only — `--global high` writes config.toml and starts the ne
   the second, so it now says so.
 - **`none` is the off switch** on the backends that have one. So is `minimal` mapped to it where a
   vendor says so.
+- **`omit` sends no reasoning field at all.** `none` turns thinking off; `omit` puts no field on the
+  wire and leaves the endpoint's own default in charge. Since an absent `reasoning_effort` now means
+  the shipped `medium`, `omit` is the only way to say "send nothing" — `/reasoning omit` for this
+  session, `reasoning_effort = "omit"` in the file, or `default = "omit"` in a provider profile. It
+  is not an off switch, and it is never sent as a level: a backend that takes no field at all is
+  told nothing, whatever word you used.
 - **What the level becomes is the backend's answer, not this verb's.** Each provider profile
   declares a vocabulary and a clamp, and the report says `xhigh → sends high` rather than echoing
   the request. A backend that only switches thinking on and off says `no levels`; one that was
@@ -2416,8 +2450,33 @@ tool can be **deferred** — registered, callable, and simply not described:
 ```toml
 [tools]
 deferred = ["shell", "patch"]
-# "*" defers everything; a trailing "*" is a prefix: "mcp_github_*"
+# "*" defers everything; a trailing "*" is a prefix.
 ```
+
+A pattern is matched against a tool's **name** *and* its **source** (`builtin`, `plugin:<name>`,
+`plugin:mcp:<server>`). That is how "every MCP tool" is spelled — MCP tools keep the name their
+server published (`mcp_github_list_issues` is the server's, not Eclipse's), so they cannot be
+deferred by name:
+
+```toml
+[tools]
+deferred = ["plugin:mcp:*"]   # the shipped default (`#351`)
+```
+
+**MCP is deferred out of the box.** An MCP server is where forty tools come from, and forty
+descriptions in every request is thousands of tokens of promise on every turn, so the default does
+it for you: those tools stay registered and callable, the model reaches them with `tool_search`
+then `tool_call`, and `eclipse tools list` shows them as `deferred`. Un-defer them by naming
+something else (or nothing). A *source* pattern that matches nothing is not reported as a typo —
+`plugin:mcp:*` on a box with no MCP server is a filter over an empty set, and warning on every run
+would train you to ignore the warning. A *name* pattern that matches nothing (`note_*`, `shellish`)
+is still a mistake in the file and is still reported.
+
+`eclipse doctor` prints what the tool schemas cost per turn and which source they came from —
+`18187 chars of schema in every request from 39 tool(s) (builtin 14 …, plugin:manytools 25 …)` —
+and warns (with a `fix:` naming the heaviest source) once a plugin or MCP server has pushed it past
+twenty tools or past four thousand characters of its own. A stock install is fourteen built-ins and
+no warning.
 
 Three tools exist to reach them, and are registered only if something is deferred:
 
@@ -3220,8 +3279,22 @@ ignored.
 
 ### MCP servers: `[[mcp]]`
 
-An [MCP](https://modelcontextprotocol.io) server speaks JSON-RPC over stdin/stdout and can offer
-dozens of tools, so it is declared **once per server** rather than once per tool:
+An [MCP](https://modelcontextprotocol.io) server speaks JSON-RPC — over stdin/stdout, or over HTTP —
+and can offer dozens of tools, so it is declared **once per server** rather than once per tool.
+
+An entry lives in one of two places, and both feed the same loader: a plugin's `plugin.toml`
+(hand-written, shipped with the plugin) or `config.toml` (yours, on this machine). Everything below
+applies in either. Which one a server came from is in its tools' source — `plugin:mcp:fs` or
+`config:mcp:fs` — and in `eclipse mcp list`.
+
+```toml
+# config.toml: the same entry, without a plugin around it
+[[mcp]]
+name = "fs"
+transport = "http"                              # "stdio" (default) or "http"
+url = "http://127.0.0.1:18811/api/mcp"          # required for http; `command` is refused
+```
+
 
 ```toml
 name = "mcp-files"
@@ -3240,10 +3313,98 @@ override = true                                 # only to replace a built-in of 
 disabled = false
 ```
 
+`eclipse mcp list` is the surface for all of this — one row per server with where it is declared, the
+command it would run, its policy and prefix, and how many tools it contributed:
+
+```text
+$ eclipse mcp list
+mcp: 2 server(s), 1 declared in config.toml
+
+NAME   SOURCE             TOOLS  COMMAND
+fs     config:mcp:fs      12     npx -y @modelcontextprotocol/server-filesystem /srv/data
+ghost  plugin:mcp:ghost   failed /nonexistent/mcp-binary
+       could not start `...`: No such file or directory
+```
+
+`failed` is a distinct answer from `0`: a server that will not start says so with the reason, where
+before it looked exactly like one that was never configured. `eclipse mcp test <name>` goes one step
+further and prints what the server actually answered — the protocol version it speaks, its own name
+and version, and the tools it listed on the spot. A name nobody configured is an error, not an empty
+table. `--json` on either verb gives the same rows to a script.
+
+### Managing servers without editing the file
+
+Four verbs write `config.toml` for you, and every one of them edits *only its own entry*: a comment
+you wrote above an entry, and every other entry, comes back byte for byte. Each one re-reads the file
+before it saves, so a change that would not load is refused instead of written.
+
+```console
+$ eclipse mcp add fs --command npx --arg=-y --arg @modelcontextprotocol/server-filesystem --prefix fs_
+added mcp:fs (stdio) in ~/.eclipse/config.toml
+
+$ eclipse mcp add home --url http://127.0.0.1:18811/api/mcp --prefix ha_ --policy allow
+added mcp:home (http) in ~/.eclipse/config.toml
+
+$ eclipse mcp disable fs
+disabled mcp:fs in ~/.eclipse/config.toml
+note: its entry is still in the file; `eclipse mcp remove fs` would delete it
+
+$ eclipse mcp remove home
+removed mcp:home from ~/.eclipse/config.toml
+```
+
+`--url` alone means an HTTP server and `--command` alone a stdio one, so the common cases are one
+flag; `--transport` says so explicitly when it matters. `--policy` is `ask` (the default), `allow` or
+`deny`; `--token-env` names the variable holding a bearer token and never the token itself;
+`--timeout` is the per-call ceiling. A duplicate name is refused with the line it is on, and an entry
+that makes no sense — an `http` server with a `command`, because the two transports do not share
+fields — is refused by the same check the loader runs, before anything is written.
+
+`disable` writes `disabled = true` into the entry instead of deleting it, and `mcp list` shows `off`:
+a server that is switched off is not started by the agent *or* by the listing.
+
+**The dashboard can do this too.** The *mcp servers* button in the sidebar opens a pane with one row
+per server — name, source, tool count, command, and whether it is off or failed — and a button for
+each thing the verbs do: switch an entry's `disabled` flag, test one server and show what it actually
+answered (the protocol it speaks and the tools it listed, or the reason it did not), add a new entry
+from a form, and remove one. Every button writes `config.toml` through the same writers as the verbs
+above, under the same lock as every other setting, so the page and `eclipse mcp` cannot disagree
+about what the file says.
+
+**A name declared in both places is the config's.** Your `config.toml` is a decision about this
+machine; a manifest is a file a plugin shipped. The manifest entry is ignored rather than started
+beside it, and the warning says which plugin lost:
+
+```text
+warning: plugin `notes-pack`: mcp `notes` is also declared in config.toml, which wins; the
+manifest entry is ignored
+```
+
+*A server that speaks HTTP instead* (`#502`) names a URL rather than a process:
+
+```toml
+[[mcp]]
+name = "homeassistant"
+transport = "http"                              # the default is "stdio"
+url = "http://192.168.1.125:8123/api/mcp"
+token_env = "HA_TOKEN"                          # the *name* of a variable, never the token
+policy = "ask"
+```
+
+`transport`, `url` and `token_env` are the three keys the transport adds. `url` is required for
+`http` and refused on stdio; `command`/`args` are the other way round. An entry that mixes them is
+refused at load with a message naming both, rather than half-working. `token_env` holds the name of
+an environment variable: the manifest never carries a secret, and a variable that is not set is an
+error naming it rather than a 401 that looks like the server's fault. Streamable HTTP is what this
+build speaks — one `POST` per message, `Mcp-Session-Id` carried once the server issues one, and an
+answer that may be a JSON body or an event stream. Legacy SSE (`GET /sse`) is not implemented; Home
+Assistant and everything else current speaks Streamable HTTP.
+
 What to expect:
 
-- The server is started once, on the first call, and kept for the life of the process; it is
-  stopped when the agent exits. `eclipse run` therefore pays the server's start-up once.
+- A stdio server is started once, on the first call, and kept for the life of the process; it is
+  stopped when the agent exits. `eclipse run` therefore pays the server's start-up once. An HTTP
+  server has no process: the handshake happens once per run and its session id is reused.
 - Each tool the server lists becomes a normal tool: it appears in `eclipse tools list` and
   `eclipse tools schema`, is offered to the model, and passes through the same policy, approval
   prompt, hooks and `disabled` list as anything else. Its `source` is `plugin:mcp:<name>`, so a
@@ -3283,8 +3444,9 @@ hangs at startup, or when a run must not pay for a process it will not use. It i
 every command that builds a registry, `cron` included — a scheduled job never spawns a server the
 flag excluded.
 
-Deliberately out of scope: MCP resources, prompts, sampling, and the HTTP/SSE transport. This build
-imports *tools*; a plugin is a process, and a process is what stdio gives you.
+Deliberately out of scope: MCP resources, prompts, sampling, OAuth discovery, and the legacy SSE
+transport. This build imports *tools*; Streamable HTTP is in (`transport = "http"`, `#502`) because
+a server that speaks only HTTP is otherwise unreachable, and OAuth waits for a target that needs it.
 
 ### What a tool command receives
 

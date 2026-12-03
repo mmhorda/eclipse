@@ -179,17 +179,22 @@ pub enum ToolSource {
     Builtin,
     /// A `kind = "tool"` plugin. The name is the plugin directory's name.
     Plugin(String),
+    /// A server `config.toml` declares under `[[mcp]]` (`#352`). The name is `mcp:<server>`, so the
+    /// label reads `config:mcp:<server>` — beside `plugin:mcp:<server>`, because which file the
+    /// entry lives in is exactly what this label is for.
+    Config(String),
     /// A tool a skill provides. Nothing registers one: M4 skills are Markdown the model reads,
     /// not code Eclipse runs, so the variant is kept for the listing and left unused.
     Skill(String),
 }
 
 impl ToolSource {
-    /// `builtin`, `plugin:<name>` or `skill:<name>` — one spelling, used everywhere.
+    /// `builtin`, `plugin:<name>`, `config:<name>` or `skill:<name>` — one spelling, everywhere.
     pub fn label(&self) -> String {
         match self {
             Self::Builtin => "builtin".to_string(),
             Self::Plugin(name) => format!("plugin:{name}"),
+            Self::Config(name) => format!("config:{name}"),
             Self::Skill(name) => format!("skill:{name}"),
         }
     }
@@ -519,17 +524,34 @@ impl ToolRegistry {
     /// Called once, after everything is registered, for the same reason as [`Self::disable`]:
     /// a plugin's name is only known once plugins have loaded. Returns the patterns that matched
     /// nothing, so a typo is reported rather than silently doing nothing.
+    ///
+    /// Defer by name or by **source** (`#351`).
+    ///
+    /// A pattern is matched against a tool's name and against its source label — `builtin`,
+    /// `plugin:<name>`, `plugin:mcp:<server>` — because that is the only way to say "every MCP
+    /// tool" without renaming them. MCP tools keep the name the server published (the `#373`
+    /// rule), so `mcp_*` would match nothing; `plugin:mcp:*` is the spelling that says what it
+    /// means, and it is the shipped default.
+    ///
+    /// A **source filter** that matches nothing is not a typo: `plugin:mcp:*` on a box with no MCP
+    /// server is a filter over an empty set, and warning on every run would train the reader to
+    /// ignore the warning. Source labels are the patterns that carry a `:` (`plugin:mcp:*`,
+    /// `plugin:greeter`); a plain name pattern that matches nothing — `note_*`, `shellish` — is
+    /// still a mistake in the file and is still reported.
     pub fn defer(&mut self, patterns: &[String]) -> Vec<String> {
         let mut unknown = Vec::new();
         let mut deferred = Vec::new();
         for pattern in patterns {
             let matched: Vec<String> = self
                 .tools
-                .keys()
-                .filter(|name| matches_pattern(pattern, name))
-                .cloned()
+                .iter()
+                .filter(|(name, entry)| {
+                    matches_pattern(pattern, name)
+                        || matches_pattern(pattern, &entry.source.label())
+                })
+                .map(|(name, _)| name.clone())
                 .collect();
-            if matched.is_empty() {
+            if matched.is_empty() && !pattern.contains(':') {
                 unknown.push(pattern.clone());
             }
             deferred.extend(matched);
@@ -2003,6 +2025,45 @@ mod tests {
         async fn call(&self, args: Value) -> Result<String, ToolError> {
             Ok(str_arg(&args, "text")?.to_string())
         }
+    }
+
+    /// `#351`: a pattern is matched against a tool's name *and* its source, because an MCP tool
+    /// keeps the name its server published and so cannot be deferred by name.
+    #[test]
+    fn a_pattern_matches_a_source_as_well_as_a_name() {
+        let mut registry = ToolRegistry::new(4096);
+        registry.register(Arc::new(Echo), Policy::Allow);
+        registry.register_with_source(
+            Arc::new(Other),
+            Policy::Allow,
+            ToolSource::Plugin("mcp:homeassistant".into()),
+        );
+        let unknown = registry.defer(&["plugin:mcp:*".to_string()]);
+        assert!(unknown.is_empty(), "a wildcard that matches is not a typo");
+        let described = registry.descriptors();
+        let deferred: Vec<&str> = described
+            .iter()
+            .filter(|d| d.deferred)
+            .map(|d| d.name.as_str())
+            .collect();
+        assert_eq!(deferred, ["other"], "the MCP tool, not the built-in");
+        // Deferring registers the three that reach it, and only then.
+        let names: Vec<String> = registry.names();
+        assert!(names.iter().any(|n| n == "tool_search"), "{names:?}");
+
+        // A wildcard over a source that has no tools is a filter with an empty set, not a typo.
+        let mut bare = ToolRegistry::new(4096);
+        bare.register(Arc::new(Echo), Policy::Allow);
+        assert!(bare.defer(&["plugin:mcp:*".to_string()]).is_empty());
+        assert!(
+            !bare.names().iter().any(|n| n == "tool_search"),
+            "nothing deferred, nothing registered to reach it"
+        );
+        // A name pattern that matches nothing is still a typo, wildcard or not, and says so.
+        assert_eq!(bare.defer(&["nosuchtool".to_string()]), ["nosuchtool"]);
+        assert_eq!(bare.defer(&["note_*".to_string()]), ["note_*"]);
+        // A source filter over nothing is not: that is the shipped default on a box with no MCP.
+        assert!(bare.defer(&["plugin:nowhere:*".to_string()]).is_empty());
     }
 
     struct Other;
