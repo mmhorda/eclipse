@@ -92,6 +92,15 @@ impl Preset {
     }
 }
 
+/// The word a policy is written as — in the config file, and in this wizard's summary.
+fn policy_word(p: config::Policy) -> &'static str {
+    match p {
+        config::Policy::Deny => "deny",
+        config::Policy::Ask => "ask",
+        config::Policy::Allow => "allow",
+    }
+}
+
 /// One answered question, or `None` when stdin ended (Ctrl-D, or a script that gave fewer
 /// answers than the wizard asked for).
 fn ask(prompt: &str, default: Option<&str>) -> Result<Option<String>> {
@@ -185,12 +194,13 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
             (Some(c), "provider", "base_url") => Some(c.provider.base_url.clone()),
             (Some(c), "provider", "model") => Some(c.provider.model.clone()),
             (Some(c), "provider", "profile") => c.provider.profile.clone(),
-            (Some(c), "tools", "shell") => Some(
-                match c.tools.shell {
-                    config::Policy::Deny => "deny",
-                    config::Policy::Ask => "ask",
-                    config::Policy::Allow => "allow",
-                }
+            (Some(c), "tools", key) => Some(
+                policy_word(match key {
+                    "shell" => c.tools.shell,
+                    "read_file" => c.tools.read_file,
+                    "write_file" => c.tools.write_file,
+                    _ => c.tools.fetch,
+                })
                 .to_string(),
             ),
             _ => config::toml_value(&base, section, key),
@@ -294,8 +304,8 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
 
     // 4. Wire profile: how the request is spelled for this backend.
     let profile_labels = ["openai", "llamacpp"];
-    let profile_default =
-        usize::from(current("provider", "profile").as_deref() == Some("llamacpp"));
+    let saved_profile = current("provider", "profile");
+    let profile_default = usize::from(saved_profile.as_deref() == Some("llamacpp"));
     let Some(p) = ask_choice(
         "\nWire profile (1 = any OpenAI-compatible server, 2 = llama.cpp)",
         &profile_labels,
@@ -304,7 +314,13 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
     else {
         return Ok(Outcome::Cancelled);
     };
-    let profile = profile_labels[p];
+    // Enter is not an answer. `[provider] profile` also accepts a name a plugin declares, and
+    // this question can only offer the two this build knows, so writing the label back replaced
+    // a working profile with `openai` on a second run (#586).
+    let profile = match (&saved_profile, p == profile_default) {
+        (Some(saved), true) => saved.clone(),
+        _ => profile_labels[p].to_string(),
+    };
 
     // 5. How much the model may do on its own.
     let presets = [Preset::Standard, Preset::ReadOnly, Preset::Trusting];
@@ -322,6 +338,12 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
         return Ok(Outcome::Cancelled);
     };
     let preset = presets[pi];
+    // A preset is a decision; Enter is not. The default is derived from `tools.shell` alone, so
+    // the other three policies in `Preset::policies` are guessed from one value — writing them all
+    // flattened a hand-set `deny` back to `ask` on a second run (#586). Accepting the offered
+    // preset leaves every policy as the file has it; choosing a different one still writes all
+    // four, because that is what choosing a preset means.
+    let rewrite_policies = pi != preset_default;
 
     // 6. The dashboard is a second binary; this only decides whether it is set up. It reads
     // the base config, so a profile has nothing to say about it.
@@ -338,14 +360,16 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
     let mut text = base.clone();
     text = config::toml_set_string(&text, "provider", "base_url", &base_url);
     text = config::toml_set_string(&text, "provider", "model", &model);
-    text = config::toml_set_string(&text, "provider", "profile", profile);
+    text = config::toml_set_string(&text, "provider", "profile", &profile);
     if key_to_use.is_some() {
         // The secret stays in .env; the config only names the variable, so the file remains
         // safe to paste into a bug report.
         text = config::toml_set_string(&text, "provider", "api_key_env", "ECLIPSE_API_KEY");
     }
-    for (name, policy) in preset.policies() {
-        text = config::toml_set_string(&text, "tools", name, policy);
+    if rewrite_policies {
+        for (name, policy) in preset.policies() {
+            text = config::toml_set_string(&text, "tools", name, policy);
+        }
     }
     // Nothing is written until the result parses the way the loader parses a file. For a
     // profile the overlay wins over the base, so a key the overlay carries is the key the
@@ -401,7 +425,17 @@ pub async fn run(target: &Target, verbose: bool) -> Result<Outcome> {
     println!("    server    {base_url}");
     println!("    model     {model}");
     println!("    profile   {profile}");
-    println!("    tools     {}", preset.label());
+    if rewrite_policies {
+        println!("    tools     {}", preset.label());
+    } else {
+        // Nothing was rewritten, so the preset's name would describe a guess and not the file.
+        // Say what is actually in force instead (#586).
+        let kept: Vec<String> = ["read_file", "write_file", "shell", "fetch"]
+            .into_iter()
+            .filter_map(|name| current("tools", name).map(|p| format!("{name} {p}")))
+            .collect();
+        println!("    tools     kept ({})", kept.join(", "));
+    }
     println!(
         "    api key   {}",
         match (&typed_key, &saved_key) {

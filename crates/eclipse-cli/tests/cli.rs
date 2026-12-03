@@ -2139,6 +2139,56 @@ fn setup_keeps_the_token_and_everything_it_was_not_asked_about() {
 }
 
 #[test]
+fn setup_keeps_a_deny_policy_and_a_profile_it_cannot_name() {
+    let home = tempfile::tempdir().unwrap();
+    let (base, server) = serve_models_and_replies(&["small"], "ok", 1);
+    let answers = format!("{base}\n\n1\n1\n1\ny\n");
+    assert!(run_with_stdin(home.path(), &["setup"], &answers)
+        .status
+        .success());
+    server.join().unwrap();
+
+    // Two things the wizard's own questions cannot express, written by hand: a tool it will not
+    // offer (`write_file`/`fetch` denied) and a wire profile a plugin declares, which this build
+    // cannot name and so used to overwrite with `openai` (#586).
+    let cfg = home.path().join(".eclipse/config.toml");
+    let hand_set = std::fs::read_to_string(&cfg)
+        .unwrap()
+        .replace("write_file = \"ask\"", "write_file = \"deny\"")
+        .replace("fetch = \"ask\"", "fetch = \"deny\"")
+        .replace("profile = \"openai\"", "profile = \"acme\"");
+    assert!(hand_set.contains("write_file = \"deny\""), "{hand_set}");
+    assert!(hand_set.contains("profile = \"acme\""), "{hand_set}");
+    std::fs::write(&cfg, &hand_set).unwrap();
+
+    // Second run, and every answer is Enter: nothing was decided, so nothing may be rewritten.
+    let (base2, _server2) = serve_models_and_replies(&["small"], "ok", 1);
+    let _ = base2;
+    let out = run_with_stdin(home.path(), &["setup"], "\n\n\n\n\n\n");
+    assert!(out.status.success(), "{out:?}");
+
+    let text = std::fs::read_to_string(&cfg).unwrap();
+    assert!(
+        text.contains("write_file = \"deny\""),
+        "a hand-set deny survives Enter: {text}"
+    );
+    assert!(
+        text.contains("fetch = \"deny\""),
+        "a hand-set deny survives Enter: {text}"
+    );
+    assert!(
+        text.contains("profile = \"acme\""),
+        "the profile a plugin declares survives Enter: {text}"
+    );
+    // And the summary does not claim a preset it did not apply.
+    let out_text = stdout(&out);
+    assert!(
+        out_text.contains("tools     kept ("),
+        "the summary says what is in force: {out_text}"
+    );
+}
+
+#[test]
 fn bare_eclipse_with_nothing_configured_says_what_to_do_and_does_not_hang() {
     let home = tempfile::tempdir().unwrap();
     // No stdin at all: this is the cron/pipe case, and it must fail fast rather than block.
