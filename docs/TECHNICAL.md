@@ -1575,15 +1575,27 @@ hello is one problem at startup, not a mystery on the first call.
 **The `[[mcp]]` writer works on line ranges, not the parsed document** (`#352`). An entry is an
 array-of-tables *block*, so `toml_set_value` (one key in one section) cannot reach it, and
 re-rendering the file from the parsed config would delete every comment a person wrote — the exact
-thing `toml_set_value` exists to avoid. So `config::mcp_add` / `mcp_remove` / `mcp_set_disabled` find
-the block spans (header to the next header), edit only the one they were asked about, and hand the
-result to the same guard `settings::set_in_text` uses: `parse_text`, then read the entry back and
-refuse if it is not what was asked.
+thing `toml_set_value` exists to avoid. So `config::mcp_add` / `mcp_remove` /
+`mcp_set_disabled` / `mcp_update` find the block spans (header to the next header), edit only the one
+they were asked about, and hand the result to the same guard `settings::set_in_text` uses:
+`parse_text`, then read the entry back and refuse if it is not what was asked.
+
+**`mcp_update` diffs two renderings, not two forms** (`#517`). An edit is not a remove and an add:
+that would re-format a hand-written entry and delete the comments inside it. The writer parses the
+entry the file declares, hands it to the caller's `change` closure, renders *both* specs through
+`render_mcp_entry`, and then compares them key by key — an unchanged key keeps the file's own line
+byte for byte, a changed one is replaced in place, a key cleared to its default loses its line, and a
+new key is appended in the renderer's order. A multi-line value (an `args = [` array written one item
+per line) is one group, found by bracket depth, so it is replaced whole or not at all. A line that
+names no key — a comment, a blank, a continuation — is never dropped. The caller's closure starts
+from the file's entry, which is what keeps a key the form does not show (`disabled`, `env`,
+`policies`) from being cleared by a surface that has no input for it.
 
 **The dashboard's MCP pane is a second surface on these same writers** (`#352`). `GET /api/mcp`
 lists through `mcp_report` — the very load `eclipse mcp list` performs, so a row on the page is
-never a second implementation of "what is configured" — and every write (the add form, the row's
-enable switch, the remove button) runs `config::mcp_add` / `mcp_set_disabled` / `mcp_remove` inside
+never a second implementation of "what is configured" — and every write (the add form, the edit form's
+`PUT /api/mcp/:name`, the row's enable switch, the remove button) runs `config::mcp_add` /
+`mcp_update` / `mcp_set_disabled` / `mcp_remove` inside
 the `#399` config write lock, the same lock every other setting write takes. One writer per edit and
 one lock per file: the pane cannot save what the CLI would refuse, and the two surfaces cannot
 overwrite each other's in-flight edit or drift into two meanings of one row.
@@ -1599,6 +1611,13 @@ rather than by reading:
 
 `mcp_report` does not start a `disabled` entry: describing a server is not a reason to run it, and a
 server that would fail is a `failed` row that says nothing about the entry being switched off.
+
+**A token is named, resolved and never printed** (`#516`, `#517`). `Spec::token` reads the variable
+`token_env` names from the process environment first and from the config's `Dotenv.values` second —
+the rule `doctor` and `auth::Credentials::resolve` use for every other credential — and
+`Spec::token_source` is the same lookup reduced to the four words a row can carry (`none`, `env`,
+`.env`, `unset`). The listing prints the word, `mcp test` prints the variable and the word, and the
+token itself goes only to the `Authorization` header; no error message carries it.
 
 **A dead server's pipe must not be able to kill the process.** The CLI sets `SIGPIPE` to `SIG_DFL` so
 that `eclipse … | head` exits quietly; the consequence is that a write to a pipe whose reader is gone

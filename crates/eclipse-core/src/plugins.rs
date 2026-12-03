@@ -352,6 +352,12 @@ pub struct McpServerState {
     pub owner: String,
     /// `command arg arg`, or `http <url>` — the one line a reader needs to recognise the entry.
     pub command: String,
+    /// The entry's own fields, for a surface that *edits* rather than reads it (`#517`): a form
+    /// that opens with what the file says cannot be built from the display line above.
+    pub transport: crate::mcp::Transport,
+    pub program: String,
+    pub args: Vec<String>,
+    pub url: Option<String>,
     pub policy: Policy,
     pub prefix: String,
     pub timeout_secs: u64,
@@ -360,6 +366,12 @@ pub struct McpServerState {
     /// one is a server that started and offers nothing.
     pub tools: usize,
     pub error: Option<String>,
+    /// The variable `token_env` names, when the entry asks for a bearer token. A name, never a
+    /// value; a listing prints it beside the word for whether it resolves (`#517`).
+    pub token_env: Option<String>,
+    /// Whether that variable resolves now — `none`, `env`, `.env` or `unset` — so a server that
+    /// cannot authenticate says so *where it is listed*, not only when somebody presses *test*.
+    pub token: crate::mcp::TokenSource,
     /// What the server answered `initialize` with: the protocol version it speaks, and its own
     /// name and version. `None` when it never got that far.
     pub protocol: Option<String>,
@@ -657,6 +669,10 @@ impl Plugins {
                 source: server.source,
                 owner: server.owner,
                 command: describe_command(server.spec),
+                transport: server.spec.transport,
+                program: server.spec.command.clone(),
+                args: server.spec.args.clone(),
+                url: server.spec.url.clone(),
                 policy: server.spec.policy,
                 prefix: server.spec.prefix.clone(),
                 timeout_secs: server
@@ -665,6 +681,8 @@ impl Plugins {
                     .or_else(|| self.mcp.map(|d| d.as_secs()))
                     .unwrap_or(0),
                 disabled: server.spec.disabled,
+                token_env: server.spec.token_env.clone(),
+                token: server.spec.token_source(&self.secrets),
                 tools,
                 error,
                 protocol: field("protocolVersion"),
@@ -1464,6 +1482,43 @@ mod tests {
                  policy = \"allow\"\n"
             ),
         );
+    }
+
+    /// `#517`: the word a listing prints comes from the same lookup the connection uses — so a
+    /// token kept in `.env` reads `.env`, and one nothing sets reads `unset` beside the entry it
+    /// will doom, without anybody pressing *test*. Both entries are `disabled`, so no process is
+    /// started to learn this.
+    #[test]
+    fn a_listing_says_where_a_token_env_resolves() {
+        let tmp = tempfile::tempdir().unwrap();
+        // Names built at run time, so they stay test details rather than variables the build is
+        // documented to read (`every_environment_variable_the_build_reads_is_classified`).
+        let kept = format!("ECLIPSE_TEST_LIST_{}", "TOKEN");
+        let absent = format!("{kept}_UNSET");
+        std::env::remove_var(&kept);
+        std::env::remove_var(&absent);
+        let mut cfg = crate::config::parse_text(&format!(
+            "[[mcp]]\nname = \"ha\"\ntransport = \"http\"\n\
+             url = \"http://127.0.0.1:9/api/mcp\"\ntoken_env = \"{kept}\"\ndisabled = true\n\n\
+             [[mcp]]\nname = \"dead\"\ntransport = \"http\"\n\
+             url = \"http://127.0.0.1:9/api/mcp\"\ntoken_env = \"{absent}\"\ndisabled = true\n"
+        ))
+        .unwrap();
+        // The config loader's own values, which is where `.env` lands.
+        cfg.dotenv.values.insert(kept.clone(), "kept".to_string());
+
+        let loaded = load(&[], &[]).with_config_mcp(&cfg);
+        let (rows, _) = loaded.mcp_report(tmp.path());
+        let row = |name: &str| {
+            rows.iter()
+                .find(|r| r.name == name)
+                .unwrap_or_else(|| panic!("{name} is not listed: {rows:?}"))
+        };
+        assert_eq!(row("ha").token_env.as_deref(), Some(kept.as_str()));
+        assert_eq!(row("ha").token, crate::mcp::TokenSource::Dotenv);
+        assert_eq!(row("ha").token.as_str(), ".env");
+        assert_eq!(row("dead").token, crate::mcp::TokenSource::Unset);
+        assert_eq!(row("dead").token.as_str(), "unset");
     }
 
     /// `#352`: the config is a second provider for `[[mcp]]`, and it wins a name clash — a server
