@@ -2450,8 +2450,33 @@ tool can be **deferred** — registered, callable, and simply not described:
 ```toml
 [tools]
 deferred = ["shell", "patch"]
-# "*" defers everything; a trailing "*" is a prefix: "mcp_github_*"
+# "*" defers everything; a trailing "*" is a prefix.
 ```
+
+A pattern is matched against a tool's **name** *and* its **source** (`builtin`, `plugin:<name>`,
+`plugin:mcp:<server>`). That is how "every MCP tool" is spelled — MCP tools keep the name their
+server published (`mcp_github_list_issues` is the server's, not Eclipse's), so they cannot be
+deferred by name:
+
+```toml
+[tools]
+deferred = ["plugin:mcp:*"]   # the shipped default (`#351`)
+```
+
+**MCP is deferred out of the box.** An MCP server is where forty tools come from, and forty
+descriptions in every request is thousands of tokens of promise on every turn, so the default does
+it for you: those tools stay registered and callable, the model reaches them with `tool_search`
+then `tool_call`, and `eclipse tools list` shows them as `deferred`. Un-defer them by naming
+something else (or nothing). A *source* pattern that matches nothing is not reported as a typo —
+`plugin:mcp:*` on a box with no MCP server is a filter over an empty set, and warning on every run
+would train you to ignore the warning. A *name* pattern that matches nothing (`note_*`, `shellish`)
+is still a mistake in the file and is still reported.
+
+`eclipse doctor` prints what the tool schemas cost per turn and which source they came from —
+`18187 chars of schema in every request from 39 tool(s) (builtin 14 …, plugin:manytools 25 …)` —
+and warns (with a `fix:` naming the heaviest source) once a plugin or MCP server has pushed it past
+twenty tools or past four thousand characters of its own. A stock install is fourteen built-ins and
+no warning.
 
 Three tools exist to reach them, and are registered only if something is deferred:
 

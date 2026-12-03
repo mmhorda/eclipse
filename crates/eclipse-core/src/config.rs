@@ -851,8 +851,14 @@ pub struct ToolsConfig {
     /// `tool_describe` gives their arguments, and `tool_call` runs them — all three through the
     /// same policy, approval and hook path as a direct call, so deferring a tool moves it out of
     /// the prompt and changes nothing else. `"*"` defers everything registered, and a trailing
-    /// `*` is a prefix (`"mcp_github_*"`), because deferring is mostly something a whole MCP
-    /// server's worth of tools wants at once.
+    /// `*` is a prefix. A pattern is matched against a tool's **name** and against its **source**
+    /// (`plugin:mcp:<server>`), because MCP tools keep the names their server published and so
+    /// cannot be deferred by name (`#351`).
+    ///
+    /// The shipped default is `plugin:mcp:*`: an MCP server is where forty tools come from, and
+    /// forty schemas in every request is four thousand tokens of promise. Plugins that declare a
+    /// handful of tools stay visible; anything can be deferred or un-deferred explicitly.
+    #[serde(default = "default_deferred")]
     pub deferred: Vec<String>,
     /// The three tools that reach the deferred ones. `allow` by default: none of them has a
     /// side effect of its own, and `tool_call` is a router — the tool it routes *to* is what
@@ -879,6 +885,14 @@ fn default_hidden_paths() -> Vec<PathBuf> {
 /// 32 KB: large enough that no honest one-shot rewrite trips it (a README, a config file, a
 /// script), small enough that the files worth patching — a single-file app, a long document —
 /// are guarded. A rewrite of something bigger is a decision, not an accident.
+/// MCP tools are deferred out of the box (`#351`): an MCP server is where forty tools come from,
+/// and forty schemas in every request is four thousand tokens of promise. Matched against the
+/// tool's source label (`plugin:mcp:<server>`), not its name — MCP tools keep the name the server
+/// published (`#373`), so `mcp_*` would match nothing.
+fn default_deferred() -> Vec<String> {
+    vec!["plugin:mcp:*".to_string()]
+}
+
 fn default_rewrite_guard() -> usize {
     32 * 1024
 }
@@ -913,7 +927,7 @@ impl Default for ToolsConfig {
             max_output_bytes: 32 * 1024,
             concurrency: 1,
             disabled: Vec::new(),
-            deferred: Vec::new(),
+            deferred: default_deferred(),
             tool_search: Policy::Allow,
             tool_describe: Policy::Allow,
             tool_call: Policy::Allow,
