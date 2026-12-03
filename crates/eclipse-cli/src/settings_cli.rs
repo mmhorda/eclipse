@@ -38,7 +38,11 @@ pub fn table(path: &Path, profile: Option<&str>) -> String {
 /// A setting as a person may see it. A secret's value never goes to a terminal that is being
 /// screenshared, or into a transcript that is being mailed: what is useful to know is whether it
 /// is set.
-fn shown(s: &config::Setting) -> String {
+///
+/// The one answer for both readers — `/settings` and `config explain` — because the two disagreed:
+/// the same key read `(set)` in the interface and `«redacted»` on the page, and only one of those
+/// says whether the key took.
+pub(crate) fn shown(s: &config::Setting) -> String {
     if s.secret {
         return if s.value.is_some() {
             "(set)".to_string()

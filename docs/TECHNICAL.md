@@ -531,9 +531,13 @@ route's `api_key` resolved by `apply_key_env` was reported as a spelling nothing
 The manual (`eclipse-cli/src/docs_cli.rs`) renders `config docs`: `html` beside the config, `json`
 and `text` to stdout, plus `config explain <key>`. The words come from `settings::about` and
 `settings::choices` — the same two tables the settings window and `config keys` read — so a key
-cannot be explained one way in a page and another way in the program. `ENV_ABOUT` does the same for
-the variables, and a source scan (`every_environment_variable_the_build_reads_is_classified`) fails
-the build when a new `ECLIPSE_*` literal appears in no list.
+cannot be explained one way in a page and another way in the program. A secret's `now:` line goes
+through `settings_cli::shown`, the reader `/settings` uses, so it reads `(set)` or `(not set)`:
+`Setting::rendered` already withholds the value, and a redaction that cannot tell a key that is set
+from one that is not answers the only question that page is asked (`#595`). `ENV_ABOUT` does the
+same for the variables, and a source scan
+(`every_environment_variable_the_build_reads_is_classified`) fails the build when a new `ECLIPSE_*`
+literal appears in no list.
 
 **Bringing a file forward is a three-way merge, not a rewrite** (`config/migrate.rs`).
 `CONFIG_VERSION` is stamped as `config_version = 1` at the top of the file — the shape of the file,
