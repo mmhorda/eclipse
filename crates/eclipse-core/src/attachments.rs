@@ -721,6 +721,19 @@ mod tests {
         out
     }
 
+    /// A store with a real helper, or `None` when this machine has none installed.
+    ///
+    /// A test that needs bytes actually shrunk has to skip where no resizer exists — CI has none of
+    /// the three — rather than assert something only this box can do. What the shrink *decides* is
+    /// covered by the step list and the size reader, which need no helper at all.
+    fn store_with_helper() -> Option<(tempfile::TempDir, Store)> {
+        let helper = Helper::probe()?;
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::new(dir.path().join("attachments"), 2 * 1024 * 1024 * 1024)
+            .with_helper(Some(helper));
+        Some((dir, store))
+    }
+
     fn store() -> (tempfile::TempDir, Store) {
         let dir = tempfile::tempdir().unwrap();
         let store = Store::new(dir.path().join("attachments"), 2 * 1024 * 1024 * 1024);
@@ -786,7 +799,9 @@ mod tests {
 
     #[test]
     fn a_bigger_picture_is_kept_whole_and_shrunk_for_the_wire() {
-        let (_dir, store) = store();
+        let Some((_dir, store)) = store_with_helper() else {
+            return;
+        };
         let picture = png(1200, 1200, [200, 30, 40]);
         assert!(
             picture.len() > COPY_TARGET_BYTES,
@@ -818,7 +833,9 @@ mod tests {
     #[test]
     fn the_original_keeps_its_pixels_while_the_copy_is_smaller() {
         // The case the issue was filed about: a picture from a camera, far over the wire limit.
-        let (_dir, store) = store();
+        let Some((_dir, store)) = store_with_helper() else {
+            return;
+        };
         let picture = png(3000, 2000, [90, 120, 150]);
         assert!(picture.len() > 8 * 1024 * 1024, "{} bytes", picture.len());
         let kept = store
@@ -889,7 +906,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let picture = png(1200, 1200, [1, 1, 1]);
         let one = picture.len() as u64;
-        let store = Store::new(dir.path().join("a"), one * 2);
+        let Some(helper) = Helper::probe() else {
+            return;
+        };
+        let store = Store::new(dir.path().join("a"), one * 2).with_helper(Some(helper));
         store.keep("old", "a.png", "image/png", &picture).unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
         store.keep("new", "b.png", "image/png", &picture).unwrap();
