@@ -95,8 +95,10 @@ pub fn run(
         )?;
         // Same reason as the source channel: nothing to install does not mean nothing to do. A
         // machine that took its binaries from `install.sh --upgrade` has the new build and the old
-        // file, and `eclipse upgrade` is what a person runs to catch up. `--check` writes nothing.
-        if !opts.check {
+        // file, and `eclipse upgrade` is what a person runs to catch up. `--check` writes nothing —
+        // and neither does `--dry-run`, which returned from its own branch further down before this
+        // one existed and must not have a migration run behind its back (`#601`).
+        if !opts.check && !opts.dry_run {
             crate::upgrade::migrate_config(term, &marker.prefix)?;
         }
         return Ok(Verdict::Current);
@@ -1105,6 +1107,34 @@ mod tests {
         assert!(
             !bin_dir.join(".eclipse.new").exists(),
             "no staging copy is left behind"
+        );
+    }
+
+    /// `#601`: `--dry-run` is documented as running nothing that changes anything, and the
+    /// up-to-date branch returns *before* the dry-run check — so a plan printed a migration it then
+    /// performed. The sibling above proves the migration is wanted when nothing is being installed;
+    /// this one proves a plan is a plan.
+    #[test]
+    fn a_dry_run_of_an_up_to_date_install_migrates_nothing() {
+        let i = Install::new("0.3.0", "v0.3.0", "0.3.0");
+        let script = i.prefix.join("bin/eclipse");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho \"$@\" >> {}\n",
+                i.prefix.join("bin/calls").display()
+            ),
+        )
+        .unwrap();
+        chmod_x(&script);
+
+        let (verdict, out, err) = i.go(PLAN);
+        assert_eq!(verdict.unwrap(), Verdict::Current, "err: {err}");
+        assert!(out.contains("already up to date"), "{out}");
+        assert!(
+            !i.prefix.join("bin/calls").exists(),
+            "a dry run ran the migration: {}",
+            i.calls()
         );
     }
 
