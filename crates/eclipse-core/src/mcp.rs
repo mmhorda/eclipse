@@ -72,7 +72,7 @@ impl Transport {
 ///
 /// Serializing it back out is what lets `config show` print the file it loaded, and what lets
 /// `eclipse mcp add` write an entry the loader reads again.
-#[derive(Debug, Clone, Deserialize, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Spec {
     /// The server's name in `source = "plugin:mcp:<name>"` and in messages.
@@ -507,6 +507,43 @@ impl Server {
         outcome
     }
 
+    /// Write one message to the server's stdin without letting a dead server kill the process.
+    ///
+    /// The CLI sets `SIGPIPE` to `SIG_DFL` on purpose (so `eclipse … | head` exits quietly instead
+    /// of panicking on a closed stdout). The cost is that a write to a pipe whose reader has gone
+    /// is a *signal*, not an `EPIPE` error — a server that exits before we finish writing to it
+    /// takes the whole agent down with it, silently. That is now the ordinary case, not a corner:
+    /// `eclipse mcp list` starts every server it lists, so one broken entry killed the command
+    /// that was supposed to report it.
+    ///
+    /// Blocking the signal with `pthread_sigmask` does **not** fix this: a signal is delivered to
+    /// any thread that has it unblocked, and the runtime has reader threads by the time a server is
+    /// started. So the disposition is switched to `SIG_IGN` for the duration of the write — which
+    /// discards the signal instead of queueing it — and put back afterwards. Ignored signals are
+    /// dropped rather than left pending, so nothing is delivered late. The lock is there because
+    /// swapping a process-wide disposition twice is not something two writers may interleave.
+    fn write_stdin(
+        &self,
+        stdin: &mut std::process::ChildStdin,
+        message: &str,
+    ) -> std::io::Result<()> {
+        #[cfg(unix)]
+        // SAFETY: `signal` with `SIG_IGN`, a previously returned handler, or `SIG_DFL` is sound for
+        // any disposition; the lock keeps the swap from interleaving with another writer's.
+        unsafe {
+            static SIGPIPE_SWAP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let _guard = SIGPIPE_SWAP.lock().unwrap_or_else(|e| e.into_inner());
+            let previous = libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+            let result = writeln!(stdin, "{message}").and_then(|_| stdin.flush());
+            libc::signal(libc::SIGPIPE, previous);
+            result
+        }
+        #[cfg(not(unix))]
+        {
+            writeln!(stdin, "{message}").and_then(|_| stdin.flush())
+        }
+    }
+
     /// One exchange on a pipe, and whether it poisoned it.
     fn exchange_pipe(
         &self,
@@ -516,7 +553,7 @@ impl Server {
         message: &Value,
         cancel: &crate::cancel::Cancel,
     ) -> (Result<Value, String>, bool) {
-        if let Err(e) = writeln!(pipe.stdin, "{message}").and_then(|_| pipe.stdin.flush()) {
+        if let Err(e) = self.write_stdin(&mut pipe.stdin, &message.to_string()) {
             return (
                 Err(format!(
                     "could not send `{method}`: {e}{}",
@@ -874,8 +911,7 @@ impl Server {
                 "clientInfo": { "name": "eclipse", "version": env!("CARGO_PKG_VERSION") },
             }
         });
-        writeln!(pipe.stdin, "{init}")
-            .and_then(|_| pipe.stdin.flush())
+        self.write_stdin(&mut pipe.stdin, &init.to_string())
             .map_err(|e| {
                 format!(
                     "could not send `initialize`: {e}{}",
@@ -896,8 +932,7 @@ impl Server {
         // Required by the protocol once the client is satisfied, and servers do wait for it before
         // answering `tools/list`.
         let ready = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-        writeln!(pipe.stdin, "{ready}")
-            .and_then(|_| pipe.stdin.flush())
+        self.write_stdin(&mut pipe.stdin, &ready.to_string())
             .map_err(|e| format!("could not finish the handshake: {e}"))?;
         Ok(pipe)
     }
