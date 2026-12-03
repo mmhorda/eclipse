@@ -1495,8 +1495,18 @@ processes get `ECLIPSE_SCRIPTS_DIR` as well, and nothing else changes in their e
 **Writing them.** `write_file` may write inside the workspace and inside the scripts directory,
 and nowhere else; a path outside both is refused with a message naming the two. The scripts
 directory is your own configuration directory, so this is one extra place the agent is meant to
-write, not a way out of the workspace. Because what is written there is later run, `write_file`
-keeps its `ask` policy: read the prompt.
+write, not a way out of the workspace. Because what is written there is later run, the directory is
+last on `PATH` (above) and `write_file` is confined to it — not asked about: `write_file` and
+`patch` are `allow` by default, which is why the confinement and the `PATH` order are the two things
+that hold. The policy is there to change if you want the prompt back:
+
+```console
+$ eclipse config keys | grep -E '^tools\.(write_file|patch|shell|fetch)'
+tools.fetch = "ask" (default)
+tools.patch = "allow" (default)
+tools.shell = "ask" (default)
+tools.write_file = "allow" (default)
+```
 
 **From the command line.**
 
