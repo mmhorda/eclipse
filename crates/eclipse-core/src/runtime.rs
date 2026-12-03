@@ -306,6 +306,10 @@ pub struct Agent {
     last_recorder: Mutex<Option<Arc<crate::cassette::RecordingProvider>>>,
     tools: Arc<ToolRegistry>,
     store: SessionStore,
+    /// `#499`: where an attached picture is kept at full size, beside the copy the wire carries.
+    /// `None` when the state directory could not be worked out — an attach then fails with a
+    /// sentence naming that, rather than silently dropping the original.
+    attachments: Option<crate::attachments::Store>,
     system_prompt: String,
     max_iterations: usize,
     context_budget_tokens: usize,
@@ -320,6 +324,10 @@ pub struct Agent {
     /// [`crate::compact::JUDGEMENT_BULLET_CHARS`] characters), not by a token knob: the provider
     /// trait has no per-call cap, and a fake one in the config would be a lie.
     judge_timeout: std::time::Duration,
+    /// `#340`: `[cli] approval = "smart"`. Every call the registry marked `ask` and the tool says
+    /// needs approval is put to the aux route before a person sees a card. Off in [`Agent::new`]
+    /// and off unless the config asks for it: a mode that can skip cards is never a default.
+    judge_approvals: bool,
     /// Name a session from its opening message on the turn's own path, and allow one small call
     /// to replace that name. Off in [`Agent::new`] and on from the config: a test that builds an
     /// agent by hand expects the requests it wrote to be the only ones its provider sees.
@@ -424,6 +432,7 @@ pub fn registry_for(
         Arc::default(),
         LoopHooks::default(),
         Arc::default(),
+        None,
     )
 }
 
@@ -440,26 +449,36 @@ fn registry_sharing_model(
     model: Arc<Mutex<Option<String>>>,
     hooks: LoopHooks,
     turn_results: Arc<crate::tools_memory::TurnResults>,
+    skills: Option<Vec<String>>,
 ) -> ToolRegistry {
     // What a child gets is this registry built the same way without `delegate`: same policies,
     // same `[tools] disabled`, same plugin tools and hooks, same workspace. Built here, once,
     // so a child is made without the configuration or the environment at hand.
     let child_turn_results = Arc::new(crate::tools_memory::TurnResults::default());
-    let child_tools = base_registry(
-        cfg,
-        loaded,
-        workspace,
-        env,
-        &mut Vec::new(),
-        None,
-        Arc::clone(&child_turn_results),
-    )
-    .with_hooks(Hooks::new(
-        loaded.hooks(),
-        workspace.to_path_buf(),
-        cfg.profile_name(),
-    ));
-    let delegate = cfg.sessions_dir(env).ok().map(|dir| {
+    let child_tools = Arc::new(
+        base_registry(
+            cfg,
+            loaded,
+            env,
+            &mut Vec::new(),
+            RegistryParts {
+                workspace,
+                delegate: None,
+                flares: None,
+                turn_results: Arc::clone(&child_turn_results),
+                skills: skills.clone(),
+            },
+        )
+        .with_hooks(Hooks::new(
+            loaded.hooks(),
+            workspace.to_path_buf(),
+            cfg.profile_name(),
+        )),
+    );
+    // One construction, two tools (`#171`): `delegate` is one job and `flares` is N, and both run
+    // their children through the same `DelegateTool`. Built here so a child is made without the
+    // configuration or the environment at hand.
+    let children = cfg.sessions_dir(env).ok().map(|dir| {
         // `chain.delegate`, not `cfg.provider.delegate`: the chain applies the rule that a pin
         // wins, so a child asked for no route goes where the run itself is allowed to go. The
         // pin is passed too, so a call cannot name a route the pin ruled out.
@@ -486,47 +505,83 @@ fn registry_sharing_model(
                 None,
             ),
         };
-        crate::tools_delegate::DelegateTool::new(
-            Arc::new(crate::tools_delegate::ConfigRoutes::new(
-                routes,
-                loaded.provider_profiles(),
-                delegate,
-                selected.unwrap_or_else(|| crate::config::DEFAULT_ROUTE.to_string()),
-                pinned,
-                model,
-            )),
-            Arc::new(child_tools),
-            SessionStore::new(dir),
-            crate::tools_delegate::DelegateSettings {
-                max_output_bytes: cfg.tools.max_output_bytes,
-                max_malformed_calls: cfg.agent.max_consecutive_malformed_tool_calls,
-                tool_concurrency: cfg.tools.concurrency,
-                lock_wait: std::time::Duration::from_secs(cfg.sessions.lock_wait_secs),
-            },
-        )
-        .with_hooks(hooks)
-        .with_turn_results(child_turn_results)
+        // The slot table is read before the routes move into the tool that resolves them: a
+        // route's `max_parallel` and `group` are what a run's cap is made of.
+        let slots: Vec<crate::flares::RouteSlot> =
+            routes.iter().map(crate::flares::RouteSlot::of).collect();
+        let store = SessionStore::new(dir);
+        let delegate = Arc::new(
+            crate::tools_delegate::DelegateTool::new(
+                Arc::new(crate::tools_delegate::ConfigRoutes::new(
+                    routes,
+                    loaded.provider_profiles(),
+                    delegate,
+                    selected.unwrap_or_else(|| crate::config::DEFAULT_ROUTE.to_string()),
+                    pinned,
+                    model,
+                )),
+                Arc::clone(&child_tools),
+                store.clone(),
+                crate::tools_delegate::DelegateSettings {
+                    max_output_bytes: cfg.tools.max_output_bytes,
+                    max_malformed_calls: cfg.agent.max_consecutive_malformed_tool_calls,
+                    tool_concurrency: cfg.tools.concurrency,
+                    lock_wait: std::time::Duration::from_secs(cfg.sessions.lock_wait_secs),
+                },
+            )
+            .with_hooks(hooks)
+            .with_turn_results(child_turn_results),
+        );
+        let flares = Arc::new(crate::flares::FlareTool::new(
+            Arc::clone(&delegate),
+            store,
+            cfg.flares.clone(),
+            slots,
+        ));
+        (delegate, flares)
     });
+    let (delegate, flares) = match children {
+        Some((delegate, flares)) => (Some(delegate), Some(flares)),
+        None => (None, None),
+    };
     base_registry(
         cfg,
         loaded,
-        workspace,
         env,
         problems,
-        delegate,
-        turn_results,
+        RegistryParts {
+            workspace,
+            delegate,
+            flares,
+            turn_results,
+            skills,
+        },
     )
+}
+
+/// What this particular agent may reach, as opposed to what the config says every agent may reach:
+/// where it writes, the child-agent tool, the turn-results store, and — for a bot (`#509`) — the
+/// skills it narrowed the index to. Bundled because eight parameters is clippy's limit and because
+/// these four are one thing, the same way `TurnSpec` bundles a turn.
+pub(crate) struct RegistryParts<'a> {
+    pub workspace: &'a Path,
+    /// The one-job child tool (`delegate`), shared with the flare run so both use one engine.
+    pub delegate: Option<Arc<crate::tools_delegate::DelegateTool>>,
+    /// The many-job child tool (`flares`, `#171`).
+    pub flares: Option<Arc<crate::flares::FlareTool>>,
+    pub turn_results: Arc<crate::tools_memory::TurnResults>,
+    /// `Some(names)` keeps the index to those names; `None` is every root.
+    pub skills: Option<Vec<String>>,
 }
 
 fn base_registry(
     cfg: &Config,
     loaded: &Plugins,
-    workspace: &Path,
     env: EnvFn,
     problems: &mut Vec<String>,
-    delegate: Option<crate::tools_delegate::DelegateTool>,
-    turn_results: Arc<crate::tools_memory::TurnResults>,
+    parts: RegistryParts<'_>,
 ) -> ToolRegistry {
+    let workspace = parts.workspace;
     let roots = crate::skills::roots_for(cfg, env, loaded, workspace);
     let mut registry = ToolRegistry::from_config_full(
         &cfg.tools,
@@ -536,8 +591,12 @@ fn base_registry(
     );
     // Before the plugin tools are matched against the built-in names, so a plugin that
     // claims `delegate` is refused like one that claims `shell`.
-    if let Some(delegate) = delegate {
-        registry.register(Arc::new(delegate), cfg.tools.delegate);
+    if let Some(delegate) = parts.delegate.clone() {
+        registry.register(delegate, cfg.tools.delegate);
+    }
+    // The same policy as `delegate`: a flare run is the same spend, four jobs at a time.
+    if let Some(flares) = parts.flares.clone() {
+        registry.register(flares, cfg.tools.delegate);
     }
     let builtin = registry.names();
     let (plugin_tools, plugin_problems) =
@@ -558,7 +617,7 @@ fn base_registry(
         registry.register(
             Arc::new(
                 crate::tools_memory::MemoryTool::new(memory)
-                    .with_turn_results(Arc::clone(&turn_results)),
+                    .with_turn_results(Arc::clone(&parts.turn_results)),
             ),
             cfg.tools.memory,
         );
@@ -594,19 +653,26 @@ fn base_registry(
     // file the way MEMORY.md is, so it is `ask`. Skills do not contribute tools of their own:
     // `ToolSource::Skill` stays unused until there is an honest way for one to.
     registry.register(
-        Arc::new(crate::tools_skills::SkillViewTool::new(roots.clone())),
+        Arc::new(
+            crate::tools_skills::SkillViewTool::new(roots.clone()).with_only(parts.skills.clone()),
+        ),
         crate::config::Policy::Allow,
     );
     // `#350`: the index can only fit so many skills, and a skill it could not name was invisible
     // to the one reader that could have asked for it. `skill_search` is that reader's verb; it
     // reads files and nothing else, so `allow`.
     registry.register(
-        Arc::new(crate::tools_skills::SkillSearchTool::new(roots.clone())),
+        Arc::new(
+            crate::tools_skills::SkillSearchTool::new(roots.clone())
+                .with_only(parts.skills.clone()),
+        ),
         crate::config::Policy::Allow,
     );
     if crate::skills::user_root(&roots).is_some() {
         registry.register(
-            Arc::new(crate::tools_skills::SkillManageTool::new(roots)),
+            Arc::new(
+                crate::tools_skills::SkillManageTool::new(roots).with_only(parts.skills.clone()),
+            ),
             crate::config::Policy::Ask,
         );
     }
@@ -662,6 +728,7 @@ impl Agent {
             provider,
             tools,
             store,
+            attachments: None,
             system_prompt,
             max_iterations: max_iterations.max(1),
             context_budget_tokens: 0,
@@ -671,6 +738,7 @@ impl Agent {
             handoff_chars: 6_000,
             advertised_window: std::sync::atomic::AtomicUsize::new(0),
             judge: true,
+            judge_approvals: false,
             autotitle: false,
             compact_forced: std::sync::atomic::AtomicBool::new(false),
             judge_timeout: std::time::Duration::from_secs(20),
@@ -975,6 +1043,19 @@ impl Agent {
         self.judge = on;
         self.judge_timeout = timeout;
         self
+    }
+
+    /// `#340`: let the aux route decide `ask`-policy calls — allow, deny, or escalate to the
+    /// person. Never on unless the config says `[cli] approval = "smart"`.
+    pub fn with_approval_judge(mut self, on: bool) -> Self {
+        self.judge_approvals = on;
+        self
+    }
+
+    /// Whether this agent is in `smart` approval mode. Read by the stats row, so a mode that skips
+    /// cards cannot be on without saying so.
+    pub fn approval_judge(&self) -> bool {
+        self.judge_approvals
     }
 
     /// Let sessions be named: the derived name on the turn's own path, and at most one small call
@@ -1525,6 +1606,13 @@ impl Agent {
 
     /// The context files gathered for this agent (`AGENT.md`, `USER.md`, `MEMORY.md`) and the skills index, in
     /// injection order, with what was truncated or dropped.
+    /// The assembled system prompt this agent sends: the configured prompt, the context files,
+    /// the plugin fragments, the skills index, and a bot's own instructions when it is one
+    /// (`#509`). Read by the Bots tab's prompt view and by the tests that hold the overlay to it.
+    pub fn system_prompt(&self) -> &str {
+        &self.system_prompt
+    }
+
     pub fn context(&self) -> &crate::context_files::Context {
         &self.context
     }
@@ -1552,6 +1640,73 @@ impl Agent {
         cfg: &Config,
         env: EnvFn,
         reporting: crate::hooks::Reporting,
+    ) -> Result<Self> {
+        Self::from_config_for(cfg, env, reporting, None)
+    }
+
+    /// `#509`: the agent one bot's conversation runs on.
+    ///
+    /// The same config, the same provider, the same store, the same loop — a bot is an identity,
+    /// not a second runtime. Three things differ, and only these three: the instructions named by
+    /// `[bots.<name>].instructions` are **added** to the assembled system prompt (never a
+    /// replacement — the run is still the CLI/web agent with the bot's words in front of it), the
+    /// memory tool and the `MEMORY.md` layer point at the bot's own file, and `skills` narrows the
+    /// index and the `skill_*` tools to the names the bot declared.
+    ///
+    /// A bot's memory file is `[bots.<name>].memory`, else `<profile>/memory/bots/<name>/`
+    /// alongside the human's own `MEMORY.md` name — never the human's file, which is the one thing
+    /// a bot must not be able to write.
+    pub fn for_bot(cfg: &Config, env: EnvFn, name: &str) -> Result<Self> {
+        let Some(bot) = cfg.bots.get(name) else {
+            return Err(Error::Config(format!(
+                "no bot `{name}` is declared in `[bots]`"
+            )));
+        };
+        let memory = cfg.bot_memory(env, name, bot).ok_or_else(|| {
+            Error::Config(format!(
+                "cannot work out where bot `{name}` keeps its memory: no HOME and no \
+                 `[bots.{name}] memory`"
+            ))
+        })?;
+        let instructions = match bot.instructions.as_deref().filter(|p| !p.trim().is_empty()) {
+            Some(declared) => {
+                let path = cfg.bot_file(env, declared).ok_or_else(|| {
+                    Error::Config(format!(
+                        "bot `{name}`: cannot resolve `instructions = {declared:?}` — no HOME \
+                         and no config directory"
+                    ))
+                })?;
+                Some(std::fs::read_to_string(&path).map_err(|e| Error::io(&path, e))?)
+            }
+            None => None,
+        };
+        let mut over = cfg.clone();
+        // An absolute path wins over the join in `memory_dir`, which is how one field carries
+        // both spellings: `MEMORY.md` beside the human's, or `~/.eclipse/bots/<name>/MEMORY.md`.
+        over.user.memory_file = memory.to_string_lossy().into_owned();
+        let mut agent = Self::from_config_for(
+            &over,
+            env,
+            crate::hooks::Reporting::default(),
+            bot.skills.clone(),
+        )?;
+        if let Some(text) = instructions {
+            let text = text.trim_end();
+            if !text.is_empty() {
+                agent.system_prompt.push_str("\n\n");
+                agent.system_prompt.push_str(text);
+            }
+        }
+        Ok(agent)
+    }
+
+    /// [`from_config_reporting`](Self::from_config_reporting), with the skills a run may see
+    /// narrowed to `skills` when it is set.
+    fn from_config_for(
+        cfg: &Config,
+        env: EnvFn,
+        reporting: crate::hooks::Reporting,
+        skills: Option<Vec<String>>,
     ) -> Result<Self> {
         let chain = cfg.chain()?;
         // One dial for the whole session, built before any route is: every provider below reads the
@@ -1606,6 +1761,7 @@ impl Agent {
             Arc::clone(&model_cell),
             loop_hooks.clone(),
             Arc::clone(&turn_results),
+            skills.clone(),
         );
         loaded.problems = problems;
         let hooks = Hooks::new(loaded.hooks(), workspace, cfg.profile_name());
@@ -1613,7 +1769,7 @@ impl Agent {
 
         // The layered context: the configured prompt, the AGENT.md files found from the
         // workspace, plugin fragments, then USER.md, MEMORY.md and the skills index.
-        let ctx = crate::context_files::for_config(cfg, env, &loaded);
+        let ctx = crate::context_files::for_config_with(cfg, env, &loaded, skills.as_deref());
         let prompt =
             crate::context_files::assemble(&cfg.agent.system_prompt, &ctx, &loaded.prompts());
         let first_provider = routes
@@ -1689,6 +1845,13 @@ impl Agent {
             cfg.agent.max_iterations,
         )
         .with_context(ctx)
+        // `#499`: the picture store lives beside the session store, under the same state directory.
+        // A state directory that cannot be worked out leaves it `None`, and an attach then says so
+        // instead of pretending the original was kept.
+        .with_attachments(
+            cfg.attachments_dir(env)
+                .map(|dir| crate::attachments::Store::new(dir, cfg.attachments.max_total_bytes)),
+        )
         .with_max_malformed_calls(cfg.agent.max_consecutive_malformed_tool_calls)
         .with_tool_concurrency(cfg.tools.concurrency)
         .with_context_budget(selected.context_budget_tokens)
@@ -1696,6 +1859,8 @@ impl Agent {
             cfg.context.judge,
             std::time::Duration::from_secs(cfg.context.judge_timeout_secs.max(1)),
         )
+        // `#340`: the third approval mode, off unless the config names it.
+        .with_approval_judge(cfg.cli.approval == crate::config::Approval::Smart)
         .with_context_policy(
             cfg.context.compact_at,
             cfg.context.protect_last_n,
@@ -1772,6 +1937,21 @@ impl Agent {
 
     pub fn store(&self) -> &SessionStore {
         &self.store
+    }
+
+    /// `#499`: the picture store, or a sentence saying why there is none.
+    pub fn attachments(&self) -> std::result::Result<&crate::attachments::Store, String> {
+        self.attachments.as_ref().ok_or_else(|| {
+            "no state directory, so an attached picture cannot be kept — set `[attachments] dir` \
+             or `ECLIPSE_HOME`"
+                .to_string()
+        })
+    }
+
+    /// Where pictures are kept, when this agent keeps them at all.
+    pub fn with_attachments(mut self, store: Option<crate::attachments::Store>) -> Self {
+        self.attachments = store;
+        self
     }
 
     /// Serialises runs on the same session so concurrent prompts cannot interleave
@@ -2082,6 +2262,294 @@ Rules, and an answer that breaks them is thrown away whole:
         crate::compact::clean_judgement(reply.content.as_deref().unwrap_or_default(), &digest)
     }
 
+    /// `#173`: take a loop tick — or record that it was dropped because the session is busy.
+    ///
+    /// The busy test comes *before* the run: `flock` on the session, taken and released at once,
+    /// which is what `Duration::ZERO` means. `Ok(true)` means the caller may run, and the record
+    /// has not been touched; `Ok(false)` means the tick was recorded as skipped and saved, so a
+    /// busy session loses that tick and the next one still fires on schedule.
+    ///
+    /// It lives here, beside the run it guards, because all three fronts tick the same way: the
+    /// terminal's interface, the plain REPL and the dashboard's gateway differ in *when* they look,
+    /// never in what a tick is.
+    pub fn loop_tick_begin(
+        &self,
+        root: &std::path::Path,
+        state: &mut crate::loops::State,
+        now_ms: i64,
+    ) -> crate::Result<bool> {
+        if !self.store.is_busy(&state.session) {
+            return Ok(true);
+        }
+        state.record(
+            now_ms,
+            crate::loops::Outcome::Skipped("a run is in flight".into()),
+        );
+        crate::loops::save(root, state)?;
+        Ok(false)
+    }
+
+    /// `#173`: record what a tick's run did, and ask the `--until` question when there is one.
+    ///
+    /// The record is saved before the check, so a process that dies inside the check still has a
+    /// truthful `fired` count on disk. `result` carries the turn's last text on success (what the
+    /// check reads) and the reason on failure.
+    pub async fn loop_tick_end(
+        &self,
+        root: &std::path::Path,
+        state: &mut crate::loops::State,
+        now_ms: i64,
+        result: std::result::Result<Option<String>, String>,
+    ) -> crate::Result<()> {
+        let reply = match result {
+            Ok(reply) => {
+                state.record(now_ms, crate::loops::Outcome::Ran);
+                reply
+            }
+            Err(why) => {
+                state.record(now_ms, crate::loops::Outcome::Failed(why));
+                None
+            }
+        };
+        crate::loops::save(root, state)?;
+        if let Some(condition) = state.until.clone() {
+            if state.status == crate::loops::Status::Running {
+                match self.until_reached(&condition, reply.as_deref()).await {
+                    Ok(crate::loops::Verdict::Reached) => {
+                        state.end(crate::loops::Ended::Until);
+                    }
+                    Ok(crate::loops::Verdict::KeepGoing) => {}
+                    Ok(crate::loops::Verdict::Unreadable) => {
+                        state.note = Some(
+                            "the `--until` check answered with something that was not yes or no, \
+                             so the loop kept going"
+                                .into(),
+                        );
+                    }
+                    Err(why) => {
+                        state.note = Some(format!(
+                            "the `--until` check failed ({why}), so the loop kept going"
+                        ));
+                    }
+                }
+                crate::loops::save(root, state)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `#172`: judge a finished turn against the session's standing goal, and record it.
+    ///
+    /// One aux call per judged turn, made here so every front judges the same way. The rules are
+    /// the ones in [`crate::goals`]: "done" is checked against the goal's gate before it is
+    /// accepted, a gate that fails turns it back into "continue", and a judge that answers
+    /// something else counts as continue once and stops the goal the second time.
+    ///
+    /// The reply is redacted before it leaves, and the goal's own sentence is the only other thing
+    /// the judge sees — no transcript.
+    ///
+    /// Nothing happens when the session has no goal, or the goal is paused or finished: a goal is
+    /// a row, and a session without one costs one read.
+    pub async fn goal_after_turn(
+        &self,
+        session: &str,
+        reply: &str,
+    ) -> Result<Option<crate::goals::Goal>> {
+        let Some(mut goal) = self.store.goal(session)? else {
+            return Ok(None);
+        };
+        if goal.state != crate::goals::State::Active {
+            return Ok(Some(goal));
+        }
+        let cleaned = crate::redact::redact(reply, &[]).text;
+        let request = crate::goals::judge_prompt(&goal, &cleaned);
+        let (mut verdict, mut why) =
+            match tokio::time::timeout(self.judge_timeout, self.aux.chat(&request, &[])).await {
+                Err(_) => (
+                    crate::goals::Verdict::Unreadable,
+                    Some(format!(
+                        "the judge did not answer within {}s",
+                        self.judge_timeout.as_secs()
+                    )),
+                ),
+                Ok(Err(e)) => (
+                    crate::goals::Verdict::Unreadable,
+                    Some(format!("the judge call failed: {e}")),
+                ),
+                Ok(Ok(answer)) => {
+                    crate::goals::split_reply(answer.content.as_deref().unwrap_or_default())
+                }
+            };
+        // A gate is a command, not an opinion: "done" is only done when it passes.
+        if verdict == crate::goals::Verdict::Done {
+            if let Some(gate) = goal.gate.clone() {
+                match self.run_gate(&gate).await {
+                    Ok(true) => {
+                        let said = why.unwrap_or_else(|| "the work is finished".to_string());
+                        why = Some(format!("{said} (and the gate `{gate}` passed)"));
+                    }
+                    Ok(false) => {
+                        verdict = crate::goals::Verdict::Continue;
+                        why = Some(format!(
+                            "the judge called it done, but the gate `{gate}` did not pass, so the \
+                             goal is still open"
+                        ));
+                    }
+                    Err(e) => {
+                        verdict = crate::goals::Verdict::Continue;
+                        why = Some(format!("the gate `{gate}` could not be run: {e}"));
+                    }
+                }
+            }
+        }
+        let now = crate::session::now_ms() as i64;
+        crate::goals::apply(&mut goal, verdict, why.clone(), now);
+        self.store.set_goal(&goal)?;
+        self.store.record_goal_turn(
+            session,
+            &crate::goals::Judgement {
+                turn: goal.turns,
+                verdict: verdict.as_str().to_string(),
+                why,
+                at_ms: now,
+            },
+        )?;
+        Ok(Some(goal))
+    }
+
+    /// `#499`: keep the originals, and swap in a copy small enough for the wire.
+    ///
+    /// Returns the parts the request should carry, plus the sentence the user message gains — the
+    /// one that says it is looking at a copy and where the real file is. A picture already under the
+    /// wire limit is passed through untouched and uncopied: it *is* its own working copy, and the
+    /// store says so (`resized: false`).
+    ///
+    /// `#499`: keep the originals, and swap in a copy small enough for the wire.
+    ///
+    /// Returns the parts the request should carry, plus the sentence the user message gains — the
+    /// one that says the model is looking at a copy and where the real file is. A picture already
+    /// under the target is passed through untouched and uncopied: it *is* its own working copy, and
+    /// the store says so (`resized: false`).
+    ///
+    /// A picture that cannot be kept — no state directory, over the disk budget with nothing left to
+    /// prune, no helper installed to shrink an 18 MB photo — fails the turn with the store's own
+    /// sentence. Sending the original instead would put 54 MB of base64 into a request body, which
+    /// is the exact thing the wire limit exists to prevent.
+    fn settle_pictures(
+        &self,
+        session: &str,
+        images: &[crate::message::ImagePart],
+    ) -> Result<(Vec<crate::message::ImagePart>, String)> {
+        if images.is_empty() {
+            return Ok((Vec::new(), String::new()));
+        }
+        if session.is_empty() {
+            return Err(Error::Config(
+                "a picture needs a session to be kept in: give the run a session id".to_string(),
+            ));
+        }
+        let mut kept = Vec::with_capacity(images.len());
+        let mut notes = String::new();
+        for image in images {
+            // Already small: nothing to keep, nothing to say. This is the screenshot case, and it
+            // has to stay a no-op — otherwise every picture costs two copies on disk.
+            if image.payload_len() <= crate::attachments::COPY_TARGET_BYTES {
+                kept.push(image.clone());
+                continue;
+            }
+            let bytes = image.bytes().ok_or_else(|| {
+                Error::Vision(format!(
+                    "{}: the picture's data URL does not decode, so it cannot be kept or sent",
+                    image.name
+                ))
+            })?;
+            let stored = self
+                .attachments()
+                .map_err(Error::Config)?
+                .keep(session, &image.name, &image.mime, &bytes)
+                .map_err(Error::Vision)?;
+            if stored.resized {
+                let copy = std::fs::read(&stored.working).map_err(|e| {
+                    Error::Vision(format!(
+                        "the copy at {} could not be read back: {e}",
+                        stored.working.display()
+                    ))
+                })?;
+                kept.push(image.with_data(&image.mime, &copy));
+            } else {
+                kept.push(image.clone());
+            }
+            notes.push('\n');
+            notes.push_str(&stored.note(&image.name));
+        }
+        Ok((kept, notes))
+    }
+
+    /// `#172`: the prompt the next turn should carry, when the session's goal owes one.
+    ///
+    /// A goal owes a turn when it is active and under its budget. The front that owns the session
+    /// submits it through its own run entry, exactly like a typed prompt — which is why pausing or
+    /// clearing the goal stops further turns immediately: both are a row this call reads.
+    pub fn goal_continuation(&self, session: &str) -> Result<Option<String>> {
+        let Some(goal) = self.store.goal(session)? else {
+            return Ok(None);
+        };
+        Ok(goal.wants_turn().then(|| goal.continuation_prompt()))
+    }
+
+    /// Run a goal's gate command, and say whether it exited 0.
+    ///
+    /// Through the `shell` tool the run already has, so the gate is subject to the same policy and
+    /// the same sandbox as anything else on this machine — a gate is not a way around
+    /// `[tools]`. It is answered automatically: the person wrote the command into `/goal`
+    /// themselves, so it is their command, not the model's.
+    async fn run_gate(&self, command: &str) -> std::result::Result<bool, String> {
+        let args = serde_json::json!({ "command": command }).to_string();
+        let outcome = self
+            .tools
+            .dispatch("shell", &args, &crate::tools::AllowAll)
+            .await;
+        let text = outcome.output;
+        if outcome.is_error {
+            return Err(text.trim().to_string());
+        }
+        // The shell tool's own first line says how the child ended: `exit code: 0` is the pass,
+        // and a killed or signalled child is not.
+        Ok(text.lines().next().map(str::trim) == Some("exit code: 0"))
+    }
+
+    /// `#172`: ask one model one yes/no question about the reply a loop tick just produced.
+    ///
+    /// It goes to the aux route, on the same provider and the same timeout the judgement pass
+    /// uses — a check that spends the main model's context to answer "yes" is not a check. The
+    /// reply is redacted first, on the same rule as the digest: a tool result that happened to
+    /// contain a key does not leave this machine because a loop asked a question.
+    ///
+    /// Three answers, not two: [`crate::loops::Verdict::Unreadable`] is what a model that explains
+    /// itself gets, and the caller keeps looping rather than treating it as a no.
+    pub async fn until_reached(
+        &self,
+        condition: &str,
+        last_reply: Option<&str>,
+    ) -> std::result::Result<crate::loops::Verdict, String> {
+        let reply = last_reply.map(|text| crate::redact::redact(text, &[]).text);
+        let request = crate::loops::until_prompt(condition, reply.as_deref());
+        let answer =
+            match tokio::time::timeout(self.judge_timeout, self.aux.chat(&request, &[])).await {
+                Err(_) => {
+                    return Err(format!(
+                        "the `--until` call did not answer within {}s",
+                        self.judge_timeout.as_secs()
+                    ))
+                }
+                Ok(Err(e)) => return Err(format!("the `--until` call failed: {e}")),
+                Ok(Ok(answer)) => answer,
+            };
+        Ok(crate::loops::verdict(
+            answer.content.as_deref().unwrap_or_default(),
+        ))
+    }
+
     /// Deterministic and local: the same dropped turns produce the same bytes, so this can run
     /// on every request without costing a token or a round trip. `handoff_chars` bounds it, and
     /// the trim note stays underneath so the count of turns left out is still stated in the same
@@ -2364,6 +2832,30 @@ Rules, and an answer that breaks them is thrown away whole:
         if cancel.is_cancelled() {
             return Err(Error::Cancelled);
         }
+        // `#340`: `smart` is a mode of the run, not a property of whoever built the gate. The
+        // judge wraps whatever approver the front passed, so every front gets the same behaviour
+        // and an escalate lands on that front's own card. It lives here, and not in `tools.rs`,
+        // because the ask it needs as context — the user's prompt — is a run's, not a call's.
+        let judgement;
+        let approver = if self.judge_approvals {
+            // Best effort: a bookkeeping failure must never turn an approval into a refusal.
+            let store = self.store.clone();
+            let logged_session = session_id.clone();
+            let log: crate::judge::RulingLog = std::sync::Arc::new(move |call, decision, _why| {
+                let _ = store.log_decision(
+                    &logged_session,
+                    call,
+                    decision,
+                    crate::approvals::DECIDED_BY_JUDGE,
+                );
+            });
+            judgement =
+                crate::judge::Judge::new(self.aux_provider(), prompt, self.judge_timeout, approver)
+                    .with_log(log);
+            &judgement as &dyn Approver
+        } else {
+            approver
+        };
         let mut turns = 0usize;
         let run_provider = self.provider_for_run()?;
         let scope = crate::tools::RunScope::new(&session_id).cancellable(cancel);
@@ -2406,6 +2898,17 @@ Rules, and an answer that breaks them is thrown away whole:
                 ending,
             })
             .await;
+        // `#172`: a finished turn is judged against the session's standing goal, here rather than
+        // in any front, so the CLI, the interface and the gateway cannot disagree about what "the
+        // goal says keep going" means. A goal that is not active costs nothing: one row read.
+        // A failure here is recorded as an unreadable judgement and never fails the run — the
+        // work that was asked for happened, and losing its answer to a bookkeeping error would be
+        // the wrong trade.
+        if let Ok(run) = &result {
+            if let Err(e) = self.goal_after_turn(&session_id, &run.reply).await {
+                tracing::debug!(session = %session_id, "could not judge the goal: {e}");
+            }
+        }
         result.map(|mut run| {
             if let Some(router) = &run_provider.router {
                 run.hops = router.hops();
@@ -2456,9 +2959,13 @@ Rules, and an answer that breaks them is thrown away whole:
                 // Nothing is stored: a run a hook refused before it began leaves no half-session.
                 return Err(Error::Stopped(reason));
             }
-            let mut user = Message::user(prompt);
-            if !opts.images.is_empty() {
-                user.images = opts.images.clone();
+            // `#499`: a picture over the wire limit is kept at full size and a copy is sent. Doing
+            // it here — before the message is stored — is what makes the history itself small: the
+            // stored turn carries the copy, and only the copy is replayed on every later turn.
+            let (pictures, note) = self.settle_pictures(session_id, &opts.images)?;
+            let mut user = Message::user(format!("{prompt}{note}"));
+            if !pictures.is_empty() {
+                user.images = pictures;
             }
             // `#360`: a picture the harness is about to refuse must not reach the store. `sight`
             // runs after the append — it rewrites the request, so it has to see what was stored —
@@ -5244,6 +5751,231 @@ mod tests {
     }
 
     // ---- durable approvals ----------------------------------------------------------------
+    // ---- `#340`: the aux route decides ------------------------------------------------------
+
+    /// The aux route in these tests: a queue of answers, and a count of how many times it was
+    /// asked — the count is the point of the failure-cap test.
+    struct Rulings {
+        answers: Mutex<Vec<crate::Result<String>>>,
+        asked: Mutex<usize>,
+    }
+
+    impl Rulings {
+        fn new(answers: Vec<crate::Result<String>>) -> Arc<Self> {
+            Arc::new(Self {
+                answers: Mutex::new(answers),
+                asked: Mutex::default(),
+            })
+        }
+        fn asked(&self) -> usize {
+            *self.asked.lock().unwrap()
+        }
+    }
+
+    #[async_trait]
+    impl ChatProvider for Rulings {
+        async fn chat(&self, _: &[Message], _: &[ToolSpec]) -> Result<Message> {
+            *self.asked.lock().unwrap() += 1;
+            let mut answers = self.answers.lock().unwrap();
+            if answers.is_empty() {
+                // A route that has stopped answering: the same shape as a timeout.
+                return Err(Error::Provider("no answer".into()));
+            }
+            let next = answers.remove(0);
+            next.map(Message::assistant)
+        }
+    }
+
+    /// The judge decides two calls and cannot read the third: one tool runs, one is refused with
+    /// the judge's own sentence, and the third becomes a card — which is the whole feature.
+    #[tokio::test]
+    async fn a_judge_allows_denies_and_escalates_with_the_persons_gate_behind_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![
+            write_call("c1", "one.txt"),
+            write_call("c2", "two.txt"),
+            write_call("c3", "three.txt"),
+            Message::assistant("done"),
+        ]);
+        let aux = Rulings::new(vec![
+            Ok("allow".into()),
+            Ok("deny: that path is the repository".into()),
+            Ok("sounds fine to me".into()),
+        ]);
+        let a = agent_with(p, dir.path(), 8)
+            .with_aux_provider(aux)
+            .with_approval_judge(true);
+
+        // The person's own gate: nobody is at the terminal. Everything the judge does not settle
+        // lands here, and here it is recorded rather than assumed.
+        let err = a
+            .run(Some("s1"), "write three files", &Defer, &|_| {})
+            .await
+            .expect_err("the third call was escalated, so nothing answered it");
+        let ws = dir.path().join("ws");
+        assert!(ws.join("one.txt").exists(), "the allowed call ran");
+        assert!(!ws.join("two.txt").exists(), "the denied call did not");
+        assert!(!ws.join("three.txt").exists(), "the escalated call did not");
+
+        // The judge's sentence reached the model as the tool result — that is what a denial is for.
+        let history = a.store().load("s1").unwrap();
+        let denial = history
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .find(|c| c.contains("that path is the repository"))
+            .unwrap_or_else(|| panic!("the reason is in the transcript: {history:#?}"));
+        assert!(denial.contains("declined"), "{denial}");
+
+        // Exactly one card: the escalated call.
+        match err {
+            Error::AwaitingApproval(w) => assert_eq!(w.calls, 1, "{}", w.hint()),
+            other => panic!("expected the run to wait on the third call, got {other}"),
+        }
+
+        // And the log says who decided. The escalated call has no ruling: escalate is a hand-off,
+        // not an answer, so it is absent rather than recorded as a decision nobody made.
+        let log = a.store().approval_log("s1").unwrap();
+        assert_eq!(log.len(), 2, "{log:#?}");
+        assert_eq!(log[0].call_id, "c1");
+        assert_eq!(log[0].decision, crate::approvals::Decision::Allow);
+        assert_eq!(log[0].by, crate::approvals::DECIDED_BY_JUDGE);
+        assert_eq!(log[1].call_id, "c2");
+        assert!(
+            matches!(&log[1].decision, crate::approvals::Decision::Deny(why) if why == "that path is the repository"),
+            "{:?}",
+            log[1].decision
+        );
+        assert_eq!(log[1].by, crate::approvals::DECIDED_BY_JUDGE);
+    }
+
+    /// A route that is not there is not permission. Three calls in one turn, every one of them a
+    /// card, and not one of them run.
+    #[tokio::test]
+    async fn a_dead_aux_route_turns_every_gated_call_into_a_card_and_allows_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reply = write_call("c1", "one.txt");
+        for (id, path) in [("c2", "two.txt"), ("c3", "three.txt")] {
+            reply.tool_calls.push(crate::message::ToolCall {
+                id: id.into(),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "write_file".into(),
+                    arguments: format!(r#"{{"path":"{path}","content":"x"}}"#),
+                },
+            });
+        }
+        let p = Scripted::new(vec![reply]);
+        // A closed port: the provider fails on every call, which is what `ConnectionRefused`
+        // looks like from here.
+        let aux = Rulings::new(Vec::new());
+        let a = agent_with(p, dir.path(), 8)
+            .with_aux_provider(aux)
+            .with_approval_judge(true);
+
+        let err = a
+            .run(Some("s1"), "write three files", &Defer, &|_| {})
+            .await
+            .expect_err("nothing answered the gate");
+        match err {
+            Error::AwaitingApproval(w) => assert_eq!(w.calls, 3, "{}", w.hint()),
+            other => panic!("expected three cards, got {other}"),
+        }
+        let ws = dir.path().join("ws");
+        for name in ["one.txt", "two.txt", "three.txt"] {
+            assert!(
+                !ws.join(name).exists(),
+                "{name} ran although the judge could not be reached"
+            );
+        }
+        assert!(
+            a.store().approval_log("s1").unwrap().is_empty(),
+            "no ruling was made, so none is recorded"
+        );
+    }
+
+    /// A judge that keeps failing stops being asked: a turn with more gated calls than the cap
+    /// costs the cap in timeouts, not one per call, and the rest go straight to the person.
+    #[tokio::test]
+    async fn a_judge_that_keeps_failing_stops_being_consulted_for_the_rest_of_the_turn() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut reply = write_call("c1", "one.txt");
+        for i in 2..=5 {
+            reply.tool_calls.push(crate::message::ToolCall {
+                id: format!("c{i}"),
+                kind: "function".into(),
+                function: FunctionCall {
+                    name: "write_file".into(),
+                    arguments: format!(r#"{{"path":"{i}.txt","content":"x"}}"#),
+                },
+            });
+        }
+        let p = Scripted::new(vec![reply]);
+        let aux = Rulings::new(Vec::new());
+        let asked = Arc::clone(&aux);
+        let a = agent_with(p, dir.path(), 8)
+            .with_aux_provider(aux)
+            .with_approval_judge(true);
+
+        let err = a
+            .run(Some("s1"), "write five files", &Defer, &|_| {})
+            .await
+            .expect_err("nothing answered the gate");
+        match err {
+            Error::AwaitingApproval(w) => assert_eq!(w.calls, 5, "{}", w.hint()),
+            other => panic!("expected five cards, got {other}"),
+        }
+        assert!(
+            asked.asked() <= crate::judge::FAILURES_BEFORE_QUIET,
+            "the judge was asked {} times for {} calls; after {} failures it must stop",
+            asked.asked(),
+            5,
+            crate::judge::FAILURES_BEFORE_QUIET
+        );
+    }
+
+    /// A judge that is off is off: the same call, the same gate, and the person is asked first.
+    #[tokio::test]
+    async fn the_judge_is_not_consulted_unless_the_mode_is_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = Scripted::new(vec![write_call("c1", "one.txt")]);
+        let aux = Rulings::new(vec![Ok("allow".into())]);
+        let asked = Arc::clone(&aux);
+        let a = agent_with(p, dir.path(), 4).with_aux_provider(aux);
+
+        let err = a
+            .run(Some("s1"), "write it", &Defer, &|_| {})
+            .await
+            .expect_err("the default mode asks, and nobody answered");
+        assert!(matches!(err, Error::AwaitingApproval(_)), "{err:?}");
+        assert_eq!(asked.asked(), 0, "the aux route was not asked anything");
+    }
+
+    #[tokio::test]
+    async fn a_persons_answer_is_recorded_as_theirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = agent_with(Scripted::new(Vec::new()), dir.path(), 2);
+        // A row belongs to a session: the foreign key is what makes "deleting a session forgets its
+        // approvals" true, so the session has to exist before anything is recorded against it.
+        a.store().append("s1", &Message::user("write it")).unwrap();
+        let call =
+            crate::approvals::Pending::new("c1", "write_file", "write one.txt".into(), "{}".into());
+        a.store()
+            .record_pending("s1", 0, std::slice::from_ref(&call))
+            .unwrap();
+        crate::approvals::answer(
+            &a.store().clone(),
+            "s1",
+            1,
+            &crate::approvals::Decision::Allow,
+        )
+        .unwrap();
+
+        let log = a.store().approval_log("s1").unwrap();
+        assert_eq!(log.len(), 1, "{log:#?}");
+        assert_eq!(log[0].by, crate::approvals::DECIDED_BY_USER);
+        assert_eq!(log[0].decision, crate::approvals::Decision::Allow);
+        assert_eq!(log[0].tool, "write_file");
+    }
 
     /// Nobody to ask. The shape `run --approvals-out` puts in place of the prompt.
     struct Defer;
@@ -6208,6 +6940,163 @@ mod tests {
                 .unwrap()
                 .contains(payload),
             "turn 2 wrote the entry"
+        );
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // `#509`: a bot is a declaration plus one session, and the agent it runs on differs in three
+    // things — its instructions added to the prompt, its own memory file, and the skills it named.
+    // These hold the overlay at construction, which is where it is decided; the send path reads
+    // the row's `origin` and gets this agent back.
+    // ---------------------------------------------------------------------------------------
+
+    /// An environment with a `HOME` and nothing else: `memory_dir` is worked out from it, which is
+    /// the fallback the "no `memory` key" test exists to hold.
+    fn env_at(home: &std::path::Path) -> impl Fn(&str) -> Option<String> + '_ {
+        move |key| (key == "HOME").then(|| home.display().to_string())
+    }
+
+    /// A config with one bot, one workspace skill it declares and one it does not.
+    fn bot_config(dir: &std::path::Path) -> Config {
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(ws.join(".eclipse/skills/one")).unwrap();
+        std::fs::create_dir_all(ws.join(".eclipse/skills/two")).unwrap();
+        std::fs::write(
+            ws.join(".eclipse/skills/one/SKILL.md"),
+            "---\nname: one\ndescription: the one this bot declared\n---\nbody one\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join(".eclipse/skills/two/SKILL.md"),
+            "---\nname: two\ndescription: the one it did not\n---\nbody two\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("nox.md"),
+            "you are nox, and this is your own prompt\n",
+        )
+        .unwrap();
+        let text = format!(
+            r#"
+[provider]
+base_url = "http://127.0.0.1:1/v1"
+model = "test"
+api_key = "k"
+
+[sessions]
+dir = {sessions:?}
+
+[tools]
+workspace_root = {workspace:?}
+
+[bots.nox]
+instructions = {instructions:?}
+skills = ["one"]
+memory = {memory:?}
+"#,
+            sessions = dir.join("sessions").display().to_string(),
+            workspace = ws.display().to_string(),
+            instructions = dir.join("nox.md").display().to_string(),
+            memory = dir.join("bots/nox/MEMORY.md").display().to_string(),
+        );
+        Config::from_toml_str(&text).unwrap()
+    }
+
+    #[test]
+    fn a_bot_agent_adds_its_instructions_and_narrows_its_skills() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = bot_config(dir.path());
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let env = env_at(&home);
+        // A memory file is a layer only once it exists — the same rule the human's follows — so
+        // the file the bot will write is written first, and the layer that comes back is proof of
+        // both halves: what the prompt reads and what the `memory` tool would overwrite.
+        std::fs::create_dir_all(dir.path().join("bots/nox")).unwrap();
+        std::fs::write(
+            dir.path().join("bots/nox/MEMORY.md"),
+            "the bot remembered this\n",
+        )
+        .unwrap();
+        let agent = Agent::for_bot(&cfg, &env, "nox").unwrap();
+
+        // The instructions are **added**: the configured prompt is still in front of them, so the
+        // run is the ordinary agent with the bot's words at the end rather than a second shell.
+        let prompt = agent.system_prompt();
+        assert!(prompt.contains("you are nox"), "{prompt}");
+        assert!(
+            prompt.contains(&cfg.agent.system_prompt),
+            "the bot's words replaced the prompt instead of following it"
+        );
+
+        // Its own memory file, and not the human's.
+        let memory = agent.context().memory.as_ref().expect("a bot has a memory");
+        assert!(
+            memory.path.ends_with("bots/nox/MEMORY.md"),
+            "{:?}",
+            memory.path
+        );
+        assert!(
+            memory.body.contains("the bot remembered this"),
+            "{}",
+            memory.body
+        );
+
+        // One skill: the one it declared. The other one is still on disk and still outside it.
+        let skills = agent.context().skills.as_ref().expect("a bot has skills");
+        assert_eq!(skills.names, vec!["one".to_string()]);
+        assert!(!skills.body.contains("two"), "{}", skills.body);
+    }
+
+    #[test]
+    fn an_undeclared_bot_is_an_error_that_names_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = bot_config(dir.path());
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let env = env_at(&home);
+        let e = match Agent::for_bot(&cfg, &env, "lux") {
+            Ok(_) => panic!("an undeclared bot built an agent"),
+            Err(e) => e.to_string(),
+        };
+        assert!(e.contains("lux"), "{e}");
+        assert!(e.contains("bots"), "the sentence says where to look: {e}");
+    }
+
+    #[test]
+    fn a_bot_with_no_memory_key_keeps_its_own_file_beside_the_humans() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = bot_config(dir.path());
+        cfg.bots.get_mut("nox").unwrap().memory = None;
+        // No `instructions` is the other half of the same default: the bot runs on the agent's
+        // prompt, and nothing here invents words it did not write.
+        cfg.bots.get_mut("nox").unwrap().instructions = None;
+        let home = dir.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let env = env_at(&home);
+        // The default is `<profile>/memory/bots/nox/MEMORY.md`, worked out from HOME.
+        let default =
+            crate::config::home_dir(&env).map(|h| h.join(".eclipse/memory/bots/nox/MEMORY.md"));
+        if let Some(path) = &default {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "the bot's own file\n").unwrap();
+        }
+        let agent = Agent::for_bot(&cfg, &env, "nox").unwrap();
+        let memory = agent.context().memory.as_ref().expect("a bot has a memory");
+        assert!(
+            memory.path.ends_with("bots/nox/MEMORY.md"),
+            "{:?}",
+            memory.path
+        );
+        assert!(
+            !memory.path.ends_with("MEMORY.md")
+                || memory
+                    .path
+                    .parent()
+                    .map(|p| p.ends_with("nox"))
+                    .unwrap_or(false),
+            "the bot fell back to the human's own memory file: {:?}",
+            memory.path
         );
     }
 }

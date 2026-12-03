@@ -56,6 +56,10 @@ pub struct Status {
     /// re-derived from `config.toml` — `/reasoning` changes it mid-session, and a front end that
     /// read the file would keep reporting the old level.
     pub effort: Option<eclipse_core::reasoning::InForce>,
+    /// `#340`: `[cli] approval = "smart"`, so a call can be settled by the aux route without a
+    /// card. Shown on the same row as `/yolo` for the same reason: a mode that decides without
+    /// asking has to be visible while it is deciding.
+    pub judged: bool,
 }
 
 /// `summary → cheap, delegate → big`: the roles that have a route in effect, on one line;
@@ -104,6 +108,7 @@ impl Status {
             roles: Vec::new(),
             last_hops: Vec::new(),
             effort: None,
+            judged: false,
         }
     }
 

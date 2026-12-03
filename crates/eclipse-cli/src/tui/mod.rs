@@ -15,9 +15,11 @@ pub mod view;
 use crate::approve::{Choice, SessionAllows};
 use crate::bang;
 use crate::farewell;
+use crate::loops_cli;
 use app::{Action, Activity, App, Approval, Block, NoteKind};
 use eclipse_core::approvals::{Decision, Pending};
 use eclipse_core::cancel::Cancel;
+use eclipse_core::loops::{Owner, State as LoopState};
 use eclipse_core::runtime::{Agent, AgentEvent, RunOptions};
 use eclipse_core::tools::{AllowAll, Approver};
 use eclipse_core::Error;
@@ -70,6 +72,9 @@ pub enum UiEvent {
         window: usize,
         budget: usize,
     },
+    /// A loop tick's own line (`#173`): skipped, ended, or the `--until` check's verdict. Sent
+    /// after the record has been written, so what the screen says is what the file says.
+    LoopNote(String),
     /// Nothing happened; exists so the spinner turns and the elapsed time moves.
     Tick,
 }
@@ -353,6 +358,10 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
     let (guard, mut terminal) = Terminal::enter()?;
 
     let mut running_cancel: Option<Cancel> = None;
+    // `#173`: the tick that is running right now, with the root its record lives under. It is the
+    // interface's own copy of "a tick of mine is in flight" — the file answers that question for
+    // another process, and this answers it for this one, so the run's end is reported once.
+    let mut ticking: Option<(std::path::PathBuf, LoopState)> = None;
 
     // The header is printed once, above the live region, and then scrolls away like any other
     // line: a fact about the session does not need repainting, and the readout still names the
@@ -384,6 +393,15 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
             // channel connected forever, so `Disconnected` never arrives and the old loop spun at
             // 90 ms a tick with no input and no way out; the thread says so instead.
             Ok(UiEvent::Quit) => break,
+            Ok(UiEvent::LoopNote(said)) => {
+                let kind = if said.starts_with("loop ended") || said.contains("skipped") {
+                    NoteKind::Warn
+                } else {
+                    NoteKind::Info
+                };
+                app.note(kind, said);
+                redraw = true;
+            }
             Ok(UiEvent::Tick) => {
                 app.ticks = app.ticks.wrapping_add(1);
                 // The badge is read once a second rather than every tick: it changes about as
@@ -391,6 +409,39 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 // how an answer that lands mid-run reaches the row without anything waiting.
                 if app.ticks.is_multiple_of(10) && app.reread_update() {
                     redraw = true;
+                }
+                // `#173`: a loop tick. Once a second rather than every 90 ms — the record is a
+                // file, and a file read four times a second to answer "is it due" is a poll no
+                // loop needs. The run is submitted exactly as typed input is, so the transcript,
+                // the spinner and the approval modal take the same path they always take.
+                if app.ticks.is_multiple_of(10) && !app.running && ticking.is_none() {
+                    if let (Some(id), Some(root)) = (
+                        app.session.clone(),
+                        app.place.as_ref().and_then(|p| p.home.clone()),
+                    ) {
+                        let now = eclipse_core::session::now_ms() as i64;
+                        if let Some(mut state) = loops_cli::due(&root, &id, now) {
+                            match l.agent.loop_tick_begin(&root, &mut state, now) {
+                                Ok(true) => {
+                                    let prompt = state.prompt.clone();
+                                    let n = state.fired + 1;
+                                    app.note(
+                                        NoteKind::Info,
+                                        format!("loop tick {n} · {}", state.interval),
+                                    );
+                                    ticking = Some((root.clone(), state));
+                                    submit(&l, &mut app, &mut running_cancel, prompt, &yolo);
+                                }
+                                Ok(false) => {
+                                    app.note(
+                                        NoteKind::Warn,
+                                        "loop tick skipped: a run is in flight",
+                                    );
+                                }
+                                Err(why) => app.note(NoteKind::Warn, format!("{why:#}")),
+                            }
+                        }
+                    }
                 }
                 // Only worth a repaint when something is actually moving.
                 redraw = redraw || app.busy() || app.approval.is_some();
@@ -408,7 +459,37 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                 redraw = true;
             }
             Ok(UiEvent::Done(outcome)) => {
+                // The tick's record is written off the UI thread: the `--until` question is a
+                // provider call, and a modal that cannot repaint while it waits is worse than a
+                // note that arrives a moment later.
+                if let Some((root, mut state)) = ticking.take() {
+                    let agent = Arc::clone(&l.agent);
+                    let tx = l.tx.clone();
+                    let reply = app.last_reply();
+                    let result = match &outcome {
+                        Ok(_) => Ok(reply),
+                        Err(why) => Err(why.clone()),
+                    };
+                    let now = eclipse_core::session::now_ms() as i64;
+                    l.handle.spawn(async move {
+                        if let Err(why) = agent.loop_tick_end(&root, &mut state, now, result).await
+                        {
+                            let _ = tx.send(UiEvent::LoopNote(format!(
+                                "could not record the loop tick: {why:#}"
+                            )));
+                            return;
+                        }
+                        if let Some(said) = state.tick_note() {
+                            let _ = tx.send(UiEvent::LoopNote(said));
+                        }
+                    });
+                }
                 app.on_done(outcome);
+                // `#172`: a turn that just finished may owe the goal another one. The judge has
+                // already run inside the runtime, so this only reads the row.
+                if !app.running {
+                    continue_goal(&l, &mut app, &mut running_cancel, &yolo);
+                }
                 let said: Vec<String> = hook_notes
                     .lock()
                     .map(|mut n| std::mem::take(&mut *n))
@@ -596,6 +677,86 @@ pub fn run(handle: tokio::runtime::Handle, agent: Agent, setup: Setup) -> anyhow
                                     Err(why) => app.note(NoteKind::Warn, format!("{why:#}")),
                                 },
                             },
+                            Command::Goal(arg) => {
+                                let id = app
+                                    .session
+                                    .clone()
+                                    .unwrap_or_else(|| l.agent.store().new_id());
+                                let now = eclipse_core::session::now_ms() as i64;
+                                match eclipse_core::goals::manage(
+                                    l.agent.store(),
+                                    &id,
+                                    &arg,
+                                    now,
+                                ) {
+                                    Ok(said) => {
+                                        app.session = Some(id);
+                                        app.status.session = app.session.clone();
+                                        app.note(NoteKind::Info, said);
+                                    }
+                                    Err(why) => app.note(NoteKind::Warn, format!("{why:#}")),
+                                }
+                                // Starting or resuming a goal owes a turn straight away; a
+                                // `status` or `pause` owes none, and `goal_continuation` is the
+                                // one place that decides.
+                                if !app.running {
+                                    continue_goal(&l, &mut app, &mut running_cancel, &yolo);
+                                }
+                            }
+                            Command::Loop(arg) => {
+                                match app.place.as_ref().and_then(|p| p.home.clone()) {
+                                    None => app.note(
+                                        NoteKind::Warn,
+                                        "this interface was started without a state directory, \
+                                         so a loop has nowhere to record itself",
+                                    ),
+                                    Some(root) => match app.session.clone() {
+                                        Some(id) => {
+                                            let now = eclipse_core::session::now_ms() as i64;
+                                            match loops_cli::manage(
+                                                &root,
+                                                &id,
+                                                &arg,
+                                                Owner::Cli,
+                                                now,
+                                            ) {
+                                                Ok(said) => app.note(NoteKind::Info, said),
+                                                Err(why) => {
+                                                    app.note(NoteKind::Warn, format!("{why:#}"))
+                                                }
+                                            }
+                                        }
+                                        // A loop needs a session to send its prompt back into, and
+                                        // `/loop` is the one command that may make one: asking for
+                                        // the status of nothing is the only verb that must not.
+                                        None if loops_cli::starts(&arg) => {
+                                            let id = l.agent.store().new_id();
+                                            let now = eclipse_core::session::now_ms() as i64;
+                                            match loops_cli::manage(
+                                                &root,
+                                                &id,
+                                                &arg,
+                                                Owner::Cli,
+                                                now,
+                                            ) {
+                                                Ok(said) => {
+                                                    app.session = Some(id.clone());
+                                                    app.status.session = Some(id);
+                                                    app.note(NoteKind::Info, said);
+                                                }
+                                                Err(why) => {
+                                                    app.note(NoteKind::Warn, format!("{why:#}"))
+                                                }
+                                            }
+                                        }
+                                        None => app.note(
+                                            NoteKind::Info,
+                                            "no loop in this session — start one with \
+                                             `/loop 2m <prompt>`",
+                                        ),
+                                    },
+                                }
+                            }
                             Command::Tasks => match &l.spawner {
                                 None => app.note(
                                     NoteKind::Warn,
@@ -1341,6 +1502,38 @@ fn submit_as(
     });
 }
 
+/// `#172`: give the session's goal its next turn, when it owes one.
+///
+/// Through the same `submit` a typed prompt takes, so the transcript, the spinner and the approval
+/// modal are unchanged — a goal turn is a turn, not a second kind of run. The budget and the state
+/// are on the row, so a paused, finished or blocked goal stops this immediately.
+fn continue_goal(
+    l: &Loop,
+    app: &mut App,
+    running_cancel: &mut Option<Cancel>,
+    yolo: &crate::yolo::Yolo,
+) {
+    let Some(id) = app.session.clone() else {
+        return;
+    };
+    match l.agent.goal_continuation(&id) {
+        Ok(Some(prompt)) => {
+            let readout = l
+                .agent
+                .store()
+                .goal(&id)
+                .ok()
+                .flatten()
+                .map(|g| g.readout())
+                .unwrap_or_default();
+            app.note(NoteKind::Info, format!("goal: {readout}"));
+            submit(l, app, running_cancel, prompt, yolo);
+        }
+        Ok(None) => {}
+        Err(why) => app.note(NoteKind::Warn, format!("could not read the goal: {why:#}")),
+    }
+}
+
 /// What a slash command asks the loop to do on its behalf. The loop owns the handles; a
 /// command handler that reached for them itself would be a second way to reach the agent.
 #[derive(Debug, PartialEq, Eq)]
@@ -1363,6 +1556,11 @@ enum Command {
     Bg(String),
     /// `/tasks`: list the background runs. Also the loop's: it reads the registry.
     Tasks,
+    /// `/loop …` (`#173`): the words are answered by `loops_cli`, but the session id, the install
+    /// root and the timer all belong to the loop.
+    Loop(String),
+    /// `/goal …` (`#172`): a row in the session store, plus the first turn it owes.
+    Goal(String),
     /// Nothing ran: no such command here. The note saying so is already in the transcript.
     Unknown,
 }
@@ -1526,6 +1724,10 @@ fn command(app: &mut App, cmd: &str) -> Command {
                 ),
             }
         }
+        // `#173`: the same parser, the same record and the same sentence as the plain REPL; what
+        // this front adds is a timer that keeps ticking while nobody is typing.
+        "/loop" => return Command::Loop(arg.to_string()),
+        "/goal" => return Command::Goal(arg.to_string()),
         "/clear" => app.clear_transcript(),
         "/retry" => return Command::Retry,
         // The spawn and the registry read are the loop's: it owns the handles a child inherits,
@@ -2159,6 +2361,8 @@ mod tests {
                 "/id",
                 "/profile",
                 "/gateway",
+                "/goal",
+                "/loop",
                 "/cron",
                 "/reasoning",
                 "/settings",
@@ -2192,7 +2396,9 @@ mod tests {
         assert_eq!(act(&mut a, key(KeyCode::Char('k'))), Action::None);
         assert_eq!(act(&mut a, key(KeyCode::BackTab)), Action::None);
         assert_eq!(a.menu.as_ref().map(|m| m.cursor), Some(0));
-        for _ in 0..20 {
+        // One more press than there are commands: the cursor stops at the last one rather than
+        // wrapping, so the count only has to be at least the length of the list.
+        for _ in 0..30 {
             act(&mut a, key(KeyCode::Down));
         }
         assert_eq!(
@@ -2254,7 +2460,9 @@ mod tests {
         act(&mut a, key(KeyCode::Backspace));
         assert_eq!(menu_names(&a), ["/resume", "/settings", "/set", "/status"]);
         act(&mut a, key(KeyCode::Backspace));
-        assert_eq!(menu_names(&a).len(), 20, "back to the bare slash");
+        // 21 now, not 20: `/loop` joined the table (`#173`), and this asserts the menu shows
+        // every command the interface has rather than a number that happens to be right.
+        assert_eq!(menu_names(&a).len(), 22, "back to the bare slash");
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "an empty line has no menu");
     }
@@ -2278,7 +2486,7 @@ mod tests {
         assert_eq!(a.input, "/");
         assert_eq!(
             menu_names(&a).len(),
-            20,
+            22,
             "and all the way back to everything"
         );
 
@@ -2294,7 +2502,8 @@ mod tests {
             act(&mut a, key(KeyCode::Backspace));
         }
         assert_eq!(a.input, "/");
-        assert_eq!(menu_names(&a).len(), 20);
+        // 21: `/loop` is in the table now (`#173`).
+        assert_eq!(menu_names(&a).len(), 22);
         act(&mut a, key(KeyCode::Backspace));
         assert!(a.menu.is_none(), "deleting the `/` closes it");
     }

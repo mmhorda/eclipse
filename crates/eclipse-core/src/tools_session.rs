@@ -74,10 +74,11 @@ impl SessionSearchTool {
         named: &str,
         current: &str,
         limit: usize,
+        children: bool,
     ) -> Result<String, ToolError> {
         let hits = self
             .store
-            .search(query, limit.clamp(1, 10))
+            .search_with(query, limit.clamp(1, 10), children)
             .map_err(store_error)?;
         let clean = crate::compact::clean(query, 120);
         // `#240`: the labels come from every session, archived ones included. A hit in an
@@ -247,6 +248,10 @@ with `around_message_id`."
                 "limit": {
                     "type": "integer",
                     "description": "Maximum rows (default 6; a search returns at most 10 matches)."
+                },
+                "children": {
+                    "type": "boolean",
+                    "description": "Include child conversations in a search: a bot's own transcript, and the sessions a flare run's workers wrote. Off by default \u{2014} those are somebody else's work, and the human's discovery results do not carry them unless asked."
                 }
             }
         })
@@ -301,7 +306,8 @@ with `around_message_id`."
             if query.is_empty() {
                 return Err(ToolError::Failed("query is empty".into()));
             }
-            return self.search(query, &named, &scope.run.session, limit);
+            let children = args["children"].as_bool().unwrap_or(false);
+            return self.search(query, &named, &scope.run.session, limit, children);
         }
 
         let session = if !named.is_empty() {

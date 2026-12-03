@@ -96,9 +96,88 @@ pub struct SubagentOrigin<'a> {
     pub route: &'a str,
 }
 
+/// One flare run's ledger row (`#171`) — what `flares list` prints and what a cancel addresses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlareRunRow {
+    pub id: String,
+    pub task: String,
+    /// `running`, `done`, `cancelled` or `failed`.
+    pub state: String,
+    /// The routes the run's jobs named, deduplicated, in the order they were asked for.
+    pub routes: Vec<String>,
+    pub jobs: usize,
+    pub parent: Option<String>,
+    pub started_ms: u64,
+    pub finished_ms: Option<u64>,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub iterations: usize,
+}
+
+impl FlareRunRow {
+    pub fn finished(&self) -> bool {
+        self.finished_ms.is_some()
+    }
+}
+
+/// One child of a run, as the ledger keeps it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlareJobRow {
+    pub run_id: String,
+    pub n: usize,
+    pub route: String,
+    pub session_id: Option<String>,
+    /// `running`, `done`, `failed` or `dropped`.
+    pub state: String,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub iterations: usize,
+    /// Why a failed or dropped child ended that way, in one line.
+    pub why: Option<String>,
+}
+
+/// One bot's conversations, as the Bots tab reads them (`#509`).
+///
+/// The tab lists identities, not sessions: a bot answering on a lane opens one conversation and
+/// keeps it, so the row is "this bot, last heard from then, this much said". `sessions` counts
+/// every conversation the bot has had — a cleared one is archived, not deleted, and the count is
+/// what says it happened.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BotSessions {
+    pub name: String,
+    pub sessions: usize,
+    /// Messages in the newest conversation, which is the one the row's label describes.
+    pub messages: usize,
+    /// The newest conversation: what the row opens.
+    pub last_session: String,
+    pub last_activity_ms: u64,
+    /// Every conversation this bot has is archived: it was cleared, and nothing has been said
+    /// since. The row still lists it — an identity does not stop existing because its transcript
+    /// was filed away.
+    pub archived: bool,
+}
+
 /// The prefix of a subagent session's `origin`. Ids contain no `:`, so the parent ends at the
 /// first one after it; a route name may contain anything and is last.
 const SUBAGENT_ORIGIN: &str = "subagent:";
+
+/// The prefix of a bot's session `origin` (`#509`): `bot:<name>`, one name and no parent. The
+/// same shape as `subagent:` on purpose — the store, compaction, search and the cost ledger read
+/// a session by its `origin`, so a bot adds a prefix and a parser, not a table.
+const BOT_ORIGIN: &str = "bot:";
+
+/// The prefix of a flare's session `origin` (`#171`): `flare:<run>:<n>`, the run's id and the
+/// flare's position in it. A run id contains no `:`, so the position is last and parses as a
+/// number — a row whose tail is not one is not a flare this build wrote.
+const FLARE_ORIGIN: &str = "flare:";
+
+/// What a flare session says about itself: the run that started it and its position in that run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FlareOrigin<'a> {
+    pub run: &'a str,
+    /// 1-based, the order the lead asked for them in — which is how a reader talks about them.
+    pub n: usize,
+}
 
 impl SessionInfo {
     /// Set when the session is a child that a `delegate` call ran, not a conversation.
@@ -108,13 +187,51 @@ impl SessionInfo {
         Some(SubagentOrigin { parent, route })
     }
 
-    /// [`label`](Self::label), with `[subagent · route]` in front of a child's, for the
-    /// places that list sessions beside conversations and have no room for the parent's id.
+    /// The bot whose conversation this is, when it is one (`#509`).
+    ///
+    /// A name with a `:` in it never parses: the name is checked at load for exactly that reason,
+    /// and a row written by something else is not allowed to look like two names.
+    pub fn bot(&self) -> Option<&str> {
+        self.origin
+            .strip_prefix(BOT_ORIGIN)
+            .filter(|name| !name.is_empty() && !name.contains(':'))
+    }
+
+    /// Whether this session belongs to a bot rather than to the person at the keyboard.
+    pub fn is_bot(&self) -> bool {
+        self.bot().is_some()
+    }
+
+    /// The flare run and position this session belongs to, when it is a flare (`#171`).
+    ///
+    /// The tail must parse as a number: `flare:run:two` is not a flare this build wrote, and
+    /// reading it as one would put a row in a run listing under a position nothing can address.
+    pub fn flare(&self) -> Option<FlareOrigin<'_>> {
+        let rest = self.origin.strip_prefix(FLARE_ORIGIN)?;
+        let (run, n) = rest.rsplit_once(':')?;
+        let n: usize = n.parse().ok()?;
+        (!run.is_empty() && n > 0).then_some(FlareOrigin { run, n })
+    }
+
+    /// Whether this session is one worker of a flare run rather than a conversation.
+    pub fn is_flare(&self) -> bool {
+        self.flare().is_some()
+    }
+
+    /// [`label`](Self::label), with `[subagent · route]` in front of a child's, `[bot · name]` in
+    /// front of a bot's and `[flare · run/n]` in front of a flare's — the places that list
+    /// sessions beside conversations and have no room for the parent's id.
     pub fn tagged_label(&self) -> String {
-        match self.subagent() {
-            Some(o) => format!("[subagent \u{b7} {}] {}", o.route, self.label()),
-            None => self.label().to_string(),
+        if let Some(o) = self.subagent() {
+            return format!("[subagent \u{b7} {}] {}", o.route, self.label());
         }
+        if let Some(name) = self.bot() {
+            return format!("[bot \u{b7} {name}] {}", self.label());
+        }
+        if let Some(f) = self.flare() {
+            return format!("[flare \u{b7} {}/{}] {}", f.run, f.n, self.label());
+        }
+        self.label().to_string()
     }
 
     /// What to call the session in listings: its title, else the preview, else the id.
@@ -379,6 +496,19 @@ pub struct SessionLock {
 impl SessionLock {
     pub fn id(&self) -> &str {
         &self.id
+    }
+}
+
+/// A stored `state` word back into the enum. An unknown word reads as `Stopped`: a goal this
+/// build cannot name is not one it should keep working on.
+fn goal_state(word: String) -> crate::goals::State {
+    use crate::goals::State;
+    match word.as_str() {
+        "active" => State::Active,
+        "paused" => State::Paused,
+        "done" => State::Done,
+        "blocked" => State::Blocked,
+        _ => State::Stopped,
     }
 }
 
@@ -667,6 +797,216 @@ impl SessionStore {
         }
     }
 
+    /// One non-blocking attempt at the same lock [`lock`](Self::lock) takes, for a caller that
+    /// has no future to await it in — a UI thread asking "is a run in flight?" before it fires a
+    /// `/loop` tick (`#173`). `Ok(Some)` means the caller now holds it and must drop it.
+    ///
+    /// It is the same primitive, not a second opinion: the lock is `flock`, and a session's lock
+    /// file is a session's lock file whether the take is polled or instantaneous.
+    pub fn try_lock(&self, id: &str) -> Result<Option<SessionLock>> {
+        let path = self.lock_path(id)?;
+        std::fs::create_dir_all(&self.dir).map_err(|e| Error::io(&self.dir, e))?;
+        let mut file = open_lock_file(&path)?;
+        match try_lock_exclusive(&file) {
+            Ok(true) => {
+                write_lock_holder(&mut file);
+                Ok(Some(SessionLock {
+                    id: id.to_string(),
+                    _file: file,
+                }))
+            }
+            Ok(false) => Ok(None),
+            Err(e) => Err(Error::io(&path, e)),
+        }
+    }
+
+    /// `#172`: write a session's goal, replacing whatever was there.
+    ///
+    /// One goal per session, so this is an upsert rather than an append: `/goal <text>` on a
+    /// session that already has one replaces it, which is what "one standing goal" means.
+    pub fn set_goal(&self, goal: &crate::goals::Goal) -> Result<()> {
+        validate_id(&goal.session)?;
+        self.with_db(|db| {
+            db.conn
+                .execute(
+                    "INSERT INTO sessions (id, created_ms, updated_ms, messages, origin)
+                         VALUES (?1, ?2, ?2, 0, 'native')
+                     ON CONFLICT(id) DO NOTHING",
+                    params![goal.session, goal.created_ms],
+                )
+                .map_err(|e| Error::Session(format!("could not ensure the session row: {e}")))?;
+            db.conn
+                .execute(
+                    "INSERT INTO goals
+                         (session_id, text, gate, budget, turns, state, note, garbage,
+                          created_ms, updated_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                     ON CONFLICT(session_id) DO UPDATE SET
+                         text = excluded.text, gate = excluded.gate, budget = excluded.budget,
+                         turns = excluded.turns, state = excluded.state, note = excluded.note,
+                         garbage = excluded.garbage, updated_ms = excluded.updated_ms",
+                    params![
+                        goal.session,
+                        goal.text,
+                        goal.gate,
+                        goal.budget as i64,
+                        goal.turns as i64,
+                        goal.state.as_str(),
+                        goal.note,
+                        goal.garbage as i64,
+                        goal.created_ms,
+                        goal.updated_ms,
+                    ],
+                )
+                .map_err(|e| Error::Session(format!("could not save the goal: {e}")))?;
+            Ok(())
+        })
+    }
+
+    /// `#172`: a session's goal, if it has one.
+    pub fn goal(&self, id: &str) -> Result<Option<crate::goals::Goal>> {
+        validate_id(id)?;
+        self.with_db(|db| {
+            let found = db
+                .conn
+                .query_row(
+                    "SELECT text, gate, budget, turns, state, note, garbage, created_ms, updated_ms
+                       FROM goals WHERE session_id = ?1",
+                    params![id],
+                    |r| {
+                        Ok(crate::goals::Goal {
+                            session: id.to_string(),
+                            text: r.get(0)?,
+                            gate: r.get(1)?,
+                            budget: r.get::<_, i64>(2)? as u32,
+                            turns: r.get::<_, i64>(3)? as u32,
+                            state: goal_state(r.get::<_, String>(4)?),
+                            note: r.get(5)?,
+                            garbage: r.get::<_, i64>(6)? != 0,
+                            created_ms: r.get(7)?,
+                            updated_ms: r.get(8)?,
+                        })
+                    },
+                )
+                .optional()?;
+            Ok(found)
+        })
+    }
+
+    /// Remove a session's goal and its judgements (`/goal clear`).
+    pub fn clear_goal(&self, id: &str) -> Result<()> {
+        validate_id(id)?;
+        self.with_db(|db| {
+            db.conn
+                .execute("DELETE FROM goals WHERE session_id = ?1", params![id])
+                .map_err(|e| Error::Session(format!("could not clear the goal: {e}")))?;
+            db.conn
+                .execute("DELETE FROM goal_turns WHERE session_id = ?1", params![id])
+                .map_err(|e| Error::Session(format!("could not clear the judgements: {e}")))?;
+            Ok(())
+        })
+    }
+
+    /// Record one judgement, keyed by the turn number it judged.
+    pub fn record_goal_turn(&self, id: &str, judgement: &crate::goals::Judgement) -> Result<()> {
+        validate_id(id)?;
+        self.with_db(|db| {
+            db.conn
+                .execute(
+                    "INSERT INTO goal_turns (session_id, turn, verdict, why, at_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5)
+                     ON CONFLICT(session_id, turn) DO UPDATE SET
+                         verdict = excluded.verdict, why = excluded.why, at_ms = excluded.at_ms",
+                    params![
+                        id,
+                        judgement.turn as i64,
+                        judgement.verdict,
+                        judgement.why,
+                        judgement.at_ms,
+                    ],
+                )
+                .map_err(|e| Error::Session(format!("could not record the judgement: {e}")))?;
+            Ok(())
+        })
+    }
+
+    /// Every judgement about a session's goal, oldest first.
+    pub fn goal_turns(&self, id: &str) -> Result<Vec<crate::goals::Judgement>> {
+        validate_id(id)?;
+        self.with_db(|db| {
+            let mut stmt = db
+                .conn
+                .prepare(
+                    "SELECT turn, verdict, why, at_ms FROM goal_turns
+                      WHERE session_id = ?1 ORDER BY turn",
+                )
+                .map_err(|e| Error::Session(format!("could not read the judgements: {e}")))?;
+            let rows = stmt
+                .query_map(params![id], |r| {
+                    Ok(crate::goals::Judgement {
+                        turn: r.get::<_, i64>(0)? as u32,
+                        verdict: r.get(1)?,
+                        why: r.get(2)?,
+                        at_ms: r.get(3)?,
+                    })
+                })
+                .map_err(|e| Error::Session(format!("could not read the judgements: {e}")))?;
+            Ok(rows.flatten().collect())
+        })
+    }
+
+    /// Every goal a process could still work on — `Active` or `Paused`, newest first.
+    ///
+    /// The dashboard's sweeper asks this each pass: a goal is due when its last turn said
+    /// "continue", which is a fact on the row, not a timer in a task.
+    pub fn live_goals(&self) -> Result<Vec<crate::goals::Goal>> {
+        self.with_db(|db| {
+            let mut stmt = db
+                .conn
+                .prepare(
+                    "SELECT session_id, text, gate, budget, turns, state, note, garbage,
+                            created_ms, updated_ms
+                       FROM goals WHERE state IN ('active', 'paused') ORDER BY updated_ms DESC",
+                )
+                .map_err(|e| Error::Session(format!("could not list goals: {e}")))?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(crate::goals::Goal {
+                        session: r.get(0)?,
+                        text: r.get(1)?,
+                        gate: r.get(2)?,
+                        budget: r.get::<_, i64>(3)? as u32,
+                        turns: r.get::<_, i64>(4)? as u32,
+                        state: goal_state(r.get::<_, String>(5)?),
+                        note: r.get(6)?,
+                        garbage: r.get::<_, i64>(7)? != 0,
+                        created_ms: r.get(8)?,
+                        updated_ms: r.get(9)?,
+                    })
+                })
+                .map_err(|e| Error::Session(format!("could not list goals: {e}")))?;
+            Ok(rows.flatten().collect())
+        })
+    }
+
+    /// Whether some process is running this session right now — the busy test `/loop` uses.
+    ///
+    /// A probe, not a reservation: it takes the lock and releases it, so a run that starts in the
+    /// same instant is not blocked by the question. What it answers is "was it free a moment
+    /// ago", which is what a tick landing on a busy session needs to know.
+    pub fn is_busy(&self, id: &str) -> bool {
+        match self.try_lock(id) {
+            Ok(Some(lock)) => {
+                drop(lock);
+                false
+            }
+            Ok(None) => true,
+            // A lock file that cannot be opened is not evidence of a run in flight; the run
+            // itself will say what went wrong and that is the better place to report it.
+            Err(_) => false,
+        }
+    }
+
     pub fn exists(&self, id: &str) -> bool {
         if validate_id(id).is_err() {
             return false;
@@ -725,7 +1065,7 @@ impl SessionStore {
         validate_id(id)?;
         self.with_db(|db| {
             let mut stmt = db.conn.prepare(
-                "SELECT seq, ord, call_id, tool, summary, args, decision, decided_ms
+                "SELECT seq, ord, call_id, tool, summary, args, decision, decided_ms, by
                    FROM approvals WHERE session_id = ?1 ORDER BY seq, ord",
             )?;
             let rows = stmt
@@ -742,6 +1082,7 @@ impl SessionStore {
                         ),
                         decision: stored.as_deref().map(crate::approvals::Decision::parse),
                         decided_ms: r.get(7)?,
+                        by: r.get(8)?,
                     })
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -758,16 +1099,34 @@ impl SessionStore {
         seq: i64,
         ord: usize,
         decision: &crate::approvals::Decision,
+        by: &str,
     ) -> Result<()> {
         validate_id(id)?;
-        let stored = decision.store();
+        // `Defer` has no stored value, and writing one would make "still waiting" look like an
+        // answer: the row keeps its `NULL` and nothing goes in the log.
+        let Some(stored) = decision.store() else {
+            return Ok(());
+        };
         let now = now_ms() as i64;
         let changed = self.with_db(|db| {
-            Ok(db.conn.execute(
-                "UPDATE approvals SET decision = ?4, decided_ms = ?5
+            let changed = db.conn.execute(
+                "UPDATE approvals SET decision = ?4, decided_ms = ?5, by = ?6
                   WHERE session_id = ?1 AND seq = ?2 AND ord = ?3",
-                params![id, seq, ord as i64, stored, now],
-            )?)
+                params![&id, seq, ord as i64, &stored, now, by],
+            )?;
+            // The row is deleted once the answer is in the transcript, so the log is what makes
+            // "who let this through" answerable afterwards — written in the same transaction as
+            // the answer, so a ruling cannot exist in one and not the other.
+            if changed > 0 {
+                db.conn.execute(
+                    "INSERT INTO approval_log
+                         (session_id, at_ms, call_id, tool, summary, decision, by)
+                     SELECT session_id, ?4, call_id, tool, summary, ?5, ?6 FROM approvals
+                      WHERE session_id = ?1 AND seq = ?2 AND ord = ?3",
+                    params![&id, seq, ord as i64, now, &stored, by],
+                )?;
+            }
+            Ok(changed)
         })?;
         if changed == 0 {
             return Err(Error::Session(format!(
@@ -775,6 +1134,69 @@ impl SessionStore {
             )));
         }
         Ok(())
+    }
+
+    /// Note a ruling that had no waiting row: a judge's allow or deny (`#340`).
+    ///
+    /// Those calls never become pending — nothing is waiting on them — so there is no row to hang
+    /// the decider on, and the log is the only place the decision can live. Written best-effort by
+    /// the caller: a bookkeeping failure must never turn an approval into a refusal.
+    pub fn log_decision(
+        &self,
+        id: &str,
+        call: &crate::approvals::Pending,
+        decision: &crate::approvals::Decision,
+        by: &str,
+    ) -> Result<()> {
+        validate_id(id)?;
+        let Some(stored) = decision.store() else {
+            return Ok(());
+        };
+        let now = now_ms() as i64;
+        self.with_db(|db| {
+            Ok(db.conn.execute(
+                "INSERT INTO approval_log (session_id, at_ms, call_id, tool, summary, decision, by)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    id,
+                    now,
+                    &call.call_id,
+                    &call.tool,
+                    &call.summary,
+                    &stored,
+                    by
+                ],
+            )?)
+        })?;
+        Ok(())
+    }
+
+    /// Every ruling recorded for a session, oldest first (`#340`).
+    ///
+    /// The pending rows are transient by design, so this is the only place "who let this through"
+    /// survives. One row per answered call: the decision as stored (`allow`, `deny:<why>`) and who
+    /// answered it.
+    pub fn approval_log(&self, id: &str) -> Result<Vec<crate::approvals::Ruling>> {
+        validate_id(id)?;
+        self.with_db(|db| {
+            let mut stmt = db.conn.prepare(
+                "SELECT at_ms, call_id, tool, summary, decision, by FROM approval_log
+                  WHERE session_id = ?1 ORDER BY at_ms, rowid",
+            )?;
+            let rows = stmt
+                .query_map(params![id], |r| {
+                    Ok(crate::approvals::Ruling {
+                        at_ms: r.get(0)?,
+                        call_id: r.get(1)?,
+                        tool: r.get(2)?,
+                        summary: r.get(3)?,
+                        decision: crate::approvals::Decision::parse(&r.get::<_, String>(4)?),
+                        by: r.get(5)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
     }
 
     /// Forget the recorded calls of a session — the run that asked has answered them in the
@@ -934,6 +1356,210 @@ impl SessionStore {
         self.begin_row(id, &format!("{SUBAGENT_ORIGIN}{parent}:{route}"))
     }
 
+    /// Create the row for one flare of a run (`#171`), before it has a message.
+    ///
+    /// A flare is a child like a subagent's, and the run id is not a session id — it names the
+    /// ledger row, not a conversation — so it is only checked for shape here.
+    pub fn begin_flare(&self, id: &str, run: &str, n: usize) -> Result<()> {
+        if run.is_empty() || run.contains(':') {
+            return Err(Error::Config(format!(
+                "a flare run id is one word without a colon, not {run:?}"
+            )));
+        }
+        self.begin_row(id, &format!("{FLARE_ORIGIN}{run}:{n}"))
+    }
+
+    /// Open the run's ledger row (`#171`), before the first child starts.
+    pub fn begin_flare_run(
+        &self,
+        id: &str,
+        task: &str,
+        routes: &[String],
+        jobs: usize,
+        parent: &str,
+    ) -> Result<()> {
+        let task: String = task.chars().take(500).collect();
+        self.with_db(|db| {
+            db.conn.execute(
+                "INSERT INTO flare_runs (id, task, state, routes, jobs, parent, started_ms)
+                 VALUES (?1, ?2, 'running', ?3, ?4, ?5, ?6)",
+                params![
+                    id,
+                    task,
+                    routes.join(","),
+                    jobs as i64,
+                    parent,
+                    now_ms() as i64
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// A child has its session and is about to call the model.
+    pub fn flare_job_running(&self, run: &str, n: usize, route: &str, session: &str) -> Result<()> {
+        self.with_db(|db| {
+            db.conn.execute(
+                "INSERT INTO flare_jobs (run_id, n, route, session_id, state)
+                 VALUES (?1, ?2, ?3, ?4, 'running')
+                 ON CONFLICT(run_id, n) DO UPDATE SET
+                   route = excluded.route, session_id = excluded.session_id,
+                   state = 'running'",
+                params![run, n as i64, route, session],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// How that child ended, and what it cost. `state` is one word: done, failed or dropped.
+    #[allow(clippy::too_many_arguments)]
+    pub fn flare_job_done(&self, done: &FlareJobRow) -> Result<()> {
+        self.with_db(|db| {
+            db.conn.execute(
+                "INSERT INTO flare_jobs (run_id, n, route, session_id, state, prompt_tokens,
+                                         completion_tokens, iterations, why)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                 ON CONFLICT(run_id, n) DO UPDATE SET
+                   route = excluded.route, session_id = excluded.session_id,
+                   state = excluded.state, prompt_tokens = excluded.prompt_tokens,
+                   completion_tokens = excluded.completion_tokens,
+                   iterations = excluded.iterations, why = excluded.why",
+                params![
+                    done.run_id,
+                    done.n as i64,
+                    done.route,
+                    done.session_id,
+                    done.state,
+                    done.prompt_tokens.map(|v| v as i64),
+                    done.completion_tokens.map(|v| v as i64),
+                    done.iterations as i64,
+                    done.why,
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Close the run: its state and what all its children cost together.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_flare_run(
+        &self,
+        id: &str,
+        state: &str,
+        prompt: Option<u64>,
+        completion: Option<u64>,
+        iterations: usize,
+    ) -> Result<()> {
+        self.with_db(|db| {
+            db.conn.execute(
+                "UPDATE flare_runs SET state = ?2, finished_ms = ?3, prompt_tokens = ?4,
+                        completion_tokens = ?5, iterations = ?6
+                  WHERE id = ?1",
+                params![
+                    id,
+                    state,
+                    now_ms() as i64,
+                    prompt.map(|v| v as i64),
+                    completion.map(|v| v as i64),
+                    iterations as i64
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Ask a run to stop, from any process. The run checks between children, so a queued flare
+    /// is dropped before it starts rather than after it has paid for its first turn.
+    pub fn cancel_flare_run(&self, id: &str) -> Result<bool> {
+        self.with_db(|db| {
+            let n = db.conn.execute(
+                "UPDATE flare_runs SET cancel_requested = 1 WHERE id = ?1",
+                params![id],
+            )?;
+            Ok(n > 0)
+        })
+    }
+
+    /// Whether anyone has asked this run to stop.
+    pub fn flare_cancel_requested(&self, id: &str) -> Result<bool> {
+        self.with_db(|db| {
+            let mut stmt = db
+                .conn
+                .prepare("SELECT cancel_requested FROM flare_runs WHERE id = ?1")?;
+            let mut rows = stmt.query(params![id])?;
+            match rows.next()? {
+                Some(r) => Ok(r.get::<_, i64>(0)? != 0),
+                None => Ok(false),
+            }
+        })
+    }
+
+    /// The runs, newest first — what `flares list` and the dashboard read.
+    pub fn flare_runs(&self, limit: usize) -> Result<Vec<FlareRunRow>> {
+        let limit = limit.clamp(1, 200) as i64;
+        self.with_db(|db| {
+            let mut stmt = db.conn.prepare(
+                "SELECT id, task, state, routes, jobs, parent, started_ms, finished_ms,
+                        prompt_tokens, completion_tokens, iterations
+                   FROM flare_runs ORDER BY started_ms DESC LIMIT ?1",
+            )?;
+            let rows = stmt.query_map(params![limit], run_row)?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })
+    }
+
+    /// One run and its children, in the lead's order.
+    pub fn flare_run(&self, id: &str) -> Result<Option<(FlareRunRow, Vec<FlareJobRow>)>> {
+        self.with_db(|db| {
+            let mut stmt = db.conn.prepare(
+                "SELECT id, task, state, routes, jobs, parent, started_ms, finished_ms,
+                        prompt_tokens, completion_tokens, iterations
+                   FROM flare_runs WHERE id = ?1",
+            )?;
+            let mut rows = stmt.query(params![id])?;
+            let Some(row) = rows.next()? else {
+                return Ok(None);
+            };
+            let run = run_row(row)?;
+            let mut stmt = db.conn.prepare(
+                "SELECT n, route, session_id, state, prompt_tokens, completion_tokens,
+                        iterations, why
+                   FROM flare_jobs WHERE run_id = ?1 ORDER BY n",
+            )?;
+            let jobs = stmt
+                .query_map(params![id], |r| {
+                    Ok(FlareJobRow {
+                        run_id: id.to_string(),
+                        n: r.get::<_, i64>(0)? as usize,
+                        route: r.get(1)?,
+                        session_id: r.get(2)?,
+                        state: r.get(3)?,
+                        prompt_tokens: r.get::<_, Option<i64>>(4)?.map(|v| v as u64),
+                        completion_tokens: r.get::<_, Option<i64>>(5)?.map(|v| v as u64),
+                        iterations: r.get::<_, Option<i64>>(6)?.unwrap_or(0).max(0) as usize,
+                        why: r.get(7)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(Some((run, jobs)))
+        })
+    }
+
+    /// The flares a run started, in the order the lead asked for them.
+    ///
+    /// A run that was cancelled part-way has fewer rows than jobs, and that is the honest answer:
+    /// a flare that never started has no transcript to open.
+    pub fn flares_of(&self, run: &str) -> Result<Vec<SessionInfo>> {
+        let prefix = format!("{FLARE_ORIGIN}{run}:");
+        let mut out: Vec<SessionInfo> = self
+            .list_rows(true, true)?
+            .into_iter()
+            .filter(|s| s.origin.starts_with(&prefix))
+            .collect();
+        out.sort_by_key(|s| s.flare().map_or(0, |f| f.n));
+        Ok(out)
+    }
+
     /// The origin `POST /v1/chat/completions` writes: a headless call is a run, not a
     /// conversation, and it must not look like one in a listing or in `--continue`.
     pub const API_ORIGIN: &str = "api";
@@ -945,6 +1571,71 @@ impl SessionStore {
     /// already exists is left as it is.
     pub fn begin_api(&self, id: &str) -> Result<()> {
         self.begin_row(id, Self::API_ORIGIN)
+    }
+
+    /// Where a session came from, or `None` when there is no such row (`#509`).
+    ///
+    /// The send path asks this one question: a turn's agent is decided by the row's own `origin`,
+    /// so a transcript opened by id is the bot's conversation too. One row rather than a listing —
+    /// the dashboard answers a request per keystroke elsewhere and a full list here would be a
+    /// scan to learn one string.
+    pub fn origin(&self, id: &str) -> Result<Option<String>> {
+        validate_id(id)?;
+        self.with_db(|db| {
+            let found = db
+                .conn
+                .query_row(
+                    "SELECT origin FROM sessions WHERE id = ?1",
+                    params![id],
+                    |r| r.get::<_, String>(0),
+                )
+                .map(Some)
+                .or_else(|e| match e {
+                    rusqlite::Error::QueryReturnedNoRows => Ok(None),
+                    other => Err(other),
+                })?;
+            Ok(found)
+        })
+    }
+
+    /// Create the row for a bot's conversation, marked `bot:<name>`, before it has a message
+    /// (`#509`).
+    ///
+    /// The row has to exist first for the same reason an API call's does: `append` creates an
+    /// untagged row when none exists, and a bot's conversation that arrived as `native` would sit
+    /// in the human's list for the rest of its life.
+    pub fn begin_bot(&self, id: &str, name: &str) -> Result<()> {
+        self.begin_row(id, &format!("{BOT_ORIGIN}{name}"))
+    }
+
+    /// The bot's live conversation, creating one when it has none (`#509`).
+    ///
+    /// One conversation is what "an identity" means: the Bots tab's open button and every later
+    /// send land in the same transcript until it is cleared. A cleared one is archived, not
+    /// deleted, so the next open starts a new row beside it and the count the tab shows still says
+    /// it happened.
+    pub fn bot_session(&self, name: &str) -> Result<String> {
+        let origin = format!("{BOT_ORIGIN}{name}");
+        for info in self.list_rows(true, true)? {
+            if info.origin == origin && !info.archived {
+                return Ok(info.id);
+            }
+        }
+        let id = self.new_id();
+        self.begin_bot(&id, name)?;
+        Ok(id)
+    }
+
+    /// Every conversation `name` has that is still open, newest first: what clearing a bot
+    /// archives (`#509`).
+    pub fn bot_sessions(&self, name: &str) -> Result<Vec<String>> {
+        let origin = format!("{BOT_ORIGIN}{name}");
+        Ok(self
+            .list_rows(true, true)?
+            .into_iter()
+            .filter(|info| info.origin == origin && !info.archived)
+            .map(|info| info.id)
+            .collect())
     }
 
     /// Create a session row carrying `origin`, before it has a message.
@@ -1141,7 +1832,8 @@ impl SessionStore {
             let n = db.conn.execute(
                 "UPDATE sessions SET title_note = 'trying'
                   WHERE id = ?1 AND title_source = 'derived' AND title_note IS NULL
-                    AND origin NOT LIKE 'subagent:%' AND origin <> 'api'",
+                    AND origin NOT LIKE 'subagent:%' AND origin NOT LIKE 'bot:%'
+                    AND origin NOT LIKE 'flare:%' AND origin <> 'api'",
                 params![id],
             )?;
             Ok(n > 0)
@@ -1597,7 +2289,7 @@ impl SessionStore {
     /// [`list_with_archived`](Self::list_with_archived) still names it, so the one query that
     /// has to know about the flag is this one.
     pub fn list(&self) -> Result<Vec<SessionInfo>> {
-        self.list_rows(false)
+        self.list_rows(false, false)
     }
 
     /// Every session, archived ones included and marked, in the same order.
@@ -1607,19 +2299,56 @@ impl SessionStore {
     /// an archived session is still a hit, and a session named by an id with no title beside it
     /// reads as a session that was deleted.
     pub fn list_with_archived(&self) -> Result<Vec<SessionInfo>> {
-        self.list_rows(true)
+        self.list_rows(true, false)
+    }
+
+    /// The bot conversations the Bots tab lists (`#509`), newest activity first.
+    ///
+    /// One query, the same one the human's list reads — a bot's sessions are *in* that list and
+    /// filtered out of it, never a second table and never a second ordering rule. A bot's own
+    /// row is what the tab groups: the newest conversation, when it last spoke, how much is in it.
+    pub fn list_bots(&self) -> Result<Vec<BotSessions>> {
+        let mut out: Vec<BotSessions> = Vec::new();
+        for info in self.list_rows(true, true)? {
+            let Some(name) = info.bot() else { continue };
+            match out.iter_mut().find(|b| b.name == name) {
+                // The listing is newest first, so the first row for a bot is its live one.
+                Some(bot) => {
+                    bot.sessions += 1;
+                    if !info.archived {
+                        bot.archived = false;
+                    }
+                }
+                None => out.push(BotSessions {
+                    name: name.to_string(),
+                    sessions: 1,
+                    messages: info.messages,
+                    last_session: info.id.clone(),
+                    last_activity_ms: info.updated_ms,
+                    archived: info.archived,
+                }),
+            }
+        }
+        Ok(out)
     }
 
     /// One query, one `WHERE`, so the two listings cannot disagree about ordering.
-    fn list_rows(&self, include_archived: bool) -> Result<Vec<SessionInfo>> {
+    ///
+    /// `include_bots = false` is the human's list (`#509`): a bot's conversation is a session, but
+    /// it is not one a person wrote, and a bot answering on a lane would otherwise push every
+    /// conversation of theirs down the sidebar. The Bots tab is where it shows, through
+    /// [`list_bots`](Self::list_bots), and the search that can reach it says so.
+    fn list_rows(&self, include_archived: bool, include_bots: bool) -> Result<Vec<SessionInfo>> {
         self.with_db(|db| {
             let mut stmt = db.conn.prepare(
                 "SELECT id, title, preview, messages, updated_ms, origin, pinned, archived, last_cost
                    FROM sessions
-                  WHERE archived = 0 OR ?1
+                  WHERE (archived = 0 OR ?1) AND (?2 OR origin NOT LIKE 'bot:%')
                   ORDER BY pinned DESC, updated_ms DESC, id DESC",
             )?;
-            let rows = stmt.query_map(params![i64::from(include_archived)], |r| {
+            let rows = stmt.query_map(
+                params![i64::from(include_archived), i64::from(include_bots)],
+                |r| {
                 let updated: i64 = r.get(4)?;
                 let messages: i64 = r.get(3)?;
                 let pinned: i64 = r.get(6)?;
@@ -1652,12 +2381,28 @@ impl SessionStore {
     /// matches on word boundaries, `LIKE` matches substrings; that difference is the price of the
     /// fallback, and it is one a searcher can see, unlike an arbitrary result order.
     pub fn search(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+        self.search_with(query, limit, false)
+    }
+
+    /// [`search`](Self::search), with child conversations in the answer when `include_children`.
+    ///
+    /// The human's discovery results leave bots and flares out (`#509`, `#171`): a bot answering
+    /// on a lane, or a flare reading a crate, writes to
+    /// the same archive, and "search my transcripts" that returned someone else's conversation —
+    /// one the searcher never had — would be a search that lies about who said it. The agent's
+    /// `session_search` exposes the flag; nothing else has a reason to.
+    pub fn search_with(
+        &self,
+        query: &str,
+        limit: usize,
+        include_children: bool,
+    ) -> Result<Vec<SearchHit>> {
         let q = query.trim();
         if q.is_empty() {
             return Ok(Vec::new());
         }
         let limit = limit.clamp(1, 1000) as i64;
-        self.with_db(|db| Self::search_in(db, q, limit, db.fts))
+        self.with_db(|db| Self::search_in(db, q, limit, db.fts, include_children))
     }
 
     /// Search one backend's way.
@@ -1666,7 +2411,14 @@ impl SessionStore {
     /// a read of `db.fts` so the tests can hold the fallback to the same answers on a build that
     /// has FTS5 — the two must agree, because which one runs depends on how SQLite was compiled
     /// and nobody should get different results from two installs.
-    fn search_in(db: &Db, q: &str, limit: i64, use_fts: bool) -> Result<Vec<SearchHit>> {
+    fn search_in(
+        db: &Db,
+        q: &str,
+        limit: i64,
+        use_fts: bool,
+        include_children: bool,
+    ) -> Result<Vec<SearchHit>> {
+        let children = i64::from(include_children);
         let mut out = Vec::new();
         // The names first, because "the session I called X" is the strongest thing a search box
         // can be told: a session named `gateway restart loop` should answer to those words even
@@ -1676,9 +2428,10 @@ impl SessionStore {
         let mut named = db.conn.prepare(
             "SELECT id, title, updated_ms FROM sessions
               WHERE title LIKE '%' || ?1 || '%' ESCAPE '\\'
+                AND (?3 = 1 OR (origin NOT LIKE 'bot:%' AND origin NOT LIKE 'flare:%'))
               ORDER BY pinned DESC, archived ASC, updated_ms DESC LIMIT ?2",
         )?;
-        let rows = named.query_map(params![like_literal(q), limit], |r| {
+        let rows = named.query_map(params![like_literal(q), limit, children], |r| {
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
@@ -1702,7 +2455,8 @@ impl SessionStore {
         // few searches must never be able to hide the archive (`#498`).
         let mut budget = limit.saturating_mul(4).max(limit + 8);
         loop {
-            let (found, read) = Self::message_hits(db, q, limit, budget, use_fts)?;
+            let (found, read) =
+                Self::message_hits(db, q, limit, budget, use_fts, include_children)?;
             let room_to_widen = read >= budget && budget < OWN_TAIL_BUDGET_CAP;
             if !found.is_empty() || !room_to_widen {
                 out.extend(found);
@@ -1726,7 +2480,9 @@ impl SessionStore {
         limit: i64,
         budget: i64,
         use_fts: bool,
+        include_children: bool,
     ) -> Result<(Vec<SearchHit>, i64)> {
+        let children = i64::from(include_children);
         let mut found = Vec::new();
         let mut read = 0i64;
         if use_fts {
@@ -1739,15 +2495,18 @@ impl SessionStore {
             let mut stmt = db.conn.prepare(
                 // Joined back to `messages` for one reason: the ordering. FTS5 has no clock, and
                 // without an ORDER BY it answers in rowid order, so `LIMIT` would cut an arbitrary
-                // slice rather than the newest one.
+                // slice rather than the newest one. `sessions` rides along for the other reason a
+                // row is joined: a bot's conversation is not the human's discovery (`#509`).
                 "SELECT f.session_id, f.seq, f.content
                  FROM messages_fts f
                  JOIN messages m ON m.session_id = f.session_id AND m.seq = f.seq
+                 JOIN sessions s ON s.id = f.session_id
                  WHERE f.messages_fts MATCH ?1
+                   AND (?3 = 1 OR (s.origin NOT LIKE 'bot:%' AND s.origin NOT LIKE 'flare:%'))
                  ORDER BY m.at_ms DESC, m.seq DESC
                  LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![terms.join(" "), budget], |r| {
+            let rows = stmt.query_map(params![terms.join(" "), budget, children], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, i64>(1)?,
@@ -1771,11 +2530,13 @@ impl SessionStore {
             // `ESCAPE '\'` and an escaped literal: `%` and `_` mean themselves in a search box, so
             // `100%` finds the text `100%` and not everything containing `100`.
             let mut stmt = db.conn.prepare(
-                "SELECT session_id, seq, body FROM messages
-                 WHERE body LIKE '%' || ?1 || '%' ESCAPE '\\'
-                 ORDER BY at_ms DESC, seq DESC LIMIT ?2",
+                "SELECT m.session_id, m.seq, m.body FROM messages m
+                 JOIN sessions s ON s.id = m.session_id
+                 WHERE m.body LIKE '%' || ?1 || '%' ESCAPE '\\'
+                   AND (?3 = 1 OR (s.origin NOT LIKE 'bot:%' AND s.origin NOT LIKE 'flare:%'))
+                 ORDER BY m.at_ms DESC, m.seq DESC LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![like_literal(q), budget], |r| {
+            let rows = stmt.query_map(params![like_literal(q), budget, children], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, i64>(1)?,
@@ -1956,6 +2717,30 @@ fn searchable(message: &Message) -> String {
     out
 }
 
+/// The columns [`SessionStore::flare_runs`] and [`SessionStore::flare_run`] both read, in the one
+/// order they are selected: six columns, then the cost, in the same shape a session's row has.
+fn run_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<FlareRunRow> {
+    let started: i64 = r.get(6)?;
+    Ok(FlareRunRow {
+        id: r.get(0)?,
+        task: r.get(1)?,
+        state: r.get(2)?,
+        routes: r
+            .get::<_, String>(3)?
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect(),
+        jobs: r.get::<_, i64>(4)?.max(0) as usize,
+        parent: r.get(5)?,
+        started_ms: started.max(0) as u64,
+        finished_ms: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
+        prompt_tokens: r.get::<_, Option<i64>>(8)?.map(|v| v as u64),
+        completion_tokens: r.get::<_, Option<i64>>(9)?.map(|v| v as u64),
+        iterations: r.get::<_, Option<i64>>(10)?.unwrap_or(0).max(0) as usize,
+    })
+}
+
 fn snippet(text: &str, max: usize) -> String {
     let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if one.chars().count() <= max {
@@ -2044,6 +2829,12 @@ impl Db {
         }
         // `#344`: the last turn's numbers, as one JSON snapshot. Nullable on purpose — a session
         // that has never finished a turn has none, and "no record" must not look like a zero.
+        // `#340`: who decided. `NULL` on a row written before the column existed is honest —
+        // nobody recorded it — and `user` is what every answer through `eclipse approve` writes.
+        if !has_column(&conn, "approvals", "by").map_err(db_err(&path))? {
+            conn.execute_batch("ALTER TABLE approvals ADD COLUMN by TEXT")
+                .map_err(db_err(&path))?;
+        }
         if !has_column(&conn, "sessions", "last_cost").map_err(db_err(&path))? {
             conn.execute_batch("ALTER TABLE sessions ADD COLUMN last_cost TEXT")
                 .map_err(db_err(&path))?;
@@ -2254,6 +3045,23 @@ CREATE TABLE IF NOT EXISTS approvals (
   PRIMARY KEY (session_id, seq, ord)
 );
 CREATE INDEX IF NOT EXISTS approvals_by_call ON approvals(session_id, call_id);
+-- `#340`: who answered a call, and a log that outlives the row.
+--
+-- `approvals` is deliberately transient — `clear_call` deletes the row once the answer is in the
+-- transcript, because a row left behind would let a resume replay a call that already ran. That
+-- makes it the wrong place to ask what the model waved through last week, so the decider goes
+-- on the row (who answered *this* waiting call) and every ruling is also appended here, where
+-- nothing ever deletes it.
+CREATE TABLE IF NOT EXISTS approval_log (
+  session_id TEXT NOT NULL,
+  at_ms      INTEGER NOT NULL,
+  call_id    TEXT NOT NULL,
+  tool       TEXT NOT NULL,
+  summary    TEXT NOT NULL,
+  decision   TEXT NOT NULL,
+  by         TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS approval_log_by_session ON approval_log(session_id, at_ms);
 -- `#447`: how a tool call ended, kept beside the message rather than inside it. A stored `tool`
 -- message is the model's wire shape and carries no verdict, so a replayed row used to read the
 -- mark off the text and call a failed `read_file` a ✓. The call id is the key the dashboard
@@ -2263,6 +3071,61 @@ CREATE TABLE IF NOT EXISTS tool_outcomes (
   call_id    TEXT NOT NULL,
   is_error   INTEGER NOT NULL,
   PRIMARY KEY (session_id, call_id)
+);
+-- `#172`: one standing goal per session, and every judgement made about it. A new table rather
+-- than a column, so an older `sessions.db` opens without a migration step and a session that has
+-- never had a goal keeps no row at all. The foreign key is the whole of `deleting a session
+-- deletes its goal`.
+CREATE TABLE IF NOT EXISTS goals (
+  session_id  TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  text        TEXT NOT NULL,
+  gate        TEXT,
+  budget      INTEGER NOT NULL,
+  turns       INTEGER NOT NULL DEFAULT 0,
+  state       TEXT NOT NULL,
+  note        TEXT,
+  garbage     INTEGER NOT NULL DEFAULT 0,
+  created_ms  INTEGER NOT NULL,
+  updated_ms  INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS goal_turns (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  turn       INTEGER NOT NULL,
+  verdict    TEXT NOT NULL,
+  why        TEXT,
+  at_ms      INTEGER NOT NULL,
+  PRIMARY KEY (session_id, turn)
+);
+-- `#171`: a flare run and its N children. A run that cannot be listed after a restart is a run
+-- that cannot be cancelled, so the ledger is a table rather than a field on the agent that
+-- started it — and it is two tables because the run's cost is a sum over children that may have
+-- failed, and a failed child's cost still happened.
+CREATE TABLE IF NOT EXISTS flare_runs (
+  id          TEXT PRIMARY KEY,
+  task        TEXT NOT NULL,
+  state       TEXT NOT NULL,
+  routes      TEXT NOT NULL,
+  jobs        INTEGER NOT NULL,
+  parent      TEXT,
+  started_ms  INTEGER NOT NULL,
+  finished_ms INTEGER,
+  prompt_tokens     INTEGER,
+  completion_tokens INTEGER,
+  iterations  INTEGER,
+  cancel_requested INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS flare_runs_by_start ON flare_runs(started_ms DESC);
+CREATE TABLE IF NOT EXISTS flare_jobs (
+  run_id     TEXT NOT NULL REFERENCES flare_runs(id) ON DELETE CASCADE,
+  n          INTEGER NOT NULL,
+  route      TEXT NOT NULL,
+  session_id TEXT,
+  state      TEXT NOT NULL,
+  prompt_tokens     INTEGER,
+  completion_tokens INTEGER,
+  iterations INTEGER,
+  why        TEXT,
+  PRIMARY KEY (run_id, n)
 );
 ";
 
@@ -3150,7 +4013,7 @@ mod tests {
             // Both backends, because which one runs depends on how SQLite was compiled and the
             // two must answer the same question the same way.
             let hits = store
-                .with_db(|db| SessionStore::search_in(db, "restart loop", 10, fts))
+                .with_db(|db| SessionStore::search_in(db, "restart loop", 10, fts, false))
                 .unwrap();
             let named: Vec<_> = hits.iter().filter(|h| h.role == "title").collect();
             assert_eq!(named.len(), 1, "fts={fts}: {:?}", hits);
@@ -3202,7 +4065,7 @@ mod tests {
             // A limit of 1 is a budget of 9 rows, and the twenty-four own-tail rows are newer than
             // the match: without the widening this answers "no match" on both backends.
             let hits = store
-                .with_db(|db| SessionStore::search_in(db, "needle", 1, fts))
+                .with_db(|db| SessionStore::search_in(db, "needle", 1, fts, false))
                 .unwrap();
             assert_eq!(hits.len(), 1, "fts={fts}: {hits:?}");
             assert_eq!(hits[0].role, "user", "fts={fts}: {hits:?}");
@@ -4199,7 +5062,7 @@ mod tests {
                     if use_fts && !db.fts {
                         continue;
                     }
-                    let hits = SessionStore::search_in(db, "gadget", 1, use_fts).unwrap();
+                    let hits = SessionStore::search_in(db, "gadget", 1, use_fts, false).unwrap();
                     assert_eq!(hits.len(), 1, "fts={use_fts}");
                     assert_eq!(
                         hits[0].session_id, newer,
@@ -4234,7 +5097,7 @@ mod tests {
         // which is its documented behaviour, not a wildcard.)
         store
             .with_db(|db| {
-                let percent = SessionStore::search_in(db, "100%", 10, false).unwrap();
+                let percent = SessionStore::search_in(db, "100%", 10, false, false).unwrap();
                 assert_eq!(
                     percent.len(),
                     1,
@@ -4242,7 +5105,7 @@ mod tests {
                 );
                 assert!(percent[0].snippet.contains("100% full"));
 
-                let underscore = SessionStore::search_in(db, "a_b.txt", 10, false).unwrap();
+                let underscore = SessionStore::search_in(db, "a_b.txt", 10, false, false).unwrap();
                 assert_eq!(
                     underscore.len(),
                     1,
@@ -4485,6 +5348,297 @@ mod tests {
             "actually, summarise yesterday",
             "the first empty row took the preview: {:?}",
             row.preview
+        );
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // `#509`: a bot's conversation is a session with `origin = bot:<name>` — the store, the
+    // compaction, the cost ledger and this listing are reused, so the tests here hold the two
+    // places the identity changes what the listing answers: whose list it is in, and what a
+    // search returns.
+    // ---------------------------------------------------------------------------------------
+
+    #[test]
+    fn a_bot_conversation_is_not_in_the_humans_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let mine = store.new_id();
+        store
+            .append(&mine, &Message::user("the human asked this"))
+            .unwrap();
+        let theirs = store.bot_session("nox").unwrap();
+        store
+            .append(&theirs, &Message::user("the bot said this"))
+            .unwrap();
+
+        let listed: Vec<String> = store.list().unwrap().into_iter().map(|s| s.id).collect();
+        assert_eq!(
+            listed,
+            vec![mine.clone()],
+            "a bot's conversation left the sidebar alone"
+        );
+
+        // Archived ones are the other filter, and it does not smuggle bots back in.
+        let archived: Vec<String> = store
+            .list_with_archived()
+            .unwrap()
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        assert_eq!(archived, vec![mine], "`show archived` is not `show bots`");
+    }
+
+    #[test]
+    fn list_bots_groups_every_conversation_under_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let first = store.bot_session("nox").unwrap();
+        store.append(&first, &Message::user("one")).unwrap();
+        // Cleared, then opened again: two conversations, one identity.
+        for id in store.bot_sessions("nox").unwrap() {
+            store.set_archived(&id, true).unwrap();
+        }
+        let second = store.bot_session("nox").unwrap();
+        assert_ne!(
+            first, second,
+            "a cleared conversation is not the one reopened"
+        );
+        store.append(&second, &Message::user("two")).unwrap();
+
+        // Another bot, and a human, so the grouping has something to leave out.
+        let other = store.bot_session("lux").unwrap();
+        store.append(&other, &Message::user("three")).unwrap();
+        let mine = store.new_id();
+        store.append(&mine, &Message::user("four")).unwrap();
+
+        let bots = store.list_bots().unwrap();
+        assert_eq!(bots.len(), 2, "one row per identity: {bots:?}");
+        assert_eq!(bots[0].name, "lux", "newest activity first");
+        let nox = bots.iter().find(|b| b.name == "nox").unwrap();
+        assert_eq!(nox.sessions, 2, "both conversations counted");
+        assert_eq!(nox.last_session, second, "the row opens the newest");
+        assert_eq!(nox.messages, 1);
+        assert!(
+            !nox.archived,
+            "one archived conversation is not a cleared bot"
+        );
+    }
+
+    #[test]
+    fn a_search_leaves_a_bots_conversation_out_unless_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let mine = store.new_id();
+        store
+            .append(&mine, &Message::user("the vault code is in the drawer"))
+            .unwrap();
+        let bots = store.bot_session("nox").unwrap();
+        store
+            .append(&bots, &Message::user("the vault code is on the lane"))
+            .unwrap();
+
+        let found = store.search("vault", 10).unwrap();
+        assert_eq!(
+            found.len(),
+            1,
+            "the human's search found a bot's row: {found:?}"
+        );
+        assert_eq!(found[0].session_id, mine);
+
+        let asked = store.search_with("vault", 10, true).unwrap();
+        assert_eq!(
+            asked.len(),
+            2,
+            "`bots = true` is how a bot's rows are asked for"
+        );
+        assert!(asked.iter().any(|h| h.session_id == bots));
+
+        // A name search is the other half of the query: it must not leak one either.
+        store
+            .set_title(&bots, "never mention the vault", TitleSource::User)
+            .unwrap();
+        let named = store.search("never", 10).unwrap();
+        assert!(
+            named.is_empty(),
+            "a bot's title answered the human's search: {named:?}"
+        );
+        let named = store.search_with("never", 10, true).unwrap();
+        assert_eq!(named.len(), 1);
+    }
+
+    #[test]
+    fn a_title_is_never_claimed_for_a_bot() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let mine = store.new_id();
+        store.append(&mine, &Message::user("hello")).unwrap();
+        store
+            .set_title(&mine, "derived name", TitleSource::Derived)
+            .unwrap();
+        assert!(
+            store.claim_title_upgrade(&mine).unwrap(),
+            "a person's conversation may be named by a model"
+        );
+
+        let bots = store.bot_session("nox").unwrap();
+        store.append(&bots, &Message::user("hello")).unwrap();
+        store
+            .set_title(&bots, "derived name", TitleSource::Derived)
+            .unwrap();
+        assert!(
+            !store.claim_title_upgrade(&bots).unwrap(),
+            "a naming call per turn is the cost this rule exists to avoid"
+        );
+    }
+
+    #[test]
+    fn a_bot_conversation_says_which_bot_it_belongs_to() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.bot_session("nox").unwrap();
+        store.append(&id, &Message::user("hello")).unwrap();
+        // The row's own `origin` is where the send path reads the identity from, so that is what
+        // is asserted on the store: one string, and a name that survives being spelled back into
+        // a URL and a prompt.
+        assert_eq!(store.origin(&id).unwrap().as_deref(), Some("bot:nox"));
+
+        let info = SessionInfo {
+            id,
+            messages: 1,
+            updated_ms: 0,
+            preview: "hello".into(),
+            title: None,
+            origin: "bot:nox".into(),
+            pinned: false,
+            archived: false,
+            cost: None,
+        };
+        assert_eq!(info.bot(), Some("nox"));
+        assert!(info.is_bot());
+        assert!(info.subagent().is_none());
+        assert!(
+            info.tagged_label().starts_with("[bot \u{b7} nox]"),
+            "{}",
+            info.tagged_label()
+        );
+
+        // A name with a colon in it is not a name: the origin parser refuses it rather than
+        // reading it as two.
+        let odd = SessionInfo {
+            origin: "bot:a:b".to_string(),
+            ..info
+        };
+        assert_eq!(odd.bot(), None);
+        // An empty name is the other mistake: `bot:` with nobody behind it.
+        let empty = SessionInfo {
+            origin: "bot:".to_string(),
+            ..odd
+        };
+        assert_eq!(empty.bot(), None);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // `#171`: a flare run is N sessions with `origin = "flare:<run>:<n>"`, and the position in
+    // that string is what a run listing orders by and what the lead's result cites.
+    // ---------------------------------------------------------------------------------------
+
+    #[test]
+    fn a_flare_run_is_a_set_of_sessions_with_their_positions() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let run = "f-1";
+        // Started out of order on purpose: the run starts them in whatever order slots free up,
+        // and the listing still reads 1..N.
+        let mut ids = Vec::new();
+        for n in [2usize, 1, 3] {
+            let id = store.new_id();
+            store.begin_flare(&id, run, n).unwrap();
+            store
+                .append(&id, &Message::user(format!("flare {n} reading")))
+                .unwrap();
+            ids.push((n, id));
+        }
+
+        let listed = store.flares_of(run).unwrap();
+        assert_eq!(
+            listed
+                .iter()
+                .filter_map(|s| s.flare().map(|f| f.n))
+                .collect::<Vec<_>>(),
+            vec![1, 2, 3],
+            "the run's order is the lead's order, not the order they finished"
+        );
+        assert_eq!(listed[0].flare().unwrap().run, run);
+        assert!(
+            listed[0].tagged_label().starts_with("[flare \u{b7} f-1/1]"),
+            "{}",
+            listed[0].tagged_label()
+        );
+        // A flare is not a subagent and not a bot: three prefixes, three answers.
+        assert!(listed[0].subagent().is_none());
+        assert!(!listed[0].is_bot());
+
+        // Another run's flares are not this run's.
+        let other = store.new_id();
+        store.begin_flare(&other, "f-2", 1).unwrap();
+        assert_eq!(store.flares_of(run).unwrap().len(), 3);
+
+        // A run id carries no colon, because the position is the last field.
+        let bad = store.new_id();
+        assert!(store.begin_flare(&bad, "f:1", 1).is_err());
+        // A row whose tail is not a number is not a flare this build wrote.
+        let odd = SessionInfo {
+            origin: "flare:run:two".into(),
+            ..listed[0].clone()
+        };
+        assert!(odd.flare().is_none());
+        assert!(SessionInfo {
+            origin: "flare::1".into(),
+            ..listed[0].clone()
+        }
+        .flare()
+        .is_none());
+    }
+
+    #[test]
+    fn a_search_leaves_a_flares_transcript_out_unless_asked() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let mine = store.new_id();
+        store
+            .append(&mine, &Message::user("the retry loop is in worker.rs"))
+            .unwrap();
+        let flare = store.new_id();
+        store.begin_flare(&flare, "f-9", 1).unwrap();
+        store
+            .append(&flare, &Message::user("the retry loop is in pool.rs"))
+            .unwrap();
+
+        let found = store.search("retry", 10).unwrap();
+        assert_eq!(found.len(), 1, "the human found a flare's row: {found:?}");
+        assert_eq!(found[0].session_id, mine);
+
+        let asked = store.search_with("retry", 10, true).unwrap();
+        assert_eq!(
+            asked.len(),
+            2,
+            "`children = true` is how those rows are asked for"
+        );
+    }
+
+    #[test]
+    fn a_flare_is_never_named_by_a_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        let id = store.new_id();
+        store.begin_flare(&id, "f-3", 1).unwrap();
+        store.append(&id, &Message::user("reading")).unwrap();
+        store
+            .set_title(&id, "derived name", TitleSource::Derived)
+            .unwrap();
+        assert!(
+            !store.claim_title_upgrade(&id).unwrap(),
+            "a transient worker does not get a paid naming call"
         );
     }
 }

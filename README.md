@@ -396,6 +396,20 @@ Done (see the documentation above):
 - [x] Subagents: the `delegate` tool hands one self-contained job to a child agent on a route you
       name (or the default), returns its final text with its own usage line, and inherits the
       parent's cancellation.
+- [x] Flares: the `flares` tool runs N sibling agents on one task — each one a session
+      (`origin = "flare:<run>:<n>"`) on its own route, **read-only** (the write tools are removed
+      from its registry, not denied), under a per-server cap (`max_parallel`/`group` on a route,
+      `[flares]` for the run), with a run budget, a queue, cancellation that reaches queued
+      children, and a run ledger (`flare_runs`/`flare_jobs`) that outlives the process.
+      `eclipse flares run -n / --dry-run / list / show / cancel` reads and drives it, and the
+      dashboard's **Flares** tab reads the same ledger — the runs, each one expanding to its
+      children, each child opening in the ordinary transcript view.
+- [x] Bots: `[bots.<name>]` declares an identity — its own instructions, its own skills, its own
+      memory file — and one long-lived conversation stored as a session with `origin = "bot:<name>"`.
+      The dashboard grows a **Bots** tab that lists, opens, renames, clears and shows each bot's
+      prompt; the session's own `origin` decides which agent answers, so the web and an adapter
+      would be the same run. Bot conversations stay out of the human's session list and out of
+      `session_search` unless it asks for them.
 - [x] Durable approvals: `run --approvals-out` exits `3` with the pending call, `eclipse approve`
       answers it and resumes the run — an `ask` survives the process that asked.
 - [x] Structured output: `run --schema` (or `[agent] output_schema`) demands a shape, validates it
@@ -419,8 +433,10 @@ Done (see the documentation above):
 
 Honest list of what is **not** implemented:
 
-- [ ] Multi-channel gateways (chat bots, email, messaging apps) — currently the CLI, the
-      dashboard and the gateway's OpenAI-compatible API, and nothing that speaks a chat network.
+- [ ] Multi-channel gateways (email, messaging apps) — currently the CLI, the dashboard and the
+      gateway's OpenAI-compatible API. A [bot](#bots-a-named-identity) is a declared identity with
+      its own conversation, memory and skills, but no adapter drives a lane: `adapter = "telegram"`
+      is read and shown, and nothing speaks Telegram yet.
 - [ ] Native (non-OpenAI-compatible) provider APIs. The wire profile can reshape a request, not
       speak Anthropic's or Gemini's own protocol.
 - [ ] Any plugin runtime other than a command: no WASM, no embedded scripting, no plugin

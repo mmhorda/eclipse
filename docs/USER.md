@@ -633,7 +633,7 @@ this check says nothing about them.
 [cli]
 # color = true        # unset: colour on a terminal, none when piped
 # markdown = true     # unset: follows colour, so piped output keeps its `**`
-approval = "ask"      # "auto" never prompts, exactly like always passing --yes
+approval = "ask"      # "auto" never prompts (like --yes); "smart" asks the aux route first
 history_size = 1000   # arrow-up entries the REPL keeps
 
 [web]
@@ -645,6 +645,43 @@ history_size = 1000   # arrow-up entries the REPL keeps
 it means a tool whose policy is `ask` runs without showing you what it is about to do. With
 `ask` and no terminal to prompt on (a script, a pipe), the call is **refused** rather than
 allowed — nobody was there to say yes.
+
+### `approval = "smart"`: a cheap model answers the card
+
+```toml
+[cli]
+approval = "smart"
+```
+
+Every call that would have been a card is put to the **aux route** (`[provider] aux`, the same
+lane the housekeeping uses) with exactly four things: the tool, its arguments, the one-line
+summary you would have been shown, and your current ask. Not the transcript — the judge answers
+about a call, not about a session.
+
+It answers with one line:
+
+- `allow` — the call runs. No card, no wait.
+- `deny: <reason>` — the call does not run, and the reason reaches the model as the tool result,
+  which is the point of a denial: it teaches the model something.
+- anything else — `escalate`, a word it was not asked for, a timeout, a route that is down — is
+  **your card**, exactly as if the mode were `ask`.
+
+**Every doubt comes to you.** That is the design, not a fallback: this is the one call in the
+system where a timeout must never read as "carry on". After three failures in one turn the judge
+stops being consulted for the rest of that turn, so a route that is down costs three timeouts and
+then a normal prompt, not one timeout per call.
+
+Two limits worth knowing:
+
+- It cannot widen a policy. A tool whose policy is `deny` stays denied; the judge only settles
+  calls that were already going to be asked about.
+- It is never a default, and it is never silent. While it is on, the status line says
+  `approvals: judged` (and the dashboard shows a `judged` word beside `yolo`), because a mode
+  that decides without asking has to be visible while it is deciding.
+
+Who decided is recorded: `eclipse approve` answers are stored as `by = user`, the judge's as
+`by = judge`, and every ruling is kept in `approval_log` in `sessions.db` even after the waiting
+row is gone — so "what did the model wave through last week" is a question with an answer.
 
 ### Approvals off for a while: `/yolo`
 
@@ -1741,6 +1778,118 @@ beside it.
   schedule shows up without a reload. Nothing is written until you press something: the page never
   edits a job behind you.
 
+## The problems pane: what the loaders complained about
+
+Every warning this build produces about its own loading — a plugin manifest that does not parse, a
+skill whose `SKILL.md` is missing its frontmatter, a skills index that had to drop entries to fit its
+budget — used to be printed to the terminal that started the process, and nowhere else. The
+dashboard now has a **problems** pane in the sidebar: one row per complaint, saying which loader said
+it, what it said, and which file it is about.
+
+- The button carries the count (`problems (3)`), so you see there is something to read without
+  opening anything; it goes back to plain `problems` when the list is empty.
+- The list is re-read every time you open the pane or press **refresh** — nothing is cached, so a
+  skill you just fixed is gone from the next look with no restart.
+- Under the table it lists **what was searched**: the plugin directories and skills roots. "Nothing
+  found" over four directories is a stronger statement than "nothing found" over none.
+- A config file that could not be loaded at all is shown first, above the table, because that is why
+  the loaders produced so little.
+
+The same warnings are still printed at startup by `eclipse run`, `eclipse --plain` and the gateway —
+the pane is a second place to read them, not a replacement for the terminal.
+
+## Attaching a picture: the original stays, a copy is sent
+
+A picture you attach is kept at full size and the model is shown a smaller copy — so a photo
+straight off a camera works, and nothing about it is lost.
+
+- **What is kept**: the file exactly as you sent it, under
+  `~/.eclipse/state/attachments/<session>/`. Nothing rewrites it, ever: a later turn can crop it at
+  full resolution, hand it to a render as a reference, or send it as a file.
+- **What the model sees**: a copy at or under 1.5 MB (2048 px on the long edge, and smaller if that
+  is not enough). PNG stays PNG — a screenshot re-encoded as JPEG gets ringing artefacts right
+  around the text the model was asked to read — and JPEG stays JPEG. A picture already under the
+  limit is sent as it is, with no second file anywhere.
+- **What it is told**: one line in the message, naming the copy a copy and giving the original's
+  path, size and pixel dimensions, so `read_file` or a shell command can reach the real one.
+- **What shrinks it**: ImageMagick, Pillow (`python3 -m pip install pillow`) or `ffmpeg` —
+  whichever is installed. If none is, the original is still kept and the refusal names the three.
+- **The ceiling**: 32 MB per picture (past that the refusal stands), and 2 GiB of pictures on disk
+  in total. When that fills, the oldest files go first; an attach is only refused if pruning cannot
+  make room.
+- `[attachments] dir` puts them somewhere else, and `[attachments] max_total_bytes` raises or
+  lowers the disk budget. `eclipse sessions delete <id>` removes a session's pictures with it.
+
+## A standing goal: `/goal`
+
+A loop re-sends a prompt on a clock. A **goal** is a sentence about what the work is *for*, and
+eclipse works on it turn after turn until a small model — reading each turn's answer — says it is
+done, says it is blocked, or the turn budget runs out.
+
+```
+/goal get the release out
+/goal ship it --budget 8 --gate "make smoke"
+/goal status | pause | resume | clear
+/goal gate "cargo test"          # change the command that must pass before "done" counts
+```
+
+After every turn the judge (on the `aux` route: `[provider] aux`) answers one of three words:
+`continue`, `done`, `blocked`. Each judgement is recorded against the turn it judged, and
+`/goal status` shows the last one. Three rules make it safe to leave alone:
+
+- **A "done" that a gate contradicts is not done.** With `--gate <cmd>`, the command must exit 0;
+  if it does not, the goal stays open and the note says the gate failed.
+- **A judge that answers something other than those three words is not read as success.** One bad
+  answer is tolerated as "continue"; the second stops the goal as `blocked`.
+- **The budget is out loud.** The last turn it allows ends the goal with a note saying the budget
+  ran out — never a silent stop.
+
+Goals are worked on by whichever process is running the session: the full-screen interface and the
+dashboard (with the tab closed — the gateway starts the next turn), and `eclipse --plain` at the
+turn boundary. The goal and every judgement live in the session store (`sessions.db`), not in a
+loop file, so `/goal status` in another front reads the same row.
+
+## A prompt on a timer, in this session: `/loop`
+
+`/loop` is cron's opposite. A cron job is a **new** conversation on the systemd timer; a loop sends
+your prompt back into **this** conversation, so every tick carries what the last one produced —
+same session, same history, and the cost of that history is already paid.
+
+```
+/loop 2m check whether the build is green; only report if it changed
+/loop 5m summarise new mail --times 12
+/loop 10m is the deploy finished? --until the deploy is green
+/loop status            # what it is doing, how many ticks, when the next one is
+/loop pause | resume | stop
+```
+
+The interval is cron's grammar — `every 30m`, `hourly`, `daily 07:30` — plus the bare form
+everyone actually types: `2m`, `90s`, `1h`. `--times N` stops it after N ticks that ran. `--until
+<condition>` asks a small model (the `aux` route) one yes/no question after each tick and stops
+when the answer is yes. An answer that is not yes or no keeps it going and is recorded in
+`/loop status` — a loop does not end because a model rambled.
+
+**A tick that lands while a turn is already running is skipped, not queued.** `/loop status` counts
+the skips. A backlog of ticks arriving at once is a busy loop with a schedule's name on it.
+
+**Who keeps the clock depends on where you started it**, and that is the one thing worth knowing:
+
+| Where | Keeps ticking | Ends when |
+|---|---|---|
+| the full-screen interface (`eclipse`) | while you type, and while it sits idle | you quit the interface |
+| the dashboard (`/loop` in the composer) | with the tab closed — the gateway owns it | the gateway stops, `/loop stop`, or `--times`/`--until` |
+| `eclipse --plain` | between turns only | the REPL exits |
+
+That last row is not a bug. The plain REPL owns the keyboard with a blocking line editor, so a
+tick cannot print without landing on what you are typing; it waits for the turn boundary instead.
+For a loop that survives a closed terminal, run it in the full-screen interface or the dashboard —
+or ask for what cron does: a job in its own session on the systemd timer.
+
+A loop is one record per session, in `~/.eclipse/state/loops/<session-id>.json`. `eclipse sessions
+list` does not show it; `/loop status` in that session — or in the dashboard — reads the same file.
+A record left behind by a CLI that exited says so rather than counting down to a tick nobody is
+going to send.
+
 ## The gateway (`eclipse gateway`)
 
 The gateway is its own binary, `eclipse-gateway`: the dashboard's routes (from `eclipse-web`,
@@ -2633,6 +2782,179 @@ but `shell` is **not** confined beyond its working directory: an approved comman
 touch anything your user can. Setting `tools.shell_allowlist` restricts `shell` to
 named programs executed directly (no shell syntax at all), but arguments to those
 programs are unrestricted. Details in [TECHNICAL.md](TECHNICAL.md#security-model).
+
+## Bots: a named identity
+
+A bot is an agent you can address. It has its own instructions, its own skills, its own memory
+file, and one long-lived conversation it keeps across messages — and it is **not** a second
+runtime: it is a declaration plus a session, so the store, compaction, the cost ledger and every
+tool are the ones you already have.
+
+```toml
+[bots.nox]
+instructions = "skills/bot-nox.md"      # its own prompt, added after the agent's
+skills = ["youtube-content"]            # narrows the index to these; unset = every root
+memory = "~/.eclipse/bots/nox/MEMORY.md" # unset = <profile>/memory/bots/nox/MEMORY.md
+adapter = "telegram"                    # declared lane; unset = web only
+```
+
+The name is the key: lowercase letters, digits, `-` and `_`, at most 32 characters — it ends up in
+an `origin` string, a URL and a prompt, so it cannot carry a `:` or a space. Declaring a bot adds a
+**bots** button to the sidebar, beside `scheduled jobs` and `mcp servers`; a config with no `[bots]`
+section renders no button and no pane, so nothing changes for someone who has none.
+
+**Opening one** reuses its conversation: `POST /api/bots/<name>/open` creates the session on first
+use and returns the same id on every later open, which the dashboard loads as an ordinary
+transcript. The session's `origin` is `bot:<name>`, and that string — not a field in the send
+request — is what makes the turn run on that bot's agent, with its instructions, its memory and its
+skills. Talking to a bot in the dashboard and talking to it through an adapter are therefore the
+same run.
+
+**What is shared and what is not.** The bot's conversation is a session row like any other, so
+`eclipse sessions show <id>` reads it and a resume works. What it is *not* is one of yours:
+`sessions list`, `sessions list --archived` and `sessions search` answer with the human's
+conversations only, and the `session_search` tool leaves bot rows out unless the call passes
+`bots = true`. Archiving is per conversation; **clear** files a bot's conversation away and starts a
+fresh one, and the bot keeps its identity — its memory file and instructions are untouched.
+
+**Memory.** A bot writes to its own `MEMORY.md`, never to the human's, and reads its own file at
+startup the way the human's is read. A file that does not exist yet is an empty memory, not an
+error.
+
+**A bot may lead a flare run.** `delegate` is still the same tool: the bot's turn starts the run, the
+run's result lands in the bot's conversation, and each child's transcript stays in its own
+`subagent:` session — nothing about a bot changes what a worker is.
+
+**What is not here yet.** No adapter drives a lane. `adapter` is read, validated and shown in the
+Bots tab as the declared lane, and nothing speaks Telegram or any other network — that is the
+gateway's work (#509's slice 3). A bot with no lane is a saved prompt with a memory, which is
+exactly what this slice is.
+
+## Flares: N agents on one task
+
+A **flare** is one worker agent: its own session, its own route, a small iteration budget, and a
+registry with the write tools **taken out**. A **flare run** is the set of them on one task, plus
+the merge. It is what `delegate` is, times N, plus a scheduler — the same child agent built by the
+same code, so nothing about a flare is a second runtime.
+
+The model reaches it as the `flares` tool, and it names its jobs — never a count:
+
+```json
+{"jobs": [{"prompt": "read crates/x and list every retry path"},
+          {"prompt": "same for crates/y", "route": "cloud", "max_iterations": 4}],
+ "merge": "concat"}
+```
+
+`merge` is `concat` (default: the answers joined in the order asked for) or `lead` (the same, with
+a note that the lead writes the merge). A job with no `route` goes where `delegate` would send it.
+
+### Read-only, and why
+
+`write_file`, `patch`, `shell`, `script`, `execute_code` and `memory` are **removed** from a
+flare's registry, not merely denied — a `tool_call` bridge cannot reach a tool the registry does
+not hold. Two flares writing one file is the only unrecoverable damage a fan-out can do, and N
+shells is N builds; a read-only flare asks nothing at approval time, which is what makes a fan-out
+quiet. `write_file` is not in a flare's request at all, so a model cannot even be tempted.
+
+Worktree isolation is what write-capable flares would need, and that is a later slice — not a flag
+that switches this rule off.
+
+### The caps
+
+```toml
+[flares]
+count = 3              # default for `flares run -n` (the CLI, next slice)
+max_concurrent = 4     # global ceiling for one run
+max_iterations = 6     # per flare, when the job does not say
+total_iterations = 24  # the run's own budget, and not count x max_iterations
+# total_tokens = 400000
+
+[[provider.route]]
+name = "local"
+base_url = "http://127.0.0.1:8080/v1"
+model = "qwen"
+max_parallel = 1       # how many flares this route holds at once
+group = "gpu0"         # routes that share a server share its bound
+```
+
+Effective concurrency is `min(max_concurrent, the sum of the group bounds)`, where a route's bound
+is its `max_parallel` (unset: **1** for a local server, **4** for an OpenAI-compatible API). A
+`group` takes its **lowest** member's bound, so two routes pointed at one llama-swap are one slot
+rather than two — the server swaps by stopping one model to start another.
+
+**A local run is serial and that is correct.** N flares on one local route are N sequential turns;
+what the run buys is isolation, not speed — each flare reads its own files and the lead's context
+never fills with them. Mixed routes are where the concurrency is real: three local readers and one
+cloud thinker run in two slots, not four.
+
+`total_iterations` is the run's own budget. It is not derived from the other two, and it is what
+stops one wandering flare before it eats the budget of the three beside it. A job that never starts
+because the budget or the token cap ran out is recorded as **dropped**, with the reason.
+
+### Storage
+
+A flare's conversation is a session with `origin = "flare:<run>:<n>"`, so the store, compaction and
+the cost ledger are reused and `eclipse sessions show <id>` opens one. A flare is named by its
+first message and **never** by a model call: a transient worker does not get a paid naming turn.
+
+`sessions list` shows a flare's row marked `[flare · run/n]`, and `--continue` skips it — continuing
+the child of the last run would put you inside a job you never typed. `session_search` leaves flare
+transcripts out unless the call passes `children = true`, the same rule a bot's conversation
+follows.
+
+A **run** has its own small ledger — `flare_runs` and `flare_jobs` in the session database — so
+`flares list` answers after a restart and a cancel can reach a run from another process. The run
+row carries its state (`running`, `done`, `failed`, `cancelled`), its routes, its job count and the
+cost of its children summed; each child row carries its session, its route, its state and what it
+spent. The lead's own usage line never absorbs a child's.
+
+### Cancelling
+
+`cancel` is checked between children, so a queued flare is dropped before it starts rather than
+after it has paid for its first turn. The parent run's own cancellation reaches every flare it
+started: a cancelled run stops its children at their next boundary.
+
+### `eclipse flares`
+
+```sh
+eclipse flares run "audit the retry paths across crates/" -n 4
+eclipse flares run "audit the retry paths across crates/" -n 4 --dry-run   # the split, printed
+eclipse flares list                       # runs: state, age, routes, jobs, tokens
+eclipse flares show <run>                 # the run, one line per child, and how to open one
+eclipse flares cancel <run>               # drop the queued children, stop the running ones
+```
+
+`-n` is one planning turn on the run's own route: the model splits the task into N **disjoint** jobs
+and then calls the `flares` tool with them — the CLI never invents a split of its own. `--dry-run`
+asks for the split and prints it, and dispatches nothing, so the ledger gains no run: it is the
+tool call that starts a run, and a dry run makes no call. `--merge lead` returns the children's
+answers labelled instead of concatenated, for a lead that writes the merge itself.
+
+`list` reads the ledger, so a run started by a dashboard session or another shell is listed here
+too, and `cancel` reaches it — the run checks between children and drops the ones that have not
+started.
+
+### The Flares tab
+
+The dashboard grew the third surface on that same ledger: a **flares** button appears in the
+sidebar once the store holds a run, and the pane behind it lists the runs newest first — state,
+age, routes, job count, cost. A person who has never fanned a task out gets no button and no pane,
+because the server leaves the markup out of the page rather than hiding it with a rule someone has
+to remember.
+
+A run **expands in place** to its children, and a child with a session opens in the ordinary
+transcript view — the same renderer every session opens in, so a flare's transcript cannot drift
+from a conversation's. The two facts the ledger keeps about a child are both drawn: a child that
+ran shows its route and what it spent, and a child that was **dropped** shows the line it ended
+with, because it never started and has no session to open and no cost to show. A token count the
+run never reported prints `?`, never `0` — the `count_tokens` rule from the command line, kept in
+step in both places.
+
+`GET /api/flares` is the listing `flares list` prints, `GET /api/flares/<run>` is `flares show`,
+and `POST /api/flares/<run>/cancel` sets the same flag `flares cancel` sets. The answer to that
+POST says what the flag does — queued flares are dropped, a running one ends at its next boundary
+— rather than claiming the children have stopped. Nothing on the page starts a run: a fan-out is
+the model calling the `flares` tool, and a tab that could launch one would be a second scheduler.
 
 ## Sessions
 

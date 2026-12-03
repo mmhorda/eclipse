@@ -167,6 +167,25 @@ pub const COMMANDS: &[Command] = &[
         fronts: &[Tui, Repl],
     },
     Command {
+        name: "/goal",
+        aliases: &[],
+        args: Args::Shown("<text>"),
+        help: "a standing goal, worked on turn by turn until the judge says it is done",
+        // All three: a goal is a row in the session store, so whichever process is running the
+        // session can carry it — and the dashboard's gateway carries on with the tab closed.
+        fronts: &[Tui, Repl, Web],
+    },
+    Command {
+        name: "/loop",
+        aliases: &[],
+        args: Args::Shown("<interval> <prompt>"),
+        help: "send this prompt back into this session every interval (`status|pause|resume|stop`)",
+        // All three, and `Web` because the dashboard's gateway owns the timer there: a loop is the
+        // one command whose meaning depends on which process is holding it, and every front has a
+        // process. The line `/loop` answers with says which one.
+        fronts: &[Tui, Repl, Web],
+    },
+    Command {
         name: "/cron",
         aliases: &[],
         args: Args::Unshown,
@@ -536,6 +555,8 @@ mod tests {
                 "/id",
                 "/profile",
                 "/gateway",
+                "/goal",
+                "/loop",
                 "/cron",
                 "/reasoning",
                 "/settings",
@@ -568,6 +589,8 @@ mod tests {
                 "/id",
                 "/profile",
                 "/gateway",
+                "/goal",
+                "/loop",
                 "/cron",
                 "/reasoning",
                 "/settings",
@@ -661,6 +684,8 @@ mod tests {
                 "/id",
                 "/profile",
                 "/gateway",
+                "/goal",
+                "/loop",
                 "/cron",
                 "/reasoning",
                 "/settings",
@@ -750,6 +775,8 @@ mod tests {
                 "/new",
                 "/model",
                 "/id",
+                "/goal",
+                "/loop",
                 "/cron",
                 "/reasoning",
                 "/settings",

@@ -162,6 +162,10 @@ pub async fn prepare(opts: &Options) -> Result<Prepared> {
     };
     let mut state = AppState::new(agent, store, model_name, config_error, token, login_ttl)
         .with_credentials(credentials)
+        // `#509`: one agent per declared bot. A bot's declaration is read with the same config the
+        // rest of the process runs on — same provider, same store, same permissions — so a bot
+        // differs in its instructions, its memory file and its skills and in nothing else.
+        .with_bots(&cfg, &process_env)
         // The settings page reads and writes this file, so the process has to say which one
         // it was started with — including the overlay, which is where a profile's writes go.
         .with_config_path(
@@ -192,6 +196,10 @@ pub async fn prepare(opts: &Options) -> Result<Prepared> {
 /// Bind and serve until Ctrl-C. The router is the caller's: the dashboard passes the
 /// dashboard router, the gateway passes the dashboard router with the API merged on.
 pub async fn serve(prepared: Prepared, router: axum::Router, banner: &str) -> Result<()> {
+    // `#173`: a loop started from the browser belongs to this process, not to the tab. The
+    // sweeper is started with the server and lives as long as it does, which is what makes
+    // `/loop` here a timer rather than a promise the window has to keep open.
+    crate::loops_gateway::spawn(prepared.state.clone());
     let listener = tokio::net::TcpListener::bind(prepared.addr)
         .await
         .with_context(|| format!("cannot bind {}", prepared.addr))?;

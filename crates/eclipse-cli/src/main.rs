@@ -7,6 +7,7 @@ mod docs_cli;
 mod farewell;
 mod gateway_cli;
 mod gateway_view;
+mod loops_cli;
 mod markdown;
 mod profiles_cli;
 mod provider_report;
@@ -193,6 +194,12 @@ enum Cmd {
     Sessions {
         #[command(subcommand)]
         action: SessionsCmd,
+    },
+
+    /// Run several read-only agents on one task, and read the runs that were started (`#171`)
+    Flares {
+        #[command(subcommand)]
+        action: FlaresCmd,
     },
     /// Inspect plugins: what is installed, what is enabled, what failed to load
     Plugins {
@@ -608,6 +615,46 @@ enum ConfigCmd {
         /// Machine-readable: one JSON object per key, with the file and the hint
         #[arg(long)]
         json: bool,
+    },
+}
+
+/// A token count as a run prints it: `?` when the server did not report one, rather than a zero
+/// that reads like "it was free".
+fn count_tokens(tokens: Option<u64>) -> String {
+    tokens.map_or_else(|| "?".to_string(), |n| n.to_string())
+}
+
+#[derive(Subcommand)]
+enum FlaresCmd {
+    /// Split a task into N jobs and run them as read-only agents on their own routes
+    Run {
+        /// The task, in one sentence. It is split, then each part is handed to one agent
+        task: Vec<String>,
+        /// How many jobs to split it into (default: [flares] count)
+        #[arg(long, short = 'n', value_name = "N")]
+        count: Option<usize>,
+        /// Print the split and dispatch nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// How the answers come back: `concat` (default) or `lead` (the lead writes the merge)
+        #[arg(long, value_name = "concat|lead")]
+        merge: Option<String>,
+    },
+    /// The runs that were started: state, routes, jobs, tokens
+    List {
+        /// How many to show, newest first
+        #[arg(long, value_name = "N", default_value = "20")]
+        limit: usize,
+    },
+    /// One run, its answers and one line per child
+    Show {
+        /// The run id, as `flares list` prints it
+        run: String,
+    },
+    /// Ask a run to stop: queued children are dropped, running ones stop at their next boundary
+    Cancel {
+        /// The run id
+        run: String,
     },
 }
 
@@ -1033,6 +1080,11 @@ enum ReplStep {
     Compress,
     /// `/retry`: run the last question again. Resolved by the loop, which holds the store.
     Retry,
+    /// `/loop …` (`#173`): the words, but the session id and the timer belong to the loop, and in
+    /// this front the timer is a look between turns.
+    Loop(String),
+    /// `/goal …` (`#172`): the words, and the session whose row they change.
+    Goal(String),
     /// Not run: no such command, or one that only the full-screen interface has.
     Refused(String),
 }
@@ -1174,6 +1226,10 @@ fn repl_command(
                 Err(why) => ReplStep::Refused(why.to_string()),
             },
         },
+        // `#173`: the same parser and the same record as the interface; the difference is the
+        // timer, and the line it answers with says so.
+        "/loop" => ReplStep::Loop(arg.to_string()),
+        "/goal" => ReplStep::Goal(arg.to_string()),
         "/set" => {
             let Some((at, Some(path))) = place.map(|p| (p, p.config.as_deref())) else {
                 return Some(ReplStep::Refused(
@@ -1341,6 +1397,116 @@ async fn repl(
     }
     let plain_prompt = format!("{} ", out.cyan("you>"));
     loop {
+        // `#172`: a standing goal that owes a turn gets it here — before the next prompt, through
+        // the same run entry a typed prompt takes. The judge has already run (inside the runtime),
+        // so this only reads the row; a paused, cleared or finished goal reads as "nothing owed"
+        // and the loop goes straight to the keyboard.
+        if let Some(id) = session.clone() {
+            let owed = match agent.goal_continuation(&id) {
+                Ok(prompt) => prompt,
+                Err(why) => {
+                    eprintln!("{} could not read the goal: {why:#}", out.yellow("goal:"));
+                    None
+                }
+            };
+            if let Some(prompt) = owed {
+                if let Some(goal) = agent.store().goal(&id).ok().flatten() {
+                    println!("{}", out.dim(&format!("goal: {}", goal.readout())));
+                }
+                let gate = if yolo.on() {
+                    Gate::Everything
+                } else {
+                    Gate::Terminal(session_allows.clone())
+                };
+                let spec = TurnSpec {
+                    gate,
+                    shape: None,
+                    turn: Turn::Ask { title: false },
+                    task: None,
+                };
+                match run_prompt(&agent, cfg, Some(&id), &prompt, spec).await {
+                    Ok(PromptOutcome::Replied { samples, hops, .. }) => {
+                        if let Some(line) = describe_hops(&hops) {
+                            eprintln!("{}", out.dim(&line));
+                        }
+                        for s in samples {
+                            status.record_with_context(s.usage, s.context_tokens, s.budget_tokens);
+                        }
+                    }
+                    Ok(PromptOutcome::Cancelled) => {
+                        println!("{}", out.dim("[cancelled] — the goal keeps its turn count"));
+                    }
+                    Ok(PromptOutcome::Waiting(waiting)) => {
+                        println!("{} {}", out.yellow("waiting:"), waiting.hint());
+                    }
+                    Err(e) => eprintln!("{} {e:#}", out.red("error:")),
+                }
+                continue;
+            }
+        }
+        // `#173`: a due loop tick, taken here rather than on a timer.
+        //
+        // This front reads its keyboard with a blocking line editor, so nothing of this process's
+        // can run *while* a person is typing — a tick that printed over a half-typed line would be
+        // worse than one that waits. So the tick is taken between turns, and the line `/loop`
+        // answers with says exactly that. The full-screen interface and the dashboard own an event
+        // loop and tick while idle; `eclipse --plain` is the front that cannot.
+        if let (Some(id), Some(root)) = (session.clone(), place.home.clone()) {
+            let now = eclipse_core::session::now_ms() as i64;
+            match loops_cli::due(&root, &id, now) {
+                None => {}
+                Some(mut state) => match agent.loop_tick_begin(&root, &mut state, now) {
+                    Ok(false) => {
+                        println!("{}", out.yellow("loop tick skipped: a run is in flight"));
+                    }
+                    Err(why) => println!("{}", out.yellow(&format!("{why:#}"))),
+                    Ok(true) => {
+                        println!(
+                            "{}",
+                            out.dim(&format!(
+                                "loop tick {} · {}",
+                                state.fired + 1,
+                                state.interval
+                            ))
+                        );
+                        let gate = if yolo.on() {
+                            Gate::Everything
+                        } else {
+                            Gate::Terminal(session_allows.clone())
+                        };
+                        // Not a titled turn: a tick is not the session's first message, and the
+                        // name a session gets should come from the person who opened it.
+                        let spec = TurnSpec {
+                            gate,
+                            shape: None,
+                            turn: Turn::Ask { title: false },
+                            task: None,
+                        };
+                        let prompt = state.prompt.clone();
+                        let outcome = run_prompt(&agent, cfg, Some(&id), &prompt, spec).await;
+                        let result = match outcome {
+                            Ok(PromptOutcome::Replied { .. }) => {
+                                Ok(loops_cli::last_reply(&agent, &id))
+                            }
+                            Ok(PromptOutcome::Cancelled) => Err("the tick was cancelled".into()),
+                            Ok(PromptOutcome::Waiting(_)) => {
+                                Err("the tick stopped on an unanswered approval".into())
+                            }
+                            Err(e) => Err(format!("{e:#}")),
+                        };
+                        if let Err(why) = agent.loop_tick_end(&root, &mut state, now, result).await
+                        {
+                            println!(
+                                "{}",
+                                out.yellow(&format!("could not record the loop tick: {why:#}"))
+                            );
+                        } else if let Some(said) = state.tick_note() {
+                            println!("{}", out.dim(&said));
+                        }
+                    }
+                },
+            }
+        }
         // Above the prompt, like a readout: rewritten each turn, never scrolled away mid-reply.
         // The readout is the honest place for it: `/yolo on` is a mode this session is in, and a
         // mode the next turn acts on has to be visible above the prompt that starts it.
@@ -1438,6 +1604,68 @@ async fn repl(
                 }
                 retry::Retry::Ask(text) => again = Some(text),
             },
+            Some(ReplStep::Goal(arg)) => {
+                let id = session.clone().unwrap_or_else(|| agent.store().new_id());
+                let now = eclipse_core::session::now_ms() as i64;
+                match eclipse_core::goals::manage(agent.store(), &id, &arg, now) {
+                    Ok(said) => {
+                        println!("{said}");
+                        session = Some(id);
+                        status.session = session.clone();
+                    }
+                    Err(why) => println!("{}", out.yellow(&format!("{why:#}"))),
+                }
+                continue;
+            }
+            Some(ReplStep::Loop(arg)) => {
+                match place.and_then(|p| p.home.clone()) {
+                    None => println!(
+                        "{}",
+                        out.yellow(
+                            "this session has no state directory, so a loop has nowhere to record \
+                             itself"
+                        )
+                    ),
+                    Some(root) => {
+                        // The session a loop sends its prompt back into. `/loop status` on a
+                        // session that has none yet is not a reason to create one.
+                        let id = match (session.clone(), loops_cli::starts(&arg)) {
+                            (Some(id), _) => Some(id),
+                            (None, true) => Some(agent.store().new_id()),
+                            (None, false) => None,
+                        };
+                        match id {
+                            None => println!(
+                                "{}",
+                                out.dim(
+                                    "no loop in this session — start one with `/loop 2m <prompt>`"
+                                )
+                            ),
+                            Some(id) => {
+                                let now = eclipse_core::session::now_ms() as i64;
+                                match loops_cli::manage(
+                                    &root,
+                                    &id,
+                                    &arg,
+                                    eclipse_core::loops::Owner::Cli,
+                                    now,
+                                ) {
+                                    Ok(said) => {
+                                        println!("{said}");
+                                        // A loop started before the first turn owns the id from
+                                        // now on, so that turn continues the session the loop
+                                        // will tick into rather than creating a second one.
+                                        session = Some(id);
+                                        status.session = session.clone();
+                                    }
+                                    Err(why) => println!("{}", out.yellow(&format!("{why:#}"))),
+                                }
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
             Some(ReplStep::Refused(text)) => {
                 println!("{}", out.yellow(&text));
                 continue;
@@ -1565,6 +1793,8 @@ fn build_status(agent: &Agent, cfg: &Config, budget: usize) -> status::Status {
     // `#264`: the effort in force, read from the dial the agent holds — never from
     // `[provider] reasoning_effort`, which stops being the answer the moment `/reasoning` runs.
     s.effort = Some(agent.reasoning_report());
+    // `#340`: the mode that decides instead of asking, on the same row as `/yolo`.
+    s.judged = agent.approval_judge();
     s
 }
 
@@ -2673,7 +2903,12 @@ fn newest_session(cfg: &Config) -> Result<String> {
     // A subagent is a child of a conversation, and an `api` session is a headless call: neither is
     // something a person typed, so `--continue` must not open one. Without the second filter a
     // script polling `/v1` would silently become "most recently used".
-    sessions.retain(|s| s.subagent().is_none() && s.origin != SessionStore::API_ORIGIN);
+    sessions.retain(|s| {
+        s.subagent().is_none()
+            && !s.is_flare()
+            && !s.is_bot()
+            && s.origin != SessionStore::API_ORIGIN
+    });
     if sessions.is_empty() {
         anyhow::bail!("no sessions to continue yet — send a message first, or drop --continue");
     }
@@ -3757,6 +3992,164 @@ async fn real_main() -> Result<()> {
                 }
             }
         }
+        Some(Cmd::Flares { action }) => {
+            let cfg = load_config(&cli)?;
+            let store = SessionStore::new(cfg.sessions_dir(&process_env)?);
+            match action {
+                FlaresCmd::Run {
+                    task,
+                    count,
+                    dry_run,
+                    merge,
+                } => {
+                    let text = task.join(" ");
+                    if text.trim().is_empty() {
+                        bail!("a flare run needs a task to split");
+                    }
+                    let merge = match merge.as_deref() {
+                        None => "concat".to_string(),
+                        Some(m) => match eclipse_core::flares::Merge::parse(m) {
+                            Some(parsed) => match parsed {
+                                eclipse_core::flares::Merge::Concat => "concat".to_string(),
+                                eclipse_core::flares::Merge::Lead => "lead".to_string(),
+                            },
+                            None => bail!("`--merge` is `concat` or `lead`, not {m:?}"),
+                        },
+                    };
+                    let n = count.unwrap_or(cfg.flares.count).max(1);
+                    // The split is one ordinary turn on the main route. `--dry-run` asks for the
+                    // split and nothing else, so the ledger gains no run: the run is what the
+                    // model's `flares` call starts, and a dry run makes no call.
+                    let prompt = if *dry_run {
+                        format!(
+                            "Split this task into exactly {n} disjoint jobs for independent \
+                             read-only agents. Each job must stand alone: it is given to an agent \
+                             that sees nothing else. Print the split as a numbered list of {} \
+                             one-paragraph jobs and do not call any tool.\n\nTask: {text}",
+                            n
+                        )
+                    } else {
+                        format!(
+                            "This is a flare run. Split the task below into exactly {n} disjoint \
+                             jobs that can be read in parallel — disjoint means no two agents read \
+                             the same thing and no job depends on another's answer — then call the \
+                             `flares` tool with them (merge = \"{merge}\") and report what came \
+                             back. Name every job; never pass a count.\n\nTask: {text}"
+                        )
+                    };
+                    let agent = Agent::from_config(&cfg)?;
+                    if let Some(model) = cli.model.clone() {
+                        agent.set_model(Some(model))?;
+                    }
+                    warn_about_plugins(&agent);
+                    warn_about_skills(&agent);
+                    startup_auto_prune(&cfg, None);
+                    let gate = if allow_all(cli.yes, &cfg) {
+                        Gate::Everything
+                    } else {
+                        Gate::Terminal(SessionAllows::new())
+                    };
+                    run_prompt(
+                        &agent,
+                        &cfg,
+                        cli.session.as_deref(),
+                        &prompt,
+                        TurnSpec {
+                            gate,
+                            shape: None,
+                            turn: Turn::Ask { title: false },
+                            task: None,
+                        },
+                    )
+                    .await?;
+                }
+                FlaresCmd::List { limit } => {
+                    let runs = store.flare_runs(*limit)?;
+                    if runs.is_empty() {
+                        println!("no flare runs yet — `eclipse flares run \"…\"` starts one");
+                    }
+                    for run in runs {
+                        let state = match run.state.as_str() {
+                            "done" => style.green(&run.state),
+                            "failed" | "cancelled" => style.amber(&run.state),
+                            _ => style.dim(&run.state),
+                        };
+                        let age = eclipse_core::session::ago_words(run.started_ms);
+                        let cost = format!(
+                            "{} iteration{}, {} prompt / {} completion tokens",
+                            run.iterations,
+                            if run.iterations == 1 { "" } else { "s" },
+                            count_tokens(run.prompt_tokens),
+                            count_tokens(run.completion_tokens),
+                        );
+                        // A run still going says so in words, because its numbers are so far a
+                        // partial sum and reading them as the total would be wrong.
+                        let open = if run.finished() { "" } else { "  (running)" };
+                        println!(
+                            "{}  {}  {}  {} job{} on {}  {cost}{open}",
+                            run.id,
+                            state,
+                            age,
+                            run.jobs,
+                            if run.jobs == 1 { "" } else { "s" },
+                            run.routes.join(", "),
+                        );
+                    }
+                }
+                FlaresCmd::Show { run } => {
+                    let Some((row, jobs)) = store.flare_run(run)? else {
+                        bail!("no flare run {run:?}");
+                    };
+                    println!("{}  {}", row.id, row.state);
+                    println!("task: {}", row.task);
+                    println!("routes: {}", row.routes.join(", "));
+                    if let Some(parent) = &row.parent {
+                        println!("led from: {parent}");
+                    }
+                    println!(
+                        "cost: {} iteration{}, {} prompt / {} completion tokens",
+                        row.iterations,
+                        if row.iterations == 1 { "" } else { "s" },
+                        count_tokens(row.prompt_tokens),
+                        count_tokens(row.completion_tokens),
+                    );
+                    for job in jobs {
+                        println!(
+                            "  {}. {} on {} \u{b7} {}{}",
+                            job.n,
+                            job.state,
+                            job.route,
+                            job.session_id.as_deref().unwrap_or("-"),
+                            match (&job.why, job.iterations) {
+                                (Some(why), _) => format!(" \u{b7} {why}"),
+                                (None, 0) => String::new(),
+                                (None, n) => format!(
+                                    " \u{b7} {n} iteration{}, {} prompt / {} completion tokens",
+                                    if n == 1 { "" } else { "s" },
+                                    count_tokens(job.prompt_tokens),
+                                    count_tokens(job.completion_tokens),
+                                ),
+                            }
+                        );
+                    }
+                    println!();
+                    println!(
+                        "`eclipse sessions show <id>` opens a flare's transcript; \
+                         `eclipse flares cancel {}` asks the run to stop",
+                        row.id
+                    );
+                }
+                FlaresCmd::Cancel { run } => {
+                    if !store.cancel_flare_run(run)? {
+                        bail!("no flare run {run:?}");
+                    }
+                    println!(
+                        "cancelled {run}: queued flares are dropped, running ones stop at their \
+                         next boundary"
+                    );
+                }
+            }
+        }
         Some(Cmd::Sessions { action }) => {
             let cfg = load_config(&cli)?;
             let store = SessionStore::new(cfg.sessions_dir(&process_env)?);
@@ -3813,6 +4206,15 @@ async fn real_main() -> Result<()> {
                 }
                 SessionsCmd::Delete { id } => {
                     store.delete(id)?;
+                    // `#499`: the pictures kept for it go too — an original nobody can reach from a
+                    // session that no longer exists is just disk.
+                    if let Some(dir) = cfg.attachments_dir(&process_env) {
+                        let _ = eclipse_core::attachments::Store::new(
+                            dir,
+                            cfg.attachments.max_total_bytes,
+                        )
+                        .forget(id);
+                    }
                     println!("{} session {id}", style.green("deleted"));
                 }
                 SessionsCmd::Prune {
@@ -4696,6 +5098,8 @@ mod tests {
                                 | ReplStep::Say(_)
                                 | ReplStep::Compress
                                 | ReplStep::Retry
+                                | ReplStep::Loop(_)
+                                | ReplStep::Goal(_)
                         )
                     ) || matches!(&got, Some(ReplStep::Refused(why))
                         if why.starts_with("usage:")

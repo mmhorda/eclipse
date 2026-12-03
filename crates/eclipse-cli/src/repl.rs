@@ -350,6 +350,8 @@ mod tests {
                 "/id",
                 "/profile",
                 "/gateway",
+                "/goal",
+                "/loop",
                 "/cron",
                 "/reasoning",
                 "/settings",

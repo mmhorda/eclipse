@@ -6,6 +6,8 @@
 //! disagree about what a profile or a token means.
 
 pub mod app;
+pub mod bots;
 pub mod calls;
+pub mod loops_gateway;
 pub mod startup;
 pub mod verb;

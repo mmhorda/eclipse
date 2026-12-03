@@ -14,6 +14,7 @@ use eclipse_core::cancel::Cancel;
 use eclipse_core::commands::{Front, Parsed};
 use eclipse_core::contextbar::Reading;
 use eclipse_core::runtime::{Agent, AgentEvent, RunOptions};
+use eclipse_core::session::{FlareJobRow, FlareRunRow};
 use eclipse_core::tools::Approver;
 use futures_util::stream::{self, Stream};
 use futures_util::StreamExt;
@@ -27,6 +28,49 @@ use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot, Semaphore};
 
 const INDEX_HTML: &str = include_str!("index.html");
+
+/// `#509`: the Bots pane, written into the page only when `[bots]` declared something.
+///
+/// A config with no bots renders the sidebar and the main column it rendered before there were
+/// bots — the placeholder is replaced with an empty string — so the promise "the Sessions tab is
+/// byte-identical for someone with no bots" is kept by the server, not by a CSS rule that would
+/// have to be remembered.
+const BOTS_PANE: &str = r#"  <section id="botspane" hidden aria-label="bots">
+    <header>
+      <h2>bots</h2>
+      <small id="botsfile"></small>
+      <span class="grow"></span>
+      <button id="botsrefresh" type="button">refresh</button>
+    </header>
+    <div id="botsmsg"></div>
+    <table id="botstable">
+      <thead><tr><th>bot</th><th>lane</th><th>last</th><th>said</th><th></th></tr></thead>
+      <tbody id="botsrows"></tbody>
+    </table>
+    <div id="botsprompt" hidden></div>
+  </section>
+"#;
+
+/// `#171`: the Flares pane, spliced into the page only when the run ledger holds a run.
+///
+/// The same promise as [`BOTS_PANE`], and for a sharper reason: a flare run belongs to a session,
+/// so a person who has never fanned one out must get the dashboard they had before the feature
+/// existed. The placeholder becomes an empty string and the pane, its styles and its sidebar
+/// button are simply not in the document.
+const FLARES_PANE: &str = r#"  <section id="flarespane" hidden aria-label="flare runs">
+    <header>
+      <h2>flare runs</h2>
+      <small id="flaresfile"></small>
+      <span class="grow"></span>
+      <button id="flaresrefresh" type="button">refresh</button>
+    </header>
+    <div id="flaresmsg"></div>
+    <table id="flaretable">
+      <thead><tr><th>run</th><th>state</th><th>age</th><th>routes</th><th>jobs</th><th>cost</th><th></th></tr></thead>
+      <tbody id="flarerows"></tbody>
+    </table>
+  </section>
+"#;
 
 /// The most one chat message may weigh. A paste over this is refused by name rather than by
 /// axum's own 413, which says nothing a person can act on.
@@ -375,10 +419,18 @@ pub struct AppState {
     /// Last model-reachability probe, cached so /healthz is not a slow request every hit.
     /// `(when, reachable)`; `None` when no probe has run yet.
     pub model_probe: Arc<std::sync::Mutex<Option<(std::time::Instant, bool)>>>,
+    /// Sessions with a `/loop` tick in flight in this process (`#173`). The file says a loop is
+    /// due; this says one of this gateway's own ticks has already picked it up, so a second sweep
+    /// does not start the same turn twice.
+    ticking: Mutex<std::collections::HashSet<String>>,
     /// Where the update badge is read from, when this process has an install to report on.
     /// `None` in unit tests and in a checkout with no marker: the page then shows nothing rather
     /// than inventing a version. A read, never a check — the gateway's schedule owns the network.
     pub update: Option<eclipse_core::update::Watch>,
+    /// `#509`: the bots this config declared, each with the agent its conversation runs on. Empty
+    /// for every config without `[bots]`, which is what keeps the page identical for someone who
+    /// has none.
+    pub bots: crate::bots::Bots,
 }
 
 impl AppState {
@@ -415,8 +467,59 @@ impl AppState {
             cron_root: None,
             config_writes: Arc::new(std::sync::Mutex::new(())),
             model_probe: Arc::new(std::sync::Mutex::default()),
+            ticking: Mutex::default(),
             update: None,
+            bots: crate::bots::Bots::empty(),
         }
+    }
+
+    /// `#509`: the bots the config declared, with one agent each built from their declaration.
+    ///
+    /// A bot whose agent could not be built keeps the reason rather than failing startup: a broken
+    /// bot must not be able to lock the person out of their own dashboard.
+    pub fn with_bots(
+        mut self,
+        cfg: &eclipse_core::config::Config,
+        env: eclipse_core::config::EnvFn,
+    ) -> Self {
+        self.bots = crate::bots::Bots::build(cfg, env);
+        self
+    }
+
+    /// The agent a session's turn runs on (`#509`).
+    ///
+    /// A session whose `origin` is `bot:<name>` runs on that bot's own agent — its instructions,
+    /// its memory, its skills — and every other session runs on the dashboard's. This is the whole
+    /// of the send path: the row decides, so a transcript opened from the Bots tab is that bot's
+    /// conversation whether it was opened there or by id.
+    fn agent_for(&self, session: &str) -> std::result::Result<Option<Arc<Agent>>, String> {
+        let origin = self.store.origin(session).ok().flatten();
+        let Some(name) = origin.as_deref().and_then(|o| o.strip_prefix("bot:")) else {
+            return Ok(self.agent.clone());
+        };
+        match self.bots.agent(name) {
+            Some(Ok(agent)) => Ok(Some(Arc::clone(agent))),
+            Some(Err(why)) => Err(format!("bot `{name}` cannot run: {why}")),
+            None => Err(format!(
+                "this session belongs to bot `{name}`, which is no longer declared in `[bots]`"
+            )),
+        }
+    }
+
+    /// Claim a session's loop tick for this process. `false` when another sweep already has it.
+    pub fn claim_tick(&self, session: &str) -> bool {
+        self.ticking
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(session.to_string())
+    }
+
+    /// Release the claim. Called from the tick's own task, however it ended.
+    pub fn release_tick(&self, session: &str) {
+        self.ticking
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session);
     }
 
     /// Take one of the [`MAX_CONCURRENT_CHATS`] slots, or `None` when the cap is reached. The
@@ -526,6 +629,20 @@ pub fn routes(state: Shared) -> Router<Shared> {
         .route("/healthz", get(health))
         .route("/api/update", get(update_state))
         .route("/api/sessions", get(list_sessions))
+        // `#509`: the Bots tab. Reading lists the declarations; the three writes act on a bot's
+        // live conversation, never on its identity — that is `[bots]` and belongs to the file.
+        .route("/api/bots", get(list_bots))
+        .route("/api/bots/:name/open", post(open_bot))
+        .route("/api/bots/:name/rename", post(rename_bot))
+        .route("/api/bots/:name/clear", post(clear_bot))
+        .route("/api/bots/:name/prompt", get(bot_prompt))
+        // `#171`: the Flares tab. Two reads over the run ledger (`flares list` and `flares show`
+        // answer from the same two store calls) and one write — "stop asking", the same flag
+        // `eclipse flares cancel` sets. Nothing here starts a run: a fan-out is the model calling
+        // the tool, and a page that could launch one would be a second scheduler.
+        .route("/api/flares", get(list_flares))
+        .route("/api/flares/:run", get(read_flare))
+        .route("/api/flares/:run/cancel", post(cancel_flare))
         .route("/api/sessions/:id", get(get_session))
         .route("/api/sessions/:id/rename", post(rename_session))
         .route("/api/sessions/:id/pin", post(pin_session))
@@ -559,6 +676,9 @@ pub fn routes(state: Shared) -> Router<Shared> {
         // MCP: the same `[[mcp]]` entries `eclipse mcp list` prints, seen and edited from the
         // page (#352). Every write goes through the `config::mcp_*` writers the CLI calls, under
         // the same config write lock (`#399`), so the two surfaces cannot drift.
+        // `#505`: what the loaders complained about. Read-only and re-read on every call, so a
+        // fixed skill disappears without a restart — the same `Report` the CLI prints, one shape.
+        .route("/api/problems", get(list_problems))
         .route("/api/mcp", get(list_mcp).post(add_mcp))
         .route("/api/mcp/:name", delete(remove_mcp))
         .route("/api/mcp/:name/enabled", post(set_mcp_enabled))
@@ -1179,6 +1299,12 @@ async fn index(State(st): State<Shared>, headers: HeaderMap) -> Html<String> {
         })
         .collect::<String>();
     let status = st.config_error.as_deref().unwrap_or("");
+    // `#340`: read per page, not cached at startup — the word on the row must be the mode in
+    // force now, and a config edit is exactly the kind of thing a reload is for.
+    let judged = st
+        .reload_config()
+        .map(|c| c.cli.approval == eclipse_core::config::Approval::Smart)
+        .unwrap_or(false);
     let model = st.current_model();
     let model = model.as_deref().unwrap_or("(not configured)");
     // The effort in force is a fact about the process rather than about a turn, so it is rendered
@@ -1202,6 +1328,15 @@ async fn index(State(st): State<Shared>, headers: HeaderMap) -> Html<String> {
             false,
         ),
     };
+    // `#171`: the Flares tab, kept out of the page the same way the Bots tab is — by the server,
+    // not by a CSS rule someone has to remember. One row and `LIMIT 1`, because the page never
+    // needs the count (the pane's own listing says it) and a dashboard with no flares must cost a
+    // person nothing for the feature.
+    let probe = st.store.clone();
+    let has_flares = matches!(
+        blocking(move || probe.flare_runs(1)).await,
+        Some(Ok(runs)) if !runs.is_empty()
+    );
     Html(
         INDEX_HTML
             .replace("{{PALETTE}}", &palette_css())
@@ -1224,6 +1359,10 @@ async fn index(State(st): State<Shared>, headers: HeaderMap) -> Html<String> {
                 "{{YOLO_DETAIL}}",
                 &escape_html(&eclipse_core::yolo::announce(st.yolo.on())),
             )
+            // `#340`: `[cli] approval = "smart"` — a mode in which the aux route settles some
+            // calls without a card. Same rule as `/yolo` (#285): a mode that decides without
+            // asking is on the row, in the alert colour, before the first call it decides.
+            .replace("{{JUDGE_ATTR}}", if judged { "" } else { "hidden" })
             .replace("{{VERSION}}", env!("CARGO_PKG_VERSION"))
             // The composer's "is this paste big" threshold is `eclipse_core::paste`'s, not a
             // number typed into the page: the terminal and the dashboard follow one rule (#220).
@@ -1232,7 +1371,42 @@ async fn index(State(st): State<Shared>, headers: HeaderMap) -> Html<String> {
                 &eclipse_core::paste::PASTE_INLINE_LIMIT.to_string(),
             )
             .replace("{{STATUS}}", &escape_html(status))
-            .replace("{{SESSIONS}}", &sessions),
+            .replace("{{SESSIONS}}", &sessions)
+            // `#509`: empty for a config with no bots, which is the whole of "the Sessions tab is
+            // unchanged for someone who has none". The count is the declaration's, not the store's:
+            // a bot that has never spoken is still a bot the sidebar should offer.
+            .replace(
+                "{{BOTS_BUTTON}}",
+                &if st.bots.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "  <button id=\"bots\" type=\"button\" aria-expanded=\"false\" \
+title=\"the bots this config declared — open one and talk to it in its own conversation\">bots ({})</button>",
+                        st.bots.declared().count()
+                    )
+                },
+            )
+            .replace(
+                "{{BOTS_PANE}}",
+                if st.bots.is_empty() { "" } else { BOTS_PANE },
+            )
+            // `#171`: the same rule, from the store rather than from the config — a run exists or
+            // it does not, and a person who has never fanned one out gets no button and no pane.
+            .replace(
+                "{{FLARES_BUTTON}}",
+                &if has_flares {
+                    "  <button id=\"flares\" type=\"button\" aria-expanded=\"false\" \
+title=\"the flare runs this install has started — one task split across N read-only agents\">flares</button>"
+                        .to_string()
+                } else {
+                    String::new()
+                },
+            )
+            .replace(
+                "{{FLARES_PANE}}",
+                if has_flares { FLARES_PANE } else { "" },
+            ),
     )
 }
 
@@ -1369,6 +1543,364 @@ async fn list_sessions(State(st): State<Shared>, Query(list): Query<ListQuery>) 
 #[derive(Deserialize)]
 struct ListQuery {
     archived: Option<u8>,
+}
+
+/// `GET /api/bots` — the Bots tab (`#509`).
+///
+/// One row per declared identity: where it lives (its lane), when it last spoke, how much it says
+/// it has said. The conversation data comes from the same listing the sidebar reads — `list_bots`
+/// is a grouping over it, not a second query — so the two cannot disagree about which session is
+/// the bot's newest or when it changed.
+async fn list_bots(State(st): State<Shared>) -> Response {
+    let store = st.store.clone();
+    let conversations = match blocking(move || store.list_bots()).await {
+        Some(Ok(list)) => list,
+        Some(Err(e)) => {
+            return error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response()
+        }
+        None => {
+            return error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "the store did not answer",
+            )
+            .into_response()
+        }
+    };
+    let rows: Vec<serde_json::Value> = st
+        .bots
+        .declared()
+        .map(|(name, bot)| {
+            let live = conversations.iter().find(|c| c.name == name);
+            // A declared bot whose agent did not build is still a row: the declaration is real,
+            // and the reason it cannot answer is the one thing the tab has to say. Silence here
+            // would read as a bot that works and never speaks.
+            let problem = match st.bots.agent(name) {
+                Some(Err(why)) => serde_json::Value::String(why.clone()),
+                _ => serde_json::Value::Null,
+            };
+            json!({
+                "name": name,
+                "lane": bot.adapter.clone().unwrap_or_else(|| "web".to_string()),
+                "sessions": live.map(|c| c.sessions).unwrap_or(0),
+                "messages": live.map(|c| c.messages).unwrap_or(0),
+                "last_session": live.map(|c| c.last_session.clone()),
+                "last_activity_ms": live.map(|c| c.last_activity_ms).unwrap_or(0),
+                "archived": live.map(|c| c.archived).unwrap_or(false),
+                "problem": problem,
+            })
+        })
+        .collect();
+    Json(rows).into_response()
+}
+
+/// `POST /api/bots/<name>/open` — the bot's conversation, created on the first open (`#509`).
+///
+/// The id returned is the session the page then loads and sends into; the send path needs no
+/// second field, because the row's own `origin` is what makes the turn run on that bot's agent.
+async fn open_bot(State(st): State<Shared>, Path(name): Path<String>) -> Response {
+    if !st.bots.declares(&name) {
+        return error(
+            StatusCode::NOT_FOUND,
+            format!("no bot `{name}` is declared"),
+        )
+        .into_response();
+    }
+    if let Some(Err(why)) = st.bots.agent(&name) {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("bot `{name}` cannot run: {why}"),
+        )
+        .into_response();
+    }
+    let store = st.store.clone();
+    let wanted = name.clone();
+    let opened = blocking(move || store.bot_session(&wanted)).await;
+    match opened {
+        Some(Ok(session_id)) => {
+            Json(json!({ "name": name, "session_id": session_id })).into_response()
+        }
+        Some(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        None => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the store did not answer",
+        )
+        .into_response(),
+    }
+}
+
+/// `POST /api/bots/<name>/rename` — name the bot's live conversation.
+///
+/// It is the session's own `rename`, with a `TitleSource::User` that no later naming call may take
+/// back. The bot's *identity* is its key in `[bots]` and is not renamed from a page: a name the
+/// config did not choose is a bot nothing addresses.
+async fn rename_bot(
+    State(st): State<Shared>,
+    Path(name): Path<String>,
+    Json(body): Json<RenameBody>,
+) -> Response {
+    if !st.bots.declares(&name) {
+        return error(
+            StatusCode::NOT_FOUND,
+            format!("no bot `{name}` is declared"),
+        )
+        .into_response();
+    }
+    let title = body.title.trim().to_string();
+    if title.is_empty() {
+        return error(StatusCode::BAD_REQUEST, "title is empty").into_response();
+    }
+    let store = st.store.clone();
+    let wanted = name.clone();
+    let named = title.clone();
+    let renamed = blocking(move || {
+        let id = store.bot_session(&wanted)?;
+        store.set_title(&id, &named, eclipse_core::session::TitleSource::User)
+    })
+    .await;
+    match renamed {
+        Some(Ok(_)) => Json(json!({ "name": name, "title": title })).into_response(),
+        Some(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        None => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the store did not answer",
+        )
+        .into_response(),
+    }
+}
+
+/// `POST /api/bots/<name>/clear` — file the bot's conversation away and open a fresh one.
+///
+/// Archived rather than deleted, the same rule a session's own archive follows (`#240`): the
+/// transcript stays in the archive and in a search that asks for bots, and the tab's count still
+/// says how many conversations there have been. The bot keeps its identity — only the words go.
+async fn clear_bot(State(st): State<Shared>, Path(name): Path<String>) -> Response {
+    if !st.bots.declares(&name) {
+        return error(
+            StatusCode::NOT_FOUND,
+            format!("no bot `{name}` is declared"),
+        )
+        .into_response();
+    }
+    let store = st.store.clone();
+    let wanted = name.clone();
+    let cleared = blocking(move || {
+        let mut filed = 0usize;
+        for id in store.bot_sessions(&wanted)? {
+            store.set_archived(&id, true)?;
+            filed += 1;
+        }
+        let fresh = store.bot_session(&wanted)?;
+        Ok::<_, eclipse_core::Error>((filed, fresh))
+    })
+    .await;
+    match cleared {
+        Some(Ok((filed, session_id))) => {
+            Json(json!({ "name": name, "archived": filed, "session_id": session_id }))
+                .into_response()
+        }
+        Some(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        None => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the store did not answer",
+        )
+        .into_response(),
+    }
+}
+
+/// `GET /api/bots/<name>/prompt` — what makes this bot itself, as the file says it now (`#509`).
+///
+/// The instructions are re-read from disk rather than remembered from startup: a page that shows
+/// the prompt the process was built with would be showing history the moment someone edits the
+/// file, and this pane exists to answer "who is this bot" as it is.
+async fn bot_prompt(State(st): State<Shared>, Path(name): Path<String>) -> Response {
+    let Some((bot, ..)) = st
+        .bots
+        .declared()
+        .find(|(declared, _)| *declared == name)
+        .map(|(n, b)| (b.clone(), n))
+    else {
+        return error(
+            StatusCode::NOT_FOUND,
+            format!("no bot `{name}` is declared"),
+        )
+        .into_response();
+    };
+    let env: eclipse_core::config::EnvFn = &eclipse_core::config::process_env;
+    let read = bot
+        .instructions
+        .as_deref()
+        .filter(|p| !p.trim().is_empty())
+        .map(|declared| {
+            let Some(path) = st
+                .reload_config()
+                .ok()
+                .and_then(|cfg| cfg.bot_file(env, declared))
+            else {
+                return (
+                    None,
+                    format!("cannot resolve `instructions = {declared:?}`"),
+                );
+            };
+            match std::fs::read_to_string(&path) {
+                Ok(text) => (Some((path, text)), String::new()),
+                Err(e) => (None, format!("cannot read {}: {e}", path.display())),
+            }
+        });
+    let (instructions, why) = match read {
+        Some((Some((path, text)), _)) => (
+            json!({ "path": path.display().to_string(), "body": text }),
+            String::new(),
+        ),
+        Some((None, why)) => (serde_json::Value::Null, why),
+        None => (serde_json::Value::Null, String::new()),
+    };
+    let memory = st
+        .reload_config()
+        .ok()
+        .and_then(|cfg| cfg.bot_memory(env, &name, &bot))
+        .map(|p| p.display().to_string());
+    Json(json!({
+        "name": name,
+        "instructions": instructions,
+        "skills": bot.skills,
+        "memory": memory,
+        "adapter": bot.adapter,
+        "problem": match st.bots.agent(&name) { Some(Err(why)) => json!(why), _ => serde_json::Value::Null },
+        "why": why,
+    }))
+    .into_response()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Flares: the run ledger, read by the tab (`#171`)
+// ---------------------------------------------------------------------------------------------
+
+/// One run, as `GET /api/flares` and `GET /api/flares/<run>` hand it over.
+///
+/// The keys carry the store's own names. Two are decided here and only here: `running` spells out
+/// `!finished()`, so the page never has to derive a state word from a timestamp, and a token count
+/// the run never reported stays `null` rather than becoming `0` — the page prints `?` for it, the
+/// same thing `count_tokens` prints on the command line. A zero here would read as "it was free".
+fn flare_json(run: &FlareRunRow) -> serde_json::Value {
+    json!({
+        "id": run.id,
+        "task": run.task,
+        "state": run.state,
+        "routes": run.routes,
+        "jobs": run.jobs,
+        "parent": run.parent,
+        "started_ms": run.started_ms,
+        "finished_ms": run.finished_ms,
+        "prompt_tokens": run.prompt_tokens,
+        "completion_tokens": run.completion_tokens,
+        "iterations": run.iterations,
+        "running": !run.finished(),
+    })
+}
+
+/// One child of a run, as the pane's expansion draws it.
+///
+/// `session_id` is `null` for a **dropped** child: it never started, so it has no transcript to
+/// open and no cost to show, and `why` is the line it ended with. The page prints that reason in
+/// the row rather than leaving it blank — "never ran" and "ran for nothing" are different facts
+/// and a blank says neither.
+fn flare_job_json(job: &FlareJobRow) -> serde_json::Value {
+    json!({
+        "n": job.n,
+        "route": job.route,
+        "session_id": job.session_id,
+        "state": job.state,
+        "prompt_tokens": job.prompt_tokens,
+        "completion_tokens": job.completion_tokens,
+        "iterations": job.iterations,
+        "why": job.why,
+    })
+}
+
+/// The list's own query string: how many runs back to go. The store clamps it to 1..=200, so a
+/// wild number is a shorter list rather than an error.
+#[derive(Deserialize)]
+struct FlaresQuery {
+    limit: Option<usize>,
+}
+
+/// `GET /api/flares` — the Flares tab's listing (`#171`).
+///
+/// Newest first, from `flare_runs` — the same call `eclipse flares list` makes, so the pane and the
+/// terminal cannot disagree about the order or about what a row says. A dashboard session that
+/// started a run and a run started from a shell appear in the same list, because the ledger is the
+/// store's and not the process's.
+async fn list_flares(State(st): State<Shared>, Query(q): Query<FlaresQuery>) -> Response {
+    let limit = q.limit.unwrap_or(50);
+    let store = st.store.clone();
+    match blocking(move || store.flare_runs(limit)).await {
+        Some(Ok(runs)) => Json(
+            runs.iter()
+                .map(flare_json)
+                .collect::<Vec<serde_json::Value>>(),
+        )
+        .into_response(),
+        Some(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        None => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the store did not answer",
+        )
+        .into_response(),
+    }
+}
+
+/// `GET /api/flares/<run>` — one run and its children, in the order the lead asked for them.
+///
+/// The children come from `flare_run`, which reads `flare_jobs`: that is the ledger's own record of
+/// how each child ended, so a run that was cancelled part-way lists fewer children than it planned
+/// and says so with the ones it has. `flares_of` is deliberately not used here — it answers with
+/// sessions, and a dropped child has none, which is exactly the row this pane must not lose.
+async fn read_flare(State(st): State<Shared>, Path(run): Path<String>) -> Response {
+    let store = st.store.clone();
+    let wanted = run.clone();
+    match blocking(move || store.flare_run(&wanted)).await {
+        Some(Ok(Some((row, jobs)))) => {
+            let jobs: Vec<serde_json::Value> = jobs.iter().map(flare_job_json).collect();
+            Json(json!({ "run": flare_json(&row), "jobs": jobs })).into_response()
+        }
+        Some(Ok(None)) => {
+            error(StatusCode::NOT_FOUND, format!("no flare run `{run}`")).into_response()
+        }
+        Some(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        None => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the store did not answer",
+        )
+        .into_response(),
+    }
+}
+
+/// `POST /api/flares/<run>/cancel` — the flag `eclipse flares cancel` sets (`#171`).
+///
+/// It asks rather than stops: the run checks between children, so a queued flare is dropped before
+/// it starts and a running one ends at its next boundary. Saying that in the answer is the point —
+/// a page that reported "cancelled" over a child that is still reading files would be lying about
+/// what the flag does.
+async fn cancel_flare(State(st): State<Shared>, Path(run): Path<String>) -> Response {
+    let store = st.store.clone();
+    let wanted = run.clone();
+    match blocking(move || store.cancel_flare_run(&wanted)).await {
+        Some(Ok(true)) => Json(json!({
+            "run": run,
+            "cancel_requested": true,
+            "note": "cancel requested: queued flares are dropped, running ones stop at their next boundary",
+        }))
+        .into_response(),
+        Some(Ok(false)) => {
+            error(StatusCode::NOT_FOUND, format!("no flare run `{run}`")).into_response()
+        }
+        Some(Err(e)) => error(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+        None => error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "the store did not answer",
+        )
+        .into_response(),
+    }
 }
 
 /// `GET /api/search?q=term&limit=N` — the sidebar's find box.
@@ -2676,6 +3208,60 @@ async fn mcp_row_after(
         })
 }
 
+/// `GET /api/problems` — every manifest, skill and context warning the loaders produced.
+///
+/// The dashboard had no surface for these at all, so they existed only on the terminal of whoever
+/// started the process (`#505`). This is the same `problems::collect` that a run's loaders perform,
+/// re-read per call: nothing is cached, which is what makes a fix visible without a reload.
+async fn list_problems(State(st): State<Shared>) -> Response {
+    // A config this process cannot load is answered rather than refused, and it is the first thing
+    // the answer says: the loaders below it did not really run, and a 500 with a bare sentence would
+    // hide the one fact worth showing. The pane puts that line above the table for the same reason.
+    let cfg = match st.reload_config() {
+        Ok(cfg) => cfg,
+        Err(e) => {
+            return Json(json!({
+                "summary": format!("the config could not be loaded: {e}"),
+                "config_error": st.config_error.clone().unwrap_or_else(|| e.clone()),
+                "problems": [],
+                "checked": [],
+            }))
+            .into_response()
+        }
+    };
+    let report =
+        blocking(move || eclipse_core::problems::collect(&cfg, &eclipse_core::config::process_env))
+            .await;
+    let Some(report) = report else {
+        return error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "the blocking pool did not take the read; try again",
+        )
+        .into_response();
+    };
+    let problems: Vec<serde_json::Value> = report
+        .problems
+        .iter()
+        .map(|p| {
+            json!({
+                "kind": p.kind.as_str(),
+                "text": p.text,
+                "path": p.path.as_ref().map(|p| p.display().to_string()),
+            })
+        })
+        .collect();
+    Json(json!({
+        "summary": report.summary(),
+        // A config this process could not load at all is the loudest problem there is, and it is
+        // not the loaders': it stopped them from running. Reported first, in its own field, so the
+        // pane can put it at the top rather than in a list of lesser complaints.
+        "config_error": st.config_error.clone(),
+        "problems": problems,
+        "checked": report.checked,
+    }))
+    .into_response()
+}
+
 /// `GET /api/mcp` — every server the load would start, with where it is declared, what it
 /// answered, and the problems (a shadowed manifest entry) that are not one server's row.
 async fn list_mcp(State(st): State<Shared>) -> Response {
@@ -3210,7 +3796,7 @@ async fn chat(
     // could have caught and the person should be told about rather than see a 500.
     let (message, pictures) = compose_attachments(&req.message, &req.attachments)
         .map_err(|e| error(StatusCode::BAD_REQUEST, e))?;
-    let Some(agent) = st.agent.clone() else {
+    let Some(_) = st.agent.clone() else {
         return Err(error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st)));
     };
     if req.max_iterations == Some(0) {
@@ -3238,7 +3824,16 @@ async fn chat(
                 .map_err(|e| error(StatusCode::BAD_REQUEST, e.to_string()))?;
             id
         }
-        None => agent.store().new_id(),
+        None => st.store.new_id(),
+    };
+    // `#509`: the row decides which agent answers. A session whose `origin` is `bot:<name>` runs
+    // on that bot's agent — its instructions, its own memory file, the skills it declared — and
+    // every other session runs on the dashboard's own. The page sends no second field: the
+    // transcript opened from the Bots tab is the same transcript opened by id.
+    let agent = match st.agent_for(&session_id) {
+        Ok(Some(agent)) => agent,
+        Ok(None) => return Err(error(StatusCode::SERVICE_UNAVAILABLE, unconfigured(&st))),
+        Err(why) => return Err(error(StatusCode::SERVICE_UNAVAILABLE, why)),
     };
 
     let Some(permit) = st.try_chat_slot() else {
@@ -4833,13 +5428,16 @@ mod tests {
             "the meta tag the script reads"
         );
         // Every POST in the page goes through the helper that adds the header: model, reasoning,
-        // settings, the context files, approval, chat, cancel, sign-out, and the session writes
-        // (rename, pin, delete).
+        // settings, the context files, approval, chat, cancel, sign-out, the session writes
+        // (rename, pin, delete), the bot writes (`#509`) and the flare cancel (`#171`) — one
+        // helper, so another verb cannot be the one request that forgot the token. The flare
+        // *reads* are `fetch` and do not count: a GET that changes nothing needs no proof, and
+        // the count is of writes for exactly that reason.
         assert_eq!(
             page.matches("await post(").count(),
-            9,
-            "model, reasoning, settings, context, approval, chat, cancel, logout and the session \
-             writes"
+            11,
+            "model, reasoning, settings, context, approval, chat, cancel, logout, the session \
+             writes, the bot writes and the flare cancel"
         );
         assert!(page.contains("'X-Eclipse-CSRF': CSRF"), "{page:.0}");
         assert!(page.contains("id=\"logout\""), "sign-out is a fetch too");
@@ -6385,6 +6983,72 @@ mod tests {
         assert!(
             stream.contains("setView('session')"),
             "a run that starts a session takes the column: {stream}"
+        );
+    }
+
+    /// '#'345: a closed section must stay closed across the rebuild that follows every refresh, and
+    /// the rows it holds must still be findable by the three readers that ask "where am I".
+    #[tokio::test]
+    async fn a_closed_section_reads_its_state_from_outside_the_rebuild() {
+        let dir = tempfile::tempdir().unwrap();
+        let html = text(
+            router(state(dir.path(), true))
+                .oneshot(get_req("/", "localhost:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+
+        // The set of closed sections is module state, not the DOM. `groupList` re-runs after every
+        // refresh, so a section that read its own state off the rows it had just rebuilt would
+        // reopen itself the moment anything was renamed, pinned or written.
+        let groups = function_body(&html, "groupList").expect("groupList is the one partition");
+        assert!(
+            groups.contains("collapsed.has"),
+            "the rebuild consults the closed set: {groups}"
+        );
+        assert!(
+            !groups.contains("saveCollapsed"),
+            "the rebuild never writes the set back: {groups}"
+        );
+        assert!(
+            !groups.contains("list.children"),
+            "rows come from `master`, not from what is currently on screen: {groups}"
+        );
+        // One listener for every heading, present and future, because the headings are rebuilt.
+        assert!(
+            html.contains("closest('.grouptoggle')"),
+            "one delegated listener toggles any heading"
+        );
+
+        // A heading is a control now, so it is a button carrying `aria-expanded`, and the count is
+        // built from the same partition that builds the rows.
+        let head = function_body(&html, "header").expect("header builds every heading");
+        for bit in [
+            "createElement('button')",
+            "aria-expanded",
+            "grouptoggle",
+            "\\u00b7",
+        ] {
+            assert!(head.contains(bit), "a heading carries {bit}: {head}");
+        }
+
+        // Remembered per browser, because a collapse that forgets is the same annoyance as a stats
+        // row that forgets.
+        assert!(
+            html.contains("localStorage.setItem(COLLAPSED_KEY"),
+            "the set persists"
+        );
+        assert!(
+            html.contains("localStorage.getItem(COLLAPSED_KEY"),
+            "and is read back"
+        );
+
+        // The row being read can be off screen, so the mark has two homes.
+        let mark = function_body(&html, "markActive").expect("markActive");
+        assert!(
+            mark.contains("isConnected"),
+            "a row that is not in the DOM marks its heading instead: {mark}"
         );
     }
 
@@ -8615,8 +9279,9 @@ mod tests {
             "the name is read off the row the list already drew, not fetched again"
         );
         assert!(
-            script.contains("showOpen()"),
-            "and it follows every rebuild of the list"
+            script.contains("showOpen(parked)"),
+            "and it follows every rebuild of the list, naming the row the list may not be showing \
+             (#345: the section holding the open session can be closed)"
         );
         assert!(
             INDEX_HTML.contains("#open[hidden] { display:none; }"),
@@ -8649,7 +9314,7 @@ mod tests {
             "the menu offers the write and its undo"
         );
         assert!(
-            INDEX_HTML.contains("header('Archived')"),
+            INDEX_HTML.contains("add('Archived', archived)"),
             "filed rows get their own heading, not a date bucket"
         );
         // The menu row is not the `.danger` one: delete still is, and archive says what it keeps.
@@ -10283,6 +10948,60 @@ for line in sys.stdin:
             .clone()
     }
 
+    /// `#505`: the endpoint the problems pane reads. Its shape is the contract with the page —
+    /// `summary`, `problems[]` with a kind, and `checked[]` so an empty list is visibly a search
+    /// that found nothing rather than one that never ran.
+    #[tokio::test]
+    async fn the_problems_endpoint_answers_the_shape_the_pane_renders() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(mcp_state(dir.path(), "[provider]\nmodel = \"m\"\n"));
+        let body = body_text(
+            app.oneshot(cron_req("GET", "/api/problems", None, None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let parsed: serde_json::Value = serde_json::from_str(&body).expect("json");
+        assert!(parsed["summary"].is_string(), "{body}");
+        assert!(parsed["problems"].is_array(), "{body}");
+        let checked = parsed["checked"].as_array().expect("checked is an array");
+        assert!(
+            checked
+                .iter()
+                .any(|c| c.as_str().is_some_and(|s| s.starts_with("skill root:"))),
+            "the readout says what was searched: {body}"
+        );
+        // Every problem that is there carries the two fields the table has columns for.
+        for problem in parsed["problems"].as_array().expect("an array") {
+            assert!(problem["kind"].is_string(), "{problem}");
+            assert!(problem["text"].is_string(), "{problem}");
+        }
+    }
+
+    /// A config this process could not load is the loudest problem of all, and it is not one of
+    /// the loaders': it stopped them from running. The pane puts it first, so it is its own field.
+    #[tokio::test]
+    async fn a_config_that_did_not_load_is_reported_beside_the_loader_problems() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = SessionStore::new(dir.path().join("sessions"));
+        let app = router(Arc::new(authed(
+            None,
+            store,
+            "test-<model>",
+            Some("provider.base_url is not set".into()),
+        )));
+        let body = body_text(
+            app.oneshot(cron_req("GET", "/api/problems", None, None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            body.contains("provider.base_url is not set"),
+            "the loader line is carried: {body}"
+        );
+    }
+
     #[tokio::test]
     async fn an_mcp_entry_in_the_file_is_listed_with_its_source_and_tools() {
         let dir = tempfile::tempdir().unwrap();
@@ -10450,5 +11169,417 @@ for line in sys.stdin:
             .await
             .unwrap();
         assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // `#509`: the Bots tab. A bot is a declaration plus one conversation; these hold the three
+    // things the page promises — the tab exists only when a bot does, opening one reuses its
+    // session with `origin = bot:<name>`, and that session is not in the human's own list.
+    // ---------------------------------------------------------------------------------------
+
+    /// A config with one bot, written to `dir/config.toml`, and the state that serves it. The
+    /// instructions are a real file, so the prompt view reads disk rather than a remembered copy.
+    fn bot_state(dir: &std::path::Path) -> (Shared, std::path::PathBuf) {
+        let ws = dir.join("ws");
+        std::fs::create_dir_all(ws.join(".eclipse/skills/one")).unwrap();
+        std::fs::write(
+            ws.join(".eclipse/skills/one/SKILL.md"),
+            "---\nname: one\ndescription: the skill this bot declared\n---\nbody one\n",
+        )
+        .unwrap();
+        let instructions = dir.join("nox.md");
+        std::fs::write(&instructions, "you are nox, and this is your own prompt\n").unwrap();
+        let config = dir.join("config.toml");
+        std::fs::write(
+            &config,
+            format!(
+                r#"
+[provider]
+base_url = "http://127.0.0.1:1/v1"
+model = "test"
+api_key = "k"
+
+[sessions]
+dir = {sessions:?}
+
+[tools]
+workspace_root = {workspace:?}
+
+[bots.nox]
+instructions = {instructions:?}
+skills = ["one"]
+adapter = "telegram"
+"#,
+                sessions = dir.join("sessions").display().to_string(),
+                workspace = ws.display().to_string(),
+                instructions = instructions.display().to_string(),
+            ),
+        )
+        .unwrap();
+        let cfg = eclipse_core::config::Config::from_file(&config).unwrap();
+        let home = dir.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let env = |key: &str| (key == "HOME").then(|| home.display().to_string());
+        let store = SessionStore::new(cfg.sessions_dir(&env).unwrap());
+        let agent = Arc::new(Agent::new(
+            Arc::new(Canned),
+            Arc::new(ToolRegistry::default()),
+            store.clone(),
+            "sys".into(),
+            3,
+        ));
+        let mut st =
+            authed(Some(agent), store, "test-<model>", None).with_config_path(Some(config), None);
+        st.bots = crate::bots::Bots::build(&cfg, &env);
+        (Arc::new(st), instructions)
+    }
+
+    #[tokio::test]
+    async fn a_page_with_no_bots_carries_no_bots_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(state(dir.path(), true));
+        let page = body_text(app.oneshot(get_req("/", "127.0.0.1:8787")).await.unwrap()).await;
+        assert!(
+            !page.contains("id=\"bots\""),
+            "a config with no bots grew a Bots button: the Sessions tab is not unchanged"
+        );
+        assert!(
+            !page.contains("<section id=\"botspane\""),
+            "the pane is in the page with no bots"
+        );
+        assert!(
+            page.contains("<ul id=\"sessions\">"),
+            "the session list is still there"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_declared_bot_lists_and_opens_one_session_with_its_own_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, _) = bot_state(dir.path());
+        let app = router(st.clone());
+
+        let listed = body_text(
+            app.clone()
+                .oneshot(get_req("/api/bots", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&listed).unwrap();
+        assert_eq!(rows.len(), 1, "{listed}");
+        assert_eq!(rows[0]["name"], "nox");
+        assert_eq!(
+            rows[0]["lane"], "telegram",
+            "the declaration's lane is what the row says"
+        );
+        assert!(rows[0]["last_session"].is_null(), "it has not spoken yet");
+        assert!(rows[0]["problem"].is_null(), "{listed}");
+
+        let open = |app: axum::Router| async move {
+            body_text(
+                app.oneshot(
+                    HttpRequest::post("/api/bots/nox/open")
+                        .header("host", "127.0.0.1:8787")
+                        .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap(),
+            )
+            .await
+        };
+        let first = open(app.clone()).await;
+        let second = open(app.clone()).await;
+        let first: serde_json::Value = serde_json::from_str(&first).unwrap();
+        let second: serde_json::Value = serde_json::from_str(&second).unwrap();
+        let id = first["session_id"].as_str().unwrap().to_string();
+        assert_eq!(
+            second["session_id"], first["session_id"],
+            "opening a bot twice made two conversations"
+        );
+        assert_eq!(
+            st.store.origin(&id).unwrap().as_deref(),
+            Some("bot:nox"),
+            "the row the send path reads its identity from"
+        );
+
+        // The human's own list does not carry it — the promise the Sessions tab is built on.
+        let mine = body_text(
+            app.clone()
+                .oneshot(get_req("/api/sessions", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            !mine.contains(&id),
+            "a bot's conversation reached the sidebar: {mine}"
+        );
+
+        // And the bot itself has an agent with its own prompt, which is what makes the turn run
+        // under its instructions rather than the dashboard's.
+        let agent = st.bots.agent("nox").unwrap().as_ref().unwrap();
+        assert!(agent.system_prompt().contains("you are nox"));
+    }
+
+    #[tokio::test]
+    async fn a_bot_conversation_is_cleared_not_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, _) = bot_state(dir.path());
+        let app = router(st.clone());
+        let open = |app: axum::Router, uri: &'static str| async move {
+            let r = app
+                .oneshot(
+                    HttpRequest::post(uri)
+                        .header("host", "127.0.0.1:8787")
+                        .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+                        .header("content-type", "application/json")
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            (r.status(), body_text(r).await)
+        };
+        let (_, body) = open(app.clone(), "/api/bots/nox/open").await;
+        let first: serde_json::Value = serde_json::from_str(&body).unwrap();
+        let first = first["session_id"].as_str().unwrap().to_string();
+
+        let (status, body) = open(app.clone(), "/api/bots/nox/clear").await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let cleared: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(cleared["archived"], 1);
+        let fresh = cleared["session_id"].as_str().unwrap();
+        assert_ne!(
+            fresh, first,
+            "a cleared bot kept the conversation it was told to file away"
+        );
+
+        // Filed away, not deleted: the old row is still there and says it is archived.
+        assert!(st.store.exists(&first), "clearing deleted the transcript");
+        let bots = st.store.list_bots().unwrap();
+        assert_eq!(bots[0].sessions, 2, "both conversations are counted");
+        assert_eq!(bots[0].last_session, fresh);
+    }
+
+    #[tokio::test]
+    async fn the_prompt_view_reads_the_instructions_file_from_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let (st, instructions) = bot_state(dir.path());
+        // Edited after startup: the pane answers "who is this bot" as it is now, not as it was
+        // when the process was built.
+        std::fs::write(
+            &instructions,
+            "you are nox, rewritten after the process started\n",
+        )
+        .unwrap();
+        let app = router(st);
+        let body = body_text(
+            app.oneshot(get_req("/api/bots/nox/prompt", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let data: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(data["name"], "nox");
+        assert!(
+            data["instructions"]["body"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("rewritten after the process started"),
+            "{body}"
+        );
+        assert_eq!(data["skills"], serde_json::json!(["one"]));
+        assert_eq!(data["adapter"], "telegram");
+    }
+
+    /// `#171`: a person who has never fanned a task out gets the page they had — no button, no
+    /// pane, no `main.flares`. The same rule the Bots tab keeps, decided the same way: the server
+    /// leaves the markup out, so there is no CSS rule to remember and nothing to reach.
+    #[tokio::test]
+    async fn a_page_with_no_flare_runs_carries_no_flares_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = router(state(dir.path(), true));
+        let page = body_text(app.oneshot(get_req("/", "127.0.0.1:8787")).await.unwrap()).await;
+        assert!(
+            !page.contains("id=\"flares\""),
+            "a person with no flare runs grew a Flares button"
+        );
+        assert!(
+            !page.contains("<section id=\"flarespane\""),
+            "the pane is in the page with no runs to show"
+        );
+        // The stylesheet is one block for every view and stays: it is inert without the pane, the
+        // same way the Bots tab's rules are. What must not be there is anything to reach.
+        assert!(
+            page.contains("main.flares #flarespane"),
+            "the tab's styles are part of the page, not spliced with it"
+        );
+        assert!(
+            page.contains("<ul id=\"sessions\">"),
+            "the session list is still there"
+        );
+    }
+
+    /// `#171`: the tab is the run ledger read back — a run, its children, and the one write the
+    /// page is allowed. Both child shapes are here, because drawing them the same way is the bug
+    /// this test exists for: one that ran (a session, a cost) and one that was **dropped** (no
+    /// session, no cost, a reason). A dropped child's tokens are `null`, never `0` — a zero would
+    /// read as a flare that ran for free.
+    #[tokio::test]
+    async fn a_flare_run_lists_its_children_and_a_cancel_reaches_the_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = state(dir.path(), true);
+        let store = st.store.clone();
+        store
+            .begin_flare_run(
+                "run-1",
+                "audit the retry paths",
+                &["local".to_string(), "cloud".to_string()],
+                2,
+                "web",
+            )
+            .unwrap();
+        store.begin_flare("flare-child-1", "run-1", 1).unwrap();
+        store
+            .flare_job_running("run-1", 1, "local", "flare-child-1")
+            .unwrap();
+        store
+            .flare_job_done(&FlareJobRow {
+                run_id: "run-1".into(),
+                n: 1,
+                route: "local".into(),
+                session_id: Some("flare-child-1".into()),
+                state: "done".into(),
+                prompt_tokens: Some(1200),
+                completion_tokens: Some(340),
+                iterations: 2,
+                why: None,
+            })
+            .unwrap();
+        store
+            .flare_job_done(&FlareJobRow {
+                run_id: "run-1".into(),
+                n: 2,
+                route: "cloud".into(),
+                session_id: None,
+                state: "dropped".into(),
+                prompt_tokens: None,
+                completion_tokens: None,
+                iterations: 0,
+                why: Some("the run was cancelled before it started".into()),
+            })
+            .unwrap();
+        store
+            .finish_flare_run("run-1", "cancelled", Some(1200), Some(340), 2)
+            .unwrap();
+        let app = router(st);
+
+        // The other half of the rule above: with a run on the ledger, the button and the pane are
+        // in the page. The tab is a class on `<main>`, like every other view.
+        let page = body_text(
+            app.clone()
+                .oneshot(get_req("/", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert!(
+            page.contains("id=\"flares\""),
+            "the sidebar has no Flares button"
+        );
+        assert!(
+            page.contains("<section id=\"flarespane\""),
+            "the pane is missing"
+        );
+        assert!(
+            page.contains("main.flares #flarespane"),
+            "the pane's styles came with the page"
+        );
+
+        let listed = body_text(
+            app.clone()
+                .oneshot(get_req("/api/flares", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let rows: Vec<serde_json::Value> = serde_json::from_str(&listed).unwrap();
+        assert_eq!(rows.len(), 1, "{listed}");
+        assert_eq!(rows[0]["id"], "run-1");
+        assert_eq!(
+            rows[0]["jobs"], 2,
+            "the count the run planned, not the children that started"
+        );
+        assert_eq!(
+            rows[0]["routes"],
+            serde_json::json!(["local", "cloud"]),
+            "the routes the run named"
+        );
+        assert_eq!(rows[0]["state"], "cancelled");
+        assert_eq!(rows[0]["running"], false);
+        assert_eq!(rows[0]["prompt_tokens"], 1200);
+
+        let one = body_text(
+            app.clone()
+                .oneshot(get_req("/api/flares/run-1", "127.0.0.1:8787"))
+                .await
+                .unwrap(),
+        )
+        .await;
+        let one: serde_json::Value = serde_json::from_str(&one).unwrap();
+        assert_eq!(
+            one["jobs"][0]["session_id"], "flare-child-1",
+            "the session a click opens in the transcript view"
+        );
+        assert_eq!(one["jobs"][0]["completion_tokens"], 340);
+        assert!(
+            one["jobs"][1]["session_id"].is_null(),
+            "a dropped child has no transcript"
+        );
+        assert!(
+            one["jobs"][1]["prompt_tokens"].is_null(),
+            "a dropped child costs nothing, and `null` is what the page turns into `?`"
+        );
+        assert_eq!(
+            one["jobs"][1]["why"],
+            "the run was cancelled before it started"
+        );
+
+        // The one write: the same flag `eclipse flares cancel` sets, answered with the sentence
+        // that says what the flag does rather than claiming the children have stopped.
+        let cancelled = app
+            .clone()
+            .oneshot(
+                HttpRequest::post("/api/flares/run-1/cancel")
+                    .header("host", "127.0.0.1:8787")
+                    .header("cookie", format!("{SESSION_COOKIE}={LOGIN_ID}"))
+                    .header("content-type", "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = cancelled.status();
+        let body = body_text(cancelled).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body.contains("next boundary"),
+            "the answer says what a cancel does, not that it is done: {body}"
+        );
+        assert!(
+            store.flare_cancel_requested("run-1").unwrap(),
+            "the flag the run checks between children"
+        );
+
+        // A run nobody has is a 404 with a sentence, on the read as on the write.
+        let missing = app
+            .oneshot(get_req("/api/flares/nope", "127.0.0.1:8787"))
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
     }
 }
