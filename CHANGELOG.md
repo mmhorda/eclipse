@@ -6,6 +6,27 @@ versioning once it reaches 1.0; before that, minor versions may break things.
 
 ## [Unreleased]
 
+## [0.13.2] — 2026-12-03
+
+The release that reaches the registry: `eclipse-core`, `eclipse-web`, `eclipse-cli` and
+`eclipse-gateway` are published to crates.io for the first time (`#241`).
+
+### Fixed
+
+- **`eclipse-web` now ships the logos it embeds.** `app.rs` read the mark and the favicon through
+  `../../../assets/logo/…`, which resolves inside the workspace and nowhere else: `cargo package`
+  ships only files inside the package directory, so the tarball carried neither asset and its
+  verification died on `couldn't read …` before an upload byte left the machine. Nothing caught it
+  earlier because the other three crates could not be rehearsed at all until `eclipse-core` was
+  live — the strict publish order is what finally ran a real packaging pass on them. The two files
+  now live in `crates/eclipse-web/static/` as symlinks to the single copies at the root, and cargo
+  dereferences them into the tarball byte-identically: the rule `LICENSE` already follows, one
+  source of truth per asset, no second copy to drift.
+- **`eclipse-core` 0.13.1 is on the registry alone.** It published cleanly before `eclipse-web`
+  failed, so the first version of the set is 0.13.2 rather than three companions under a version
+  that was already spent. 0.13.1 of `eclipse-core` is left in place rather than yanked: it is a
+  correct crate, and yanking it would only hide a number that already exists.
+
 ## [0.13.1] — 2026-12-03
 
 A patch release: two bug fixes and an ordering fix, no features.

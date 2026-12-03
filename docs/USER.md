@@ -1676,7 +1676,10 @@ Schedules, in **local** time:
 
 **A job that has never run starts immediately if it is an interval, and at its next named
 moment if it is not.** Installing the timer at noon does not fire a 07:30 briefing on the spot;
-it waits until tomorrow morning, and `cron list` says when.
+it waits until tomorrow morning, and `cron list` says when. The anchor is written the first time a
+tick sees the job, so a block added by hand to `cron/jobs.toml` behaves exactly like one added by
+`cron add` — the first fire is the next named moment after the job appeared, not the one that has
+already passed.
 
 The file is the source of truth: `cron/jobs.toml` holds one `[[job]]` block per job, and you can
 edit it by hand — comments, ordering and formatting included. `add` appends, `remove` cuts that
@@ -2833,7 +2836,7 @@ exactly what this slice is.
 ## Flares: N agents on one task
 
 A **flare** is one worker agent: its own session, its own route, a small iteration budget, and a
-registry with the write tools **taken out**. A **flare run** is the set of them on one task, plus
+registry holding **only the readers**. A **flare run** is the set of them on one task, plus
 the merge. It is what `delegate` is, times N, plus a scheduler — the same child agent built by the
 same code, so nothing about a flare is a second runtime.
 
@@ -2850,11 +2853,17 @@ a note that the lead writes the merge). A job with no `route` goes where `delega
 
 ### Read-only, and why
 
-`write_file`, `patch`, `shell`, `script`, `execute_code` and `memory` are **removed** from a
-flare's registry, not merely denied — a `tool_call` bridge cannot reach a tool the registry does
-not hold. Two flares writing one file is the only unrecoverable damage a fan-out can do, and N
-shells is N builds; a read-only flare asks nothing at approval time, which is what makes a fan-out
-quiet. `write_file` is not in a flare's request at all, so a model cannot even be tempted.
+A flare's registry is the lead's **narrowed to six readers** — `read_file`, `search_files`,
+`fetch`, `session_search`, `skill_view`, `skill_search` — and everything else is absent from it, not
+merely denied: a `tool_call` bridge cannot reach a tool the registry does not hold. It is an
+allowlist and not a list of subtractions, deliberately: `cronjob_manage`, `skill_manage` and every
+plugin and MCP tool sit in the same registry as the readers, and a denylist left all of them in a
+flare's hands — under `auto`, `smart` or `--yes` a "read-only" flare could schedule future cron runs
+and rewrite your skills directory.
+
+Two flares writing one file is the only unrecoverable damage a fan-out can do, and N shells is N
+builds; a read-only flare asks nothing at approval time, which is what makes a fan-out quiet.
+`write_file` is not in a flare's request at all, so a model cannot even be tempted.
 
 Worktree isolation is what write-capable flares would need, and that is a later slice — not a flag
 that switches this rule off.

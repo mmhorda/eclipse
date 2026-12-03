@@ -1034,10 +1034,25 @@ impl SessionStore {
         seq: i64,
         calls: &[crate::approvals::Pending],
     ) -> Result<()> {
+        self.record_pending_at(id, seq, 0, calls)
+    }
+
+    /// The same, with the position `calls[0]` holds in its assistant message.
+    ///
+    /// `ord` is half of the row's key, so a caller that records one call at a time has to pass the
+    /// position that call actually holds: every call written at 0 collides with the first one, and
+    /// `ON CONFLICT DO NOTHING` then drops the rest of the turn silently (#547).
+    pub fn record_pending_at(
+        &self,
+        id: &str,
+        seq: i64,
+        ord: usize,
+        calls: &[crate::approvals::Pending],
+    ) -> Result<()> {
         validate_id(id)?;
         self.with_db(|db| {
             let tx = db.conn.transaction()?;
-            for (ord, call) in calls.iter().enumerate() {
+            for (offset, call) in calls.iter().enumerate() {
                 tx.execute(
                     "INSERT INTO approvals
                          (session_id, seq, ord, call_id, tool, summary, args, decision, decided_ms)
@@ -1046,7 +1061,7 @@ impl SessionStore {
                     params![
                         id,
                         seq,
-                        ord as i64,
+                        (ord + offset) as i64,
                         call.call_id,
                         call.tool,
                         call.summary,

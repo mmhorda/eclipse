@@ -175,6 +175,12 @@ pub async fn prepare(opts: &Options) -> Result<Prepared> {
             // The profile actually served: `default_profile` may have chosen it, and a write
             // belongs in the overlay of the profile whose settings the page is showing.
             Some(cfg.profile_name().to_string()).filter(|p| p != "default"),
+        )
+        // `#571`: a path that came from `--config` is the file a write lands in, as it is for
+        // `config set`; a path this process defaulted to is not, and then the profile decides.
+        .with_config_targets(
+            opts.config.is_some(),
+            eclipse_core::config::home_root(&process_env),
         );
     if let Some(root) = eclipse_core::config::home_root(&process_env) {
         // The cron state the health check reads.

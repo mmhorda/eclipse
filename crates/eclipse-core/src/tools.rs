@@ -669,6 +669,39 @@ impl ToolRegistry {
         self.tools.keys().cloned().collect()
     }
 
+    /// A copy of this registry holding **only** `names`, for an agent whose capabilities are
+    /// declared rather than subtracted (`#548`).
+    ///
+    /// The counterpart of [`without`](Self::without), and the direction that stays true: a
+    /// denylist is correct only until something new is registered — a plugin tool, an MCP server's
+    /// tool, a tool added next release — and every one of those arrives granted. A flare is
+    /// read-only, so what it holds is written down, and everything else is absent from its registry
+    /// and therefore unreachable through a `tool_call` bridge.
+    pub fn only(&self, names: &[&str]) -> ToolRegistry {
+        let mut out = ToolRegistry {
+            tools: BTreeMap::new(),
+            max_output_bytes: self.max_output_bytes,
+            hooks: self.hooks.clone(),
+            deferral: self.deferral,
+        };
+        for (name, entry) in &self.tools {
+            if !names.contains(&name.as_str()) {
+                continue;
+            }
+            out.tools.insert(
+                name.clone(),
+                Entry {
+                    tool: Arc::clone(&entry.tool),
+                    policy: entry.policy,
+                    source: entry.source.clone(),
+                    disabled: entry.disabled,
+                    deferred: entry.deferred,
+                },
+            );
+        }
+        out
+    }
+
     /// A copy of this registry with `names` **removed**, for an agent that must not be able to
     /// reach them at all (`#171`).
     ///

@@ -159,9 +159,10 @@ fn turn_cost(history: &[Message], starts: &[usize], n: usize) -> usize {
 /// request would have fitted. It is the same calculation with the budget taken out of the
 /// decision, which is why it cannot drift from [`plan_windows`].
 pub fn plan_forced(system: &Message, history: &[Message], protect_last_n: usize) -> Windows {
-    // Half of `usize::MAX` rather than the maximum: the planner adds the tail cost to the used
-    // count, and a budget that cannot be reached must not be one that can overflow.
-    plan_windows(system, history, usize::MAX / 2, 0, protect_last_n)
+    // No budget at all, rather than an enormous one: the planner answers "drop nothing" when the
+    // history fits, and half of `usize::MAX` is a number no real history reaches — which is how a
+    // forced compaction came to be a no-op (`#562`).
+    plan(system, history, 0, 0, protect_last_n, true)
 }
 
 pub fn plan_windows(
@@ -171,13 +172,38 @@ pub fn plan_windows(
     fixed_tokens: usize,
     protect_last_n: usize,
 ) -> Windows {
+    plan(
+        system,
+        history,
+        budget_tokens,
+        fixed_tokens,
+        protect_last_n,
+        false,
+    )
+}
+
+/// The one planner, with `forced` as the only difference between the two callers.
+///
+/// `forced` is a manual compaction: the person asked for it, so the budget does not get a vote —
+/// the head and the newest `protect_last_n` turns are kept and everything between them goes,
+/// whatever the history costs. Everything else (which turns count as a turn, that a turn is never
+/// split, that a `protect_last_n` of 0 still keeps one) is shared, which is what keeps the two
+/// paths from drifting.
+fn plan(
+    system: &Message,
+    history: &[Message],
+    budget_tokens: usize,
+    fixed_tokens: usize,
+    protect_last_n: usize,
+    forced: bool,
+) -> Windows {
     let nothing = Windows::default();
-    if budget_tokens == 0 || history.is_empty() {
+    if history.is_empty() || (!forced && budget_tokens == 0) {
         return nothing;
     }
     let used = estimate_message_tokens(system) + fixed_tokens;
     let total: usize = history.iter().map(estimate_message_tokens).sum();
-    if used + total <= budget_tokens {
+    if !forced && used + total <= budget_tokens {
         return nothing;
     }
     let starts = turn_starts(history);
@@ -192,8 +218,9 @@ pub fn plan_windows(
         .iter()
         .map(estimate_message_tokens)
         .sum();
-    // The ask is paid for first only when it is not the whole point of the budget.
-    let reserve = if head_cost * 2 <= budget_tokens {
+    // The ask is paid for first only when it is not the whole point of the budget — and always,
+    // when a person asked for the compaction instead of the budget.
+    let reserve = if forced || head_cost * 2 <= budget_tokens {
         head_cost
     } else {
         0
@@ -207,20 +234,23 @@ pub fn plan_windows(
             break;
         }
         let cost = turn_cost(history, &starts, n);
-        // The newest turn is kept unconditionally; older ones only while they fit.
-        if tail_start != history.len() && tail_used + cost + reserve > budget_tokens {
+        // The newest turn is kept unconditionally; older ones only while they fit — and all
+        // `protect_last_n` of them when the compaction is a forced one.
+        if !forced && tail_start != history.len() && tail_used + cost + reserve > budget_tokens {
             break;
         }
         tail_used += cost;
         tail_start = starts[n];
     }
 
-    let head_end =
-        if reserve > 0 && first_end <= tail_start && head_cost + tail_used <= budget_tokens {
-            first_end
-        } else {
-            0
-        };
+    let head_end = if reserve > 0
+        && first_end <= tail_start
+        && (forced || head_cost + tail_used <= budget_tokens)
+    {
+        first_end
+    } else {
+        0
+    };
     if head_end >= tail_start {
         return nothing;
     }
@@ -321,6 +351,50 @@ mod tests {
 
     fn total(msgs: &[Message]) -> usize {
         msgs.iter().map(estimate_message_tokens).sum()
+    }
+
+    /// `#562`: a manual compaction was a no-op. `plan_forced` handed the planner a budget of
+    /// `usize::MAX / 2`, and the planner answers "drop nothing" when the history fits — which every
+    /// real history does at half of `usize::MAX` — so `/compress` and the dashboard's compaction
+    /// threw nothing away. There was no test on the forced path at all, which is why the gate could
+    /// not see it.
+    #[test]
+    fn a_forced_plan_drops_the_middle_of_a_history_that_fits_any_budget() {
+        let history = history(4);
+        let system = Message::system("sys");
+
+        // The ordinary plan on a budget this history fits: nothing to do.
+        assert!(!plan_windows(&system, &history, 1_000_000, 0, 2).drops_anything());
+
+        // Forced: the first turn and the newest two are kept, the turn between them goes.
+        let forced = plan_forced(&system, &history, 2);
+        assert!(forced.drops_anything(), "a forced plan drops: {forced:?}");
+        assert_eq!(forced.head_end, 4, "the first turn is kept whole");
+        assert_eq!(forced.tail_start, 8, "the newest two turns are kept");
+        assert_eq!(forced.dropped.turns, 1);
+        assert_eq!(forced.dropped.messages, 4, "one turn is four messages");
+
+        let kept = assemble(&system, &history, forced, None);
+        assert_eq!(kept.len(), 1 + 4 + 8, "system, head, tail");
+        assert!(kept[1].content.as_deref().unwrap_or("").starts_with("q0"));
+        assert!(kept[5].content.as_deref().unwrap_or("").starts_with("q2"));
+    }
+
+    /// A forced plan on a history with nothing between the head and the tail has nothing to do, and
+    /// says so rather than reporting a compaction that did not happen.
+    #[test]
+    fn a_forced_plan_of_two_turns_drops_nothing() {
+        let history = history(2);
+        let system = Message::system("sys");
+        let forced = plan_forced(&system, &history, 2);
+        assert!(!forced.drops_anything(), "{forced:?}");
+        assert_eq!(assemble(&system, &history, forced, None).len(), 1 + 8);
+    }
+
+    #[test]
+    fn a_forced_plan_of_an_empty_history_is_empty() {
+        let system = Message::system("sys");
+        assert!(!plan_forced(&system, &[], 3).drops_anything());
     }
 
     #[test]

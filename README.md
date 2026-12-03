@@ -397,10 +397,11 @@ Done (see the documentation above):
       name (or the default), returns its final text with its own usage line, and inherits the
       parent's cancellation.
 - [x] Flares: the `flares` tool runs N sibling agents on one task — each one a session
-      (`origin = "flare:<run>:<n>"`) on its own route, **read-only** (the write tools are removed
-      from its registry, not denied), under a per-server cap (`max_parallel`/`group` on a route,
-      `[flares]` for the run), with a run budget, a queue, cancellation that reaches queued
-      children, and a run ledger (`flare_runs`/`flare_jobs`) that outlives the process.
+      (`origin = "flare:<run>:<n>"`) on its own route, **read-only** (its registry holds six
+      readers and nothing else — an allowlist, not a denylist), under a per-server cap
+      (`max_parallel`/`group` on a route, `[flares]` for the run), with a run budget, a queue,
+      cancellation that reaches queued children, and a run ledger (`flare_runs`/`flare_jobs`) that
+      outlives the process.
       `eclipse flares run -n / --dry-run / list / show / cancel` reads and drives it, and the
       dashboard's **Flares** tab reads the same ledger — the runs, each one expanding to its
       children, each child opening in the ordinary transcript view.
