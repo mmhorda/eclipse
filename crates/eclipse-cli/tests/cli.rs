@@ -5637,6 +5637,188 @@ fn a_cron_job_refuses_a_workdir_that_is_not_a_directory() {
     );
 }
 
+/// `#598`: two ticks over one state dir run each due job once, and the counters are the ones the
+/// tick that ran them wrote.
+///
+/// The tick read the state that decides what is due *before* it took the lock, so a tick could read
+/// just before another one recorded its run, wait for the lock, find it free, and decide from a
+/// snapshot that still said "never run": the same job went twice, and the second tick wrote its
+/// older copy of `cron.json` over the first one's counters. That window is microseconds wide in
+/// real life, so this test holds it open: the second tick's state read is a FIFO, and the first
+/// tick is frozen with `SIGSTOP` while the test installs it, so neither can get out of step while
+/// the window is being built.
+#[cfg(unix)]
+#[test]
+fn two_ticks_over_one_state_dir_run_each_job_once() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = tempfile::tempdir().unwrap();
+    let root = home.path().join(".eclipse");
+    std::fs::create_dir_all(root.join("cron")).unwrap();
+    std::fs::create_dir_all(root.join("state")).unwrap();
+    std::fs::write(
+        root.join("cron/jobs.toml"),
+        "[[job]]\nname = \"alpha\"\nschedule = \"every 1m\"\nprompt = \"first\"\n\n\
+         [[job]]\nname = \"beta\"\nschedule = \"every 1m\"\nprompt = \"second\"\n",
+    )
+    .unwrap();
+    let cfg = home.path().join("c.toml");
+    std::fs::write(&cfg, "[provider]\nmax_retries = 0\n").unwrap();
+
+    // Answers arrive slowly, which is what gives the test time to build the window while the first
+    // tick is inside a job with the lock held.
+    let (base, asked, _server) = serve_slowly(Duration::from_millis(400));
+    let spawn = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_eclipse"))
+            .args(["--config", cfg.to_str().unwrap()])
+            .args(args)
+            .current_dir(home.path())
+            .env_clear()
+            .env("HOME", home.path())
+            .env("PATH", "/usr/bin:/bin")
+            .env("TERM", "xterm-256color")
+            .env("ECLIPSE_BASE_URL", &base)
+            .env("ECLIPSE_MODEL", "m")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+
+    let first = spawn(&["cron", "run"]);
+    asked
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the first tick never asked the model anything");
+    assert!(
+        root.join("state/cron.lock").exists(),
+        "the first tick is not holding the lock while it runs a job"
+    );
+    // Frozen, so it cannot save `cron.json` over the FIFO between the two lines below.
+    signal(first.id(), libc::SIGSTOP);
+
+    let state_path = root.join("state/cron.json");
+    std::fs::remove_file(&state_path).unwrap();
+    let fifo = std::ffi::CString::new(state_path.to_str().unwrap()).unwrap();
+    // SAFETY: a path in a directory this test made, passed as a NUL-terminated string.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+    assert_eq!(
+        std::fs::metadata(&state_path).unwrap().permissions().mode() & 0o170000,
+        0o010000,
+        "the state path is not a FIFO"
+    );
+
+    let second = spawn(&["cron", "run"]);
+
+    // A writer's open of a FIFO returns only once a reader has it open: this is the second tick
+    // saying it is about to read its state, and it is now inside the window the audit described.
+    let (opened, seen_open) = mpsc::channel();
+    let fifo_for_thread = state_path.clone();
+    std::thread::spawn(move || {
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&fifo_for_thread)
+            .unwrap();
+        let _ = opened.send(file);
+    });
+    let mut writer = seen_open
+        .recv_timeout(Duration::from_secs(20))
+        .expect("the second tick never opened its state file");
+
+    // The first tick finishes both jobs, records them and lets go of the lock.
+    signal(first.id(), libc::SIGCONT);
+    let done = first.wait_with_output().unwrap();
+    assert!(done.status.success(), "{done:?}");
+
+    // Only now does the second tick's read return — with the empty state a tick starting a moment
+    // before the first one would have taken, which says both jobs have still never run.
+    writer.write_all(b"{\"jobs\":{}}").unwrap();
+    drop(writer);
+
+    let second = second.wait_with_output().unwrap();
+    assert!(second.status.success(), "{second:?}");
+
+    let runs = |job: &str| {
+        std::fs::read_dir(root.join("cron/runs").join(job))
+            .map(|entries| entries.flatten().count())
+            .unwrap_or(0)
+    };
+    assert_eq!(
+        (runs("alpha"), runs("beta")),
+        (1, 1),
+        "a tick decided from a state it had read before the other tick recorded its run, so a job \
+         ran twice: {}",
+        stdout(&second)
+    );
+
+    // And the record is the record: one entry per run that happened, written by the tick that ran
+    // it rather than by the one holding the older snapshot.
+    let state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_path).unwrap()).unwrap();
+    for job in ["alpha", "beta"] {
+        assert_eq!(
+            state["jobs"][job]["runs"].as_u64(),
+            Some(1),
+            "{job}'s count does not match the one run it had: {state}"
+        );
+        assert_eq!(
+            state["jobs"][job]["last_outcome"].as_str(),
+            Some("ok"),
+            "{job}'s outcome was overwritten: {state}"
+        );
+        assert!(
+            state["jobs"][job]["last_finished_ms"].as_i64().is_some(),
+            "{job} finished but the record does not say when: {state}"
+        );
+    }
+}
+
+/// Answer chat requests after `delay`, and say when one arrives: the caller wants to know the
+/// moment a tick is inside a job, which `serve_turns` does not report.
+#[cfg(unix)]
+fn serve_slowly(delay: Duration) -> (String, mpsc::Receiver<()>, std::thread::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}/v1", listener.local_addr().unwrap());
+    let (tx, rx) = mpsc::channel::<()>();
+    let handle = std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut s) = conn else { return };
+            let mut head = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                match s.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => head.extend_from_slice(&chunk[..n]),
+                }
+            }
+            let text = String::from_utf8_lossy(&head).into_owned();
+            if !(text.starts_with("POST")
+                && text.to_ascii_lowercase().contains("/chat/completions"))
+            {
+                let body = "{\"data\":[{ \"id\": \"m\" }]}";
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                continue;
+            }
+            let _ = tx.send(());
+            std::thread::sleep(delay);
+            let body = serde_json::json!({
+                "choices": [{"message": {"role": "assistant", "content": "done"}, "finish_reason": "stop"}]
+            })
+            .to_string();
+            let _ = write!(
+                s,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    (base, rx, handle)
+}
+
 /// The pane and the terminal read one struct: `cron list --json` is the same shape the dashboard
 /// renders, so a field added for the page cannot exist only in the page.
 #[test]

@@ -1758,7 +1758,9 @@ done nothing. A job is therefore a standing grant to use the tools its prompt re
 write the prompt accordingly, and pin `route` when the work must not leave a particular server.
 
 One tick runs each due job at most once: a machine that was off for a day does not come back to
-twenty-four catch-up runs. Two ticks cannot overlap — the second finds a lock and exits — and the
+twenty-four catch-up runs. Two ticks cannot overlap — the second finds a lock and exits — and a
+tick reads the state it decides from, and picks what is due, only after it holds that lock, so a
+tick that started earlier cannot act on a snapshot another tick has already recorded over. The
 lock is refreshed between jobs, so a tick that legitimately runs long is not mistaken for a dead
 one and run beside. A lock left behind by a *killed* run is taken over after thirty minutes rather
 than wedging the schedule forever.

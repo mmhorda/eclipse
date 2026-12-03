@@ -144,12 +144,60 @@ pub async fn run(
         }
         bail!("no jobs are scheduled");
     }
-    let mut state: State = cron::load_state(root)?;
     let now = now_ms() as i64;
+    // A look, not a decision. Most minutes have nothing to do, and an idle tick should not touch
+    // the lock at all — so a read here decides only whether it is worth asking for it. Whatever it
+    // finds may be out of date by the time the lock is ours, which is why nothing below is decided
+    // from it (`#598`).
+    if only.is_none() && !force {
+        let mut look: State = cron::load_state(root)?;
+        // Seeding is work, and it has to be written: a tick whose whole job is anchoring a newly
+        // added `daily` one must not mistake itself for an idle tick and drop the anchor (`#561`).
+        let seeded = cron::seed_first_seen(&jobs, &mut look, now);
+        if seeded.is_empty() && cron::due(&jobs, &mut look, now).is_empty() {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "ran": 0,
+                        "jobs": [],
+                        "note": "nothing to run",
+                    }))?
+                );
+            }
+            // Silence is the normal case: the timer ticks every minute and most ticks have nothing
+            // to do. Only a person asking for output gets a line.
+            return Ok(0);
+        }
+    }
+
+    let Some(mut tick) = cron::lock(root, now)? else {
+        // A previous tick is still working. Not an error, and not worth a model call.
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ran": 0,
+                    "jobs": [],
+                    "note": "a previous run still holds the lock",
+                }))?
+            );
+        } else {
+            println!(
+                "{}",
+                style.dim("a previous run still holds the lock; this tick does nothing")
+            );
+        }
+        return Ok(0);
+    };
+
+    // Now, and only now, the tick reads what it is going to act on (`#598`). Read before the lock,
+    // a tick decided from a snapshot a previous tick had already superseded: the job it had just
+    // run still looked due, so both ran it, and the second saved its older copy of the counters
+    // over the first one's. The lock is the decision point, so everything that decides is here.
+    let mut state: State = cron::load_state(root)?;
     // A job that has appeared since the last tick gets its anchor here, or a `daily`/`weekly` job
-    // would wait for history nothing writes and never fire (`#561`). Seeded in memory only: the
-    // write happens under the lock below, so a tick cannot overwrite a neighbour's run record with
-    // a seed it took before the lock.
+    // would wait for history nothing writes and never fire (`#561`).
     let seeded = cron::seed_first_seen(&jobs, &mut state, now);
 
     let selected: Vec<Job> = match only {
@@ -175,8 +223,8 @@ pub async fn run(
         }
     };
     if selected.is_empty() && seeded.is_empty() {
-        // Silence is the normal case: the timer ticks every minute and most ticks have nothing
-        // to do. Only a person asking for output gets a line.
+        // Another tick ran what this one came for between the look above and the lock. Nothing to
+        // say: the jobs did run, once.
         if json {
             println!(
                 "{}",
@@ -191,26 +239,6 @@ pub async fn run(
         }
         return Ok(0);
     }
-
-    let Some(mut tick) = cron::lock(root, now)? else {
-        // A previous tick is still working. Not an error, and not worth a model call.
-        if json {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&serde_json::json!({
-                    "ran": 0,
-                    "jobs": [],
-                    "note": "a previous run still holds the lock",
-                }))?
-            );
-        } else {
-            println!(
-                "{}",
-                style.dim("a previous run still holds the lock; this tick does nothing")
-            );
-        }
-        return Ok(0);
-    };
 
     // The seed is state, not a note: unsaved, the next tick would anchor the same job later and a
     // daily one would slide forward for ever. Written under the lock, before anything runs.
