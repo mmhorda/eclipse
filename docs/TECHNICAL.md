@@ -2918,7 +2918,10 @@ mitigated and not tested.
 - `[tools] shell_isolate` decides what a command can touch: `off` (a plain process), `process`
   (the default — a private PID namespace, filesystem unchanged) or `fs` (the same namespace plus
   `/` read-only, a fresh `/tmp`, the workspace and scripts directory writable, `shell_isolate_hide`
-  emptied and the network optional — bubblewrap, refused if it is missing). It is a partial
+  emptied — or, for a file, bound over with `/dev/null` — and the network optional — bubblewrap,
+  refused if it is missing). Hides are resolved before they are compared with the workspace, so a
+  symlinked home cannot make a hide erase it, and a hide that cannot be applied is reported rather
+  than dropped in silence (#552). It is a partial
   sandbox in both modes, not a complete one: no resource limits (CPU, memory,
   processes), and a daemon that double-forks is reparented to init and survives the kill. One
   `Sandbox` value is built per registry and handed to every tool that starts a process — `shell`,
