@@ -119,7 +119,7 @@ pub fn collect(cfg: &Config, env: EnvFn) -> Report {
     let loaded = crate::plugins::load(&plugin_dirs, &cfg.plugins.enabled)
         .with_scripts_dir(cfg.scripts_dir(env))
         .with_mcp(crate::plugins::McpSettings::from_config(cfg))
-        .with_config_mcp(cfg.mcp.clone());
+        .with_config_mcp(cfg);
     let mut report = Report::default();
 
     // What was *searched* is part of the answer: "nothing to fix" over zero directories is a

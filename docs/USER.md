@@ -3716,11 +3716,13 @@ policy = "ask"
 `transport`, `url` and `token_env` are the three keys the transport adds. `url` is required for
 `http` and refused on stdio; `command`/`args` are the other way round. An entry that mixes them is
 refused at load with a message naming both, rather than half-working. `token_env` holds the name of
-an environment variable: the manifest never carries a secret, and a variable that is not set is an
-error naming it rather than a 401 that looks like the server's fault. Streamable HTTP is what this
-build speaks — one `POST` per message, `Mcp-Session-Id` carried once the server issues one, and an
-answer that may be a JSON body or an event stream. Legacy SSE (`GET /sse`) is not implemented; Home
-Assistant and everything else current speaks Streamable HTTP.
+a variable, never the token: the variable is looked up in the process environment first and in
+`.env` second — the order every other credential in this build uses, so a token kept where eclipse
+keeps secrets is found, and one exported for a single run overrides the file. A variable that is
+set neither place is an error naming it rather than a 401 that looks like the server's fault.
+Streamable HTTP is what this build speaks — one `POST` per message, `Mcp-Session-Id` carried once the
+server issues one, and an answer that may be a JSON body or an event stream. Legacy SSE (`GET /sse`)
+is not implemented; Home Assistant and everything else current speaks Streamable HTTP.
 
 What to expect:
 

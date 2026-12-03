@@ -45,6 +45,14 @@ use std::time::{Duration, Instant};
 /// revision would break on every minor revision for no gain.
 pub const PROTOCOL: &str = "2024-11-05";
 
+/// The `.env` values the config loaded, as a `token_env` variable resolves them (`#516`).
+///
+/// A token variable is looked up in the process environment **first** and here **second** — the
+/// order `doctor`'s credential check and `auth::Credentials::resolve` already use. The order is
+/// the point: a secret stored where eclipse says secrets live must be found by every reader, not
+/// by most of them, and the environment has to stay the way to override one file for one run.
+pub type Secrets = BTreeMap<String, String>;
+
 /// How much of a server's stderr is kept for an error message. Enough to see a stack trace start.
 const STDERR_KEEP: usize = 4_000;
 
@@ -176,10 +184,14 @@ impl Spec {
         }
     }
 
-    /// The token, read from the variable `token_env` names. `Ok(None)` when the entry asks for no
-    /// token; an entry that names a variable the environment does not set is an error, because the
-    /// alternative is a 401 that reads like a server problem.
-    fn token(&self) -> Result<Option<String>, String> {
+    /// The token, read from the variable `token_env` names: the process environment first, the
+    /// `secrets` the config loaded from `.env` second (`#516`).
+    ///
+    /// `Ok(None)` when the entry asks for no token; an entry that names a variable neither place
+    /// sets is an error, because the alternative is a 401 that reads like a server problem. The
+    /// refusal names the variable and never the value — a token in an error message is a token in
+    /// a log. An empty value is absent, exactly as `Dotenv::load` treats it.
+    fn token(&self, secrets: &Secrets) -> Result<Option<String>, String> {
         let Some(key) = self
             .token_env
             .as_deref()
@@ -188,11 +200,14 @@ impl Spec {
         else {
             return Ok(None);
         };
-        match std::env::var(key) {
-            Ok(value) if !value.trim().is_empty() => Ok(Some(value)),
+        let value = std::env::var(key)
+            .ok()
+            .or_else(|| secrets.get(key).cloned());
+        match value {
+            Some(value) if !value.trim().is_empty() => Ok(Some(value)),
             _ => Err(format!(
-                "`token_env = {key:?}` names a variable that is not set (or is empty); this build \
-                 never reads a token from the manifest itself"
+                "`token_env = {key:?}` names a variable that is set neither in the environment nor \
+                 in `.env` (or is empty); this build never reads a token from the manifest itself"
             )),
         }
     }
@@ -323,6 +338,10 @@ pub struct Server {
     plugin_dir: PathBuf,
     workspace: PathBuf,
     timeout: Duration,
+    /// Where a `token_env` variable is looked up when the process environment does not set it —
+    /// the `.env` values the config loaded (`#516`). Held here because the token is read at
+    /// connect time, which is after the registry that built this server is gone.
+    secrets: Secrets,
     next_id: AtomicI64,
     state: Mutex<Option<Conn>>,
     /// What the server answered `initialize` with — `protocolVersion`, and its own name and
@@ -352,6 +371,7 @@ impl Server {
         plugin_dir: &Path,
         workspace: &Path,
         default_timeout: Duration,
+        secrets: &Secrets,
     ) -> Result<(Arc<Self>, Vec<RemoteTool>), String> {
         // The server's own `timeout_secs` wins; `[plugins] mcp_timeout_secs` is the machine-wide
         // default for the ones that do not say. Both are clamped the same way.
@@ -364,6 +384,7 @@ impl Server {
             plugin_dir: plugin_dir.to_path_buf(),
             workspace: workspace.to_path_buf(),
             timeout,
+            secrets: secrets.clone(),
             next_id: AtomicI64::new(1),
             state: Mutex::new(None),
             handshake: Mutex::new(None),
@@ -684,7 +705,7 @@ impl Server {
             .filter(|u| !u.is_empty())
             .ok_or("`transport = \"http\"` with no `url` to post to")?
             .to_string();
-        let token = self.spec.token()?;
+        let token = self.spec.token(&self.secrets)?;
         let client = reqwest::Client::builder()
             .user_agent(concat!("eclipse/", env!("CARGO_PKG_VERSION")))
             .build()
@@ -1757,6 +1778,7 @@ sys.exit(3)
             dir.path(),
             dir.path(),
             DEFAULT_TEST_TIMEOUT,
+            &Secrets::new(),
         )
         .expect("the fake server starts");
         let remote = RemoteTool {
@@ -1820,8 +1842,14 @@ sys.exit(3)
         let mut spec = spec(&fake, 10);
         spec.command = "sh".into();
         spec.args = vec![path.to_string_lossy().into_owned()];
-        let (server, tools) = Server::start(&spec, dir.path(), dir.path(), DEFAULT_TEST_TIMEOUT)
-            .expect("the wrapped server still speaks the protocol");
+        let (server, tools) = Server::start(
+            &spec,
+            dir.path(),
+            dir.path(),
+            DEFAULT_TEST_TIMEOUT,
+            &Secrets::new(),
+        )
+        .expect("the wrapped server still speaks the protocol");
         assert_eq!(tools.len(), 2);
         let pid: u32 = std::fs::read_to_string(&pid_file)
             .expect("the wrapper recorded its child")
@@ -1881,6 +1909,7 @@ sys.exit(3)
             dir.path(),
             dir.path(),
             DEFAULT_TEST_TIMEOUT,
+            &Secrets::new(),
         )
         .expect("the fake server starts");
         // Both pages: stopping at the first would have hidden `fail_tool` entirely.
@@ -1916,6 +1945,7 @@ sys.exit(3)
             dir.path(),
             dir.path(),
             DEFAULT_TEST_TIMEOUT,
+            &Secrets::new(),
         )
         .expect("the HTTP server handshakes");
         let names: Vec<&str> = tools.iter().map(|t| t.name.as_str()).collect();
@@ -1979,16 +2009,127 @@ sys.exit(3)
         let mut spec = http_spec(&fake.url("/api/mcp"));
         spec.token_env = Some(key.clone());
         std::env::set_var(&key, "wrong");
-        let err = Server::start(&spec, dir.path(), dir.path(), DEFAULT_TEST_TIMEOUT)
-            .expect_err("401 is not a handshake");
+        let err = Server::start(
+            &spec,
+            dir.path(),
+            dir.path(),
+            DEFAULT_TEST_TIMEOUT,
+            &Secrets::new(),
+        )
+        .expect_err("401 is not a handshake");
         assert!(err.contains("401"), "the status is the report: {err}");
         assert!(!err.contains("did not answer"), "{err}");
 
         // The right token gets through — the same entry, one variable changed.
         std::env::set_var(&key, "s3cret");
-        Server::start(&spec, dir.path(), dir.path(), DEFAULT_TEST_TIMEOUT)
-            .expect("the right token handshakes");
+        Server::start(
+            &spec,
+            dir.path(),
+            dir.path(),
+            DEFAULT_TEST_TIMEOUT,
+            &Secrets::new(),
+        )
+        .expect("the right token handshakes");
         std::env::remove_var(&key);
+    }
+
+    /// `#516`: a token in `.env` is a token. The config parses that file into `Dotenv.values` and
+    /// never touches the process environment, so `token_env` used to be the one credential that
+    /// could not see a secret stored where eclipse says secrets live. The assertion is on what
+    /// went over the wire, not on a log.
+    #[test]
+    fn a_token_stored_only_in_dotenv_connects_and_is_what_the_client_sends() {
+        let fake = FakeHttp::start(Some("from-file".into()), None);
+        let dir = tempfile::tempdir().unwrap();
+        let key = format!("ECLIPSE_TEST_MCP_TOKEN{}", "_DOTENV");
+        std::env::remove_var(&key);
+        let mut spec = http_spec(&fake.url("/api/mcp"));
+        spec.token_env = Some(key.clone());
+        let mut secrets = Secrets::new();
+        secrets.insert(key, "from-file".to_string());
+
+        Server::start(
+            &spec,
+            dir.path(),
+            dir.path(),
+            DEFAULT_TEST_TIMEOUT,
+            &secrets,
+        )
+        .expect("a token kept in `.env` is a token this build can send");
+
+        let sent = fake
+            .requests()
+            .into_iter()
+            .find_map(|(head, _)| header(&head, "authorization").map(str::to_string))
+            .expect("the handshake carries an Authorization header");
+        assert_eq!(sent, "Bearer from-file", "the value from `.env`, verbatim");
+    }
+
+    /// The other half of the order: the process environment wins, so one run can override one
+    /// file without editing it.
+    #[test]
+    fn the_environment_wins_over_dotenv_for_a_token_variable() {
+        let fake = FakeHttp::start(Some("from-env".into()), None);
+        let dir = tempfile::tempdir().unwrap();
+        let key = format!("ECLIPSE_TEST_MCP_TOKEN{}", "_BOTH");
+        let mut spec = http_spec(&fake.url("/api/mcp"));
+        spec.token_env = Some(key.clone());
+        let mut secrets = Secrets::new();
+        secrets.insert(key.clone(), "from-file".to_string());
+        std::env::set_var(&key, "from-env");
+
+        let started = Server::start(
+            &spec,
+            dir.path(),
+            dir.path(),
+            DEFAULT_TEST_TIMEOUT,
+            &secrets,
+        );
+        std::env::remove_var(&key);
+        started.expect("the environment's value is the one used");
+
+        let sent = fake
+            .requests()
+            .into_iter()
+            .find_map(|(head, _)| header(&head, "authorization").map(str::to_string))
+            .expect("the handshake carries an Authorization header");
+        assert_eq!(
+            sent, "Bearer from-env",
+            "the environment wins over the file"
+        );
+    }
+
+    /// An empty value is absent, as it is in `Dotenv::load` — and the refusal names the variable
+    /// without printing any other secret that happens to be resolved.
+    #[test]
+    fn an_empty_dotenv_token_is_absent_and_the_refusal_prints_no_secret() {
+        let fake = FakeHttp::start(Some("s3cret".into()), None);
+        let dir = tempfile::tempdir().unwrap();
+        let key = format!("ECLIPSE_TEST_MCP_TOKEN{}", "_EMPTY");
+        std::env::remove_var(&key);
+        let mut spec = http_spec(&fake.url("/api/mcp"));
+        spec.token_env = Some(key.clone());
+        let mut secrets = Secrets::new();
+        secrets.insert(key.clone(), String::new());
+        secrets.insert(format!("{key}_NEIGHBOUR"), "s3cret".to_string());
+
+        let err = Server::start(
+            &spec,
+            dir.path(),
+            dir.path(),
+            DEFAULT_TEST_TIMEOUT,
+            &secrets,
+        )
+        .expect_err("an empty value is not a token");
+        assert!(err.contains(&key), "{err}");
+        assert!(
+            err.contains("never reads a token from the manifest"),
+            "{err}"
+        );
+        assert!(
+            !err.contains("s3cret"),
+            "a refusal is not a place for a value: {err}"
+        );
     }
 
     /// A variable the environment does not set is an error naming it: the alternative is a 401
@@ -2001,8 +2142,14 @@ sys.exit(3)
         let mut spec = http_spec(&fake.url("/api/mcp"));
         spec.token_env = Some(key.clone());
         std::env::remove_var(&key);
-        let err = Server::start(&spec, dir.path(), dir.path(), DEFAULT_TEST_TIMEOUT)
-            .expect_err("no token, no connection");
+        let err = Server::start(
+            &spec,
+            dir.path(),
+            dir.path(),
+            DEFAULT_TEST_TIMEOUT,
+            &Secrets::new(),
+        )
+        .expect_err("no token, no connection");
         assert!(err.contains(&key), "{err}");
         assert!(
             err.contains("never reads a token from the manifest"),
@@ -2082,6 +2229,7 @@ sys.exit(3)
             dir.path(),
             dir.path(),
             DEFAULT_TEST_TIMEOUT,
+            &Secrets::new(),
         )
         .expect("the fake server starts");
 
@@ -2117,6 +2265,7 @@ sys.exit(3)
             dir.path(),
             dir.path(),
             DEFAULT_TEST_TIMEOUT,
+            &Secrets::new(),
         )
         .expect_err("a server that exits during the handshake cannot be used");
         assert!(
@@ -2138,6 +2287,7 @@ sys.exit(3)
                 plugin_dir: dir.path().to_path_buf(),
                 workspace: dir.path().to_path_buf(),
                 timeout: Duration::from_secs(5),
+                secrets: Secrets::new(),
                 next_id: AtomicI64::new(1),
                 state: Mutex::new(None),
                 handshake: Mutex::new(None),
@@ -2164,6 +2314,7 @@ sys.exit(3)
             dir.path(),
             dir.path(),
             DEFAULT_TEST_TIMEOUT,
+            &Secrets::new(),
         )
         .expect("the fake server starts");
         let cancel = crate::cancel::Cancel::new();

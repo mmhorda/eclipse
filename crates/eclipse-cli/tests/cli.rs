@@ -7200,6 +7200,44 @@ fn mcp_list_says_where_a_server_is_declared_and_whether_it_started() {
     assert!(stderr(&out).contains("no MCP server is called"), "{out:?}");
 }
 
+/// `#516`: the variable a `token_env` names is looked up in the environment first and in `.env`
+/// second, so a token kept where eclipse keeps secrets is found by this path too. Before the fix
+/// `mcp test` refused the variable by name without ever trying the connection.
+#[cfg(unix)]
+#[test]
+fn a_token_env_variable_kept_in_dotenv_resolves_for_mcp_test() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\n\
+         [[mcp]]\nname = \"ha\"\ntransport = \"http\"\nurl = \"http://127.0.0.1:9/api/mcp\"\n\
+         token_env = \"ECLIPSE_TEST_HA_TOKEN\"\n",
+    );
+    // The value lives only in `.env`; nothing exports it, and `run` clears the environment.
+    std::fs::write(
+        home.path().join(".eclipse/.env"),
+        "ECLIPSE_TEST_HA_TOKEN=kept-in-dotenv\n",
+    )
+    .unwrap();
+
+    let out = run(home.path(), &["mcp", "test", "ha"]);
+    let said = format!("{}{}", stdout(&out), stderr(&out));
+    assert!(
+        !said.contains("names a variable that is set neither"),
+        "the token in `.env` was not seen: {said}"
+    );
+    // Port 9 is the discard port: the token resolved and the connection is what failed next.
+    assert!(
+        !out.status.success(),
+        "a dead endpoint is not a pass: {said}"
+    );
+    assert!(said.contains("ha"), "{said}");
+    assert!(
+        !said.contains("kept-in-dotenv"),
+        "a value is never printed: {said}"
+    );
+}
+
 /// A plugin whose whole content is a server used to be summarised as contributing nothing.
 #[cfg(unix)]
 #[test]
