@@ -6057,6 +6057,181 @@ fn gateway_install_fails_when_the_unit_cannot_be_enabled() {
     assert!(err.contains("did not enable it"), "{err}");
 }
 
+/// A `systemctl` that answers `is-active` and `is-enabled` from what the test says, and records every
+/// argv — so "did it restart" is an assertion about the calls, not an inference from the printed line.
+#[cfg(unix)]
+fn fake_systemd(
+    home: &std::path::Path,
+    active: bool,
+    enabled: bool,
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let bin = home.join("fake-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let log = home.join("calls.txt");
+    let (active_word, active_code) = if active {
+        ("active", 0)
+    } else {
+        ("inactive", 3)
+    };
+    let (enabled_word, enabled_code) = if enabled {
+        ("enabled", 0)
+    } else {
+        ("disabled", 1)
+    };
+    std::fs::write(
+        bin.join("systemctl"),
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {log}\n\
+             case \"$*\" in\n\
+             \t*is-active*) echo {active_word}; exit {active_code};;\n\
+             \t*is-enabled*) echo {enabled_word}; exit {enabled_code};;\n\
+             esac\nexit 0\n",
+            log = log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        bin.join("systemctl"),
+        std::fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    (bin, log)
+}
+
+#[cfg(unix)]
+fn run_gateway(home: &std::path::Path, bin: &std::path::Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_eclipse"))
+        .args(args)
+        .env_clear()
+        .env("HOME", home)
+        .env("NO_COLOR", "1")
+        .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+        .output()
+        .unwrap()
+}
+
+/// `#603`: `start` returned on `is_active()` alone, so a gateway that was running but never enabled
+/// printed "already up; nothing to do" and then vanished at the next reboot.
+#[cfg(unix)]
+#[test]
+fn gateway_start_enables_a_running_unit_that_was_never_enabled() {
+    let home = tempfile::tempdir().unwrap();
+    let unit = home
+        .path()
+        .join(".config/systemd/user/eclipse-gateway.service");
+    std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+    std::fs::write(&unit, "[Unit]\nDescription=test\n").unwrap();
+    let (bin, log) = fake_systemd(home.path(), true, false);
+
+    let out = run_gateway(home.path(), &bin, &["gateway", "start"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        stdout(&out).contains("enabled it so it survives a reboot"),
+        "an active gateway that was never enabled is not \"nothing to do\": {}",
+        stdout(&out)
+    );
+
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        calls.contains("--user enable eclipse-gateway.service"),
+        "the enable is the half that survives a reboot: {calls}"
+    );
+    assert!(
+        !calls.contains("--now") && !calls.contains("restart"),
+        "the process is already up; enabling must not bounce it: {calls}"
+    );
+}
+
+/// And the unchanged half: running *and* enabled is still a no-op, with no `enable` in the log.
+#[cfg(unix)]
+#[test]
+fn gateway_start_on_a_running_enabled_gateway_does_nothing() {
+    let home = tempfile::tempdir().unwrap();
+    let unit = home
+        .path()
+        .join(".config/systemd/user/eclipse-gateway.service");
+    std::fs::create_dir_all(unit.parent().unwrap()).unwrap();
+    std::fs::write(&unit, "[Unit]\nDescription=test\n").unwrap();
+    let (bin, log) = fake_systemd(home.path(), true, true);
+
+    let out = run_gateway(home.path(), &bin, &["gateway", "start"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("already up; nothing to do"));
+
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        !calls.contains("--user enable eclipse-gateway.service")
+            && !calls.contains("--user restart eclipse-gateway.service"),
+        "nothing to do means nothing done: {calls}"
+    );
+}
+
+/// `#603`: `enable --now` is a no-op on an active unit, so re-running `install` after an upgrade left
+/// the *old* process serving the *old* binary while the command reported the new unit as up.
+#[cfg(unix)]
+#[test]
+fn gateway_install_restarts_a_running_gateway() {
+    let beside =
+        std::path::Path::new(env!("CARGO_BIN_EXE_eclipse")).with_file_name("eclipse-gateway");
+    if !beside.is_file() {
+        eprintln!(
+            "skipped: {} is not built (run ./verify.sh)",
+            beside.display()
+        );
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (bin, log) = fake_systemd(home.path(), true, true);
+
+    let out = run_gateway(home.path(), &bin, &["gateway", "install"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(
+        stdout(&out).contains("restarted"),
+        "an install over a running gateway says it replaced the process: {}",
+        stdout(&out)
+    );
+
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        calls.contains("--user restart eclipse-gateway.service"),
+        "the running process is still the old one without this: {calls}"
+    );
+    assert!(
+        calls.contains("--user enable --now eclipse-gateway.service"),
+        "the unit is still enabled: {calls}"
+    );
+}
+
+/// A stopped gateway was just started by `enable --now`; restarting it too would be a bounce nobody
+/// asked for, and on a oneshot-style start it would double the boot work.
+#[cfg(unix)]
+#[test]
+fn gateway_install_does_not_restart_a_stopped_gateway() {
+    let beside =
+        std::path::Path::new(env!("CARGO_BIN_EXE_eclipse")).with_file_name("eclipse-gateway");
+    if !beside.is_file() {
+        eprintln!(
+            "skipped: {} is not built (run ./verify.sh)",
+            beside.display()
+        );
+        return;
+    }
+    let home = tempfile::tempdir().unwrap();
+    let (bin, log) = fake_systemd(home.path(), false, false);
+
+    let out = run_gateway(home.path(), &bin, &["gateway", "install"]);
+    assert!(out.status.success(), "{out:?}");
+    assert!(stdout(&out).contains("enabled"), "{}", stdout(&out));
+
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        !calls.contains("restart"),
+        "nothing was running, so nothing is bounced: {calls}"
+    );
+}
+
 /// `--profile` used to change nothing about where the write went: `config set` edited the base file
 /// every profile shares, while the profile's own overlay pinned the key — so the command printed the
 /// overlay's old value and the profile kept serving it.

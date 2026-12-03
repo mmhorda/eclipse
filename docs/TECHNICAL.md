@@ -3298,6 +3298,15 @@ process's environment in `run` — because a user unit inherits nothing from the
 it and served the default profile under another name without saying so. `service_env` also resolves
 a relative `--config` against the install-time working directory, since the unit does not run in it.
 
+Two systemd no-ops are the reason `install` and `start` read state before they act (`#603`).
+`enable --now` does nothing to a unit that is already active, so re-running `install` after an
+upgrade left the process launched from the *previous* unit and binary serving while the command
+reported the freshly written one as up — `install` records `is_active()` first and `restart`s when
+it was, and only then (an inactive unit was just started by `enable --now`, and bouncing that is
+work nobody asked for). And `start` returned on `is_active()` alone, so a gateway that was running
+but never enabled answered "already up; nothing to do" and then vanished at the next reboot: it now
+consults `is_enabled()` and enables, without `--now`, because the process is already up.
+
 **`/gateway` and `/platforms`** (`crates/eclipse-cli/src/gateway_view.rs`, #229) report that process
 from inside a session, read-only. Four sources, each the one that owns the answer:
 

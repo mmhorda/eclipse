@@ -1923,10 +1923,13 @@ environment. A systemd user unit inherits nothing from the shell that installed 
 working directory is not yours, so a relative `--config` is resolved before it is written down.
 
 ```sh
-eclipse gateway install     # write ~/.config/systemd/user/eclipse-gateway.service, enable it
+eclipse gateway install     # write ~/.config/systemd/user/eclipse-gateway.service, enable it, and
+                            #   restart it if it was already running — `enable --now` is a no-op on
+                            #   an active unit, so the old process would keep serving the old build
 eclipse gateway run         # the foreground spelling of the same thing
 eclipse gateway status      # is the service up? exits 1 when it is not, and says which command fixes it
-eclipse gateway start       # start it and enable it: the inverse of stop
+eclipse gateway start       # start it and enable it: the inverse of stop. A gateway that is up but
+                            #   was never enabled gets enabled here, without being bounced
 eclipse gateway restart     # restart it without touching whether it is enabled
 eclipse gateway stop        # stop the service and disable the unit
 eclipse gateway uninstall   # stop, disable and remove the unit

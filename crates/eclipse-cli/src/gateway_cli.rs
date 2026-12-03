@@ -145,6 +145,10 @@ pub fn install(style: &Style, profile: Option<&str>, config: Option<&Path>) -> R
         println!("{} {key}={value}", style.dim("  pinned"));
     }
 
+    // `enable --now` on a unit that is already active is a no-op: systemd has nothing to start, so
+    // the process that keeps serving is the one launched from the *previous* unit and the previous
+    // binary, while this command reports the freshly written unit as up (`#603`).
+    let was_active = is_active();
     let ran = std::process::Command::new("systemctl")
         .args(["--user", "daemon-reload"])
         .status()
@@ -156,7 +160,31 @@ pub fn install(style: &Style, profile: Option<&str>, config: Option<&Path>) -> R
             .map(|s| s.success())
             .unwrap_or(false);
     if ran {
-        println!("{} {}", style.green("enabled"), SERVICE_NAME);
+        if was_active {
+            // The unit changed, so the process has to. Only when it was already running: an
+            // inactive unit was just started by `enable --now`, and restarting that is a bounce
+            // nobody asked for.
+            let restarted = std::process::Command::new("systemctl")
+                .args(["--user", "restart", SERVICE_NAME])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if !restarted {
+                bail!(
+                    "the unit was rewritten and enabled, but the running gateway could not be \
+                     restarted, so it is still serving the old one; by hand:\n  \
+                     systemctl --user restart {SERVICE_NAME}\n  \
+                     journalctl --user -u {SERVICE_NAME} --no-pager -n 30"
+                );
+            }
+            println!("{} {}", style.green("restarted"), SERVICE_NAME);
+            println!(
+                "{}",
+                style.dim("  the unit changed, so the running process was replaced by this build")
+            );
+        } else {
+            println!("{} {}", style.green("enabled"), SERVICE_NAME);
+        }
         println!(
             "{}",
             style.dim(
@@ -297,9 +325,33 @@ pub fn start(style: &Style) -> Result<()> {
     // Already running is not a failure. A start that exits non-zero because the thing was up is
     // a bug a script would trip over.
     if is_active() {
+        // Up is not the same as enabled. An active unit that was never enabled looks fine until the
+        // machine restarts and then nothing is there, so "nothing to do" was only ever true with
+        // both halves. No `--now` on the enable: the process is already running, and bouncing it
+        // here would drop in-flight requests for no gain (`#603`).
+        if is_enabled() == Some(true) {
+            println!(
+                "{} {}",
+                style.green("already up; nothing to do"),
+                SERVICE_NAME
+            );
+            return Ok(());
+        }
+        let enabled = std::process::Command::new("systemctl")
+            .args(["--user", "enable", SERVICE_NAME])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !enabled {
+            bail!(
+                "{SERVICE_NAME} is running but not enabled, so it would not survive a reboot, and \
+                 systemctl would not enable it; by hand:\n  \
+                 systemctl --user enable {SERVICE_NAME}"
+            );
+        }
         println!(
             "{} {}",
-            style.green("already up; nothing to do"),
+            style.green("already up; enabled it so it survives a reboot"),
             SERVICE_NAME
         );
         return Ok(());
