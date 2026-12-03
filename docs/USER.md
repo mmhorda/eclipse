@@ -177,13 +177,18 @@ then:
    downloaded. A tarball for another platform, a truncated one, or one that is not what it says
    it is, is refused **before** anything is replaced.
 3. Copies the binaries into `<prefix>/bin` and renames each over its target, so there is no
-   moment where a binary is missing. The previous binary is kept beside it as `<name>.old`.
+   moment where a binary is missing. The previous binary is kept beside it as `<name>.old`, and
+   every one of those copies is taken **before** the first rename: a backup that cannot be kept is
+   a refusal with the install still whole, not a half-done swap.
    Replacing three files is three renames, not one: if one of them fails, the ones already
-   replaced are put back before the command returns, so a refused upgrade leaves the install as
-   it was. If even that restore fails, the error names the binary still carrying the new
-   version — a mixed install is reported, never silently left.
-4. Rewrites the install record last. A failure before this point leaves the marker naming the
-   version that is still installed.
+   replaced are put back — and a binary this upgrade *introduced* is removed again — before the
+   command returns, so a refused upgrade leaves the install as it was. If even that restore fails,
+   the error names the binary still carrying the new version — a mixed install is reported, never
+   silently left.
+4. Rewrites the install record last, and the record is the commit point: if it cannot be written,
+   the new binaries are put back too. A failure before this point leaves the marker naming the
+   version that is still installed — which is only true if the binaries go back with it, because
+   new binaries under an old marker are an install `upgrade` will call up to date for ever.
 
 **Rollback** is two steps, because the install record is part of the install. Every binary is kept
 as `<name>.old` beside it, and the record the upgrade replaced is kept as `install.json.old`:
