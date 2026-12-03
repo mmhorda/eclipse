@@ -7226,3 +7226,153 @@ fn plugins_list_counts_a_server_only_plugin_as_a_server() {
         serde_json::from_str(&stdout(&run(home.path(), &["plugins", "list", "--json"]))).unwrap();
     assert_eq!(json[0]["mcp_servers"][0], "notes", "{json}");
 }
+
+/// `#352`: the verbs edit `config.toml` in place — a comment a person wrote survives every one of
+/// them, and the file is a config the loader reads right after each.
+#[cfg(unix)]
+#[test]
+fn mcp_add_disable_and_remove_edit_the_config_without_eating_comments() {
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join(".eclipse/config.toml");
+    std::fs::create_dir_all(config.parent().unwrap()).unwrap();
+    std::fs::write(
+        &config,
+        "# hand-written, must survive\n[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\n\
+         model = \"m\"\n\n# the notes server\n[[mcp]]\nname = \"notes\"\ncommand = \"true\"\n",
+    )
+    .unwrap();
+
+    let added = run(
+        home.path(),
+        &[
+            "mcp",
+            "add",
+            "fs",
+            "--command",
+            "npx",
+            "--arg",
+            "-y",
+            "--arg",
+            "server-fs",
+            "--prefix",
+            "fs_",
+            "--policy",
+            "allow",
+        ],
+    );
+    assert!(added.status.success(), "{added:?}");
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("# hand-written, must survive"), "{text}");
+    assert!(text.contains("# the notes server"), "{text}");
+    assert!(text.contains("args = [\"-y\", \"server-fs\"]"), "{text}");
+    assert!(text.contains("prefix = \"fs_\""), "{text}");
+
+    // It is a server, and `mcp list` shows the tool count rather than a promise.
+    let out = run(home.path(), &["mcp", "list"]);
+    let listed = stdout(&out);
+    let why = || {
+        format!(
+            "rc={:?} stdout={listed:?} stderr={:?}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stderr)
+        )
+    };
+    assert!(
+        listed.contains("fs") && listed.contains("config:mcp:fs"),
+        "{}",
+        why()
+    );
+    assert!(listed.contains("2 server(s)"), "{}", why());
+
+    // Off, and the entry stays: `mcp list` says `off` rather than pretending it is gone.
+    assert!(run(home.path(), &["mcp", "disable", "fs"]).status.success());
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(text.contains("disabled = true"), "{text}");
+    assert!(
+        text.contains("command = \"npx\""),
+        "disable must not touch the rest:\n{text}"
+    );
+    let listed = stdout(&run(home.path(), &["mcp", "list"]));
+    assert!(listed.contains("off"), "{listed}");
+
+    // Back on.
+    assert!(run(home.path(), &["mcp", "enable", "fs"]).status.success());
+    assert!(std::fs::read_to_string(&config)
+        .unwrap()
+        .contains("disabled = false"));
+
+    // Gone — and only it.
+    assert!(run(home.path(), &["mcp", "remove", "fs"]).status.success());
+    let text = std::fs::read_to_string(&config).unwrap();
+    assert!(!text.contains("server-fs"), "{text}");
+    assert!(
+        text.contains("name = \"notes\""),
+        "the other entry stayed:\n{text}"
+    );
+    assert!(
+        text.ends_with("command = \"true\"\n"),
+        "no trailing blank left:\n{text:?}"
+    );
+    assert!(!text.contains("\n\n\n"), "{text:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn mcp_add_refuses_a_duplicate_and_an_entry_that_makes_no_sense() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\n\
+         [[mcp]]\nname = \"notes\"\ncommand = \"true\"\n",
+    );
+    let dup = run(home.path(), &["mcp", "add", "notes", "--command", "false"]);
+    assert!(!dup.status.success());
+    assert!(stderr(&dup).contains("already declared"), "{dup:?}");
+
+    // `--url` with `--command` is refused by `Spec::validate`, with the reason, and nothing is
+    // written: a half-configured entry that looks configured is the failure this avoids.
+    let before = std::fs::read_to_string(home.path().join(".eclipse/config.toml")).unwrap();
+    let mixed = run(
+        home.path(),
+        &[
+            "mcp",
+            "add",
+            "bad",
+            "--url",
+            "http://h/mcp",
+            "--command",
+            "x",
+        ],
+    );
+    assert!(!mixed.status.success(), "{mixed:?}");
+    assert!(stderr(&mixed).contains("not usable"), "{mixed:?}");
+    let after = std::fs::read_to_string(home.path().join(".eclipse/config.toml")).unwrap();
+    assert_eq!(before, after, "a refused entry must not touch the file");
+}
+
+/// `#352`: a server that exits the instant it starts used to kill the process with `SIGPIPE` — the
+/// CLI sets `SIG_DFL` so `eclipse … | head` exits quietly, and the handshake write then *is* the
+/// signal. `mcp list` starts every server, so one dead entry killed the command meant to report it.
+/// Repeated, because the race is real: the write lands before the child exits, or it does not.
+#[cfg(unix)]
+#[test]
+fn a_server_that_exits_instantly_is_a_failed_row_not_a_dead_process() {
+    let home = tempfile::tempdir().unwrap();
+    write_config(
+        home.path(),
+        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"m\"\n\n\
+         [[mcp]]\nname = \"dies\"\ncommand = \"/usr/bin/true\"\n",
+    );
+    for attempt in 0..10 {
+        let out = run(home.path(), &["mcp", "list"]);
+        assert!(
+            out.status.success(),
+            "attempt {attempt}: killed, not reported: {out:?}"
+        );
+        let listed = stdout(&out);
+        assert!(
+            listed.contains("dies") && listed.contains("failed"),
+            "{listed}"
+        );
+    }
+}

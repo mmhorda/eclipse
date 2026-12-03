@@ -1566,6 +1566,36 @@ on itself: `request` holds the state mutex and `ensure` runs inside it, and `std
 not reentrant. Publishing after the handshake is also better behaviour — a server that cannot say
 hello is one problem at startup, not a mystery on the first call.
 
+**The `[[mcp]]` writer works on line ranges, not the parsed document** (`#352`). An entry is an
+array-of-tables *block*, so `toml_set_value` (one key in one section) cannot reach it, and
+re-rendering the file from the parsed config would delete every comment a person wrote — the exact
+thing `toml_set_value` exists to avoid. So `config::mcp_add` / `mcp_remove` / `mcp_set_disabled` find
+the block spans (header to the next header), edit only the one they were asked about, and hand the
+result to the same guard `settings::set_in_text` uses: `parse_text`, then read the entry back and
+refuse if it is not what was asked.
+
+Two rules fall out of "a block is not a line", and both were wrong in the first cut, caught by tests
+rather than by reading:
+
+- **A block ends where the next one starts being described.** Blank lines and the comment directly
+  above the next `[[mcp]]` belong to that next entry, not to this one. Without that, `disabled = true`
+  landed under the neighbour's comment and a removal took the neighbour's note with it.
+- **A comment directly above a header goes with that entry** when it is removed — stopping at the
+  first blank line, which is where the *previous* entry's trailing note lives.
+
+`mcp_report` does not start a `disabled` entry: describing a server is not a reason to run it, and a
+server that would fail is a `failed` row that says nothing about the entry being switched off.
+
+**A dead server's pipe must not be able to kill the process.** The CLI sets `SIGPIPE` to `SIG_DFL` so
+that `eclipse … | head` exits quietly; the consequence is that a write to a pipe whose reader is gone
+is a *signal*. A server that exits before the handshake lands therefore killed the agent — and
+`mcp list`, which starts every server it lists, made that the ordinary case rather than a corner.
+`pthread_sigmask` does not fix it: a signal goes to any thread with it unblocked, and the reader
+threads already exist. `Server::write_stdin` therefore switches the disposition to `SIG_IGN` for the
+duration of each write (ignored signals are discarded, not queued, so nothing is delivered late) and
+puts it back, under a lock so two writers cannot interleave the swap. Both handshake writes go through
+it, not just `tools/call`.
+
 **Two providers for one entry, and the config wins** (`#352`). `[[mcp]]` is a `mcp::Spec` wherever it
 appears — a plugin manifest, or `config.toml` — and `Plugins::servers()` merges the two into one list
 of `ServerRef`s (spec, base directory, owner, source) that `mcp_tools` and `mcp_report` both consume.

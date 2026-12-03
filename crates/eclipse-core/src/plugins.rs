@@ -613,10 +613,18 @@ impl Plugins {
         let problems = shadowed;
         let mut out = Vec::new();
         for server in servers {
-            let started = self.start(server.spec, &server.base, workspace);
+            // A disabled entry is not started — by the agent or by `mcp list`. Describing a server
+            // is not a reason to run it, and a server that would fail is a `failed` row that says
+            // nothing about the entry being switched off.
+            let started = if server.spec.disabled {
+                None
+            } else {
+                Some(self.start(server.spec, &server.base, workspace))
+            };
             let (tools, error, handshake) = match &started {
-                Ok((session, tools)) => (tools.len(), None, session.handshake()),
-                Err(why) => (0, Some(why.clone()), None),
+                None => (0, None, None),
+                Some(Ok((session, tools))) => (tools.len(), None, session.handshake()),
+                Some(Err(why)) => (0, Some(why.clone()), None),
             };
             let field = |key: &str| {
                 handshake

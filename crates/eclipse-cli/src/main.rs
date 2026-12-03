@@ -405,6 +405,10 @@ enum PluginsCmd {
     },
 }
 
+// `Add` carries eleven optional flags and the rest carry a name; that is a subcommand enum doing its
+// job, not a hot path where a fat variant costs anything. Boxed, clap would need an `Args` impl on
+// the box, which buys nothing but indirection.
+#[allow(clippy::large_enum_variant)]
 #[derive(Subcommand)]
 enum McpCmd {
     /// Every server, where it is declared, and what it contributed (`#352`)
@@ -414,6 +418,47 @@ enum McpCmd {
     },
     /// Start one server and report the handshake, not the promise
     Test { name: String },
+    /// Declare a server in config.toml (`#352`)
+    Add {
+        /// The name it is addressed by and shown under
+        name: String,
+        /// HTTP endpoint; implies `transport = "http"` unless `--command` is given
+        #[arg(long)]
+        url: Option<String>,
+        /// Program to start, for a stdio server
+        #[arg(long)]
+        command: Option<String>,
+        /// One argument for `--command`; repeatable, in order (`--arg=-y` for a leading dash)
+        #[arg(long = "arg", value_name = "ARG", allow_hyphen_values = true)]
+        args: Vec<String>,
+        /// "stdio" (the default) or "http"
+        #[arg(long)]
+        transport: Option<String>,
+        /// Prefix for the registered tool names, e.g. `fs_`
+        #[arg(long)]
+        prefix: Option<String>,
+        /// "ask" (the default), "allow" or "deny" — for every tool the server offers
+        #[arg(long)]
+        policy: Option<String>,
+        /// Name of the environment variable holding a bearer token (never the token)
+        #[arg(long)]
+        token_env: Option<String>,
+        /// Per-call ceiling in seconds (default 30, capped at 600)
+        #[arg(long)]
+        timeout: Option<u64>,
+        /// Variable names copied from the agent's environment; repeatable
+        #[arg(long = "env", value_name = "VAR")]
+        env: Vec<String>,
+        /// Declare it switched off
+        #[arg(long)]
+        disabled: bool,
+    },
+    /// Delete a server's entry from config.toml
+    Remove { name: String },
+    /// Switch a server back on
+    Enable { name: String },
+    /// Switch a server off without deleting its entry
+    Disable { name: String },
 }
 
 #[derive(Subcommand)]
@@ -2016,6 +2061,84 @@ fn print_mcp_test(server: &plugins::McpServerState, style: &Style) {
     }
 }
 
+/// `mcp enable` / `mcp disable`: one line inside the entry's own block, then a read-back from disk.
+fn set_mcp_disabled(cli: &Cli, style: &Style, name: &str, disable: bool) -> anyhow::Result<()> {
+    let path = config_write_target(cli)?;
+    let text = config_text_or_empty(&path)?;
+    let edited = eclipse_core::config::mcp_set_disabled(&text, name, disable)
+        .map_err(|e| anyhow::anyhow!("{e}"))?;
+    config::save_config_text(&path, &edited)?;
+    let after = load_config(cli)?;
+    let Some(entry) = after.mcp.iter().find(|e| e.name == name) else {
+        bail!("`{name}` did not read back from {}", path.display());
+    };
+    if entry.disabled != disable {
+        bail!("`{name}` still reads `disabled = {}`", entry.disabled);
+    }
+    println!(
+        "{} mcp:{} in {}",
+        style.green(if disable { "disabled" } else { "enabled" }),
+        name,
+        path.display()
+    );
+    if disable {
+        println!(
+            "{} its entry is still in the file; `eclipse mcp remove {name}` would delete it",
+            style.dim("note:")
+        );
+    }
+    Ok(())
+}
+
+/// Turn `mcp add`'s flags into a `Spec`. The transport is inferred so the two common shapes are
+/// one flag each — `--url` alone is an HTTP server, `--command` alone a stdio one — and anything
+/// contradictory is left to `Spec::validate`, which already says which field belongs where.
+#[allow(clippy::too_many_arguments)]
+fn mcp_spec_from_flags(
+    name: String,
+    url: Option<String>,
+    command: Option<String>,
+    args: Vec<String>,
+    transport: Option<String>,
+    prefix: Option<String>,
+    policy: Option<String>,
+    token_env: Option<String>,
+    timeout: Option<u64>,
+    env: Vec<String>,
+    disabled: bool,
+) -> anyhow::Result<eclipse_core::mcp::Spec> {
+    let transport = match (transport.as_deref(), &url, &command) {
+        (Some("http"), _, _) => eclipse_core::mcp::Transport::Http,
+        (Some("stdio"), _, _) => eclipse_core::mcp::Transport::Stdio,
+        (Some(other), _, _) => bail!("--transport takes `stdio` or `http`, not `{other}`"),
+        (None, Some(_), None) => eclipse_core::mcp::Transport::Http,
+        (None, _, _) => eclipse_core::mcp::Transport::Stdio,
+    };
+    let policy = match policy.as_deref() {
+        None => config::Policy::Ask,
+        Some("ask") => config::Policy::Ask,
+        Some("allow") => config::Policy::Allow,
+        Some("deny") => config::Policy::Deny,
+        Some(other) => bail!("--policy takes `ask`, `allow` or `deny`, not `{other}`"),
+    };
+    Ok(eclipse_core::mcp::Spec {
+        name,
+        transport,
+        command: command.unwrap_or_default(),
+        args,
+        env,
+        cwd: eclipse_core::plugins::Cwd::default(),
+        url,
+        token_env,
+        timeout_secs: timeout,
+        policy,
+        policies: Default::default(),
+        prefix: prefix.unwrap_or_default(),
+        override_builtin: false,
+        disabled,
+    })
+}
+
 fn print_plugins(cfg: &Config, style: &Style, json: bool) {
     let dirs = cfg.plugins_dirs(&process_env);
     let loaded = plugins::load(&dirs, &cfg.plugins.enabled);
@@ -2720,6 +2843,78 @@ async fn real_main() -> Result<()> {
             match action {
                 McpCmd::List { json } => print_mcp(&cfg, &style, *json, None),
                 McpCmd::Test { name } => print_mcp(&cfg, &style, false, Some(name)),
+                McpCmd::Add {
+                    name,
+                    url,
+                    command,
+                    args,
+                    transport,
+                    prefix,
+                    policy,
+                    token_env,
+                    timeout,
+                    env,
+                    disabled,
+                } => {
+                    let spec = mcp_spec_from_flags(
+                        name.clone(),
+                        url.clone(),
+                        command.clone(),
+                        args.clone(),
+                        transport.clone(),
+                        prefix.clone(),
+                        policy.clone(),
+                        token_env.clone(),
+                        *timeout,
+                        env.clone(),
+                        *disabled,
+                    )?;
+                    let path = config_write_target(&cli)?;
+                    let text = config_text_or_empty(&path)?;
+                    let edited = eclipse_core::config::mcp_add(&text, &spec)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    config::save_config_text(&path, &edited)?;
+                    // Read back from disk, like `config set`: the proof is that a fresh load agrees.
+                    let after = load_config(&cli)?;
+                    match after.mcp.iter().find(|e| e.name == spec.name) {
+                        Some(entry) => println!(
+                            "{} mcp:{} ({}) in {}",
+                            style.green("added"),
+                            entry.name,
+                            entry.transport.as_str(),
+                            path.display()
+                        ),
+                        None => bail!(
+                            "the entry did not read back from {}; check the file",
+                            path.display()
+                        ),
+                    }
+                    if spec.disabled {
+                        println!(
+                            "{} it is declared `disabled`, so it contributes nothing until `eclipse mcp enable {}`",
+                            style.dim("note:"),
+                            spec.name
+                        );
+                    }
+                }
+                McpCmd::Remove { name } => {
+                    let path = config_write_target(&cli)?;
+                    let text = config_text_or_empty(&path)?;
+                    let edited = eclipse_core::config::mcp_remove(&text, name)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    config::save_config_text(&path, &edited)?;
+                    if load_config(&cli)?.mcp.iter().any(|e| &e.name == name) {
+                        bail!("`{name}` still loads; nothing was removed cleanly, check the file");
+                    }
+                    println!(
+                        "{} mcp:{} from {}",
+                        style.green("removed"),
+                        name,
+                        path.display()
+                    );
+                }
+                McpCmd::Enable { name } => set_mcp_disabled(&cli, &style, name, false)?,
+                McpCmd::Disable { name } => set_mcp_disabled(&cli, &style, name, true)?,
             }
         }
         Some(Cmd::Web { action }) => {

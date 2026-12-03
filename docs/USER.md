@@ -3332,6 +3332,37 @@ further and prints what the server actually answered — the protocol version it
 and version, and the tools it listed on the spot. A name nobody configured is an error, not an empty
 table. `--json` on either verb gives the same rows to a script.
 
+### Managing servers without editing the file
+
+Four verbs write `config.toml` for you, and every one of them edits *only its own entry*: a comment
+you wrote above an entry, and every other entry, comes back byte for byte. Each one re-reads the file
+before it saves, so a change that would not load is refused instead of written.
+
+```console
+$ eclipse mcp add fs --command npx --arg=-y --arg @modelcontextprotocol/server-filesystem --prefix fs_
+added mcp:fs (stdio) in ~/.eclipse/config.toml
+
+$ eclipse mcp add home --url http://127.0.0.1:18811/api/mcp --prefix ha_ --policy allow
+added mcp:home (http) in ~/.eclipse/config.toml
+
+$ eclipse mcp disable fs
+disabled mcp:fs in ~/.eclipse/config.toml
+note: its entry is still in the file; `eclipse mcp remove fs` would delete it
+
+$ eclipse mcp remove home
+removed mcp:home from ~/.eclipse/config.toml
+```
+
+`--url` alone means an HTTP server and `--command` alone a stdio one, so the common cases are one
+flag; `--transport` says so explicitly when it matters. `--policy` is `ask` (the default), `allow` or
+`deny`; `--token-env` names the variable holding a bearer token and never the token itself;
+`--timeout` is the per-call ceiling. A duplicate name is refused with the line it is on, and an entry
+that makes no sense — an `http` server with a `command`, because the two transports do not share
+fields — is refused by the same check the loader runs, before anything is written.
+
+`disable` writes `disabled = true` into the entry instead of deleting it, and `mcp list` shows `off`:
+a server that is switched off is not started by the agent *or* by the listing.
+
 **A name declared in both places is the config's.** Your `config.toml` is a decision about this
 machine; a manifest is a file a plugin shipped. The manifest entry is ignored rather than started
 beside it, and the warning says which plugin lost:
