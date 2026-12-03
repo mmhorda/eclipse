@@ -2340,11 +2340,16 @@ impl SessionStore {
     /// [`list_bots`](Self::list_bots), and the search that can reach it says so.
     fn list_rows(&self, include_archived: bool, include_bots: bool) -> Result<Vec<SessionInfo>> {
         self.with_db(|db| {
+            // `rowid DESC` is the tiebreak, not `id DESC`: two rows written in the same
+            // millisecond tie on `updated_ms`, and an id is text — `…-9` sorts above `…-10`
+            // lexically, which named a cleared bot conversation newer than the one opened after
+            // it (`#530`). `rowid` is the order the rows were stored in, so a tie is broken by
+            // which conversation is actually the later one.
             let mut stmt = db.conn.prepare(
                 "SELECT id, title, preview, messages, updated_ms, origin, pinned, archived, last_cost
                    FROM sessions
                   WHERE (archived = 0 OR ?1) AND (?2 OR origin NOT LIKE 'bot:%')
-                  ORDER BY pinned DESC, updated_ms DESC, id DESC",
+                  ORDER BY pinned DESC, updated_ms DESC, rowid DESC",
             )?;
             let rows = stmt.query_map(
                 params![i64::from(include_archived), i64::from(include_bots)],
@@ -5421,6 +5426,56 @@ mod tests {
         assert!(
             !nox.archived,
             "one archived conversation is not a cleared bot"
+        );
+    }
+
+    /// Two rows written in the same millisecond tie on `updated_ms`, and the tiebreak used to be
+    /// `id DESC` — text, where `…-9` sorts above `…-10`. CI caught it once: a *cleared* bot
+    /// conversation was listed as the bot's live one over the conversation opened after it. The
+    /// tiebreak is the order the rows were stored in, so this holds for `sessions list` too.
+    #[test]
+    fn two_sessions_in_the_same_millisecond_are_ordered_by_when_they_were_stored() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store(dir.path());
+        store.list().unwrap(); // the store exists before a row is written into it
+        let at = 1_796_297_799_945_i64;
+        // The pair the failure printed, and a human pair whose text order is the wrong way round.
+        let rows = [
+            ("1796297799945-11001-9", "bot:nox"),
+            ("1796297799945-11001-10", "bot:nox"),
+            ("1796297799945-11001-2", "native"),
+            ("1796297799945-11001-11", "native"),
+        ];
+        store
+            .with_db(|db| {
+                for (id, origin) in rows {
+                    db.conn.execute(
+                        "INSERT INTO sessions (id, created_ms, updated_ms, messages, origin)
+                         VALUES (?1, ?2, ?3, 1, ?4)",
+                        params![id, at, at, origin],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        let listed: Vec<String> = store.list().unwrap().into_iter().map(|s| s.id).collect();
+        assert_eq!(
+            listed,
+            ["1796297799945-11001-11", "1796297799945-11001-2"],
+            "a tie is broken by which row was stored later, not by its text"
+        );
+
+        let nox = store
+            .list_bots()
+            .unwrap()
+            .into_iter()
+            .find(|b| b.name == "nox")
+            .expect("the bot's two conversations");
+        assert_eq!(nox.sessions, 2);
+        assert_eq!(
+            nox.last_session, "1796297799945-11001-10",
+            "the conversation opened second is the live one"
         );
     }
 
